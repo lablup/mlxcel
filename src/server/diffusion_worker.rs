@@ -747,7 +747,7 @@ fn handle_llada2_request(
 // (#3792), on the same single-stream plumbing.
 #[path = "diffusion_worker_nld.rs"]
 mod nld;
-pub(crate) use nld::{NldServeSettings, run_nld_worker_loop};
+pub(crate) use nld::{NldServeSettings, run_nld_worker_loop, validate_nld_worker_startup};
 
 #[cfg(test)]
 #[path = "diffusion_worker_tests.rs"]

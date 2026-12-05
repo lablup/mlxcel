@@ -61,7 +61,7 @@ use super::options::{
 };
 use super::sampler::{NldSampler, RevealRule};
 use super::sampling::{to_vec_f32, to_vec_i32};
-use super::{NemotronLabsDiffusionModel, PREFILL_CHUNK};
+use super::{FAST_PREFILL_CHUNK, NemotronLabsDiffusionModel, PREFILL_CHUNK};
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -113,6 +113,14 @@ pub(crate) struct NldStepOutcome {
     pub confidence: Option<Vec<f32>>,
     /// Whether the step reveals it.
     pub reveal: Vec<bool>,
+}
+
+/// Tokens per prefill forward for `attention`.
+pub(super) fn prefill_chunk_len(attention: NldAttention) -> usize {
+    match attention {
+        NldAttention::Eager => PREFILL_CHUNK,
+        NldAttention::Fast => FAST_PREFILL_CHUNK,
+    }
 }
 
 impl NemotronLabsDiffusionModel {
@@ -260,20 +268,17 @@ impl NemotronLabsDiffusionModel {
 
     /// Causal prefill of `prompt_tokens` into `caches`, returning the last
     /// forward's hidden states. `Eager` prefills in [`PREFILL_CHUNK`] chunks
-    /// to bound its f32 score tensor; `Fast` runs one pass, as the reference
-    /// does.
+    /// to bound its f32 score tensor; `Fast` in [`FAST_PREFILL_CHUNK`] chunks
+    /// to bound the MLP activations, which keeps a prompt that short in one
+    /// pass, as the reference runs it.
     pub(super) fn prefill(
         &self,
         prompt_tokens: &[i32],
         caches: &mut [KVCache],
         attention: NldAttention,
     ) -> UniquePtr<MlxArray> {
-        let chunk = match attention {
-            NldAttention::Eager => PREFILL_CHUNK,
-            NldAttention::Fast => prompt_tokens.len().max(1),
-        };
         let mut last_hidden = None;
-        for chunk in prompt_tokens.chunks(chunk) {
+        for chunk in prompt_tokens.chunks(prefill_chunk_len(attention)) {
             let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
             let hidden = self.hidden_append(&ids, caches, attention);
             for cache in caches.iter() {

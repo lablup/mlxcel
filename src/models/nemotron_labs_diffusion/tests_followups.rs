@@ -1233,3 +1233,78 @@ fn linear_speculative_is_a_generation_mode() {
         assert_eq!(NldGenerationMode::parse(mode.name()), Ok(mode));
     }
 }
+
+#[test]
+fn the_fast_prefill_is_chunked_above_its_bound_and_keeps_the_result() {
+    use super::generate::prefill_chunk_len;
+    use super::{FAST_PREFILL_CHUNK, PREFILL_CHUNK};
+    assert_eq!(prefill_chunk_len(NldAttention::Eager), PREFILL_CHUNK);
+    assert_eq!(prefill_chunk_len(NldAttention::Fast), FAST_PREFILL_CHUNK);
+    // Every parity-test prompt stays a single pass.
+    const { assert!(FAST_PREFILL_CHUNK >= 700) };
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model();
+    let len = FAST_PREFILL_CHUNK + 52;
+    let prompt: Vec<i32> = (0..len).map(|i| 4 + (i as i32 * 7) % 11).collect();
+
+    let mut chunked_caches = model.make_diffusion_caches();
+    let chunked = model.prefill(&prompt, &mut chunked_caches, NldAttention::Fast);
+    assert!(chunked_caches.iter().all(|c| c.offset == len as i32));
+
+    let mut single_caches = model.make_diffusion_caches();
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, len as i32]);
+    let single = model.hidden_append(&ids, &mut single_caches, NldAttention::Fast);
+
+    let hidden = 8;
+    let chunked = host_f32(&chunked);
+    let single = host_f32(&single);
+    let last_chunked = &chunked[chunked.len() - hidden..];
+    let last_single = &single[single.len() - hidden..];
+    assert!(max_abs_diff(last_chunked, last_single) < 1e-3);
+}
+
+#[test]
+fn the_draft_lora_error_names_the_adapter_file() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Not loaded from a checkpoint directory.
+    let model = tiny_model();
+    let err = model.draft_lora().err().unwrap();
+    assert!(
+        err.contains("linear_spec_lora/adapter_model.safetensors"),
+        "{err}"
+    );
+
+    // A checkpoint directory without the adapter; the failure is cached.
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = tiny_model();
+    model.model_dir = Some(dir.path().to_path_buf());
+    let err = model.draft_lora().err().unwrap();
+    assert!(err.contains("adapter_model.safetensors"), "{err}");
+    assert!(err.contains("missing"), "{err}");
+    assert_eq!(model.draft_lora().err().unwrap(), err);
+}
+
+#[test]
+fn the_lora_config_rejects_unusable_rank_and_alpha() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let layouts = [(dtype::BFLOAT16, 3, 4)];
+    let weights = WeightMap::new();
+    let load = |r: usize, alpha: f32| {
+        // Built directly: JSON cannot carry NaN or infinity.
+        let config = PeftLoraConfig {
+            r,
+            lora_alpha: alpha,
+            ..peft(1, 1.0)
+        };
+        NldDraftLora::from_weights(&weights, &config, &layouts)
+    };
+    assert!(load(0, 8.0).err().unwrap().contains("r must be positive"));
+    assert!(load(usize::MAX, 8.0).err().unwrap().contains("32 bits"));
+    for alpha in [f32::NAN, f32::INFINITY, 0.0, -2.0] {
+        let err = load(2, alpha).err().unwrap();
+        assert!(err.contains("lora_alpha"), "alpha {alpha}: {err}");
+    }
+    // A valid config passes validation and fails only on the missing tensors.
+    assert!(load(2, 8.0).err().unwrap().contains("no tensor"));
+}

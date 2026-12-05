@@ -218,22 +218,37 @@ struct Cli {
     server: ServerArgs,
 }
 
-/// Clap value parser: an f32 in the closed interval [0, 1].
-///
-/// Used by: `--diffusion-threshold` (fail fast at startup instead of
-/// surfacing a per-request engine error under the confidence sampler).
 /// Validate `--diffusion-transfer-sampler` at parse time against the
 /// Nemotron-Labs-Diffusion sampler names and aliases.
 fn parse_nld_sampler(s: &str) -> Result<String, String> {
     mlxcel::models::nemotron_labs_diffusion::NldSampler::parse(s).map(|_| s.to_string())
 }
 
+/// Clap value parser: an f32 in the closed interval [0, 1].
+///
+/// Used by: `--diffusion-threshold` (fail fast at startup instead of
+/// surfacing a per-request engine error under the confidence sampler).
 fn parse_unit_interval(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|e| format!("not a number: {e}"))?;
     if (0.0..=1.0).contains(&v) {
         Ok(v)
     } else {
         Err(format!("must be between 0 and 1, got {v}"))
+    }
+}
+
+/// Clap value parser: a finite, strictly positive f32.
+///
+/// Used by: `--diffusion-scaling-factor`. The factor feeds the positional
+/// threshold `1 - factor / (rank + 2)`, which only makes sense for a positive
+/// finite value; NaN, infinity, zero and negatives fail at startup instead of
+/// on every request.
+fn parse_positive_finite(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("not a number: {e}"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be a finite number greater than 0, got {v}"))
     }
 }
 
@@ -1067,7 +1082,11 @@ struct ServerArgs {
     /// Factor of the positional threshold `1 - factor / (rank + 2)` of the
     /// confidence_threshold_ref and confidence_threshold_bound samplers
     /// (default: 2.0 for confidence_threshold_bound, else 1.0)
-    #[arg(long = "diffusion-scaling-factor", value_name = "FLOAT")]
+    #[arg(
+        long = "diffusion-scaling-factor",
+        value_name = "FLOAT",
+        value_parser = parse_positive_finite
+    )]
     diffusion_scaling_factor: Option<f32>,
 
     /// Positions the fixed sampler reveals per denoising step (default 1)
@@ -4762,6 +4781,29 @@ mod tests {
                 "{long} must no longer report the value as an unexpected argument, got: {text}"
             );
         }
+    }
+
+    #[test]
+    fn the_diffusion_scaling_factor_must_be_finite_and_positive() {
+        let _lock = cli_env_lock();
+        for bad in ["nan", "inf", "-inf", "0", "-1", "-0.5"] {
+            let err = try_parse_cli([
+                "mlxcel-server",
+                &format!("--diffusion-scaling-factor={bad}"),
+            ])
+            .expect_err("a non-positive or non-finite factor must be rejected");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            assert!(
+                err.to_string().contains("--diffusion-scaling-factor"),
+                "{bad}"
+            );
+        }
+        let args = parse_server_args(&["mlxcel-server", "--diffusion-scaling-factor", "2.5"]);
+        assert_eq!(args.diffusion_scaling_factor, Some(2.5));
+        assert_eq!(
+            parse_server_args(&["mlxcel-server"]).diffusion_scaling_factor,
+            None
+        );
     }
 
     #[test]

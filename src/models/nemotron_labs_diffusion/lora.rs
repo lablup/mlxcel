@@ -61,6 +61,15 @@ impl PeftLoraConfig {
         if self.r == 0 {
             return Err("r must be positive".to_string());
         }
+        if i32::try_from(self.r).is_err() {
+            return Err(format!("r = {} does not fit in 32 bits", self.r));
+        }
+        if !self.lora_alpha.is_finite() || self.lora_alpha <= 0.0 {
+            return Err(format!(
+                "lora_alpha must be finite and positive, got {}",
+                self.lora_alpha
+            ));
+        }
         if self.use_rslora {
             return Err("use_rslora = true is not supported".to_string());
         }
@@ -92,6 +101,12 @@ pub(super) fn o_proj_layout(linear: &UnifiedLinear) -> Result<(i32, i32, i32), S
     let weight = linear
         .as_quantized_weight()
         .ok_or("o_proj is neither a dense nor a quantized linear")?;
+    if weight.bits <= 0 {
+        return Err(format!(
+            "o_proj quantization reports {} bits per weight",
+            weight.bits
+        ));
+    }
     let shape = mlxcel_core::array_shape(&weight.weight);
     Ok((
         mlxcel_core::array_dtype(&weight.scales),
@@ -147,7 +162,8 @@ impl NldDraftLora {
         layouts: &[(i32, i32, i32)],
     ) -> Result<Self, String> {
         config.validate()?;
-        let rank = config.r as i32;
+        let rank = i32::try_from(config.r)
+            .map_err(|_| format!("r = {} does not fit in 32 bits", config.r))?;
         let mut layers = Vec::with_capacity(layouts.len());
         for (index, &(dt, out_dim, in_dim)) in layouts.iter().enumerate() {
             let prefix = format!("base_model.model.encoder.layers.{index}.self_attn.o_proj");

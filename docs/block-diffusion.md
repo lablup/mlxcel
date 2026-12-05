@@ -220,7 +220,7 @@ checkpoint's sampler.
 | Flag | Default | Applies to |
 |------|---------|------------|
 | `--diffusion-min-threshold FLOAT` | checkpoint `default_diffusion_min_threshold`, else 0.45 | `confidence_threshold_bound` |
-| `--diffusion-scaling-factor FLOAT` | checkpoint `default_diffusion_sampling_scaling_factor` (2.0) for `confidence_threshold_bound`, else 1.0 | the two samplers with `pos_thr` |
+| `--diffusion-scaling-factor FLOAT` | checkpoint `default_diffusion_sampling_scaling_factor` (2.0) for `confidence_threshold_bound`, else 1.0 | the two samplers with `pos_thr`; a finite number above 0 (checked at startup) |
 | `--diffusion-num-to-transfer N` | 1 | `fixed` |
 | `--diffusion-max-transfer-per-step N` | none | every sampler but `native`; clamped to `[1, 32]` |
 | `--ar-weight FLOAT` | 0 | every sampler |
@@ -229,6 +229,10 @@ checkpoint's sampler.
 scores and softmax, weights cast back to the activation dtype before the
 value product), as the reference does for that sampler only. The other
 samplers use MLX's scaled-dot-product attention in the activation dtype.
+
+Prefill is chunked to bound memory: 512 tokens per forward for `native`'s eager
+attention and 2048 for the other samplers and self-speculative decoding.
+Prompts up to 2048 tokens (every parity-test prompt) still run in one pass.
 
 `confidence_threshold_bound` reveals many positions below 0.9 (its positional
 threshold is at most 0.5 for the first three ranks), so it takes far fewer
@@ -266,9 +270,10 @@ does, so the output distribution is not exactly the autoregressive one.
 
 The adapter is `linear_spec_lora/adapter_model.safetensors` in the checkpoint
 directory (a PEFT LoRA, `r = 128`, `lora_alpha = 512`, target `o_proj`). It is
-loaded on the first self-speculative generation and never fused into the
-weights. A missing adapter is an error that names the expected path; the
-reference drafts without it instead. `--profile` prints the rounds, the draft
+loaded on the first self-speculative generation (a `linear_speculative`
+server loads it at startup and refuses to start when it is missing or
+invalid) and never fused into the weights. A missing adapter is an error that
+names the expected path; the reference drafts without it instead. `--profile` prints the rounds, the draft
 and verify forwards, and the mean tokens accepted per round.
 
 ### Server

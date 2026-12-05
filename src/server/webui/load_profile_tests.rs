@@ -174,11 +174,17 @@ fn profile_revalidates_inherited_nld_generation_mode() {
         nld_generation_mode: Some("diffusion".to_string()),
         ..Default::default()
     };
+    let err = profile(serde_json::json!({"ctx_size": 8192}))
+        .apply(&mut startup, &Default::default())
+        .expect_err("a non-ar generation mode on another family is refused as at startup");
+    let reason = crate::server::startup::validate_nld_generation_mode_startup(&startup)
+        .expect_err("the startup validator refuses it")
+        .to_string();
+    assert!(!reason.is_empty());
     assert!(
-        profile(serde_json::json!({"ctx_size": 8192}))
-            .apply(&mut startup, &Default::default())
-            .is_err(),
-        "a non-ar generation mode on another family is refused as at startup"
+        err.message.contains(&reason),
+        "the mapped error keeps the validator's reason: {}",
+        err.message
     );
     startup.nld_generation_mode = Some("ar".to_string());
     assert!(

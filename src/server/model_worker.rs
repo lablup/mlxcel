@@ -579,6 +579,15 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                 sched_config.max_denoising_steps,
                                 sched_config.diffusing_interval,
                             );
+                        if let Err(err) =
+                            crate::server::diffusion_worker::validate_nld_worker_startup(&nld, mode)
+                        {
+                            tracing::error!(
+                                target: "mlxcel::worker",
+                                "Nemotron-Labs-Diffusion worker cannot start: {err}"
+                            );
+                            std::process::exit(1);
+                        }
                         crate::server::diffusion_worker::run_nld_worker_loop(
                             &nld,
                             &tokenizer,
@@ -1720,6 +1729,16 @@ pub(crate) fn spawn_legacy_model_worker(
                         != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
                 {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    if let Err(err) = crate::server::diffusion_worker::validate_nld_worker_startup(
+                        &nld,
+                        nld_serve_mode(&nld, None),
+                    ) {
+                        tracing::error!(
+                            target: "mlxcel::worker",
+                            "Nemotron-Labs-Diffusion worker cannot start: {err}"
+                        );
+                        std::process::exit(1);
+                    }
                     crate::server::diffusion_worker::run_nld_worker_loop(
                         &nld,
                         &tokenizer,

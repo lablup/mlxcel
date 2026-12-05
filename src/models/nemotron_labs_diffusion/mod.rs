@@ -79,8 +79,15 @@ pub use sampler::{NldSampler, RevealRule};
 /// reference runs the prompt in one pass; chunking bounds the `[heads, chunk,
 /// keys]` f32 score tensor. The arithmetic per row is the same, though a
 /// row's rounding can differ with the matmul shapes. The fast attention
-/// path prefills in one pass.
+/// path prefills in [`FAST_PREFILL_CHUNK`] chunks.
 pub(crate) const PREFILL_CHUNK: usize = 512;
+
+/// Prefill chunk for the fast attention path. Attention runs through MLX's
+/// native causal SDPA, so the score tensor is not the limit; the MLP
+/// activations scale with the chunk, and a single pass over a prompt as long
+/// as the context would not be bounded. Prompts up to this length (every
+/// parity-test prompt) still prefill in one pass, as the reference does.
+pub(crate) const FAST_PREFILL_CHUNK: usize = 2048;
 
 /// Diffusion-specific fields of `config.json`, on top of the Ministral 3
 /// decoder fields. Defaults are mlx-vlm's `ModelConfig` defaults.

@@ -1370,6 +1370,21 @@ fn parse_unit_interval(s: &str) -> Result<f32, String> {
     }
 }
 
+/// Clap value parser: a finite, strictly positive f32.
+///
+/// Used by: `--diffusion-scaling-factor`. The factor feeds the positional
+/// threshold `1 - factor / (rank + 2)`, which only makes sense for a positive
+/// finite value; NaN, infinity, zero and negatives fail at startup instead of
+/// on every request.
+fn parse_positive_finite(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("not a number: {e}"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be a finite number greater than 0, got {v}"))
+    }
+}
+
 /// Validate `--image-soft-tokens` at parse time so an off-ladder value is
 /// rejected before any model or image is loaded.
 fn parse_image_soft_tokens(s: &str) -> Result<usize, String> {
@@ -1477,7 +1492,11 @@ pub(crate) struct NldDiffusionCliOptions {
     /// Factor of the positional threshold `1 - factor / (rank + 2)` of the
     /// confidence_threshold_ref and confidence_threshold_bound samplers
     /// (default: 2.0 for confidence_threshold_bound, else 1.0)
-    #[arg(long = "diffusion-scaling-factor", value_name = "FLOAT")]
+    #[arg(
+        long = "diffusion-scaling-factor",
+        value_name = "FLOAT",
+        value_parser = parse_positive_finite
+    )]
     pub(crate) diffusion_scaling_factor: Option<f32>,
 
     /// Positions the fixed sampler reveals per denoising step (default 1)

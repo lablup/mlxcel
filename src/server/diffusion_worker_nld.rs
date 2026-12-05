@@ -145,6 +145,20 @@ pub(crate) fn nld_options_from_server(
     }
 }
 
+/// Check at worker start what the resolved mode needs, so a server that
+/// could only fail every request does not come up healthy. Self-speculative
+/// decoding needs the draft LoRA, which is otherwise loaded (and a failure
+/// cached) on the first request.
+pub(crate) fn validate_nld_worker_startup(
+    model: &NemotronLabsDiffusionModel,
+    mode: NldGenerationMode,
+) -> Result<(), String> {
+    if mode == NldGenerationMode::LinearSpeculative {
+        model.draft_lora()?;
+    }
+    Ok(())
+}
+
 /// Serve Nemotron-Labs-Diffusion block-diffusion or self-speculative
 /// generation one request at a time.
 ///
