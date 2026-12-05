@@ -1442,8 +1442,9 @@ const MAX_DIFFERING_REVEALS: [usize; 4] = [3, 8, 10, 20];
 /// [`super::tests_real_followups::teacher_forced_followups`]; the test sits
 /// here so the `tests::real_model` filter runs it with the test above.
 ///
-/// Run it with `MLX_ENABLE_TF32=0`, the setting both fixtures were recorded
-/// with.
+/// Both fixtures were recorded with `MLX_ENABLE_TF32=0` on the mlx-vlm side,
+/// where it changes the reference's output. These tests gave the same
+/// tallies with the variable at 0 and unset.
 #[test]
 #[ignore = "real-model parity test; needs MLXCEL_NLD_MODEL (nvidia/Nemotron-Labs-Diffusion-3B)"]
 fn real_model_followups_match_mlx_vlm_teacher_forced() {

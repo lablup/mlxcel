@@ -17,8 +17,9 @@
 //!
 //! The reference is `testdata/mlx_vlm_reference_followups.json`, written by
 //! `scripts/nld_oracle_trace.py` on the bf16
-//! `nvidia/Nemotron-Labs-Diffusion-3B` with `MLX_ENABLE_TF32=0`. Run the
-//! tests with the same setting:
+//! `nvidia/Nemotron-Labs-Diffusion-3B` with `MLX_ENABLE_TF32=0`, which
+//! changes the reference's output (see the script). The tests below gave the
+//! same tallies with the variable at 0 and unset:
 //!
 //! ```text
 //! MLX_ENABLE_TF32=0 MLXCEL_NLD_MODEL=<checkpoint> cargo test --profile test-fast \
