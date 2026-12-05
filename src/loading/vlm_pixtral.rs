@@ -42,6 +42,47 @@ fn read_json_file(path: PathBuf) -> Option<Value> {
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// Remap the transformers-5 key layout onto the names the Mistral 3 loaders
+/// read (issue #3239).
+///
+/// `mistralai/Mistral-Medium-3.5-128B` (and its siblings) nest the language
+/// tower one level deeper than earlier exports:
+///
+/// * `model.language_model.layers.*` → `model.layers.*`
+/// * `model.vision_tower.*` → `vision_tower.*`
+/// * `model.multi_modal_projector.*` → `multi_modal_projector.*`
+/// * `lm_head.weight` is unchanged
+///
+/// Applied only when the checkpoint uses that layout, detected by the presence
+/// of a `model.language_model.` key, so the `language_model.`-prefixed exports
+/// that `strip_language_model_prefix` handles keep their keys exactly as they
+/// were. A no-op on every checkpoint that lacks the deeper prefix.
+pub(super) fn remap_transformers_five_prefixes(weights: &mut WeightMap) {
+    const NESTED: &str = "model.language_model.";
+    if !weights.keys().any(|key| key.starts_with(NESTED)) {
+        return;
+    }
+    let renames: Vec<(String, String)> = weights
+        .keys()
+        .filter_map(|key| {
+            let renamed = if let Some(rest) = key.strip_prefix(NESTED) {
+                format!("model.{rest}")
+            } else if let Some(rest) = key.strip_prefix("model.vision_tower.") {
+                format!("vision_tower.{rest}")
+            } else {
+                let rest = key.strip_prefix("model.multi_modal_projector.")?;
+                format!("multi_modal_projector.{rest}")
+            };
+            Some((key.clone(), renamed))
+        })
+        .collect();
+    for (old, new) in renames {
+        if let Some(value) = weights.remove(&old) {
+            weights.insert(new, value);
+        }
+    }
+}
+
 /// Resolve the `[IMG] / [IMG_BREAK] / [IMG_END]` token ids for the Pixtral row
 /// layout. Token strings come from `processor_config.json`; the id mapping comes
 /// from `tokenizer_config.json`'s `added_tokens_decoder`. Falls back to the
@@ -191,11 +232,35 @@ pub(super) fn build_mistral_text_config(full_config: &Value, weights: &WeightMap
 }
 
 fn build_pixtral_family_context(model_path: &Path) -> Result<PixtralFamilyContext> {
-    let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
+    let (_config_str, mut full_config) = read_sanitized_vlm_config(model_path)?;
 
-    let mut weights = strip_language_model_prefix(load_vlm_weights_common(model_path, None)?);
+    // The transformers-5 spellings `mistralai/Mistral-Medium-3.5-128B` ships are
+    // not what either loader reads: every language tensor carries
+    // `model.language_model.`, the tower `model.vision_tower.` and the connector
+    // `model.multi_modal_projector.`, while `strip_language_model_prefix` only
+    // strips the bare `language_model.` and `sanitize_pixtral_weights` expects
+    // `vision_tower` at the top level (issue #3239). Remap before either runs,
+    // and only when the checkpoint actually uses that layout, so every existing
+    // `language_model.`-prefixed Mistral 3 export keeps its keys untouched.
+    let mut weights = load_vlm_weights_common(model_path, None)?;
+    remap_transformers_five_prefixes(&mut weights);
+    let mut weights = strip_language_model_prefix(weights);
+    // Per-tensor FP8 is rewritten before the vision sanitizer so it sees the
+    // same key names on both layouts. Only a declared checkpoint is touched: a
+    // block FP8 export (`weight_block_size` set) carries `.weight_scale_inv`
+    // too, and the rewrite would refuse its non-scalar scales.
+    if crate::models::per_tensor_fp8_declared(&full_config) {
+        crate::models::rewrite_per_tensor_fp8(&mut weights).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     vision::encoders::pixtral::sanitize_pixtral_weights(&mut weights);
     models::sanitize_tied_embeddings(&mut weights, &full_config);
+
+    // The `mxfp8` block this checkpoint needs is declared as
+    // `quantization_config`, which `inherit_quantization_if_missing` does not
+    // read. Insert it before the text args are parsed (an explicit
+    // `quantization` still wins).
+    crate::models::merge_per_tensor_fp8_quantization(&mut full_config)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // `text_config_value` is the Llama-shaped view of the backbone config. It
     // is only used below for scalar context fields (hidden_size, rms_norm_eps);

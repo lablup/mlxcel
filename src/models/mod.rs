@@ -109,6 +109,11 @@ pub mod fp8_ct;
 // `fp8_checkpoint` picks between the two FP8 layouts above for the Qwen3.5
 // loaders, so the config merge and the weight pre-pass are one call each.
 pub mod fp8_checkpoint;
+// `fp8_tensor` covers the per-tensor FP8 layout (E4M3 bytes plus one BF16
+// `.weight_scale_inv` scalar), which is rewrapped into native `mxfp8` without
+// re-encoding a weight byte. Kept separate from `fp8_block` because that path
+// dequantizes a block-scaled tensor and this one must not.
+pub mod fp8_tensor;
 pub mod gated_delta;
 // `ssd_scan` is the float32-hardened chunked Mamba2 SSD scan shared by the
 // hybrid families, so its working set is bounded by a chunk, not the prefill
@@ -582,6 +587,10 @@ pub use fp8_checkpoint::{
 pub use fp8_ct::{
     Fp8CtQuantization, Fp8CtScaleLayout, compressed_tensors_fp8_quantization,
     has_compressed_tensors_fp8_weights, requantize_compressed_tensors_fp8_weights,
+};
+pub use fp8_tensor::{
+    is_per_tensor_fp8_sidecar, merge_per_tensor_fp8_quantization,
+    merge_per_tensor_fp8_quantization_into, per_tensor_fp8_declared, rewrite_per_tensor_fp8,
 };
 /// E4M3 decoder shared with the image-generation FP8 loaders.
 ///
