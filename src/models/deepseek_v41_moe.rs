@@ -30,8 +30,8 @@
 //! * **Limited SwiGLU** in the routed and shared experts, and the routed sum
 //!   computed in float32.
 //!
-//! The shared `limited_swiglu` and `LimitedSwitchGlu` from the V4 module are
-//! reused unchanged; only the router and the shared MLP are V4.1-specific.
+//! Native projection inputs take the FP8 activation round trip used in training.
+//! Routed scores multiply the FP32 activation before the down projection.
 
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
@@ -39,10 +39,11 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::deepseek_v4::moe::{LimitedSwitchGlu, limited_swiglu};
 use crate::models::switch_layers::{
-    SwitchLinear, moe_weighted_sum, validate_expert_quantization_params,
+    SwitchLinear, prepare_gather_indices, validate_expert_quantization_params,
     validate_expert_quantization_shapes,
 };
 
+use super::fakequant::linear_input_fp8;
 use super::{ModelArgs, ScoringFunc, get_weight_copy};
 
 fn scalar_f32(value: f32) -> UniquePtr<MlxArray> {
@@ -102,7 +103,7 @@ impl Router {
             None => None,
         };
         Ok(Self {
-            weight,
+            weight: mlxcel_core::astype(&weight, mlxcel_core::dtype::FLOAT32),
             bias,
             bias_vl,
             top_k: args.num_experts_per_tok as i32,
@@ -119,10 +120,8 @@ impl Router {
         image_mask: Option<&MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let weight_t = mlxcel_core::transpose(&self.weight);
-        let logits = mlxcel_core::astype(
-            &mlxcel_core::matmul(x, &weight_t),
-            mlxcel_core::dtype::FLOAT32,
-        );
+        let x = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+        let logits = mlxcel_core::matmul(&x, &weight_t);
         let logits = mlxcel_core::divide(&logits, &scalar_f32(self.gate_temp));
         let scores = score_logits(&logits, self.scoring);
         // Selection bias only: the routing weights come from the unbiased
@@ -184,9 +183,27 @@ impl SharedMlp {
     fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let gate = self.gate_proj.forward(x);
         let up = self.up_proj.forward(x);
-        self.down_proj
-            .forward(&limited_swiglu(&gate, &up, self.limit))
+        let h = expert_activation(&gate, &up, self.limit, None);
+        self.down_proj.forward(&h)
     }
+}
+
+// Route weights are part of the FP32 activation, before its dtype cast
+// and the FP8 rounding on the way into each expert's down projection.
+fn expert_activation(
+    gate: &MlxArray,
+    up: &MlxArray,
+    limit: f32,
+    weights: Option<&MlxArray>,
+) -> UniquePtr<MlxArray> {
+    let dtype = mlxcel_core::array_dtype(up);
+    let gate = mlxcel_core::astype(gate, mlxcel_core::dtype::FLOAT32);
+    let up = mlxcel_core::astype(up, mlxcel_core::dtype::FLOAT32);
+    let mut h = limited_swiglu(&gate, &up, limit);
+    if let Some(weights) = weights {
+        h = mlxcel_core::multiply(&h, &mlxcel_core::expand_dims_multi(weights, &[-2, -1]));
+    }
+    linear_input_fp8(&mlxcel_core::astype(&h, dtype))
 }
 
 pub(crate) struct V41Moe {
@@ -258,8 +275,28 @@ impl V41Moe {
         let dtype = mlxcel_core::array_dtype(x);
         let flat = mlxcel_core::reshape(x, &[-1, self.dim]);
         let (indices, weights) = self.router.forward(&flat, image_mask);
-        let routed = self.switch_mlp.forward(&flat, &indices);
-        let routed = moe_weighted_sum(&routed, &weights, mlxcel_core::dtype::FLOAT32);
+        let flat = linear_input_fp8(&flat);
+        let experts = &self.switch_mlp;
+        let inputs = mlxcel_core::expand_dims_multi(&flat, &[-3, -2]);
+        let gather = prepare_gather_indices(&inputs, &indices);
+        let gate =
+            experts
+                .gate_proj
+                .forward_indexed(&inputs, gather.lhs.as_deref(), &gather.rhs, false);
+        let up =
+            experts
+                .up_proj
+                .forward_indexed(&inputs, gather.lhs.as_deref(), &gather.rhs, false);
+        let activated = expert_activation(&gate, &up, experts.limit, Some(&weights));
+        let routed = experts
+            .down_proj
+            .forward_indexed(&activated, None, &gather.rhs, false);
+        let routed = mlxcel_core::squeeze_axis(&routed, -2);
+        let routed = mlxcel_core::sum_axis(
+            &mlxcel_core::astype(&routed, mlxcel_core::dtype::FLOAT32),
+            -2,
+            false,
+        );
         let shared = mlxcel_core::astype(&self.shared.forward(&flat), mlxcel_core::dtype::FLOAT32);
         let out = mlxcel_core::add(&routed, &shared);
         mlxcel_core::astype(&mlxcel_core::reshape(&out, &shape), dtype)

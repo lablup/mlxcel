@@ -1018,7 +1018,10 @@ impl KVCache {
     ///
     /// Used by: DiffusionGemma canvas (decoder-mode) attention (issue #217),
     /// which reads the committed encoder prefix as a read-only context for
-    /// every denoising step.
+    /// every denoising step; the LLaDA-2 MoE and Nemotron-Labs-Diffusion
+    /// block-denoising forwards, which read their frozen prefix the same way;
+    /// LFM2 (`src/models/lfm2.rs`, cache tiling); and the prompt-cache state
+    /// snapshot (`src/server/prompt_cache/state_snapshot.rs`).
     pub fn visible_state(&self) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
         if self.mode != KVCacheMode::Fp16 || self.paged_backing.is_some() {
             return None;
@@ -3655,7 +3658,10 @@ impl KVCache {
     /// logits tensor.
     ///
     /// Used by: Diffusion Gemma prefill (`src/models/diffusion_gemma/generate.rs`), LLaDA2 MoE
-    /// block decode (`src/models/llada2_moe/generate.rs`). DeepSeek V4's `eval_state` calls
+    /// block decode (`src/models/llada2_moe/generate.rs`), Nemotron-Labs-Diffusion prefill and
+    /// block commit (`src/models/nemotron_labs_diffusion/generate.rs`), and the LFM2 attention
+    /// layers of the LFM2 media prefix (`src/models/lfm2_media_prefix.rs`) and the D1 decision
+    /// model (`src/decision/d1.rs`). DeepSeek V4's `eval_state` calls
     /// (`src/models/deepseek_v4.rs`) act on `V4LayerCache` and `PoolingCache`, not `KVCache`.
     pub fn eval_state(&self) {
         for array in self.state_arrays() {

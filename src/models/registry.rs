@@ -51,6 +51,8 @@ pub enum OutputKind {
     Boxes,
     DenseMap,
     Mesh,
+    /// Standard 3D Gaussian Splatting points (IDOL's `gaussian.ply`).
+    GaussianSplats,
     Keypoints,
     Masks,
     Image,
@@ -124,6 +126,7 @@ const ALL_OUTPUT_KINDS: &[OutputKind] = &[
     OutputKind::Boxes,
     OutputKind::DenseMap,
     OutputKind::Mesh,
+    OutputKind::GaussianSplats,
     OutputKind::Keypoints,
     OutputKind::Masks,
     OutputKind::Image,
@@ -334,6 +337,25 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         runtimes: PREDICT,
         modalities_in: IMAGE,
         output: OutputKind::Mesh,
+        backends: BackendSupport {
+            metal: BackendStatus::Supported,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
+        id: "idol",
+        display_name: "IDOL",
+        category: "dense_prediction",
+        model_types: &["idol"],
+        aliases: EMPTY_KEYS,
+        runtimes: PREDICT,
+        modalities_in: IMAGE,
+        output: OutputKind::GaussianSplats,
         backends: BackendSupport {
             metal: BackendStatus::Supported,
             cuda: BackendStatus::Supported,
@@ -746,6 +768,7 @@ impl ModelType {
             ModelType::Gear => "gear",
             ModelType::DiffusionGemma => "diffusion_gemma",
             ModelType::Llada2Moe => "llada2_moe",
+            ModelType::NemotronLabsDiffusion => "nemotron_labs_diffusion",
             ModelType::Gemma3VLM => "gemma3_vlm",
             ModelType::Gemma4VLM => "gemma4_vlm",
             ModelType::Gemma4Unified => "gemma4_unified",
@@ -838,6 +861,7 @@ impl ModelType {
             ModelType::InternLM2 => "internlm2",
             ModelType::InternLM3 => "internlm3",
             ModelType::Baichuan => "baichuan",
+            ModelType::Glm => "glm",
             ModelType::Glm4 => "glm4",
             ModelType::Glm4Moe => "glm4_moe",
             ModelType::Glm4MoeLite => "glm4_moe_lite",
@@ -862,6 +886,7 @@ impl ModelType {
             ModelType::Apertus => "apertus",
             ModelType::SeedOss => "seed_oss",
             ModelType::Granite => "granite",
+            ModelType::GraniteMoe => "granitemoe",
             ModelType::BitNet => "bitnet",
             ModelType::ExaOne => "exaone",
             ModelType::ExaOne4 => "exaone4",
@@ -944,6 +969,7 @@ impl ModelType {
             ModelType::EmbeddingGemma2 => "embedding_gemma2",
             ModelType::Qwen3Embedding => "qwen3_embedding",
             ModelType::MistralContrastive => "mistral_contrastive",
+            ModelType::GraniteEmbeddingVision => "granite_embedding_vision",
             ModelType::Qwen3VLEmbedding => "qwen3_vl_embedding",
             ModelType::Lfm2Embedding => "lfm2_embedding",
             ModelType::Ministral3Embedding => "ministral3_embedding",
@@ -965,6 +991,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -990,6 +1017,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1062,6 +1090,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1073,7 +1102,9 @@ impl ModelType {
             ModelType::Whisper => "asr",
             ModelType::Kokoro => "tts",
             ModelType::NemotronVoiceChat => "speech_to_speech",
-            ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
+            ModelType::DiffusionGemma | ModelType::Llada2Moe | ModelType::NemotronLabsDiffusion => {
+                "diffusion"
+            }
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
             | ModelType::BailingMoeV3
@@ -1112,6 +1143,7 @@ impl ModelType {
             | ModelType::Mixtral
             | ModelType::Qwen2Moe
             | ModelType::OLMoE
+            | ModelType::GraniteMoe
             | ModelType::Dbrx
             | ModelType::DeepSeek
             | ModelType::DeepSeekV2
@@ -1251,6 +1283,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Gemma3n | ModelType::Gemma3nVLM => &["gemma3n", "gemma3n_text"],
         ModelType::DiffusionGemma => &["diffusion_gemma", "diffusion_gemma_text"],
         ModelType::Llada2Moe => &["llada2_moe"],
+        ModelType::NemotronLabsDiffusion => &["nemotron_labs_diffusion"],
         ModelType::Phi => &["phi", "phi-msft"],
         ModelType::Phixtral => &["phi", "phi-msft"],
         ModelType::Phi3 => &["phi3"],
@@ -1285,6 +1318,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::InternLM3 => &["internlm3"],
         ModelType::Baichuan => &["baichuan_m1"],
         ModelType::BitNet => &["bitnet"],
+        ModelType::Glm => &["glm"],
         ModelType::Glm4 => &["glm4"],
         ModelType::Glm4Moe => &["glm4_moe"],
         ModelType::Glm4MoeLite => &["glm4_moe_lite"],
@@ -1312,6 +1346,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Apertus => &["apertus"],
         ModelType::SeedOss => &["seed_oss"],
         ModelType::Granite => &["granite"],
+        ModelType::GraniteMoe => &["granitemoe"],
         ModelType::ExaOne => &["exaone"],
         ModelType::ExaOne4 => &["exaone4"],
         ModelType::ExaOneMoe => &["exaone_moe"],
@@ -1444,6 +1479,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::EmbeddingGemma2 => &["embedding_gemma2", "embedding_gemma2_text"],
         ModelType::Qwen3Embedding => &["qwen3"],
         ModelType::MistralContrastive => &["mistral_contrastive"],
+        ModelType::GraniteEmbeddingVision => &["modernvbertr2_granite_naflex_qformer"],
         ModelType::Qwen3VLEmbedding => &["qwen3_vl"],
         ModelType::Lfm2Embedding => &["lfm2"],
         ModelType::Ministral3Embedding => &["ministral3"],
@@ -1463,6 +1499,7 @@ fn modalities_for(model_type: ModelType) -> &'static [Modality] {
         ModelType::Lfm3Omni => TEXT_IMAGE_VIDEO_AUDIO,
         ModelType::EmbeddingGemma2
         | ModelType::MistralContrastive
+        | ModelType::GraniteEmbeddingVision
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding
         | ModelType::ColIdefics3

@@ -75,6 +75,11 @@ pub enum LoadedModel {
     /// DiffusionGemma it is a model-owned batch-1 block generator; the CLI and
     /// server route it to the shared diffusion worker loop.
     Llada2Moe(models::Llada2MoeModel),
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`). Decodes
+    /// autoregressively through its Ministral 3 decoder (the dispatch below
+    /// forwards to it); `mlxcel generate --generation-mode diffusion` runs
+    /// the model-owned block-diffusion loop instead.
+    NemotronLabsDiffusion(models::NemotronLabsDiffusionModel),
     // Vision-language models
     Gemma3VLM(vision::VisionLanguageModel),
     Gemma4VLM(vision::Gemma4VLModel),
@@ -189,6 +194,7 @@ pub enum LoadedModel {
     InternLM2(models::InternLM2Model),
     InternLM3(models::InternLM3Model),
     Baichuan(models::BaichuanModel),
+    Glm(models::GlmModel),
     Glm4(models::Glm4Model),
     Glm4Moe(models::Glm4MoeModel),
     Glm4MoeLite(models::Glm4MoeLiteModel),
@@ -216,6 +222,7 @@ pub enum LoadedModel {
     Apertus(models::ApertusModel),
     SeedOss(models::SeedOssModel),
     Granite(models::GraniteModel),
+    GraniteMoe(models::GraniteMoeModel),
     BitNet(models::BitNetModel),
     ExaOne(models::ExaOneModel),
     // Sliding window model uses wrapper
@@ -324,6 +331,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Gemma4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DiffusionGemma(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Llada2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::NemotronLabsDiffusion(inner) => LanguageModel::$method(inner.language_model(), $($arg),*),
             LoadedModel::Gemma3VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4Unified(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -416,6 +424,7 @@ macro_rules! delegate_language_model {
             LoadedModel::InternLM2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::InternLM3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Baichuan(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Glm(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4MoeLite(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -441,6 +450,7 @@ macro_rules! delegate_language_model {
             LoadedModel::IQuestLoopCoder(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::SeedOss(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Granite(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::GraniteMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BitNet(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne4(inner) => LanguageModel::$method(inner, $($arg),*),

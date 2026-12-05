@@ -519,6 +519,7 @@ const ENCODER_ONLY_MODEL_TYPES: &[&str] = &[
     "embedding_gemma2",
     "embedding_gemma2_text",
     "mistral_contrastive",
+    "modernvbertr2_granite_naflex_qformer",
 ];
 
 pub(crate) fn is_encoder_only_model_type(model_type: &str) -> bool {
@@ -645,6 +646,7 @@ pub(crate) fn embedding_variant_for_model_type(model_type: &str) -> Option<Model
         "embedding_gemma2" | "embedding_gemma2_text" => ModelType::EmbeddingGemma2,
         "qwen3" => ModelType::Qwen3Embedding,
         "mistral_contrastive" => ModelType::MistralContrastive,
+        "modernvbertr2_granite_naflex_qformer" => ModelType::GraniteEmbeddingVision,
         "qwen3_vl" => ModelType::Qwen3VLEmbedding,
         "lfm2" => ModelType::Lfm2Embedding,
         "ministral3" => ModelType::Ministral3Embedding,
@@ -919,6 +921,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         return Ok(ModelType::LongcatFlashSparse);
     }
 
+    // `speridlabs/idol` publishes no `model_type`; the dense registry names it
+    // from its network layout, so point at `mlxcel predict` here as well.
+    if crate::vision::dense::idol::is_idol_config(v) {
+        return Err(anyhow::anyhow!(
+            "dense prediction checkpoint (idol): use `mlxcel predict`"
+        ));
+    }
+
     let model_type_raw = v["model_type"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("model_type not found"))?;
@@ -1036,6 +1046,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // Generates by iterative block-wise unmasking rather than autoregressive
         // decode; served on the shared diffusion worker loop.
         "llada2_moe" => Ok(ModelType::Llada2Moe),
+        // Nemotron-Labs-Diffusion: a Ministral 3 encoder with an untied
+        // diffusion head. Autoregressive decode by default; block diffusion
+        // on request (`--generation-mode diffusion`).
+        "nemotron_labs_diffusion" => Ok(ModelType::NemotronLabsDiffusion),
         // DiffusionGemma (block-diffusion on the Gemma 4 MoE backbone). The
         // checkpoint always ships a vision tower, but phase 1 is text-only:
         // the loader skips the vision weights, so detection is by model_type
@@ -1119,6 +1133,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "internlm3" => Ok(ModelType::InternLM3),
         "baichuan_m1" => Ok(ModelType::Baichuan),
         "bitnet" => Ok(ModelType::BitNet),
+        "glm" => Ok(ModelType::Glm),
         "glm4" => Ok(ModelType::Glm4),
         "glm4_moe" => Ok(ModelType::Glm4Moe),
         "solar_open" => Ok(ModelType::SolarOpen),
@@ -1160,6 +1175,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "apertus" => Ok(ModelType::Apertus),
         "seed_oss" => Ok(ModelType::SeedOss),
         "granite" => Ok(ModelType::Granite),
+        "granitemoe" => Ok(ModelType::GraniteMoe),
         "exaone" => Ok(ModelType::ExaOne),
         "exaone4" => Ok(ModelType::ExaOne4),
         "exaone_moe" => Ok(ModelType::ExaOneMoe),

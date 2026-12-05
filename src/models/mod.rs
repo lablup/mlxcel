@@ -227,6 +227,7 @@ pub mod gemma3_embedding;
 pub mod gemma3n;
 pub mod gemma4;
 pub mod gemma4_mtp_target;
+pub mod glm;
 pub mod glm4;
 pub mod glm4_moe;
 pub mod glm4_moe_lite;
@@ -243,6 +244,8 @@ pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
 pub mod gptj;
 pub mod granite;
+pub mod granite_embedding_vision;
+pub mod granitemoe;
 pub mod granitemoehybrid;
 pub mod helium;
 pub mod hunyuan_moe;
@@ -317,6 +320,7 @@ pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
+pub mod nemotron_labs_diffusion;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
 pub mod nemotron_parse_v35;
@@ -462,6 +466,7 @@ pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
 pub use gemma3n::Gemma3nModel;
 pub use gemma4::{Gemma4Model, Gemma4SpeculativeSinks, Gemma4Wrapper};
+pub use glm::GlmModel;
 pub use glm_moe_dsa::GlmMoeDsaModel;
 pub use glm4::Glm4Model;
 pub use glm4_moe::Glm4MoeModel;
@@ -474,6 +479,7 @@ pub use gpt_oss::{GptOssModel, GptOssWrapper};
 pub use gpt2::Gpt2Model;
 pub use gptj::GptJModel;
 pub use granite::GraniteModel;
+pub use granitemoe::GraniteMoeModel;
 pub use granitemoehybrid::GraniteMoeHybridModel;
 pub use helium::HeliumModel;
 pub use hunyuan_moe::HunyuanMoeModel;
@@ -527,6 +533,7 @@ pub use nanbeige::NanbeigeModel;
 pub use nanochat::NanoChatModel;
 pub use nemotron::NemotronModel;
 pub use nemotron_h::NemotronHModel;
+pub use nemotron_labs_diffusion::NemotronLabsDiffusionModel;
 pub use nemotron_nas::NemotronNASModel;
 pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
@@ -765,6 +772,9 @@ pub enum ModelType {
     InternLM2,
     InternLM3,
     Baichuan,
+    /// GLM (`glm`, `GlmForCausalLM`): GLM-4-9B (`-hf`) and GLM-Edge, the
+    /// GLM-4 block without its two post-norms.
+    Glm,
     Glm4,
     Glm4Moe,
     Glm4MoeLite,
@@ -831,6 +841,8 @@ pub enum ModelType {
 
     // IBM Granite
     Granite,
+    // IBM GraniteMoE (Granite 3.x sparse MoE)
+    GraniteMoe,
 
     // BitNet (1.58-bit ternary)
     BitNet,
@@ -880,6 +892,9 @@ pub enum ModelType {
     Mistral3,
     Mistral4,
     Nemotron,
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`): autoregressive and
+    /// block-diffusion decoding on a Ministral 3 encoder.
+    NemotronLabsDiffusion,
 
     // SSM/Mamba models
     Mamba,
@@ -977,6 +992,7 @@ pub enum ModelType {
     EmbeddingGemma2,          // EmbeddingGemma 2 (embedding_gemma2 / embedding_gemma2_text)
     Qwen3Embedding,           // Qwen3-Embedding (qwen3 + 1_Pooling lasttoken)
     MistralContrastive,       // Mistral Multimodal Embed (mistral_contrastive)
+    GraniteEmbeddingVision,   // Granite Embedding Vision R2 (modernvbertr2_granite_naflex_qformer)
     Qwen3VLEmbedding,         // Qwen3-VL-Embedding (qwen3_vl)
     Lfm2Embedding,            // LFM2 bidirectional embedder (lfm2)
     Ministral3Embedding,      // Ministral3 bidirectional embedder (ministral3)
@@ -1022,6 +1038,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma4,
     ModelType::DiffusionGemma,
     ModelType::Llada2Moe,
+    ModelType::NemotronLabsDiffusion,
     ModelType::Gemma3VLM,
     ModelType::Gemma4VLM,
     ModelType::Gemma4Unified,
@@ -1119,6 +1136,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::InternLM2,
     ModelType::InternLM3,
     ModelType::Baichuan,
+    ModelType::Glm,
     ModelType::Glm4,
     ModelType::Glm4Moe,
     ModelType::Glm4MoeLite,
@@ -1146,6 +1164,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::SeedOss,
     // IBM Granite
     ModelType::Granite,
+    ModelType::GraniteMoe,
     // BitNet (1.58-bit ternary)
     ModelType::BitNet,
     // Korean models
@@ -1248,6 +1267,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::EmbeddingGemma2,
     ModelType::Qwen3Embedding,
     ModelType::MistralContrastive,
+    ModelType::GraniteEmbeddingVision,
     ModelType::Qwen3VLEmbedding,
     ModelType::Lfm2Embedding,
     ModelType::Ministral3Embedding,
@@ -1338,6 +1358,10 @@ impl ModelType {
                 "LLaDA-2 MoE (masked-diffusion LM, DeepSeek-V3-style MoE)",
                 "Diffusion",
             ),
+            ModelType::NemotronLabsDiffusion => (
+                "Nemotron-Labs-Diffusion (AR + block diffusion, Ministral 3 encoder)",
+                "Diffusion",
+            ),
             ModelType::RecurrentGemma => ("RecurrentGemma (Griffin: RGLRU + attention)", "Gemma"),
 
             // ----- Gemma VLM -----
@@ -1399,6 +1423,7 @@ impl ModelType {
             ModelType::InternLM3 => ("InternLM 3", "InternLM"),
 
             // ----- GLM -----
+            ModelType::Glm => ("GLM (GLM-4-9B, GLM-Edge)", "GLM"),
             ModelType::Glm4 => ("GLM 4", "GLM"),
             ModelType::Glm4Moe => ("GLM 4 MoE", "GLM"),
             ModelType::Glm4MoeLite => ("GLM 4 MoE Lite", "GLM"),
@@ -1435,6 +1460,7 @@ impl ModelType {
 
             // ----- IBM Granite -----
             ModelType::Granite => ("Granite (dense)", "Granite"),
+            ModelType::GraniteMoe => ("GraniteMoE (Granite 3.x sparse MoE)", "Granite"),
             ModelType::BitNet => ("BitNet b1.58 (ternary)", "BitNet"),
             ModelType::GraniteMoeHybrid => ("Granite 4 (Mamba2 + attention hybrid)", "Granite"),
 
@@ -1593,6 +1619,9 @@ impl ModelType {
             ),
             ModelType::Qwen3Embedding => ("Qwen3-Embedding (last-token)", "Embedding"),
             ModelType::MistralContrastive => ("Mistral Multimodal Embed (multimodal)", "Embedding"),
+            ModelType::GraniteEmbeddingVision => {
+                ("Granite Embedding Vision R2 (multimodal)", "Embedding")
+            }
             ModelType::Qwen3VLEmbedding => ("Qwen3-VL-Embedding (multimodal)", "Embedding"),
             ModelType::Lfm2Embedding => ("LFM2.5-Embedding (bidirectional LFM2)", "Embedding"),
             ModelType::Ministral3Embedding => {
@@ -1840,6 +1869,7 @@ mod metadata_tests {
             Gemma4,
             DiffusionGemma,
             Llada2Moe,
+            NemotronLabsDiffusion,
             Gemma3VLM,
             Gemma4VLM,
             Gemma4Unified,
@@ -1932,6 +1962,7 @@ mod metadata_tests {
             InternLM2,
             InternLM3,
             Baichuan,
+            Glm,
             Glm4,
             Glm4Moe,
             Glm4MoeLite,
@@ -1956,6 +1987,7 @@ mod metadata_tests {
             Apertus,
             SeedOss,
             Granite,
+            GraniteMoe,
             BitNet,
             ExaOne,
             ExaOne4,
@@ -2039,6 +2071,7 @@ mod metadata_tests {
             EmbeddingGemma2,
             Qwen3Embedding,
             MistralContrastive,
+            GraniteEmbeddingVision,
             Qwen3VLEmbedding,
             Lfm2Embedding,
             Ministral3Embedding,

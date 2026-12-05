@@ -982,6 +982,23 @@ async fn route_chat(
         );
     }
 
+    // A Qwen4 tiktoken vocabulary with no data-segment encoder (issue #3770)
+    // is refused by request preparation below; checked here too so the
+    // router never renders such a prompt at all.
+    // Keyed on the vocabulary family, like the K3 guard above, so it does
+    // not depend on a flag only the startup path sets.
+    if state
+        .tokenizer
+        .tiktoken()
+        .is_some_and(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)
+        && state.chat_template.qwen4_segments().is_none()
+    {
+        anyhow::bail!(
+            "Qwen4 chat: the loaded tokenizer cannot encode message text as data; the \
+             disaggregated router refuses rather than forwarding a flat prompt"
+        );
+    }
+
     // Render the chat template.
     let thinking_markers = state
         .tokenizer

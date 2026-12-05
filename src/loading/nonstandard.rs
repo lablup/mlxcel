@@ -60,6 +60,12 @@ pub(crate) fn try_load_nonstandard_model_from_dir(
             load_from_path(model_path, |path| models::Llada2MoeModel::load(path))
                 .map(LoadedModel::Llada2Moe)?,
         ),
+        ModelType::NemotronLabsDiffusion => Some(
+            load_from_path(model_path, |path| {
+                models::NemotronLabsDiffusionModel::load(path)
+            })
+            .map(LoadedModel::NemotronLabsDiffusion)?,
+        ),
         ModelType::Mamba => Some(
             super::load_pair_from_dir(path_str, |path| models::MambaModel::load(&path))
                 .map(LoadedModel::Mamba)?,

@@ -43,6 +43,9 @@ mod latent;
 #[path = "deepseek_v32_verify.rs"]
 mod verify;
 
+#[path = "deepseek_v32_share.rs"]
+mod share;
+
 // Hy4 is a DeepSeek-V3.2 derivative. It is a child module so it can reuse the
 // private MLA, indexer and MoE pieces below without widening their visibility
 // (issue #2354); nothing in this file's forward changes for it.
@@ -68,6 +71,10 @@ mod latent_tests;
 #[path = "deepseek_v32_verify_tests.rs"]
 mod verify_tests;
 
+#[cfg(test)]
+#[path = "deepseek_v32_share_tests.rs"]
+mod share_tests;
+
 use crate::distributed::pipeline::{LayerFilter, StageExecutionOutput};
 use crate::models::rope_utils::RopeScalingSpec;
 use crate::models::switch_layers::validate_expert_quantization_params;
@@ -81,6 +88,8 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use rope::DsaRope;
 use serde::Deserialize;
+pub use share::IndexerType;
+use share::{DsaHandoff, RowSelection, Selected};
 use std::path::Path;
 
 // Configuration.
@@ -187,6 +196,14 @@ pub struct ModelArgs {
 
     #[serde(default)]
     pub quantization: Option<Quantization>,
+
+    /// Per-layer DSA indexer ownership (GLM-5.2 IndexShare, #2964). Never read
+    /// from `config.json` here: `glm_moe_dsa` resolves and validates its
+    /// schedule and sets it through `to_dsv32_args`, so a DeepSeek-V3.2 or
+    /// Hy4 config keeps its behavior. Empty means every layer owns its
+    /// indexer.
+    #[serde(skip)]
+    pub indexer_types: Vec<IndexerType>,
 }
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
@@ -259,6 +276,19 @@ fn default_rope_theta() -> f32 {
 }
 
 impl ModelArgs {
+    /// Whether layer `layer` is a `shared` indexer layer, reusing the
+    /// selection of the nearest earlier `full` layer.
+    pub fn shares_indexer(&self, layer: usize) -> bool {
+        self.indexer_types.get(layer) == Some(&IndexerType::Shared)
+    }
+
+    /// Whether the schedule names any `shared` layer. Only then does the
+    /// loader require indexer weights on exactly the `full` layers; a config
+    /// without one keeps the absent-weights dense fallback.
+    pub fn declares_shared_indexers(&self) -> bool {
+        self.indexer_types.contains(&IndexerType::Shared)
+    }
+
     pub fn q_head_dim(&self) -> usize {
         self.qk_nope_head_dim + self.qk_rope_head_dim
     }
@@ -329,7 +359,11 @@ struct MLAAttention {
     // DSA lightning indexer. `None` when the checkpoint carries no indexer
     // weights or when forced dense via `MLXCEL_DSA_DENSE`; in that case the
     // forward pass is byte-identical to the pre-#509 full-attention path.
+    // Always `None` on a `shared` layer, which attends with its producer's
+    // selection instead ([`share`]).
     indexer: Option<Indexer>,
+    /// `indexer_types[layer] == "shared"` (GLM-5.2 IndexShare, #2964).
+    shares_indexer: bool,
 
     num_heads: i32,
     kv_lora_rank: i32,
@@ -347,11 +381,27 @@ struct MLAAttention {
 }
 
 impl MLAAttention {
+    /// One attention step of a model with no shared indexer layers.
+    #[cfg(test)]
     fn forward(
         &self,
         x: &MlxArray,
         mask: Option<&MlxArray>,
         cache: &mut KVCache,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_with_handoff(x, mask, cache, &mut DsaHandoff::default())
+    }
+
+    /// One attention step. `handoff` carries the DSA selection between the
+    /// layers of one forward ([`share`]): a `full` layer records the
+    /// selection it attended with, a `shared` layer attends with the one
+    /// recorded last.
+    fn forward_with_handoff(
+        &self,
+        x: &MlxArray,
+        mask: Option<&MlxArray>,
+        cache: &mut KVCache,
+        handoff: &mut DsaHandoff,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -427,7 +477,17 @@ impl MLAAttention {
         // window, with the indexer's top-k when it selects any.
         let index_query = indexer_new.as_ref().map(|(_, q, w)| (&**q, &**w));
         if l == 1 {
-            let output = self.single_query_attention(&q_nope, &q_pe, window, index_query, mask);
+            let kv_len = window.seq_len();
+            let selection = if self.shares_indexer {
+                RowSelection::Shared(handoff.consume_step(self.layer, kv_len))
+            } else {
+                RowSelection::Own
+            };
+            let (output, selected) =
+                self.single_query_attention(&q_nope, &q_pe, window, index_query, mask, selection);
+            if !self.shares_indexer {
+                handoff.produce_step(selected, kv_len);
+            }
             return self.project_attention_output(&output, b, l);
         }
 
@@ -435,7 +495,7 @@ impl MLAAttention {
         // the single query its decode step would run, over the keys that step
         // would see, with that step's own top-k selection.
         if b == 1 && mask.is_none() && mlxcel_core::row_invariant::in_verify_block() {
-            let output = self.verify_block_attention(&q_nope, &q_pe, &window, index_query);
+            let output = self.verify_block_attention(&q_nope, &q_pe, &window, index_query, handoff);
             return self.project_attention_output(&output, b, l);
         }
 
@@ -482,11 +542,19 @@ impl MLAAttention {
 
         // Top-k key selection. `None` at short context (kv_len <= index_topk),
         // in which case attention falls through to the dense path unchanged.
-        let topk_indices = match (&self.indexer, &indexer_new, &indexer_keys) {
+        // A `shared` layer takes its producer's selection, made over the same
+        // window with the same causal mask.
+        let kv_len = mlxcel_core::array_shape(&kv_latent)[2];
+        let own_topk = match (&self.indexer, &indexer_new, &indexer_keys) {
             (Some(idx), Some((_, idx_q, idx_w)), Some(idx_k)) => {
                 idx.top_indices(idx_q, idx_k, idx_w, effective_mask)
             }
             _ => None,
+        };
+        let topk_indices: Option<&MlxArray> = if self.shares_indexer {
+            handoff.consume_step(self.layer, kv_len)
+        } else {
+            own_topk.as_deref()
         };
         mlxcel_core::mla::stats::record(if absorbed {
             mlxcel_core::mla::MlaDecodePath::AbsorbedPrefill
@@ -505,9 +573,8 @@ impl MLAAttention {
             // boolean `sparse_mask & causal`; it is `[B, 1, L, S]`, shared by
             // every head. A causal step with no top-k selection needs no mask
             // array at all and runs MLX's causal mode.
-            let kv_len = mlxcel_core::array_shape(&kv_latent)[2];
             let sparse_storage;
-            let folded_mask = match (&topk_indices, mask) {
+            let folded_mask = match (topk_indices, mask) {
                 (Some(indices), _) => {
                     let m = effective_mask.expect("a multi-token step always has a mask");
                     sparse_storage = apply_sparse_prefill_mask(m, indices, kv_len);
@@ -545,6 +612,9 @@ impl MLAAttention {
             }
         };
 
+        if !self.shares_indexer {
+            handoff.produce_step(own_topk, kv_len);
+        }
         self.project_attention_output(&output, b, l)
     }
 
@@ -555,10 +625,25 @@ impl MLAAttention {
         row_linear(&self.o_proj, &output)
     }
 
+    /// One decode token per sequence. `handoff` carries the per-row DSA
+    /// selections between layers ([`share`]): a `full` layer records each
+    /// row's selection, a `shared` layer attends each row with its own.
+    /// [`Self::forward_batched_decode_with_handoff`] for a model with no
+    /// shared indexer layers.
+    #[cfg(test)]
     fn forward_batched_decode(
         &self,
         x: &MlxArray,
         caches: &mut [&mut KVCache],
+    ) -> UniquePtr<MlxArray> {
+        self.forward_batched_decode_with_handoff(x, caches, &mut DsaHandoff::default())
+    }
+
+    fn forward_batched_decode_with_handoff(
+        &self,
+        x: &MlxArray,
+        caches: &mut [&mut KVCache],
+        handoff: &mut DsaHandoff,
     ) -> UniquePtr<MlxArray> {
         let batch = caches.len() as i32;
         let q_lora = self.q_a_proj.forward(x);
@@ -597,49 +682,43 @@ impl MLAAttention {
             mlxcel_core::copy(&latent)
         };
 
-        // Each row's window is `[kv_latent | indexer key]`. A dense window is
-        // sliced and gathered as before; a quantized one keeps the latent
-        // packed and gathers the packed rows (`latent.rs`, #3163).
+        // Each row's window is `[kv_latent | indexer key]` (the latent alone
+        // on a `shared` layer). A dense window is sliced and gathered as
+        // before; a quantized one keeps the latent packed and gathers the
+        // packed rows (`latent.rs`, #3163). A `full` layer records every row's
+        // selection for the `shared` layers after it; a `shared` layer reads
+        // its row's.
+        let produced: std::cell::RefCell<Vec<Selected>> =
+            std::cell::RefCell::new(Vec::with_capacity(caches.len()));
+        let consumed: &DsaHandoff = handoff;
         let selector = |row: usize, window: LatentWindow| -> LatentWindow {
-            let (cache_keys, cached_k_pe) = match window {
-                LatentWindow::Dense { ckv, kpe } => (ckv, kpe),
+            let kv_len = window.seq_len();
+            let selection = if self.shares_indexer {
+                RowSelection::Shared(consumed.consume_row(self.layer, row, kv_len))
+            } else {
+                RowSelection::Own
+            };
+            let (window, selected) = match window {
+                LatentWindow::Dense { ckv, kpe } => {
+                    self.select_dense_row(ckv, kpe, &index_queries, &index_weights, row, selection)
+                }
                 quantized => {
                     let index_query = self
                         .indexer
                         .as_ref()
                         .map(|_| (&*index_queries[row], &*index_weights[row]));
-                    return self.select_quantized_window(quantized, index_query, None).0;
+                    let (window, _, selected) =
+                        self.select_quantized_window(quantized, index_query, None, selection);
+                    (window, selected)
                 }
             };
-            let latent = slice_axis(&cache_keys, -1, 0, self.kv_lora_rank);
-            let Some(indexer) = &self.indexer else {
-                return LatentWindow::Dense {
-                    ckv: latent,
-                    kpe: cached_k_pe,
-                };
-            };
-            let index_keys = slice_axis(&cache_keys, -1, self.kv_lora_rank, -1);
-            match indexer.top_indices(&index_queries[row], &index_keys, &index_weights[row], None) {
-                Some(indices) => {
-                    latent::trace_topk(
-                        self.layer,
-                        || mlxcel_core::array_shape(&latent)[2],
-                        &indices,
-                    );
-                    let (ckv, kpe) = gather_topk_kv(
-                        &latent,
-                        &cached_k_pe,
-                        &indices,
-                        self.kv_lora_rank,
-                        self.qk_rope_head_dim,
-                    );
-                    LatentWindow::Dense { ckv, kpe }
-                }
-                None => LatentWindow::Dense {
-                    ckv: latent,
-                    kpe: cached_k_pe,
-                },
+            if !self.shares_indexer {
+                produced.borrow_mut().push(Selected {
+                    indices: selected,
+                    kv_len,
+                });
             }
+            window
         };
         let q_latent = self.embed_q.forward(&q_nope);
         let output = crate::models::mla_batched::mla_latent_decode_rows(
@@ -654,10 +733,70 @@ impl MLAAttention {
             self.scale,
             Some(&selector),
         );
+        if !self.shares_indexer {
+            handoff.produce_rows(produced.into_inner());
+        }
         let output = self.unembed_out.forward(&output);
         let output = mlxcel_core::transpose_axes(&output, &[0, 2, 1, 3]);
         let output = mlxcel_core::reshape(&output, &[batch, 1, self.num_heads * self.v_head_dim]);
         self.o_proj.forward(&output)
+    }
+
+    /// One batched-decode row's dense window narrowed to the latent, at its
+    /// selected rows when there is a selection: this layer's own top-k
+    /// (`RowSelection::Own`) or its producer's. Returns the window and the
+    /// layer's own selection (`None` on a `shared` layer).
+    fn select_dense_row(
+        &self,
+        cache_keys: UniquePtr<MlxArray>,
+        cached_k_pe: UniquePtr<MlxArray>,
+        index_queries: &[UniquePtr<MlxArray>],
+        index_weights: &[UniquePtr<MlxArray>],
+        row: usize,
+        selection: RowSelection<'_>,
+    ) -> (LatentWindow, Option<UniquePtr<MlxArray>>) {
+        let latent = slice_axis(&cache_keys, -1, 0, self.kv_lora_rank);
+        let own = match (selection, &self.indexer) {
+            (RowSelection::Own, Some(indexer)) => {
+                let index_keys = slice_axis(&cache_keys, -1, self.kv_lora_rank, -1);
+                let indices = indexer.top_indices(
+                    &index_queries[row],
+                    &index_keys,
+                    &index_weights[row],
+                    None,
+                );
+                if let Some(indices) = &indices {
+                    latent::trace_topk(
+                        self.layer,
+                        || mlxcel_core::array_shape(&latent)[2],
+                        indices,
+                    );
+                }
+                indices
+            }
+            _ => None,
+        };
+        let indices = match selection {
+            RowSelection::Own => own.as_deref(),
+            RowSelection::Shared(indices) => indices,
+        };
+        let window = match indices {
+            Some(indices) => {
+                let (ckv, kpe) = gather_topk_kv(
+                    &latent,
+                    &cached_k_pe,
+                    indices,
+                    self.kv_lora_rank,
+                    self.qk_rope_head_dim,
+                );
+                LatentWindow::Dense { ckv, kpe }
+            }
+            None => LatentWindow::Dense {
+                ckv: latent,
+                kpe: cached_k_pe,
+            },
+        };
+        (window, own)
     }
 }
 
@@ -956,14 +1095,18 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
+    /// `handoff` carries the DSA selection between layers ([`share`]).
     fn forward(
         &self,
         x: &MlxArray,
         mask: Option<&MlxArray>,
         cache: &mut KVCache,
+        handoff: &mut DsaHandoff,
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
-        let r = self.self_attn.forward(&normed, mask, cache);
+        let r = self
+            .self_attn
+            .forward_with_handoff(&normed, mask, cache, handoff);
         let h = mlxcel_core::add(x, &r);
 
         let normed = self.post_attention_layernorm.forward(&h);
@@ -975,9 +1118,12 @@ impl DecoderLayer {
         &self,
         x: &MlxArray,
         caches: &mut [&mut KVCache],
+        handoff: &mut DsaHandoff,
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
-        let attn = self.self_attn.forward_batched_decode(&normed, caches);
+        let attn = self
+            .self_attn
+            .forward_batched_decode_with_handoff(&normed, caches, handoff);
         let h = mlxcel_core::add(x, &attn);
         let normed = self.post_attention_layernorm.forward(&h);
         let mlp = self.mlp.forward(&normed);
@@ -1023,8 +1169,11 @@ impl DeepSeekV32Model {
         let _row_invariant =
             super::mla_batched::row_invariant_scope(&mlxcel_core::array_shape(&h), mask.is_some());
 
+        // The DSA selection a `full` layer hands to the `shared` layers after
+        // it; it never outlives this forward.
+        let mut handoff = DsaHandoff::default();
         for (i, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
-            h = layer.forward(&h, mask.as_deref(), cache);
+            h = layer.forward(&h, mask.as_deref(), cache, &mut handoff);
             // Recorded only under the block-versus-chain diagnostic (#3421).
             super::speculative_exactness_diag::capture(i, "dsa", "layer output", &h);
         }
@@ -1055,12 +1204,15 @@ impl DeepSeekV32Model {
             self.layers.len(),
         );
         let mut h = self.embed_tokens.forward(input_ids);
+        // Per-row DSA selections, handed from each `full` layer to the
+        // `shared` layers after it within this step.
+        let mut handoff = DsaHandoff::default();
         for layer_idx in 0..self.layers.len() {
             let mut caches: Vec<&mut KVCache> = batch_caches
                 .iter_mut()
                 .map(|row| &mut row[layer_idx])
                 .collect();
-            h = self.layers[layer_idx].forward_batched_decode(&h, &mut caches);
+            h = self.layers[layer_idx].forward_batched_decode(&h, &mut caches, &mut handoff);
         }
         let h = self.norm.forward(&h);
         match &self.lm_head {
@@ -1130,7 +1282,7 @@ impl DeepSeekV32Model {
                                 }
                                 if !expert_arrays.is_empty() {
                                     let stacked = stack_arrays(&expert_arrays, 0);
-                                    let new_key = format!("{}.mlp.experts.{}.{}", prefix, m, k);
+                                    let new_key = format!("{}.mlp.switch_mlp.{}.{}", prefix, m, k);
                                     weights.insert(new_key, stacked);
                                     for e in 0..n_routed {
                                         let key =
@@ -1353,6 +1505,38 @@ fn load_mla_attention_with_rope(
         scale *= ms * ms;
     }
 
+    // Indexer ownership (GLM-5.2 IndexShare, #2964). Under a schedule that
+    // names `shared` layers the checkpoint must carry indexer weights on
+    // exactly the `full` layers: a missing producer indexer would otherwise
+    // turn the producer and every consumer after it dense, and stray weights
+    // on a consumer mean the schedule does not describe the checkpoint.
+    // Without such a schedule an absent indexer stays the dense fallback.
+    let layer = layer_index_from_prefix(prefix);
+    let shares_indexer = usize::try_from(layer).is_ok_and(|l| args.shares_indexer(l));
+    if args.declares_shared_indexers() {
+        let wk_key = format!("{prefix}.indexer.wk.weight");
+        match (shares_indexer, weights.contains_key(&wk_key)) {
+            (true, true) => {
+                return Err(format!(
+                    "{prefix}: indexer_types[{layer}] is `shared`, but the checkpoint ships \
+                     indexer weights (`{wk_key}`) for this layer"
+                ));
+            }
+            (false, false) => {
+                return Err(format!(
+                    "{prefix}: indexer_types[{layer}] is `full`, but the checkpoint ships no \
+                     indexer weights (`{wk_key}`) for this layer"
+                ));
+            }
+            _ => {}
+        }
+    }
+    let indexer = if shares_indexer {
+        None
+    } else {
+        Indexer::load_with_rope(weights, args, prefix, rope)?
+    };
+
     // Load embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
     let embed_q =
         MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
@@ -1398,7 +1582,8 @@ fn load_mla_attention_with_rope(
             group_size,
             bits,
         )?,
-        indexer: Indexer::load_with_rope(weights, args, prefix, rope)?,
+        indexer,
+        shares_indexer,
         num_heads: args.num_attention_heads as i32,
         kv_lora_rank: args.kv_lora_rank as i32,
         qk_nope_head_dim: args.qk_nope_head_dim as i32,
@@ -1407,7 +1592,7 @@ fn load_mla_attention_with_rope(
         q_head_dim,
         scale,
         rope: rope.duplicate(),
-        layer: layer_index_from_prefix(prefix),
+        layer,
     })
 }
 
@@ -1684,6 +1869,19 @@ impl DeepSeekV32StageModel {
             None
         };
 
+        // A `shared` DSA layer attends with the selection of the nearest
+        // earlier `full` layer, which a stage that starts on it never runs.
+        let start = filter.layer_range.start;
+        if args.shares_indexer(start) {
+            let producer = (0..start).rev().find(|&l| !args.shares_indexer(l));
+            return Err(format!(
+                "stage {stage_index} starts at layer {start}, a `shared` DSA indexer layer \
+                 (indexer_types[{start}]); its producer {} runs on an earlier stage and its \
+                 top-k selection is not passed between stages. Split the stages at a `full` \
+                 indexer layer",
+                producer.map_or_else(|| "(none)".to_string(), |l| format!("layer {l}"))
+            ));
+        }
         let rope = DsaRope::from_args(args)?;
         let mut layers = Vec::with_capacity(filter.num_layers());
         for layer_idx in filter.layer_range.clone() {
@@ -1771,8 +1969,11 @@ impl DeepSeekV32StageModel {
             ));
         }
 
+        // A stage never starts on a `shared` layer (`from_filtered_weights`),
+        // so every consumer here has its producer on this stage.
+        let mut handoff = DsaHandoff::default();
         for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-            hidden = layer.forward(&hidden, None, cache);
+            hidden = layer.forward(&hidden, None, cache, &mut handoff);
         }
 
         // Norm and head act per position, so slicing first yields the row the

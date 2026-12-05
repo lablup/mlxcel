@@ -52,12 +52,15 @@
 //! exact-prefix snapshot store, and restores it into a fresh sequence. Reuse
 //! is exact-prefix only and is declined for image and video requests.
 //!
-//! Out of scope: FP8 checkpoints, the fused QSA Metal kernel, batched
-//! prefill, MTP windows with `B > 1` or with image and video requests,
-//! DFlash.
+//! Out of scope: the fused QSA Metal kernel, batched prefill, and MTP
+//! windows with `B > 1` or with image and video requests.
 
 #[path = "qwen4_exp_config.rs"]
 pub mod config;
+#[path = "qwen4_exp_dflash.rs"]
+pub mod dflash;
+#[path = "qwen4_exp_fp8.rs"]
+pub mod fp8;
 #[path = "qwen4_exp_gated_delta.rs"]
 mod gated_delta;
 #[path = "qwen4_exp_hyper.rs"]
@@ -786,7 +789,7 @@ impl Qwen4ExpModel {
 
     /// `[3, B, L]` text positions continuing from `offset`.
     ///
-    /// Used by: [`Self::forward_hidden_streams`], the `qwen4_exp_mtp` drafter.
+    /// Used by: [`Self::forward_hidden_streams_tapped`], the `qwen4_exp_mtp` drafter.
     pub(crate) fn text_positions(batch: i32, seq_len: i32, offset: i32) -> UniquePtr<MlxArray> {
         let positions = mlxcel_core::arange_i32(offset, offset + seq_len, 1);
         let positions = mlxcel_core::reshape(&positions, &[1, 1, seq_len]);
@@ -817,7 +820,35 @@ impl Qwen4ExpModel {
         input_embeddings: Option<&MlxArray>,
         caches: &mut [C],
         position_ids: Option<UniquePtr<MlxArray>>,
+        capture: Option<&mut Vec<LayerCapture>>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_hidden_streams_tapped(
+            input_ids,
+            input_embeddings,
+            caches,
+            position_ids,
+            capture,
+            None,
+        )
+    }
+
+    /// [`Self::forward_hidden_streams`] that also collects, after every layer
+    /// `taps` names, that layer's output collapsed by the final mixer
+    /// (`[B, L, hidden]`, upstream `Qwen4ExpModel.__call__`'s
+    /// `capture_layer_ids` hidden). The collapse is a side branch: the
+    /// streams the next layer reads are untouched.
+    ///
+    /// Used by: [`Self::forward_hidden_streams`] (MTP, prompt lookup, classic
+    /// decode), the DFlash target (`Qwen4ExpModel::dflash_prefill`,
+    /// `Qwen4ExpModel::dflash_verify`).
+    pub(crate) fn forward_hidden_streams_tapped<C: Qwen4ExpLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [C],
+        position_ids: Option<UniquePtr<MlxArray>>,
         mut capture: Option<&mut Vec<LayerCapture>>,
+        mut taps: Option<&mut dflash::LayerTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
         let embeddings = match input_embeddings {
             Some(embeddings) => mlxcel_core::copy(embeddings),
@@ -838,7 +869,7 @@ impl Qwen4ExpModel {
             .any(|layer| layer.ple.is_some())
             .then(|| Self::host_tokens(input_ids));
 
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
             hidden = cache.with_qwen4_cache(|typed_cache| {
                 layer.forward_captured(
                     hidden,
@@ -848,6 +879,9 @@ impl Qwen4ExpModel {
                     capture.as_deref_mut(),
                 )
             });
+            if let Some(taps) = taps.as_deref_mut() {
+                taps.record(self, layer_idx, &hidden);
+            }
             if seq_len == 1 {
                 // Match mlx-vlm's decode scheduling: submit each layer while
                 // the CPU builds the next one instead of queuing the whole graph.
@@ -1321,7 +1355,9 @@ impl Qwen4ExpModel {
     /// the `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate.
+    /// `run_offline_mtp` gate, and the server DFlash target
+    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`), whose
+    /// verify block is this forward plus side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         if !mlxcel_core::metal_is_available() {
             return false;

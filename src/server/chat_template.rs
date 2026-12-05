@@ -254,8 +254,8 @@ pub struct ChatTemplateProcessor {
     /// path that constructs a processor without a corresponding tokenizer
     /// (template-string overrides, `Default`, tests).
     default_enable_thinking: bool,
-    /// The OCR checkpoint primes document transcription with a closed think block.
-    minicpm_ocr: bool,
+    /// The model uses the closed thinking block for ordinary chat or transcription.
+    prefer_direct_answers: bool,
     /// Text appended to a *generation* render whose output stops at a bare
     /// role opener the checkpoint's own processor completes in Python.
     ///
@@ -318,6 +318,12 @@ pub struct ChatTemplateProcessor {
     /// instead of the disaggregated router. `prepare_chat_request_with_cache`
     /// refuses the request instead of reaching that fallback when this is set.
     kimi_k3_family_unrenderable: bool,
+    /// The model is a Qwen4 one (or loaded a Qwen4 tiktoken vocabulary) but
+    /// no [`Self::qwen4_segments`] encoder could be attached (issue #3770).
+    /// The flat path would recognize control-token spellings in message
+    /// text, so request preparation refuses instead, as for
+    /// [`Self::kimi_k3_family_unrenderable`].
+    qwen4_segments_unavailable: bool,
     /// The native DeepSeek-V4 prompt encoder (#3205), the Rust port of the
     /// checkpoint family's official `encoding_dsv4.py`.
     ///
@@ -554,12 +560,30 @@ impl ChatTemplateProcessor {
             template
         };
 
+        // Converted V4.1 packs without a template use direct chat by default.
+        // Explicit thinking requests still select the full upstream reasoning prompt.
+        let prefer_direct_answers = family == Some(crate::models::ModelType::MiniCPMOcrVLM)
+            || (template.is_none()
+                && matches!(
+                    family,
+                    Some(
+                        crate::models::ModelType::DeepSeekV41
+                            | crate::models::ModelType::DeepSeekV41VLM
+                    )
+                ));
+
         // A conversion can legitimately lose the template. Fall back to a
         // built-in only after every declared source has come up empty, so this
         // can never shadow what a checkpoint actually ships.
+        // The bundled Qwen4 template (issue #3770) is keyed on the raw
+        // `model_type` and the tiktoken-only layout, not on `family`: the
+        // `qwen4_exp` checkpoints share that `ModelType` and render a
+        // different template.
         let template = match template {
             Some(template) => template,
-            None => match builtin_chat_template(family) {
+            None => match builtin_chat_template(family)
+                .or_else(|| super::qwen4_bundled_template::bundled_qwen4_template(model_path))
+            {
                 Some(builtin) => builtin.to_string(),
                 None => return Ok(None),
             },
@@ -588,7 +612,7 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: family == Some(crate::models::ModelType::MiniCPMOcrVLM),
+            prefer_direct_answers,
             generation_prompt_suffix: family.and_then(generation_prompt_suffix_for),
             numbered_image_tags: None,
             deepseek_vl2: None,
@@ -596,6 +620,7 @@ impl ChatTemplateProcessor {
             kimi_k3: None,
             qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: family == Some(crate::models::ModelType::Lfm3Omni),
@@ -626,7 +651,7 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: false,
+            prefer_direct_answers: false,
             generation_prompt_suffix: None,
             numbered_image_tags: None,
             deepseek_vl2: None,
@@ -634,6 +659,7 @@ impl ChatTemplateProcessor {
             kimi_k3: None,
             qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: false,
@@ -767,6 +793,18 @@ impl ChatTemplateProcessor {
         &self,
     ) -> Option<&Arc<super::qwen4_chat_segments::Qwen4SegmentEncoder>> {
         self.qwen4_segments.as_ref()
+    }
+
+    /// Record that the model needs the Qwen4 data-segment encoder but none
+    /// could be attached (issue #3770).
+    pub(crate) fn mark_qwen4_segments_unavailable(&mut self) {
+        self.qwen4_segments_unavailable = true;
+    }
+
+    /// Whether request preparation must refuse because the Qwen4
+    /// data-segment encoder is required but missing.
+    pub(crate) fn qwen4_segments_unavailable(&self) -> bool {
+        self.qwen4_segments_unavailable
     }
 
     /// The native Kimi K3 renderer, when one is attached.
@@ -1018,7 +1056,7 @@ impl ChatTemplateProcessor {
     /// Used by: `commands::generate` and `server::startup` before flipping the
     /// `enable_thinking` default for a thinking-marker tokenizer.
     pub fn wants_thinking_default_off(&self) -> bool {
-        self.minicpm_ocr || self.is_gemma4_thinking_channel_template()
+        self.prefer_direct_answers || self.is_gemma4_thinking_channel_template()
     }
 
     /// Detect a chat template that gates its `<think>` block on a bare
@@ -2576,6 +2614,9 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// every request at the task-marker parse.
 fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
     match family? {
+        crate::models::ModelType::DeepSeekV41 | crate::models::ModelType::DeepSeekV41VLM => {
+            Some(include_str!("deepseek_v41_chat_template.jinja"))
+        }
         crate::models::ModelType::JinaVLM => Some(JINA_VLM_CHAT_TEMPLATE),
         crate::models::ModelType::Florence2VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         // Same text-verbatim contract: the rendered text is the task prompt
@@ -2740,6 +2781,35 @@ mod tests {
                 "family {family}"
             );
         }
+    }
+
+    #[test]
+    fn deepseek_v41_missing_template_renders_the_trained_chat_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"deepseek_v41_text"}"#,
+        )
+        .unwrap();
+        let processor = ChatTemplateProcessor::from_model_path(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(processor.wants_thinking_default_off());
+        let messages = serde_json::json!([{"role":"user", "content":"Hello"}]);
+        let mut kwargs = ChatTemplateKwargs::new();
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert_eq!(
+            prompt,
+            "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+        );
+        kwargs.set("enable_thinking", true.into());
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert!(prompt.contains("Reasoning Effort: 75"));
+        assert!(prompt.ends_with("<｜User｜>Hello<｜Assistant｜><think>"));
     }
 
     #[test]

@@ -345,6 +345,14 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_EMBED_LORA_PROMPT",
         "MLXCEL_TEST_EMBED_LORA_TOLERANCE",
     )),
+    ("test-only: checkpoint directory, mlx-whisper reference files and "
+     "openai/whisper tokenizer.json of the Whisper real-checkpoint parity "
+     "tests in models/whisper/real_tests.rs", (
+        "MLXCEL_TEST_WHISPER_DIR",
+        "MLXCEL_TEST_WHISPER_HF_TOKENIZER",
+        "MLXCEL_TEST_WHISPER_REFERENCE",
+        "MLXCEL_TEST_WHISPER_TOKENIZER_REFERENCE",
+    )),
     ("test-only: input of the Qwen3-VL vision stage-dump test in "
      "qwen3_vl_stage_dump_tests.rs", (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_DIR",
@@ -423,12 +431,18 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_SAM3D_OBJECTS_INPUT_DIR",
         "MLXCEL_SAM3D_OBJECTS_MODEL",
     )),
+    ("test-only: output directory for the logits and block traces the "
+     "opt-in Nemotron-Labs-Diffusion real-model test in "
+     "models/nemotron_labs_diffusion/tests.rs writes", (
+        "MLXCEL_NLD_DUMP_DIR",
+    )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
         "MLXCEL_BUDGET_TEST_MODEL",
         "MLXCEL_FLOOR_MODEL",
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
+        "MLXCEL_NLD_MODEL",
         "MLXCEL_QWEN3_MODEL",
         "MLXCEL_DECODE_GRAPHS_MODEL",
         "MLXCEL_DECODE_GRAPHS_FP8",

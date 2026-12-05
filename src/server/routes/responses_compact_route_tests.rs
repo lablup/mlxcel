@@ -380,6 +380,25 @@ async fn a_summary_that_is_not_shorter_fails_with_context_length_exceeded() {
 }
 
 #[tokio::test]
+async fn a_summary_cut_at_max_output_tokens_is_refused_without_a_retry() {
+    // Only automatic compaction retries; this route keeps the client's budget.
+    let h = harness(ServerConfig::default());
+    h.handle.token("cut");
+    h.handle.finish_length();
+    let mut request = compact_body(history());
+    request["max_output_tokens"] = json!(64);
+    let (status, body) = h.post("/v1/responses/compact", &request, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["type"], "server_error", "{body}");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("max_output_tokens (64)") && message.contains("raise max_output_tokens"),
+        "{message}"
+    );
+    assert_eq!(h.prompts.try_iter().count(), 1, "one summary generation");
+}
+
+#[tokio::test]
 async fn history_over_one_window_fails_without_generating() {
     let h = harness(ServerConfig {
         context_size: 256,

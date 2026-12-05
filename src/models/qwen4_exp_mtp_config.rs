@@ -68,6 +68,10 @@ pub struct Qwen4ExpMtpConfig {
     /// The target text config resolved with the head's layer layout: one QSA
     /// layer at index 0, no PLE.
     pub layer: ResolvedQwen4ExpConfig,
+    /// Block extent of the vendor block FP8 the config declares (issue
+    /// #3768): the head's `.weight_scale_inv` experts are requantized to
+    /// `mxfp8` before stacking. `None` for every other checkpoint.
+    pub fp8_block: Option<usize>,
 }
 
 impl Qwen4ExpMtpConfig {
@@ -113,6 +117,7 @@ impl Qwen4ExpMtpConfig {
                  (a multi-layer head needs one cache and one rollback capture per layer)"
             ));
         }
+        refuse_unsupported_head_wiring(&text)?;
         let block_size = match object.get("block_size") {
             None | Some(Value::Null) => depth + 1,
             Some(value) => value
@@ -129,6 +134,14 @@ impl Qwen4ExpMtpConfig {
             && let Some(quantization) = object.get("quantization")
         {
             text.insert("quantization".to_string(), quantization.clone());
+        }
+        // A vendor block-FP8 head loads its requantized experts as mxfp8 and
+        // everything else dense, as the target does.
+        let fp8 = super::qwen4_exp::fp8::detect(full)?;
+        if let Some(detected) = fp8
+            && !text.contains_key("quantization")
+        {
+            text.insert("quantization".to_string(), detected.effective_config());
         }
         text.insert("num_hidden_layers".to_string(), json!(1));
         text.insert("layer_types".to_string(), json!([QWEN_SPARSE_ATTENTION]));
@@ -151,6 +164,7 @@ impl Qwen4ExpMtpConfig {
             block_size,
             tie_word_embeddings,
             layer,
+            fp8_block: fp8.map(|detected| detected.block_rows),
         })
     }
 
@@ -202,6 +216,9 @@ impl Qwen4ExpMtpConfig {
         if let Some(tie) = object.get("tie_word_embeddings") {
             drafter.insert("tie_word_embeddings".to_string(), tie.clone());
         }
+        if let Some(fp8) = object.get("quantization_config") {
+            drafter.insert("quantization_config".to_string(), fp8.clone());
+        }
         drafter.insert("text_config".to_string(), Value::Object(text));
         Self::from_json(&Value::Object(drafter))
     }
@@ -247,6 +264,40 @@ fn read_config(path: &std::path::Path) -> Result<Value, DrafterError> {
     })
 }
 
+/// Refuse the two `mtp` wiring switches this port does not implement, so a
+/// checkpoint that sets them is a named config error instead of a head fed
+/// the wrong embedding table or the wrong hidden state (issue #3769).
+///
+/// `mtp_use_dedicated_embeddings: true` would give the head an embedding
+/// table of its own; the drafter always embeds through the target's table
+/// (bound at `bind()`). A non-null `mtp.mtp_use_hidden_state_from_layer`
+/// would feed the head an intermediate layer's streams; the target hands it
+/// the last layer's pre-mixer streams. Both released `qwen4_moe` checkpoints
+/// set `false` and `null`, and a config that omits either key is accepted.
+fn refuse_unsupported_head_wiring(text: &Map<String, Value>) -> Result<(), String> {
+    match text.get("mtp_use_dedicated_embeddings") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(other) => {
+            return Err(format!(
+                "Qwen4ExpMtpConfig.text_config.mtp_use_dedicated_embeddings = {other} is not \
+                 supported: this drafter embeds its input tokens through the target's embedding \
+                 table"
+            ));
+        }
+    }
+    let layer = text
+        .get("mtp")
+        .and_then(Value::as_object)
+        .and_then(|mtp| mtp.get("mtp_use_hidden_state_from_layer"));
+    match layer {
+        None | Some(Value::Null) => Ok(()),
+        Some(other) => Err(format!(
+            "Qwen4ExpMtpConfig.text_config.mtp.mtp_use_hidden_state_from_layer = {other} is not \
+             supported: this drafter consumes the target's last-layer pre-mixer residual streams"
+        )),
+    }
+}
+
 /// The head's view of a target `quantization` block: the top-level default
 /// scalars (`group_size`, `bits`, `mode`) plus the `mtp.*` module entries
 /// under their stripped names. Every other module entry belongs to the
@@ -267,3 +318,7 @@ fn head_quantization(quantization: &Value) -> Result<Value, String> {
     }
     Ok(Value::Object(head))
 }
+
+#[cfg(test)]
+#[path = "qwen4_moe_mtp_config_tests.rs"]
+mod qwen4_moe_tests;

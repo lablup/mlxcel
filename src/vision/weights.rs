@@ -253,9 +253,10 @@ pub(crate) fn resolve_param_quantization(
 /// Used by: OXR; Gemma4 and Gemma4-Unified; Step3p7; Llama4; Molmo, Molmo2 and
 /// MolmoPoint; Jina-VLM; InternVL; DeepSeek-VL2 and DeepSeek-OCR; Moondream;
 /// MoonViT3D; Nemotron-H Nano Omni; Idefics2; Hunyuan-VL framing; Granite and
-/// Granite4 Vision; DINOv2; RF-DETR; SAM3, SAM3.1 and SAM3D Body; Inkling 2;
-/// the shared Molmo/Jina text embedding loader; the Parse 2.0/3.5 RADIO tower
-/// and neck; and the Parse 3.5 decoder layer norms.
+/// Granite4 Vision; the Granite Embedding Vision R2 connector; DINOv2; RF-DETR;
+/// SAM3, SAM3.1 and SAM3D Body; Inkling 2; the shared Molmo/Jina text
+/// embedding loader; the Parse 2.0/3.5 RADIO tower and neck; and the Parse 3.5
+/// decoder layer norms.
 pub(crate) fn load_dense_param(
     weights: &WeightMap,
     key: &str,

@@ -150,7 +150,7 @@ impl Qwen4ExpMtpDraftModel {
         let config = Qwen4ExpMtpConfig::from_dir(path)?;
         let mut weights = mlxcel_core::weights::load_weights_from_dir(path)
             .map_err(|reason| DrafterError::WeightLoad { reason })?;
-        Self::sanitize_weights(&mut weights, config.layer.raw.num_experts)
+        Self::sanitize_weights(&mut weights, config.layer.raw.num_experts, config.fp8_block)
             .map_err(|reason| DrafterError::WeightLoad { reason })?;
         Self::from_weights(&weights, config)
     }
@@ -176,7 +176,7 @@ impl Qwen4ExpMtpDraftModel {
         }
         let resident_bytes: usize = weights.values().map(|w| mlxcel_core::array_nbytes(w)).sum();
         let tensors = weights.len();
-        Self::sanitize_weights(&mut weights, config.layer.raw.num_experts)
+        Self::sanitize_weights(&mut weights, config.layer.raw.num_experts, config.fp8_block)
             .map_err(|reason| DrafterError::WeightLoad { reason })?;
         let model = Self::from_weights(&weights, config)?;
         tracing::info!(
@@ -197,7 +197,16 @@ impl Qwen4ExpMtpDraftModel {
     /// stacked the same way the target sanitize stacks them. The router
     /// `layers.0.mlp.gate.weight` is left exactly as stored (upstream keeps
     /// it unquantized).
-    pub fn sanitize_weights(weights: &mut WeightMap, num_experts: usize) -> Result<(), String> {
+    ///
+    /// `fp8_block` is [`Qwen4ExpMtpConfig::fp8_block`]: a vendor block-FP8
+    /// head's experts are requantized to `mxfp8` before they are stacked
+    /// (issue #3768), and a `.weight_scale_inv` or raw FP8 tensor left over
+    /// is a load error rather than a dense table of byte values.
+    pub fn sanitize_weights(
+        weights: &mut WeightMap,
+        num_experts: usize,
+        fp8_block: Option<usize>,
+    ) -> Result<(), String> {
         let keys: Vec<String> = weights.keys().cloned().collect();
         for key in keys {
             if !is_mtp_key(&key) {
@@ -209,7 +218,19 @@ impl Qwen4ExpMtpDraftModel {
             let value = weights.remove(&key).expect("key just enumerated");
             weights.insert(stripped, value);
         }
-        canonicalize_expert_block(weights, &format!("{LAYER_PREFIX}.mlp"), num_experts)
+        canonicalize_expert_block(
+            weights,
+            &format!("{LAYER_PREFIX}.mlp"),
+            num_experts,
+            fp8_block,
+        )?;
+        if let Some(block) = fp8_block {
+            *weights = crate::models::fp8_block::requantize_block_fp8_weights(
+                std::mem::take(weights),
+                block,
+            )?;
+        }
+        crate::models::qwen4_exp::fp8::reject_raw_fp8(weights, "qwen4_exp_mtp drafter")
     }
 
     /// Build from sanitized weights.
@@ -700,8 +721,12 @@ impl Drafter for Qwen4ExpMtpDraftModel {
     }
 
     fn sanitize(&mut self, weights: &mut WeightMap) -> Result<(), DrafterError> {
-        Self::sanitize_weights(weights, self.config.layer.raw.num_experts)
-            .map_err(|reason| DrafterError::WeightLoad { reason })
+        Self::sanitize_weights(
+            weights,
+            self.config.layer.raw.num_experts,
+            self.config.fp8_block,
+        )
+        .map_err(|reason| DrafterError::WeightLoad { reason })
     }
 
     fn kind(&self) -> DrafterKind {
@@ -712,3 +737,7 @@ impl Drafter for Qwen4ExpMtpDraftModel {
 #[cfg(test)]
 #[path = "qwen4_exp_mtp_drafter_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "qwen4_moe_mtp_checkpoint_tests.rs"]
+mod qwen4_moe_checkpoint_tests;

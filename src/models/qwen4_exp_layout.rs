@@ -175,6 +175,12 @@ pub enum Qwen4ExpLayoutError {
          whose scale is applied"
     )]
     WeightScaleWithExternalTable { key: String, scale: f32 },
+    #[error(
+        "Qwen4-Exp {key} = {scale} is not 1, but no floating-point tensor under the n-gram table \
+         can carry it (the rows are raw bytes or a block-float plane); refusing to load the \
+         table unscaled"
+    )]
+    WeightScaleNotApplied { key: String, scale: f32 },
 }
 
 fn text_prefix(key: &str) -> Option<TextPrefix> {
@@ -428,7 +434,12 @@ pub(crate) fn split_merged_block_inject(
 /// is only dropped.
 ///
 /// `external_table` is set when the rows come from `ple_storage` rather than
-/// these tensors; a non-unit scale cannot be applied there and is refused.
+/// these tensors; a non-unit scale cannot be applied there and is refused. A
+/// non-unit scale that no floating-point tensor under the table can absorb
+/// (raw FP8 bytes, an `mxfp8` plane with byte scales) is refused too.
+///
+/// Used by: [`super::sanitize::sanitize_weights_with`], after the FP8 pass
+/// ([`super::fp8::convert_ngram_tables`]) has consumed an E4M3 table's scale.
 pub(crate) fn apply_ngram_weight_scale(
     weights: &mut WeightMap,
     external_table: bool,
@@ -458,6 +469,7 @@ pub(crate) fn apply_ngram_weight_scale(
             return Err(Qwen4ExpLayoutError::WeightScaleWithExternalTable { key, scale: value });
         }
         let prefix = &key[..key.len() - "weight_scale".len()];
+        let mut applied = 0usize;
         for (name, tensor) in weights.iter_mut() {
             if !name.starts_with(prefix) {
                 continue;
@@ -469,6 +481,14 @@ pub(crate) fn apply_ngram_weight_scale(
             let scaled =
                 mlxcel_core::multiply(&mlxcel_core::astype(tensor, dtype::FLOAT32), &scale);
             *tensor = mlxcel_core::astype(&scaled, stored);
+            applied += 1;
+        }
+        // Raw FP8 bytes and block-float (`mxfp8`) planes have no float
+        // tensor to scale: skipping them would load the table unscaled
+        // (issue #3768). The FP8 pass consumes an E4M3 table's scale before
+        // this point, so anything left here has nowhere to go.
+        if applied == 0 {
+            return Err(Qwen4ExpLayoutError::WeightScaleNotApplied { key, scale: value });
         }
     }
     Ok(())

@@ -687,7 +687,9 @@ mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 ///   Skipped when `embed_q` already exists, which is the mlx-community
 ///   `-mlx-*bit` layout: the converter runs this sanitizer and then quantizes
 ///   through the model's `quant_predicate`, which keeps `embed_q` /
-///   `unembed_out` unquantized.
+///   `unembed_out` unquantized. The published
+///   `mlx-community/Ling-2.6-flash-mlx-4bit` (revision `bd458afd`) nevertheless
+///   ships both planes 4-bit quantized; `MultiLinear` loads either form.
 /// - Every `model.layers.N.*` with `N >= num_hidden_layers` is dropped. The
 ///   checkpoint appends its MTP layer after the decoder stack. The check names
 ///   the layer index exactly, so the shared expert at `mlp.shared_experts` and
@@ -1069,12 +1071,17 @@ pub fn validate_weights(weights: &WeightMap, args: &ModelArgs) -> Result<(), Str
             if weights.contains_key(&format!("{embed_q}.weight"))
                 || weights.contains_key(&format!("{unembed_out}.weight"))
             {
+                // `embed_q` maps the `qk_nope_head_dim` query slice into the
+                // latent, so it is `[H, kv_lora, nope]` (what `split_kv_b_proj`
+                // and mlx-lm's `MultiLinear(nope, kv_lora, H)` produce), while
+                // `unembed_out` maps the latent back out and is
+                // `[H, v, kv_lora]`.
                 validate_multi_linear(
                     weights,
                     &embed_q,
                     args.num_attention_heads,
-                    args.qk_nope_head_dim,
                     args.kv_lora_rank,
+                    args.qk_nope_head_dim,
                     group_size,
                     bits,
                 )?;

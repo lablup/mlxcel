@@ -981,16 +981,22 @@ pub fn peek_inkling2_dspark_configured_block_size(model_path: &Path) -> Option<u
     inkling2_dspark::peek_configured_block_size(model_path)
 }
 
-/// The default verify width of the Raon-1 mini DFlash2 drafter at
-/// `model_path` (issue #3436): [`raon_dflash2::DEFAULT_VERIFY_WIDTH`], the
-/// measured width, not the checkpoint's trained `block_size` (8), which
-/// verifies more rows than it accepts on an M3 Ultra. `None` for any other
+/// The default verify width of a DFlash2 drafter at `model_path`: for the
+/// Raon-1 mini one (issue #3436) [`raon_dflash2::DEFAULT_VERIFY_WIDTH`], for
+/// a mixed-hidden one (issue #3771)
+/// [`raon_dflash2::MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH`]. Both are measured
+/// widths, not the checkpoint's trained `block_size` (8), which verifies more
+/// rows than it accepts. A DFlash2 config that does not parse keeps the
+/// Raon width (the load reports why it fails); `None` for any other
 /// directory.
 ///
 /// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_raon_dflash2_default_block_size(model_path: &Path) -> Option<usize> {
-    raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(model_path)
-        .then_some(raon_dflash2::DEFAULT_VERIFY_WIDTH)
+    match raon_dflash2::RaonDFlash2Config::from_dir(model_path) {
+        Some(config) => Some(config.default_verify_width()),
+        None => raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(model_path)
+            .then_some(raon_dflash2::DEFAULT_VERIFY_WIDTH),
+    }
 }
 
 /// Read the default verify width of an LFM2 DSpark drafter at `model_path`
@@ -1099,8 +1105,10 @@ pub fn resolve_drafter_kind(
         if has_qwen4_exp_mtp_tensors(model_path)? {
             tracing::info!(
                 drafter = %model_path.display(),
+                model_type = model_type.as_deref().unwrap_or_default(),
                 resolved = %DrafterKind::Mtp,
-                "Auto-detected the qwen4_exp checkpoint's embedded MTP head from mtp.* tensors"
+                "Auto-detected the embedded MTP head of a qwen4_exp-family checkpoint from mtp.* \
+                 tensors"
             );
             return Ok(DrafterKind::Mtp);
         }
@@ -1785,6 +1793,16 @@ pub trait Drafter {
     /// four mHC streams of five Raon layers, so the target gate pairs it with
     /// a Raon-1 mini target only.
     fn is_raon_dflash2(&self) -> bool {
+        false
+    }
+
+    /// Whether this drafter is a DFlash2 drafter whose `fc` reads each tap
+    /// layer's output collapsed by the target's hyper-connection mixer, one
+    /// `hidden_size` row per layer (the SpecForge Qwen4-35B-A3B drafter,
+    /// issue #3771). Same role as [`Self::is_raon_dflash2`]: the target gate
+    /// pairs it with a `qwen4_exp` target only, and a Raon-1 mini target
+    /// never admits it.
+    fn is_mixed_hidden_dflash2(&self) -> bool {
         false
     }
 

@@ -136,6 +136,28 @@ inverse-depth, depth, focal-length and field-of-view values are outputs that
 mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
 committed for Video Depth Anything.
 
+IDOL (mlx-vlm, Sperid Labs idol-sdk, diffusers Wan)
+---------------------------------------------------
+
+The IDOL port in src/vision/dense/idol/ is translated from mlx-vlm's
+mlx_vlm/models/idol (Blaizzy/mlx-vlm#2644), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the Idol
+SDK (https://github.com/speridlabs/idol-sdk, commit 4702a7f0), Copyright Sperid
+Labs, licensed under the Apache License, Version 2.0. The denoiser follows
+diffusers' transformer_wan.py
+(https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_wan.py),
+Copyright 2025 The Wan Team and The HuggingFace Team, licensed under the
+Apache License, Version 2.0.
+
+No model weights are part of this repository. speridlabs/idol is licensed
+under the Apache License, Version 2.0. The image encoders it uses,
+facebook/dinov3-vith16plus-pretrain-lvd1689m (DINOv3 License) and the VAE of
+black-forest-labs/FLUX.2-dev (FLUX.2-dev Non-Commercial License), keep their
+own licenses and are not redistributed. The test fixture
+tests/fixtures/idol/reference.safetensors holds no weights, but its latent,
+camera and Gaussian values are outputs that mlx-vlm computed with
+speridlabs/idol from seeded random inputs.
+
 LFM3-Audio (mlx-vlm, LiquidAI)
 --------------------------------
 
@@ -484,6 +506,10 @@ instructions and the reasoning-effort paragraphs) are reproduced verbatim
 because they are part of the trained prompt; no weights are vendored. The MIT
 License requires that its copyright notice and permission notice be included
 in substantial portions of the Software:
+
+The same license covers src/server/deepseek_v41_chat_template.jinja, copied
+from chat_template.jinja at revision 314113f8a7dadb388215396ba5fbee2c610a04d6
+of https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash.
 
     MIT License
 
@@ -901,3 +927,30 @@ reference source file is copied or redistributed here. The checkpoint
 weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
 licensed separately under the LFM Open License v1.0; no model weights are
 part of this repository.
+
+Qwen/Qwen4-35B-A3B (tokenizer pattern, control block and chat template)
+-----------------------------------------------------------------------
+
+The Qwen4 pre-tokenization pattern and 276-slot control-token block in
+src/tokenizer/tiktoken_qwen4.rs are ported from tokenization_qwen4.py in
+Qwen/Qwen4-35B-A3B (https://huggingface.co/Qwen/Qwen4-35B-A3B), and
+tests/fixtures/qwen4_moe/chat_template.jinja, compiled into the binary by
+src/server/qwen4_bundled_template.rs, is that repository's
+tokenizer-compat/chat_template.jinja. Copyright 2026 Alibaba Cloud, licensed
+under the Apache License, Version 2.0 (per the repository's LICENSE). The
+repository ships no NOTICE file, so there is no notice text to carry
+forward under Section 4(d). No weights and no upstream Python source files
+are vendored.
+
+Granite Embedding Vision R2
+---------------------------
+
+The Granite Embedding Vision R2 embedder in
+src/models/granite_embedding_vision.rs, its window Q-Former connector in
+src/vision/connectors/granite_embedding_vision.rs and its image processor in
+src/vision/processors/granite_embedding_vision.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, commit ce13e795, MIT project license),
+mlx_vlm/models/granite_embedding_vision, which follows the checkpoint
+implementation IBM publishes under the Apache License, Version 2.0
+(https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2). No
+reference source file is copied or redistributed here.

@@ -184,6 +184,11 @@ fn build_family_model(
                 )?,
             ))
         }
+        ModelType::GraniteEmbeddingVision => Ok(Box::new(
+            crate::models::granite_embedding_vision::GraniteEmbeddingVisionModel::load(
+                model_dir, config,
+            )?,
+        )),
         ModelType::Qwen3VLEmbedding => Ok(Box::new(
             crate::models::qwen3_vl_embedding::Qwen3VLEmbeddingModel::load(model_dir, config)?,
         )),

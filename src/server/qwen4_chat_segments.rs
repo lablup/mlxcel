@@ -47,10 +47,35 @@
 //! encodings of the message text agree and the ordinary tokenize-the-string
 //! path runs untouched.
 //!
+//! Two tokenizer backends carry it: the `tokenizer.json` one (#3767) and
+//! the native Qwen4 tiktoken vocabulary (#3770). Both encode data as plain
+//! BPE and scaffold with control tokens recognized, so they agree.
+//!
+//! Historical tool calls (#3785): the template renders a prior assistant
+//! turn's tool-call names, argument names and argument values raw. A string
+//! argument value of an object `arguments` is message text and is marked as
+//! data like content. Every other tool-call field that spells a control token
+//! (the name, an argument name, a non-string value, or `arguments` that is
+//! not an object) is refused with [`ToolCallSpellsControlToken`]: there is
+//! no data span to put it in, and the flat encoding would turn it into
+//! protocol tokens.
+//!
+//! An assistant prefill (the trailing assistant message continued rather than
+//! answered) is part of the same path: its text is appended inside a data
+//! span after the generation prompt, so a control spelling in it stays text.
+//! A request that declares media and spells a control token is refused with
+//! [`MediaWithControlSpelling`] rather than encoded flat.
+//!
 //! Not reproduced: the reference also draws segment boundaries inside the
 //! template's own scaffolding (around each tool schema line, and around a
-//! historical tool call's body). Those stay tokenized as rendered.
+//! historical tool call's body). Here a tool call's string argument values
+//! are marked as data and any other control spelling in a tool call is
+//! refused, so only the boundaries differ from the reference. Tool
+//! schemas (`tools`) that spell a control token are not protected either:
+//! they come from the operator or the client's developer, not from message
+//! text, and are tokenized as rendered.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -105,14 +130,32 @@ impl DataMarkers {
 )]
 pub(crate) struct DataMarkersExhausted;
 
-/// `model_type` values whose prompts are tokenized by segment.
-const SEGMENTED_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
+/// A historical tool call spells a control token somewhere the template
+/// renders outside any data span (#3785). Refused rather than encoded flat.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Qwen4 chat: a tool call's {field} spells a control token; only string argument values can \
+     be kept as data, so the request is refused rather than tokenized as protocol tokens"
+)]
+pub(crate) struct ToolCallSpellsControlToken {
+    pub(crate) field: &'static str,
+}
+
+/// A request that declares media spells a control token in message text
+/// (#3785). The data-segment path does not encode media prompts, and the flat
+/// encoding would turn the spelling into protocol tokens, so it is refused.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Qwen4 chat: message text spells a control token in a request that also carries media; \
+     such a request cannot be encoded with that text kept as data, so it is refused"
+)]
+pub(crate) struct MediaWithControlSpelling;
 
 /// Whether the checkpoint in `model_dir` is one whose reference tokenizer
 /// encodes message text as data.
 pub(crate) fn model_uses_data_segments(model_dir: &std::path::Path) -> bool {
     crate::tokenizer::read_config_model_type(model_dir)
-        .is_some_and(|model_type| SEGMENTED_MODEL_TYPES.contains(&model_type.as_str()))
+        .is_some_and(|model_type| crate::tokenizer::is_qwen4_model_type(&model_type))
 }
 
 /// One piece of a rendered prompt.
@@ -126,8 +169,12 @@ pub(crate) struct Segment<'a> {
 /// Encodes a marked render the way the Qwen4 reference encodes its segments.
 pub(crate) struct Qwen4SegmentEncoder {
     tokenizer: Arc<MlxcelTokenizer>,
-    /// Every added-vocabulary spelling, longest first.
-    control_spellings: Vec<String>,
+    /// Every added-vocabulary spelling as bytes, for [`Self::spells_control_token`].
+    spelling_set: HashSet<Box<[u8]>>,
+    /// Which byte values begin some spelling (in practice only `<`).
+    spelling_first: [bool; 256],
+    /// The distinct byte lengths in `spelling_set`, ascending.
+    spelling_lens: Vec<usize>,
     /// The same tokenizer with its added vocabulary removed, built on first
     /// use: it is a second copy of a large vocabulary, and most requests
     /// never need it.
@@ -136,31 +183,81 @@ pub(crate) struct Qwen4SegmentEncoder {
 
 impl Qwen4SegmentEncoder {
     /// `None` when the tokenizer has no added vocabulary to protect message
-    /// text from, or is not a `tokenizer.json` tokenizer.
+    /// text from, or is neither a `tokenizer.json` tokenizer nor a Qwen4
+    /// tiktoken vocabulary.
+    ///
+    /// The tiktoken backend (issue #3770) protects every slot of the
+    /// 276-slot control block, `<|reserved_token_N|>` included: its flat
+    /// `encode` recognizes all of them, while `tokenizer.json` knows only the
+    /// 33 named ones. Data segments are encoded the same way on both
+    /// backends, as plain BPE, so the two produce the same ids.
     pub(crate) fn new(tokenizer: Arc<MlxcelTokenizer>) -> Option<Self> {
-        let hf = tokenizer.hf_tokenizer()?;
-        let mut control_spellings: Vec<String> = hf
-            .get_added_vocabulary()
-            .get_vocab()
-            .keys()
-            .filter(|spelling| !spelling.is_empty())
-            .cloned()
-            .collect();
+        let control_spellings: Vec<String> = if let Some(hf) = tokenizer.hf_tokenizer() {
+            hf.get_added_vocabulary()
+                .get_vocab()
+                .keys()
+                .filter(|spelling| !spelling.is_empty())
+                .cloned()
+                .collect()
+        } else {
+            tokenizer
+                .tiktoken()
+                .filter(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)?
+                .control_spellings()
+                .filter(|spelling| !spelling.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
         if control_spellings.is_empty() {
             return None;
         }
-        control_spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let spelling_set: HashSet<Box<[u8]>> = control_spellings
+            .iter()
+            .map(|spelling| spelling.as_bytes().into())
+            .collect();
+        let mut spelling_lens: Vec<usize> = spelling_set.iter().map(|s| s.len()).collect();
+        spelling_lens.sort_unstable();
+        spelling_lens.dedup();
+        let mut spelling_first = [false; 256];
+        for spelling in &spelling_set {
+            spelling_first[usize::from(spelling[0])] = true;
+        }
         Some(Self {
             tokenizer,
-            control_spellings,
+            spelling_set,
+            spelling_first,
+            spelling_lens,
             plain: OnceLock::new(),
         })
     }
 
+    /// Whether `text` contains any control spelling.
+    ///
+    /// One pass: only positions whose byte begins some spelling (`<`, for
+    /// every Qwen4 spelling) are candidates, and at each one the text is looked up at each
+    /// distinct spelling length (a handful) in a hash set. That replaces one
+    /// substring scan of the whole text per spelling (276 of them), which was
+    /// measurable on a multi-megabyte request body.
     pub(crate) fn spells_control_token(&self, text: &str) -> bool {
-        self.control_spellings
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(offset) = bytes[from..]
             .iter()
-            .any(|spelling| text.contains(spelling.as_str()))
+            .position(|&b| self.spelling_first[usize::from(b)])
+        {
+            let at = from + offset;
+            let rest = &bytes[at..];
+            for &len in &self.spelling_lens {
+                if len > rest.len() {
+                    break;
+                }
+                if self.spelling_set.contains(&rest[..len]) {
+                    return true;
+                }
+            }
+            from = at + 1;
+        }
+        false
     }
 
     /// Whether any message text in `messages` (the raw JSON list a template
@@ -181,15 +278,27 @@ impl Qwen4SegmentEncoder {
     /// spells a control token: the flat encoding is then already the
     /// reference's for message text. Returns [`DataMarkersExhausted`] when a
     /// control token is spelled but every candidate pair is taken.
+    #[cfg(test)]
     pub(crate) fn mark_messages(
         &self,
         messages: &mut Value,
         avoid: &[&str],
     ) -> Result<Option<DataMarkers>, DataMarkersExhausted> {
-        let groups = message_text_groups(messages);
-        if !groups.iter().any(|text| self.spells_control_token(text)) {
+        if !self.messages_spell_control_token(messages) {
             return Ok(None);
         }
+        self.mark_messages_unconditionally(messages, avoid)
+            .map(Some)
+    }
+
+    /// [`Self::mark_messages`] without the control-spelling check: the
+    /// caller has already decided the request needs the data boundary (for
+    /// example because only its prefill spells a control token).
+    pub(crate) fn mark_messages_unconditionally(
+        &self,
+        messages: &mut Value,
+        avoid: &[&str],
+    ) -> Result<DataMarkers, DataMarkersExhausted> {
         // Checked against the whole message list, not only the text that is
         // marked: the template also renders tool-call names and arguments,
         // and a sentinel there would unbalance the split.
@@ -208,7 +317,81 @@ impl Qwen4SegmentEncoder {
                 *text = format!("{}{text}{}", markers.open, markers.close);
             }
         });
-        Ok(Some(markers))
+        Ok(markers)
+    }
+
+    /// Refuse a message list whose tool calls spell a control token anywhere
+    /// the template renders outside a data span: a call's name, an argument
+    /// name, a non-string argument value, or `arguments` that is not an
+    /// object. String argument values are message text and are marked as
+    /// data instead ([`Self::mark_messages`]).
+    pub(crate) fn check_tool_call_scaffold(
+        &self,
+        messages: &Value,
+    ) -> Result<(), ToolCallSpellsControlToken> {
+        let Some(messages) = messages.as_array() else {
+            return Ok(());
+        };
+        let calls = messages
+            .iter()
+            .filter_map(|message| message.get("tool_calls")?.as_array())
+            .flatten();
+        for call in calls {
+            let (name, arguments) = tool_call_fields(call);
+            // Names are checked in the frame the template renders them in
+            // (`<function=NAME>`, `<parameter=KEY>`), so a name ending in
+            // `<|im_end|` that the closing `>` completes is caught too.
+            let name_spells = match name {
+                Some(Value::String(name)) => {
+                    self.spells_control_token(&format!("<function={name}>"))
+                }
+                Some(other) => self.value_spells_control_token(other),
+                None => false,
+            };
+            if name_spells {
+                return Err(ToolCallSpellsControlToken { field: "name" });
+            }
+            match arguments {
+                Some(Value::Object(arguments)) => {
+                    for (key, value) in arguments {
+                        if self.spells_control_token(&format!("<parameter={key}>")) {
+                            return Err(ToolCallSpellsControlToken {
+                                field: "argument name",
+                            });
+                        }
+                        if !value.is_string() && self.value_spells_control_token(value) {
+                            return Err(ToolCallSpellsControlToken {
+                                field: "non-string argument value",
+                            });
+                        }
+                    }
+                }
+                Some(other) if self.value_spells_control_token(other) => {
+                    return Err(ToolCallSpellsControlToken { field: "arguments" });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `value` spells a control token: its JSON form, and every
+    /// string inside it on its own, so neither an escaping difference in the
+    /// template's `tojson` nor a nested value hides a spelling.
+    fn value_spells_control_token(&self, value: &Value) -> bool {
+        if !value.is_string()
+            && serde_json::to_string(value).is_ok_and(|json| self.spells_control_token(&json))
+        {
+            return true;
+        }
+        match value {
+            Value::String(text) => self.spells_control_token(text),
+            Value::Array(items) => items.iter().any(|v| self.value_spells_control_token(v)),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.spells_control_token(k) || self.value_spells_control_token(v)),
+            _ => false,
+        }
     }
 
     /// [`Self::encode_with`] for a render marked with the default pair.
@@ -244,6 +427,11 @@ impl Qwen4SegmentEncoder {
 
     /// Ordinary text: no added-vocabulary token is ever produced.
     fn encode_data(&self, text: &str) -> Result<Vec<u32>> {
+        // A tiktoken vocabulary encodes plain BPE directly, which is the
+        // reference's `encode(text, disallowed_special=())`.
+        if let Some(tiktoken) = self.tokenizer.tiktoken() {
+            return tiktoken.encode_without_special_parsing(text);
+        }
         let plain = self
             .plain
             .get_or_init(|| {
@@ -323,6 +511,37 @@ fn visit_message_texts(messages: &mut Value, visit: &mut dyn FnMut(&mut String))
                 visit(text);
             }
         }
+        if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
+            for call in calls {
+                if let Some(Value::Object(arguments)) = tool_call_arguments_mut(call) {
+                    for value in arguments.values_mut() {
+                        if let Value::String(text) = value {
+                            visit(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A tool call's `(name, arguments)` as the template reads them: from
+/// `function` when it is an object, else from the call itself (the flat
+/// shape).
+fn tool_call_fields(call: &Value) -> (Option<&Value>, Option<&Value>) {
+    let holder = match call.get("function") {
+        Some(function @ Value::Object(_)) => function,
+        _ => call,
+    };
+    (holder.get("name"), holder.get("arguments"))
+}
+
+/// The `arguments` of a tool call, mutably; see [`tool_call_fields`].
+fn tool_call_arguments_mut(call: &mut Value) -> Option<&mut Value> {
+    if call.get("function").is_some_and(Value::is_object) {
+        call.get_mut("function")?.get_mut("arguments")
+    } else {
+        call.get_mut("arguments")
     }
 }
 
@@ -360,6 +579,23 @@ fn message_text_groups(messages: &Value) -> Vec<String> {
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = message.get(key).and_then(Value::as_str) {
                 groups.push(text.to_string());
+            }
+        }
+        // Each string argument value of a historical tool call renders as its
+        // own run between `<parameter=...>` lines.
+        for call in message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (_, Some(Value::Object(arguments))) = tool_call_fields(call) {
+                groups.extend(
+                    arguments
+                        .values()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
             }
         }
     }
@@ -477,26 +713,94 @@ pub(crate) fn render_and_encode(
 ///
 /// `Ok(None)` means the segment path does not apply to this request and the
 /// caller should render and tokenize as usual. A render error is returned as
-/// is, so a template refusal keeps its identity, and so is
-/// [`DataMarkersExhausted`], which the caller must not answer with the flat
-/// encoding.
+/// is, so a template refusal keeps its identity, and so are
+/// [`DataMarkersExhausted`] and [`ToolCallSpellsControlToken`], which the
+/// caller must not answer with the flat encoding.
+#[cfg(test)]
 pub(crate) fn render_and_encode_avoiding(
     encoder: &Qwen4SegmentEncoder,
     messages: &Value,
     avoid: &[&str],
     render: impl FnOnce(&Value) -> Result<String>,
 ) -> Result<Option<(String, Vec<i32>)>> {
-    let mut marked = messages.clone();
-    let Some(markers) = encoder.mark_messages(&mut marked, avoid)? else {
+    encoder.check_tool_call_scaffold(messages)?;
+    if !encoder.messages_spell_control_token(messages) {
         return Ok(None);
-    };
+    }
+    let encoded =
+        render_and_encode_continued(encoder, messages, avoid, None, render, |_, _, _| {
+            unreachable!("no continuation to append")
+        })?;
+    Ok(Some((encoded.prompt, encoded.ids)))
+}
+
+/// A prompt encoded by data segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentedPrompt {
+    /// The template render with the sentinels removed, before any
+    /// continuation.
+    pub(crate) prompt: String,
+    /// `prompt` followed by the continuation's scaffold and text; equal to
+    /// `prompt` when there is no continuation.
+    pub(crate) continued: String,
+    /// The ids of `continued`, final.
+    pub(crate) ids: Vec<i32>,
+}
+
+/// Render `messages` with message text marked as data, append an optional
+/// continuation (an assistant prefill) inside its own data span, and encode
+/// the whole by segment. The caller has already decided the path applies.
+///
+/// `append(prompt, marked_render, marked_continuation)` returns the marked
+/// render followed by the continuation: `prompt` is the render with the
+/// sentinels removed (to decide, for example, whether it primed an open
+/// thinking block), and `marked_continuation` is the continuation text already
+/// wrapped in the sentinels (empty for an empty continuation). Whatever the
+/// caller adds around it is scaffold and is encoded in the same segment as
+/// the end of the render, as the flat encoding would.
+pub(crate) fn render_and_encode_continued(
+    encoder: &Qwen4SegmentEncoder,
+    messages: &Value,
+    avoid: &[&str],
+    continuation: Option<&str>,
+    render: impl FnOnce(&Value) -> Result<String>,
+    append: impl FnOnce(&str, &str, &str) -> Result<String>,
+) -> Result<SegmentedPrompt> {
+    encoder.check_tool_call_scaffold(messages)?;
+    let mut marked = messages.clone();
+    let mut avoid_all = avoid.to_vec();
+    avoid_all.extend(continuation);
+    let markers = encoder.mark_messages_unconditionally(&mut marked, &avoid_all)?;
     let rendered = render(&marked)?;
-    encoder
-        .encode_with(&rendered, markers)
-        .context("Qwen4 chat: encoding the prompt by data segment failed")
-        .map(Some)
+    let prompt: String = split_segments_with(&rendered, markers)?
+        .iter()
+        .map(|segment| segment.text)
+        .collect();
+    let continued_marked = match continuation {
+        Some(text) => {
+            let wrapped = if text.is_empty() {
+                String::new()
+            } else {
+                format!("{}{text}{}", markers.open, markers.close)
+            };
+            append(&prompt, &rendered, &wrapped)?
+        }
+        None => rendered,
+    };
+    let (continued, ids) = encoder
+        .encode_with(&continued_marked, markers)
+        .context("Qwen4 chat: encoding the prompt by data segment failed")?;
+    Ok(SegmentedPrompt {
+        prompt,
+        continued,
+        ids,
+    })
 }
 
 #[cfg(test)]
 #[path = "qwen4_chat_segments_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "qwen4_chat_segments_prefill_tests.rs"]
+mod prefill_tests;
