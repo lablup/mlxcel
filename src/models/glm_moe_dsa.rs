@@ -48,6 +48,12 @@ pub struct ModelArgs {
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
 
+    /// Stop ids from `config.json`. GLM-5 and GLM-5.2 both declare
+    /// `[154820, 154827, 154829]` (vocab 154880); the GLM-4 ids this family
+    /// used to hardcode are ordinary tokens there.
+    #[serde(default)]
+    pub eos_token_id: Option<EosTokenIdField>,
+
     #[serde(default)]
     pub moe_intermediate_size: usize,
     #[serde(default)]
@@ -260,9 +266,35 @@ impl ModelArgs {
     }
 }
 
+/// `eos_token_id` as a single id or a list; serde fails the whole config when
+/// one field does not match its declared type.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EosTokenIdField {
+    Single(i32),
+    Multiple(Vec<i32>),
+}
+
+/// The GLM-4 stop ids reported before `eos_token_id` was read from the
+/// config; kept only for a config that declares none.
+const LEGACY_EOS_TOKEN_IDS: [i32; 3] = [151329, 151336, 151338];
+
+impl ModelArgs {
+    /// The stop ids this config declares, or the legacy GLM ids when it
+    /// declares none.
+    pub fn eos_token_ids(&self) -> Vec<i32> {
+        match &self.eos_token_id {
+            Some(EosTokenIdField::Single(id)) => vec![*id],
+            Some(EosTokenIdField::Multiple(ids)) if !ids.is_empty() => ids.clone(),
+            _ => LEGACY_EOS_TOKEN_IDS.to_vec(),
+        }
+    }
+}
+
 // GLM MoE DSA Model (wraps DeepSeekV32Model).
 pub struct GlmMoeDsaModel {
     inner: DeepSeekV32Model,
+    eos_token_ids: Vec<i32>,
 }
 
 impl GlmMoeDsaModel {
@@ -279,14 +311,24 @@ impl GlmMoeDsaModel {
         let weights = crate::models::load_text_weights(model_dir, None)?;
         let weights = DeepSeekV32Model::sanitize_weights_with_args(weights, &dsv32_args)?;
         let inner = DeepSeekV32Model::from_weights(&weights, &dsv32_args)?;
+        let eos_token_ids = args.eos_token_ids();
 
-        Ok((Self { inner }, args))
+        Ok((
+            Self {
+                inner,
+                eos_token_ids,
+            },
+            args,
+        ))
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
         let dsv32_args = args.to_dsv32_args()?;
         let inner = DeepSeekV32Model::from_weights(weights, &dsv32_args)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            eos_token_ids: args.eos_token_ids(),
+        })
     }
 }
 
@@ -346,7 +388,7 @@ impl LanguageModel for GlmMoeDsaModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![151329, 151336, 151338] // GLM EOS tokens
+        self.eos_token_ids.clone()
     }
 }
 
@@ -371,6 +413,7 @@ mod tests {
             num_hidden_layers: 4,
             num_attention_heads: 2,
             num_key_value_heads: 1,
+            eos_token_id: None,
             moe_intermediate_size: 64,
             n_shared_experts: Some(1),
             n_routed_experts: Some(8),

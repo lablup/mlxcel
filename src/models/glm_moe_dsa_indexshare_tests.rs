@@ -270,3 +270,17 @@ fn a_pipeline_stage_may_not_start_on_a_shared_layer() {
         );
     }
 }
+
+#[test]
+fn the_released_glm52_config_reports_its_own_stop_ids() {
+    let args: ModelArgs = serde_json::from_value(read_json("glm52_4bit_config.json"))
+        .expect("the released config parses");
+    assert_eq!(args.eos_token_ids(), vec![154820, 154827, 154829]);
+
+    let single = tiny_args(|cfg| cfg["eos_token_id"] = json!(7));
+    assert_eq!(single.eos_token_ids(), vec![7]);
+    let absent = tiny_args(|cfg| {
+        cfg.as_object_mut().unwrap().remove("eos_token_id");
+    });
+    assert_eq!(absent.eos_token_ids(), vec![151329, 151336, 151338]);
+}
