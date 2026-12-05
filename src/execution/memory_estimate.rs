@@ -3221,7 +3221,9 @@ mod tests {
         // Below the chunk, it is smaller (prefill = ctx).
         let at_256 = compute_activation_bytes(&dims, 256, 1, 2.0);
         assert!(at_256 < at_8k);
-        assert_eq!(at_256 * (activation_prefill_tokens() / 256), at_8k);
+        // Linear in the prefill span. Cross-multiplied, because the bound is
+        // not a multiple of 256 where the short tail merges (3071 on Metal).
+        assert_eq!(at_256 * activation_prefill_tokens(), at_8k * 256);
     }
 
     #[test]
