@@ -49,7 +49,7 @@ use crate::generate::{
     prefill_tile_alignment_enabled, resolve_kv_cache_layer_modes, ttft_profile_enabled,
 };
 use crate::generation_policy::{merged_eos_token_ids, seed_rng_if_needed};
-use crate::prefill_plan::{PrefillCaps, PrefillInput, PrefillPlan, prefill_chunk_len};
+use crate::prefill_plan::{PrefillCaps, PrefillChunk, PrefillInput, PrefillPlan};
 use crate::sampling::TokenBiasMap;
 use crate::sampling_row_step::LogitMask;
 use crate::streams::{install_thread_local_default_stream, shared_thread_local_generation_stream};
@@ -191,7 +191,7 @@ impl DirectRun {
 /// An [`Engine`] over one model, decoding one request at a time.
 pub struct DirectEngine<M: LanguageModel> {
     engine: Engine<M>,
-    prefill_chunk: usize,
+    prefill_chunk: PrefillChunk,
     kv_cache_mode: KVCacheMode,
     /// The request's effective token bias, applied to every sampling config
     /// handed to [`DirectEngine::generate`] unless that config carries its own
@@ -210,11 +210,14 @@ pub struct DirectEngine<M: LanguageModel> {
 
 impl<M: LanguageModel> DirectEngine<M> {
     /// Wrap `model`; `prefill_chunk` is the piece size of the prefill plan
-    /// (the server's `--prefill-chunk-size`, `0` for one forward).
-    pub fn new(model: M, prefill_chunk: usize) -> Self {
+    /// (the server's `--prefill-chunk-size`, `0` for one forward). A bare
+    /// size is a pinned shape that keeps the plain split; only
+    /// [`Self::with_default_chunk`] follows the process policy and its
+    /// short-tail merge (#3052).
+    pub fn new(model: M, prefill_chunk: impl Into<PrefillChunk>) -> Self {
         Self {
             engine: Engine::with_capacity(model, 1),
-            prefill_chunk,
+            prefill_chunk: prefill_chunk.into(),
             kv_cache_mode: KVCacheMode::Fp16,
             token_bias: TokenBiasMap::default(),
             generation_stream: shared_thread_local_generation_stream(),
@@ -224,9 +227,11 @@ impl<M: LanguageModel> DirectEngine<M> {
     }
 
     /// Wrap `model` with the one chunk policy (`MLXCEL_PREFILL_CHUNK`, else
-    /// [`crate::prefill_plan::DEFAULT_PREFILL_CHUNK`]).
+    /// [`crate::prefill_plan::DEFAULT_PREFILL_CHUNK`]), which on Metal folds a
+    /// short trailing piece into the piece before it
+    /// ([`PrefillChunk::process_default`]).
     pub fn with_default_chunk(model: M) -> Self {
-        Self::new(model, prefill_chunk_len())
+        Self::new(model, PrefillChunk::process_default())
     }
 
     /// The KV cache quantization mode of every sequence this client opens,

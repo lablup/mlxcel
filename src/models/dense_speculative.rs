@@ -245,7 +245,7 @@ pub(crate) fn prefill_planned<M: DenseSpeculativeBackbone>(
     prompt: &MlxArray,
     caches: &mut [KVCache],
     capture_layer_ids: &[usize],
-    chunk: usize,
+    chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     boundary: PrefillSplits,
 ) -> DenseVerifyOutput {
     let length = mlxcel_core::array_shape(prompt)[1].max(0) as usize;
@@ -493,7 +493,7 @@ pub trait DenseSpeculativeTarget:
         prompt: &MlxArray,
         caches: &mut [KVCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
     ) -> DenseVerifyOutput;
 }
 
@@ -521,7 +521,7 @@ macro_rules! impl_dense_speculative_target {
                 prompt: &MlxArray,
                 caches: &mut [KVCache],
                 capture_layer_ids: &[usize],
-                chunk: usize,
+                chunk: mlxcel_core::prefill_plan::PrefillChunk,
             ) -> DenseVerifyOutput {
                 prefill_planned(
                     self,

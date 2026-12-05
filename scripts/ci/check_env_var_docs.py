@@ -443,6 +443,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_NLD_F32_MODEL",
         "MLXCEL_NLD_F32_REFERENCE",
     )),
+    ("test-only: marks the child test process that run_pinned in "
+     "server/batch/scheduler_step_inputs_tests.rs starts under the pinned "
+     "paged-read plan; set by the test itself, never by an operator", (
+        "MLXCEL_STEP_INPUTS_PINNED_CHILD",
+    )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
         "MLXCEL_BUDGET_TEST_MODEL",

@@ -43,7 +43,11 @@
 //!    the last boundary (or at the adopted offset), when chunking applies: a
 //!    non-zero chunk, a model that supports a multi-call prefill, token input
 //!    rather than pre-merged embeddings, and more remaining tokens than one
-//!    chunk. Otherwise the remainder is one piece.
+//!    chunk. Otherwise the remainder is one piece. Under a [`PrefillChunk`]
+//!    that merges its short tail (the adaptive default on Metal, #3052), a
+//!    trailing piece under half a chunk is not cut off: it stays part of the
+//!    piece before it, so 4548 tokens are `2048 + 2500` and not
+//!    `2048 + 2048 + 452`. Snapshot segments (2) are never rebalanced.
 //! 4. A piece is padded to the Neural Accelerator tile when alignment is on,
 //!    the model supports padded prefill, and the input can be padded (tokens
 //!    always; embedding input only where the executor extends the embedding
@@ -52,7 +56,10 @@
 //! The direct engine uses [`prefill_chunk_len`]. The server uses
 //! [`PrefillChunkPolicy`]: the larger default while no other sequence is
 //! decoding and a smaller chunk while a decode batch is live. An explicit
-//! `--prefill-chunk-size` or `MLXCEL_PREFILL_CHUNK` pins both states.
+//! `--prefill-chunk-size` or `MLXCEL_PREFILL_CHUNK` pins both states, and a
+//! pinned size keeps the plain split. Every site takes its chunk as a
+//! [`PrefillChunk`], which carries the merge decision next to the size, so
+//! the speculative mirrors of the classic partition cannot diverge from it.
 
 use std::ops::Range;
 
@@ -104,6 +111,140 @@ impl PrefillChunkPolicy {
         } else {
             self.alone
         }
+    }
+
+    /// Whether this is the adaptive policy rather than an explicit size.
+    ///
+    /// [`Self::resolve`] gives an explicit `--prefill-chunk-size` or
+    /// `MLXCEL_PREFILL_CHUNK` the same value in both states, the default
+    /// value included, and the adaptive defaults differ.
+    #[must_use]
+    pub fn is_adaptive(&self) -> bool {
+        self.alone != self.contended
+    }
+
+    /// The planned chunk for the scheduler's current decode state on
+    /// `backend`: [`Self::chunk`] with the short-tail merge decided by
+    /// [`PrefillChunk::decide_on`]. An explicit size never merges.
+    #[must_use]
+    pub fn planned_chunk(
+        &self,
+        others_decoding: bool,
+        backend: crate::hardware::GpuBackendKind,
+    ) -> PrefillChunk {
+        PrefillChunk::decide_on(self.chunk(others_decoding), !self.is_adaptive(), backend)
+    }
+}
+
+/// The share of a chunk a trailing piece must fill to stay a piece of its
+/// own: a tail under `1 / TAIL_MERGE_MIN_DENOMINATOR` of the chunk folds into
+/// the piece before it, which caps a piece at one and a half chunks.
+const TAIL_MERGE_MIN_DENOMINATOR: usize = 2;
+
+/// The piece size of one prefill plan, together with the decision whether a
+/// short trailing piece folds into the piece before it (#3052).
+///
+/// Every site that partitions a prompt takes this instead of a bare token
+/// count, so the classic scheduler, the direct engine and the speculative
+/// mirrors that must rebuild classic decode's KV bit for bit (#2160, #2170,
+/// #2190) cannot disagree on the merge: the decision is made once, by
+/// [`PrefillChunk::decide_on`], and travels with the size.
+///
+/// A bare `usize` converts into a chunk that never merges, which is the
+/// partition of a pinned size and of every caller that predates the merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PrefillChunk {
+    len: usize,
+    merge_short_tail: bool,
+}
+
+impl PrefillChunk {
+    /// A chunk of `len` tokens whose plan keeps the plain split (`0` disables
+    /// chunking): an operator's size, a token-budget piece, a test's pin.
+    #[must_use]
+    pub const fn fixed(len: usize) -> Self {
+        Self {
+            len,
+            merge_short_tail: false,
+        }
+    }
+
+    /// The one rule for the short-tail merge.
+    ///
+    /// The merge exists for Metal attention: the 2048-row chunks of a prefill
+    /// fuse, but a call with few query rows falls back (under 1024 rows for
+    /// Gemma 4's head_dim 512 on both GPU generations), so the 452-token stub
+    /// of a 4548-token prompt pays the fallback on the way to the first token
+    /// (#3052 item 1). It is therefore on only when all of these hold:
+    ///
+    /// - the backend is Metal. On CUDA (GB10) the merged 2500-token piece
+    ///   measured 4.8 percent slower TTFT on Gemma 4 12B at 4548 tokens, and
+    ///   ROCm has no measurement, so both keep the plain split;
+    /// - the size is not `explicit`: `--prefill-chunk-size` and
+    ///   `MLXCEL_PREFILL_CHUNK` pin the operator's shape, also when the value
+    ///   equals the default;
+    /// - the size is [`DEFAULT_PREFILL_CHUNK`]. The decode-contended chunk
+    ///   bounds the stall of live streams and is never grown.
+    #[must_use]
+    pub fn decide_on(len: usize, explicit: bool, backend: crate::hardware::GpuBackendKind) -> Self {
+        Self {
+            len,
+            merge_short_tail: !explicit
+                && len == DEFAULT_PREFILL_CHUNK
+                && backend == crate::hardware::GpuBackendKind::Metal,
+        }
+    }
+
+    /// [`Self::decide_on`] for the backend this process runs on.
+    #[must_use]
+    pub fn decide(len: usize, explicit: bool) -> Self {
+        Self::decide_on(len, explicit, crate::hardware::gpu_backend_kind())
+    }
+
+    /// The chunk of a path that follows the process policy
+    /// ([`prefill_chunk_len`]): the direct engine, the offline speculative
+    /// drivers and the adapters' defaults. `MLXCEL_PREFILL_CHUNK` is the
+    /// explicit size here.
+    #[must_use]
+    pub fn process_default() -> Self {
+        Self::decide(prefill_chunk_len(), prefill_chunk_override().is_some())
+    }
+
+    /// Piece size in tokens; `0` disables chunking.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    /// Whether the size is `0`, which disables chunking.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether a trailing piece shorter than half a chunk folds into the
+    /// piece before it.
+    #[must_use]
+    pub const fn merges_short_tail(self) -> bool {
+        self.merge_short_tail
+    }
+
+    /// The longest piece a plan under this chunk forwards: the size itself,
+    /// or one token short of one and a half sizes when the tail merges. `0`
+    /// stays `0` (no chunking, so no bound).
+    #[must_use]
+    pub const fn max_piece_len(self) -> usize {
+        if self.merge_short_tail && self.len > 0 {
+            self.len + self.len.div_ceil(TAIL_MERGE_MIN_DENOMINATOR) - 1
+        } else {
+            self.len
+        }
+    }
+}
+
+impl From<usize> for PrefillChunk {
+    fn from(len: usize) -> Self {
+        Self::fixed(len)
     }
 }
 
@@ -399,7 +540,7 @@ impl PrefillPlan {
     /// Plan a cold prefill of `prompt_len` tokens with `chunk` (`0` disables
     /// chunking) under `caps`.
     #[must_use]
-    pub fn new(prompt_len: usize, chunk: usize, caps: PrefillCaps) -> Self {
+    pub fn new(prompt_len: usize, chunk: impl Into<PrefillChunk>, caps: PrefillCaps) -> Self {
         Self::with_prefix(prompt_len, 0, None, chunk, caps)
     }
 
@@ -411,13 +552,15 @@ impl PrefillPlan {
         prompt_len: usize,
         adopted: usize,
         splits: impl Into<PrefillSplits>,
-        chunk: usize,
+        chunk: impl Into<PrefillChunk>,
         caps: PrefillCaps,
     ) -> Self {
+        let planned = chunk.into();
+        let merge = planned.merges_short_tail();
         let (start, splits, can_pad, pad_mask) =
             plan_metadata(prompt_len, adopted, splits.into(), caps);
         let remaining = prompt_len - start;
-        let chunk = eligible_chunk(chunk, caps).filter(|chunk| remaining > *chunk);
+        let chunk = eligible_chunk(planned.len(), caps).filter(|chunk| remaining > *chunk);
         let mut pieces = Vec::new();
         let mut cursor = start;
         for &boundary in splits.as_slice() {
@@ -425,7 +568,7 @@ impl PrefillPlan {
             cursor = boundary;
         }
         let step = chunk.unwrap_or(remaining.max(1));
-        append_pieces(&mut pieces, cursor, prompt_len, step, can_pad);
+        append_pieces(&mut pieces, cursor, prompt_len, step, can_pad, merge);
 
         Self {
             prompt_len,
@@ -453,18 +596,20 @@ impl PrefillPlan {
         adopted: usize,
         splits: impl Into<PrefillSplits>,
         cursor: usize,
-        chunk: usize,
+        chunk: impl Into<PrefillChunk>,
         caps: PrefillCaps,
     ) -> Self {
+        let planned = chunk.into();
+        let merge = planned.merges_short_tail();
         let (adopted, splits, can_pad, pad_mask) =
             plan_metadata(prompt_len, adopted, splits.into(), caps);
         if cursor <= adopted {
-            return Self::with_prefix(prompt_len, adopted, splits, chunk, caps);
+            return Self::with_prefix(prompt_len, adopted, splits, planned, caps);
         }
 
         debug_assert!(cursor <= prompt_len);
         let cursor = cursor.min(prompt_len);
-        let chunk = eligible_chunk(chunk, caps);
+        let chunk = eligible_chunk(planned.len(), caps);
         let mut pieces = Vec::new();
         let mut at = cursor;
         for &boundary in splits.as_slice().iter().filter(|&&b| b > cursor) {
@@ -472,7 +617,7 @@ impl PrefillPlan {
             at = boundary;
         }
         let step = chunk.unwrap_or((prompt_len - at).max(1));
-        append_pieces(&mut pieces, at, prompt_len, step, can_pad);
+        append_pieces(&mut pieces, at, prompt_len, step, can_pad, merge);
         Self {
             prompt_len,
             adopted,
@@ -558,9 +703,12 @@ impl PrefillPlan {
         adopted: usize,
         splits: impl Into<PrefillSplits>,
         cursor: usize,
-        chunk: usize,
+        chunk: impl Into<PrefillChunk>,
         caps: PrefillCaps,
     ) -> Option<PrefillPiece> {
+        let planned = chunk.into();
+        let merge = planned.merges_short_tail();
+        let chunk = planned.len();
         let (adopted, splits, can_pad) = plan_geometry(prompt_len, adopted, splits.into(), caps);
         if cursor < adopted || cursor >= prompt_len {
             return None;
@@ -578,7 +726,7 @@ impl PrefillPlan {
         }
         let remaining = prompt_len - cursor;
         let step = chunk.unwrap_or(remaining.max(1));
-        piece_from_cursor(cursor, prompt_len, step, can_pad)
+        piece_from_cursor(cursor, prompt_len, step, can_pad, merge)
     }
 
     /// Whether `piece` is the last one.
@@ -703,16 +851,36 @@ fn append_segment_pieces(
     }
 }
 
+/// The piece of the trailing run that starts at `cursor`: `step` tokens, or
+/// everything left when less remains.
+///
+/// With `merge_short_tail`, a remainder that would split into one full step
+/// and a tail under half a step is one piece instead, so
+/// `[0..2048, 2048..4096, 4096..4548]` becomes `[0..2048, 2048..4548]`
+/// (#3052). The rule looks only at what is left after `cursor`, so a plan
+/// rebuilt at any of its own split points ([`PrefillPlan::resume_at`]) and the
+/// single-piece form ([`PrefillPlan::next_piece_at`]) reach the same piece.
+/// Only this trailing run merges: the segments before a snapshot boundary
+/// are cut by [`segment_piece`] and keep ending on the boundary.
 fn piece_from_cursor(
     cursor: usize,
     prompt_len: usize,
     step: usize,
     can_pad: bool,
+    merge_short_tail: bool,
 ) -> Option<PrefillPiece> {
     if cursor >= prompt_len {
         return None;
     }
-    let end = cursor.saturating_add(step).min(prompt_len);
+    let remaining = prompt_len - cursor;
+    let folds_tail = merge_short_tail
+        && remaining > step
+        && remaining - step < step.div_ceil(TAIL_MERGE_MIN_DENOMINATOR);
+    let end = if folds_tail {
+        prompt_len
+    } else {
+        cursor.saturating_add(step).min(prompt_len)
+    };
     let len = end - cursor;
     Some(PrefillPiece {
         range: cursor..end,
@@ -726,8 +894,9 @@ fn append_pieces(
     prompt_len: usize,
     step: usize,
     can_pad: bool,
+    merge_short_tail: bool,
 ) {
-    while let Some(piece) = piece_from_cursor(cursor, prompt_len, step, can_pad) {
+    while let Some(piece) = piece_from_cursor(cursor, prompt_len, step, can_pad, merge_short_tail) {
         cursor = piece.range.end;
         pieces.push(piece);
     }

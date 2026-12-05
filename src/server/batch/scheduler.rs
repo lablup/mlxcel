@@ -254,6 +254,8 @@ impl BatchScheduler {
         // Inkling) borrow the sequence's layer state from the pool for the
         // slice (issues #3254, #3324, #3327, #3328), so the model and the pool
         // are split.
+        // The classic idle-tick chunk the session's prefill mirrors (#3052).
+        let prefill_chunk = self.speculative_prefill_chunk();
         let (model, pool) = self.engine.parts_mut();
         let started = match model {
             LoadedModel::Gemma4(_)
@@ -278,7 +280,7 @@ impl BatchScheduler {
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone)
+                .with_prefill_chunk_size(prefill_chunk)
                 .with_prefill_boundary(prefill_boundary);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
@@ -303,7 +305,7 @@ impl BatchScheduler {
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone)
+                .with_prefill_chunk_size(prefill_chunk)
                 .with_prefill_boundary(prefill_boundary);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
@@ -328,7 +330,7 @@ impl BatchScheduler {
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone)
+                .with_prefill_chunk_size(prefill_chunk)
                 .with_prefill_boundary(prefill_boundary);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
@@ -403,7 +405,7 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
+                    .with_prefill_chunk_size(prefill_chunk);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -600,6 +602,8 @@ impl BatchScheduler {
             );
             return;
         }
+        // The classic idle-tick chunk the session's prefill mirrors (#3052).
+        let prefill_chunk = self.speculative_prefill_chunk();
         let (model, pool) = self.engine.parts_mut();
         let stepped = match model {
             LoadedModel::Gemma4(wrapper) => {
@@ -610,7 +614,7 @@ impl BatchScheduler {
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
+                .with_prefill_chunk_size(prefill_chunk);
                 crate::server::batch::speculative_slice::step_slice_session(
                     adapter,
                     &mut job,
@@ -626,7 +630,7 @@ impl BatchScheduler {
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
+                .with_prefill_chunk_size(prefill_chunk);
                 crate::server::batch::speculative_slice::step_slice_session(
                     adapter,
                     &mut job,
@@ -642,7 +646,7 @@ impl BatchScheduler {
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
+                .with_prefill_chunk_size(prefill_chunk);
                 crate::server::batch::speculative_slice::step_slice_session(
                     adapter,
                     &mut job,

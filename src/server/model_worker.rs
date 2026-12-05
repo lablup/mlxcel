@@ -1223,7 +1223,13 @@ fn run_startup_memory_plan(
     {
         return Ok(None);
     }
-    let chunk = sched_config.prefill_chunk_policy.alone.max(1);
+    // The longest piece an idle tick forwards: the chunk, or just under one
+    // and a half chunks where the policy folds a short tail (Metal, #3052).
+    let chunk = sched_config
+        .prefill_chunk_policy
+        .planned_chunk(false, mlxcel_core::hardware::gpu_backend_kind())
+        .max_piece_len()
+        .max(1);
     let profile_tokens = sched_config
         .max_batch_prefill_tokens
         .map_or(chunk, |cap| cap.clamp(1, chunk));

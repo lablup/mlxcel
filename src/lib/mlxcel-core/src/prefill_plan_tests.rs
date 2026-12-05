@@ -639,3 +639,300 @@ fn embedding_input_ignores_every_boundary() {
     assert_eq!(ranges(&plan), vec![0..400]);
     assert!(plan.splits().is_empty());
 }
+
+use crate::hardware::GpuBackendKind;
+
+/// The default chunk with the short-tail merge on, as the Metal default
+/// policy decides it.
+fn merging() -> PrefillChunk {
+    let chunk = PrefillChunk::decide_on(DEFAULT_PREFILL_CHUNK, false, GpuBackendKind::Metal);
+    assert!(chunk.merges_short_tail());
+    chunk
+}
+
+/// #3052 item 1: a stub tail folds into the piece before it, so 4548 tokens
+/// are 2048 + 2500 and not 2048 + 2048 + 452, whose tail falls back on Metal.
+#[test]
+fn a_short_tail_folds_into_the_previous_piece() {
+    let plan = PrefillPlan::new(4548, merging(), tokens(true));
+    assert_eq!(ranges(&plan), vec![0..2048, 2048..4548]);
+    // The merged piece is longer than a chunk, which is the trade the issue
+    // asked for; it stays under one and a half chunks.
+    assert_eq!(plan.pieces()[1].range.len(), 2500);
+    assert_eq!(plan.pieces()[1].padded_len, 2528);
+    assert_eq!(plan.chunk(), Some(DEFAULT_PREFILL_CHUNK));
+
+    // A tail that already fills half a chunk stands on its own, and the
+    // longest tail that folds is one token short of that.
+    let kept = PrefillPlan::new(4096 + 1024, merging(), tokens(true));
+    assert_eq!(ranges(&kept), vec![0..2048, 2048..4096, 4096..5120]);
+    let longest = PrefillPlan::new(4096 + 1023, merging(), tokens(false));
+    assert_eq!(ranges(&longest), vec![0..2048, 2048..5119]);
+    assert_eq!(longest.pieces()[1].len(), merging().max_piece_len());
+
+    // A prompt just over one chunk is one forward; a whole multiple of the
+    // chunk is untouched, and so is a short prompt.
+    assert_eq!(
+        ranges(&PrefillPlan::new(2100, merging(), tokens(false))),
+        vec![0..2100]
+    );
+    assert_eq!(
+        ranges(&PrefillPlan::new(4096, merging(), tokens(true))),
+        vec![0..2048, 2048..4096]
+    );
+    assert_eq!(
+        ranges(&PrefillPlan::new(700, merging(), tokens(true))),
+        vec![0..700]
+    );
+}
+
+/// A bare size is a pinned shape: the plan keeps every piece it built.
+#[test]
+fn a_bare_chunk_size_keeps_the_plain_split() {
+    for chunk in [
+        PrefillChunk::from(DEFAULT_PREFILL_CHUNK),
+        PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK),
+    ] {
+        assert!(!chunk.merges_short_tail());
+        assert_eq!(chunk.max_piece_len(), DEFAULT_PREFILL_CHUNK);
+        assert_eq!(
+            ranges(&PrefillPlan::new(4548, chunk, tokens(true))),
+            vec![0..2048, 2048..4096, 4096..4548]
+        );
+    }
+    assert_eq!(
+        ranges(&PrefillPlan::new(4548, DEFAULT_PREFILL_CHUNK, tokens(true))),
+        vec![0..2048, 2048..4096, 4096..4548]
+    );
+}
+
+/// The one merge rule: Metal, the adaptive default, and the default size.
+/// CUDA regressed with the merge on GB10 and ROCm is unmeasured, an explicit
+/// size is the operator's shape even at the default value, and the
+/// decode-contended chunk is never grown.
+#[test]
+fn the_merge_decision_is_metal_only_and_never_for_an_explicit_size() {
+    for backend in GpuBackendKind::ALL {
+        let decided = PrefillChunk::decide_on(DEFAULT_PREFILL_CHUNK, false, backend);
+        assert_eq!(decided.len(), DEFAULT_PREFILL_CHUNK);
+        assert_eq!(
+            decided.merges_short_tail(),
+            backend == GpuBackendKind::Metal,
+            "{backend:?}"
+        );
+        // Explicit, at any value.
+        for len in [0, CONTENDED_PREFILL_CHUNK, DEFAULT_PREFILL_CHUNK, 4096] {
+            assert_eq!(
+                PrefillChunk::decide_on(len, true, backend),
+                PrefillChunk::fixed(len)
+            );
+        }
+        // Not the default size.
+        for len in [0, CONTENDED_PREFILL_CHUNK, 1024, 4096] {
+            assert_eq!(
+                PrefillChunk::decide_on(len, false, backend),
+                PrefillChunk::fixed(len)
+            );
+        }
+    }
+    assert_eq!(merging().max_piece_len(), 2048 + 1023);
+    assert_eq!(PrefillChunk::fixed(0).max_piece_len(), 0);
+}
+
+/// The process default follows the backend this binary runs on: on CUDA, ROCm
+/// and the CPU it is the plain chunk, so their partitions are the ones main
+/// built before the merge existed. `MLXCEL_PREFILL_CHUNK` pins it on Metal.
+#[test]
+fn the_process_default_merges_only_on_the_running_metal_backend() {
+    let backend = crate::hardware::gpu_backend_kind();
+    let chunk = PrefillChunk::process_default();
+    assert_eq!(chunk.len(), prefill_chunk_len());
+    let merges = backend == GpuBackendKind::Metal
+        && prefill_chunk_override().is_none()
+        && chunk.len() == DEFAULT_PREFILL_CHUNK;
+    assert_eq!(chunk.merges_short_tail(), merges, "{backend:?}");
+    println!(
+        "backend={backend:?} chunk={} merges_short_tail={}",
+        chunk.len(),
+        chunk.merges_short_tail()
+    );
+    if !merges && chunk.len() == DEFAULT_PREFILL_CHUNK {
+        assert_eq!(
+            ranges(&PrefillPlan::new(4548, chunk, tokens(false))),
+            vec![0..2048, 2048..4096, 4096..4548],
+            "{backend:?}"
+        );
+    }
+}
+
+/// The server policy carries the same decision: the adaptive default merges
+/// on an idle Metal tick only, and an explicit `--prefill-chunk-size 2048`
+/// (which `resolve` gives the same value in both states) is pinned.
+#[test]
+fn the_chunk_policy_plans_the_merge_only_for_the_adaptive_default() {
+    let adaptive = PrefillChunkPolicy::resolve(None);
+    assert!(adaptive.is_adaptive());
+    assert_eq!(
+        adaptive.planned_chunk(false, GpuBackendKind::Metal),
+        merging()
+    );
+    assert_eq!(
+        adaptive.planned_chunk(true, GpuBackendKind::Metal),
+        PrefillChunk::fixed(CONTENDED_PREFILL_CHUNK)
+    );
+    for backend in [
+        GpuBackendKind::None,
+        GpuBackendKind::Cuda,
+        GpuBackendKind::Rocm,
+    ] {
+        assert_eq!(
+            adaptive.planned_chunk(false, backend),
+            PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK),
+            "{backend:?}"
+        );
+    }
+
+    for explicit in [DEFAULT_PREFILL_CHUNK, 1024, 0] {
+        let pinned = PrefillChunkPolicy::resolve(Some(explicit));
+        assert!(!pinned.is_adaptive());
+        for others_decoding in [false, true] {
+            assert_eq!(
+                pinned.planned_chunk(others_decoding, GpuBackendKind::Metal),
+                PrefillChunk::fixed(explicit),
+                "explicit={explicit}, others_decoding={others_decoding}"
+            );
+        }
+    }
+}
+
+/// A snapshot boundary must keep ending its piece; the merge only ever folds
+/// the tail of the trailing run, never across a boundary.
+///
+/// The input that makes this testable is a trailing run that is a single
+/// short piece: 2900 tokens with a snapshot at 2800 gives
+/// `[0..2048, 2048..2800, 2800..2900]`, and the 100-token tail is under half
+/// a chunk. Folding it into `2048..2800` would look correct in piece count
+/// and destroy the snapshot the prompt cache describes.
+#[test]
+fn the_tail_merge_never_crosses_a_snapshot_boundary() {
+    let kept = PrefillPlan::with_prefix(2900, 0, [2800], merging(), tokens(false));
+    assert_eq!(
+        ranges(&kept),
+        vec![0..2048, 2048..2800, 2800..2900],
+        "2800 must stay a piece end"
+    );
+
+    // The segment before a boundary is never rebalanced: its 104-token last
+    // piece ends on the boundary, while the trailing run after it folds its
+    // own 752-token tail.
+    let segment = PrefillPlan::with_prefix(7000, 0, [4200], merging(), tokens(false));
+    assert_eq!(
+        ranges(&segment),
+        vec![0..2048, 2048..4096, 4096..4200, 4200..7000]
+    );
+
+    // Within the trailing run the rule still applies, so the merge is not
+    // simply disabled by a boundary: 5200 tokens after a boundary at 2800
+    // fold their 352-token stub.
+    let folded = PrefillPlan::with_prefix(5200, 0, [2800], merging(), tokens(false));
+    assert_eq!(
+        ranges(&folded),
+        vec![0..2048, 2048..2800, 2800..5200],
+        "the trailing run's stub folds into that run's chunk"
+    );
+    assert_eq!(
+        ranges(&PrefillPlan::with_prefix(
+            5200,
+            0,
+            [2800],
+            DEFAULT_PREFILL_CHUNK,
+            tokens(false)
+        )),
+        vec![0..2048, 2048..2800, 2800..4848, 4848..5200],
+        "without the merge the stub stands alone"
+    );
+}
+
+/// The scheduler rebuilds the plan at its cursor on every tick and sizes the
+/// block reservation from `next_piece_at`. Both must reach the merged piece
+/// the cold plan holds, at every split point, with and without boundaries,
+/// an adopted prefix and tile padding.
+#[test]
+fn a_merging_plan_resumes_and_sizes_its_next_piece_consistently() {
+    let mut merged_plans = 0;
+    for prompt_len in [2100_usize, 3071, 3072, 4548, 5119, 5120, 6500, 9000] {
+        for adopted in [0_usize, 123] {
+            for boundary in [None, Some(777), Some(4200)] {
+                for align in [false, true] {
+                    let caps = tokens(align);
+                    let base =
+                        PrefillPlan::with_prefix(prompt_len, adopted, boundary, merging(), caps);
+                    let plain = PrefillPlan::with_prefix(
+                        prompt_len,
+                        adopted,
+                        boundary,
+                        DEFAULT_PREFILL_CHUNK,
+                        caps,
+                    );
+                    merged_plans += usize::from(base.pieces().len() < plain.pieces().len());
+                    assert!(
+                        base.pieces()
+                            .iter()
+                            .all(|piece| piece.len() <= merging().max_piece_len()),
+                        "{base:?}"
+                    );
+                    let mut cursors = base.split_points();
+                    cursors.push(prompt_len);
+                    for cursor in cursors {
+                        let context = format!(
+                            "prompt_len={prompt_len}, adopted={adopted}, boundary={boundary:?}, align={align}, cursor={cursor}"
+                        );
+                        let resumed = PrefillPlan::resume_at(
+                            prompt_len,
+                            adopted,
+                            boundary,
+                            cursor,
+                            merging(),
+                            caps,
+                        );
+                        let expected: Vec<_> = base
+                            .pieces()
+                            .iter()
+                            .filter(|piece| piece.range.start >= cursor)
+                            .cloned()
+                            .collect();
+                        assert_eq!(resumed.pieces(), expected, "{context}");
+                        assert_eq!(
+                            PrefillPlan::next_piece_at(
+                                prompt_len,
+                                adopted,
+                                boundary,
+                                cursor,
+                                merging(),
+                                caps
+                            ),
+                            base.piece_starting_at(cursor).cloned(),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(merged_plans > 0, "the grid must exercise the merge");
+}
+
+/// The piece the block reservation sizes for a 4548-token prompt parked at
+/// 2048 is the merged 2500-token piece and its tile padding, not the plain
+/// 2048-token one.
+#[test]
+fn next_piece_at_sizes_the_merged_piece() {
+    let merged = PrefillPlan::next_piece_at(4548, 0, None, 2048, merging(), tokens(true))
+        .expect("a piece starts at 2048");
+    assert_eq!(merged.range, 2048..4548);
+    assert_eq!(merged.padded_len, 2528);
+    let plain =
+        PrefillPlan::next_piece_at(4548, 0, None, 2048, DEFAULT_PREFILL_CHUNK, tokens(true))
+            .expect("a piece starts at 2048");
+    assert_eq!(plain.range, 2048..4096);
+}

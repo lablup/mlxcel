@@ -23,6 +23,14 @@
 //! without adding special tokens so checkpoints whose row/global strings are not
 //! added tokens follow the reference BPE path.
 //!
+//! The reference builds the whole expansion as one string and tokenizes it
+//! once, so the text between two added tokens is one piece for the tokenizer.
+//! The last row's `\n` and the `\n` that opens the global block form one such
+//! piece, between `<image>` and `<fake_token_around_image>`
+//! (`<image>\n\n<fake_token_around_image>`), and a vocabulary with a `\n\n`
+//! token encodes it as one token. They are therefore encoded together here,
+//! never as two separate `\n` (issue #3800).
+//!
 //! When the rendered prompt already carries bare `<image>` placeholders (the
 //! common case for a chat template that emits one `<image>` per image), each is
 //! expanded in place. Otherwise one image block per image is spliced in after
@@ -84,10 +92,15 @@ where
             )));
             append_repeated_image_tokens(&mut block, image_token_id, num_image_token);
         }
-        block.extend(encode_marker("\n"));
+        if row < layout.rows {
+            block.extend(encode_marker("\n"));
+        }
     }
+    // The last row's terminator and the global block's leading newline share
+    // one span in the reference string; encoding them apart would yield two
+    // `\n` tokens where the reference has one `\n\n` token.
     block.extend(encode_marker(&format!(
-        "\n{FAKE_IMAGE_MARKER}{GLOBAL_IMAGE_MARKER}"
+        "\n\n{FAKE_IMAGE_MARKER}{GLOBAL_IMAGE_MARKER}"
     )));
     append_repeated_image_tokens(&mut block, image_token_id, num_image_token);
     block.extend(encode_marker(FAKE_IMAGE_MARKER));
@@ -293,19 +306,48 @@ mod tests {
 
     const IMAGE: i32 = 49153;
     const FAKE: i32 = 49152;
+    /// Stand-in for a BPE token covering `\n\n` (1116 in SmolVLM's vocabulary).
+    const NL2: i32 = 20;
 
     fn fake_encode(text: &str) -> Vec<i32> {
         match text {
             "<fake_token_around_image><global-img>" => vec![1, 2],
             "<fake_token_around_image>" => vec![1],
-            "<fake_token_around_image><row_1_col_1>" => vec![1, 11],
-            "<fake_token_around_image><row_1_col_2>" => vec![1, 12],
-            "<fake_token_around_image><row_2_col_1>" => vec![1, 21],
-            "<fake_token_around_image><row_2_col_2>" => vec![1, 22],
             "\n" => vec![10],
-            "\n<fake_token_around_image><global-img>" => vec![10, 1, 2],
-            other => panic!("unexpected marker text: {other:?}"),
+            "\n\n<fake_token_around_image><global-img>" => vec![NL2, 1, 2],
+            other => {
+                // `<fake_token_around_image><row_R_col_C>` for 1 <= R, C <= 9.
+                let tail = other
+                    .strip_prefix("<fake_token_around_image><row_")
+                    .and_then(|rest| rest.strip_suffix('>'))
+                    .unwrap_or_else(|| panic!("unexpected marker text: {other:?}"));
+                let (row, col) = tail
+                    .split_once("_col_")
+                    .unwrap_or_else(|| panic!("unexpected marker text: {other:?}"));
+                let row: i32 = row.parse().unwrap();
+                let col: i32 = col.parse().unwrap();
+                assert!((1..=9).contains(&row) && (1..=9).contains(&col));
+                vec![1, row * 10 + col]
+            }
         }
+    }
+
+    /// Expected split block for `fake_encode` with `n` image tokens per tile.
+    fn expected_split_block(rows: usize, cols: usize, n: usize) -> Vec<i32> {
+        let mut block = Vec::new();
+        for row in 1..=rows {
+            for col in 1..=cols {
+                block.extend([1, (row * 10 + col) as i32]);
+                block.extend(std::iter::repeat_n(IMAGE, n));
+            }
+            if row < rows {
+                block.push(10);
+            }
+        }
+        block.extend([NL2, 1, 2]);
+        block.extend(std::iter::repeat_n(IMAGE, n));
+        block.push(1);
+        block
     }
 
     #[test]
@@ -326,10 +368,66 @@ mod tests {
             prompt,
             vec![
                 100, 1, 11, IMAGE, IMAGE, IMAGE, 1, 12, IMAGE, IMAGE, IMAGE, 10, 1, 21, IMAGE,
-                IMAGE, IMAGE, 1, 22, IMAGE, IMAGE, IMAGE, 10, 10, 1, 2, IMAGE, IMAGE, IMAGE, 1,
-                200,
+                IMAGE, IMAGE, 1, 22, IMAGE, IMAGE, IMAGE, NL2, 1, 2, IMAGE, IMAGE, IMAGE, 1, 200,
             ]
         );
+    }
+
+    /// Issue #3800: the last row's `\n` and the global block's leading `\n`
+    /// are one tokenizer span, so they must never come out as two `\n`
+    /// tokens. Covers the 1x1 grid (no lone row terminator at all), single
+    /// rows and columns, and a 4x4 grid.
+    #[test]
+    fn last_row_newline_is_encoded_with_global_marker() {
+        for (rows, cols) in [(1, 1), (1, 3), (3, 1), (2, 2), (4, 4)] {
+            let mut prompt = vec![100, IMAGE, 200];
+            let mut requested = Vec::new();
+            insert_smolvlm_image_tokens(
+                &mut prompt,
+                &[TileLayout::split(rows, cols)],
+                2,
+                IMAGE,
+                |text: &str| {
+                    requested.push(text.to_owned());
+                    fake_encode(text)
+                },
+            )
+            .unwrap();
+
+            let mut expected = vec![100];
+            expected.extend(expected_split_block(rows, cols, 2));
+            expected.push(200);
+            assert_eq!(prompt, expected, "grid {rows}x{cols}");
+            assert_eq!(
+                requested.iter().filter(|text| *text == "\n").count(),
+                rows - 1,
+                "grid {rows}x{cols}: only inner rows end with a lone newline"
+            );
+            assert!(
+                !prompt.windows(2).any(|pair| pair == [10, 10]),
+                "grid {rows}x{cols}: two newline tokens in a row"
+            );
+        }
+    }
+
+    #[test]
+    fn every_split_image_in_a_prompt_merges_its_global_newline() {
+        let mut prompt = vec![100, IMAGE, 150, IMAGE, 200];
+        insert_smolvlm_image_tokens(
+            &mut prompt,
+            &[TileLayout::split(2, 3), TileLayout::split(1, 2)],
+            1,
+            IMAGE,
+            fake_encode,
+        )
+        .unwrap();
+
+        let mut expected = vec![100];
+        expected.extend(expected_split_block(2, 3, 1));
+        expected.push(150);
+        expected.extend(expected_split_block(1, 2, 1));
+        expected.push(200);
+        assert_eq!(prompt, expected);
     }
 
     #[test]
