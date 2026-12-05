@@ -267,7 +267,7 @@ impl Inkling2Model {
         capture_layer_ids: &[usize],
         suppressed: &TokenBiasMap,
     ) -> Inkling2VerifyOutput {
-        let chunk = mlxcel_core::prefill_plan::prefill_chunk_len();
+        let chunk = mlxcel_core::prefill_plan::PrefillChunk::process_default();
         let ranges = self.classic_prefill_ranges(verify_input, chunk, PrefillSplits::NONE);
         self.prefill_speculative_ranges(
             verify_input,
@@ -291,7 +291,7 @@ impl Inkling2Model {
         caches: &mut [InklingLayerCache],
         capture_layer_ids: &[usize],
         suppressed: &TokenBiasMap,
-        chunk: usize,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: PrefillSplits,
     ) -> Inkling2VerifyOutput {
         let ranges = self.classic_prefill_ranges(verify_input, chunk, boundary);
@@ -309,7 +309,7 @@ impl Inkling2Model {
     fn classic_prefill_ranges(
         &self,
         verify_input: &MlxArray,
-        chunk: usize,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: PrefillSplits,
     ) -> Vec<Range<usize>> {
         let length = mlxcel_core::array_shape(verify_input)[1].max(0) as usize;

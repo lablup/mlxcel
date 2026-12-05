@@ -397,7 +397,7 @@ where
         &prompt_arr,
         &mut caches,
         &capture_layer_ids,
-        mlxcel_core::prefill_plan::prefill_chunk_len(),
+        mlxcel_core::prefill_plan::PrefillChunk::process_default(),
     );
     drive_round_loop(
         target,

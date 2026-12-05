@@ -161,7 +161,7 @@ fn batched_presence_penalty_matches_two_single_bursts() {
             &mut slot,
             &AtomicBool::new(false),
             &Default::default(),
-            (prompt.len(), PrefillSplits::NONE),
+            (prompt.len().into(), PrefillSplits::NONE),
             None,
         )
         .unwrap_or_else(|e| burst_failure(e));
