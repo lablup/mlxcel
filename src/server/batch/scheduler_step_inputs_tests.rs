@@ -32,8 +32,8 @@
 //! Greedy token comparisons across batch shapes hold only with the paged read
 //! pinned to the fused kernel and one chunk per request (issue #3724): the
 //! gather-or-fused dispatch and the chunk count depend on the batch shape, and
-//! an FP8 pool turns their rounding differences into token flips within about
-//! 50 tokens. The tests that need the pin run their body in a child test
+//! an FP8 pool turns their rounding differences into token flips (measured
+//! between tokens 27 and 79 of 114). The tests that need the pin run their body in a child test
 //! process with [`PINNED_PLAN_ENV`] set, so the pin, which the paged read
 //! reads once per process, does not reach the other tests here.
 
