@@ -624,3 +624,27 @@ impl BatchScheduler {
         !self.active_batch.is_empty()
     }
 }
+
+/// The attention offset a finished sequence's state holds, for the burst
+/// donation path (#3794).
+///
+/// The classic and prefill finishes derive the stored prefix structurally
+/// from [`crate::server::batch::sequence::SequenceInfo::generated_in_state`].
+/// A speculative burst cannot: its verify block commits the accepted
+/// positions and the finish may truncate the committed tail, so the only
+/// honest answer is what the state itself reports. Reads the offset from
+/// whichever backend holds the state — the pool entry's `current_offset` for a
+/// page-table backend, the per-layer `LayerState` for a scheduler-owned
+/// family, and the model's own layer state for a model-owned one.
+///
+/// Returns `None` when the sequence has no state to read.
+pub(super) fn state_attention_offset(
+    scheduler: &BatchScheduler,
+    seq_id: SequenceId,
+) -> Option<i32> {
+    let pool = scheduler.engine.pool();
+    if let Some(layers) = pool.layer_state(seq_id) {
+        return layers.iter().map(|layer| layer.offset()).max();
+    }
+    pool.get(seq_id).map(|set| set.current_offset)
+}

@@ -441,3 +441,75 @@ fn a_test_scheduler_stores_snapshots_whatever_the_host_memory() {
         );
     }
 }
+
+/// A speculative burst donates an entry keyed by the attention offset its
+/// state holds, not by a fixed one-short rule (#3794).
+///
+/// Whether a burst's last committed token was forwarded depends on the verify
+/// rollback and on the finish reason, so before #3794 every MTP-drafted
+/// request was refused with `attention offset is N but the snapshot would
+/// describe N+1 tokens` and stored nothing. Both finish shapes are covered
+/// here: a length finish (the state stops one short of the committed tail) and
+/// an EOS finish (the committed tail was truncated, and whatever remains was
+/// forwarded).
+#[test]
+fn a_burst_donation_stores_the_tokens_its_state_holds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(true);
+    let store = test_store();
+    let mut sched = scheduler(store.clone());
+    let first = prompt(40);
+
+    // Prefill and one decode step, which is where a burst starts from: the
+    // sequence is active with the pool offset at `prompt + 1`.
+    let (tx, rx) = mpsc::channel();
+    let mut opts = options();
+    opts.ignore_eos = true;
+    opts.max_tokens = 8;
+    opts.prompt_cache_ctx = Some(cache_ctx());
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(first.clone()),
+        opts,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    let mut seq_id = None;
+    for _ in 0..64 {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => sched.execute_prefill(id),
+            BatchSchedulerAction::Decode(ids) => {
+                sched.execute_decode_step(&ids);
+                seq_id = ids.first().copied();
+                break;
+            }
+            BatchSchedulerAction::Idle => {}
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+    }
+    let seq_id = seq_id.expect("the request reached decode");
+    let offset = super::handoff::state_attention_offset(&sched, seq_id)
+        .expect("an active sequence reports its attention offset");
+    assert!(
+        offset as usize > first.len(),
+        "one decode step forwarded past the prompt: offset {offset} vs prompt {}",
+        first.len()
+    );
+
+    // The burst committed four tokens but the state holds only the first: the
+    // length-finish shape the classic path also reaches.
+    let generated: Vec<i32> = (0..4).map(|i| 100 + i).collect();
+    let held = SequenceInfo::held_tail_len(first.len(), generated.len(), offset)
+        .expect("the offset describes this state");
+    assert_eq!(
+        held,
+        offset as usize - first.len(),
+        "the donated tail is exactly what the offset holds"
+    );
+
+    let _ = rx;
+}

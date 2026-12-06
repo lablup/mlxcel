@@ -344,12 +344,35 @@ impl BatchScheduler {
                         healthy_finish,
                     } in rows
                     {
-                        self.donate_finished_sequence_cache(
-                            seq_id,
-                            &prompt_tokens,
-                            &generated_tokens,
-                            healthy_finish,
-                        );
+                        // Same held-tail narrowing as the B=1 arm (#3794):
+                        // the batched verify rollback decides how much of
+                        // this row's committed tail the state holds.
+                        let held = super::handoff::state_attention_offset(self, seq_id)
+                            .and_then(|offset| {
+                                crate::server::batch::sequence::SequenceInfo::held_tail_len(
+                                    prompt_tokens.len(),
+                                    generated_tokens.len(),
+                                    offset,
+                                )
+                            })
+                            .filter(|_| healthy_finish);
+                        match held {
+                            Some(held) => self.donate_finished_sequence_cache(
+                                seq_id,
+                                &prompt_tokens,
+                                &generated_tokens[..held],
+                                healthy_finish,
+                            ),
+                            None => {
+                                if healthy_finish {
+                                    self.batch_observability.record_prompt_cache_reject(
+                                        crate::server::prompt_cache::metrics::PromptCacheRejectReason::BurstOffsetMismatch,
+                                        Some(seq_id.as_u64()),
+                                        prompt_tokens.len() + generated_tokens.len(),
+                                    );
+                                }
+                            }
+                        }
                         // Defensive non-donate cleanup: the donate path
                         // above already removed the `prompt_cache_seq_ctx`
                         // entry on the dense-KV path.
@@ -481,12 +504,37 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_sequence_cache(
-            seq_id,
-            &prompt_tokens,
-            &generated_tokens,
-            healthy_finish,
-        );
+        // Whether this burst's last committed token was forwarded depends on
+        // the verify rollback and on the finish reason, so narrow the tail to
+        // what the state actually holds instead of assuming the classic
+        // one-short rule (#3794). The read must happen before
+        // `release_sequence_caches` below, which drops the state.
+        let held = super::handoff::state_attention_offset(self, seq_id)
+            .and_then(|offset| {
+                crate::server::batch::sequence::SequenceInfo::held_tail_len(
+                    prompt_tokens.len(),
+                    generated_tokens.len(),
+                    offset,
+                )
+            })
+            .filter(|_| healthy_finish);
+        match held {
+            Some(held) => self.donate_finished_sequence_cache(
+                seq_id,
+                &prompt_tokens,
+                &generated_tokens[..held],
+                healthy_finish,
+            ),
+            None => {
+                if healthy_finish {
+                    self.batch_observability.record_prompt_cache_reject(
+                        crate::server::prompt_cache::metrics::PromptCacheRejectReason::BurstOffsetMismatch,
+                        Some(seq_id.as_u64()),
+                        prompt_tokens.len() + generated_tokens.len(),
+                    );
+                }
+            }
+        }
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus

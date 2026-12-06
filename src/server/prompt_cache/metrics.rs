@@ -137,12 +137,22 @@ pub enum PromptCacheRejectReason {
     /// from the entry's retired list (issue #3256). `context_len` is the
     /// block-floored match the request wanted.
     SlidingWindowEvicted,
+    /// A speculative-burst donation carried a committed tail whose length
+    /// disagrees with the attention offset the sequence state actually holds
+    /// (issue #3794). Whether a burst's last committed token was forwarded
+    /// depends on the verify rollback and on the finish reason, so the tail is
+    /// narrowed to `offset - prompt_len` rather than assumed; this reason is
+    /// recorded when that offset falls outside `prompt_len..
+    /// = prompt_len + generated.len()`, where no narrowing is meaningful.
+    /// Before this reason existed the mismatch surfaced as a per-family
+    /// snapshot warning with no counter.
+    BurstOffsetMismatch,
 }
 
 impl PromptCacheRejectReason {
     /// All variants, in the stable order used by Prometheus/`/v1/cache/stats`
     /// exposition helpers.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Oversized,
         Self::Disabled,
         Self::PrefixTooShort,
@@ -157,6 +167,7 @@ impl PromptCacheRejectReason {
         Self::MemoryReserve,
         Self::KvModeNotSnapshotable,
         Self::SlidingWindowEvicted,
+        Self::BurstOffsetMismatch,
     ];
 
     /// Stable lowercase snake_case label used as the Prometheus `reason`
@@ -177,6 +188,7 @@ impl PromptCacheRejectReason {
             Self::MemoryReserve => "memory_reserve",
             Self::KvModeNotSnapshotable => "kv_mode_not_snapshotable",
             Self::SlidingWindowEvicted => "sliding_window_evicted",
+            Self::BurstOffsetMismatch => "burst_offset_mismatch",
         }
     }
 }
@@ -240,6 +252,7 @@ pub struct PromptCacheRejectCounters {
     memory_reserve: AtomicU64,
     kv_mode_not_snapshotable: AtomicU64,
     sliding_window_evicted: AtomicU64,
+    burst_offset_mismatch: AtomicU64,
     last: Mutex<Option<PromptCacheLastReject>>,
 }
 
@@ -264,6 +277,7 @@ impl PromptCacheRejectCounters {
             PromptCacheRejectReason::MemoryReserve => &self.memory_reserve,
             PromptCacheRejectReason::KvModeNotSnapshotable => &self.kv_mode_not_snapshotable,
             PromptCacheRejectReason::SlidingWindowEvicted => &self.sliding_window_evicted,
+            PromptCacheRejectReason::BurstOffsetMismatch => &self.burst_offset_mismatch,
         }
     }
 

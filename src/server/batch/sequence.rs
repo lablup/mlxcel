@@ -437,6 +437,32 @@ impl SequenceInfo {
         self.generated_tokens.len()
     }
 
+    /// How many of a speculative burst's committed tail the finished state
+    /// actually holds, from the attention offset the state reports (#3794).
+    ///
+    /// The classic and prefill finishes can answer this structurally
+    /// ([`Self::generated_in_state`]), because decode never forwards the last
+    /// sampled token. A burst cannot: its verify block commits `n` positions
+    /// and the rollback keeps only the accepted ones, and an EOS stop
+    /// truncates the committed tail on top of that. So the caller reads the
+    /// offset out of the cache pool before release and this helper narrows
+    /// the tail to it.
+    ///
+    /// `None` means the offset cannot describe this request's state — below
+    /// the prompt (a prefix mismatch) or past the whole committed tail (an
+    /// unrewound block) — so nothing may be donated.
+    pub(crate) fn held_tail_len(
+        prompt_len: usize,
+        generated_len: usize,
+        offset: i32,
+    ) -> Option<usize> {
+        let offset = usize::try_from(offset).ok()?;
+        if offset < prompt_len || offset > prompt_len + generated_len {
+            return None;
+        }
+        Some(offset - prompt_len)
+    }
+
     /// Returns `true` if this request carries VLM image data.
     pub fn is_vlm_request(&self) -> bool {
         self.vlm_embeddings.is_some() || !self.images.is_empty()
@@ -889,6 +915,32 @@ pub enum BatchSchedulerAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The burst donation narrows its committed tail to the attention offset
+    /// the state reports (#3794). Every offset the state can hold narrows
+    /// losslessly; the two out-of-range cases refuse rather than guess.
+    #[test]
+    fn held_tail_len_narrows_to_the_state_offset() {
+        // The whole committed tail was forwarded.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 15), Some(5));
+        // The classic one-short case: the last sampled token never forwarded.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 14), Some(4));
+        // An early truncation (EOS, stop string) held only part of the tail.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 11), Some(1));
+        // Nothing of the tail was forwarded.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 10), Some(0));
+    }
+
+    #[test]
+    fn held_tail_len_rejects_offsets_that_cannot_describe_the_state() {
+        // Below the prompt: the state does not even hold the prefix the entry
+        // would claim.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 9), None);
+        // Past the whole committed tail: an unrewound verify block.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, 16), None);
+        // A negative offset is not a length.
+        assert_eq!(SequenceInfo::held_tail_len(10, 5, -1), None);
+    }
 
     // -- SequenceState transition tests --
 
