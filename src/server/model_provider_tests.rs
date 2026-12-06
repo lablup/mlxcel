@@ -264,7 +264,7 @@ fn generate_with_live_enqueues_the_captured_runtime_defaults() {
     live.max_denoising_steps = Some(29);
     live.diffusing_interval = 3;
     live.diffusion_sampler = "confidence-threshold".to_string();
-    live.diffusion_threshold = 0.42;
+    live.diffusion_threshold = Some(0.42);
 
     let result = provider
         .generate_with_live("hello".to_string(), sample_options(), &live)

@@ -3764,18 +3764,20 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         }
         // Nemotron-Labs-Diffusion decodes autoregressively through the engine
         // below unless the run (or the checkpoint default) asks for block
-        // diffusion, which its own driver runs.
-        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model
-            && super::generate_nld::resolve_generation_mode(nld_model, &args)?
-                == mlxcel::models::nemotron_labs_diffusion::NldGenerationMode::Diffusion
-        {
-            return super::generate_nld::run_nld_diffusion_generation(
-                nld_model,
-                &args,
-                &tokenizer,
-                &prompt_tokens,
-                &user_prompt,
-            );
+        // diffusion or self-speculative decoding, which its own driver runs.
+        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model {
+            use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+            let mode = super::generate_nld::resolve_generation_mode(nld_model, &args)?;
+            if mode != NldGenerationMode::Ar {
+                return super::generate_nld::run_nld_generation(
+                    nld_model,
+                    mode,
+                    &args,
+                    &tokenizer,
+                    &prompt_tokens,
+                    &user_prompt,
+                );
+            }
         }
         // Florence-2 is an encoder-decoder (seq2seq) VLM: the decoder
         // cross-attends to cached encoder output over the fused image+prompt

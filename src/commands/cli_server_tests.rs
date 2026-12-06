@@ -170,6 +170,20 @@ fn server_sampling_flags_reach_the_server_options() {
 }
 
 #[test]
+fn in_process_server_pins_nemotron_labs_diffusion_to_ar() {
+    // `run`/`chat` route the model-owned decode modes to `generate` or refuse
+    // them, so the in-process server must decode autoregressively even on a
+    // checkpoint whose `default_generation_mode` is not `ar`, and an explicit
+    // `--generation-mode ar` must not be dropped (#3792).
+    let startup = settings(&[], UNLIMITED_MAX_TOKENS).startup(Path::new("/models/m"));
+    assert_eq!(startup.nld_generation_mode.as_deref(), Some("ar"));
+    assert!(
+        !startup.no_batch,
+        "the startup validator refuses a mode with --no-batch"
+    );
+}
+
+#[test]
 fn request_fields_parse_as_a_chat_request() {
     let mut s = settings(&["--p-less"], UNLIMITED_MAX_TOKENS);
     s.extra.stop = vec!["###".to_string()];

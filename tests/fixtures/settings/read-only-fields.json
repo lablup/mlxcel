@@ -443,6 +443,21 @@
       "sub_fields": []
     },
     {
+      "name": "nld_generation_mode",
+      "sub_fields": []
+    },
+    {
+      "name": "nld_diffusion",
+      "sub_fields": [
+        "ar_weight",
+        "max_transfer_per_step",
+        "min_threshold",
+        "num_to_transfer",
+        "sampler",
+        "scaling_factor"
+      ]
+    },
+    {
       "name": "model_is_gemma4_family",
       "sub_fields": []
     }

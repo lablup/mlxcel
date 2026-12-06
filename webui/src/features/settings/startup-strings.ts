@@ -147,6 +147,14 @@ export const startupSettingStrings = [
   { key: 'settings.startup.cluster_auth', en: 'Cluster authentication', ko: '클러스터 인증', test_id: 'settings-startup-cluster-auth' },
   { key: 'settings.startup.cluster_auth.configured', en: 'Configured', ko: '설정됨', test_id: 'settings-startup-cluster-auth-configured' },
   { key: 'settings.startup.diffusing_interval', en: 'Diffusion update interval', ko: '디퓨전 업데이트 간격', test_id: 'settings-startup-diffusing-interval' },
+  { key: 'settings.startup.nld_generation_mode', en: 'Nemotron-Labs-Diffusion decode mode', ko: 'Nemotron-Labs-Diffusion 디코딩 모드', test_id: 'settings-startup-nld-generation-mode' },
+  { key: 'settings.startup.nld_diffusion', en: 'Nemotron-Labs-Diffusion sampler options', ko: 'Nemotron-Labs-Diffusion 샘플러 옵션', test_id: 'settings-startup-nld-diffusion' },
+  { key: 'settings.startup.nld_diffusion.sampler', en: 'Reveal sampler', ko: '공개 샘플러', test_id: 'settings-startup-nld-diffusion-sampler' },
+  { key: 'settings.startup.nld_diffusion.min_threshold', en: 'Minimum confidence threshold', ko: '최소 신뢰도 임계값', test_id: 'settings-startup-nld-diffusion-min-threshold' },
+  { key: 'settings.startup.nld_diffusion.scaling_factor', en: 'Positional threshold factor', ko: '위치 임계값 계수', test_id: 'settings-startup-nld-diffusion-scaling-factor' },
+  { key: 'settings.startup.nld_diffusion.num_to_transfer', en: 'Positions revealed per step', ko: '단계당 공개 위치 수', test_id: 'settings-startup-nld-diffusion-num-to-transfer' },
+  { key: 'settings.startup.nld_diffusion.max_transfer_per_step', en: 'Maximum positions per step', ko: '단계당 최대 공개 위치 수', test_id: 'settings-startup-nld-diffusion-max-transfer-per-step' },
+  { key: 'settings.startup.nld_diffusion.ar_weight', en: 'Autoregressive mixing weight', ko: '자기회귀 혼합 가중치', test_id: 'settings-startup-nld-diffusion-ar-weight' },
   { key: 'settings.startup.model_is_gemma4_family', en: 'Gemma 4 family model', ko: 'Gemma 4 계열 모델', test_id: 'settings-startup-model-is-gemma4-family' },
 ] as const;
 

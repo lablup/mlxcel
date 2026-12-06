@@ -1083,6 +1083,16 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         diffusing_interval: args.diffusion.diffusing_interval.get(),
         diffusion_sampler: args.diffusion.diffusion_sampler,
         diffusion_threshold: args.diffusion.diffusion_threshold,
+        // Nemotron-Labs-Diffusion decode mode and sampler flags (#3792).
+        nld_generation_mode: args.diffusion.generation_mode,
+        nld_diffusion: mlxcel::server::nld_serve::NldServeOptions {
+            sampler: args.diffusion.nld.diffusion_transfer_sampler,
+            min_threshold: args.diffusion.nld.diffusion_min_threshold,
+            scaling_factor: args.diffusion.nld.diffusion_scaling_factor,
+            num_to_transfer: args.diffusion.nld.diffusion_num_to_transfer,
+            max_transfer_per_step: args.diffusion.nld.diffusion_max_transfer_per_step,
+            ar_weight: args.diffusion.nld.ar_weight,
+        },
         rope: args.rope.clone(),
         cache_compat: args.cache_compat.clone(),
         context_compat: args.context_compat.clone(),
