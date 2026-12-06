@@ -1023,7 +1023,8 @@ fn fused_qk_norm_enabled_from(value: Option<&str>) -> bool {
 /// backend whose `quantized_matmul` runs the same GEMM for this shape
 /// ([`ffi::quantized_matmul_matches_dense_gemm`]). The dense path is an
 /// optimization, so wherever it runs it must return the bytes
-/// `quantized_matmul` would have.
+/// `quantized_matmul` would have, except on NAX GPUs (below), where no shape
+/// does and the hardware default decides by speed.
 ///
 /// With matching dtypes the dequantized weight equals what `quantized_matmul`
 /// reconstructs in registers, so on Metal the two differ only if they tile the
@@ -1038,9 +1039,11 @@ fn fused_qk_norm_enabled_from(value: Option<&str>) -> bool {
 /// those MLX sends the dense GEMM to its NAX steel kernels, and the bytes stop
 /// matching `quantized_matmul`: the nightly on Apple M6 (run 47637371606) and
 /// the same failure on `lablup-macmini14` show f16 at 1024 x 1024 x 2048
-/// differing. No NAX shape is known to match, so the dense path is refused
-/// wherever [`crate::hardware::mlx_nax_available`] holds. It is on by default
-/// only on M1, so this changes nothing there.
+/// differing. There speed decides instead of byte identity: the hardware
+/// default ([`crate::hardware::prefill_dense_gemm_min_rows_default`]) keeps
+/// NAX GPUs on `quantized_matmul` because the dense path measured slower on
+/// M5 Max, and an explicit `MLXCEL_PREFILL_DEQUANT_MIN_M` still turns the
+/// dense path on where a measurement shows it faster (#3797).
 ///
 /// On ROCm the tile count says nothing: which kernel `quantized_matmul` runs
 /// depends on dtype, rows and device, and only one of its routes matches the
@@ -1080,9 +1083,6 @@ pub(crate) fn prefill_dense_gemm_eligible(
         .product();
     let tiles = ((rows + 31) / 32) * ((w_shape[0] as i64 + 31) / 32);
     if rows < min_rows || tiles <= DENSE_GEMM_MIN_OUTPUT_TILES {
-        return false;
-    }
-    if crate::hardware::mlx_nax_available() {
         return false;
     }
     // SAFETY: every reference is a live array owned by `x` or `weight`, and
@@ -7407,10 +7407,6 @@ mod tests {
             // hipBLASLt at 1024 rows; elsewhere a refused shape skips the byte
             // check instead of failing it.
             let eligible = prefill_dense_gemm_eligible(&x, &wide, 1024);
-            if crate::hardware::mlx_nax_available() {
-                assert!(!eligible, "dtype {dt}: NAX GPUs stay on qmm");
-                continue;
-            }
             let rocm = crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Rocm;
             if rocm && !rocm_measured_route() && !eligible {
                 eprintln!(
@@ -7419,6 +7415,14 @@ mod tests {
                 continue;
             }
             assert!(eligible, "dtype {dt}");
+            // NAX GPUs run the dense GEMM on kernels whose bytes differ from
+            // qmm's; there the path is a speed choice, kept off by default.
+            if crate::hardware::mlx_nax_available() {
+                eprintln!(
+                    "skipping dtype {dt} byte check: the NAX dense GEMM does not return qmm's bytes (lablup/mlxcel#3797)"
+                );
+                continue;
+            }
             for b in [None, Some(&bias)] {
                 let bias_ptr = b
                     .map(|b| b.as_ref().unwrap() as *const MlxArray)
