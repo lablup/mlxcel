@@ -108,12 +108,9 @@ pub(super) fn declares_qwen4_vocabulary(model_path: &Path) -> bool {
 /// flag, so encoding is unaffected. Decoding with `skip_special_tokens` is
 /// not: Hugging Face drops only the special ones, so the FIM and repo tokens
 /// (`<|fim_prefix|>` .. `<|file_sep|>`) stay in the text.
-pub(super) fn nonspecial_control_ids(model_path: &Path) -> HashSet<u32> {
-    let Some(config) = read_tokenizer_config(model_path) else {
-        return HashSet::new();
-    };
+pub(super) fn nonspecial_control_ids(config: Option<&serde_json::Value>) -> HashSet<u32> {
     let Some(decoder) = config
-        .get("added_tokens_decoder")
+        .and_then(|config| config.get("added_tokens_decoder"))
         .and_then(|v| v.as_object())
     else {
         return HashSet::new();

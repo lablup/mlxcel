@@ -71,6 +71,25 @@ const KIMI_K3_PAT: &str = concat!(
 /// (`TikTokenTokenizer.num_reserved_special_tokens`).
 const KIMI_K3_RESERVED_CONTROL_TOKENS: u32 = 256;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the loader parsed `tokenizer_config.json` since the
+    /// counter was last reset, so a test can assert one parse per load.
+    static TOKENIZER_CONFIG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Read the loader's `tokenizer_config.json` parse count (test only).
+#[cfg(test)]
+pub(crate) fn tokenizer_config_reads_for_test() -> usize {
+    TOKENIZER_CONFIG_READS.with(std::cell::Cell::get)
+}
+
+/// Reset the loader's `tokenizer_config.json` parse count (test only).
+#[cfg(test)]
+pub(crate) fn reset_tokenizer_config_reads_for_test() {
+    TOKENIZER_CONFIG_READS.with(|reads| reads.set(0));
+}
+
 /// Chunk width the reference tokenizer feeds to tiktoken at once
 /// (`_encode_text_piece::TIKTOKEN_MAX_ENCODE_CHARS`). Measured in characters,
 /// not bytes, because the Python slice is a character slice.
@@ -263,6 +282,12 @@ impl TiktokenTokenizer {
         let mut special_encoder = HashMap::new();
         let mut special_decoder = HashMap::new();
 
+        // Read `tokenizer_config.json` once for both arms that name their
+        // control block from it, rather than once per consumer. The Qwen4
+        // skip list reads the same entries, so re-reading would parse the
+        // file a second time for one load.
+        let config = Self::read_tokenizer_config(model_path);
+
         match family {
             TiktokenFamily::HunYuan => {
                 // Build special tokens: same order as the reference tokenizer
@@ -288,7 +313,7 @@ impl TiktokenTokenizer {
             }
             TiktokenFamily::KimiK3 => {
                 Self::build_named_control_block(
-                    model_path,
+                    config.as_ref(),
                     special_start_id,
                     KIMI_K3_RESERVED_CONTROL_TOKENS,
                     &mut special_encoder,
@@ -297,7 +322,7 @@ impl TiktokenTokenizer {
             }
             TiktokenFamily::Qwen4 => {
                 Self::build_named_control_block(
-                    model_path,
+                    config.as_ref(),
                     special_start_id,
                     qwen4::QWEN4_RESERVED_CONTROL_TOKENS,
                     &mut special_encoder,
@@ -306,7 +331,7 @@ impl TiktokenTokenizer {
             }
         }
         let kept_on_skip = match family {
-            TiktokenFamily::Qwen4 => qwen4::nonspecial_control_ids(model_path)
+            TiktokenFamily::Qwen4 => qwen4::nonspecial_control_ids(config.as_ref())
                 .into_iter()
                 .filter(|id| special_decoder.contains_key(id))
                 .collect(),
@@ -356,13 +381,13 @@ impl TiktokenTokenizer {
     /// `<|close|>` and `<|sep|>` (all `special: false` in the config) are
     /// control tokens here too, as are Qwen4's FIM and repo tokens.
     fn build_named_control_block(
-        model_path: &Path,
+        config: Option<&serde_json::Value>,
         base: u32,
         count: u32,
         special_encoder: &mut HashMap<String, u32>,
         special_decoder: &mut HashMap<u32, String>,
     ) {
-        let named = Self::read_added_tokens_decoder(model_path);
+        let named = Self::read_added_tokens_decoder(config);
         for id in base..base + count {
             let name = named
                 .get(&id)
@@ -378,14 +403,11 @@ impl TiktokenTokenizer {
     /// An absent or malformed file yields an empty map, which leaves every K3
     /// control token on its `<|reserved_token_N|>` fallback name rather than
     /// failing the load.
-    fn read_added_tokens_decoder(model_path: &Path) -> HashMap<u32, String> {
+    fn read_added_tokens_decoder(config: Option<&serde_json::Value>) -> HashMap<u32, String> {
         let mut out = HashMap::new();
-        let config_path = model_path.join("tokenizer_config.json");
-        if let Ok(content) = std::fs::read_to_string(&config_path)
-            && let Ok(config) = serde_json::from_str::<serde_json::Value>(&content)
-            && let Some(decoder_map) = config
-                .get("added_tokens_decoder")
-                .and_then(|v| v.as_object())
+        if let Some(decoder_map) = config
+            .and_then(|config| config.get("added_tokens_decoder"))
+            .and_then(|v| v.as_object())
         {
             for (id_str, entry) in decoder_map {
                 if let (Ok(id), Some(token_content)) = (
@@ -397,6 +419,19 @@ impl TiktokenTokenizer {
             }
         }
         out
+    }
+
+    /// `tokenizer_config.json` parsed as JSON, or `None` when it is absent or
+    /// malformed.
+    ///
+    /// The loader calls this at most once per load. Family detection reads the
+    /// same file separately, before the family is known, so that read is not
+    /// counted here.
+    fn read_tokenizer_config(model_path: &Path) -> Option<serde_json::Value> {
+        #[cfg(test)]
+        TOKENIZER_CONFIG_READS.with(|reads| reads.set(reads.get() + 1));
+        let content = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
+        serde_json::from_str(&content).ok()
     }
 
     /// Build the standard HunYuan special token list.

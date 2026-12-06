@@ -31,6 +31,43 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
+/// A part start offset in `bpe_merge`'s heap, narrow enough that a heap entry
+/// stays 12 bytes instead of 24.
+///
+/// The heap holds up to about three entries per part, so on a long piece the
+/// 24-byte `usize` form is the dominant allocation. `u32` covers every piece
+/// shorter than `u32::MAX`, which is every piece in practice; `usize` remains
+/// for the pieces that are not.
+trait Offset: Copy + Ord {
+    fn from_usize(value: usize) -> Self;
+    fn to_usize(self) -> usize;
+}
+
+impl Offset for u32 {
+    fn from_usize(value: usize) -> Self {
+        // Callers select this instance only when `n < u32::MAX as usize`, so
+        // every offset fits.
+        value as u32
+    }
+
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl Offset for usize {
+    fn from_usize(value: usize) -> Self {
+        value
+    }
+
+    fn to_usize(self) -> usize {
+        self
+    }
+}
+
+/// One pending pair: rank plus the start offsets of both parts.
+type HeapEntry<O> = Reverse<(u32, O, O)>;
+
 /// BPE-encode one pre-tokenized piece against `encoder` (bytes to rank).
 ///
 /// Used by: HunYuan, Kimi K3, Qwen4 (every `TiktokenTokenizer` family, via
@@ -47,6 +84,16 @@ use std::collections::{BinaryHeap, HashMap};
 /// valid `(rank, left)` is exactly the leftmost minimum-rank pair the linear
 /// scan picks.
 pub(super) fn bpe_merge(encoder: &HashMap<Vec<u8>, u32>, piece: &[u8]) -> Vec<u32> {
+    // Offsets are stored as `u32` whenever the piece is short enough that
+    // `u32::MAX` can stay free as the `prev` sentinel.
+    if piece.len() < u32::MAX as usize {
+        bpe_merge_with::<u32>(encoder, piece)
+    } else {
+        bpe_merge_with::<usize>(encoder, piece)
+    }
+}
+
+fn bpe_merge_with<O: Offset>(encoder: &HashMap<Vec<u8>, u32>, piece: &[u8]) -> Vec<u32> {
     let n = piece.len();
     if n == 0 {
         return Vec::new();
@@ -68,14 +115,19 @@ pub(super) fn bpe_merge(encoder: &HashMap<Vec<u8>, u32>, piece: &[u8]) -> Vec<u3
     let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
     let mut alive = vec![true; n];
 
-    let mut heap: BinaryHeap<Reverse<(u32, usize, usize)>> = BinaryHeap::with_capacity(n);
+    let mut heap: BinaryHeap<HeapEntry<O>> = BinaryHeap::with_capacity(n);
     for left in 0..n - 1 {
         if let Some(rank) = rank_of(left, left + 2) {
-            heap.push(Reverse((rank, left, left + 2)));
+            heap.push(Reverse((
+                rank,
+                O::from_usize(left),
+                O::from_usize(left + 2),
+            )));
         }
     }
 
     while let Some(Reverse((_, left, right_end))) = heap.pop() {
+        let (left, right_end) = (left.to_usize(), right_end.to_usize());
         if !alive[left] {
             continue;
         }
@@ -96,12 +148,20 @@ pub(super) fn bpe_merge(encoder: &HashMap<Vec<u8>, u32>, piece: &[u8]) -> Vec<u3
         if before != usize::MAX
             && let Some(rank) = rank_of(before, right_end)
         {
-            heap.push(Reverse((rank, before, right_end)));
+            heap.push(Reverse((
+                rank,
+                O::from_usize(before),
+                O::from_usize(right_end),
+            )));
         }
         if right_end < n {
             let after_end = next[right_end];
             if let Some(rank) = rank_of(left, after_end) {
-                heap.push(Reverse((rank, left, after_end)));
+                heap.push(Reverse((
+                    rank,
+                    O::from_usize(left),
+                    O::from_usize(after_end),
+                )));
             }
         }
     }
