@@ -4,5 +4,15 @@
   "weights": "speridlabs/idol@2731c2291fc65a797c5cb627a5e5526fc1490902",
   "python": "3.12.3",
   "uniform_draws": 9,
-  "octree_replay_matches_sample": true
+  "octree_replay_matches_sample": true,
+  "gelu": {
+    "gelu.y": {
+      "backend": "cuda",
+      "mlx": "0.32.4"
+    },
+    "gelu.y_metal": {
+      "backend": "metal",
+      "mlx": "0.32.4"
+    }
+  }
 }

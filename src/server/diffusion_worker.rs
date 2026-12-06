@@ -55,8 +55,12 @@ pub(crate) struct DiffusionServeDefaults {
     /// Per-step acceptance sampler (`--diffusion-sampler`).
     pub sampler: DiffusionSamplerKind,
     /// Confidence threshold for the confidence-threshold sampler
-    /// (`--diffusion-threshold`).
+    /// (`--diffusion-threshold`, 0.9 when the flag is not given).
     pub confidence_threshold: f32,
+    /// `--diffusion-threshold` only when it was given. Nemotron-Labs-Diffusion
+    /// reads this, so an unset flag leaves the checkpoint's
+    /// `default_diffusion_threshold` in charge.
+    pub threshold_override: Option<f32>,
     /// Optional override for the checkpoint's `max_denoising_steps`
     /// (`--max-denoising-steps`).
     pub max_denoising_steps: Option<usize>,
@@ -68,9 +72,33 @@ impl Default for DiffusionServeDefaults {
     fn default() -> Self {
         Self {
             sampler: DiffusionSamplerKind::EntropyBound,
-            confidence_threshold: 0.9,
+            confidence_threshold: DEFAULT_CONFIDENCE_THRESHOLD,
+            threshold_override: None,
             max_denoising_steps: None,
             diffusing_interval: 1,
+        }
+    }
+}
+
+/// The DiffusionGemma confidence threshold when `--diffusion-threshold` is
+/// not given.
+pub(crate) const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.9;
+
+impl DiffusionServeDefaults {
+    /// Defaults from the serve-level flags, where `threshold` is
+    /// `--diffusion-threshold` when given.
+    pub(crate) fn from_flags(
+        sampler: DiffusionSamplerKind,
+        threshold: Option<f32>,
+        max_denoising_steps: Option<usize>,
+        diffusing_interval: usize,
+    ) -> Self {
+        Self {
+            sampler,
+            confidence_threshold: threshold.unwrap_or(DEFAULT_CONFIDENCE_THRESHOLD),
+            threshold_override: threshold,
+            max_denoising_steps,
+            diffusing_interval,
         }
     }
 }
@@ -430,7 +458,7 @@ fn handle_diffusion_request(
 /// `on_token(id) -> keep_going` per committed token and returns the server
 /// finish-reason string. This keeps one copy of the tokenize / stream / cancel
 /// / usage plumbing shared by DiffusionGemma and LLaDA-2 MoE.
-fn serve_streaming_request<G>(
+pub(super) fn serve_streaming_request<G>(
     tokenizer: &MlxcelTokenizer,
     engine_prompt: &[i32],
     max_new_tokens: usize,
@@ -715,6 +743,12 @@ fn handle_llada2_request(
     );
 }
 
+// Nemotron-Labs-Diffusion block diffusion and self-speculative decoding
+// (#3792), on the same single-stream plumbing.
+#[path = "diffusion_worker_nld.rs"]
+mod nld;
+pub(crate) use nld::{NldServeSettings, run_nld_worker_loop, validate_nld_worker_startup};
+
 #[cfg(test)]
 #[path = "diffusion_worker_tests.rs"]
-mod tests;
+pub(crate) mod tests;

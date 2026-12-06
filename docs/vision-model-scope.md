@@ -81,7 +81,7 @@ Neither epic names these families, so the 2026-10-16 re-scoping does not affect 
 | Family | Disposition | Evidence |
 |---|---|---|
 | `minimax_h3` | Out of scope. | MiniMax-H3 is joint video and audio generation (T2VA, FL2VA, Ref2VA): a 50-block rectified-flow transformer, a causal 3D-conv video VAE, a DAC/BigVGAN-style audio VAE and a Qwen3-VL-32B conditioner, about 130 GB bf16 per workflow. The image runtime excludes video generation ([image-generation.md](image-generation.md)), no port issue exists, and no detection entry matches it. |
-| `nemotron_labs_diffusion` | Ported. | Not a vision model despite the name: a 3B/8B/14B text-only diffusion language model (GQA, SwiGLU, YaRN RoPE, untied diffusion head, mask token) with autoregressive, block-diffusion (block size 32) and self-speculative decode modes. `src/models/nemotron_labs_diffusion/` loads it onto the Ministral 3 decoder for the autoregressive mode and runs block diffusion through `mlxcel generate --generation-mode diffusion`; see [block-diffusion.md](block-diffusion.md#nemotron-labs-diffusion). The self-speculative mode is not ported. |
+| `nemotron_labs_diffusion` | Ported. | Not a vision model despite the name: a 3B/8B/14B text-only diffusion language model (GQA, SwiGLU, YaRN RoPE, untied diffusion head, mask token) with autoregressive, block-diffusion (block size 32) and self-speculative decode modes. `src/models/nemotron_labs_diffusion/` loads it onto the Ministral 3 decoder for the autoregressive mode and runs block diffusion and self-speculative decoding through `--generation-mode diffusion` and `--generation-mode linear_speculative` in `mlxcel generate` and `mlxcel serve`; see [block-diffusion.md](block-diffusion.md#nemotron-labs-diffusion). |
 
 ## Re-scoping a family
 

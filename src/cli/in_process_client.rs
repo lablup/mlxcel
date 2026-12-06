@@ -173,7 +173,8 @@ impl CliServerSettings {
     /// one slot (`--parallel 1`, `--max-batch-size 1`, so decode storage
     /// resolves to dense, ADR 0007), the CLI's sampling flags as server
     /// defaults, the prompt cache per [`Self::prompt_cache`], the speculative
-    /// drafter, and the KV cache mode.
+    /// drafter, the KV cache mode, and autoregressive decoding for
+    /// Nemotron-Labs-Diffusion.
     pub fn startup(&self, model_path: &Path) -> ServerStartupConfig {
         let mut startup = ServerStartupConfig {
             model_path: model_path.to_path_buf(),
@@ -204,6 +205,12 @@ impl CliServerSettings {
             draft_model_path: self.draft_model.clone(),
             draft_kind: self.draft_kind.clone(),
             draft_block_size: self.draft_block_size,
+            // The CLI chat server always decodes autoregressively. `run`
+            // sends Nemotron-Labs-Diffusion's block-diffusion and
+            // self-speculative modes to `generate`'s driver, and its REPL
+            // refuses them, so the server must not fall back to a
+            // checkpoint whose `default_generation_mode` is not `ar` (#3792).
+            nld_generation_mode: Some("ar".to_string()),
             ..ServerStartupConfig::default()
         };
         if let Some(n) = self.repeat_last_n {

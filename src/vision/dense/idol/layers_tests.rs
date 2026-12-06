@@ -143,7 +143,10 @@ fn linear_rejects_mismatched_shapes_and_bias() {
 #[test]
 fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    // `nn.GELU(approx="tanh")` outputs recorded by tests/fixtures/idol/generate_reference.py.
+    // `nn.GELU(approx="tanh")` outputs recorded by tests/fixtures/idol/generate_reference.py
+    // on each GPU backend: MLX's compiled kernel rounds 30 of these inputs
+    // differently on Metal than on CUDA (issue #3797), and mlxcel must match
+    // mlx.nn on the backend it runs on.
     let reference = mx::weights::load_safetensors(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/idol/reference.safetensors"
@@ -153,7 +156,16 @@ fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     assert_eq!(mx::array_dtype(x), mx::dtype::FLOAT16);
     let got = gelu_tanh(x).unwrap();
     assert_eq!(mx::array_dtype(&got), mx::dtype::FLOAT16);
-    let (got, want) = (host(&got), host(&reference["gelu.y"]));
+    let key = match mlxcel_core::hardware::gpu_backend_kind() {
+        mlxcel_core::hardware::GpuBackendKind::Metal => "gelu.y_metal",
+        _ => "gelu.y",
+    };
+    let (got, want) = (host(&got), host(&reference[key]));
     let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-    assert_eq!(differ, 0, "{differ} of {} f16 values differ", got.len());
+    assert_eq!(
+        differ,
+        0,
+        "{differ} of {} f16 values differ from {key}",
+        got.len()
+    );
 }

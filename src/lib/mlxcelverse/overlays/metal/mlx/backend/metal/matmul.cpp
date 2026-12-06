@@ -11,8 +11,10 @@
 // gave few-row products a 32x32 steel tile; this branch runs first, so rows up
 // to the cap never reach that tile. This runs those few
 // rows through the existing GEMV kernel as a batch: one dispatch, grid depth M,
-// the vector stride set to a row and the matrix stride to 0. Each row is
-// computed exactly as it is alone.
+// the vector stride set to a row and the matrix stride to 0. `gemv_axbpy`
+// takes a `tile_batch` that this branch sets to 1, so the transposed-matrix
+// tiling (ml-explore/mlx#4850) is chosen as for one row and each row is
+// computed exactly as it is alone (lablup/mlxcel#3797).
 //
 // `MLXCEL_DENSE_GEMV_ROWS` caps the row count; 0 restores upstream dispatch.
 // All other implementation is upstream verbatim.
@@ -1239,9 +1241,15 @@ void gemv_axbpy(
     Strides B_batch_stride = {},
     Strides C_batch_stride = {},
     float alpha = 1.0f,
-    float beta = 0.0f) {
+    float beta = 0.0f,
+    int tile_batch = -1) {
   // Collect problem info
   bool is_b_matrix = N != 1;
+  // mlxcel: the few-row branch dispatches M rows as a batch but picks tiles
+  // as for one row, so each row reduces K exactly as it does alone.
+  if (tile_batch < 0) {
+    tile_batch = batch_size_out;
+  }
 
   auto& mat = is_b_matrix ? b : a;
   auto& vec = is_b_matrix ? a : b;
@@ -1274,7 +1282,7 @@ void gemv_axbpy(
     // so split K or use smaller threadgroups
     bool large_mat = in_vector_len >= 8192 && out_vector_len >= 2048;
     size_t n_simdgroups =
-        batch_size_out * ceildiv(out_vector_len, (large_mat ? 8 : 4) * tn);
+        tile_batch * ceildiv(out_vector_len, (large_mat ? 8 : 4) * tn);
     bool few_simdgroups = tn == 4 && in_vector_len >= 256 && n_simdgroups < 128;
 
     if (large_mat && !few_simdgroups) {
@@ -1398,7 +1406,8 @@ inline void gemv(
     std::vector<array>& copies,
     Shape batch_shape = {},
     Strides A_batch_stride = {},
-    Strides B_batch_stride = {}) {
+    Strides B_batch_stride = {},
+    int tile_batch = -1) {
   return gemv_axbpy<false>(
       /* const Stream& s = */ s,
       /* metal::Device& d = */ d,
@@ -1417,7 +1426,11 @@ inline void gemv(
       /* std::vector<array>& copies = */ copies,
       /* Shape batch_shape = */ batch_shape,
       /* Strides A_batch_stride = */ A_batch_stride,
-      /* Strides B_batch_stride = */ B_batch_stride);
+      /* Strides B_batch_stride = */ B_batch_stride,
+      /* Strides C_batch_stride = */ {},
+      /* float alpha = */ 1.0f,
+      /* float beta = */ 0.0f,
+      /* int tile_batch = */ tile_batch);
 }
 
 constexpr int kDenseGemvDefaultRows = 6;
@@ -1739,7 +1752,8 @@ void Matmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         /* std::vector<array>& copies = */ copies,
         /* Shape batch_shape = */ Shape{M},
         /* Strides A_batch_stride = */ Strides{a_cols},
-        /* Strides B_batch_stride = */ Strides{0});
+        /* Strides B_batch_stride = */ Strides{0},
+        /* int tile_batch = */ 1);
   }
 
   /////////////////////////////////////////////////////////////////////////////
