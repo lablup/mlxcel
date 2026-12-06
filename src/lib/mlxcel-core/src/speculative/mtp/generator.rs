@@ -1371,18 +1371,31 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // construction; the final entry is the target's bonus), so
         // `target_logprobs[i]` is the correct log-probability for
         // `walk.new_tokens[i]`.
+        //
+        // That holds for a chain only. A tree's verify rows are its nodes, and
+        // `walk.new_tokens[i]` is the target's choice at node
+        // `accepted_path[i]`, which is `i` on a chain but not once a branch is
+        // taken (a path `[0, 2]` takes the root's second child): the row to
+        // read is the path's node.
         let mut new_tokens: Vec<i32> = Vec::with_capacity(walk.new_tokens.len());
         let mut new_logprobs: Vec<Option<TokenLogprobData>> = Vec::new();
         for (i, &tok) in walk.new_tokens.iter().enumerate() {
             new_tokens.push(tok);
             state.emitted_count += 1;
             if logprobs_config.enabled {
-                // Defensive `.get(i)`: `target_logprobs` is aligned
+                let row = match accepted_path.as_ref() {
+                    Some(path) => path.get(i).copied(),
+                    None => Some(i),
+                };
+                // Defensive `.get(row)`: `target_logprobs` is aligned
                 // 1:1 with `target_tokens` (length `actual_bs`) and
                 // `walk.new_tokens.len() <= actual_bs`, so `i` is
                 // always in range, but a missing entry degrades to
-                // `None` rather than panicking.
-                let lp = target_logprobs.as_ref().and_then(|v| v.get(i).cloned());
+                // `None` rather than panicking. A tree path holds a node for
+                // every emitted token (one more when the budget cuts the
+                // round before its bonus), and every node is a verify row,
+                // so `path[i]` is in range for the same reason.
+                let lp = row.and_then(|row| target_logprobs.as_ref()?.get(row).cloned());
                 new_logprobs.push(lp);
             }
             if state.eos_tokens.contains(&tok) || state.emitted_count >= state.max_tokens {
