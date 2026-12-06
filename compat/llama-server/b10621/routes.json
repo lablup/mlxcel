@@ -43,7 +43,7 @@
       "state": "supported",
       "issue": 1440,
       "test": "src/server/routes/health.rs",
-      "notes": "Since #1440 the ready answer is exactly b10621's 200 {\"status\": \"ok\"} and stays 200 under load (slot saturation is GET /slots?fail_on_no_slot business, so liveness probes never restart a busy server), and the not-ready answer is upstream's 503 {\"error\": {\"code\": 503, \"message\": \"Loading model\", \"type\": \"unavailable_error\"}} envelope. The former mlxcel-native rich health payload moved to GET /slots and GET /metrics.",
+      "notes": "Since #1440 the ready answer is exactly b10621's 200 {\"status\": \"ok\"} and stays 200 under load (slot saturation is GET /slots?fail_on_no_slot business, so liveness probes never restart a busy server), and the not-ready answer is upstream's 503 {\"error\": {\"code\": 503, \"message\": \"Loading model\", \"type\": \"unavailable_error\"}} envelope. The former mlxcel-native rich health payload moved to GET /slots and GET /metrics. Readiness for a server whose -m is an embedding or reranker checkpoint without its flag, like the audio-only and --embeddings/--reranking shapes, is the worker that checkpoint loads (#3799): the test is the same served-id test GET /v1/models uses, so an --embedding-model or --reranker-model side checkpoint never masks a chat worker failure.",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
@@ -79,7 +79,7 @@
       "state": "supported",
       "issue": 1440,
       "test": "src/server/routes/health.rs",
-      "notes": "Since #1440 the ready answer is exactly b10621's 200 {\"status\": \"ok\"} and stays 200 under load (slot saturation is GET /slots?fail_on_no_slot business, so liveness probes never restart a busy server), and the not-ready answer is upstream's 503 {\"error\": {\"code\": 503, \"message\": \"Loading model\", \"type\": \"unavailable_error\"}} envelope. The former mlxcel-native rich health payload moved to GET /slots and GET /metrics.",
+      "notes": "Since #1440 the ready answer is exactly b10621's 200 {\"status\": \"ok\"} and stays 200 under load (slot saturation is GET /slots?fail_on_no_slot business, so liveness probes never restart a busy server), and the not-ready answer is upstream's 503 {\"error\": {\"code\": 503, \"message\": \"Loading model\", \"type\": \"unavailable_error\"}} envelope. The former mlxcel-native rich health payload moved to GET /slots and GET /metrics. Readiness for a server whose -m is an embedding or reranker checkpoint without its flag, like the audio-only and --embeddings/--reranking shapes, is the worker that checkpoint loads (#3799): the test is the same served-id test GET /v1/models uses, so an --embedding-model or --reranker-model side checkpoint never masks a chat worker failure.",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
