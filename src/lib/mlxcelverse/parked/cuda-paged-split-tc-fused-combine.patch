@@ -1,0 +1,631 @@
+diff --git a/src/lib/mlxcelverse/kernels/paged_decode_split.cpp b/src/lib/mlxcelverse/kernels/paged_decode_split.cpp
+index 4dedf109..f0b2b01f 100644
+--- a/src/lib/mlxcelverse/kernels/paged_decode_split.cpp
++++ b/src/lib/mlxcelverse/kernels/paged_decode_split.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include <mlx/fast.h>
+ #include <mlx/ops.h>
++#include <mlx/transforms.h>
+ 
+ #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+ #include <cuda_runtime.h>
+@@ -48,6 +49,7 @@
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace mlxcel::turbo {
+@@ -367,6 +369,306 @@ constexpr const char* SPLIT_SOURCE = R"(
+     }
+ )";
+ 
++// Tensor-core variant for an FP8 pool (Report Step 54). Grid (in blocks):
++// (Hq / G, Splits, B); W warps. Each warp takes 16-key tiles of the slice and
++// runs both products on `mma.sync.m16n8k16` (f16 in, f32 accumulate) with the
++// operands swapped so the keys fill M and the (at most eight) query heads N:
++//   S^T[key][head] = K[key][:] . Q[head][:]   A = K, B = Q^T
++//   O^T[dim][head] = V^T[dim][key] . P^T      A = V^T, B = P^T
++// The reduction index of an mma may be permuted freely if both operands
++// agree, so each lane reads contiguous bytes: for K, lane (g, t) owns dims
++// [t*D/4, (t+1)*D/4) of keys g and g+8; for V, dims [g*D/8, (g+1)*D/8) of
++// keys 2t, 2t+1, 2t+8 and 2t+9. E4M3 widens to f16 exactly; Q rounds from
++// bf16 to f16 (exact in range) and P is rounded to f16, the only new
++// rounding. S^T arrives in the C layout and `movmatrix.trans` turns it into
++// the B fragment of the second product.
++constexpr const char* TC_SOURCE = R"(
++    constexpr int D = Dim;
++    constexpr int KC = D / 16;
++    constexpr int KBYTES = D / 4;
++    constexpr int KV16 = KBYTES / 16;
++    constexpr int MT = D / 16;
++    constexpr int VBYTES = D / 8;
++    constexpr int VV16 = VBYTES / 16;
++    struct alignas(16) q_vec_t {
++        unsigned int w[4];
++    };
++
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int g = lane >> 2;
++    const int t = lane & 3;
++    const int h0 = blockIdx.x * G;
++    const int kvh = h0 / NRep;
++    const int split = blockIdx.y;
++    const int b = blockIdx.z;
++    const int hq = q_shape[1];
++    const int hkv = k_pool_shape[2];
++
++    const int pb = indptr[b];
++    const int pe = indptr[b + 1];
++    const int fpo = first_page_offset[b];
++    const int lpl = last_page_len[b];
++    const int np = pe - pb;
++    int seq = np > 0 ? (np - 1) * PageSize + lpl - fpo : 0;
++    seq = seq > 0 ? seq : 0;
++    const int chunk = (seq + Splits - 1) / Splits;
++    const int t0 = split * chunk;
++    const int t1 = min(seq, t0 + chunk);
++
++    // B fragment of Q^T: lane (g, t) holds head g, dims t*D/4 + 4c + {0..3}.
++    const float scale_log2 = __int_as_float(ScaleBits) * 1.44269504089f;
++    unsigned int qf[KC][2];
++    if (g < G) {
++        constexpr int QN = KBYTES * (int)sizeof(q[0]) / 16;
++        q_vec_t qr[QN];
++        const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(
++            q + ((size_t)b * hq + h0 + g) * D + t * KBYTES);
++        #pragma unroll
++        for (int i = 0; i < QN; i++) {
++            qr[i] = qp[i];
++        }
++        auto qq = reinterpret_cast<decltype(q)>(&qr[0]);
++        #pragma unroll
++        for (int c = 0; c < KC; c++) {
++            #pragma unroll
++            for (int j = 0; j < 2; j++) {
++                qf[c][j] = pack_h2(
++                    scale_log2 * (float)qq[4 * c + 2 * j],
++                    scale_log2 * (float)qq[4 * c + 2 * j + 1]);
++            }
++        }
++    } else {
++        #pragma unroll
++        for (int c = 0; c < KC; c++) {
++            qf[c][0] = 0u;
++            qf[c][1] = 0u;
++        }
++    }
++
++    float m_run[2] = {-1e30f, -1e30f};
++    float l_run[2] = {0.f, 0.f};
++    float oacc[MT][4];
++    #pragma unroll
++    for (int i = 0; i < MT; i++) {
++        oacc[i][0] = 0.f;
++        oacc[i][1] = 0.f;
++        oacc[i][2] = 0.f;
++        oacc[i][3] = 0.f;
++    }
++
++    const size_t token_stride = (size_t)hkv * D;
++    const size_t head_off = (size_t)kvh * D;
++
++    constexpr int kMaxRows = 64;
++    __shared__ int s_rows[kMaxRows];
++    const int first_page = (fpo + t0) / PageSize;
++    const int n_rows = t1 > t0 ? (fpo + t1 - 1) / PageSize - first_page + 1 : 0;
++    const bool rows_cached = n_rows <= kMaxRows;
++    if (rows_cached) {
++        for (int i = threadIdx.x; i < n_rows; i += W * 32) {
++            s_rows[i] = indices[pb + first_page + i];
++        }
++    }
++    __syncthreads();
++
++    auto tok_base = [&](int tok) -> size_t {
++        const int a = fpo + tok;
++        const int pg = a / PageSize;
++        const int e = a - pg * PageSize;
++        const size_t row = rows_cached ? (size_t)s_rows[pg - first_page]
++                                       : (size_t)indices[pb + pg];
++        return (row * PageSize + e) * token_stride + head_off;
++    };
++    auto cvt2 = [](unsigned int x16) -> unsigned int {
++        unsigned int h2;
++        unsigned short s = (unsigned short)x16;
++        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(s));
++        return h2;
++    };
++
++    for (int tb = t0 + warp * 16; tb < t1; tb += W * 16) {
++        uint4 kr[2][KV16];
++        uint4 vr[4][VV16];
++        #pragma unroll
++        for (int r = 0; r < 2; r++) {
++            const int tok = tb + g + 8 * r;
++            if (tok < t1) {
++                const uint4* kp = reinterpret_cast<const uint4*>(
++                    k_pool + tok_base(tok) + t * KBYTES);
++                #pragma unroll
++                for (int i = 0; i < KV16; i++) {
++                    kr[r][i] = __ldg(kp + i);
++                }
++            } else {
++                #pragma unroll
++                for (int i = 0; i < KV16; i++) {
++                    kr[r][i] = make_uint4(0u, 0u, 0u, 0u);
++                }
++            }
++        }
++        #pragma unroll
++        for (int r = 0; r < 4; r++) {
++            const int tok = tb + 2 * t + (r & 1) + 8 * (r >> 1);
++            if (tok < t1) {
++                const uint4* vp = reinterpret_cast<const uint4*>(
++                    v_pool + tok_base(tok) + g * VBYTES);
++                #pragma unroll
++                for (int i = 0; i < VV16; i++) {
++                    vr[r][i] = __ldg(vp + i);
++                }
++            } else {
++                #pragma unroll
++                for (int i = 0; i < VV16; i++) {
++                    vr[r][i] = make_uint4(0u, 0u, 0u, 0u);
++                }
++            }
++        }
++
++        float s[4] = {0.f, 0.f, 0.f, 0.f};
++        const unsigned int* kw0 = reinterpret_cast<const unsigned int*>(&kr[0][0]);
++        const unsigned int* kw1 = reinterpret_cast<const unsigned int*>(&kr[1][0]);
++        #pragma unroll
++        for (int c = 0; c < KC; c++) {
++            const unsigned int a0 = cvt2(kw0[c] & 0xffffu);
++            const unsigned int a1 = cvt2(kw1[c] & 0xffffu);
++            const unsigned int a2 = cvt2(kw0[c] >> 16);
++            const unsigned int a3 = cvt2(kw1[c] >> 16);
++            asm volatile(
++                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++                : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
++                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qf[c][0]), "r"(qf[c][1]));
++        }
++        if (tb + g >= t1) {
++            s[0] = -INFINITY;
++            s[1] = -INFINITY;
++        }
++        if (tb + g + 8 >= t1) {
++            s[2] = -INFINITY;
++            s[3] = -INFINITY;
++        }
++        float mx0 = fmaxf(s[0], s[2]);
++        float mx1 = fmaxf(s[1], s[3]);
++        #pragma unroll
++        for (int off = 4; off < 32; off *= 2) {
++            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, off));
++            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, off));
++        }
++        const float nm0 = fmaxf(m_run[0], mx0);
++        const float nm1 = fmaxf(m_run[1], mx1);
++        const float f0 = exp2f(m_run[0] - nm0);
++        const float f1 = exp2f(m_run[1] - nm1);
++        m_run[0] = nm0;
++        m_run[1] = nm1;
++        const float p0 = exp2f(s[0] - nm0);
++        const float p1 = exp2f(s[1] - nm1);
++        const float p2 = exp2f(s[2] - nm0);
++        const float p3 = exp2f(s[3] - nm1);
++        const unsigned int hp01 = pack_h2(p0, p1);
++        const unsigned int hp23 = pack_h2(p2, p3);
++        // The softmax denominator sums the rounded weights the second
++        // product uses.
++        float r0, r1, r2, r3;
++        unpack_h2(hp01, r0, r1);
++        unpack_h2(hp23, r2, r3);
++        l_run[0] = l_run[0] * f0 + r0 + r2;
++        l_run[1] = l_run[1] * f1 + r1 + r3;
++        unsigned int b0, b1;
++        asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b0) : "r"(hp01));
++        asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b1) : "r"(hp23));
++
++        const unsigned int* vw0 = reinterpret_cast<const unsigned int*>(&vr[0][0]);
++        const unsigned int* vw1 = reinterpret_cast<const unsigned int*>(&vr[1][0]);
++        const unsigned int* vw2 = reinterpret_cast<const unsigned int*>(&vr[2][0]);
++        const unsigned int* vw3 = reinterpret_cast<const unsigned int*>(&vr[3][0]);
++        #pragma unroll
++        for (int i = 0; i < MT; i++) {
++            const unsigned int sel = (i & 1) ? 0x7362u : 0x5140u;
++            unsigned int x01, x23;
++            asm("prmt.b32 %0, %1, %2, %3;" : "=r"(x01) : "r"(vw0[i >> 1]), "r"(vw1[i >> 1]), "r"(sel));
++            asm("prmt.b32 %0, %1, %2, %3;" : "=r"(x23) : "r"(vw2[i >> 1]), "r"(vw3[i >> 1]), "r"(sel));
++            const unsigned int a0 = cvt2(x01 & 0xffffu);
++            const unsigned int a1 = cvt2(x01 >> 16);
++            const unsigned int a2 = cvt2(x23 & 0xffffu);
++            const unsigned int a3 = cvt2(x23 >> 16);
++            oacc[i][0] *= f0;
++            oacc[i][1] *= f1;
++            oacc[i][2] *= f0;
++            oacc[i][3] *= f1;
++            asm volatile(
++                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++                : "+f"(oacc[i][0]), "+f"(oacc[i][1]), "+f"(oacc[i][2]), "+f"(oacc[i][3])
++                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++        }
++    }
++
++    // Lanes sharing t hold the same running max; sum their denominators.
++    #pragma unroll
++    for (int off = 4; off < 32; off *= 2) {
++        l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], off);
++        l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], off);
++    }
++
++    __shared__ float s_m[W][G];
++    __shared__ float s_l[W][G];
++    __shared__ float s_o[W][G][D];
++    #pragma unroll
++    for (int j = 0; j < 2; j++) {
++        const int h = 2 * t + j;
++        if (h < G) {
++            if (g == 0) {
++                s_m[warp][h] = m_run[j];
++                s_l[warp][h] = l_run[j];
++            }
++            #pragma unroll
++            for (int i = 0; i < MT; i++) {
++                s_o[warp][h][g * VBYTES + 2 * i] = oacc[i][j];
++                s_o[warp][h][g * VBYTES + 2 * i + 1] = oacc[i][2 + j];
++            }
++        }
++    }
++    __syncthreads();
++    for (int x = threadIdx.x; x < G * D; x += W * 32) {
++        const int h = x / D;
++        const int d = x - h * D;
++        float bm = s_m[0][h];
++        #pragma unroll
++        for (int w = 1; w < W; w++) {
++            bm = fmaxf(bm, s_m[w][h]);
++        }
++        float a = 0.f;
++        float bl = 0.f;
++        #pragma unroll
++        for (int w = 0; w < W; w++) {
++            const float f = exp2f(s_m[w][h] - bm);
++            a += s_o[w][h][d] * f;
++            bl += s_l[w][h] * f;
++        }
++        const size_t p = ((size_t)b * hq + h0 + h) * Splits + split;
++        part_o[p * D + d] = a;
++        if (d == 0) {
++            part_ml[p * 2] = bm;
++            part_ml[p * 2 + 1] = bl;
++        }
++    }
++)";
++
++constexpr const char* TC_HEADER = R"(
++// f16x2 from two floats (lo in the low half), and back, without the CUDA
++// toolkit's fp16 header (lablup/mlxcel#3538).
++__device__ __forceinline__ unsigned int pack_h2(float lo, float hi) {
++    unsigned int r;
++    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
++    return r;
++}
++__device__ __forceinline__ void unpack_h2(unsigned int x, float& lo, float& hi) {
++    asm("{.reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.f32.f16 %0, l;\n cvt.f32.f16 %1, h;}"
++        : "=f"(lo), "=f"(hi) : "r"(x));
++}
++)";
++
+ // Grid (in blocks): (Hq, B); Dim threads. Folds the Splits partials of one
+ // query head exactly as `mlxcel_sdpa_decode_combine` does (no sinks).
+ constexpr const char* COMBINE_SOURCE = R"(
+@@ -463,9 +765,93 @@ constexpr const char* COMBINE_SOURCE = R"(
+     }
+ )";
+ 
++// Appended to a split source for the fused form (Report Step 55): each CTA
++// counts itself in on its (row, head block) slot of `counter` after its
++// partials are visible, and the last of the Splits CTAs folds them into
++// `out` and resets the slot, so no combine kernel runs. This mirrors the
++// TRT-LLM generation kernels SGLang runs, which reduce their KV splits in
++// the same launch. `counter` is a persistent zeroed buffer that every launch
++// leaves zeroed.
++constexpr const char* FUSED_COMBINE_SOURCE = R"(
++    {
++        __shared__ int s_last;
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            int* cnt = (int*)counter;
++            const int idx = b * (hq / G) + blockIdx.x;
++            const int prev = atomicAdd(cnt + idx, 1);
++            s_last = prev == Splits - 1;
++            if (s_last) {
++                cnt[idx] = 0;
++            }
++        }
++        __syncthreads();
++        if (s_last) {
++            __threadfence();
++            // Per head: the splits' weights and the denominator once, in
++            // shared memory, then every lane folds four dims at a time.
++            __shared__ float s_wt[G][Splits];
++            __shared__ float s_inv[G];
++            for (int h = threadIdx.x >> 5; h < G; h += blockDim.x >> 5) {
++                const int ln = threadIdx.x & 31;
++                const size_t p0 = ((size_t)b * hq + h0 + h) * Splits;
++                float bm = -1e30f;
++                for (int sp = ln; sp < Splits; sp += 32) {
++                    bm = fmaxf(bm, __ldcg(part_ml + (p0 + sp) * 2));
++                }
++                #pragma unroll
++                for (int off = 16; off > 0; off /= 2) {
++                    bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, off));
++                }
++                float den = 0.f;
++                for (int sp = ln; sp < Splits; sp += 32) {
++                    const float w = exp2f(__ldcg(part_ml + (p0 + sp) * 2) - bm);
++                    s_wt[h][sp] = w;
++                    den += w * __ldcg(part_ml + (p0 + sp) * 2 + 1);
++                }
++                #pragma unroll
++                for (int off = 16; off > 0; off /= 2) {
++                    den += __shfl_xor_sync(0xffffffffu, den, off);
++                }
++                if (ln == 0) {
++                    s_inv[h] = den == 0.f ? 0.f : 1.f / den;
++                }
++            }
++            __syncthreads();
++            for (int x = threadIdx.x; x < G * (D / 4); x += blockDim.x) {
++                const int h = x / (D / 4);
++                const int d4 = x - h * (D / 4);
++                const size_t p0 = ((size_t)b * hq + h0 + h) * Splits;
++                const float4* po = reinterpret_cast<const float4*>(part_o + p0 * D) + d4;
++                float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
++                #pragma unroll 8
++                for (int sp = 0; sp < Splits; sp++) {
++                    const float w = s_wt[h][sp];
++                    const float4 v = __ldcg(po + (size_t)sp * (D / 4));
++                    acc.x += w * v.x;
++                    acc.y += w * v.y;
++                    acc.z += w * v.z;
++                    acc.w += w * v.w;
++                }
++                const float inv = s_inv[h];
++                const size_t ob = ((size_t)b * hq + h0 + h) * D + d4 * 4;
++                out[ob + 0] = acc.x * inv;
++                out[ob + 1] = acc.y * inv;
++                out[ob + 2] = acc.z * inv;
++                out[ob + 3] = acc.w * inv;
++            }
++        }
++    }
++)";
++
+ struct Kernels {
+     std::optional<mlx::core::fast::CustomKernelFunction> split_float;
+     std::optional<mlx::core::fast::CustomKernelFunction> split_fp8;
++    std::optional<mlx::core::fast::CustomKernelFunction> split_tc;
++    std::optional<mlx::core::fast::CustomKernelFunction> split_float_fused;
++    std::optional<mlx::core::fast::CustomKernelFunction> split_fp8_fused;
++    std::optional<mlx::core::fast::CustomKernelFunction> split_tc_fused;
+     std::optional<mlx::core::fast::CustomKernelFunction> combine;
+     std::once_flag once;
+ };
+@@ -480,6 +866,19 @@ Kernels& kernels() {
+             "mlxcel_paged_decode_split", in, out, SPLIT_SOURCE, SPLIT_HEADER_FLOAT);
+         k.split_fp8 = mlx::core::fast::cuda_kernel(
+             "mlxcel_paged_decode_split_fp8", in, out, SPLIT_SOURCE, SPLIT_HEADER_FP8);
++        k.split_tc = mlx::core::fast::cuda_kernel(
++            "mlxcel_paged_decode_split_tc", in, out, TC_SOURCE, TC_HEADER);
++        std::vector<std::string> in_f = in;
++        in_f.push_back("counter");
++        const std::vector<std::string> out_f = {"part_o", "part_ml", "out"};
++        const std::string split_f = std::string(SPLIT_SOURCE) + FUSED_COMBINE_SOURCE;
++        const std::string tc_f = std::string(TC_SOURCE) + FUSED_COMBINE_SOURCE;
++        k.split_float_fused = mlx::core::fast::cuda_kernel(
++            "mlxcel_paged_decode_split_fused", in_f, out_f, split_f, SPLIT_HEADER_FLOAT);
++        k.split_fp8_fused = mlx::core::fast::cuda_kernel(
++            "mlxcel_paged_decode_split_fp8_fused", in_f, out_f, split_f, SPLIT_HEADER_FP8);
++        k.split_tc_fused = mlx::core::fast::cuda_kernel(
++            "mlxcel_paged_decode_split_tc_fused", in_f, out_f, tc_f, TC_HEADER);
+         k.combine = mlx::core::fast::cuda_kernel(
+             "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"}, COMBINE_SOURCE);
+     });
+@@ -510,6 +909,33 @@ bool split_enabled() {
+     return on;
+ }
+ 
++bool fused_combine_enabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("MLXCEL_PAGED_SPLIT_FUSED");
++        return !(e && std::string(e) == "0");
++    }();
++    return on;
++}
++
++// One counter slot per (row, head block) of a launch. Every fused launch
++// leaves its slots at zero, so launches in order on one stream share a
++// buffer; each stream gets its own so two streams never race on a slot.
++constexpr int kCounterSlots = 16384;
++
++mlx::core::array split_counter() {
++    static std::mutex mu;
++    static std::unordered_map<int, mlx::core::array> bufs;
++    const int sidx = mlx::core::default_stream(mlx::core::default_device()).index;
++    std::lock_guard<std::mutex> lock(mu);
++    auto it = bufs.find(sidx);
++    if (it == bufs.end()) {
++        auto z = mlx::core::zeros({kCounterSlots}, mlx::core::int32);
++        mlx::core::eval(z);
++        it = bufs.emplace(sidx, z).first;
++    }
++    return it->second;
++}
++
+ } // namespace
+ 
+ bool paged_decode_split_eligible(
+@@ -602,44 +1028,118 @@ mlx::core::array paged_decode_split(
+     const bool fp8 = k_pool.dtype() == mlx::core::uint8;
+ 
+     auto& ks = kernels();
+-    std::vector<std::pair<std::string, TemplateArg>> split_args = {
+-        {"Dim", d},
+-        {"G", g},
+-        {"NRep", n_rep},
+-        {"PageSize", page_size},
+-        {"Splits", splits},
+-        {"Lpt", lpt},
+-        {"ScaleBits", scale_bits},
+-        {"QType", q.dtype()},
+-        {"KVType", k_pool.dtype()},
+-        {"VType", v_pool.dtype()},
+-    };
+-    auto parts = (fp8 ? *ks.split_fp8 : *ks.split_float)(
+-        {q, k_pool, v_pool, indices, indptr, last_page_len, first_page_offset},
+-        {Shape{b, hq, splits, d}, Shape{b, hq, splits, 2}},
+-        {mlx::core::float32, mlx::core::float32},
+-        std::make_tuple(128 * head_blocks, splits, b),
+-        std::make_tuple(128, 1, 1),
+-        split_args,
+-        std::nullopt,
+-        false,
+-        {});
+-    std::vector<std::pair<std::string, TemplateArg>> combine_args = {
+-        {"Dim", d},
+-        {"Splits", splits},
+-        {"OType", q.dtype()},
++    static const int tc_env = [] {
++        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_TC");
++        return v != nullptr ? std::atoi(v) : 0;
++    }();
++    static const int tc_warps = [] {
++        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_TC_WARPS");
++        const int w = v != nullptr ? std::atoi(v) : 4;
++        return w == 1 || w == 2 || w == 8 ? w : 4;
++    }();
++    static const int tc_ctas = [] {
++        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_TC_CTAS");
++        const int c = v != nullptr ? std::atoi(v) : 4;
++        return c >= 1 && c <= 32 ? c : 4;
++    }();
++    // Launches one split kernel and folds its partials, in the same launch
++    // through the per-stream counter (`MLXCEL_PAGED_SPLIT_FUSED`, on by
++    // default) or with the separate combine kernel.
++    auto run = [&](mlx::core::fast::CustomKernelFunction& split_k,
++                   mlx::core::fast::CustomKernelFunction& fused_k,
++                   std::vector<std::pair<std::string, TemplateArg>> args,
++                   int blocks,
++                   int nsplits,
++                   int threads) -> mlx::core::array {
++        const std::vector<mlx::core::array> ins = {
++            q, k_pool, v_pool, indices, indptr, last_page_len, first_page_offset};
++        if (fused_combine_enabled() && b * blocks <= kCounterSlots) {
++            std::vector<mlx::core::array> ins_f = ins;
++            ins_f.push_back(split_counter());
++            auto r = fused_k(
++                ins_f,
++                {Shape{b, hq, nsplits, d}, Shape{b, hq, nsplits, 2}, Shape{b, hq, 1, d}},
++                {mlx::core::float32, mlx::core::float32, q.dtype()},
++                std::make_tuple(threads * blocks, nsplits, b),
++                std::make_tuple(threads, 1, 1),
++                args,
++                std::nullopt,
++                false,
++                {});
++            return r[2];
++        }
++        auto parts = split_k(
++            ins,
++            {Shape{b, hq, nsplits, d}, Shape{b, hq, nsplits, 2}},
++            {mlx::core::float32, mlx::core::float32},
++            std::make_tuple(threads * blocks, nsplits, b),
++            std::make_tuple(threads, 1, 1),
++            args,
++            std::nullopt,
++            false,
++            {});
++        std::vector<std::pair<std::string, TemplateArg>> combine_args = {
++            {"Dim", d},
++            {"Splits", nsplits},
++            {"OType", q.dtype()},
++        };
++        return (*ks.combine)(
++            {parts[0], parts[1]},
++            {Shape{b, hq, 1, d}},
++            {q.dtype()},
++            std::make_tuple(d * hq, b, 1),
++            std::make_tuple(d, 1, 1),
++            combine_args,
++            std::nullopt,
++            false,
++            {})[0];
+     };
+-    auto out = (*ks.combine)(
+-        {parts[0], parts[1]},
+-        {Shape{b, hq, 1, d}},
+-        {q.dtype()},
+-        std::make_tuple(d * hq, b, 1),
+-        std::make_tuple(d, 1, 1),
+-        combine_args,
+-        std::nullopt,
+-        false,
+-        {});
+-    return out[0];
++
++    if (tc_env == 1 && fp8 && d == 256) {
++        int tg = std::min(n_rep, 8);
++        while (n_rep % tg != 0) {
++            tg--;
++        }
++        const int tblocks = hq / tg;
++        int tsplits = std::max(1, (tc_ctas * sm_count()) / std::max(1, tblocks * b));
++        tsplits = std::min(tsplits, 256);
++        return run(
++            *ks.split_tc,
++            *ks.split_tc_fused,
++            {
++                {"Dim", d},
++                {"G", tg},
++                {"NRep", n_rep},
++                {"PageSize", page_size},
++                {"Splits", tsplits},
++                {"W", tc_warps},
++                {"ScaleBits", scale_bits},
++                {"QType", q.dtype()},
++                {"KVType", k_pool.dtype()},
++                {"VType", v_pool.dtype()},
++            },
++            tblocks,
++            tsplits,
++            32 * tc_warps);
++    }
++    return run(
++        fp8 ? *ks.split_fp8 : *ks.split_float,
++        fp8 ? *ks.split_fp8_fused : *ks.split_float_fused,
++        {
++            {"Dim", d},
++            {"G", g},
++            {"NRep", n_rep},
++            {"PageSize", page_size},
++            {"Splits", splits},
++            {"Lpt", lpt},
++            {"ScaleBits", scale_bits},
++            {"QType", q.dtype()},
++            {"KVType", k_pool.dtype()},
++            {"VType", v_pool.dtype()},
++        },
++        head_blocks,
++        splits,
++        128);
+ }
+ 
+ } // namespace mlxcel::turbo

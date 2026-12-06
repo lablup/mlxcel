@@ -367,6 +367,326 @@ constexpr const char* SPLIT_SOURCE = R"(
     }
 )";
 
+// Ring variant of the tensor-core kernel (Report Step 56): each warp streams
+// its 16-key tiles through a `Stages`-deep cp.async ring in dynamic shared
+// memory, so `Stages - 1` tiles of K and V are in flight while one is
+// computed. Fragments come from shared memory; the dims a lane owns are
+// permuted so the 16-byte fragment loads of a quarter warp hit distinct
+// banks (K rows 320 bytes apart, V rows 272).
+constexpr const char* TCR_SOURCE = R"(
+    constexpr int D = Dim;
+    static_assert(D == 256, "ring kernel: head dim 256");
+    constexpr int KC = D / 16;
+    constexpr int MT = D / 16;
+    constexpr int RK = 320;
+    constexpr int RV = 272;
+    constexpr int SK = 16 * RK;
+    constexpr int SV = 16 * RV;
+    constexpr int STAGE = SK + SV;
+    struct alignas(16) q_vec_t {
+        unsigned int w[4];
+    };
+    extern __shared__ __align__(16) unsigned char ring_smem[];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int h0 = blockIdx.x * G;
+    const int kvh = h0 / NRep;
+    const int split = blockIdx.y;
+    const int b = blockIdx.z;
+    const int hq = q_shape[1];
+    const int hkv = k_pool_shape[2];
+
+    const int pb = indptr[b];
+    const int pe = indptr[b + 1];
+    const int fpo = first_page_offset[b];
+    const int lpl = last_page_len[b];
+    const int np = pe - pb;
+    int seq = np > 0 ? (np - 1) * PageSize + lpl - fpo : 0;
+    seq = seq > 0 ? seq : 0;
+    const int chunk = (seq + Splits - 1) / Splits;
+    const int t0 = split * chunk;
+    const int t1 = min(seq, t0 + chunk);
+
+    // Lane t owns K dims (4i + t) * 16 + 4w + {0..3} at mma step c = 4i + w.
+    const float scale_log2 = __int_as_float(ScaleBits) * 1.44269504089f;
+    unsigned int qf[KC][2];
+    if (g < G) {
+        const auto* qrow = q + ((size_t)b * hq + h0 + g) * D;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            constexpr int QN = 16 * (int)sizeof(q[0]) / 16;
+            q_vec_t qr[QN];
+            const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(qrow + (4 * i + t) * 16);
+            #pragma unroll
+            for (int n = 0; n < QN; n++) {
+                qr[n] = qp[n];
+            }
+            auto qq = reinterpret_cast<decltype(q)>(&qr[0]);
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                qf[4 * i + w][0] = pack_h2(scale_log2 * (float)qq[4 * w], scale_log2 * (float)qq[4 * w + 1]);
+                qf[4 * i + w][1] = pack_h2(scale_log2 * (float)qq[4 * w + 2], scale_log2 * (float)qq[4 * w + 3]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < KC; c++) {
+            qf[c][0] = 0u;
+            qf[c][1] = 0u;
+        }
+    }
+
+    float m_run[2] = {-1e30f, -1e30f};
+    float l_run[2] = {0.f, 0.f};
+    float oacc[MT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; i++) {
+        oacc[i][0] = 0.f;
+        oacc[i][1] = 0.f;
+        oacc[i][2] = 0.f;
+        oacc[i][3] = 0.f;
+    }
+
+    const size_t token_stride = (size_t)hkv * D;
+    const size_t head_off = (size_t)kvh * D;
+
+    constexpr int kMaxRows = 64;
+    __shared__ int s_rows[kMaxRows];
+    const int first_page = (fpo + t0) / PageSize;
+    const int n_rows = t1 > t0 ? (fpo + t1 - 1) / PageSize - first_page + 1 : 0;
+    const bool rows_cached = n_rows <= kMaxRows;
+    if (rows_cached) {
+        for (int i = threadIdx.x; i < n_rows; i += W * 32) {
+            s_rows[i] = indices[pb + first_page + i];
+        }
+    }
+    __syncthreads();
+
+    unsigned char* my_ring = ring_smem + (size_t)warp * Stages * STAGE;
+    const int n_tiles_all = (t1 - t0 + 15) / 16;
+    const int n_my = n_tiles_all > warp ? (n_tiles_all - warp + W - 1) / W : 0;
+
+    // Lane copies chunk (lane & 15) of keys 2kk + (lane >> 4), kk < 8, of K
+    // and of V: sixteen 16-byte cp.async per lane per tile.
+    auto issue = [&](int jt) {
+        const int tb = t0 + (jt * W + warp) * 16;
+        unsigned char* st = my_ring + (jt % Stages) * STAGE;
+        const int ck = lane & 15;
+        #pragma unroll
+        for (int kk = 0; kk < 8; kk++) {
+            const int key = 2 * kk + (lane >> 4);
+            const int tok = tb + key;
+            const bool ok = tok < t1;
+            size_t base = 0;
+            if (ok) {
+                const int a = fpo + tok;
+                const int pg = a / PageSize;
+                const int e = a - pg * PageSize;
+                const size_t row = rows_cached ? (size_t)s_rows[pg - first_page]
+                                               : (size_t)indices[pb + pg];
+                base = (row * PageSize + e) * token_stride + head_off + ck * 16;
+            }
+            const unsigned dk = (unsigned)__cvta_generic_to_shared(st + key * RK + ck * 16);
+            const unsigned dv = (unsigned)__cvta_generic_to_shared(st + SK + key * RV + ck * 16);
+            const int nb = ok ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(dk), "l"(k_pool + base), "r"(nb));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(dv), "l"(v_pool + base), "r"(nb));
+        }
+    };
+    auto cvt2 = [](unsigned int x16) -> unsigned int {
+        unsigned int h2;
+        unsigned short s = (unsigned short)x16;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(s));
+        return h2;
+    };
+
+    #pragma unroll
+    for (int s0 = 0; s0 < Stages - 1; s0++) {
+        if (s0 < n_my) {
+            issue(s0);
+        }
+        asm volatile("cp.async.commit_group;");
+    }
+    for (int j = 0; j < n_my; j++) {
+        if (j + Stages - 1 < n_my) {
+            issue(j + Stages - 1);
+        }
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 1));
+        __syncwarp();
+        const unsigned char* st = my_ring + (j % Stages) * STAGE;
+        const int tb = t0 + (j * W + warp) * 16;
+
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint4 k0 = *reinterpret_cast<const uint4*>(st + g * RK + (4 * i + t) * 16);
+            const uint4 k1 = *reinterpret_cast<const uint4*>(st + (g + 8) * RK + (4 * i + t) * 16);
+            const unsigned int w0[4] = {k0.x, k0.y, k0.z, k0.w};
+            const unsigned int w1[4] = {k1.x, k1.y, k1.z, k1.w};
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                const unsigned int a0 = cvt2(w0[w] & 0xffffu);
+                const unsigned int a1 = cvt2(w1[w] & 0xffffu);
+                const unsigned int a2 = cvt2(w0[w] >> 16);
+                const unsigned int a3 = cvt2(w1[w] >> 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qf[4 * i + w][0]), "r"(qf[4 * i + w][1]));
+            }
+        }
+        if (tb + g >= t1) {
+            s[0] = -INFINITY;
+            s[1] = -INFINITY;
+        }
+        if (tb + g + 8 >= t1) {
+            s[2] = -INFINITY;
+            s[3] = -INFINITY;
+        }
+        float mx0 = fmaxf(s[0], s[2]);
+        float mx1 = fmaxf(s[1], s[3]);
+        #pragma unroll
+        for (int off = 4; off < 32; off *= 2) {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, off));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, off));
+        }
+        const float nm0 = fmaxf(m_run[0], mx0);
+        const float nm1 = fmaxf(m_run[1], mx1);
+        const float f0 = exp2f(m_run[0] - nm0);
+        const float f1 = exp2f(m_run[1] - nm1);
+        m_run[0] = nm0;
+        m_run[1] = nm1;
+        const unsigned int hp01 = pack_h2(exp2f(s[0] - nm0), exp2f(s[1] - nm1));
+        const unsigned int hp23 = pack_h2(exp2f(s[2] - nm0), exp2f(s[3] - nm1));
+        float r0, r1, r2, r3;
+        unpack_h2(hp01, r0, r1);
+        unpack_h2(hp23, r2, r3);
+        l_run[0] = l_run[0] * f0 + r0 + r2;
+        l_run[1] = l_run[1] * f1 + r1 + r3;
+        unsigned int b0, b1;
+        asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b0) : "r"(hp01));
+        asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b1) : "r"(hp23));
+
+        // V: lane g owns dims (8i + g) * 16 + {0..15}, i < 2, of keys
+        // 2t, 2t+1, 2t+8, 2t+9; m-tile mt reads byte pair 2mt of those 32.
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            uint4 vv[4];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int kk = 2 * t + (r & 1) + 8 * (r >> 1);
+                vv[r] = *reinterpret_cast<const uint4*>(st + SK + kk * RV + (8 * i + g) * 16);
+            }
+            const unsigned int* vw0 = reinterpret_cast<const unsigned int*>(&vv[0]);
+            const unsigned int* vw1 = reinterpret_cast<const unsigned int*>(&vv[1]);
+            const unsigned int* vw2 = reinterpret_cast<const unsigned int*>(&vv[2]);
+            const unsigned int* vw3 = reinterpret_cast<const unsigned int*>(&vv[3]);
+            #pragma unroll
+            for (int q8 = 0; q8 < 8; q8++) {
+                const int mt = 8 * i + q8;
+                const unsigned int sel = (q8 & 1) ? 0x7362u : 0x5140u;
+                unsigned int x01, x23;
+                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(x01) : "r"(vw0[q8 >> 1]), "r"(vw1[q8 >> 1]), "r"(sel));
+                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(x23) : "r"(vw2[q8 >> 1]), "r"(vw3[q8 >> 1]), "r"(sel));
+                const unsigned int a0 = cvt2(x01 & 0xffffu);
+                const unsigned int a1 = cvt2(x01 >> 16);
+                const unsigned int a2 = cvt2(x23 & 0xffffu);
+                const unsigned int a3 = cvt2(x23 >> 16);
+                oacc[mt][0] *= f0;
+                oacc[mt][1] *= f1;
+                oacc[mt][2] *= f0;
+                oacc[mt][3] *= f1;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(oacc[mt][0]), "+f"(oacc[mt][1]), "+f"(oacc[mt][2]), "+f"(oacc[mt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncwarp();
+    }
+    asm volatile("cp.async.wait_group 0;");
+
+    #pragma unroll
+    for (int off = 4; off < 32; off *= 2) {
+        l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], off);
+        l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], off);
+    }
+
+    // The ring is free now: reuse it for the cross-warp merge.
+    __syncthreads();
+    float* s_o = reinterpret_cast<float*>(ring_smem);
+    __shared__ float s_m[W][G];
+    __shared__ float s_l[W][G];
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        const int h = 2 * t + j;
+        if (h < G) {
+            if (g == 0) {
+                s_m[warp][h] = m_run[j];
+                s_l[warp][h] = l_run[j];
+            }
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                const int dim = (8 * (mt >> 3) + g) * 16 + 2 * (mt & 7);
+                s_o[(warp * G + h) * D + dim] = oacc[mt][j];
+                s_o[(warp * G + h) * D + dim + 1] = oacc[mt][2 + j];
+            }
+        }
+    }
+    __syncthreads();
+    for (int x = threadIdx.x; x < G * D; x += W * 32) {
+        const int h = x / D;
+        const int d = x - h * D;
+        float bm = s_m[0][h];
+        #pragma unroll
+        for (int w = 1; w < W; w++) {
+            bm = fmaxf(bm, s_m[w][h]);
+        }
+        float a = 0.f;
+        float bl = 0.f;
+        #pragma unroll
+        for (int w = 0; w < W; w++) {
+            const float f = exp2f(s_m[w][h] - bm);
+            a += s_o[(w * G + h) * D + d] * f;
+            bl += s_l[w][h] * f;
+        }
+#ifdef MLXCEL_TCR_DIRECT
+        // One split: this CTA holds the whole softmax, so it normalizes and
+        // writes the output itself and no combine kernel runs.
+        out[((size_t)b * hq + h0 + h) * D + d] = bl == 0.f ? 0.f : a * (1.f / bl);
+#else
+        const size_t p = ((size_t)b * hq + h0 + h) * Splits + split;
+        part_o[p * D + d] = a;
+        if (d == 0) {
+            part_ml[p * 2] = bm;
+            part_ml[p * 2 + 1] = bl;
+        }
+#endif
+    }
+)";
+
+constexpr const char* TC_HEADER = R"(
+// f16x2 from two floats (lo in the low half), and back, without the CUDA
+// toolkit's fp16 header (lablup/mlxcel#3538).
+__device__ __forceinline__ unsigned int pack_h2(float lo, float hi) {
+    unsigned int r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+__device__ __forceinline__ void unpack_h2(unsigned int x, float& lo, float& hi) {
+    asm("{.reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.f32.f16 %0, l;\n cvt.f32.f16 %1, h;}"
+        : "=f"(lo), "=f"(hi) : "r"(x));
+}
+)";
+
 // Grid (in blocks): (Hq, B); Dim threads. Folds the Splits partials of one
 // query head exactly as `mlxcel_sdpa_decode_combine` does (no sinks).
 constexpr const char* COMBINE_SOURCE = R"(
@@ -463,9 +783,20 @@ constexpr const char* COMBINE_SOURCE = R"(
     }
 )";
 
+// Eight warps, each with a ring of three 16-key stages of K and V
+// (16 * 320 + 16 * 272 bytes per stage): 227 KB, inside the B200's 227 KB
+// per-block limit. Four warps (one per scheduler) left the mma, shared
+// load and FP8 conversion latencies exposed (14.3 us); four stages gained
+// nothing over three, two lost 0.2 us.
+constexpr int kRingWarps = 8;
+constexpr int kRingStages = 3;
+constexpr int kRingSmemBytes = kRingWarps * kRingStages * (16 * 320 + 16 * 272);
+
 struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_float;
     std::optional<mlx::core::fast::CustomKernelFunction> split_fp8;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct;
     std::optional<mlx::core::fast::CustomKernelFunction> combine;
     std::once_flag once;
 };
@@ -480,6 +811,13 @@ Kernels& kernels() {
             "mlxcel_paged_decode_split", in, out, SPLIT_SOURCE, SPLIT_HEADER_FLOAT);
         k.split_fp8 = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_split_fp8", in, out, SPLIT_SOURCE, SPLIT_HEADER_FP8);
+        k.split_tcr = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr", in, out, TCR_SOURCE, TC_HEADER, true,
+            kRingSmemBytes);
+        k.split_tcr_direct = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_direct", in, {"out"},
+            std::string("#define MLXCEL_TCR_DIRECT\n") + TCR_SOURCE, TC_HEADER, true,
+            kRingSmemBytes);
         k.combine = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"}, COMBINE_SOURCE);
     });
@@ -500,6 +838,29 @@ int sm_count() {
         return v > 0 ? v : 132;
     }();
     return n;
+}
+
+// The ring kernel needs the E4M3 pair conversion (sm_89) and its 227 KB
+// of dynamic shared memory per block (sm_90 and later).
+bool ring_supported() {
+    static const bool ok = [] {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+        int dev = 0;
+        int major = 0;
+        int smem = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+                cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        return major >= 9 && smem >= kRingSmemBytes;
+#else
+        return false;
+#endif
+    }();
+    return ok;
 }
 
 bool split_enabled() {
@@ -602,6 +963,74 @@ mlx::core::array paged_decode_split(
     const bool fp8 = k_pool.dtype() == mlx::core::uint8;
 
     auto& ks = kernels();
+    auto combine = [&](const mlx::core::array& part_o,
+                       const mlx::core::array& part_ml,
+                       int nsplits) -> mlx::core::array {
+        std::vector<std::pair<std::string, TemplateArg>> combine_args = {
+            {"Dim", d},
+            {"Splits", nsplits},
+            {"OType", q.dtype()},
+        };
+        return (*ks.combine)(
+            {part_o, part_ml},
+            {Shape{b, hq, 1, d}},
+            {q.dtype()},
+            std::make_tuple(d * hq, b, 1),
+            std::make_tuple(d, 1, 1),
+            combine_args,
+            std::nullopt,
+            false,
+            {})[0];
+    };
+    const std::vector<mlx::core::array> ins = {
+        q, k_pool, v_pool, indices, indptr, last_page_len, first_page_offset};
+
+    // An FP8 pool at head dim 256 takes the tensor-core ring kernel (Report
+    // Step 56): eight warps of a three-deep ring, and one CTA per (row,
+    // query-head group) slice, with as many slices as fill about one wave.
+    // At eight rows of Gemma 4 31B that is one slice, which writes the
+    // output itself: the sliding layer drops from 14.4 + 2.3 us (split and
+    // combine) to 10.8 us on a B200. `MLXCEL_PAGED_SPLIT_RING=0` takes the
+    // CUDA-core kernel instead.
+    static const bool ring_on = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_RING");
+        return !(v && std::string(v) == "0");
+    }();
+    if (ring_on && fp8 && d == 256 && ring_supported()) {
+        int tg = std::min(n_rep, 8);
+        while (n_rep % tg != 0) {
+            tg--;
+        }
+        const int tblocks = hq / tg;
+        const int tsplits = std::min(256, std::max(1, sm_count() / std::max(1, tblocks * b)));
+        std::vector<std::pair<std::string, TemplateArg>> tcr_args = {
+            {"Dim", d},
+            {"G", tg},
+            {"NRep", n_rep},
+            {"PageSize", page_size},
+            {"Splits", tsplits},
+            {"W", kRingWarps},
+            {"Stages", kRingStages},
+            {"ScaleBits", scale_bits},
+            {"QType", q.dtype()},
+            {"KVType", k_pool.dtype()},
+            {"VType", v_pool.dtype()},
+        };
+        const auto grid = std::make_tuple(32 * kRingWarps * tblocks, tsplits, b);
+        const auto block = std::make_tuple(32 * kRingWarps, 1, 1);
+        if (tsplits == 1) {
+            return (*ks.split_tcr_direct)(
+                ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,
+                std::nullopt, false, {})[0];
+        }
+        auto parts = (*ks.split_tcr)(
+            ins,
+            {Shape{b, hq, tsplits, d}, Shape{b, hq, tsplits, 2}},
+            {mlx::core::float32, mlx::core::float32},
+            grid, block, tcr_args, std::nullopt, false, {});
+        return combine(parts[0], parts[1], tsplits);
+    }
+
     std::vector<std::pair<std::string, TemplateArg>> split_args = {
         {"Dim", d},
         {"G", g},
@@ -615,7 +1044,7 @@ mlx::core::array paged_decode_split(
         {"VType", v_pool.dtype()},
     };
     auto parts = (fp8 ? *ks.split_fp8 : *ks.split_float)(
-        {q, k_pool, v_pool, indices, indptr, last_page_len, first_page_offset},
+        ins,
         {Shape{b, hq, splits, d}, Shape{b, hq, splits, 2}},
         {mlx::core::float32, mlx::core::float32},
         std::make_tuple(128 * head_blocks, splits, b),
@@ -624,22 +1053,7 @@ mlx::core::array paged_decode_split(
         std::nullopt,
         false,
         {});
-    std::vector<std::pair<std::string, TemplateArg>> combine_args = {
-        {"Dim", d},
-        {"Splits", splits},
-        {"OType", q.dtype()},
-    };
-    auto out = (*ks.combine)(
-        {parts[0], parts[1]},
-        {Shape{b, hq, 1, d}},
-        {q.dtype()},
-        std::make_tuple(d * hq, b, 1),
-        std::make_tuple(d, 1, 1),
-        combine_args,
-        std::nullopt,
-        false,
-        {});
-    return out[0];
+    return combine(parts[0], parts[1], splits);
 }
 
 } // namespace mlxcel::turbo

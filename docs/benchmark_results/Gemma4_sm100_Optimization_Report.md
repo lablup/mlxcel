@@ -1062,6 +1062,86 @@ Logit trace (W16 MLP, eight rows against the one-row reference, 512 positions): 
 
 One default run gave 400.8 tok/s at c=8 (TPOT 16.55 ms); the rerun right after gave 628.2, and no other process held the GPU, so it is recorded here and not counted.
 
+## Step 54: tensor-core split attention with register loads (parked)
+
+The first attempt at SGLang's 9.5 us sliding attention moved both products onto `mma.sync.m16n8k16` (f16 in, f32 accumulate) with the operands swapped so keys fill M and the query heads N: S^T = K . Q^T, then O^T = V^T . P^T. The reduction index of an mma can be permuted as long as both operands agree, so each lane reads contiguous bytes (for K, lane (g, t) owns dims [64t, 64t+64) of keys g and g+8; for V, dims [32g, 32g+32) of keys 2t, 2t+1, 2t+8, 2t+9), E4M3 widens to f16 exactly with one `cvt.rn.f16x2.e4m3x2` per pair (a third of the conversions the CUDA-core kernel does), and `movmatrix.sync.aligned.m8n8.trans.b16` turns the S^T accumulator into the B fragment of the second product. The query rounds from bf16 to f16 (exact in range) and the softmax weights are rounded to f16; the denominator sums the rounded weights. The paged split test gives RMS 4.98e-4 against the gathered window (4.90e-4 for the native pool).
+
+Each warp loads a 16-key tile into registers, waits, and computes, as the CUDA-core kernel does. Server nsys at eight rows (sliding split, the combine adds 2.3 us in every row):
+
+| Warps per CTA, CTAs per SM target | sliding split | step |
+|---|---|---|
+| CUDA-core kernel (Step 53) | 14.4 us | 8.29 ms |
+| 8 warps, 4 | 22.1 us | 8.66 ms |
+| 4 warps, 4 | 16.8 us | 8.40 ms |
+| 2 warps, 4 | 14.2 us | 8.27 ms |
+| 1 warp, 4 | 18.6 us | 8.49 ms |
+| 1 warp, 8 (9 splits) | 14.4 us (+2.8 combine) | 8.31 ms |
+| 2 warps, 8 (9 splits) | 16.4 us (+2.8 combine) | 8.41 ms |
+
+Fewer warps per CTA got faster, which points at how many CTAs fit on an SM at the register count, not at the arithmetic. Moving the arithmetic to the tensor cores did not change the time, so the kernel is bound by memory latency and occupancy rather than by its instructions. Nsight Compute could not confirm it: under `ncu` (2026.3.0) both the server and the unit test binary abort in `cublasLtCreate` (status 1). Parked with Step 55 (`parked/cuda-paged-split-tc-fused-combine.patch`).
+
+## Step 55: what SGLang's attention does differently, and an in-launch combine (parked)
+
+Reading SGLang's decode path (`sglang/srt/layers/attention/trtllm_mha_backend.py`) and FlashInfer's launcher for the TRT-LLM generation kernels (`flashinfer/data/include/flashinfer/trtllm/fmha/fmhaKernels.cuh`, `computeCtaAndClusterConfig`) gives these differences from our split kernel:
+
+- The KV memory layout is the same: SGLang stores [page, slot, head, dim] and hands the kernel an HND view through strides (`_reshape_paged_kv_cache`). Pages are 64 tokens against our 32.
+- The sliding layer is not split. With 8 rows x 16 KV heads = 128 base CTAs, `oneWaveSplits = 148 / 128 = 1`, multi-CTA KV mode is disabled and the persistent kernel runs: grid (1, 16, 8), 512 threads, 9.47 us, no reduction kernel. We ran 4 splits (512 CTAs) plus a 2.3 us combine.
+- When it does split (the global layer, grid (4, 4, 8), 11.05 us; one row's sliding layer, (3, 16, 1) as a 3-CTA cluster, 6.58 us), the partials are folded in the same launch: through a counter buffer (`multiCtasKvCounterPtr`) or in cluster shared memory.
+- The tensor cores read FP8 directly: Q is cast to E4M3 (`q.to(torch.float8_e4m3fn)`) and the kernel is `QkvE4m3OBfloat16`, so no conversion runs. K and V come in 256-key tiles (`Kv256`) through a multi-stage pipeline in a 512-thread CTA.
+
+The cheap item first: fold the combine into the split kernel. Each CTA writes its partials, issues `__threadfence()`, and counts itself in on a per-stream counter slot (one per row and head block); the last of the Splits CTAs reads every partial with `__ldcg`, writes the output, and resets the slot, so the persistent buffer stays zeroed across launches and CUDA graph replays. The paged split tests pass, the FP8 bit-identity test included.
+
+| Variant | sliding | global | step |
+|---|---|---|---|
+| Split + combine kernel | 14.4 + 2.3 us | 26.3 + 3.1 us | 8.29 ms |
+| Fused, scalar fold | 17.4 us | 46.3 us | 8.45 ms |
+| Fused, weights in shared memory, float4 fold | 16.8 us | 34.5 us | 8.31 ms |
+
+The last CTA runs the whole fold by itself after every other CTA has finished, so the fold sits on the critical path, and at 2048 outputs x 9 splits for the global layer it costs more than the combine kernel's 256 CTAs do. Parked with Step 54; with one split per row (Step 56) the sliding layer has nothing to fold.
+
+## Step 56: tensor-core attention through a cp.async ring
+
+Step 54 left the kernel waiting on memory, and SGLang's structure answers that: few CTAs, each keeping several tiles of K and V in flight. The ring kernel (`TCR_SOURCE` in `paged_decode_split.cpp`) keeps Step 54's tensor-core arithmetic but gives every warp a ring of 16-key stages in dynamic shared memory, filled with `cp.async.cg` (16 bytes per instruction, sixteen per lane per tile, zero-filled past the slice) while it computes the stage `Stages - 1` behind. Fragments come from shared memory. The dims a lane owns are permuted so the 16-byte fragment loads of a quarter warp hit distinct banks: lane t reads K chunk 4i + t of a 320-byte row (keys g and g+8 then land in opposite 64-byte halves), and lane g reads V chunk 8i + g of a 272-byte row (keys 2t + r land 32 bytes apart). After the loop the ring is reused for the cross-warp merge.
+
+Server nsys at eight rows (CTAs per SM target 1 gives one split per row at 128 CTAs; the combine adds 2.3 us whenever it runs):
+
+| Warps x stages, splits | sliding attention | step |
+|---|---|---|
+| CUDA-core kernel (Step 53), 4 splits | 14.4 + 2.3 us | 8.29 ms |
+| 4 x 3, 4 splits | 20.3 + 2.4 us | 8.59 ms |
+| 4 x 2, 4 splits | 21.0 + 2.4 us | 8.62 ms |
+| 4 x 3, 2 splits | 16.8 + 2.3 us | 8.40 ms |
+| 4 x 4, 2 splits | 16.6 + 2.3 us | 8.41 ms |
+| 4 x 4, 1 split | 14.3 + 2.3 us | 8.27 ms |
+| 8 x 2, 2 splits | 13.9 + 2.3 us | 8.27 ms |
+| 8 x 2, 1 split | 11.0 + 2.3 us | 8.12 ms |
+| 8 x 3, 1 split | 10.8 + 2.3 us | 8.10 ms |
+| 8 x 3, 1 split, output written by the split kernel | 10.8 us | 7.98 ms |
+
+Fewer splits were faster at every warp count, the opposite of the register-load kernels, because the ring hides memory latency inside a CTA and extra splits only add partial traffic. Four warps per CTA (one per scheduler) still left the mma, shared-load and conversion latencies exposed; eight warps of three stages fill 227 KB, the B200's per-block limit. With one split a CTA holds the whole softmax, so it normalizes and writes the output itself and the combine kernel goes away (the `MLXCEL_TCR_DIRECT` form of the source). The sliding attention goes from 16.7 to 10.8 us against SGLang's 9.5.
+
+The ring kernel is the default for an FP8 pool at head dim 256 on devices with 227 KB of opt-in shared memory per block (sm_90 and later); `MLXCEL_PAGED_SPLIT_RING=0` keeps the CUDA-core kernel. Slices fill about one wave (`sm_count / (head blocks x rows)`), so one row still splits and runs the combine. Head dim 512 (the global layers, 26.3 + 3.1 us against SGLang's 11.1) stays on the CUDA-core kernel: at 512 a warp would need 64 registers of Q fragments and 128 of accumulators, and a stage is 17.7 KB.
+
+The logit trace needed an FP8 pool to reach the change: `MLXCEL_TRACE_BATCH_ROWS` decodes through `Pooled`'s pool, which stays native unless asked, and the first ring trace came out byte-identical to the base for that reason. `MLXCEL_TRACE_PAGED_KV_FP8=1` (new) stores that pool as E4M3, as the server's FP8 KV mode does. W16 MLP, eight rows, 512 positions against the one-row bf16 reference:
+
+| Arm (FP8 pool) | top-1 disagreement | decided (gap >= 1) | perplexity |
+|---|---|---|---|
+| CUDA-core kernel, 16 lanes per key | 12.3% | 14 / 372 | +9.5% |
+| CUDA-core kernel, 32 lanes per key (summation order only) | 14.3% | 16 / 372 | +9.9% |
+| Ring kernel | 13.9% | 17 / 372 | +5.8% |
+| Ring kernel, `movmatrix` removed (negative control) | 48.2% | 153 / 372 | +48.8% |
+
+The ring arm sits inside the spread the CUDA-core kernel shows from summation order alone, and the negative control (P^T passed untransposed, so each head's weights land on the wrong keys) fails. The FP8 pool itself costs 12 to 14% against the bf16 reference; that is the storage format, the same for every arm. The split tests pass with the ring path forced to one split (`paged_decode_split_matches_the_gathered_window`, FP8 RMS 4.98e-4); `paged_decode_split_fp8_is_bit_identical_to_its_decoded_values` now checks head dim 256 to RMS 1e-3, since the FP8 pool takes the ring kernel there and the native pool does not.
+
+`serving_compare` 512x128 with Gemma sampling, four runs per arm at c=8 interleaved (c=1 from the first two pairs). Single c=8 runs of the same binary spread from 572 to 632 tok/s (a run's 32 requests arrive in four waves, and where their prefills land changes the decode batch), so the table gives the mean and range; TPOT, which counts decode steps only, follows the 3.5% shorter step.
+
+| Arm | c=1 TPOT | c=1 TTFT | c=8 tok/s (mean, range) | c=8 TPOT (mean, range) |
+|---|---|---|---|---|
+| CUDA-core kernel (`MLXCEL_PAGED_SPLIT_RING=0`) | 7.57 ms | 56.8 ms | 604.0 (572.2 to 632.0) | 10.79 ms (10.51 to 11.18) |
+| Ring kernel (default) | 7.54 ms | 57.4 ms | 619.6 (601.9 to 650.7) | 10.42 ms (10.16 to 10.62) |
+
+SGLang on the same bench: c=1 TPOT 6.90 ms, c=8 884 tok/s at TPOT 7.58 ms. Remaining at eight rows per sliding layer: the attention at 10.8 against 9.5 us, and at the global layers 26.3 + 3.1 against 11.1 us, which is next.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

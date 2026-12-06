@@ -491,3 +491,19 @@ s53-07,2026-12-06,53-paged-split-lpt,trace,Lpt 16 vs 1-row ref W16,test-fast,off
 s53-08,2026-12-06,53-paged-split-lpt,serving,default (Lpt 16 from 2 rows),test-fast,on,512x128 c=8,throughput,628.2,tok/s,TPOT 10.53 ms; c=1 TPOT 7.58 TTFT 57.6
 s53-09,2026-12-06,53-paged-split-lpt,serving,Lpt 32 forced,test-fast,on,512x128 c=8,throughput,620.5,tok/s,TPOT 10.72 ms; c=1 TPOT 7.58 TTFT 56.2
 s53-10,2026-12-06,53-paged-split-lpt,serving,Lpt 16 all batch sizes,test-fast,on,512x128 c=1,TPOT,7.62,ms,Lpt 32 7.49; c=8 630.3 vs 628.1 tok/s
+s54-01,2026-12-06,54-tc-split-register,server,tensor-core split 4 warps,test-fast,on,c=8 greedy nsys,sliding split,16.8,us,CUDA-core 14.4; step 8.40 vs 8.29 ms
+s54-02,2026-12-06,54-tc-split-register,server,tensor-core split 8 warps,test-fast,on,c=8 greedy nsys,sliding split,22.1,us,step 8.66 ms
+s54-03,2026-12-06,54-tc-split-register,server,tensor-core split 2 warps,test-fast,on,c=8 greedy nsys,sliding split,14.2,us,step 8.27 ms; parked
+s54-04,2026-12-06,54-tc-split-register,server,tensor-core split 1 warp 9 splits,test-fast,on,c=8 greedy nsys,sliding split,14.4,us,+2.8 combine; step 8.31 ms
+s54-05,2026-12-06,54-tc-split-register,test,tensor-core split vs gathered window,test-fast,n/a,paged split test FP8 d256,RMS,4.98e-4,,native pool 4.90e-4
+s55-01,2026-12-06,55-fused-combine,server,last-CTA fold scalar,test-fast,on,c=8 greedy nsys,global split,46.3,us,separate 26.3+3.1; sliding 17.4 vs 14.4+2.3; step 8.45 ms
+s55-02,2026-12-06,55-fused-combine,server,last-CTA fold float4 smem weights,test-fast,on,c=8 greedy nsys,global split,34.5,us,sliding 16.8; step 8.31 vs 8.29 ms; parked
+s56-01,2026-12-06,56-tc-ring,server,ring 4x4 1 split,test-fast,on,c=8 greedy nsys,sliding split,14.3,us,+2.3 combine; step 8.27 ms
+s56-02,2026-12-06,56-tc-ring,server,ring 4x3 4 splits,test-fast,on,c=8 greedy nsys,sliding split,20.3,us,+2.4 combine; step 8.59 ms
+s56-03,2026-12-06,56-tc-ring,server,ring 8x2 2 splits,test-fast,on,c=8 greedy nsys,sliding split,13.9,us,+2.3 combine; step 8.27 ms
+s56-04,2026-12-06,56-tc-ring,server,ring 8x3 1 split,test-fast,on,c=8 greedy nsys,sliding split,10.8,us,+2.3 combine; step 8.10 ms
+s56-05,2026-12-06,56-tc-ring,server,ring 8x3 1 split direct output,test-fast,on,c=8 greedy nsys,step period,7.98,ms,sliding 10.8 us no combine; CUDA-core 14.4+2.3 / 8.29 ms
+s56-06,2026-12-06,56-tc-ring,trace,ring FP8 pool vs 1-row bf16 ref W16,test-fast,off,8-row batch trace,top-1 disagreement,13.87,%,decided 17/372; ppl +5.8%; CUDA-core 12.3% (14/372) Lpt32 14.3% (16/372)
+s56-07,2026-12-06,56-tc-ring,trace,negative control movmatrix removed,test-fast,off,8-row batch trace,top-1 disagreement,48.24,%,decided 153/372; ppl +48.8%
+s56-08,2026-12-06,56-tc-ring,serving,ring (default) 4 runs,test-fast,on,512x128 c=8,throughput,619.6,tok/s,mean of 601.9/650.7/621.5/604.3; TPOT mean 10.42 ms; c=1 TPOT 7.54 TTFT 57.4
+s56-09,2026-12-06,56-tc-ring,serving,CUDA-core (RING=0) 4 runs,test-fast,on,512x128 c=8,throughput,604.0,tok/s,mean of 632.0/572.2/627.7/583.9; TPOT mean 10.79 ms; c=1 TPOT 7.57 TTFT 56.8

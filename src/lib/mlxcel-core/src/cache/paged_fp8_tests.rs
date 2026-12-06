@@ -400,8 +400,10 @@ fn paged_decode_split_matches_the_gathered_window() {
 
 /// The FP8 split kernel decodes E4M3 with the hardware pair conversion on
 /// sm_89 and later. Every E4M3 value is exact in bf16, so a native pool
-/// holding the decoded keys and values must give bit-identical attention:
-/// the decode is the only step where the two kernels differ.
+/// holding the decoded keys and values must give bit-identical attention at
+/// head dim 512: the decode is the only step where the two kernels differ.
+/// At head dim 256 the FP8 pool takes the tensor-core ring kernel, whose
+/// f16 softmax weights bound the difference instead.
 #[test]
 fn paged_decode_split_fp8_is_bit_identical_to_its_decoded_values() {
     if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
@@ -447,6 +449,17 @@ fn paged_decode_split_fp8_is_bit_identical_to_its_decoded_values() {
             outs.push(to_f32(
                 &out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}")),
             ));
+        }
+        if d == 256 {
+            // Head dim 256 on an FP8 pool takes the tensor-core ring kernel
+            // where the device has it (Report Step 56), which rounds the
+            // softmax weights to f16 for the second product; the native pool
+            // stays on the CUDA-core kernel. The decode is still exact, so
+            // the two differ only by that rounding.
+            let e = rms(&outs[0], &outs[1]);
+            eprintln!("d {d}: FP8 ring against native split RMS {e:.3e}");
+            assert!(e < 1e-3, "d {d}: RMS {e}");
+            continue;
         }
         let differing = outs[0]
             .iter()
