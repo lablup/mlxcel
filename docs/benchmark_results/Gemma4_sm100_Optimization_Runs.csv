@@ -531,3 +531,20 @@ s58-09,2026-12-06,58-cudnn-wide-prefill,test,kernel probe unit scale fallback,te
 s58-10,2026-12-06,58-cudnn-wide-prefill,serving,cuDNN (default) 3 runs,test-fast,on,512x128 c=8,throughput,739.4,tok/s,TPOT 9.39 TTFT 187.7; c=1 TPOT 7.35 TTFT 50.2
 s58-11,2026-12-06,58-cudnn-wide-prefill,serving,cuDNN outlier run,test-fast,on,512x128 c=8,throughput,589.0,tok/s,TPOT 11.39 TTFT 231.6; excluded
 s58-12,2026-12-06,58-cudnn-wide-prefill,serving,fallback (WIDE=0) 4 runs,test-fast,on,512x128 c=8,throughput,659.9,tok/s,TPOT 9.97 TTFT 278.6; c=1 TPOT 7.47 TTFT 56.6
+s59-01,2026-12-06,59-cohort-prefill,correctness,cohort on vs off equal-length 8x2 greedy,test-fast,on,500 tok x96 c=8,identical outputs,16,of 16,one 8-row cohort per round
+s59-02,2026-12-06,59-cohort-prefill,correctness,cohort on vs off ragged 8x2 greedy,test-fast,on,500-7i tok x96 c=8,identical outputs,16,of 16,"cohorts 3 rows padded to 501, 4 rows padded to 487"
+s59-03,2026-12-06,59-cohort-prefill,correctness,negative control rows' caches swapped,test-fast,on,500 tok x96 c=8,identical outputs,2,of 16,control detected
+s59-04,2026-12-06,59-cohort-prefill,serving,equal-length-only cohort (none formed),test-fast,on,512x128 c=8,throughput,708.2,tok/s,off arm 735.3 / 651.1; bench prompts never equal length
+s59-05,2026-12-06,59-cohort-prefill,serving,padded cohort row loop 4 runs,test-fast,on,512x128 c=8,throughput,733.4,tok/s,TPOT 9.03 TTFT 242.5
+s59-06,2026-12-06,59-cohort-prefill,serving,padded cohort one forward 4 runs,test-fast,on,512x128 c=8,throughput,687.1,tok/s,TPOT 9.40 TTFT 269.3
+s59-07,2026-12-06,59-cohort-prefill,profile,ragged nsys prefill host gaps,test-fast,on,ragged 8x3 c=8,gap,40-65,ms,"single host-silent span per prefill interval, both arms; cuLibraryLoadData + first-seen nvjet"
+s59-08,2026-12-06,59-cohort-prefill,profile,CUDA_MODULE_LOADING=EAGER,test-fast,on,ragged 8x3 c=8,gaps 30-80 ms,15,count,vs 17 lazy; not CUDA lazy loading
+s59-09,2026-12-06,59-plan-buckets,trace,SDPA prefill bucket 128 vs 0,test-fast,off,full-forward 500x2,top-1 disagreement,0,%,decided 0/777; q padded 501->512 reached
+s59-10,2026-12-06,59-plan-buckets,trace,cuBLAS M bucket 128 vs 0,test-fast,off,full-forward 500x2,top-1 disagreement,0,%,decided 0/777; 822 GEMMs M=501 bucket 512
+s59-11,2026-12-06,59-plan-buckets,test,negative control rows past bucket dropped,test-fast,n/a,M=129 bf16,relative error,1.92,,unit test fails as required
+s59-12,2026-12-06,59-plan-buckets,profile,both buckets ragged gaps 30-80 ms,test-fast,on,ragged 8x3 c=8,gaps 30-80 ms,11,count,vs 17; remaining all in first round
+s59-13,2026-12-06,59-plan-buckets,serving,buckets off row loop 3 runs,test-fast,on,512x128 c=8,throughput,708.6,tok/s,TPOT 9.24 TTFT 254.0; c=1 TPOT 7.34 TTFT 50.2 p99 108.7
+s59-14,2026-12-06,59-plan-buckets,serving,both buckets row loop 3 runs,test-fast,on,512x128 c=8,throughput,702.8,tok/s,TPOT 9.29 TTFT 259.3; c=1 TPOT 7.36 TTFT 44.8 p99 47.1
+s59-15,2026-12-06,59-plan-buckets,serving,both buckets cohort forward 3 runs,test-fast,on,512x128 c=8,throughput,659.6,tok/s,TPOT 9.67 TTFT 284.3; c=1 TPOT 7.39 TTFT 45.4
+s59-16,2026-12-06,59-plan-buckets,serving,SDPA bucket only row loop 3 runs,test-fast,on,512x128 c=8,throughput,672.3,tok/s,"runs 670.7, 635.6, 710.7; c=1 TTFT 44.9"
+s59-17,2026-12-06,59-plan-buckets,serving,SDPA bucket only cohort forward 3 runs,test-fast,on,512x128 c=8,throughput,703.9,tok/s,"runs 705.7, 704.4, 701.5"

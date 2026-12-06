@@ -22,7 +22,7 @@
 use crate::models::gemma4::Gemma4Wrapper;
 use crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper_with_window;
 use crate::models::pooled_model::Pooled;
-use mlxcel_core::cache::{LayerState, SequenceId};
+use mlxcel_core::cache::{LayerState, LayerStateForward, SequenceId};
 use mlxcel_core::generate::LanguageModel;
 
 const WINDOW: usize = 32;
@@ -239,4 +239,133 @@ fn speculative_rollback_rewinds_paged_sliding_layers() {
         &forward(&reference, seq, &[next]),
         "post-rollback decode",
     );
+}
+
+/// A cold equal-length cohort prefills as one `[B, L]` forward
+/// (`CohortLayer`, Report Step 59). Each row's logits and the cache it leaves
+/// behind must match the row prefilled alone, on paged and ring storage, for
+/// a prompt inside and past the sliding window.
+#[test]
+fn a_cohort_prefill_matches_each_row_prefilled_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for (storage, build) in [
+        ("paged", paged as fn() -> Pooled<Gemma4Wrapper>),
+        ("ring", ring as fn() -> Pooled<Gemma4Wrapper>),
+    ] {
+        for (case, len) in [(0u64, 20), (1, 45)] {
+            let (cohort, single) = (build(), build());
+            let base = SEQ_BASE + 40 + case * 4 + if storage == "ring" { 100 } else { 0 };
+            let seqs = [SequenceId::from_raw(base), SequenceId::from_raw(base + 1)];
+            let prompts = [ids(0..len), ids(3..len + 3)];
+            for seq in seqs {
+                cohort.prepare_sequence_state(seq);
+                single.prepare_sequence_state(seq);
+            }
+            let flat: Vec<i32> = prompts.iter().flatten().copied().collect();
+            let input = mlxcel_core::from_slice_i32(&flat, &[2, len]);
+            let logits = cohort
+                .try_forward_batched_with_ids(&input, Some(&seqs), &mut [], None)
+                .expect("cohort prefill");
+            let rows = to_vec_f32(&logits);
+            let half = rows.len() / 2;
+            for (row, (seq, prompt)) in seqs.iter().zip(&prompts).enumerate() {
+                let alone = forward(&single, *seq, prompt);
+                assert_close(
+                    &rows[row * half..(row + 1) * half],
+                    &alone,
+                    &format!("{storage} len {len} prefill row {row}"),
+                );
+            }
+            for step in 0..6 {
+                for (row, seq) in seqs.iter().enumerate() {
+                    let token = [((step + row as i32) % (VOCAB - 1)) + 1];
+                    assert_close(
+                        &forward(&cohort, *seq, &token),
+                        &forward(&single, *seq, &token),
+                        &format!("{storage} len {len} decode step {step} row {row}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A right-padded cohort (rows of different lengths, no mask) sampled at each
+/// row's own last token through `row_last_pos`, then the pads rewound as the
+/// scheduler does: each row's logits and the decode that follows must match
+/// the row prefilled alone. The long case pads 50 positions past the 32-token
+/// window, under the first-fill scope the scheduler enters for it.
+#[test]
+fn a_padded_cohort_prefill_matches_each_row_prefilled_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for (storage, build) in [
+        ("paged", paged as fn() -> Pooled<Gemma4Wrapper>),
+        ("ring", ring as fn() -> Pooled<Gemma4Wrapper>),
+    ] {
+        for (case, (long, short)) in [(0u64, (45, 38)), (1, (70, 20))] {
+            let (cohort, single) = (build(), build());
+            let base = SEQ_BASE + 300 + case * 4 + if storage == "ring" { 100 } else { 0 };
+            let seqs = [SequenceId::from_raw(base), SequenceId::from_raw(base + 1)];
+            let prompts = [ids(0..long), ids(4..short + 4)];
+            for seq in seqs {
+                cohort.prepare_sequence_state(seq);
+                single.prepare_sequence_state(seq);
+            }
+            let mut flat: Vec<i32> = prompts[0].clone();
+            flat.extend(&prompts[1]);
+            flat.extend(std::iter::repeat_n(0, (long - short) as usize));
+            let input = mlxcel_core::from_slice_i32(&flat, &[2, long]);
+            let last = [long as usize - 1, short as usize - 1];
+            let max_pad = long - short;
+            let logits = {
+                let _full = (max_pad > mlxcel_core::cache::FIRST_FILL_REWIND_SLACK)
+                    .then(mlxcel_core::cache::FullFirstFillScope::enter);
+                cohort
+                    .try_forward_rows(
+                        &seqs,
+                        LayerStateForward::tokens(&input).with_row_last_pos(Some(&last)),
+                    )
+                    .expect("padded cohort prefill")
+            };
+            assert_eq!(mlxcel_core::array_shape(&logits)[..2], [2, 1]);
+            cohort
+                .trim_state(Some(seqs[1]), max_pad)
+                .expect("rewind the short row's pads");
+            let rows = to_vec_f32(&logits);
+            let half = rows.len() / 2;
+            for (row, (seq, prompt)) in seqs.iter().zip(&prompts).enumerate() {
+                let alone = forward(&single, *seq, prompt);
+                assert_close(
+                    &rows[row * half..(row + 1) * half],
+                    &alone[alone.len() - half..],
+                    &format!("{storage} {long}/{short} prefill row {row}"),
+                );
+                let what = format!("{storage} {long}/{short} row {row} state");
+                assert_eq!(
+                    cohort.sequence_offsets(*seq),
+                    single.sequence_offsets(*seq),
+                    "{what}: offsets"
+                );
+                // Under the first-fill scope a ring keeps its whole first
+                // fill (#3062), so its visible length is larger by design.
+                if max_pad <= mlxcel_core::cache::FIRST_FILL_REWIND_SLACK {
+                    assert_eq!(
+                        cohort.sequence_visible_lens(*seq),
+                        single.sequence_visible_lens(*seq),
+                        "{what}: visible lengths"
+                    );
+                }
+            }
+            for step in 0..6 {
+                for (row, seq) in seqs.iter().enumerate() {
+                    let token = [((step + row as i32) % (VOCAB - 1)) + 1];
+                    assert_close(
+                        &forward(&cohort, *seq, &token),
+                        &forward(&single, *seq, &token),
+                        &format!("{storage} {long}/{short} decode step {step} row {row}"),
+                    );
+                }
+            }
+        }
+    }
 }

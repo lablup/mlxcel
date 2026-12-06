@@ -322,6 +322,43 @@ inline int64_t sdpa_plan_bucket_max_bytes() {
   return mb * 1024 * 1024;
 }
 
+// mlxcel: prefill length bucketing (Gemma 4 sm_100 optimization report,
+// Step 59). A prefill attention call (no array mask, q_len == k_len, causal or
+// windowed) is keyed on its exact length, so every new prompt length, and in a
+// batched-prefill cohort every new (rows, length) pair, builds a new plan on
+// the host: two builds per new length on Gemma 4 (head dim 256 and 512), about
+// 42 ms of GPU idle on the B200. Rounding the length up to a multiple of this
+// many positions, zero-padding q/k/v to it and passing the true length
+// through the padding mask (set_seq_len_q/kv), lets one plan serve every
+// length in the bucket; the output is copied back out of the padded buffer.
+// 0 disables it.
+inline int sdpa_prefill_bucket() {
+  static int bucket = config::get("MLXCEL_SDPA_PREFILL_BUCKET", 128);
+  return bucket;
+}
+
+// The padded length of an eligible prefill call, or 0 to keep its exact shape.
+inline int64_t sdpa_prefill_bucket_len(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    bool output_logsumexp) {
+  int step = sdpa_prefill_bucket();
+  if (step <= 0 || has_arr_mask || has_sinks || output_logsumexp) {
+    return 0;
+  }
+  if (q.ndim() != QKV_NDIM || k.ndim() != QKV_NDIM || v.ndim() != QKV_NDIM) {
+    return 0;
+  }
+  int len = q.shape(2);
+  if (len <= 1 || k.shape(2) != len || v.shape(2) != len) {
+    return 0;
+  }
+  return (static_cast<int64_t>(len) + step - 1) / step * step;
+}
+
 // How a call reaches its bucketed key width.
 struct SdpaBucketPlan {
   bool apply = false;
@@ -487,6 +524,7 @@ struct SDPACacheKey {
   std::array<int64_t, QKV_NDIM> mask_strides;
   bool has_sinks;
   bool output_logsumexp;
+  bool prefill_bucketed;
 };
 
 inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
@@ -908,11 +946,11 @@ bool supports_sdpa_cudnn(
 }
 
 static void sdpa_cudnn_impl(
-    const array& q,
+    array q,
     array k,
     array v,
     float scale,
-    array& o,
+    array& o_out,
     std::optional<array>& stats,
     bool do_causal,
     int window_size,
@@ -936,6 +974,17 @@ static void sdpa_cudnn_impl(
     plan = sdpa_plan_bucket(q, k, v, mask_arr, do_causal, output_logsumexp);
   }
   bool bucketed = plan.apply;
+  // Prefill length bucketing (see sdpa_prefill_bucket). Exclusive with the
+  // decode and #1820 paths, which only take masked or one-row calls.
+  int prefill_len = q.shape(2);
+  int64_t prefill_bucket = (allow_bucket && !decoding && !bucketed)
+      ? sdpa_prefill_bucket_len(
+            q, k, v, mask_arr.has_value(), sinks.has_value(), output_logsumexp)
+      : 0;
+  bool prefill_bucketed = prefill_bucket > 0;
+  // The graph writes into |o|: the caller's output, or a padded buffer whose
+  // first |prefill_len| rows are copied back into it after the launch.
+  array o = o_out;
   // A call whose SHAPE is bucket-eligible is committed to cuDNN by
   // `supports_sdpa_cudnn`, which narrows #1799's ops fallback on the shape
   // alone because it has to answer identically during graph building and at
@@ -991,6 +1040,26 @@ static void sdpa_cudnn_impl(
     }
   }
 
+  if (prefill_bucketed) {
+    int B = q.shape(0);
+    std::vector<int> lens(B, prefill_len);
+    seq_len_q = array(lens.begin(), {B, 1, 1, 1});
+    seq_len_kv = array(lens.begin(), {B, 1, 1, 1});
+    encoder.add_temporary(*seq_len_q);
+    encoder.add_temporary(*seq_len_kv);
+    if (prefill_bucket != prefill_len) {
+      int to = static_cast<int>(prefill_bucket);
+      q = pad_kv_to_bucket(encoder, q, to, s);
+      k = pad_kv_to_bucket(encoder, k, to, s);
+      v = pad_kv_to_bucket(encoder, v, to, s);
+      Shape o_shape = o_out.shape();
+      o_shape[2] = to;
+      o = array(o_shape, o_out.dtype(), nullptr, {});
+      malloc_with_same_layout(encoder, o, q);
+      encoder.add_temporary(o);
+    }
+  }
+
   encoder.set_input_array(q);
   encoder.set_input_array(k);
   encoder.set_input_array(v);
@@ -1022,6 +1091,10 @@ static void sdpa_cudnn_impl(
       sinks,
       decoding || bucketed,
       output_logsumexp);
+  // Two lengths in one bucket share every field above; the padding mask the
+  // graph carries is what separates a bucketed plan from an exact-shape one
+  // of the same padded length.
+  cache_key.pod.prefill_bucketed = prefill_bucketed;
   auto it = sdpa_cache().find(cache_key);
   bool built = it == sdpa_cache().end();
   if (built) {
@@ -1041,7 +1114,7 @@ static void sdpa_cudnn_impl(
           o,
           stats);
     };
-    if (bucketed) {
+    if (bucketed || prefill_bucketed) {
       // A cuDNN install that cannot plan bias together with a padding mask
       // must degrade to the exact-shape plan, not abort the process.
       //
@@ -1114,6 +1187,22 @@ static void sdpa_cudnn_impl(
   }
 
   CHECK_CUDNN_ERROR(graph.encode_graph(encoder, std::move(variant_pack)));
+
+  if (o.data_shared_ptr() != o_out.data_shared_ptr()) {
+    // The first |prefill_len| rows of the padded output are the call's.
+    encoder.set_input_array(o);
+    encoder.set_output_array(o_out);
+    copy_gpu_inplace(
+        o,
+        o_out,
+        o_out.shape(),
+        o.strides(),
+        o_out.strides(),
+        /* i_offset */ 0,
+        /* o_offset */ 0,
+        CopyType::GeneralGeneral,
+        s);
+  }
 }
 
 void sdpa_cudnn(

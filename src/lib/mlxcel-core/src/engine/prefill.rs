@@ -215,15 +215,25 @@ impl<M: LanguageModel> Engine<M> {
     /// for a maskless family). Returns `[B, padded_len, vocab]` logits; the
     /// caller slices each row's last real position and trims its padding
     /// with [`Engine::trim_padding`].
+    ///
+    /// `row_last_pos` asks a scheduler-owned family for each row's own
+    /// position only (`[B, 1, vocab]`); the caller passes it only when the
+    /// model reports [`LanguageModel::supports_cohort_last_row`]. The
+    /// model-owned path ignores it and returns every position, so callers
+    /// read either shape.
     pub fn prefill_cohort(
         &mut self,
         seq_ids: &[SequenceId],
         input: &MlxArray,
         mask: Option<&MlxArray>,
+        row_last_pos: Option<&[usize]>,
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
-        if let Some(result) =
-            self.forward_layer_state_rows(seq_ids, LayerStateForward::tokens(input).with_mask(mask))
-        {
+        if let Some(result) = self.forward_layer_state_rows(
+            seq_ids,
+            LayerStateForward::tokens(input)
+                .with_mask(mask)
+                .with_row_last_pos(row_last_pos),
+        ) {
             return result;
         }
         let mut batch_caches = self

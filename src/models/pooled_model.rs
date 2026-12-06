@@ -192,6 +192,16 @@ impl<M: LanguageModel> Pooled<M> {
             // One row keeps the single-sequence contract, lazy open included.
             return Ok(self.forward_row(*seq, LayerStateForward::tokens(input_ids).with_mask(mask)));
         }
+        self.try_forward_rows(seqs, LayerStateForward::tokens(input_ids).with_mask(mask))
+    }
+
+    /// One forward over the layer state of several already-open sequences,
+    /// with the caller's whole request (a cohort prefill's `row_last_pos`).
+    pub fn try_forward_rows(
+        &self,
+        seqs: &[SequenceId],
+        request: LayerStateForward<'_>,
+    ) -> Result<UniquePtr<MlxArray>, String> {
         let ids = self.ids.borrow();
         let pool_ids: Vec<SequenceId> = seqs
             .iter()
@@ -203,9 +213,7 @@ impl<M: LanguageModel> Pooled<M> {
             .collect::<Result<_, _>>()?;
         let mut pool = self.pool.borrow_mut();
         let mut rows = pool.batch_layer_state_mut(&pool_ids)?;
-        let request = LayerStateForward::tokens(input_ids)
-            .with_mask(mask)
-            .with_seq_ids(Some(seqs));
+        let request = request.with_seq_ids(Some(seqs));
         self.model.forward_layer_state(&request, &mut rows)
     }
 }

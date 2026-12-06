@@ -1243,6 +1243,36 @@ pub trait LanguageModel {
         false
     }
 
+    /// Whether a multi-row [`Self::forward_layer_state`] prefill honours
+    /// [`crate::cache::LayerStateForward::row_last_pos`] and returns
+    /// `[B, 1, vocab]` logits, row `r` at its own position.
+    ///
+    /// A batched-prefill cohort samples one position per row, so a family
+    /// that opts in skips the LM head over every other prompt position: at a
+    /// 262k vocabulary and 8 rows of 525 tokens that is a 2.2 GB logits
+    /// tensor the scheduler would read 8 rows of. A family that keeps the
+    /// default receives no `row_last_pos` and returns every position as
+    /// before.
+    ///
+    /// Used by: BatchScheduler batched prefill (`run_padded_batched_prefill`).
+    fn supports_cohort_last_row(&self) -> bool {
+        false
+    }
+
+    /// Whether the batched-prefill planner may right-pad a cohort of
+    /// different prompt lengths to one length.
+    ///
+    /// Defaults to [`Self::supports_padded_prefill`]. A scheduler-owned
+    /// family whose layer state rewinds the pad positions
+    /// (`LayerState::rewind_padded_prefill`) can answer `true` here while
+    /// keeping single-prompt tile padding, which also reads
+    /// `supports_padded_prefill`, off.
+    ///
+    /// Used by: BatchScheduler cohort planning and `run_padded_batched_prefill`.
+    fn supports_padded_cohort_prefill(&self) -> bool {
+        self.supports_padded_prefill()
+    }
+
     /// Single-sequence forward with optional scheduler sequence identity.
     fn forward_with_sequence_id(
         &self,

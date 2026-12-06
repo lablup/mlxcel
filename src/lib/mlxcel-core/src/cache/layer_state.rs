@@ -784,6 +784,90 @@ impl LayerState {
     }
 }
 
+impl LayerState {
+    /// Append `keys` / `values` (`[1, H, L, D]`) to this layer's attention
+    /// storage and return the key / value window attention reads, as the
+    /// storage's own `update_and_fetch` does. `None` for a layer that holds no
+    /// attention KV (recurrent, composite, empty).
+    pub fn update_and_fetch(
+        &mut self,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        match self {
+            Self::Kv(cache)
+            | Self::KvWithAux { kv: cache, .. }
+            | Self::KvAndRecurrent { kv: cache, .. } => Some(cache.update_and_fetch(keys, values)),
+            Self::Rotating(cache) => Some(cache.update_and_fetch(keys, values)),
+            Self::PagedSliding(cache) => Some(cache.update_and_fetch(keys, values)),
+            Self::Chunked(cache) => Some(cache.update_and_fetch(keys, values)),
+            Self::Recurrent(_) | Self::Composite(_) | Self::Empty => None,
+        }
+    }
+
+    /// Whether `rows` (one layer of several sequences) can take a batched
+    /// prefill write through [`Self::update_and_fetch_rows`]: every row holds
+    /// the same storage with no tokens yet, so each returns a window of the
+    /// same shape and the windows stack on the batch axis.
+    pub fn rows_are_cold_and_alike(rows: &[&LayerState]) -> bool {
+        let Some(first) = rows.first() else {
+            return false;
+        };
+        rows.iter().all(|row| {
+            row.storage_name() == first.storage_name()
+                && row.offset() == 0
+                && row.visible_len() == 0
+        })
+    }
+
+    /// One layer's write of a batched prefill: row `r` of `keys` / `values`
+    /// (`[B, H, L, D]`) goes to `rows[r]`, and the windows the rows return
+    /// are stacked back into `[B, H, L', D]` for one attention launch over
+    /// the cohort. The rows must satisfy [`Self::rows_are_cold_and_alike`];
+    /// a family that checked it before its forward gets windows of one shape.
+    /// `None` when the layer holds no attention KV.
+    ///
+    /// Used by: Gemma 4 batched prefill (`gemma4_batched.rs`).
+    pub fn update_and_fetch_rows(
+        rows: &mut [&mut LayerState],
+        keys: &MlxArray,
+        values: &MlxArray,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        let mut fetched_k = Vec::with_capacity(rows.len());
+        let mut fetched_v = Vec::with_capacity(rows.len());
+        for (r, row) in rows.iter_mut().enumerate() {
+            let r = r as i32;
+            let k = ffi::slice(keys, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+            let v = ffi::slice(
+                values,
+                &[r, 0, 0, 0],
+                &[r + 1, i32::MAX, i32::MAX, i32::MAX],
+            );
+            let (k, v) = row.update_and_fetch(k, v)?;
+            fetched_k.push(k);
+            fetched_v.push(v);
+        }
+        if let (Some(k0), Some(v0)) = (fetched_k.first(), fetched_v.first()) {
+            let (ks, vs) = (ffi::array_shape(k0), ffi::array_shape(v0));
+            assert!(
+                fetched_k.iter().all(|k| ffi::array_shape(k) == ks)
+                    && fetched_v.iter().all(|v| ffi::array_shape(v) == vs),
+                "batched prefill: rows returned windows of different shapes; \
+                 the caller must check LayerState::rows_are_cold_and_alike"
+            );
+        }
+        if fetched_k.len() == 1 {
+            return Some((fetched_k.remove(0), fetched_v.remove(0)));
+        }
+        let k_refs: Vec<&MlxArray> = fetched_k.iter().map(|k| k.as_ref().unwrap()).collect();
+        let v_refs: Vec<&MlxArray> = fetched_v.iter().map(|v| v.as_ref().unwrap()).collect();
+        Some((
+            crate::concatenate_many(&k_refs, 0),
+            crate::concatenate_many(&v_refs, 0),
+        ))
+    }
+}
+
 #[cfg(test)]
 #[path = "layer_state_tests.rs"]
 mod tests;

@@ -493,7 +493,7 @@ impl BatchScheduler {
         // correct: an adopted prefix can never be folded into a batch and have
         // its KV resumed at the wrong position.
         let can_batch = self.engine.model().supports_batched_prefill();
-        let can_pad = self.engine.model().supports_padded_prefill();
+        let can_pad = self.engine.model().supports_padded_cohort_prefill();
         let rows: Vec<PrefillRow> = seqs
             .iter()
             .map(|s| PrefillRow {
@@ -625,7 +625,7 @@ impl BatchScheduler {
 
         let b = seqs.len();
         let max_len = seqs.iter().map(|s| s.prompt_tokens.len()).max().unwrap();
-        let can_pad_prefill = self.engine.model().supports_padded_prefill();
+        let can_pad_prefill = self.engine.model().supports_padded_cohort_prefill();
         if !can_pad_prefill && seqs.iter().any(|s| s.prompt_tokens.len() != max_len) {
             // Should not happen for a planner-approved cohort (it only batches
             // equal-length rows on equal-length-only models), but stay safe.
@@ -656,7 +656,13 @@ impl BatchScheduler {
         // Each mask has shape [padded_len, padded_len]. Stacking on axis 0
         // produces [B, padded_len, padded_len], which model batched-prefill
         // paths slice per sequence into [padded_len, padded_len].
-        let stacked_mask = if seqs.iter().any(|s| s.prompt_tokens.len() != padded_len) {
+        // A family whose causal prefill is exact for right-padded rows
+        // (`supports_maskless_padded_prefill`) takes no mask: the pads come
+        // after every real token, so no real query attends one, and their K/V
+        // are rewound below.
+        let stacked_mask = if seqs.iter().any(|s| s.prompt_tokens.len() != padded_len)
+            && !self.engine.model().supports_maskless_padded_prefill()
+        {
             let mut batch_masks: Vec<UniquePtr<mlxcel_core::MlxArray>> = Vec::with_capacity(b);
             for seq in &seqs {
                 let actual = seq.prompt_tokens.len() as i32;
@@ -689,12 +695,25 @@ impl BatchScheduler {
             .map(|s| padded_len - s.prompt_tokens.len())
             .max()
             .unwrap_or(0);
-        // Single batched forward pass: [B, padded_len] → [B, padded_len, vocab]
+        // Each row samples its last real token, so a family that can return
+        // those rows alone skips the LM head over the rest of the prompt.
+        let row_last_pos: Option<Vec<usize>> =
+            self.engine.model().supports_cohort_last_row().then(|| {
+                seqs.iter()
+                    .map(|s| s.prompt_tokens.len().saturating_sub(1))
+                    .collect()
+            });
+        // Single batched forward pass: [B, padded_len] → [B, padded_len, vocab],
+        // or [B, 1, vocab] when `row_last_pos` is honoured.
         let cohort_logits = {
             let _full_first_fill = (max_pad > mlxcel_core::cache::FIRST_FILL_REWIND_SLACK as usize)
                 .then(mlxcel_core::cache::FullFirstFillScope::enter);
-            self.engine
-                .prefill_cohort(&batch_ids, &input, stacked_mask.as_deref())
+            self.engine.prefill_cohort(
+                &batch_ids,
+                &input,
+                stacked_mask.as_deref(),
+                row_last_pos.as_deref(),
+            )
         };
         let raw_logits = match cohort_logits {
             Ok(logits) => logits,
@@ -743,11 +762,15 @@ impl BatchScheduler {
             let actual_len = seq.prompt_tokens.len();
             let padded = padded_len;
 
-            // Extract logits at the last real token position: index [i, actual_len-1, :]
-            let last_pos = actual_len as i32 - 1;
-            let vocab = {
-                let shape = mlxcel_core::array_shape(&raw_logits);
-                shape[2]
+            // Extract logits at the last real token position: index
+            // [i, actual_len-1, :], or [i, 0, :] when the model returned only
+            // that row.
+            let shape = mlxcel_core::array_shape(&raw_logits);
+            let vocab = shape[2];
+            let last_pos = if shape[1] == 1 {
+                0
+            } else {
+                actual_len as i32 - 1
             };
             let seq_logits = mlxcel_core::slice(
                 &raw_logits,

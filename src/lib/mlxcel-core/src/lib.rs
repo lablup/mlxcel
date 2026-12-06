@@ -5568,6 +5568,10 @@ mod fused_rope_parity_tests;
 #[cfg(test)]
 #[path = "tf32_pin_tests.rs"]
 mod tf32_pin_tests;
+// cuBLASLt row bucketing (MLXCEL_CUBLAS_M_BUCKET) against an f64 reference.
+#[cfg(test)]
+#[path = "cublas_m_bucket_tests.rs"]
+mod cublas_m_bucket_tests;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]

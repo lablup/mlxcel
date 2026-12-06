@@ -1209,6 +1209,42 @@ The same 420-token prefill: 41.6 to 34.8 ms, kernels 31.4 to 21.4 ms (cuDNN abou
 
 The fourth cuDNN run gave 589.0 tok/s at TPOT 11.39 ms and TTFT 231.6 ms, the third run of this kind (Steps 53 and 57); it is in the CSV and not in the mean. c=8 TTFT is now inside SGLang's range. The c=8 TPOT gap (9.39 against 7.55 ms) is the 8.0 ms decode step against SGLang's, plus the serial prefill wait.
 
+## Step 59: batched prefill for Gemma 4 (opt-in), and plan buckets for new prompt lengths
+
+Step 58 left about 13 ms of host time in every prefill and eight serial prefills per wave of eight requests. This step runs a cohort of concurrent prompts as one `[B, L]` forward, which pays that host time once per wave instead of per request. The cohort turned out slower in serving, so it is shipped off. Chasing why found a per-new-length cost that every request pays, which two shared fixes remove.
+
+**The cohort forward.** Shared pieces, so any family over scheduler-owned `LayerState` rows can reuse them: `LayerState::update_and_fetch_rows` writes row `r` of a `[B, H, L, D]` key/value block into the `r`-th row's own cache (dense, rotating, paged-sliding and chunked storages) and concatenates what the rows return. `LayerStateForward::row_last_pos` lets a padded cohort ask for each row's own last position, so the LM head runs on `B` rows instead of `B * L` (2.2 GB of logits for eight 512-token rows otherwise). `LanguageModel` gained `supports_cohort_last_row` and `supports_padded_cohort_prefill`. The scheduler builds no stacked mask for a model that needs none (`supports_maskless_padded_prefill`). Gemma 4's part is `CohortLayer`, a `CacheInterface` over one layer of every row. Prompts of different lengths right-pad to the longest, causal attention never shows a real position a later pad, and `rewind_padded_prefill` removes the pads afterwards. Tests: `a_cohort_write_lands_each_batch_row_in_its_own_layer_state` (Full and sliding storages), `a_cohort_prefill_matches_each_row_prefilled_alone` (paged and ring caches, lengths 20 and 45 with window 32, prefill logits plus six decode steps) and `a_padded_cohort_prefill_matches_each_row_prefilled_alone` ((45, 38) and (70, 20), offsets and visible lengths checked, because on the tiny fixture the logits alone did not catch a skipped trim).
+
+On the real checkpoint, eight concurrent greedy requests (96 tokens, two rounds) gave 16 of 16 identical outputs, cohort on against off, both with equal-length prompts (one cohort of eight) and with ragged prompts (cohorts "3 requests, padded to 501" and "4 requests, padded to 487"). A negative control that swapped two rows' caches matched on 2 of 16. Concurrent against serial runs differ on both arms at the same token positions (0 of 16 ragged, 3 of 16 equal-length): batch-8 decode jitter, not the prefill.
+
+The first version took equal-length cohorts only, and `serving_compare` formed none: its random dataset passes through the chat template, so no two prompts have the same token count. With padding the cohort forms, and serving got slower (four interleaved pairs, c=8): 733 tok/s per row against 687 as one forward, TPOT 9.03 against 9.40 ms, TTFT 242 against 269 ms.
+
+**Where the prefill time went.** nsys over a ragged run showed prefill intervals of 120 to 250 ms with a single host-silent span of 40 to 65 ms in each, on both arms, followed by `cuLibraryLoadData` and `cuKernelGetFunction`. Two per-shape costs sit there:
+
+- cuDNN SDPA keys its plan cache on exact shapes, so a new prompt length builds two plans (head dim 256 and 512). With `MLXCEL_SDPA_PLAN_DEBUG=1` the ragged run built one pair per new `(B, L)`: `1x466`, `3x501`, `4x487` and so on. A cohort multiplies the distinct shapes.
+- The kernels first seen after each gap were cuBLASLt `nvjet` GEMMs. This checkpoint's attention projections are bf16, MLX builds a fresh `CublasGemm` per call, and cuBLASLt pays its heuristic search and kernel load once per new `(M, N, K)`. M is the prompt length, or the cohort's `B * L`. `CUDA_MODULE_LOADING=EAGER` left the gaps in place (15 against 17), so it is not CUDA lazy loading but cuBLASLt's own.
+
+**Two shared plan buckets** (MLX overlays, all models on CUDA):
+
+- `MLXCEL_SDPA_PREFILL_BUCKET` (default 128, `scaled_dot_product_attention.cpp`): a prefill call with no array mask and as many keys as queries is zero-padded to its length rounded up to 128, the true length goes in through cuDNN's padding mask (`set_seq_len_q` / `set_seq_len_kv`), and the output rows are copied back. `bucketed_prefill_attention_matches_the_f32_reference_across_lengths` covers lengths 77, 200 and 256, causal and window 64, three batch rows, head dims 128, 256 and 512.
+- `MLXCEL_CUBLAS_M_BUCKET` (default 128, `cublas_utils.cpp`): a single-batch f16/bf16/f32 GEMM with M above 128 queries the heuristic at M rounded up to 128, caches the answer per bucket, and runs at its real M once `cublasLtMatmulAlgoCheck` accepts the algorithm. Nothing is padded. Decode-sized M keeps the exact query. Block-scaled and batched GEMMs are untouched. `bucketed_bf16_gemm_rows_match_the_f64_reference` checks M = 129, 200, 300 and 513 for `x @ w.T` and `x @ w`. A deliberately broken arm that dropped the rows past the last full bucket failed it (relative error 1.92 at M = 129).
+
+The teacher-forced trace (500 tokens x 2, W16 MLP) reached both paths (SDPA at `q=1x32x512` for 501 positions, 822 GEMMs at M = 501 planned at bucket 512). Both were identical to the unbucketed arm: 0 of 777 decided positions, perplexity +0.000%.
+
+In a ragged profile the 30-80 ms gaps went from 17 to 11, and those left are all in the first round, where every shape is new to some cache (decode graph captures for a new batch size among them).
+
+`serving_compare` 512x128 with Gemma sampling, three interleaved rounds (c=1 in the first):
+
+| Arm | c=1 TPOT | c=1 TTFT (p99) | c=8 tok/s | c=8 TPOT | c=8 TTFT |
+|---|---|---|---|---|---|
+| Buckets off, cohort planned, row loop | 7.34 ms | 50.2 ms (108.7) | 731.9, 720.1, 673.9 | 9.24 ms | 254.0 ms |
+| Both buckets, row loop | 7.36 ms | 44.8 ms (47.1) | 721.6, 668.1, 718.8 | 9.29 ms | 259.3 ms |
+| Both buckets, cohort forward | 7.39 ms | 45.4 ms (47.3) | 649.5, 630.5, 698.7 | 9.67 ms | 284.3 ms |
+
+An earlier set with the SDPA bucket alone gave the same c=1 TTFT (44.9 ms) and c=8 runs of 670.7, 635.6 and 710.7 (row loop) and 705.7, 704.4 and 701.5 (cohort). At c=1 the buckets take the first request's plan builds out of TTFT (p99 109 to 47 ms). At c=8 they are inside the noise, which includes the recurring low run in every arm. The cohort forward loses about 5% at c=8 with or without them.
+
+Planning cohorts at all costs TTFT: every prompt of a wave waits for the whole cohort before any first token, so mean c=8 TTFT is about 250 ms against Step 58's 188. Gemma 4 therefore reports `supports_batched_prefill` only under `MLXCEL_GEMMA4_COHORT_PREFILL=1`, and the default serving path is Step 58's one prefill per request plus the two buckets. The cohort code stays in tree, tested and opt-in, for longer prompts or a GEMM-bound prefill where one `[B, L]` forward may pay off. Why it loses at 512 tokens is not settled; the plan builds above hit both arms alike, so they do not explain it.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1276,3 +1312,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
 | Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |
 | Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |
+| Gemma 4 batched prefill (one `[B, L]` forward per cohort) | done as opt-in, Step 59 (`MLXCEL_GEMMA4_COHORT_PREFILL=1`); about 5% slower at c=8, cause not settled |
+| Plan and heuristic caches keyed on exact prefill shapes (cuDNN SDPA, cuBLASLt) | done, Step 59: length buckets for both, default on; c=1 p99 TTFT 109 to 47 ms |

@@ -968,4 +968,12 @@ impl LanguageModel for LoadedModel {
     fn supports_batched_prefill(&self) -> bool {
         delegate_language_model!(self, supports_batched_prefill())
     }
+
+    fn supports_cohort_last_row(&self) -> bool {
+        delegate_language_model!(self, supports_cohort_last_row())
+    }
+
+    fn supports_padded_cohort_prefill(&self) -> bool {
+        delegate_language_model!(self, supports_padded_cohort_prefill())
+    }
 }

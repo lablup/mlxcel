@@ -231,3 +231,49 @@ fn wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale() {
         assert!(rms < 2.5e-3, "head dim {d}: RMS {rms}");
     }
 }
+
+/// Prefill length bucketing (`MLXCEL_SDPA_PREFILL_BUCKET`, Report Step 59):
+/// a multi-row prefill whose length is not a bucket multiple runs on q/k/v
+/// zero-padded to the bucket with the true length in the padding mask, and
+/// the output is copied back. Each length, causal and windowed, must match
+/// the f32 reference, with three batch rows so a batch-stride mistake in the
+/// copy back shows up.
+#[test]
+fn bucketed_prefill_attention_matches_the_f32_reference_across_lengths() {
+    if !default_device_is_gpu() {
+        return;
+    }
+    let mut dims = vec![(4, 128)];
+    if crate::cuda_arch::cuda_compute_capability().map(|(major, _)| major) == Some(10) {
+        dims.extend([(4, 256), (2, 512)]);
+    }
+    for (heads, d) in dims {
+        let scale = 1.0 / (d as f32).sqrt();
+        for l in [77, 200, 256] {
+            for window in [0, 64] {
+                let q = bf16_tensor(&[3, heads, l, d]);
+                let k = astype(
+                    &multiply(
+                        &test_tensor(&[3, heads, l, d]),
+                        &from_slice_f32(&[1.3], &[1]),
+                    ),
+                    crate::dtype::BFLOAT16,
+                );
+                let v = bf16_tensor(&[3, heads, l, d]);
+                let out = crate::causal_attention(&q, &k, &v, scale, 0.0, window);
+                let mask = if window > 0 {
+                    crate::utils::create_causal_mask_with_window_full(l, 0, Some(window))
+                } else {
+                    crate::utils::create_causal_mask(l, 0)
+                };
+                let mask = astype(&mask, crate::dtype::FLOAT32);
+                let reference = reference_attention(&q, &k, &v, scale, &mask);
+                let diff = subtract(&astype(&out, crate::dtype::FLOAT32), &reference);
+                let rms = scalar_f32(&sqrt(&mean_all(&multiply(&diff, &diff))));
+                let what = format!("head dim {d}, length {l}, window {window}");
+                assert!(!has_nan(&out), "{what}: NaN");
+                assert!(rms < 2.5e-3, "{what}: RMS {rms}");
+            }
+        }
+    }
+}

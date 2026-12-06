@@ -255,6 +255,14 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).supports_batched_prefill()
     }
 
+    fn supports_cohort_last_row(&self) -> bool {
+        (**self).supports_cohort_last_row()
+    }
+
+    fn supports_padded_cohort_prefill(&self) -> bool {
+        (**self).supports_padded_cohort_prefill()
+    }
+
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
