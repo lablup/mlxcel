@@ -170,7 +170,9 @@ The four rerank routes now answer b10621's shapes rather than only Cohere's.
 
 #### Readiness in a restricted mode
 
-A server started with `--embeddings` or `--reranking` has no chat worker to be "loaded", and `/health` answered `503 {"status": "loading model"}` for the life of the process, which would make the mode unusable behind any container probe. In those two modes `/health` now reports on the worker the mode selected instead. The change is deliberately scoped to the flags: a server whose `-m` is an embedding checkpoint but that was started without them still reports on the chat provider, so nothing that exists today changes behavior. That wider case, along with the queue-full and loading-body drift, is recorded on `GET /health`'s manifest entry and belongs to #1440.
+A server started with `--embeddings` or `--reranking` has no chat worker to be "loaded", and `/health` answered `503 {"status": "loading model"}` for the life of the process, which would make the mode unusable behind any container probe. In those two modes `/health` now reports on the worker the mode selected instead.
+
+A server whose `-m` is an embedding or reranker checkpoint but that was started without the flags is ready on the same terms (#3799): once that worker has loaded it answers `200 {"status": "ok"}`, and before that it keeps the loading envelope. Readiness and `GET /v1/models` use the same test (the side worker's id equals the served id), so an `--embedding-model` or `--reranker-model` checkpoint next to a chat model never masks a chat worker failure. The queue-full and loading-body drift remain recorded on `GET /health`'s manifest entry.
 
 #### Resolved capability on `/props` and `/v1/models`
 
