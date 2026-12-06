@@ -73,45 +73,51 @@ const MAX_DIFFERING_REVEAL_STEPS: [[usize; 4]; 6] = [
 /// bf16 levels plus the rounding of `exp` (measured at most 0.311).
 const CONFIDENCE_GAP: f32 = 0.375 + 1.0 / 128.0;
 
-/// A diffusion token, a head pick, or a draft row past the round's accepted
-/// count that differs from the reference's away from a reference near-tie
-/// must still be this close to mlxcel's own top logit: the reference's token
-/// is at most this far below mlxcel's pick in mlxcel's logits (two bf16
-/// ulps, as [`TIE`]). Verify rows and the draft rows a round accepted get no
-/// such allowance: they differ only at a reference near-tie.
+/// A diffusion token or a head pick that differs from the reference's away
+/// from a reference near-tie must still be this close to mlxcel's own top
+/// logit: the reference's token is at most this far below mlxcel's pick in
+/// mlxcel's logits (two bf16 ulps, as [`TIE`]). Verify rows and the draft
+/// rows a round accepted get no such allowance: they differ only at a
+/// reference near-tie. Draft rows past the accepted count get
+/// [`DRAFT_ROW_GAP`].
 ///
-/// Why the reference margin alone is not enough: main's CUDA RoPE kernel
-/// change (#3813) moved the bf16 rounding of every NLD forward, and one
-/// diffusion position (prompt 1, past the EOS, reference margin 0.375) now
-/// flips where mlxcel's own top two logits are equal. The float32
-/// cross-check, `real_model_followups_match_mlx_vlm_end_to_end_in_f32`,
-/// stays identical end to end, so these are rounding flips, not rule
-/// differences. Each run's count of differences admitted this way is capped
-/// by [`MAX_OWN_GAP_DIFFERENCES`] and [`MAX_OWN_GAP_DRAFT_ROWS`].
+/// Why the reference margin alone is not enough: the bf16 rounding of an NLD
+/// forward on CUDA is not mlx-vlm's, and a position whose reference margin
+/// is just past [`TIE`] can flip where mlxcel's own top two logits are close.
+/// Under #3813's unfused RoPE one diffusion position (prompt 1, past the EOS,
+/// reference margin 0.375) flipped at an own gap of 0.000; with the RoPE FMA
+/// sequence restored (#3825) no diffusion token or head pick needs the
+/// allowance. The float32 cross-check,
+/// `real_model_followups_match_mlx_vlm_end_to_end_in_f32`, stays identical
+/// end to end, so these are rounding flips, not rule differences. Each run's
+/// count of differences admitted this way is capped by
+/// [`MAX_OWN_GAP_DIFFERENCES`] and [`MAX_OWN_GAP_DRAFT_ROWS`].
 const OWN_LOGIT_GAP: f32 = 0.25;
+
+/// A draft row past the round's accepted count that differs from the
+/// reference's away from a reference near-tie must put the reference's
+/// token at most this far below mlxcel's pick in mlxcel's logits: three bf16
+/// levels, as [`CONFIDENCE_GAP`]. These rows are rejected by the round, so
+/// they never reach the output. Measured at most 0.3125 (prompt 2, round 7,
+/// row 5) with the RoPE FMA sequence restored (#3825).
+const DRAFT_ROW_GAP: f32 = 0.375;
 
 /// Diffusion tokens and head picks per run (order as
 /// [`MAX_DIFFERING_REVEAL_STEPS`]) that differ from the reference's off a
 /// reference near-tie and are admitted by [`OWN_LOGIT_GAP`]: the measured
-/// count after #3813 plus two, the same with `MLX_ENABLE_TF32=0` and
-/// unset. Measured: 1 for the first five runs of prompt 1 (the same
-/// diffusion position each time, own gap 0.000), 0 elsewhere. The one head
-/// pick that differs (`native` on prompt 3) is at a reference near-tie.
-const MAX_OWN_GAP_DIFFERENCES: [[usize; 4]; 6] = [
-    [3, 2, 2, 2],
-    [3, 2, 2, 2],
-    [3, 2, 2, 2],
-    [3, 2, 2, 2],
-    [3, 2, 2, 2],
-    [2, 2, 2, 2],
-];
+/// count with the RoPE FMA sequence restored (#3825) plus two, the same
+/// with `MLX_ENABLE_TF32=0` and unset. Measured: 0 in every run (under
+/// #3813's unfused RoPE it was 1 for the first five runs of prompt 1).
+const MAX_OWN_GAP_DIFFERENCES: [[usize; 4]; 6] = [[2; 4]; 6];
 
 /// Draft rows past the accepted count (and the prefill head pick) per
-/// self-speculative run and prompt admitted by [`OWN_LOGIT_GAP`]: the
-/// measured count after #3813 plus two, the same with `MLX_ENABLE_TF32=0`
-/// and unset. Measured: 1 draft row of 137 on prompt 2 (own gap exactly
-/// 0.25, past the accepted count), no prefill head pick, 0 elsewhere.
-const MAX_OWN_GAP_DRAFT_ROWS: [usize; 4] = [2, 3, 2, 2];
+/// self-speculative run and prompt admitted by [`DRAFT_ROW_GAP`] and
+/// [`OWN_LOGIT_GAP`]: the measured count with the RoPE FMA sequence restored
+/// (#3825) plus two, the same with `MLX_ENABLE_TF32=0` and unset. Measured:
+/// 1 draft row of 137 on prompt 2 (own gap 0.3125) and 2 of 156 on prompt 4
+/// (own gap at most 0.125), all past the accepted count, no prefill head
+/// pick, 0 elsewhere.
+const MAX_OWN_GAP_DRAFT_ROWS: [usize; 4] = [2, 3, 2, 4];
 
 fn fixture() -> Value {
     serde_json::from_str(FOLLOWUPS_FIXTURE).expect("fixture is JSON")
@@ -572,7 +578,7 @@ fn replay_linear_spec(
                                 "{name} round {index}: accepted draft row {row} is {}, reference {} (no near-tie)",
                                 draft[row], canvas[row]
                             ));
-                        } else if gap > OWN_LOGIT_GAP {
+                        } else if gap > DRAFT_ROW_GAP {
                             failures.push(format!(
                                 "{name} round {index}: draft row {row} is {}, reference {} ({gap} logits below)",
                                 draft[row], canvas[row]
@@ -754,7 +760,7 @@ fn free_run_spec(
 /// Self-speculative runs, for every reference round, from the reference's
 /// cache state: the verify tokens and the draft tokens the round accepted
 /// equal the reference's except at reference near-ties; a draft token past
-/// the accepted count may also differ under the own-gap allowance, at most
+/// the accepted count may also differ within [`DRAFT_ROW_GAP`], at most
 /// [`MAX_OWN_GAP_DRAFT_ROWS`] per run; and the accepted count equals the
 /// reference's unless a verify token differs at a near-tie at or before it.
 /// Free-running, the tokens equal
