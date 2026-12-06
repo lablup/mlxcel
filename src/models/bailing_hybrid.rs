@@ -73,6 +73,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::models::bailing_mla::{BailingMla, MlaSpec};
 use crate::models::bailing_moe::{
     BailingMoeGate, BailingMoeMLP, BailingMoeSparseBlock, ScoreFunction, router_prefix,
 };
@@ -1219,29 +1220,13 @@ fn rms_norm_from_weights(weights: &WeightMap, key: &str, eps: f32) -> Result<RMS
 /// DeepSeek-V3's latent attention with two differences: the output projection is
 /// `dense` (bias gated by `use_qkv_bias`) rather than `o_proj`, and the cache is
 /// a plain [`KVCache`] holding `(kv_latent [B, 1, L, kv_lora_rank], k_pe [B, 1,
-/// L, rope])`. The absorbed math and the prefill/decode split are
-/// [`crate::models::deepseek_v3::DeepSeekV3Attention`]'s.
+/// L, rope])`. The forward is the shared [`BailingMla`] core with the RoPE pair
+/// layout read from `rope_interleave`, the caller's mask (or the layer's causal
+/// mode without one), and no output gate.
 ///
 /// Used by: [`DecoderLayer`] on every [`ModelArgs::is_global_layer`] layer.
 struct MultiLatentAttention {
-    q_proj: Option<UnifiedLinear>,
-    q_a_proj: Option<UnifiedLinear>,
-    q_a_layernorm: Option<RMSNorm>,
-    q_b_proj: Option<UnifiedLinear>,
-    kv_a_proj_with_mqa: UnifiedLinear,
-    kv_a_layernorm: RMSNorm,
-    embed_q: MultiLinear,
-    unembed_out: MultiLinear,
-    dense: UnifiedLinear,
-    num_heads: i32,
-    q_head_dim: i32,
-    qk_rope_head_dim: i32,
-    qk_nope_head_dim: i32,
-    v_head_dim: i32,
-    kv_lora_rank: i32,
-    scale: f32,
-    rope_traditional: bool,
-    rope: MlaRope,
+    core: BailingMla,
 }
 
 impl MultiLatentAttention {
@@ -1251,80 +1236,7 @@ impl MultiLatentAttention {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(x);
-        let b = shape[0];
-        let l = shape[1];
-
-        let q = if let Some(q_proj) = self.q_proj.as_ref() {
-            q_proj.forward(x)
-        } else {
-            let q_a = self
-                .q_a_proj
-                .as_ref()
-                .expect("one query projection form is built")
-                .forward(x);
-            let q_a = self
-                .q_a_layernorm
-                .as_ref()
-                .expect("one query projection form is built")
-                .forward(&q_a);
-            self.q_b_proj
-                .as_ref()
-                .expect("one query projection form is built")
-                .forward(&q_a)
-        };
-        let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.q_head_dim]);
-        let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
-        let q_nope = slice_axis(&q, -1, 0, self.qk_nope_head_dim);
-        let q_pe = slice_axis(&q, -1, self.qk_nope_head_dim, -1);
-
-        let compressed = self.kv_a_proj_with_mqa.forward(x);
-        let latent = slice_axis(&compressed, -1, 0, self.kv_lora_rank);
-        let k_pe = slice_axis(&compressed, -1, self.kv_lora_rank, -1);
-        let k_pe = mlxcel_core::reshape(&k_pe, &[b, l, 1, self.qk_rope_head_dim]);
-        let k_pe = mlxcel_core::transpose_axes(&k_pe, &[0, 2, 1, 3]);
-        let kv_latent = self.kv_a_layernorm.forward(&latent);
-
-        let offset = cache.offset;
-        let q_pe = self.rope.apply(&q_pe, self.rope_traditional, offset);
-        let k_pe = self.rope.apply(&k_pe, self.rope_traditional, offset);
-
-        let kv_latent = mlxcel_core::expand_dims(&kv_latent, 1);
-        let (kv_latent, k_pe) = cache.update_and_fetch(kv_latent, k_pe);
-
-        // A single query is absorbed: the query moves into latent space and the
-        // latent is both K and V. A multi-token step materializes the per-head K
-        // and V once, which is cheaper than absorbing every query row.
-        let output = if l == 1 {
-            let q_latent = self.embed_q.forward(&q_nope);
-            let folded = mlxcel_core::mla::rope_folded_attention(
-                &q_latent,
-                &q_pe,
-                &kv_latent,
-                &k_pe,
-                &kv_latent,
-                self.scale,
-                folded_mask(mask),
-            );
-            self.unembed_out.forward(&folded)
-        } else {
-            let k = self.embed_q.forward_no_transpose(&kv_latent);
-            let v = self.unembed_out.forward(&kv_latent);
-            mlxcel_core::mla::rope_folded_attention(
-                &q_nope,
-                &q_pe,
-                &k,
-                &k_pe,
-                &v,
-                self.scale,
-                folded_mask(mask),
-            )
-        };
-
-        let output = mlxcel_core::transpose_axes(&output, &[0, 2, 1, 3]);
-        let width = self.num_heads * self.v_head_dim;
-        let output = mlxcel_core::reshape(&output, &[b, l, width]);
-        self.dense.forward(&output)
+        self.core.forward(x, cache, folded_mask(mask))
     }
 
     fn from_weights(
@@ -1335,104 +1247,54 @@ impl MultiLatentAttention {
     ) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
-
-        let (q_proj, q_a_proj, q_a_layernorm, q_b_proj) = match args.q_lora_rank {
-            None => (
-                Some(UnifiedLinear::from_weights(
-                    weights,
-                    &format!("{prefix}.q_proj"),
-                    group_size,
-                    bits,
-                )?),
-                None,
-                None,
-                None,
-            ),
-            Some(rank) => (
-                None,
-                Some(UnifiedLinear::from_weights(
-                    weights,
-                    &format!("{prefix}.q_a_proj"),
-                    group_size,
-                    bits,
-                )?),
-                Some(rms_norm_from_weights(
-                    weights,
-                    &format!("{prefix}.q_a_layernorm.weight"),
-                    args.rms_norm_eps,
-                )?),
-                {
-                    let _ = rank;
-                    Some(UnifiedLinear::from_weights(
-                        weights,
-                        &format!("{prefix}.q_b_proj"),
-                        group_size,
-                        bits,
-                    )?)
-                },
-            ),
+        let spec = MlaSpec {
+            num_heads: args.num_attention_heads,
+            q_lora_rank: args.q_lora_rank,
+            qk_nope_head_dim: args.qk_nope_head_dim,
+            qk_rope_head_dim: args.qk_rope_head_dim,
+            v_head_dim: args.v_head_dim,
+            kv_lora_rank: args.kv_lora_rank,
+            scale: args.attention_scale(),
+            rms_norm_eps: args.rms_norm_eps,
+            group_size,
+            bits,
+            rope_traditional: args.rope_interleave,
+            output_gate: false,
         };
-
         // The mlx-community conversion ships the pre-split `embed_q` /
         // `unembed_out` planes; a raw checkpoint (or the registry's direct
         // `from_weights` path) still carries `kv_b_proj`, which is split here
         // rather than silently skipped.
-        let (embed_q, unembed_out) = if weights.contains_key(&format!("{prefix}.embed_q.weight")) {
-            (
-                MultiLinear::from_weights(weights, &format!("{prefix}.embed_q"), group_size, bits)?,
-                MultiLinear::from_weights(
-                    weights,
-                    &format!("{prefix}.unembed_out"),
-                    group_size,
-                    bits,
-                )?,
-            )
-        } else {
+        let embed_pair = || {
+            if weights.contains_key(&format!("{prefix}.embed_q.weight")) {
+                return Ok((
+                    MultiLinear::from_weights(
+                        weights,
+                        &format!("{prefix}.embed_q"),
+                        group_size,
+                        bits,
+                    )?,
+                    MultiLinear::from_weights(
+                        weights,
+                        &format!("{prefix}.unembed_out"),
+                        group_size,
+                        bits,
+                    )?,
+                ));
+            }
             let (wq, wv) = split_kv_b_proj(weights, prefix, args)?.ok_or_else(|| {
                 format!(
                     "{prefix}: neither embed_q.weight nor kv_b_proj.weight is present; an MLA \
-                         layer needs the split absorbed-multiplication pair"
+                     layer needs the split absorbed-multiplication pair"
                 )
             })?;
-            (
+            Ok((
                 MultiLinear::Regular(RegularMultiLinear { weight: wq }),
                 MultiLinear::Regular(RegularMultiLinear { weight: wv }),
-            )
+            ))
         };
-
-        let kv_a_proj_with_mqa = UnifiedLinear::from_weights(
-            weights,
-            &format!("{prefix}.kv_a_proj_with_mqa"),
-            group_size,
-            bits,
-        )?;
-        let kv_a_layernorm = rms_norm_from_weights(
-            weights,
-            &format!("{prefix}.kv_a_layernorm.weight"),
-            args.rms_norm_eps,
-        )?;
-        let dense =
-            UnifiedLinear::from_weights(weights, &format!("{prefix}.dense"), group_size, bits)?;
-
         Ok(Self {
-            q_proj,
-            q_a_proj,
-            q_a_layernorm,
-            q_b_proj,
-            kv_a_proj_with_mqa,
-            kv_a_layernorm,
-            embed_q,
-            unembed_out,
-            dense,
-            num_heads: args.num_attention_heads as i32,
-            q_head_dim: args.q_head_dim() as i32,
-            qk_rope_head_dim: args.qk_rope_head_dim as i32,
-            qk_nope_head_dim: args.qk_nope_head_dim as i32,
-            v_head_dim: args.v_head_dim as i32,
-            kv_lora_rank: args.kv_lora_rank as i32,
-            scale: args.attention_scale(),
-            rope_traditional: args.rope_interleave,
-            rope,
+            core: BailingMla::from_weights(weights, prefix, &spec, rope, embed_pair)?,
         })
     }
 }
@@ -1896,14 +1758,7 @@ impl BailingHybridModel {
     fn global_attention(&self) -> Option<PrefillAttention> {
         let layer = self.layers.get(self.global_layer_index?)?;
         match &layer.attention {
-            AttentionKind::Global(attn) => Some(
-                PrefillAttention::new(
-                    attn.num_heads as usize,
-                    1,
-                    (attn.qk_nope_head_dim + attn.qk_rope_head_dim) as usize,
-                )
-                .with_value_dim(attn.kv_lora_rank as usize),
-            ),
+            AttentionKind::Global(attn) => Some(attn.core.prefill_attention()),
             AttentionKind::Linear(_) => None,
         }
     }
@@ -2340,3 +2195,7 @@ impl LanguageModel for BailingHybridModel {
 #[cfg(test)]
 #[path = "bailing_hybrid_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bailing_hybrid_mla_parity_tests.rs"]
+mod mla_parity_tests;
