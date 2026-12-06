@@ -282,11 +282,17 @@ impl TiktokenTokenizer {
         let mut special_encoder = HashMap::new();
         let mut special_decoder = HashMap::new();
 
-        // Read `tokenizer_config.json` once for both arms that name their
-        // control block from it, rather than once per consumer. The Qwen4
+        // Read `tokenizer_config.json` once for the arms that name their
+        // control block from it, rather than once per consumer: the Qwen4
         // skip list reads the same entries, so re-reading would parse the
-        // file a second time for one load.
-        let config = Self::read_tokenizer_config(model_path);
+        // file a second time for one load. HunYuan names its special tokens
+        // from rank order and never consults this value.
+        let config = match family {
+            TiktokenFamily::KimiK3 | TiktokenFamily::Qwen4 => {
+                Self::read_tokenizer_config(model_path)
+            }
+            TiktokenFamily::HunYuan => None,
+        };
 
         match family {
             TiktokenFamily::HunYuan => {
