@@ -204,7 +204,22 @@ fn parse_pattern(pattern: &Value) -> Result<Vec<IndexerType>, String> {
 ///
 /// Used by: `execution::kv_arch` (the DSA key-slot sizing).
 pub(crate) fn full_indexer_layers(text: &Value, num_layers: u64) -> Option<u64> {
-    let config = IndexShareConfig::deserialize(text).ok()?;
-    let types = config.resolve(usize::try_from(num_layers).ok()?).ok()?;
+    let types = indexer_schedule(text, usize::try_from(num_layers).ok()?)?;
     Some(types.iter().filter(|t| **t == IndexerType::Full).count() as u64)
+}
+
+/// The validated per-layer DSA indexer schedule of a `glm_moe_dsa` config, or
+/// `None` when its schedule does not resolve (the model refuses to load such a
+/// config, so no caller has to handle a partial answer).
+///
+/// This is the one reader of [`IndexShareConfig::resolve`] outside the model
+/// itself: `execution::kv_arch` sizes the DSA key slots from it, and the
+/// pipeline partitioner turns its `shared` layers into adjacency groups.
+///
+/// Used by: `execution::kv_arch`, `distributed::pipeline`.
+pub(crate) fn indexer_schedule(text: &Value, num_layers: usize) -> Option<Vec<IndexerType>> {
+    IndexShareConfig::deserialize(text)
+        .ok()?
+        .resolve(num_layers)
+        .ok()
 }

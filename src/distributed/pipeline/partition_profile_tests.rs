@@ -334,3 +334,103 @@ fn quantized_profile_reports_smaller_bytes_than_full_precision() {
         f_layers[0]
     );
 }
+
+fn glm_moe_dsa_fixture(name: &str) -> serde_json::Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/glm_moe_dsa_indexshare")
+        .join(name);
+    let text = std::fs::read_to_string(&path).expect("read glm_moe_dsa fixture");
+    serde_json::from_str(&text).expect("parse glm_moe_dsa fixture")
+}
+
+/// The tiny fixture's schedule is F F F S S S F S, so layers 3, 4, 5 reuse
+/// layer 2's top-k selection and layer 7 reuses layer 6's.
+fn glm_moe_dsa_fixture_config() -> serde_json::Value {
+    glm_moe_dsa_fixture("config.json")
+}
+
+#[test]
+fn build_profile_emits_glm_moe_dsa_shared_indexer_adjacency() {
+    let profile = build_profile_from_json(&glm_moe_dsa_fixture_config(), 8);
+    let ranges: Vec<_> = profile.adjacency.iter().map(|g| g.layers.clone()).collect();
+    assert_eq!(
+        ranges,
+        vec![2..4, 2..5, 2..6, 6..8],
+        "shared layers 3, 4, 5 must each pair with producer layer 2, and layer 7 with layer 6"
+    );
+    assert_eq!(
+        profile.forbidden_boundaries(),
+        vec![3, 4, 5, 7],
+        "forbidden boundaries are exactly the shared layer indices"
+    );
+    assert!(
+        profile
+            .adjacency
+            .iter()
+            .all(|g| g.reason.contains("glm_moe_dsa shared DSA indexer layer")),
+        "reasons name the invariant: {:?}",
+        profile.adjacency
+    );
+}
+
+#[test]
+fn glm_moe_dsa_explicit_indexer_types_win_over_the_derived_schedule() {
+    // The fixture's derived schedule is F F F S S S F S; this explicit list
+    // disagrees on purpose so the test proves the list is what is read.
+    let mut config = glm_moe_dsa_fixture_config();
+    config["indexer_types"] = json!([
+        "full", "full", "shared", "full", "shared", "shared", "full", "full"
+    ]);
+    let profile = build_profile_from_json(&config, 8);
+    let ranges: Vec<_> = profile.adjacency.iter().map(|g| g.layers.clone()).collect();
+    assert_eq!(ranges, vec![1..3, 3..5, 3..6]);
+    assert_eq!(profile.forbidden_boundaries(), vec![2, 4, 5]);
+}
+
+#[test]
+fn glm_moe_dsa_released_config_forbids_every_shared_layer() {
+    let config = glm_moe_dsa_fixture("glm52_4bit_config.json");
+    let num_layers = 78usize;
+    let schedule = crate::models::glm_moe_dsa::indexshare::indexer_schedule(&config, num_layers)
+        .expect("the released config resolves");
+    let shared: Vec<usize> = schedule
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k == crate::models::deepseek_v32::IndexerType::Shared)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        shared.len(),
+        57,
+        "the released config shares 57 of its 78 layers"
+    );
+    let profile = build_profile_from_json(&config, num_layers);
+    assert_eq!(profile.forbidden_boundaries(), shared);
+}
+
+#[test]
+fn glm_moe_dsa_without_indexshare_keys_emits_no_adjacency() {
+    // GLM-5 keeps the same model type but has no IndexShare keys: every layer
+    // owns its indexer, so nothing constrains the partitioner.
+    let glm5 = json!({
+        "model_type": "glm_moe_dsa",
+        "num_hidden_layers": 4,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "vocab_size": 2048,
+    });
+    assert!(build_profile_from_json(&glm5, 4).adjacency.is_empty());
+
+    // Another model type never reads the keys, even when they are present.
+    let mut deepseek = glm5.clone();
+    deepseek["model_type"] = json!("deepseek_v32");
+    assert!(build_profile_from_json(&deepseek, 4).adjacency.is_empty());
+
+    // A list of the wrong length does not resolve, so the model refuses the
+    // config; the partitioner must not invent constraints for it.
+    let mut bad = glm_moe_dsa_fixture_config();
+    bad["indexer_types"] = json!(["full", "shared"]);
+    assert!(build_profile_from_json(&bad, 8).adjacency.is_empty());
+}
