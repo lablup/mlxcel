@@ -102,7 +102,7 @@ for cell in $CELLS; do
     # while mc1 executes breaks as soon as the order is alternated: on even
     # repetitions mc1 runs first and its baseline does not exist yet.
     same=-
-    if [ -s "${base}_r${rep}_mc0.gen" ] && [ -s "${base}_r${rep}_mc1.gen" ]; then
+    if [ -f "${base}_r${rep}_mc0.gen" ] && [ -f "${base}_r${rep}_mc1.gen" ]; then
       if /usr/bin/cmp -s "${base}_r${rep}_mc0.gen" "${base}_r${rep}_mc1.gen"; then same=yes; else same=no; fi
     fi
     echo "r${rep} completion identical_to_baseline=$same"

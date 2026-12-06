@@ -51,30 +51,30 @@ for rep in $(seq 1 "$REPEATS"); do
   for metal_chunk in $order; do
     cooldown
     tag="$OUT_DIR/server_${MODEL}_${TOKENS}_r${rep}_mc${metal_chunk}"
-  MLXCEL_METAL_ATTENTION_CHUNK="$metal_chunk" RUST_LOG=mlxcel_core::layers=debug NO_COLOR=1 \
-    /usr/bin/time -l "$MLXCEL_BIN" serve -m "$MODELS_DIR/$MODEL" --host 127.0.0.1 --port "$PORT" --parallel 1 \
-    > "$tag.server.out" 2> "$tag.server.err" &
-  time_pid=$!
-  for _ in $(seq 1 600); do
-    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-    sleep 1
-  done
-  python3 "$HERE/server_ttft.py" "$PORT" "$prompt_file" "$GEN_TOKENS" "$MODEL" > "$tag.json"
-  pkill -TERM -x mlxcel || true
-  wait "$time_pid" || true
-  peak=$(awk '/peak memory footprint/ {print $1}' "$tag.server.err" | tail -1)
-  chunked=$(grep -c 'query-chunking' "$tag.server.err" || true)
-  summary=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("ttft_s=%.2f prompt_tokens=%s" % (d["ttft_s"], d["prompt_tokens"]))' "$tag.json")
-  echo "$(basename "$tag"): peak=$peak chunked_calls=$chunked $summary"
+    MLXCEL_METAL_ATTENTION_CHUNK="$metal_chunk" RUST_LOG=mlxcel_core::layers=debug NO_COLOR=1 \
+      /usr/bin/time -l "$MLXCEL_BIN" serve -m "$MODELS_DIR/$MODEL" --host 127.0.0.1 --port "$PORT" --parallel 1 \
+      > "$tag.server.out" 2> "$tag.server.err" &
+    time_pid=$!
+    for _ in $(seq 1 600); do
+      curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+      sleep 1
+    done
+    python3 "$HERE/server_ttft.py" "$PORT" "$prompt_file" "$GEN_TOKENS" "$MODEL" > "$tag.json"
+    pkill -TERM -x mlxcel || true
+    wait "$time_pid" || true
+    peak=$(awk '/peak memory footprint/ {print $1}' "$tag.server.err" | tail -1)
+    chunked=$(grep -c 'query-chunking' "$tag.server.err" || true)
+    summary=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("ttft_s=%.2f prompt_tokens=%s" % (d["ttft_s"], d["prompt_tokens"]))' "$tag.json")
+    echo "$(basename "$tag"): peak=$peak chunked_calls=$chunked $summary"
   done
 done
 # Compare the two arms within each repetition, not across repetitions: the whole
 # point of REPEATS is that repetition N is a separate measurement.
 for rep in $(seq 1 "$REPEATS"); do
-  python3 - "$OUT_DIR/server_${MODEL}_${TOKENS}_r${rep}_mc0.json" "$OUT_DIR/server_${MODEL}_${TOKENS}_r${rep}_mc1.json" <<'EOF'
+  python3 - "$rep" "$OUT_DIR/server_${MODEL}_${TOKENS}_r${rep}_mc0.json" "$OUT_DIR/server_${MODEL}_${TOKENS}_r${rep}_mc1.json" <<'EOF'
 import json, sys
-rep = sys.argv[1].rsplit("_r", 1)[1].split("_", 1)[0]
-a, b = (json.load(open(p))["text"] for p in sys.argv[1:3])
+rep = sys.argv[1]
+a, b = (json.load(open(p))["text"] for p in sys.argv[2:4])
 print("r%s completion %s" % (rep, "identical" if a == b else "DIFFERS"))
 EOF
 done
