@@ -44,12 +44,6 @@ fn loading_model_response() -> Response {
     )
 }
 
-/// Readiness of a server restricted to its side-model routes (#1452).
-///
-/// Ready once the worker the mode selected exists. It cannot be absent in
-/// practice, because `check_serving_mode` refuses to start a server whose mode
-/// resolved no worker, but the check is made here too rather than assumed:
-/// this is the endpoint an operator reads when something did not come up.
 /// Whether a side worker serves the checkpoint named by `-m` itself.
 ///
 /// This is the test `GET /v1/models` already uses to mark the primary entry
@@ -69,6 +63,12 @@ fn serves_primary_side_model(state: &AppState) -> bool {
             .is_some_and(|rerank| rerank.model_id() == state.display_model_id())
 }
 
+/// Readiness of a server restricted to its side-model routes (#1452).
+///
+/// Ready once the worker the mode selected exists. It cannot be absent in
+/// practice, because `check_serving_mode` refuses to start a server whose mode
+/// resolved no worker, but the check is made here too rather than assumed:
+/// this is the endpoint an operator reads when something did not come up.
 fn side_model_ready(state: &AppState) -> bool {
     use crate::server::config::EmbeddingServingMode;
     match state.config.embedding_serving_mode {

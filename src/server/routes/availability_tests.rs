@@ -439,6 +439,19 @@ async fn embedding_only_primary_server_reports_healthy() {
     assert_eq!(body, json!({ "status": "ok" }));
 }
 
+/// While the chat worker is still loading (it has not yet refused the
+/// embedding checkpoint), a primary embedding server is not ready: only the
+/// terminal chat state plus a primary side worker opens the #3799 arm.
+#[tokio::test]
+async fn embedding_only_primary_server_stays_loading_until_chat_worker_settles() {
+    let state = state_with(ModelProvider::loading_chat_worker_for_route_tests())
+        .with_embedding_model(Some(Arc::new(IdEmbeddingProvider("route-test-model"))));
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["message"], "Loading model", "{body}");
+}
+
 /// The reranker half of #3799. No `--reranking` flag, so the mode is `Any` and
 /// readiness has to come from the served id, not from `side_model_ready`.
 #[tokio::test]
