@@ -224,6 +224,22 @@ def test_response_format_on_generate_uses_extra_body(llm: Any) -> None:
     assert body["response_format"] == schema
 
 
+def test_top_logprobs_on_generate_uses_extra_body(llm: Any) -> None:
+    # top_logprobs is chat-only for the OpenAI SDK; on the completions
+    # endpoint it must be routed through extra_body (no TypeError) and still
+    # reach the server inside the request body.
+    assert llm.generate("hi", top_logprobs=5) == "generated text"
+    body = _LAST_BODY["/v1/completions"]
+    assert body["top_logprobs"] == 5
+
+
+def test_top_logprobs_on_chat_stays_top_level(llm: Any) -> None:
+    llm.chat([{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=5)
+    body = _LAST_BODY["/v1/chat/completions"]
+    assert body["logprobs"] is True
+    assert body["top_logprobs"] == 5
+
+
 # -- native-route authorization (regression: missing Bearer on /tokenize) ----
 
 
@@ -354,6 +370,38 @@ def test_build_params_response_format_routing() -> None:
     cmpl_params = build_params({"response_format": schema}, chat=False)
     assert "response_format" not in cmpl_params
     assert cmpl_params["extra_body"]["response_format"] == schema
+
+
+def test_build_params_top_logprobs_routing() -> None:
+    chat_params = build_params({"top_logprobs": 5}, chat=True)
+    assert chat_params["top_logprobs"] == 5
+    assert "extra_body" not in chat_params
+
+    cmpl_params = build_params({"top_logprobs": 5}, chat=False)
+    assert "top_logprobs" not in cmpl_params
+    assert cmpl_params["extra_body"]["top_logprobs"] == 5
+
+
+def test_build_params_does_not_mutate_input_kwargs() -> None:
+    raw = {"top_k": 5, "extra_body": {"min_p": 0.05}}
+    params = build_params(raw, chat=False)
+    assert params["extra_body"] == {"top_k": 5, "min_p": 0.05}
+    assert raw == {"top_k": 5, "extra_body": {"min_p": 0.05}}
+
+
+def test_openai_fields_match_sdk_signatures() -> None:
+    import inspect
+
+    from openai.resources.chat.completions import Completions as ChatCompletions
+    from openai.resources.completions import Completions
+
+    from mlxcel._sampling import _CHAT_ONLY_FIELDS, _OPENAI_FIELDS
+
+    cmpl_params = set(inspect.signature(Completions.create).parameters)
+    chat_params = set(inspect.signature(ChatCompletions.create).parameters)
+    assert [f for f in _OPENAI_FIELDS if f not in cmpl_params] == []
+    assert [f for f in _OPENAI_FIELDS if f not in chat_params] == []
+    assert [f for f in _CHAT_ONLY_FIELDS if f not in chat_params] == []
 
 
 # -- async ------------------------------------------------------------------
