@@ -19,7 +19,13 @@
   Gaussians are stored, with the sum of each full attribute. A replay of the
   octree with the same offsets also records, per level, the cells entering it
   (``cells_<depth>``), their point counts and their child counts.
-* ``gelu``: ``nn.GELU(approx="tanh")`` on 8,193 f16 values in ``[-8, 8]``.
+* ``gelu``: ``nn.GELU(approx="tanh")`` on 8,193 f16 values in ``[-8, 8]``,
+  once per GPU backend, because its compiled kernel rounds 30 of them
+  differently on Metal than on CUDA (issue #3797): ``gelu.y`` from CUDA and
+  ``gelu.y_metal`` from Metal. ``--gelu-only`` records the running backend's
+  output into an existing reference and keeps every other tensor, so the
+  Metal half needs only a Mac with ``mlx``, not the checkpoints. The
+  provenance names the backend and MLX version behind each output.
 
 ``--encoders`` writes a separate, uncommitted reference that also needs the
 gated DINOv3-H+ and FLUX.2-dev VAE checkpoints: the BiRefNet alpha of an RGB
@@ -30,6 +36,7 @@ log-variance, and ``feature2`` for a recorded posterior noise.
     python generate_reference.py --mlx-vlm <checkout> --weights <dir> \\
         --encoders <out.safetensors> --image <RGBA image> \\
         --dinov3 <dinov3 dir> --flux2-vae <FLUX.2-dev dir>
+    python generate_reference.py --gelu-only   # on each GPU backend
 """
 
 import argparse
@@ -48,6 +55,42 @@ def git_head(path):
     ).stdout.strip()
 
 
+# The reference key of each backend's tanh GELU output.
+GELU_KEYS = {"cuda": "gelu.y", "metal": "gelu.y_metal"}
+
+
+def gelu_backend(mx):
+    """The GPU backend MLX runs on: one of ``GELU_KEYS``."""
+    if mx.metal.is_available():
+        return "metal"
+    if mx.cuda.is_available():
+        return "cuda"
+    raise SystemExit("the gelu reference is recorded on a Metal or CUDA GPU")
+
+
+def gelu_reference(mx, nn, x):
+    """``(key, output, provenance)`` of mlx.nn's compiled tanh GELU here."""
+    backend = gelu_backend(mx)
+    y = nn.GELU(approx="tanh")(x)
+    mx.eval(y)
+    return GELU_KEYS[backend], y, {"backend": backend, "mlx": mx.__version__}
+
+
+def gelu_only(args):
+    """Record this backend's GELU output into ``args.out``, keeping the rest."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    tensors, metadata = mx.load(str(args.out), return_metadata=True)
+    provenance = json.loads(metadata["provenance"])
+    key, y, source = gelu_reference(mx, nn, tensors["gelu.x"])
+    tensors[key] = y
+    provenance.setdefault("gelu", {})[key] = source
+    mx.save_safetensors(str(args.out), tensors, metadata={"provenance": json.dumps(provenance)})
+    args.out.with_suffix(".provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+    print(json.dumps(provenance["gelu"]))
+
+
 def record_uniforms(mx):
     """Wrap ``mx.random.uniform`` so every draw is kept in order."""
     draws, original = [], mx.random.uniform
@@ -64,8 +107,8 @@ def record_uniforms(mx):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mlx-vlm", required=True, type=Path)
-    parser.add_argument("--weights", required=True, type=Path)
+    parser.add_argument("--mlx-vlm", type=Path)
+    parser.add_argument("--weights", type=Path)
     parser.add_argument(
         "--weights-revision", default="2731c2291fc65a797c5cb627a5e5526fc1490902"
     )
@@ -74,7 +117,12 @@ def main():
     parser.add_argument("--image", type=Path)
     parser.add_argument("--dinov3", type=Path)
     parser.add_argument("--flux2-vae", type=Path)
+    parser.add_argument("--gelu-only", action="store_true")
     args = parser.parse_args()
+    if args.gelu_only:
+        return gelu_only(args)
+    if args.mlx_vlm is None or args.weights is None:
+        parser.error("--mlx-vlm and --weights are required without --gelu-only")
     sys.path.insert(0, str(args.mlx_vlm))
 
     import mlx.core as mx
@@ -155,10 +203,19 @@ def main():
         value = value.reshape(value.shape[0], -1)
         out[f"decode.{name}"] = value[:keep]
         out[f"decode.{name}_sum"] = value.astype(mx.float32).sum(axis=0)
-    # mlx.nn's compiled tanh GELU on every f16 value in [-8, 8].
+    # mlx.nn's compiled tanh GELU on every f16 value in [-8, 8], under this
+    # backend's key; the other backend's output carries over from --out.
     x = mx.linspace(-8, 8, 8193).astype(mx.float16)
     out["gelu.x"] = x
-    out["gelu.y"] = nn.GELU(approx="tanh")(x)
+    gelu_key, out[gelu_key], gelu_source = gelu_reference(mx, nn, x)
+    gelu_sources = {gelu_key: gelu_source}
+    if args.out.exists():
+        previous, metadata = mx.load(str(args.out), return_metadata=True)
+        previous_sources = json.loads(metadata["provenance"]).get("gelu", {})
+        for key in set(GELU_KEYS.values()) - {gelu_key}:
+            if key in previous and mx.array_equal(previous["gelu.x"], x).item():
+                out[key] = previous[key]
+                gelu_sources[key] = previous_sources.get(key, {})
     mx.eval(out)
     provenance = {
         "mlx": mx.__version__,
@@ -167,6 +224,7 @@ def main():
         "python": platform.python_version(),
         "uniform_draws": len(draws),
         "octree_replay_matches_sample": replay_matches,
+        "gelu": gelu_sources,
     }
     mx.save_safetensors(str(args.out), out, metadata={"provenance": json.dumps(provenance)})
     args.out.with_suffix(".provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
