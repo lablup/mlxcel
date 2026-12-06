@@ -480,6 +480,18 @@ fn the_output_thread_is_cuda_only_and_has_a_kill_switch() {
 /// incomplete sequence and only the third completes the character.
 #[test]
 fn a_held_back_token_keeps_its_logprobs_on_an_empty_piece() {
+    held_back_tokens_keep_their_logprobs(true);
+}
+
+/// The same contract on the scheduler thread (`SequenceFinishHooks::stop_text`),
+/// which every Metal, ROCm and CPU request and every CUDA request's first
+/// token (streamed by the prefill, before routing) goes through (#3801).
+#[test]
+fn a_held_back_token_keeps_its_logprobs_on_the_scheduler_thread() {
+    held_back_tokens_keep_their_logprobs(false);
+}
+
+fn held_back_tokens_keep_their_logprobs(routed: bool) {
     let tokenizer = Arc::new(MlxcelTokenizer::stub_all_byte_fallback());
     let prompt = tokenizer.encode("go", false).expect("tokenize prompt");
     let prompt: Vec<i32> = prompt.into_iter().map(|t| t as i32).collect();
@@ -488,7 +500,9 @@ fn a_held_back_token_keeps_its_logprobs_on_an_empty_piece() {
 
     let mut worker = OutputWorker::spawn(Arc::clone(&tokenizer), None).expect("spawn");
     let (mut seq, rx) = sequence(&tokenizer, &prompt, tokens.len());
-    assert!(worker.attach(&mut seq, &tokenizer));
+    if routed {
+        assert!(worker.attach(&mut seq, &tokenizer));
+    }
 
     for (idx, &token) in tokens.iter().enumerate() {
         let lp = TokenLogprobData {

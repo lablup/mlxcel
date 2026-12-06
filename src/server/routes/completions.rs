@@ -42,8 +42,8 @@ use crate::tokenizer::MlxcelTokenizer;
 
 use super::chat::{
     build_generate_options_with_live, build_raw_prompt_cache_context, decode_token,
-    parse_priority_header, structured_error_to_response, validate_top_n_sigma, validate_typical_p,
-    validate_xtc_params,
+    logprob_token_bytes, parse_priority_header, structured_error_to_response, validate_top_n_sigma,
+    validate_typical_p, validate_xtc_params,
 };
 
 #[cfg(test)]
@@ -55,22 +55,32 @@ fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
 }
 
 /// Build a `CompletionLogprobs` from a list of `TokenLogprobData` (legacy format).
+///
+/// `text` is the completion the entries produced. Each `text_offset` is where
+/// the token's text starts in it, as the streamed chunks report it: a token
+/// holding part of a character sits at that character's start, and no offset
+/// runs past the text (#3801).
 fn build_completion_logprobs(
     tokenizer: &MlxcelTokenizer,
     lp_data: &[TokenLogprobData],
     top_k: usize,
+    text: &str,
 ) -> CompletionLogprobs {
     let mut tokens = Vec::with_capacity(lp_data.len());
     let mut token_logprobs = Vec::with_capacity(lp_data.len());
     let mut text_offset = Vec::with_capacity(lp_data.len());
     let mut top_logprobs_list = Vec::with_capacity(lp_data.len());
 
-    let mut char_offset: usize = 0;
+    let mut byte_offset: usize = 0;
 
     for lp in lp_data {
         let token_text = decode_token(tokenizer, lp.token_id);
-        text_offset.push(char_offset);
-        char_offset += token_text.len();
+        let mut offset = byte_offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        text_offset.push(offset);
+        byte_offset += logprob_token_bytes(tokenizer, lp.token_id, &token_text).len();
         tokens.push(token_text);
         token_logprobs.push(lp.logprob);
 
@@ -323,7 +333,12 @@ async fn non_stream_completion(
         if lp_data.is_empty() || !logprobs_enabled {
             None
         } else {
-            Some(build_completion_logprobs(&state.tokenizer, lp_data, top_k))
+            Some(build_completion_logprobs(
+                &state.tokenizer,
+                lp_data,
+                top_k,
+                &result.text,
+            ))
         }
     });
 
@@ -589,6 +604,28 @@ async fn stream_completion(
 mod tests {
     use super::*;
     use crate::server::types::CompletionPrompt;
+
+    /// Issue #3801: a split character gets one entry per token, and the
+    /// non-streaming `text_offset`s match the streamed ones (each token of the
+    /// character at its start) instead of running past the text by the width
+    /// of a U+FFFD per byte token.
+    #[test]
+    fn completion_logprob_offsets_stay_inside_the_text_for_a_split_character() {
+        let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+        let ids = [0x61, 0xED, 0x95, 0x9C, 0x62];
+        let lp_data: Vec<TokenLogprobData> = ids
+            .iter()
+            .map(|&id| TokenLogprobData {
+                token_id: id,
+                logprob: -0.5,
+                top_alternatives: Vec::new(),
+            })
+            .collect();
+        let text = "a\u{D55C}b";
+        let lp = build_completion_logprobs(&tokenizer, &lp_data, 0, text);
+        assert_eq!(lp.tokens.len(), ids.len());
+        assert_eq!(lp.text_offset, vec![0, 1, 1, 1, 4]);
+    }
 
     #[test]
     fn openai_completions_resolve_ignore_eos_over_server_default() {
