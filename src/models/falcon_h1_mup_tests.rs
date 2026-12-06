@@ -24,8 +24,10 @@
 //! - in raw Hugging Face layout (PyTorch `conv1d`, nothing folded), which the
 //!   loader must fold, with and without biases and with a tied head, and
 //! - in MLX layout as mlx-lm converts it (every multiplier but
-//!   `key_multiplier` folded), which the loader must not fold again while
-//!   still applying `key_multiplier` exactly once.
+//!   `key_multiplier` folded, except `attention_in_multiplier` on `v_proj`
+//!   and every bias), which the loader must not fold again while still
+//!   applying `key_multiplier` exactly once and closing the two gaps
+//!   (#3806), with and without biases and with a tied head.
 //!
 //! Both must give the oracle's logits on prefill, on a cached decode step and
 //! through native batched decode.
@@ -183,12 +185,12 @@ fn in_proj_segment(row: usize) -> usize {
     }
 }
 
-/// mlx-lm `falcon_h1` `sanitize()` on a raw checkpoint (main, 2d4df8d94a):
-/// folds every multiplier into the weights except `key_multiplier` (its
-/// `key_proj.weight` branch never matches) and `attention_in_multiplier` on
-/// `v_proj`, leaves biases alone, and moves `conv1d` to `[C, K, 1]`. Only
-/// sound for `attention_in_multiplier == 1.0` and no biases, which is every
-/// released Falcon-H1 config.
+/// mlx-lm `falcon_h1` `sanitize()` on a raw checkpoint (main, 2d4df8d94a;
+/// the same in the 0.32.2 release): folds every multiplier into the weights
+/// except `key_multiplier` (its `key_proj.weight` branch never matches) and
+/// `attention_in_multiplier` on `v_proj`, leaves biases alone, and moves
+/// `conv1d` to `[C, K, 1]`. The loader closes both gaps (#3806), so the
+/// result must read as the raw checkpoint for any multipliers and biases.
 fn mlx_lm_conversion(raw: &Host, mup: &Mup) -> Host {
     raw.iter()
         .map(|(name, (shape, data))| {
@@ -537,41 +539,90 @@ fn falcon_h1_raw_hf_checkpoint_folds_mup_multipliers() {
     }
 }
 
+/// An mlx-lm conversion with a non-unit `attention_in_multiplier` (1.5,
+/// which mlx-lm leaves off `v_proj`) and, in the biased cases, every bias
+/// unscaled: the loader adds what the fold left out and nothing else. The
+/// commit before #3806 only warned here and failed this test.
 #[test]
-fn falcon_h1_mlx_layout_applies_key_multiplier_once_and_folds_nothing() {
+fn falcon_h1_mlx_layout_applies_key_multiplier_once_and_closes_fold_gaps() {
     let _guard = mlx_test_guard();
-    // mlx-lm leaves v_proj without attention_in_multiplier; every released
-    // config sets it to 1.0, and so does this case.
-    let mup = Mup {
-        attention_in: 1.0,
-        ..MUP
-    };
-    for tied in [false, true] {
-        let raw = raw_hf_weights(tied, false);
-        let converted = mlx_lm_conversion(&raw, &mup);
-        let model = load(&converted, &mup, tied, false).expect("load MLX-layout checkpoint");
-        let label = format!("mlx-lm conversion (tied {tied})");
-        assert_matches_reference(&model, &raw, &mup, tied, &label);
+    for (tied, bias) in [(false, false), (true, false), (false, true), (true, true)] {
+        let raw = raw_hf_weights(tied, bias);
+        let converted = mlx_lm_conversion(&raw, &MUP);
+        let model = load(&converted, &MUP, tied, bias).expect("load MLX-layout checkpoint");
+        let label = format!("mlx-lm conversion (tied {tied}, biases {bias})");
+        assert_matches_reference(&model, &raw, &MUP, tied, &label);
     }
 }
 
-/// Raw and MLX layouts of the same model give the same logits.
+/// Raw and MLX layouts of the same model give the same logits, biases and a
+/// non-unit `attention_in_multiplier` included.
 #[test]
 fn falcon_h1_raw_and_mlx_layouts_agree() {
     let _guard = mlx_test_guard();
-    let mup = Mup {
-        attention_in: 1.0,
-        ..MUP
-    };
-    let raw = raw_hf_weights(false, false);
+    let raw = raw_hf_weights(false, true);
     let input = mlxcel_core::from_slice_i32(&PROMPT, &[1, PROMPT.len() as i32]);
     let logits = |host: &Host| {
-        let model = load(host, &mup, false, false).expect("load");
+        let model = load(host, &MUP, false, true).expect("load");
         let mut caches = LanguageModel::make_caches(&model);
         to_vec(&model.forward(&input, &mut caches, None))
     };
-    let gap = max_abs_diff(&logits(&raw), &logits(&mlx_lm_conversion(&raw, &mup)));
+    let gap = max_abs_diff(&logits(&raw), &logits(&mlx_lm_conversion(&raw, &MUP)));
     assert!(gap <= TOL, "raw and MLX layouts differ by {gap}");
+}
+
+/// Each gap the loader closes moves the oracle's logits, so the tests above
+/// would fail if it were left open: a conversion read without the `v_proj`
+/// factor, or with one bias unscaled, is the reference of a different model.
+#[test]
+fn falcon_h1_reference_is_sensitive_to_each_mlx_lm_fold_gap() {
+    let raw = raw_hf_weights(false, true);
+    let base = hf_logits(&raw, &MUP, false, &PROMPT);
+    // `v_proj` without `attention_in_multiplier`: divide it back out.
+    let mut v_open = raw.clone();
+    for layer in 0..LAYERS {
+        let (_, data) = v_open
+            .get_mut(&format!("model.layers.{layer}.self_attn.v_proj.weight"))
+            .unwrap();
+        data.iter_mut().for_each(|v| *v /= MUP.attention_in);
+    }
+    let gaps = std::iter::once(("v_proj weight".to_string(), v_open)).chain(
+        [
+            "self_attn.o_proj",
+            "mamba.out_proj",
+            "feed_forward.gate_proj",
+            "feed_forward.down_proj",
+            "mamba.in_proj",
+        ]
+        .into_iter()
+        .map(|module| {
+            // A bias left at the value mlx-lm stores: its output factor
+            // divided back out (per segment for `in_proj`).
+            let mut open = raw.clone();
+            for layer in 0..LAYERS {
+                let (_, data) = open
+                    .get_mut(&format!("model.layers.{layer}.{module}.bias"))
+                    .unwrap();
+                for (row, v) in data.iter_mut().enumerate() {
+                    *v /= match module {
+                        "self_attn.o_proj" => MUP.attention_out,
+                        "mamba.out_proj" => MUP.ssm_out,
+                        "feed_forward.gate_proj" => MUP.mlp[0],
+                        "feed_forward.down_proj" => MUP.mlp[1],
+                        _ => MUP.ssm[in_proj_segment(row)],
+                    };
+                }
+            }
+            (format!("{module} bias"), open)
+        }),
+    );
+    for (gap, open) in gaps {
+        let moved = max_abs_diff(&base, &hf_logits(&open, &MUP, false, &PROMPT));
+        assert!(
+            moved > 50.0 * TOL,
+            "leaving the {gap} gap open moves logits by only {moved}"
+        );
+    }
 }
 
 /// Native batched decode takes its keys from the same projection as the
@@ -581,6 +632,19 @@ fn falcon_h1_batched_decode_applies_key_multiplier() {
     let _guard = mlx_test_guard();
     let build =
         || Pooled::new(load(&raw_hf_weights(false, false), &MUP, false, false).expect("load"));
+    super::falcon_h1_tests::assert_batched_rows_match_solo(build);
+}
+
+/// The same on an mlx-lm conversion with both fold gaps (#3806): native
+/// batched decode takes its values from the same `v_proj` input scaling and
+/// its biases from the same load-time fold as the single-row path.
+#[test]
+fn falcon_h1_batched_decode_closes_mlx_lm_fold_gaps() {
+    let _guard = mlx_test_guard();
+    let build = || {
+        let converted = mlx_lm_conversion(&raw_hf_weights(false, true), &MUP);
+        Pooled::new(load(&converted, &MUP, false, true).expect("load"))
+    };
     super::falcon_h1_tests::assert_batched_rows_match_solo(build);
 }
 
@@ -616,6 +680,199 @@ fn falcon_h1_refuses_malformed_multiplier_lists() {
     config["embedding_multiplier"] = serde_json::json!(0.0);
     let err = load_err(&raw, config);
     assert!(err.contains("embedding_multiplier"), "{err}");
+
+    // Two finite factors whose tied-head quotient overflows f32 (1e40) or
+    // underflows to zero (2^-160, and 2^-150, half the smallest subnormal),
+    // on either layout; the largest finite, the smallest normal and the
+    // subnormal quotients (2^-127, 2^-149, both exact) still load.
+    let tied = raw_hf_weights(true, false);
+    for host in [tied.clone(), mlx_lm_conversion(&tied, &MUP)] {
+        for (lm_head, embedding) in [
+            (1e20, 1e-20),
+            (2f64.powi(-60), 2f64.powi(100)),
+            (2f64.powi(-100), 2f64.powi(50)),
+        ] {
+            let mut config = config_json(&MUP, true, false);
+            config["lm_head_multiplier"] = serde_json::json!(lm_head);
+            config["embedding_multiplier"] = serde_json::json!(embedding);
+            let err = load_err(&host, config);
+            assert!(
+                err.contains("lm_head_multiplier") && err.contains("embedding_multiplier"),
+                "{lm_head} / {embedding}: {err}"
+            );
+        }
+        for (lm_head, embedding, ratio) in [
+            (f32::MAX, 1.0, f32::MAX),
+            (f32::MIN_POSITIVE, 1.0, f32::MIN_POSITIVE),
+            (f32::MIN_POSITIVE, 2.0, f32::from_bits(0x0040_0000)),
+            (2f32.powi(-100), 2f32.powi(49), f32::from_bits(1)),
+            (0.0, 1.0, 0.0),
+        ] {
+            let mut config = config_json(&MUP, true, false);
+            config["lm_head_multiplier"] = serde_json::json!(lm_head);
+            config["embedding_multiplier"] = serde_json::json!(embedding);
+            let args: ModelArgs = serde_json::from_value(config).expect("parse config");
+            assert_eq!(args.tied_head_factor().to_bits(), ratio.to_bits());
+            args.validate_multipliers()
+                .unwrap_or_else(|e| panic!("{lm_head} / {embedding} is accepted: {e}"));
+        }
+    }
+}
+
+/// The tied head multiplies its logits by `lm_head / embedding` unless that
+/// factor is exactly 1.0, on the single-row forward and on native batched
+/// decode: one ulp above 1.0 (`1 + f32::EPSILON`) or below it (`1 - 2^-24`)
+/// still scales every logit, bit for bit as `logits * factor`. Before #3806
+/// both forwards skipped any factor within `f32::EPSILON` of 1.0.
+#[test]
+fn falcon_h1_tied_head_skips_its_logit_factor_only_at_exactly_one() {
+    use mlxcel_core::cache::SequenceId;
+    let _guard = mlx_test_guard();
+    let raw = raw_hf_weights(true, false);
+    let model = |lm_head: f32| {
+        let mup = Mup {
+            embedding: 1.0,
+            lm_head,
+            ..MUP
+        };
+        load(&raw, &mup, true, false).expect("load tied checkpoint")
+    };
+    let prefill = |model: &FalconH1Model| {
+        let input = mlxcel_core::from_slice_i32(&PROMPT, &[1, PROMPT.len() as i32]);
+        let mut caches = LanguageModel::make_caches(model);
+        to_vec(&model.forward(&input, &mut caches, None))
+    };
+    let batched = |model: FalconH1Model| {
+        let model = Pooled::new(model);
+        let ids = [SequenceId::from_raw(2001), SequenceId::from_raw(2002)];
+        let mut caches: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                model.prepare_sequence_state(*id);
+                LanguageModel::make_caches(&model)
+            })
+            .collect();
+        let mut refs: Vec<_> = caches.iter_mut().map(Vec::as_mut_slice).collect();
+        let input = mlxcel_core::from_slice_i32(&[2, 3], &[2, 1]);
+        to_vec(&model.forward_batched_with_ids(&input, Some(&ids), &mut refs, None))
+    };
+    let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let base_prefill = prefill(&model(1.0));
+    let base_batched = batched(model(1.0));
+    assert_eq!(base_prefill.len(), PROMPT.len() * VOCAB);
+    assert_eq!(base_batched.len(), 2 * VOCAB);
+    for factor in [1.0 + f32::EPSILON, 1.0 - f32::EPSILON / 2.0] {
+        for (path, base, got) in [
+            ("prefill", &base_prefill, prefill(&model(factor))),
+            ("batched decode", &base_batched, batched(model(factor))),
+        ] {
+            assert!(
+                base.iter().all(|x| x.is_finite() && *x != 0.0),
+                "{path}: logits"
+            );
+            let want: Vec<f32> = base.iter().map(|x| x * factor).collect();
+            assert_eq!(bits(&got), bits(&want), "{path}: logits * {factor}");
+            assert!(
+                got.iter().zip(base.iter()).all(|(g, b)| g != b),
+                "{path}: a factor of {factor} must move every logit"
+            );
+        }
+    }
+}
+
+/// A subnormal tied-head ratio is applied, not refused or flushed: at
+/// `lm_head / embedding = 2^-126 / 2 = 2^-127` and `2^-110 / 2^20 = 2^-130`
+/// (both exact), every logit of either layout, on prefill and on native
+/// batched decode, is the logit of the same checkpoint with a ratio of 1.0
+/// times the ratio, bit for bit wherever that product is a normal f32 (a
+/// subnormal product may be flushed to zero by the backend). The second pair
+/// puts every logit in the normal range, the first one only some of them
+/// (`2 * 2^-127 = 2^-126`).
+#[test]
+fn falcon_h1_tied_head_applies_a_subnormal_logit_ratio() {
+    use mlxcel_core::cache::SequenceId;
+    let _guard = mlx_test_guard();
+    let raw = raw_hf_weights(true, false);
+    let prefill = |model: &FalconH1Model| {
+        let input = mlxcel_core::from_slice_i32(&PROMPT, &[1, PROMPT.len() as i32]);
+        let mut caches = LanguageModel::make_caches(model);
+        to_vec(&model.forward(&input, &mut caches, None))
+    };
+    let batched = |model: FalconH1Model| {
+        let model = Pooled::new(model);
+        let ids = [SequenceId::from_raw(2101), SequenceId::from_raw(2102)];
+        let mut caches: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                model.prepare_sequence_state(*id);
+                LanguageModel::make_caches(&model)
+            })
+            .collect();
+        let mut refs: Vec<_> = caches.iter_mut().map(Vec::as_mut_slice).collect();
+        let input = mlxcel_core::from_slice_i32(&[2, 3], &[2, 1]);
+        to_vec(&model.forward_batched_with_ids(&input, Some(&ids), &mut refs, None))
+    };
+    for (lm_head, embedding, all_normal) in [
+        (f32::MIN_POSITIVE, 2.0, false),
+        (2f32.powi(-110), 2f32.powi(20), true),
+    ] {
+        let ratio = lm_head / embedding;
+        assert!(ratio != 0.0 && !ratio.is_normal(), "{ratio} is subnormal");
+        for layout in ["raw HF", "mlx-lm"] {
+            let model = |lm_head: f32| {
+                let mup = Mup {
+                    embedding,
+                    lm_head,
+                    ..MUP
+                };
+                let host = if layout == "raw HF" {
+                    raw.clone()
+                } else {
+                    mlx_lm_conversion(&raw, &mup)
+                };
+                load(&host, &mup, true, false).expect("load tied checkpoint")
+            };
+            for (path, base, got) in [
+                (
+                    "prefill",
+                    prefill(&model(embedding)),
+                    prefill(&model(lm_head)),
+                ),
+                (
+                    "batched decode",
+                    batched(model(embedding)),
+                    batched(model(lm_head)),
+                ),
+            ] {
+                let case = format!("{layout} {path}, {lm_head} / {embedding}");
+                assert_eq!(got.len(), base.len(), "{case}");
+                assert!(base.iter().all(|x| x.is_finite()), "{case}: logits");
+                let mut normal = 0;
+                for (i, (g, b)) in got.iter().zip(&base).enumerate() {
+                    // Exact: the ratio is a power of two.
+                    let want = (f64::from(*b) * f64::from(ratio)) as f32;
+                    if want.is_normal() {
+                        normal += 1;
+                        assert_eq!(g.to_bits(), want.to_bits(), "{case}: logit {i}");
+                    } else {
+                        assert!(
+                            g.to_bits() == want.to_bits() || *g == 0.0,
+                            "{case}: logit {i} is {g}, want {want} or a flushed zero"
+                        );
+                    }
+                }
+                eprintln!(
+                    "{case}: {normal} of {} logits normal, all bit-exact",
+                    base.len()
+                );
+                if all_normal {
+                    assert_eq!(normal, base.len(), "{case}: every logit is normal");
+                } else {
+                    assert!(normal > 0, "{case}: some logit is normal");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -689,20 +946,13 @@ fn falcon_h1_two_groups_fold_in_proj_segments_on_both_layouts() {
         assert_matches_reference(&model, &raw, &two, false, &label);
     }
 
-    let two_mlx = Mup {
-        attention_in: 1.0,
-        ..two
-    };
-    let raw = raw_hf_weights(false, false);
-    let converted = mlx_lm_conversion(&raw, &two_mlx);
-    let model = load(&converted, &two_mlx, false, false).expect("load MLX two-group checkpoint");
-    assert_matches_reference(
-        &model,
-        &raw,
-        &two_mlx,
-        false,
-        "mlx-lm conversion, two groups",
-    );
+    for bias in [false, true] {
+        let raw = raw_hf_weights(false, bias);
+        let converted = mlx_lm_conversion(&raw, &two);
+        let model = load(&converted, &two, false, bias).expect("load MLX two-group checkpoint");
+        let label = format!("mlx-lm conversion, two groups (biases {bias})");
+        assert_matches_reference(&model, &raw, &two, false, &label);
+    }
 }
 
 #[test]
@@ -766,44 +1016,4 @@ fn falcon_h1_d_conv_one_is_refused_only_when_the_fold_matters() {
     if let Err(e) = FalconH1Model::from_weights(args, to_weight_map(&raw)) {
         panic!("unit multipliers with mamba_d_conv = 1 must load: {e}");
     }
-}
-
-/// mlx-lm scales `*.weight` only, so an MLX-layout checkpoint with biases
-/// under a non-unit output multiplier gets a load-time warning naming one.
-#[test]
-fn falcon_h1_mlx_layout_flags_biases_mlx_lm_leaves_unscaled() {
-    let _guard = mlx_test_guard();
-    let mup = Mup {
-        attention_in: 1.0,
-        ..MUP
-    };
-    let flagged = |bias: bool, mup: &Mup| {
-        let converted = mlx_lm_conversion(&raw_hf_weights(false, bias), mup);
-        super::falcon_h1::unscaled_mlx_layout_bias(
-            &to_weight_map(&converted),
-            &config(mup, false, bias),
-        )
-    };
-    assert_eq!(
-        flagged(true, &mup).as_deref(),
-        Some("model.layers.0.self_attn.o_proj.bias")
-    );
-    assert_eq!(flagged(false, &mup), None);
-    // Only the in_proj segments non-unit: its bias is the one flagged.
-    let in_proj_only = Mup {
-        attention_out: 1.0,
-        ssm_out: 1.0,
-        mlp: [1.0; 2],
-        ..mup
-    };
-    assert_eq!(
-        flagged(true, &in_proj_only).as_deref(),
-        Some("model.layers.0.mamba.in_proj.bias")
-    );
-    // q/k/v biases take no output-side factor, so unit output factors flag nothing.
-    let unit_out = Mup {
-        ssm: [1.0; 5],
-        ..in_proj_only
-    };
-    assert_eq!(flagged(true, &unit_out), None);
 }

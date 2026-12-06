@@ -321,18 +321,36 @@ fn in_projection(b: &mut Builder, c: &SsmConfig, w: &Mamba2MixerW, x: &Val) -> (
         .as_ref()
         .map_or_else(|| x.clone(), |f| scale(b, &x, f.ssm_in));
     let zxbcdt = b.linear_seq_proj(&x, &w.in_proj);
-    let zxbcdt = match &w.in_proj_b {
+    let gn = c.n_groups * c.state_size;
+    let segments = [c.d_inner(), c.d_inner(), gn, gn, c.n_heads];
+    // An mlx-lm Falcon-H1 conversion's `in_proj.bias` lacks its `z, x, B, C,
+    // dt` segment factors (#3806): scale each segment before the one add.
+    let in_bias = match (&w.in_proj_b, &w.falcon) {
+        (Some(bias), Some(f)) if f.mlx_gaps.ssm_channels_bias != [1.0; 5] => {
+            let bias = to_f32(b, bias);
+            let mut start = 0;
+            let mut owed: Option<Val> = None;
+            for (len, factor) in segments.into_iter().zip(f.mlx_gaps.ssm_channels_bias) {
+                let part = b.slice(&bias, &[(start, start + len)]);
+                let part = scale(b, &part, factor);
+                owed = Some(match owed {
+                    Some(joined) => b.concatenate(&joined, &part, 0),
+                    None => part,
+                });
+                start += len;
+            }
+            owed
+        }
+        (bias, _) => bias.clone(),
+    };
+    let zxbcdt = match &in_bias {
         Some(bias) => add_last(b, &zxbcdt, bias),
         None => zxbcdt,
     };
     let zxbcdt = if let Some(f) = &w.falcon {
-        let gn = c.n_groups * c.state_size;
         let mut start = 0;
         let mut pieces = Vec::new();
-        for (len, factor) in [c.d_inner(), c.d_inner(), gn, gn, c.n_heads]
-            .into_iter()
-            .zip(f.ssm_channels)
-        {
+        for (len, factor) in segments.into_iter().zip(f.ssm_channels) {
             let part = b.slice(&zxbcdt, &[(0, rows), (start, start + len)]);
             pieces.push(scale(b, &part, factor));
             start += len;
@@ -428,7 +446,14 @@ fn gated_norm_out(b: &mut Builder, c: &SsmConfig, w: &Mamba2MixerW, y: &Val, z: 
         g
     };
     let out = b.linear_seq_proj(&weighted, &w.out_proj);
-    let out = match &w.out_proj_b {
+    // An mlx-lm Falcon-H1 conversion's `out_proj.bias` lacks `ssm_out` (#3806).
+    let out_bias = match &w.falcon {
+        Some(f) => {
+            super::falcon_h1_config::owed_bias(b, w.out_proj_b.as_ref(), f.mlx_gaps.ssm_out_bias)
+        }
+        None => w.out_proj_b.clone(),
+    };
+    let out = match &out_bias {
         Some(bias) => add_last(b, &out, bias),
         None => out,
     };
