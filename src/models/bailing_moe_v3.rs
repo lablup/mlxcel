@@ -77,7 +77,7 @@ use mlxcel_core::cache::{
 use mlxcel_core::dtype;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
-use mlxcel_core::utils::slice_axis;
+use mlxcel_core::mla::FoldedMask;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
@@ -89,6 +89,7 @@ use crate::models::bailing_hybrid::{
     Quantization, TokenIdField, is_mtp_layer_key, mla_attention_scale, validate_mlp,
     validate_multi_linear, validate_norm, validate_projection, validate_quantized_packing,
 };
+use crate::models::bailing_mla::{BailingMla, MlaSpec, sigmoid_f32_as};
 use crate::models::bailing_moe::{
     BailingMoeGate, BailingMoeMLP, ScoreFunction, router_prefix, validate_routed_experts,
 };
@@ -931,14 +932,6 @@ fn cast_to(x: &MlxArray, target: i32) -> UniquePtr<MlxArray> {
     }
 }
 
-/// `sigmoid(gate)` computed in float32 and returned in `dtype`, upstream's
-/// `mx.sigmoid(gate.astype(mx.float32)).astype(dtype)`. The cast is explicit
-/// because mlxcel's CUDA build types bf16 with f32 as bf16.
-fn sigmoid_f32_as(gate: &MlxArray, dtype: i32) -> UniquePtr<MlxArray> {
-    let gate = mlxcel_core::sigmoid(&mlxcel_core::astype(gate, dtype::FLOAT32));
-    cast_to(&gate, dtype)
-}
-
 // KDA.
 
 /// Kimi delta attention with direct (no LoRA) `f_proj` / `g_proj`, upstream's
@@ -1084,96 +1077,27 @@ impl KdaAttention {
 /// `bailing_hybrid`'s `MultiLatentAttention` (a single query absorbed into
 /// latent space, a multi-token step materializing per-head K and V) followed by
 /// `out *= sigmoid(g_proj(x).astype(f32)).astype(dtype)[..., None]`, one gate
-/// per head, before `dense`.
+/// per head, before `dense`: the shared [`BailingMla`] core with `rope_interleave`
+/// RoPE (`traditional = true`, the only layout this family accepts), the output
+/// gate, and the layer's own causal mask.
 struct GatedMlaAttention {
-    q_proj: Option<UnifiedLinear>,
-    q_a_proj: Option<UnifiedLinear>,
-    q_a_layernorm: Option<RMSNorm>,
-    q_b_proj: Option<UnifiedLinear>,
-    kv_a_proj_with_mqa: UnifiedLinear,
-    kv_a_layernorm: RMSNorm,
-    embed_q: MultiLinear,
-    unembed_out: MultiLinear,
-    g_proj: UnifiedLinear,
-    dense: UnifiedLinear,
-    num_heads: i32,
-    q_head_dim: i32,
-    qk_rope_head_dim: i32,
-    qk_nope_head_dim: i32,
-    v_head_dim: i32,
-    kv_lora_rank: i32,
-    scale: f32,
-    rope: MlaRope,
+    core: BailingMla,
 }
 
+/// A multi-token step is causal over the live window `update_and_fetch`
+/// returned (MLX's bottom-right aligned causal mode), which is what upstream's
+/// boolean mask on `pe_scores` selects for an unpadded row.
+const MLA_MASK: FoldedMask<'static> = FoldedMask::Causal;
+
 impl GatedMlaAttention {
-    fn query(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        match (
-            &self.q_proj,
-            &self.q_a_proj,
-            &self.q_a_layernorm,
-            &self.q_b_proj,
-        ) {
-            (Some(q_proj), _, _, _) => q_proj.forward(x),
-            (None, Some(q_a), Some(norm), Some(q_b)) => q_b.forward(&norm.forward(&q_a.forward(x))),
-            _ => unreachable!("from_weights builds exactly one query projection form"),
-        }
-    }
-
     /// The per-head `[B, L, H, v_head_dim]` attention output, before the gate.
+    #[cfg(test)]
     fn attend(&self, x: &MlxArray, cache: &mut KVCache) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(x);
-        let b = shape[0];
-        let l = shape[1];
-
-        let q = mlxcel_core::reshape(&self.query(x), &[b, l, self.num_heads, self.q_head_dim]);
-        let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
-        let q_nope = slice_axis(&q, -1, 0, self.qk_nope_head_dim);
-        let q_pe = slice_axis(&q, -1, self.qk_nope_head_dim, -1);
-
-        let compressed = self.kv_a_proj_with_mqa.forward(x);
-        let latent = slice_axis(&compressed, -1, 0, self.kv_lora_rank);
-        let k_pe = slice_axis(&compressed, -1, self.kv_lora_rank, -1);
-        let k_pe = mlxcel_core::reshape(&k_pe, &[b, l, 1, self.qk_rope_head_dim]);
-        let k_pe = mlxcel_core::transpose_axes(&k_pe, &[0, 2, 1, 3]);
-        let kv_latent = self.kv_a_layernorm.forward(&latent);
-
-        // `rope_interleave` rotates consecutive pairs: `traditional = true`.
-        let offset = cache.offset;
-        let q_pe = self.rope.apply(&q_pe, true, offset);
-        let k_pe = self.rope.apply(&k_pe, true, offset);
-
-        let kv_latent = mlxcel_core::expand_dims(&kv_latent, 1);
-        let (kv_latent, k_pe) = cache.update_and_fetch(kv_latent, k_pe);
-
-        // A multi-token step is causal over the live window `update_and_fetch`
-        // returned (MLX's bottom-right aligned causal mode), which is what
-        // upstream's boolean mask on `pe_scores` selects for an unpadded row.
-        let mask = mlxcel_core::mla::FoldedMask::Causal;
-        let output = if l == 1 {
-            let q_latent = self.embed_q.forward(&q_nope);
-            let folded = mlxcel_core::mla::rope_folded_attention(
-                &q_latent, &q_pe, &kv_latent, &k_pe, &kv_latent, self.scale, mask,
-            );
-            self.unembed_out.forward(&folded)
-        } else {
-            let k = self.embed_q.forward_no_transpose(&kv_latent);
-            let v = self.unembed_out.forward(&kv_latent);
-            mlxcel_core::mla::rope_folded_attention(&q_nope, &q_pe, &k, &k_pe, &v, self.scale, mask)
-        };
-        mlxcel_core::transpose_axes(&output, &[0, 2, 1, 3])
+        self.core.attend(x, cache, MLA_MASK)
     }
 
     fn forward(&self, x: &MlxArray, cache: &mut KVCache) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(x);
-        let output = self.attend(x, cache);
-        let gate = sigmoid_f32_as(&self.g_proj.forward(x), mlxcel_core::array_dtype(&output));
-        let output = mlxcel_core::multiply(&output, &mlxcel_core::expand_dims(&gate, -1));
-        let output = mlxcel_core::reshape(
-            &output,
-            &[shape[0], shape[1], self.num_heads * self.v_head_dim],
-        );
-        self.dense.forward(&output)
+        self.core.forward(x, cache, MLA_MASK)
     }
 
     fn from_weights(
@@ -1182,23 +1106,21 @@ impl GatedMlaAttention {
         prefix: &str,
         rope: MlaRope,
     ) -> Result<Self, String> {
-        let (q_proj, q_a_proj, q_a_layernorm, q_b_proj) = match args.q_lora_rank {
-            None => (
-                Some(linear(weights, args, &format!("{prefix}.q_proj"))?),
-                None,
-                None,
-                None,
-            ),
-            Some(_) => (
-                None,
-                Some(linear(weights, args, &format!("{prefix}.q_a_proj"))?),
-                Some(rms_norm_from_weights(
-                    weights,
-                    &format!("{prefix}.q_a_layernorm.weight"),
-                    args.rms_norm_eps,
-                )?),
-                Some(linear(weights, args, &format!("{prefix}.q_b_proj"))?),
-            ),
+        let spec = MlaSpec {
+            num_heads: args.num_attention_heads,
+            q_lora_rank: args.q_lora_rank,
+            qk_nope_head_dim: args.qk_nope_head_dim,
+            qk_rope_head_dim: args.qk_rope_head_dim,
+            v_head_dim: args.v_head_dim,
+            kv_lora_rank: args.kv_lora_rank,
+            scale: args.attention_scale(),
+            rms_norm_eps: args.rms_norm_eps,
+            group_size: args.group_size(),
+            bits: args.bits(),
+            // `rope_interleave` rotates consecutive pairs; `validate` refuses
+            // the non-interleaved layout.
+            rope_traditional: true,
+            output_gate: true,
         };
         let multi = |name: &str| {
             MultiLinear::from_weights(
@@ -1208,29 +1130,9 @@ impl GatedMlaAttention {
                 args.bits(),
             )
         };
+        let embed_pair = || Ok((multi("embed_q")?, multi("unembed_out")?));
         Ok(Self {
-            q_proj,
-            q_a_proj,
-            q_a_layernorm,
-            q_b_proj,
-            kv_a_proj_with_mqa: linear(weights, args, &format!("{prefix}.kv_a_proj_with_mqa"))?,
-            kv_a_layernorm: rms_norm_from_weights(
-                weights,
-                &format!("{prefix}.kv_a_layernorm.weight"),
-                args.rms_norm_eps,
-            )?,
-            embed_q: multi("embed_q")?,
-            unembed_out: multi("unembed_out")?,
-            g_proj: linear(weights, args, &format!("{prefix}.g_proj"))?,
-            dense: linear(weights, args, &format!("{prefix}.dense"))?,
-            num_heads: args.num_attention_heads as i32,
-            q_head_dim: args.q_head_dim() as i32,
-            qk_rope_head_dim: args.qk_rope_head_dim as i32,
-            qk_nope_head_dim: args.qk_nope_head_dim as i32,
-            v_head_dim: args.v_head_dim as i32,
-            kv_lora_rank: args.kv_lora_rank as i32,
-            scale: args.attention_scale(),
-            rope,
+            core: BailingMla::from_weights(weights, prefix, &spec, rope, embed_pair)?,
         })
     }
 }
@@ -1862,3 +1764,7 @@ impl LanguageModel for BailingMoeV3Model {
 #[cfg(test)]
 #[path = "bailing_moe_v3_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bailing_moe_v3_mla_parity_tests.rs"]
+mod mla_parity_tests;

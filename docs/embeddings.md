@@ -459,7 +459,7 @@ A mask is never built as `(1 - m) * C` with a finite `C` in the activation dtype
 
 | Flag | Env | Default | Meaning |
 |------|-----|---------|---------|
-| `-m <embedding checkpoint>` | `LLAMA_ARG_MODEL` | | Serves the checkpoint on `/v1/embeddings`; chat stays unloaded. |
+| `-m <embedding checkpoint>` | `LLAMA_ARG_MODEL` | | Serves the checkpoint on `/v1/embeddings`; chat stays unloaded. `/health` reports `200 {"status": "ok"}` once the embedding worker is up (#3799). |
 | `--embedding-model <path or repo-id>` | `LLAMA_ARG_EMBEDDING_MODEL`, `MLXCEL_EMBEDDING_MODEL` | unset | A second checkpoint served on `/v1/embeddings` next to the chat model in `-m`. Resolved and auto-downloaded like `-m`. Combining it with an embedding checkpoint in `-m` is a startup error ("two embedding models"). A load failure of an explicit `--embedding-model` is a startup error; a load failure of an `-m` embedding checkpoint is logged and the route answers `501`. |
 | `--embedding-batch-size N` | `MLXCEL_EMBEDDING_BATCH_SIZE` | `16` | Texts per forward pass. |
 | `--embedding-max-length N` | `MLXCEL_EMBEDDING_MAX_LENGTH` | derived | Lowers the derived `max_length`. |
@@ -598,7 +598,7 @@ An item is either a bare string or an object with `text`, `image` and/or `image_
 
 | Flag | Env | Default | Meaning |
 |------|-----|---------|---------|
-| `-m <cross-encoder checkpoint>` | `LLAMA_ARG_MODEL` | | Serves a one-label `ForSequenceClassification` checkpoint on `/v1/rerank`; chat stays unloaded. |
+| `-m <cross-encoder checkpoint>` | `LLAMA_ARG_MODEL` | | Serves a one-label `ForSequenceClassification` checkpoint on `/v1/rerank`; chat stays unloaded. `/health` reports `200 {"status": "ok"}` once that worker is up (#3799). |
 | `--reranker-model <path or repo-id>` | `LLAMA_ARG_RERANKER_MODEL`, `MLXCEL_RERANKER_MODEL` | unset | A checkpoint served on `/v1/rerank` next to the chat model in `-m`. Resolved and auto-downloaded like `-m`. This is the only way to reach the generative rerankers. |
 | `--rerank-batch-size N` | `MLXCEL_RERANK_BATCH_SIZE` | `0` (the kind's own default: 8 for text, 2 for multimodal) | Query/document pairs per forward pass. |
 

@@ -1221,3 +1221,271 @@ fn session_stats_rate_excludes_the_prefill_bonus() {
 // Classic-decode fallback (issue #3425), kept in its own file for size.
 #[path = "classic_fallback_tests.rs"]
 mod classic_fallback;
+
+/// A tree target whose verify rows differ per node, so a logprob read from
+/// the wrong row names the wrong token.
+///
+/// Every chain-shaped method delegates to [`MockMtpTarget`]; the tree verify
+/// answers from `node_choices`, one `(target token, logprob)` per node, and
+/// reports each node's row with that token's id and value.
+struct BranchingTreeTarget {
+    inner: MockMtpTarget,
+    node_choices: Vec<(i32, f32)>,
+}
+
+impl MtpTarget for BranchingTreeTarget {
+    fn prefill_and_seed(
+        &self,
+        prompt_tokens: &[i32],
+        sampler: &SamplingConfig,
+        token_history: &[i32],
+        logprobs_config: &LogprobsConfig,
+    ) -> (
+        i32,
+        MtpVerifyOutput,
+        Option<crate::sampling::TokenLogprobData>,
+    ) {
+        self.inner
+            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    }
+
+    fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
+        self.inner.embed_token(token_id)
+    }
+
+    fn verify_forward(
+        &self,
+        verify_input: &[i32],
+        sampler: &SamplingConfig,
+        logprobs_config: &LogprobsConfig,
+    ) -> VerifyForwardOutput {
+        self.inner
+            .verify_forward(verify_input, sampler, logprobs_config)
+    }
+
+    fn tree_round_is_available(&self) -> bool {
+        true
+    }
+
+    fn verify_forward_tree(
+        &self,
+        tree: &super::tree::DraftTree,
+        _sampler: &SamplingConfig,
+        logprobs_config: &LogprobsConfig,
+    ) -> Result<VerifyForwardOutput, super::target::TreeVerifyUnsupported> {
+        assert_eq!(tree.len(), self.node_choices.len(), "one choice per node");
+        let target_tokens = self.node_choices.iter().map(|&(tok, _)| tok).collect();
+        let target_logprobs = logprobs_config.enabled.then(|| {
+            self.node_choices
+                .iter()
+                .map(|&(tok, logprob)| crate::sampling::TokenLogprobData {
+                    token_id: tok,
+                    logprob,
+                    top_alternatives: vec![(tok, logprob)],
+                })
+                .collect()
+        });
+        Ok(VerifyForwardOutput {
+            target_tokens,
+            target_logprobs,
+            captured: VerifyCaptured {
+                tensors: Vec::new(),
+                scalars: Vec::new(),
+            },
+        })
+    }
+
+    fn verify_finalize_tree(
+        &self,
+        path: &[usize],
+        block_size: usize,
+        captured: VerifyCaptured,
+    ) -> Result<MtpVerifyOutput, super::target::TreeVerifyUnsupported> {
+        Ok(self
+            .inner
+            .verify_finalize(path.len() - 1, block_size, captured))
+    }
+
+    fn verify_finalize(
+        &self,
+        accepted: usize,
+        block_size: usize,
+        captured: VerifyCaptured,
+    ) -> MtpVerifyOutput {
+        self.inner.verify_finalize(accepted, block_size, captured)
+    }
+
+    fn num_layers(&self) -> usize {
+        self.inner.num_layers()
+    }
+
+    fn eos_token_ids(&self) -> Vec<i32> {
+        self.inner.eos_token_ids()
+    }
+}
+
+/// A drafter that proposes one fixed tree: each `(parent, token)` edge is
+/// pushed in order under the round's bonus root, so node `k + 1` is edge `k`.
+struct BranchingDrafter {
+    edges: Vec<(usize, i32)>,
+}
+
+impl Drafter for BranchingDrafter {
+    fn bind(&mut self, _target: &dyn crate::generate::LanguageModel) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn set_shared_kv(
+        &mut self,
+        _shared_kv: SharedKv<'_>,
+        _kv_offset: usize,
+        _position: usize,
+        _left_padding: usize,
+    ) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn draft_block(
+        &mut self,
+        _last_bonus: i32,
+        _hidden: Option<&MlxArray>,
+        block_size: usize,
+        _sampler: &SamplingConfig,
+    ) -> Result<Vec<i32>, DrafterError> {
+        Ok(vec![0; block_size.saturating_sub(1)])
+    }
+
+    fn draft_tree(
+        &mut self,
+        last_bonus: i32,
+        _hidden: Option<&MlxArray>,
+        _block_size: usize,
+        _sampler: &SamplingConfig,
+    ) -> Result<super::tree::DraftTree, DrafterError> {
+        let mut tree = super::tree::DraftTree::root(last_bonus);
+        for &(parent, token) in &self.edges {
+            tree.push_child(parent, token);
+        }
+        Ok(tree)
+    }
+
+    fn sanitize(&mut self, _weights: &mut WeightMap) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn kind(&self) -> DrafterKind {
+        DrafterKind::Mtp
+    }
+}
+
+/// Run one tree round with logprobs on and return the emitted tokens and each
+/// token's reported `(token_id, logprob)`.
+///
+/// The first emitted token is the prefill bonus `100`, whose mock entry is
+/// `(100, 0.0)` with no candidates. Every later entry must carry its own row's
+/// single candidate, so a row mix-up shows in the candidates too.
+fn run_tree_round(
+    edges: Vec<(usize, i32)>,
+    node_choices: Vec<(i32, f32)>,
+    max_tokens: usize,
+) -> (Vec<i32>, Vec<(i32, f32)>) {
+    let target = BranchingTreeTarget {
+        inner: MockMtpTarget::new(vec![vec![0]], vec![]),
+        node_choices,
+    };
+    let block_size = edges.len() + 1;
+    let mut gen_ = MtpGenerator::new(target, Box::new(BranchingDrafter { edges }), block_size)
+        .with_tree_drafting(true);
+    let logprobs_config = LogprobsConfig {
+        enabled: true,
+        top_k: 1,
+        ..LogprobsConfig::default()
+    };
+    let (tokens, logprobs, _stats) = gen_.generate(
+        &[1, 2, 3],
+        max_tokens,
+        &SamplingConfig::greedy(),
+        &[],
+        &AtomicBool::new(false),
+        &logprobs_config,
+    );
+    assert_eq!(logprobs.len(), tokens.len(), "one entry per emitted token");
+    for lp in logprobs.iter().skip(1).flatten() {
+        assert_eq!(lp.top_alternatives, [(lp.token_id, lp.logprob)]);
+    }
+    let reported = logprobs
+        .iter()
+        .map(|lp| {
+            let lp = lp.as_ref().expect("every emitted token has an entry");
+            (lp.token_id, lp.logprob)
+        })
+        .collect();
+    (tokens, reported)
+}
+
+/// A tree round that takes the root's second child reports, for each emitted
+/// token, the verify row of the node that chose it.
+///
+/// Tree: root → `10` (node 1) and `20` (node 2), and `20` → `21` (node 3). The
+/// root chooses `20`, so the accepted path is `[0, 2, 3]` and the round emits
+/// `20`, `21` and the bonus `22` from rows 0, 2 and 3. Rows 1 and 2 differ
+/// (node 1 would choose `11`), so reading row `i` instead of `path[i]` reports
+/// `11` for `21` and `21` for `22`.
+#[test]
+fn a_branching_tree_round_reports_the_accepted_nodes_logprobs() {
+    let (tokens, reported) = run_tree_round(
+        vec![(0, 10), (0, 20), (2, 21)],
+        vec![(20, -0.1), (11, -0.2), (21, -0.3), (22, -0.4)],
+        4,
+    );
+    assert_eq!(tokens, [100, 20, 21, 22], "the walk took the second child");
+    assert_eq!(
+        reported,
+        [(100, 0.0), (20, -0.1), (21, -0.3), (22, -0.4)],
+        "each token's entry is its own node's row"
+    );
+}
+
+/// The shape the Gemma 4 assistant drafter builds with
+/// `MLXCEL_MTP_TREE_BRANCHES` set: a chain first, then each runner-up appended
+/// as a later node under the step it was drafted from.
+///
+/// Tree: chain root → `10` (node 1) → `11` (node 2), plus the runner-up `15`
+/// under node 1 (node 3). The target accepts `10`, then picks the runner-up,
+/// so the path is `[0, 1, 3]` and the bonus `16` comes from the leaf's row 3.
+/// Row 2 is the rejected chain node, whose choice `12` row `i` would report.
+#[test]
+fn a_runner_up_leaf_reports_its_own_row_for_the_bonus() {
+    let (tokens, reported) = run_tree_round(
+        vec![(0, 10), (1, 11), (1, 15)],
+        vec![(10, -0.1), (15, -0.2), (12, -0.3), (16, -0.4)],
+        4,
+    );
+    assert_eq!(tokens, [100, 10, 15, 16], "the walk took the runner-up");
+    assert_eq!(
+        reported,
+        [(100, 0.0), (10, -0.1), (15, -0.2), (16, -0.4)],
+        "the bonus is the runner-up leaf's row, not the rejected chain node's"
+    );
+}
+
+/// The token budget can end a branching round before its bonus: the path then
+/// holds one node more than the round emits, and the emitted tokens still read
+/// their own rows. A root that rejects every child emits only its own row 0.
+#[test]
+fn a_tree_round_cut_by_the_budget_or_rejected_at_the_root_reads_its_rows() {
+    let edges = vec![(0, 10), (0, 20), (2, 21)];
+    let node_choices = vec![(20, -0.1), (11, -0.2), (21, -0.3), (22, -0.4)];
+
+    // Budget 2 after the prefill bonus: `20` and `21`, the bonus `22` is cut.
+    let (tokens, reported) = run_tree_round(edges.clone(), node_choices.clone(), 3);
+    assert_eq!(tokens, [100, 20, 21]);
+    assert_eq!(reported, [(100, 0.0), (20, -0.1), (21, -0.3)]);
+
+    // The root chooses `30`, which no child drafted: path `[0]`, row 0 only.
+    let mut rejected = node_choices;
+    rejected[0] = (30, -0.5);
+    let (tokens, reported) = run_tree_round(edges, rejected, 2);
+    assert_eq!(tokens, [100, 30]);
+    assert_eq!(reported, [(100, 0.0), (30, -0.5)]);
+}

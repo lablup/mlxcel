@@ -781,7 +781,9 @@ pub const PREFILL_DENSE_GEMM_ENV: &str = "MLXCEL_PREFILL_DEQUANT_MIN_M";
 /// Measured on M1 Ultra (the gain above) and M5 Max, where the dense path is
 /// slower at every size tried: Llama 3.1 8B -12.1% / -3.7% / -0.9% at 512 /
 /// 1024 / 2048 rows, Qwen2.5 7B -14.4% / -2.8% / +0.3%, Phi-3 mini -13.8% /
-/// -2.5% / -0.2%, with +0.5 to 0.8 GB of peak memory, so M5 stays off. M2
+/// -2.5% / -0.2%, with +0.5 to 0.8 GB of peak memory, so M5 stays off. On M5
+/// and later the dense path also does not return `quantized_matmul`'s bytes
+/// (#3797), so a measured speed gain is the only reason to add them. M2
 /// through M4 differ in GPU microarchitecture and were not measured, and later
 /// or non-Apple devices report `Unknown`; they keep `quantized_matmul` until a
 /// measurement adds them here. On ROCm there is nothing to add: the dense path
