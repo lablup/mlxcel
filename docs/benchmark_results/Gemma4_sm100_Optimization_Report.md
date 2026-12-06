@@ -1142,6 +1142,43 @@ The ring arm sits inside the spread the CUDA-core kernel shows from summation or
 
 SGLang on the same bench: c=1 TPOT 6.90 ms, c=8 884 tok/s at TPOT 7.58 ms. Remaining at eight rows per sliding layer: the attention at 10.8 against 9.5 us, and at the global layers 26.3 + 3.1 against 11.1 us, which is next.
 
+## Step 57: the ring kernel at head dim 512
+
+After Step 56 the global layers (head dim 512, 4 KV heads, 32 query heads) were the largest attention gap: 26.3 us of split plus 3.1 us of combine at eight rows, against 11.1 us for SGLang's multi-CTA kernel. Step 56's one-warp-per-tile layout does not fit at 512: a warp would hold 64 registers of query fragments and 128 of accumulators, and a stage takes 17.7 KB.
+
+The same source now covers 512 by having two warps share each tile. Both score the tile (the 32 query fragments stay in registers, and the score product is the cheaper half), and each accumulates half of the output dims, so a warp keeps 64 accumulator registers as at 256. The pair copies the tile together (sixteen 16-byte `cp.async` per lane, as before) into one ring per pair, and syncs once per tile on a named barrier (`bar.sync 1 + pair, 64`): after its own copies for the tile land, and before refilling the stage the other warp read last. The row strides follow the 256 rule (K D + 64 bytes, V D + 16), which keeps the quarter-warp fragment loads on distinct banks. Four pairs of three stages fill 207 KB, and the cross-pair merge reuses the ring. At 256 the code is unchanged (one warp per tile, `__syncwarp`).
+
+Server nsys at eight rows (four head blocks of eight query heads per row; the slice count fills about one wave):
+
+| Global layer | split | combine | step |
+|---|---|---|---|
+| CUDA-core kernel (Step 53; Step 56 step period) | 26.3 us | 3.1 us | 7.98 ms |
+| Ring, 1 slice (32 CTAs, output written directly) | 22.5 us | none | |
+| Ring, 2 slices | 13.8 us | 2.5 us | |
+| Ring, 4 slices (the wave rule, 128 CTAs) | 10.4 us | 2.6 us | 7.81 ms |
+| Ring, 8 slices | 16.0 us | 2.8 us | 7.86 ms |
+
+Four slices is SGLang's own choice for this layer (grid (4, 4, 8)); the ring split matches its 11.05 us, and the combine launch is what remains. `MLXCEL_PAGED_SPLIT_RING512=0` keeps head dim 512 on the CUDA-core kernel.
+
+The logit trace needed one more setting to reach the change. A row of the 8-row trace holds under 512 tokens, below the batched floor of the paged dispatch (`MLXCEL_PAGED_V2_MIN_KV_TOKENS_PER_REQUEST`), so the full-attention layers took the gather path and SDPA; the server's decode-graph step passes floor 0 and always runs the fused kernel. The first ring-512 trace came out byte-identical to the arm with the ring off for that reason (nsys on the trace showed `mlxcel_sdpa_decode_split` at the global layers and 18 one-row paged launches). With the floor at 0, FP8 pool, W16 MLP, eight rows, 512 positions against the one-row bf16 reference:
+
+| Arm (FP8 pool, floor 0) | top-1 disagreement | decided (gap >= 1) | perplexity |
+|---|---|---|---|
+| Ring at 256, CUDA-core at 512 | 13.5% | 16 / 372 | +9.3% |
+| Ring at 256 and 512 | 13.1% | 18 / 372 | +9.2% |
+| Ring at 512, each warp reading the first half of V (negative control) | 27.1% | 66 / 372 | +56.0% |
+
+The two arms differ at 4.5% of positions against each other, the spread summation order alone gave in Step 56 (3.9 to 4.9%), and the negative control fails. The paged split tests pass at both head dims; the FP8 bit-identity test now expects RMS below 1e-3 at 512 as well unless the ring is off (d 512 measured 9.7e-5), and `paged_decode_split_matches_the_gathered_window` gives 4.83e-4 at 512 (4.75e-4 for the native pool).
+
+`serving_compare` 512x128 with Gemma sampling, interleaved pairs at c=8 (c=1 from the first pair). One ring run gave 414.8 tok/s at TPOT 15.90 ms, the same kind of outlier Step 53 recorded (400.8 at 16.55 ms) with no other GPU process; it is listed in the CSV and left out of the mean, and a fifth pair was run in its place.
+
+| Arm | c=1 TPOT | c=1 TTFT | c=8 tok/s (mean, range) | c=8 TPOT (mean, range) |
+|---|---|---|---|---|
+| CUDA-core at 512 (`MLXCEL_PAGED_SPLIT_RING512=0`), 5 runs | 7.58 ms | 56.2 ms | 638.6 (614.5 to 655.0) | 10.23 ms (10.00 to 10.46) |
+| Ring at 512 (default), 4 runs | 7.46 ms | 55.5 ms | 646.1 (607.0 to 663.0) | 10.10 ms (9.95 to 10.47) |
+
+The 2% shorter step shows as 1.3% in TPOT, inside the run-to-run range. Against SGLang (c=1 TPOT 6.90 ms, c=8 884 tok/s at TPOT 7.58 ms) attention is no longer the gap at either layer type: what remains is outside it (sandwich norms, the q/k norm and RoPE prologue, the step-boundary gap).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

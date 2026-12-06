@@ -111,7 +111,11 @@
 // `forward_batched_with_ids` decode over N independently prefixed rows with
 // fresh `SequenceId`s. Only row zero is emitted, so traces from N=1 and N=4
 // compare directly. `MLXCEL_TRACE_PAGED_KV_FP8=1` stores that pool's
-// paged K/V as E4M3, the server's `--kv-cache-mode fp8` storage. With `MLXCEL_TRACE_IMAGE`, row zero is the real image
+// paged K/V as E4M3, the server's `--kv-cache-mode fp8` storage. Rows
+// shorter than `MLXCEL_PAGED_V2_MIN_KV_TOKENS_PER_REQUEST` (512) take the
+// gather path at full-attention layers, while a server step under the decode
+// graph always takes the fused paged kernel; set it to 0 to trace that kernel.
+// With `MLXCEL_TRACE_IMAGE`, row zero is the real image
 // prompt and the companion rows are text-only.
 //
 // `MLXCEL_TRACE_REASONING_EFFORT=LEVEL` steers a reasoning-effort model

@@ -507,3 +507,15 @@ s56-06,2026-12-06,56-tc-ring,trace,ring FP8 pool vs 1-row bf16 ref W16,test-fast
 s56-07,2026-12-06,56-tc-ring,trace,negative control movmatrix removed,test-fast,off,8-row batch trace,top-1 disagreement,48.24,%,decided 153/372; ppl +48.8%
 s56-08,2026-12-06,56-tc-ring,serving,ring (default) 4 runs,test-fast,on,512x128 c=8,throughput,619.6,tok/s,mean of 601.9/650.7/621.5/604.3; TPOT mean 10.42 ms; c=1 TPOT 7.54 TTFT 57.4
 s56-09,2026-12-06,56-tc-ring,serving,CUDA-core (RING=0) 4 runs,test-fast,on,512x128 c=8,throughput,604.0,tok/s,mean of 632.0/572.2/627.7/583.9; TPOT mean 10.79 ms; c=1 TPOT 7.57 TTFT 56.8
+s57-01,2026-12-06,57-tc-ring-512,server,ring 512 4 slices,test-fast,on,c=8 greedy nsys,global split,10.4,us,+2.6 combine; CUDA-core 26.3+3.1; step 7.81 vs 7.98 ms
+s57-02,2026-12-06,57-tc-ring-512,server,ring 512 1 slice direct,test-fast,on,c=8 greedy nsys,global split,22.5,us,no combine
+s57-03,2026-12-06,57-tc-ring-512,server,ring 512 2 slices,test-fast,on,c=8 greedy nsys,global split,13.8,us,+2.5 combine
+s57-04,2026-12-06,57-tc-ring-512,server,ring 512 8 slices,test-fast,on,c=8 greedy nsys,global split,16.0,us,+2.8 combine; step 7.86 ms
+s57-05,2026-12-06,57-tc-ring-512,test,ring 512 vs gathered window,test-fast,n/a,paged split test FP8 d512,RMS,4.83e-4,,native 4.75e-4; vs CUDA-core FP8 9.7e-5
+s57-06,2026-12-06,57-tc-ring-512,trace,ring 256+512 FP8 floor 0 vs 1-row bf16 ref W16,test-fast,off,8-row batch trace,top-1 disagreement,13.09,%,decided 18/372; ppl +9.2%
+s57-07,2026-12-06,57-tc-ring-512,trace,ring 256 CUDA-core 512 FP8 floor 0,test-fast,off,8-row batch trace,top-1 disagreement,13.48,%,decided 16/372; ppl +9.3%; arms differ at 4.49%
+s57-08,2026-12-06,57-tc-ring-512,trace,negative control first V half in both warps,test-fast,off,8-row batch trace,top-1 disagreement,27.15,%,decided 66/372; ppl +56.0%
+s57-09,2026-12-06,57-tc-ring-512,trace,ring 512 at default floor (gather at global),test-fast,off,8-row batch trace,top-1 disagreement,13.87,%,byte-identical to RING512=0: path not reached
+s57-10,2026-12-06,57-tc-ring-512,serving,ring 512 (default) 4 runs,test-fast,on,512x128 c=8,throughput,646.1,tok/s,mean of 663.0/660.8/653.5/607.0; TPOT 10.10; c=1 TPOT 7.46 TTFT 55.5
+s57-11,2026-12-06,57-tc-ring-512,serving,ring 512 outlier run,test-fast,on,512x128 c=8,throughput,414.8,tok/s,TPOT 15.90; excluded from mean
+s57-12,2026-12-06,57-tc-ring-512,serving,CUDA-core 512 (RING512=0) 5 runs,test-fast,on,512x128 c=8,throughput,638.6,tok/s,mean of 655.0/614.5/652.0/619.7/652.0; TPOT 10.23; c=1 TPOT 7.58 TTFT 56.2

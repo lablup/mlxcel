@@ -372,14 +372,19 @@ constexpr const char* SPLIT_SOURCE = R"(
 // memory, so `Stages - 1` tiles of K and V are in flight while one is
 // computed. Fragments come from shared memory; the dims a lane owns are
 // permuted so the 16-byte fragment loads of a quarter warp hit distinct
-// banks (K rows 320 bytes apart, V rows 272).
+// banks (K rows D + 64 bytes apart, V rows D + 16). At head dim 512 two
+// warps share a ring and a tile (Report Step 57), syncing on a named barrier.
 constexpr const char* TCR_SOURCE = R"(
     constexpr int D = Dim;
-    static_assert(D == 256, "ring kernel: head dim 256");
+    static_assert(D == 256 || D == 512, "ring kernel: head dim 256 or 512");
+    // At head dim 512 two warps share each tile: both score it (the query
+    // fragments stay in registers), each accumulates half of the output dims.
+    constexpr int WP = D / 256;
+    constexpr int P = W / WP;
     constexpr int KC = D / 16;
-    constexpr int MT = D / 16;
-    constexpr int RK = 320;
-    constexpr int RV = 272;
+    constexpr int MT = 16;
+    constexpr int RK = D + 64;
+    constexpr int RV = D + 16;
     constexpr int SK = 16 * RK;
     constexpr int SV = 16 * RV;
     constexpr int STAGE = SK + SV;
@@ -390,6 +395,8 @@ constexpr const char* TCR_SOURCE = R"(
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
+    const int pr = warp / WP;
+    const int wi = warp - pr * WP;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int h0 = blockIdx.x * G;
@@ -416,7 +423,7 @@ constexpr const char* TCR_SOURCE = R"(
     if (g < G) {
         const auto* qrow = q + ((size_t)b * hq + h0 + g) * D;
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < D / 64; i++) {
             constexpr int QN = 16 * (int)sizeof(q[0]) / 16;
             q_vec_t qr[QN];
             const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(qrow + (4 * i + t) * 16);
@@ -465,19 +472,30 @@ constexpr const char* TCR_SOURCE = R"(
     }
     __syncthreads();
 
-    unsigned char* my_ring = ring_smem + (size_t)warp * Stages * STAGE;
+    unsigned char* my_ring = ring_smem + (size_t)pr * Stages * STAGE;
     const int n_tiles_all = (t1 - t0 + 15) / 16;
-    const int n_my = n_tiles_all > warp ? (n_tiles_all - warp + W - 1) / W : 0;
+    const int n_my = n_tiles_all > pr ? (n_tiles_all - pr + P - 1) / P : 0;
+    // The warps sharing a tile sync on named barrier 1 + pr (0 is
+    // __syncthreads); one warp only needs __syncwarp.
+    auto tile_sync = [&]() {
+        if constexpr (WP == 1) {
+            __syncwarp();
+        } else {
+            asm volatile("bar.sync %0, %1;" :: "r"(1 + pr), "n"(32 * WP) : "memory");
+        }
+    };
 
-    // Lane copies chunk (lane & 15) of keys 2kk + (lane >> 4), kk < 8, of K
-    // and of V: sixteen 16-byte cp.async per lane per tile.
+    // Lane lp of the tile's warps copies chunk lp % (D / 16) of keys
+    // 2kk + lp / (D / 16), kk < 8, of K and of V: sixteen 16-byte cp.async
+    // per lane per tile.
+    const int lp = wi * 32 + lane;
     auto issue = [&](int jt) {
-        const int tb = t0 + (jt * W + warp) * 16;
+        const int tb = t0 + (jt * P + pr) * 16;
         unsigned char* st = my_ring + (jt % Stages) * STAGE;
-        const int ck = lane & 15;
+        const int ck = lp % (D / 16);
         #pragma unroll
         for (int kk = 0; kk < 8; kk++) {
-            const int key = 2 * kk + (lane >> 4);
+            const int key = 2 * kk + lp / (D / 16);
             const int tok = tb + key;
             const bool ok = tok < t1;
             size_t base = 0;
@@ -513,18 +531,29 @@ constexpr const char* TCR_SOURCE = R"(
         asm volatile("cp.async.commit_group;");
     }
     for (int j = 0; j < n_my; j++) {
-        if (j + Stages - 1 < n_my) {
-            issue(j + Stages - 1);
+        if constexpr (WP == 1) {
+            if (j + Stages - 1 < n_my) {
+                issue(j + Stages - 1);
+            }
+            asm volatile("cp.async.commit_group;");
+            asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 1));
+            __syncwarp();
+        } else {
+            // Wait for this tile's copies, then sync with the other warp:
+            // its copies land and it is done with the stage refilled next.
+            asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2));
+            tile_sync();
+            if (j + Stages - 1 < n_my) {
+                issue(j + Stages - 1);
+            }
+            asm volatile("cp.async.commit_group;");
         }
-        asm volatile("cp.async.commit_group;");
-        asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 1));
-        __syncwarp();
         const unsigned char* st = my_ring + (j % Stages) * STAGE;
-        const int tb = t0 + (j * W + warp) * 16;
+        const int tb = t0 + (j * P + pr) * 16;
 
         float s[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < D / 64; i++) {
             const uint4 k0 = *reinterpret_cast<const uint4*>(st + g * RK + (4 * i + t) * 16);
             const uint4 k1 = *reinterpret_cast<const uint4*>(st + (g + 8) * RK + (4 * i + t) * 16);
             const unsigned int w0[4] = {k0.x, k0.y, k0.z, k0.w};
@@ -574,15 +603,16 @@ constexpr const char* TCR_SOURCE = R"(
         asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b0) : "r"(hp01));
         asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b1) : "r"(hp23));
 
-        // V: lane g owns dims (8i + g) * 16 + {0..15}, i < 2, of keys
-        // 2t, 2t+1, 2t+8, 2t+9; m-tile mt reads byte pair 2mt of those 32.
+        // V: lane g of warp wi owns dims (8 (2 wi + i) + g) * 16 + {0..15},
+        // i < 2, of keys 2t, 2t+1, 2t+8, 2t+9; m-tile 8i + q8 reads byte
+        // pair 2 q8 of those 32.
         #pragma unroll
         for (int i = 0; i < 2; i++) {
             uint4 vv[4];
             #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int kk = 2 * t + (r & 1) + 8 * (r >> 1);
-                vv[r] = *reinterpret_cast<const uint4*>(st + SK + kk * RV + (8 * i + g) * 16);
+                vv[r] = *reinterpret_cast<const uint4*>(st + SK + kk * RV + (8 * (2 * wi + i) + g) * 16);
             }
             const unsigned int* vw0 = reinterpret_cast<const unsigned int*>(&vv[0]);
             const unsigned int* vw1 = reinterpret_cast<const unsigned int*>(&vv[1]);
@@ -610,7 +640,9 @@ constexpr const char* TCR_SOURCE = R"(
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
             }
         }
-        __syncwarp();
+        if constexpr (WP == 1) {
+            __syncwarp();
+        }
     }
     asm volatile("cp.async.wait_group 0;");
 
@@ -623,21 +655,21 @@ constexpr const char* TCR_SOURCE = R"(
     // The ring is free now: reuse it for the cross-warp merge.
     __syncthreads();
     float* s_o = reinterpret_cast<float*>(ring_smem);
-    __shared__ float s_m[W][G];
-    __shared__ float s_l[W][G];
+    __shared__ float s_m[P][G];
+    __shared__ float s_l[P][G];
     #pragma unroll
     for (int j = 0; j < 2; j++) {
         const int h = 2 * t + j;
         if (h < G) {
-            if (g == 0) {
-                s_m[warp][h] = m_run[j];
-                s_l[warp][h] = l_run[j];
+            if (g == 0 && wi == 0) {
+                s_m[pr][h] = m_run[j];
+                s_l[pr][h] = l_run[j];
             }
             #pragma unroll
             for (int mt = 0; mt < MT; mt++) {
-                const int dim = (8 * (mt >> 3) + g) * 16 + 2 * (mt & 7);
-                s_o[(warp * G + h) * D + dim] = oacc[mt][j];
-                s_o[(warp * G + h) * D + dim + 1] = oacc[mt][2 + j];
+                const int dim = (8 * (2 * wi + (mt >> 3)) + g) * 16 + 2 * (mt & 7);
+                s_o[(pr * G + h) * D + dim] = oacc[mt][j];
+                s_o[(pr * G + h) * D + dim + 1] = oacc[mt][2 + j];
             }
         }
     }
@@ -647,13 +679,13 @@ constexpr const char* TCR_SOURCE = R"(
         const int d = x - h * D;
         float bm = s_m[0][h];
         #pragma unroll
-        for (int w = 1; w < W; w++) {
+        for (int w = 1; w < P; w++) {
             bm = fmaxf(bm, s_m[w][h]);
         }
         float a = 0.f;
         float bl = 0.f;
         #pragma unroll
-        for (int w = 0; w < W; w++) {
+        for (int w = 0; w < P; w++) {
             const float f = exp2f(s_m[w][h] - bm);
             a += s_o[(w * G + h) * D + d] * f;
             bl += s_l[w][h] * f;
@@ -785,7 +817,8 @@ constexpr const char* COMBINE_SOURCE = R"(
 
 // Eight warps, each with a ring of three 16-key stages of K and V
 // (16 * 320 + 16 * 272 bytes per stage): 227 KB, inside the B200's 227 KB
-// per-block limit. Four warps (one per scheduler) left the mma, shared
+// per-block limit. At head dim 512 the warps pair up on one ring each
+// (16 * 576 + 16 * 528 bytes per stage, 207 KB). Four warps (one per scheduler) left the mma, shared
 // load and FP8 conversion latencies exposed (14.3 us); four stages gained
 // nothing over three, two lost 0.2 us.
 constexpr int kRingWarps = 8;
@@ -990,13 +1023,21 @@ mlx::core::array paged_decode_split(
     // query-head group) slice, with as many slices as fill about one wave.
     // At eight rows of Gemma 4 31B that is one slice, which writes the
     // output itself: the sliding layer drops from 14.4 + 2.3 us (split and
-    // combine) to 10.8 us on a B200. `MLXCEL_PAGED_SPLIT_RING=0` takes the
-    // CUDA-core kernel instead.
+    // combine) to 10.8 us on a B200. Head dim 512 (the global layers) runs
+    // two warps per tile (Step 57): four slices per row at eight rows, 10.4 +
+    // 2.6 us (combine) against the CUDA-core kernel's 26.3 + 3.1; one slice
+    // was 22.5 us, two 13.8 + 2.5, eight 16.0 + 2.8. `MLXCEL_PAGED_SPLIT_RING=0`
+    // takes the CUDA-core kernel instead, `MLXCEL_PAGED_SPLIT_RING512=0` only
+    // at head dim 512.
     static const bool ring_on = [] {
         const char* v = std::getenv("MLXCEL_PAGED_SPLIT_RING");
         return !(v && std::string(v) == "0");
     }();
-    if (ring_on && fp8 && d == 256 && ring_supported()) {
+    static const bool ring512 = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_RING512");
+        return !(v && std::string(v) == "0");
+    }();
+    if (ring_on && fp8 && (d == 256 || (d == 512 && ring512)) && ring_supported()) {
         int tg = std::min(n_rep, 8);
         while (n_rep % tg != 0) {
             tg--;
