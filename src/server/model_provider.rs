@@ -3347,10 +3347,11 @@ where
             }
             Ok(None)
         }
+        // A held-back partial-UTF-8 token arrives with empty text and keeps its
+        // logprobs (#3801): forward it so the caller can emit an empty-text
+        // entry and the arrays stay one-per-sampled-token.
         GenerateEvent::TokenWithLogprobs(token, _, lp) => {
-            if !token.is_empty() {
-                on_token(token, Some(lp));
-            }
+            on_token(token, Some(lp));
             Ok(None)
         }
         GenerateEvent::Prefill(_) => Ok(None),
@@ -3381,9 +3382,7 @@ where
             Ok(None)
         }
         GenerateEvent::TokenWithLogprobs(token, _, lp) => {
-            if !token.is_empty() {
-                on_token(token, Some(lp));
-            }
+            on_token(token, Some(lp));
             Ok(None)
         }
         GenerateEvent::Prefill(stats) => {
