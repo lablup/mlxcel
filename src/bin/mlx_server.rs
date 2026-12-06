@@ -218,6 +218,12 @@ struct Cli {
     server: ServerArgs,
 }
 
+/// Validate `--diffusion-transfer-sampler` at parse time against the
+/// Nemotron-Labs-Diffusion sampler names and aliases.
+fn parse_nld_sampler(s: &str) -> Result<String, String> {
+    mlxcel::models::nemotron_labs_diffusion::NldSampler::parse(s).map(|_| s.to_string())
+}
+
 /// Clap value parser: an f32 in the closed interval [0, 1].
 ///
 /// Used by: `--diffusion-threshold` (fail fast at startup instead of
@@ -228,6 +234,21 @@ fn parse_unit_interval(s: &str) -> Result<f32, String> {
         Ok(v)
     } else {
         Err(format!("must be between 0 and 1, got {v}"))
+    }
+}
+
+/// Clap value parser: a finite, strictly positive f32.
+///
+/// Used by: `--diffusion-scaling-factor`. The factor feeds the positional
+/// threshold `1 - factor / (rank + 2)`, which only makes sense for a positive
+/// finite value; NaN, infinity, zero and negatives fail at startup instead of
+/// on every request.
+fn parse_positive_finite(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("not a number: {e}"))?;
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("must be a finite number greater than 0, got {v}"))
     }
 }
 
@@ -1015,14 +1036,76 @@ struct ServerArgs {
     diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// (diffusion models only)
+    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
+    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
+    /// `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
-        default_value_t = 0.9,
         value_parser = parse_unit_interval
     )]
-    diffusion_threshold: f32,
+    diffusion_threshold: Option<f32>,
+
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
+    /// for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
+    /// scheduler; `diffusion` and `linear_speculative` serve one request at
+    /// a time. Other models refuse them.
+    #[arg(
+        long = "generation-mode",
+        value_name = "MODE",
+        value_parser = ["ar", "diffusion", "linear_speculative"]
+    )]
+    generation_mode: Option<String>,
+
+    /// Reveal rule of Nemotron-Labs-Diffusion block diffusion: native,
+    /// fixed, confidence_threshold_ref, confidence_threshold_bound or
+    /// cumulative_error (default: the checkpoint's
+    /// `default_diffusion_sampler`, `native` when absent)
+    #[arg(
+        long = "diffusion-transfer-sampler",
+        value_name = "NAME",
+        value_parser = parse_nld_sampler
+    )]
+    diffusion_transfer_sampler: Option<String>,
+
+    /// Lower confidence bound of the confidence_threshold_bound sampler
+    /// (default: the checkpoint's `default_diffusion_min_threshold`, else
+    /// 0.45)
+    #[arg(
+        long = "diffusion-min-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    diffusion_min_threshold: Option<f32>,
+
+    /// Factor of the positional threshold `1 - factor / (rank + 2)` of the
+    /// confidence_threshold_ref and confidence_threshold_bound samplers
+    /// (default: 2.0 for confidence_threshold_bound, else 1.0)
+    #[arg(
+        long = "diffusion-scaling-factor",
+        value_name = "FLOAT",
+        value_parser = parse_positive_finite
+    )]
+    diffusion_scaling_factor: Option<f32>,
+
+    /// Positions the fixed sampler reveals per denoising step (default 1)
+    #[arg(long = "diffusion-num-to-transfer", value_name = "N")]
+    diffusion_num_to_transfer: Option<usize>,
+
+    /// Cap on the positions one denoising step reveals (the native sampler
+    /// ignores it; default: none)
+    #[arg(long = "diffusion-max-transfer-per-step", value_name = "N")]
+    diffusion_max_transfer_per_step: Option<usize>,
+
+    /// Weight in [0, 1] of the causal hidden states mixed into each
+    /// denoising step (default 0: no extra forward)
+    #[arg(
+        long = "ar-weight",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    ar_weight: Option<f32>,
 
     /// Preemption policy: "longest-first" (default) or "lowest-priority"
     #[arg(long = "preemption-policy", default_value = "longest-first")]
@@ -3268,6 +3351,16 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         diffusing_interval: args.diffusing_interval.get(),
         diffusion_sampler: args.diffusion_sampler.clone(),
         diffusion_threshold: args.diffusion_threshold,
+        // Nemotron-Labs-Diffusion decode mode and sampler flags (#3792).
+        nld_generation_mode: args.generation_mode.clone(),
+        nld_diffusion: mlxcel::server::nld_serve::NldServeOptions {
+            sampler: args.diffusion_transfer_sampler.clone(),
+            min_threshold: args.diffusion_min_threshold,
+            scaling_factor: args.diffusion_scaling_factor,
+            num_to_transfer: args.diffusion_num_to_transfer,
+            max_transfer_per_step: args.diffusion_max_transfer_per_step,
+            ar_weight: args.ar_weight,
+        },
         rope: args.rope.clone(),
         cache_compat: args.cache_compat.clone(),
         context_compat: args.context_compat.clone(),
@@ -4688,6 +4781,29 @@ mod tests {
                 "{long} must no longer report the value as an unexpected argument, got: {text}"
             );
         }
+    }
+
+    #[test]
+    fn the_diffusion_scaling_factor_must_be_finite_and_positive() {
+        let _lock = cli_env_lock();
+        for bad in ["nan", "inf", "-inf", "0", "-1", "-0.5"] {
+            let err = try_parse_cli([
+                "mlxcel-server",
+                &format!("--diffusion-scaling-factor={bad}"),
+            ])
+            .expect_err("a non-positive or non-finite factor must be rejected");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            assert!(
+                err.to_string().contains("--diffusion-scaling-factor"),
+                "{bad}"
+            );
+        }
+        let args = parse_server_args(&["mlxcel-server", "--diffusion-scaling-factor", "2.5"]);
+        assert_eq!(args.diffusion_scaling_factor, Some(2.5));
+        assert_eq!(
+            parse_server_args(&["mlxcel-server"]).diffusion_scaling_factor,
+            None
+        );
     }
 
     #[test]

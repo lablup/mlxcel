@@ -665,8 +665,13 @@ pub struct ServerStartupInput {
     pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3). Diffusion models only.
     pub diffusion_sampler: String,
-    /// `--diffusion-threshold` (issue #217 phase 3). Diffusion models only.
-    pub diffusion_threshold: f32,
+    /// `--diffusion-threshold` (issue #217 phase 3). Diffusion models only;
+    /// `None` when the flag was not given.
+    pub diffusion_threshold: Option<f32>,
+    /// `--generation-mode` (#3792). Nemotron-Labs-Diffusion only.
+    pub nld_generation_mode: Option<String>,
+    /// The Nemotron-Labs-Diffusion block-diffusion sampler flags (#3792).
+    pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
     /// llama-server b10621 prompt-cache and continuous-batching flags,
     /// straight off the shared clap group. Folded into `prompt_cache_enabled`,
     /// `prompt_cache_capacity_bytes` and `max_batch_size` by
@@ -1468,6 +1473,8 @@ impl ServerStartupInput {
             diffusing_interval: self.diffusing_interval,
             diffusion_sampler: self.diffusion_sampler,
             diffusion_threshold: self.diffusion_threshold,
+            nld_generation_mode: self.nld_generation_mode,
+            nld_diffusion: self.nld_diffusion,
             rope_override,
         })
     }

@@ -22,46 +22,72 @@
 //! and a `mask_token_id` for the diffusion canvas. The reference is mlx-vlm's
 //! `models/nemotron_labs_diffusion`.
 //!
-//! Two decode modes are ported:
+//! All three of the reference's decode modes are ported:
 //!
 //! - **Autoregressive** (the checkpoint's `default_generation_mode: "ar"`,
 //!   and the default here). The model is a causal Ministral 3 decoder, so the
 //!   weights load into [`Ministral3Model`] (`encoder.` -> `model.`,
 //!   `diffusion_head.` -> `lm_head.`) and the ordinary engine, batch scheduler
 //!   and server drive it through [`Ministral3Wrapper`].
-//! - **Block diffusion** (block length 32), mlx-vlm's `generate_blocks` with
-//!   its default `native` confidence-threshold sampler. Each block starts
-//!   with the autoregressive next token followed by mask tokens; every
-//!   denoising step attends bidirectionally over the frozen prefix plus the
-//!   block and reveals the masked positions whose chosen-token probability
-//!   clears the threshold. See [`generate`].
+//! - **Block diffusion** (block length 32), mlx-vlm's `generate_blocks`. Each
+//!   block starts with the autoregressive next token followed by mask
+//!   tokens; every denoising step attends bidirectionally over the frozen
+//!   prefix plus the block and reveals the masked positions its sampler
+//!   keeps ([`sampler`]: `native`, `fixed`, `confidence_threshold_ref`,
+//!   `confidence_threshold_bound`, `cumulative_error`), optionally mixing in
+//!   causal hidden states (`ar_weight`). See [`generate`].
+//! - **Self-speculative** (`linear_speculative`), mlx-vlm's
+//!   `linear_spec_generate`: a bidirectional forward with the checkpoint's
+//!   `linear_spec_lora` adapter drafts a window and a causal forward
+//!   verifies it. See [`linear_spec`].
 //!
-//! The reference's third mode, self-speculative decoding with the
-//! `linear_spec_lora` adapter, is not ported; requesting it is an error.
+//! The model-owned loops share the block forwards in [`forward`].
 
+pub mod forward;
 pub mod generate;
+pub mod linear_spec;
+pub mod lora;
+pub mod mode_request;
+pub mod options;
+pub mod sampler;
+mod sampling;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::weights::WeightMap;
-use mlxcel_core::{MlxArray, UniquePtr, dtype};
-use serde::Deserialize;
+use mlxcel_core::{MlxArray, UniquePtr};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::models::ministral3::{
-    self, Ministral3Model, Ministral3Wrapper, TransformerBlock, get_llama4_attn_scale,
-};
+use crate::models::ministral3::{self, Ministral3Model, Ministral3Wrapper};
 
-pub use generate::{
-    NldFinishReason, NldGenerateOptions, NldGenerationMode, NldGenerationStats, NldStepTrace,
+pub use forward::NldAttention;
+#[cfg(test)]
+pub(crate) use forward::eager_attention;
+pub use generate::NldDiffusionSettings;
+pub use lora::NldDraftLora;
+pub use mode_request::{NldModeRequest, validate_mode_request};
+pub use options::{
+    NldFinishReason, NldGenerateOptions, NldGenerationMode, NldGenerationStats, NldSpecRound,
+    NldStepTrace,
 };
+pub use sampler::{NldSampler, RevealRule};
 
 /// Prefill chunk for the block-diffusion engine's eager attention. The
 /// reference runs the prompt in one pass; chunking bounds the `[heads, chunk,
 /// keys]` f32 score tensor. The arithmetic per row is the same, though a
-/// row's rounding can differ with the matmul shapes.
+/// row's rounding can differ with the matmul shapes. The fast attention
+/// path prefills in [`FAST_PREFILL_CHUNK`] chunks.
 pub(crate) const PREFILL_CHUNK: usize = 512;
+
+/// Prefill chunk for the fast attention path. Attention runs through MLX's
+/// native causal SDPA, so the score tensor is not the limit; the MLP
+/// activations scale with the chunk, and a single pass over a prompt as long
+/// as the context would not be bounded. Prompts up to this length (every
+/// parity-test prompt) still prefill in one pass, as the reference does.
+pub(crate) const FAST_PREFILL_CHUNK: usize = 2048;
 
 /// Diffusion-specific fields of `config.json`, on top of the Ministral 3
 /// decoder fields. Defaults are mlx-vlm's `ModelConfig` defaults.
@@ -76,10 +102,32 @@ pub struct NldConfig {
     pub default_generation_mode: String,
     #[serde(default = "default_diffusion_steps")]
     pub default_diffusion_steps: usize,
+    /// `None` when the key is absent, `Some(None)` when it is `null`.
+    #[serde(default, deserialize_with = "present")]
+    pub default_diffusion_threshold: Option<Option<f32>>,
+    #[serde(default = "default_diffusion_sampler")]
+    pub default_diffusion_sampler: String,
+    /// `None` when the key is absent, `Some(None)` when it is `null`.
+    #[serde(default, deserialize_with = "present")]
+    pub default_diffusion_min_threshold: Option<Option<f32>>,
     #[serde(default)]
-    pub default_diffusion_threshold: Option<f32>,
+    pub default_diffusion_sampling_scaling_factor: Option<f32>,
     #[serde(default = "default_dlm_paradigm")]
     pub dlm_paradigm: String,
+}
+
+/// Deserialize a key that is present, keeping an explicit `null` apart from
+/// an absent key (which `#[serde(default)]` leaves as the outer `None`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn default_diffusion_sampler() -> String {
+    "native".to_string()
 }
 
 fn default_mask_token_id() -> i64 {
@@ -112,6 +160,29 @@ impl NldConfig {
                 .map(|v| v as i32)
                 .collect(),
             _ => vec![DEFAULT_EOS_TOKEN_ID],
+        }
+    }
+
+    /// The confidence threshold a generation without its own uses: the
+    /// config value, 0.9 when the key is absent (the reference dataclass
+    /// default), and 0.95 when it is `null` (`mlx_vlm.generate` then passes
+    /// no threshold and `generate_blocks` uses its own default).
+    pub fn diffusion_threshold(&self) -> f32 {
+        match self.default_diffusion_threshold {
+            None => options::DEFAULT_THRESHOLD,
+            Some(None) => options::NULL_CONFIG_THRESHOLD,
+            Some(Some(value)) => value,
+        }
+    }
+
+    /// The `confidence_threshold_bound` lower bound a generation without its
+    /// own uses: the config value, 0.45 when the key is absent, and 0.5 when
+    /// it is `null` (`generate_blocks`' fallback).
+    pub fn diffusion_min_threshold(&self) -> f32 {
+        match self.default_diffusion_min_threshold {
+            None => options::DEFAULT_MIN_THRESHOLD,
+            Some(None) => options::NULL_CONFIG_MIN_THRESHOLD,
+            Some(Some(value)) => value,
         }
     }
 }
@@ -215,6 +286,22 @@ pub fn normalize_config(raw: &Value) -> Result<(ministral3::ModelArgs, NldConfig
     Ok((args, nld))
 }
 
+/// The `default_generation_mode` of the Nemotron-Labs-Diffusion checkpoint in
+/// `model_dir`, read from `config.json` the way [`NemotronLabsDiffusionModel::load`]
+/// reads it, without loading weights.
+///
+/// Used by: the CLI's pre-load mode validation and the server's startup
+/// validation and queue-admission choice.
+pub fn checkpoint_default_generation_mode(model_dir: &Path) -> Result<NldGenerationMode, String> {
+    let config = std::fs::read_to_string(model_dir.join("config.json"))
+        .map_err(|e| format!("Failed to read config.json: {e}"))?;
+    let config = crate::models::sanitize_config_json(&config);
+    let raw: Value =
+        serde_json::from_str(&config).map_err(|e| format!("Failed to parse config.json: {e}"))?;
+    let (_, nld) = normalize_config(&raw)?;
+    NldGenerationMode::parse(&nld.default_generation_mode)
+}
+
 /// Rename checkpoint keys to the Ministral 3 layout.
 ///
 /// The NVIDIA checkpoint stores the decoder as `encoder.*` and the head as
@@ -246,7 +333,16 @@ pub struct NemotronLabsDiffusionModel {
     pub(crate) eos_token_ids: Vec<i32>,
     pub(crate) default_mode: NldGenerationMode,
     pub(crate) default_steps: usize,
-    pub(crate) default_threshold: Option<f32>,
+    pub(crate) default_threshold: f32,
+    /// `default_diffusion_sampler`, validated when a diffusion generation
+    /// starts so a bad value does not stop autoregressive use.
+    pub(crate) default_sampler: String,
+    pub(crate) default_min_threshold: f32,
+    pub(crate) default_scaling_factor: Option<f32>,
+    /// The checkpoint directory, for the lazily loaded draft LoRA.
+    model_dir: Option<PathBuf>,
+    /// The self-speculative draft LoRA, loaded on first use.
+    draft_lora: OnceLock<Result<NldDraftLora, String>>,
 }
 
 impl NemotronLabsDiffusionModel {
@@ -260,7 +356,9 @@ impl NemotronLabsDiffusionModel {
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         let (args, nld) = normalize_config(&raw)?;
         let weights = sanitize_weight_keys(crate::models::load_text_weights(model_dir, None)?);
-        Self::from_weights(&weights, &args, &nld)
+        let mut model = Self::from_weights(&weights, &args, &nld)?;
+        model.model_dir = Some(model_dir.to_path_buf());
+        Ok(model)
     }
 
     /// Build from Ministral 3 keyed weights (see [`sanitize_weight_keys`]).
@@ -278,8 +376,48 @@ impl NemotronLabsDiffusionModel {
             eos_token_ids,
             default_mode: NldGenerationMode::parse(&nld.default_generation_mode)?,
             default_steps: nld.default_diffusion_steps,
-            default_threshold: nld.default_diffusion_threshold,
+            default_threshold: nld.diffusion_threshold(),
+            default_sampler: nld.default_diffusion_sampler.clone(),
+            default_min_threshold: nld.diffusion_min_threshold(),
+            default_scaling_factor: nld.default_diffusion_sampling_scaling_factor,
+            model_dir: None,
+            draft_lora: OnceLock::new(),
         })
+    }
+
+    /// The self-speculative draft LoRA, loaded from the checkpoint's
+    /// `linear_spec_lora/` on first use. The reference drafts without the
+    /// LoRA when the adapter is missing; this is an error instead.
+    pub(crate) fn draft_lora(&self) -> Result<&NldDraftLora, String> {
+        self.draft_lora
+            .get_or_init(|| {
+                let dir = self.model_dir.as_deref().ok_or_else(|| {
+                    format!(
+                        "Nemotron-Labs-Diffusion self-speculative decoding needs the draft LoRA \
+                         ({}/{}), but the model was not loaded from a checkpoint directory",
+                        lora::ADAPTER_DIR,
+                        lora::ADAPTER_FILE
+                    )
+                })?;
+                let layouts = self
+                    .decoder()
+                    .layers
+                    .iter()
+                    .map(|layer| lora::o_proj_layout(&layer.self_attn.o_proj))
+                    .collect::<Result<Vec<_>, _>>()?;
+                NldDraftLora::load(dir, &layouts)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Install a draft LoRA built in a test.
+    #[cfg(test)]
+    pub(crate) fn set_draft_lora(&self, lora: NldDraftLora) {
+        assert!(
+            self.draft_lora.set(Ok(lora)).is_ok(),
+            "draft LoRA already set"
+        );
     }
 
     /// The autoregressive model the engine, scheduler and server drive.
@@ -297,7 +435,7 @@ impl NemotronLabsDiffusionModel {
         &self.eos_token_ids
     }
 
-    fn decoder(&self) -> &Ministral3Model {
+    pub(super) fn decoder(&self) -> &Ministral3Model {
         self.ar.model()
     }
 
@@ -308,28 +446,6 @@ impl NemotronLabsDiffusionModel {
             .collect()
     }
 
-    /// Final-normed hidden states `[1, L, hidden]` for `ids` at the cache
-    /// offset, appending the block K/V to `caches` and attending causally
-    /// (prompt prefill and block commit).
-    pub(crate) fn hidden_append(
-        &self,
-        ids: &MlxArray,
-        caches: &mut [KVCache],
-    ) -> UniquePtr<MlxArray> {
-        self.hidden(ids, BlockCaches::Append(caches))
-    }
-
-    /// Final-normed hidden states `[1, L, hidden]` for `ids` attending
-    /// bidirectionally over the frozen cache prefix plus `ids`, without
-    /// writing the cache (one denoising step).
-    pub(crate) fn hidden_readonly(
-        &self,
-        ids: &MlxArray,
-        caches: &[KVCache],
-    ) -> UniquePtr<MlxArray> {
-        self.hidden(ids, BlockCaches::ReadOnly(caches))
-    }
-
     /// Vocabulary logits for hidden states `[1, R, hidden]`.
     pub(crate) fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         let model = self.decoder();
@@ -338,149 +454,11 @@ impl NemotronLabsDiffusionModel {
             None => model.embed_tokens.as_linear(hidden),
         }
     }
-
-    fn hidden(&self, ids: &MlxArray, mut caches: BlockCaches<'_>) -> UniquePtr<MlxArray> {
-        let model = self.decoder();
-        let offset = caches.offset();
-        let mut h = model.embed_tokens.forward(ids);
-        let seq_len = mlxcel_core::array_shape(&h)[1];
-        let attn_scale = match &model.rope_params {
-            Some(params) => get_llama4_attn_scale(
-                seq_len,
-                offset,
-                params.llama_4_scaling_beta,
-                params.original_max_position_embeddings,
-            ),
-            None => vec![1.0; seq_len as usize],
-        };
-        for (index, layer) in model.layers.iter().enumerate() {
-            h = eager_layer_forward(layer, &h, &attn_scale, offset, &mut caches, index);
-        }
-        model.norm.forward(&h)
-    }
-}
-
-/// The caches one block forward reads, and whether it writes them.
-enum BlockCaches<'a> {
-    Append(&'a mut [KVCache]),
-    ReadOnly(&'a [KVCache]),
-}
-
-impl BlockCaches<'_> {
-    fn offset(&self) -> i32 {
-        match self {
-            BlockCaches::Append(caches) => caches.first().map_or(0, |c| c.offset),
-            BlockCaches::ReadOnly(caches) => caches.first().map_or(0, |c| c.offset),
-        }
-    }
-}
-
-/// One decoder layer with the reference's `transformers_parity` attention
-/// (mlx-vlm `_transformers_eager_attention`), which its default `native`
-/// diffusion sampler switches on for the whole `generate_blocks` call: the
-/// scores are an f32 matmul of the f32 query and key, masked with the f32
-/// minimum, softmaxed in f32 and cast back to the activation dtype before
-/// the value matmul.
-fn eager_layer_forward(
-    layer: &TransformerBlock,
-    x: &MlxArray,
-    attn_scale: &[f32],
-    offset: i32,
-    caches: &mut BlockCaches<'_>,
-    index: usize,
-) -> UniquePtr<MlxArray> {
-    let attn = &layer.self_attn;
-    let normed = layer.input_layernorm.forward(x);
-    let shape = mlxcel_core::array_shape(&normed);
-    let (b, l) = (shape[0], shape[1]);
-
-    let q = attn.q_proj.forward(&normed);
-    let k = attn.k_proj.forward(&normed);
-    let v = attn.v_proj.forward(&normed);
-    let q = mlxcel_core::reshape(&q, &[b, l, attn.num_heads, attn.head_dim]);
-    let k = mlxcel_core::reshape(&k, &[b, l, attn.num_kv_heads, attn.head_dim]);
-    let v = mlxcel_core::reshape(&v, &[b, l, attn.num_kv_heads, attn.head_dim]);
-    let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
-    let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
-    let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
-    let q = attn.rotate(&q, offset);
-    let k = attn.rotate(&k, offset);
-
-    // Llama 4 per-position scale, cast to the query dtype as Ministral 3 does.
-    let scale_arr = mlxcel_core::from_slice_f32(attn_scale, &[1, 1, l, 1]);
-    let scale_arr = mlxcel_core::astype(&scale_arr, mlxcel_core::array_dtype(&q));
-    let q = mlxcel_core::multiply(&q, &scale_arr);
-
-    let causal = matches!(caches, BlockCaches::Append(_));
-    let (keys, values) = match caches {
-        BlockCaches::Append(c) => c[index].update_and_fetch(k, v),
-        BlockCaches::ReadOnly(c) => match c[index].visible_state() {
-            Some((pk, pv)) => (
-                mlxcel_core::concatenate(&pk, &k, 2),
-                mlxcel_core::concatenate(&pv, &v, 2),
-            ),
-            // A dense cache always exposes its prefix; one that does not
-            // must be empty, or the block would silently drop the prefix.
-            None => {
-                assert_eq!(
-                    offset, 0,
-                    "read-only block forward over a cache that hides its {offset}-token prefix"
-                );
-                (k, v)
-            }
-        },
-    };
-
-    let out = eager_attention(&q, &keys, &values, attn.scale, causal && l > 1);
-    let out = mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]);
-    let out = mlxcel_core::reshape(&out, &[b, l, attn.num_heads * attn.head_dim]);
-    let h = mlxcel_core::add(x, &attn.o_proj.forward(&out));
-    let normed = layer.post_attention_layernorm.forward(&h);
-    mlxcel_core::add(&h, &layer.mlp.forward(&normed))
-}
-
-/// mlx-vlm `_transformers_eager_attention` for `q` `[B, H, L, D]` against
-/// `keys` / `values` `[B, KVH, S, D]`. `causal` masks key `j` from query `i`
-/// when `j > i + (S - L)`.
-pub(crate) fn eager_attention(
-    q: &MlxArray,
-    keys: &MlxArray,
-    values: &MlxArray,
-    scale: f32,
-    causal: bool,
-) -> UniquePtr<MlxArray> {
-    let q_shape = mlxcel_core::array_shape(q);
-    let k_shape = mlxcel_core::array_shape(keys);
-    let (heads, query_len) = (q_shape[1], q_shape[2]);
-    let (kv_heads, key_len) = (k_shape[1], k_shape[2]);
-    let (keys, values) = if kv_heads != heads {
-        let repeats = heads / kv_heads;
-        (
-            mlxcel_core::repeat(keys, repeats, 1),
-            mlxcel_core::repeat(values, repeats, 1),
-        )
-    } else {
-        (mlxcel_core::copy(keys), mlxcel_core::copy(values))
-    };
-    let qf = mlxcel_core::astype(q, dtype::FLOAT32);
-    let kf = mlxcel_core::astype(&keys, dtype::FLOAT32);
-    let kt = mlxcel_core::transpose_axes(&kf, &[0, 1, 3, 2]);
-    let scores = mlxcel_core::multiply_scalar(&mlxcel_core::matmul(&qf, &kt), scale);
-    let scores = if causal {
-        let q_pos = mlxcel_core::arange_i32(key_len - query_len, key_len, 1);
-        let q_pos = mlxcel_core::reshape(&q_pos, &[query_len, 1]);
-        let k_pos = mlxcel_core::reshape(&mlxcel_core::arange_i32(0, key_len, 1), &[1, key_len]);
-        let visible = mlxcel_core::less_equal(&k_pos, &q_pos);
-        let visible = mlxcel_core::reshape(&visible, &[1, 1, query_len, key_len]);
-        let neg = mlxcel_core::full_f32(&[], f32::MIN, dtype::FLOAT32);
-        mlxcel_core::where_cond(&visible, &scores, &neg)
-    } else {
-        scores
-    };
-    let weights = mlxcel_core::softmax(&scores, -1);
-    let weights = mlxcel_core::astype(&weights, mlxcel_core::array_dtype(q));
-    mlxcel_core::matmul(&weights, &values)
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_followups;
+#[cfg(test)]
+mod tests_real_followups;

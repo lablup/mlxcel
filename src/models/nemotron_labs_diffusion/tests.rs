@@ -25,11 +25,41 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde_json::{Value, json};
 
-use super::generate::{
-    NldFinishReason, NldGenerateOptions, NldGenerationMode, NldStepTrace, block_lengths,
-    denoise_step_count, first_eos, process_logits, select_transfer,
+use super::generate::{block_lengths, denoise_step_count, first_eos};
+use super::sampler::{NldSampler, RevealCriteria, RevealRule, descending_order};
+use super::sampling::process_logits;
+use super::{
+    NemotronLabsDiffusionModel, NldAttention, NldFinishReason, NldGenerateOptions,
+    NldGenerationMode, NldStepTrace, eager_attention, normalize_config, sanitize_weight_keys,
 };
-use super::{NemotronLabsDiffusionModel, eager_attention, normalize_config, sanitize_weight_keys};
+
+/// The `native` reveal rule over precomputed threshold hits: the forced last
+/// step or a single position reveals everything, otherwise the hits plus the
+/// most confident position.
+fn select_transfer(keep: &[bool], conf: &[f32], force: bool) -> Vec<bool> {
+    if force || keep.len() <= 1 {
+        return vec![true; keep.len()];
+    }
+    let rule = RevealRule {
+        sampler: NldSampler::Native,
+        threshold: 0.9,
+        min_threshold: 0.45,
+        scaling_factor: 1.0,
+        num_to_transfer: 1,
+        max_transfer_per_step: None,
+    };
+    let order = descending_order(conf);
+    let criteria = RevealCriteria {
+        threshold: order.iter().map(|&i| keep[i]).collect(),
+        ..RevealCriteria::default()
+    };
+    let kept = rule.combine(&criteria, keep.len());
+    let mut out = vec![false; keep.len()];
+    for (rank, &position) in order.iter().enumerate() {
+        out[position] = kept[rank];
+    }
+    out
+}
 
 // -------------------------------------------------------------------------
 // Fixtures
@@ -57,10 +87,10 @@ fn published_config() -> Value {
     })
 }
 
-const TINY_VOCAB: i32 = 16;
-const TINY_MASK: i32 = 3;
+pub(super) const TINY_VOCAB: i32 = 16;
+pub(super) const TINY_MASK: i32 = 3;
 
-fn tiny_config() -> Value {
+pub(super) fn tiny_config() -> Value {
     json!({
         "model_type": "nemotron_labs_diffusion", "hidden_size": 8, "num_hidden_layers": 2,
         "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
@@ -75,7 +105,7 @@ fn tiny_config() -> Value {
     })
 }
 
-fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
+pub(super) fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
     let len: i32 = shape.iter().product();
     let data: Vec<f32> = (0..len as usize)
         .map(|i| (((i * 37 + seed * 17) % 101) as f32 - 50.0) * 0.03)
@@ -85,7 +115,7 @@ fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
 
 /// Patterned weights under the checkpoint's own `encoder.*` /
 /// `diffusion_head.*` names.
-fn tiny_checkpoint_weights() -> WeightMap {
+pub(super) fn tiny_checkpoint_weights() -> WeightMap {
     let mut w = WeightMap::new();
     w.insert(
         "encoder.embed_tokens.weight".into(),
@@ -123,13 +153,13 @@ fn tiny_checkpoint_weights() -> WeightMap {
     w
 }
 
-fn tiny_model() -> NemotronLabsDiffusionModel {
+pub(super) fn tiny_model() -> NemotronLabsDiffusionModel {
     let (args, nld) = normalize_config(&tiny_config()).unwrap();
     let weights = sanitize_weight_keys(tiny_checkpoint_weights());
     NemotronLabsDiffusionModel::from_weights(&weights, &args, &nld).unwrap()
 }
 
-fn host_f32(array: &MlxArray) -> Vec<f32> {
+pub(super) fn host_f32(array: &MlxArray) -> Vec<f32> {
     let a = mlxcel_core::astype(array, dtype::FLOAT32);
     mlxcel_core::eval(&a);
     mlxcel_core::array_to_raw_bytes(&a)
@@ -138,7 +168,7 @@ fn host_f32(array: &MlxArray) -> Vec<f32> {
         .collect()
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()
         .zip(b)
@@ -262,10 +292,12 @@ fn config_rejections_name_the_field() {
 
     let mut cfg = published_config();
     cfg["default_generation_mode"] = json!("linear_speculative");
+    assert!(normalize_config(&cfg).is_ok());
+    cfg["default_generation_mode"] = json!("speculative");
     assert!(
         normalize_config(&cfg)
             .unwrap_err()
-            .contains("self-speculative")
+            .contains("generation mode")
     );
 }
 
@@ -322,11 +354,12 @@ fn generation_mode_names() {
             Ok(NldGenerationMode::Diffusion)
         );
     }
-    assert!(
-        NldGenerationMode::parse("linear_spec")
-            .unwrap_err()
-            .contains("not supported")
-    );
+    for name in ["linear_speculative", "linear_spec", "Linear-Speculative"] {
+        assert_eq!(
+            NldGenerationMode::parse(name),
+            Ok(NldGenerationMode::LinearSpeculative)
+        );
+    }
     assert!(NldGenerationMode::parse("").is_err());
     assert!(NldGenerationMode::parse("blocks").is_err());
 }
@@ -528,7 +561,8 @@ fn eager_causal_prefill_matches_the_ar_forward() {
     let want = host_f32(&lm.forward(&ids, &mut kv, None));
 
     let mut caches = model.make_diffusion_caches();
-    let got = host_f32(&model.project(&model.hidden_append(&ids, &mut caches)));
+    let got =
+        host_f32(&model.project(&model.hidden_append(&ids, &mut caches, NldAttention::Eager)));
     assert!(max_abs_diff(&got, &want) < 1e-4);
     assert!(caches.iter().all(|c| c.offset == prompt.len() as i32));
 
@@ -536,8 +570,9 @@ fn eager_causal_prefill_matches_the_ar_forward() {
     let mut split = model.make_diffusion_caches();
     let head = mlxcel_core::from_slice_i32(&prompt[..7], &[1, 7]);
     let tail = mlxcel_core::from_slice_i32(&prompt[7..], &[1, 4]);
-    let _ = model.hidden_append(&head, &mut split);
-    let tail_logits = host_f32(&model.project(&model.hidden_append(&tail, &mut split)));
+    let _ = model.hidden_append(&head, &mut split, NldAttention::Eager);
+    let tail_logits =
+        host_f32(&model.project(&model.hidden_append(&tail, &mut split, NldAttention::Eager)));
     let v = TINY_VOCAB as usize;
     assert!(max_abs_diff(&tail_logits, &want[7 * v..]) < 1e-4);
 }
@@ -548,32 +583,32 @@ fn readonly_block_is_bidirectional_and_leaves_the_cache_alone() {
     let model = tiny_model();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9, 2, 5], &[1, 5]);
     let mut caches = model.make_diffusion_caches();
-    let _ = model.hidden_append(&prefix, &mut caches);
+    let _ = model.hidden_append(&prefix, &mut caches, NldAttention::Eager);
     let block_ids = [6, TINY_MASK, TINY_MASK, 12];
     let block = mlxcel_core::from_slice_i32(&block_ids, &[1, 4]);
 
-    let ro = host_f32(&model.hidden_readonly(&block, &caches));
-    let ro_again = host_f32(&model.hidden_readonly(&block, &caches));
+    let ro = host_f32(&model.hidden_readonly(&block, &caches, NldAttention::Eager));
+    let ro_again = host_f32(&model.hidden_readonly(&block, &caches, NldAttention::Eager));
     assert_eq!(ro, ro_again);
     assert!(caches.iter().all(|c| c.offset == 5));
 
     // The first row sees the rest of the block only bidirectionally.
     let mut appended = model.make_diffusion_caches();
-    let _ = model.hidden_append(&prefix, &mut appended);
-    let causal = host_f32(&model.hidden_append(&block, &mut appended));
+    let _ = model.hidden_append(&prefix, &mut appended, NldAttention::Eager);
+    let causal = host_f32(&model.hidden_append(&block, &mut appended, NldAttention::Eager));
     let h = 8;
     assert!(max_abs_diff(&ro[..h], &causal[..h]) > 1e-3);
 
     // A one-position block has nothing to hide: both forwards agree.
     let one = mlxcel_core::from_slice_i32(&[6], &[1, 1]);
-    let ro_one = host_f32(&model.hidden_readonly(&one, &caches));
+    let ro_one = host_f32(&model.hidden_readonly(&one, &caches, NldAttention::Eager));
     let mut appended = model.make_diffusion_caches();
-    let _ = model.hidden_append(&prefix, &mut appended);
-    let causal_one = host_f32(&model.hidden_append(&one, &mut appended));
+    let _ = model.hidden_append(&prefix, &mut appended, NldAttention::Eager);
+    let causal_one = host_f32(&model.hidden_append(&one, &mut appended, NldAttention::Eager));
     assert!(max_abs_diff(&ro_one, &causal_one) < 1e-5);
 }
 
-fn run(
+pub(super) fn run(
     model: &NemotronLabsDiffusionModel,
     prompt: &[i32],
     options: &NldGenerateOptions,
@@ -824,12 +859,12 @@ fn long_prompt_prefills_in_chunks_like_one_pass() {
     let prompt: Vec<i32> = (0..n as i32).map(|i| (i * 7 + 1) % TINY_VOCAB).collect();
     let ids = mlxcel_core::from_slice_i32(&prompt, &[1, n as i32]);
     let mut one = model.make_diffusion_caches();
-    let whole = host_f32(&model.hidden_append(&ids, &mut one));
+    let whole = host_f32(&model.hidden_append(&ids, &mut one, NldAttention::Eager));
     let mut chunked = model.make_diffusion_caches();
     let mut last = Vec::new();
     for chunk in prompt.chunks(super::PREFILL_CHUNK) {
         let c = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
-        last = host_f32(&model.hidden_append(&c, &mut chunked));
+        last = host_f32(&model.hidden_append(&c, &mut chunked, NldAttention::Eager));
     }
     let h = 8;
     assert!(max_abs_diff(&last[last.len() - h..], &whole[whole.len() - h..]) < 1e-4);
@@ -847,7 +882,7 @@ fn fixture() -> Value {
     serde_json::from_str(REFERENCE_FIXTURE).expect("fixture is JSON")
 }
 
-fn ids(v: &Value) -> Vec<i32> {
+pub(super) fn ids(v: &Value) -> Vec<i32> {
     v.as_array()
         .expect("token list")
         .iter()
@@ -914,7 +949,7 @@ fn real_model_matches_mlx_vlm_ar_and_block_diffusion() {
     let mask = model.mask_token_id;
     let greedy = NldGenerateOptions::default();
     let cut = mlxcel_core::item_f32(&mlxcel_core::astype(
-        &mlxcel_core::full_f32(&[], super::generate::DEFAULT_THRESHOLD, dtype::BFLOAT16),
+        &mlxcel_core::full_f32(&[], super::options::DEFAULT_THRESHOLD, dtype::BFLOAT16),
         dtype::FLOAT32,
     ));
     const TIE: f32 = 0.25;
@@ -1014,7 +1049,7 @@ fn real_model_matches_mlx_vlm_ar_and_block_diffusion() {
         let want_diff = ids(&case["diff_tokens"]);
         let mut caches = model.make_diffusion_caches();
         let x = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
-        let prefill = model.hidden_append(&x, &mut caches);
+        let prefill = model.hidden_append(&x, &mut caches, NldAttention::Eager);
         // The head's pick after the prefill or a commit, with its margin and
         // the block it must open.
         let mut opener = Some((head_pick(&model, &prefill, &greedy), 0usize));
@@ -1047,7 +1082,7 @@ fn real_model_matches_mlx_vlm_ar_and_block_diffusion() {
             }
             if ev["kind"] == "commit" {
                 let c = mlxcel_core::from_slice_i32(&canvas, &[1, canvas.len() as i32]);
-                let committed = model.hidden_append(&c, &mut caches);
+                let committed = model.hidden_append(&c, &mut caches, NldAttention::Eager);
                 opener = Some((head_pick(&model, &committed, &greedy), block + 1));
                 step_in_block = 0;
                 continue;
@@ -1070,7 +1105,7 @@ fn real_model_matches_mlx_vlm_ar_and_block_diffusion() {
                 .map(|j| j as i32)
                 .collect();
             let c = mlxcel_core::from_slice_i32(&canvas, &[1, len as i32]);
-            let hidden = model.hidden_readonly(&c, &caches);
+            let hidden = model.hidden_readonly(&c, &caches, NldAttention::Eager);
             let index = mlxcel_core::from_slice_i32(&masked, &[masked.len() as i32]);
             let logits = model.project(&mlxcel_core::take(&hidden, &index, 1));
             let need_conf = !force && masked.len() > 1;
@@ -1338,14 +1373,14 @@ fn real_model_matches_mlx_vlm_ar_and_block_diffusion() {
     }
     let mut one = model.make_diffusion_caches();
     let x = mlxcel_core::from_slice_i32(&long, &[1, long.len() as i32]);
-    let whole = model.hidden_append(&x, &mut one);
+    let whole = model.hidden_append(&x, &mut one, NldAttention::Eager);
     let (whole_token, whole_margin) = head_pick(&model, &whole, &greedy);
     let whole_last = host_f32(&last_row_logits(&model, &whole));
     let mut chunked = model.make_diffusion_caches();
     let mut last = None;
     for chunk in long.chunks(super::PREFILL_CHUNK) {
         let c = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
-        last = Some(model.hidden_append(&c, &mut chunked));
+        last = Some(model.hidden_append(&c, &mut chunked, NldAttention::Eager));
     }
     let last = last.unwrap();
     let (chunk_token, _) = head_pick(&model, &last, &greedy);
@@ -1402,7 +1437,25 @@ const MAX_DIFFERING_CONFIDENCES: [usize; 4] = [20, 696, 679, 787];
 const MAX_DIFFERING_REVEALS: [usize; 4] = [3, 8, 10, 20];
 
 /// Logits `[1, 1, vocab]` of the last row of `hidden` `[1, L, hidden]`.
-fn last_row_logits(model: &NemotronLabsDiffusionModel, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+/// Teacher-forced parity of the samplers, `ar_weight` and self-speculative
+/// decoding with mlx-vlm (#3792). The body and its contract are
+/// [`super::tests_real_followups::teacher_forced_followups`]; the test sits
+/// here so the `tests::real_model` filter runs it with the test above.
+///
+/// Both fixtures were recorded with `MLX_ENABLE_TF32=0` on the mlx-vlm side,
+/// where it changes the reference's output. These tests gave the same
+/// tallies with the variable at 0 and unset.
+#[test]
+#[ignore = "real-model parity test; needs MLXCEL_NLD_MODEL (nvidia/Nemotron-Labs-Diffusion-3B)"]
+fn real_model_followups_match_mlx_vlm_teacher_forced() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    super::tests_real_followups::teacher_forced_followups();
+}
+
+pub(super) fn last_row_logits(
+    model: &NemotronLabsDiffusionModel,
+    hidden: &MlxArray,
+) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(hidden);
     let last = mlxcel_core::slice(hidden, &[0, shape[1] - 1, 0], &[1, shape[1], shape[2]]);
     model.project(&last)
@@ -1410,7 +1463,7 @@ fn last_row_logits(model: &NemotronLabsDiffusionModel, hidden: &MlxArray) -> Uni
 
 /// The token the block engine's head picks after `hidden` (its next-token
 /// rule), with the top-1/top-2 logit margin there.
-fn head_pick(
+pub(super) fn head_pick(
     model: &NemotronLabsDiffusionModel,
     hidden: &MlxArray,
     options: &NldGenerateOptions,

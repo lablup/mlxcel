@@ -52,12 +52,13 @@ All diffusion flags appear in the `mlxcel generate --help` output under the
 |------|---------|-------|
 | `--max-denoising-steps N` | checkpoint `generation_config` (typically 48) | Maximum denoising iterations per canvas block. Lower values trade quality for speed. |
 | `--diffusion-sampler entropy-bound\|confidence-threshold` | `entropy-bound` | Per-step token acceptance strategy. See above. |
-| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. |
+| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. Nemotron-Labs-Diffusion takes its checkpoint's `default_diffusion_threshold` before the 0.9. |
 | `--diffusion-min-canvas-length N` | `64` | Shortest canvas for the generation tail. Prevents tiny final blocks. |
 | `--diffusion-max-canvas-length N` | model `canvas_length` (typically 256) | Cap on the per-block canvas length. |
 | `--diffusion-full-canvas` | off | Always allocate the model's full `canvas_length` per block. |
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
-| `--generation-mode ar\|diffusion` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion only; see [below](#nemotron-labs-diffusion). Other models refuse `diffusion`. |
+| `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion only; see [below](#nemotron-labs-diffusion). Other models refuse `diffusion` and `linear_speculative`. |
+| `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
 
 ## Throughput
 
@@ -116,6 +117,7 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-sampler entropy-bound\|confidence-threshold` | `entropy-bound` | Per-step token acceptance strategy. |
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
+| `--generation-mode`, `--diffusion-transfer-sampler`, `--diffusion-min-threshold`, `--diffusion-scaling-factor`, `--diffusion-num-to-transfer`, `--diffusion-max-transfer-per-step`, `--ar-weight` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion only; see [its server section](#server). |
 | `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps (positive integers only). |
 
 On both OpenAI endpoints, `max_denoising_steps` (positive integer),
@@ -150,15 +152,25 @@ The checkpoint is a thinking-channel model. The assistant fills a `reasoning_con
 ## Nemotron-Labs-Diffusion
 
 `nvidia/Nemotron-Labs-Diffusion-3B` (`model_type: nemotron_labs_diffusion`)
-is trained for both left-to-right and block-diffusion decoding, and its
-checkpoint defaults to the first. Its encoder is a Ministral 3 decoder stack,
-so mlxcel loads it as one and runs the default mode through the ordinary
-engine: `mlxcel generate`, `mlxcel run`, `mlxcel chat` and `mlxcel-server`
-decode it autoregressively, and the server batches it like any text model.
+is trained for left-to-right, block-diffusion and self-speculative decoding,
+and its checkpoint defaults to the first. Its encoder is a Ministral 3
+decoder stack, so mlxcel loads it as one and runs the default mode through
+the ordinary engine: `mlxcel generate`, `mlxcel run`, `mlxcel chat` and
+`mlxcel-server` decode it autoregressively, and the server batches it like
+any text model.
 
-`mlxcel generate --generation-mode diffusion` runs block diffusion instead,
-ported from mlx-vlm's `generate_blocks` with the settings `mlx_vlm.generate`
-uses:
+`--generation-mode` picks one of the three modes for a `generate` run or for
+a whole server. Without it the checkpoint's `default_generation_mode` applies.
+
+| Mode | What runs |
+|------|-----------|
+| `ar` | The ordinary engine. Batched in the server. |
+| `diffusion` | Block diffusion, a port of mlx-vlm's `generate_blocks`. |
+| `linear_speculative` | Self-speculative decoding, a port of mlx-vlm's `linear_spec_generate`. |
+
+### Block diffusion
+
+`--generation-mode diffusion` runs with the settings `mlx_vlm.generate` uses:
 
 1. The prompt is prefilled causally and the head picks the next token.
 2. Each block of 32 positions holds that token followed by `mask_token_id`
@@ -166,36 +178,160 @@ uses:
    `--max-denoising-steps` steps (default: the checkpoint's
    `default_diffusion_steps`, 32), clamped to the block length, run the block
    bidirectionally against the cached prefix, score the still-masked
-   positions, and reveal every one whose chosen-token probability is at least
-   `--diffusion-threshold` (0.9), plus the most confident one. The last step
-   reveals the rest.
+   positions, and reveal the ones the sampler keeps, always including the
+   most confident one. The last step reveals the rest.
 3. The block is appended to the KV caches and the head picks the token that
    opens the next block.
 4. Generation stops after the block holding the first `<|im_end|>`, or at
    `--max-tokens`.
 
-The probability and the threshold comparison stay in the logits' dtype, as
+The probability and every sampler comparison stay in the logits' dtype, as
 in the reference, so on the bf16 checkpoint the threshold is
-`bf16(0.9) = 0.8984375`. Every forward in this mode uses the reference's f32
-eager attention: f32 scores and softmax, weights cast back to the activation
-dtype before the value product. `--temp`, `--top-k` and `--top-p` apply to
-each sampled position, with the probability taken under the filtered logits
-as in the reference; the other sampling flags, `--diffusion-sampler` and the
+`bf16(0.9) = 0.8984375`. `--temp`, `--top-k` and `--top-p` apply to each
+sampled position, with the probability taken under the filtered logits as in
+the reference; the other sampling flags, `--diffusion-sampler` and the
 canvas-length flags do not apply to this mode.
 
-`mlxcel run <model> -p "..." --generation-mode diffusion` takes the same
-`generate` path. The interactive REPL (`mlxcel run` without `-p`) refuses the
-flag, because it chats through the server, which decodes autoregressively.
+`--diffusion-threshold` defaults to the checkpoint's
+`default_diffusion_threshold`: 0.9 when the key is absent, and 0.95 when it
+is an explicit `null` (the reference then passes no threshold and falls to
+its own default).
 
-Not supported in this mode yet: the reference's self-speculative
-`linear_speculative` mode (the `linear_spec_lora` adapter), its alternative
-samplers, the server (which always decodes autoregressively), and tensor or
-pipeline parallelism.
+### Samplers
+
+`--diffusion-transfer-sampler NAME` picks the reveal rule (default: the
+checkpoint's `default_diffusion_sampler`, `native` when absent). Each step
+sorts the masked positions by descending confidence `c`; rank `k` counts from
+0, and equal confidences rank by block position. Rank 0 is always revealed.
+
+| Sampler | Aliases | Reveals rank `k` when |
+|---------|---------|-----------------------|
+| `native` | `hf`, `upstream`, `confidence_threshold`, `threshold` | `c >= threshold` |
+| `fixed` | | `k < limit` and `c >= threshold` |
+| `confidence_threshold_ref` | `threshold_ref`, `ref` | every rank up to `k` has `c >= threshold` and `c >= pos_thr`, and `k < limit` |
+| `confidence_threshold_bound` | `optimized`, `threshold_bound`, `bound` | `c >= threshold`, or `c >= min_threshold` and `c >= pos_thr`; and `k < limit` only when a per-step cap is set |
+| `cumulative_error` | `cumulative` | the product of the confidences up to `k` is at least `threshold`, and `k < limit` |
+
+`pos_thr` is `1 - factor / (k + 2)`. `limit` is the number of masked
+positions, `--diffusion-num-to-transfer` for `fixed`, and at most
+`--diffusion-max-transfer-per-step` when that is set. `default` names the
+checkpoint's sampler.
+
+| Flag | Default | Applies to |
+|------|---------|------------|
+| `--diffusion-min-threshold FLOAT` | checkpoint `default_diffusion_min_threshold`, else 0.45 | `confidence_threshold_bound` |
+| `--diffusion-scaling-factor FLOAT` | checkpoint `default_diffusion_sampling_scaling_factor` (2.0) for `confidence_threshold_bound`, else 1.0 | the two samplers with `pos_thr`; a finite number above 0 (checked at startup) |
+| `--diffusion-num-to-transfer N` | 1 | `fixed` |
+| `--diffusion-max-transfer-per-step N` | none | every sampler but `native`; clamped to `[1, 32]` |
+| `--ar-weight FLOAT` | 0 | every sampler |
+
+`native` runs every forward with the reference's f32 eager attention (f32
+scores and softmax, weights cast back to the activation dtype before the
+value product), as the reference does for that sampler only. The other
+samplers use MLX's scaled-dot-product attention in the activation dtype.
+
+Prefill is chunked to bound memory: 512 tokens per forward for `native`'s eager
+attention and 2048 for the other samplers and self-speculative decoding.
+Prompts up to 2048 tokens (every parity-test prompt) still run in one pass.
+
+`confidence_threshold_bound` reveals many positions below 0.9 (its positional
+threshold is at most 0.5 for the first three ranks), so it takes far fewer
+steps than `native`: 31, 27 and 18 against 50, 50 and 56 on three of the
+validation prompts.
+
+`--ar-weight w` (0 to 1) adds one causal forward per denoising step and
+scores `(1 - w) * h + w * shift(h_causal)`: the causal hidden states moved
+one position right, with the opening token keeping its bidirectional state.
+At 0 no extra forward runs.
+
+The six flags apply in `diffusion` mode only. `ar` and `linear_speculative`
+refuse them, as does every other model family, before loading.
+
+### Self-speculative decoding
+
+`--generation-mode linear_speculative` drafts several tokens with one forward
+and verifies them with another:
+
+1. The prompt is prefilled causally and the head picks the first token.
+2. A window of up to 8 positions (the last accepted token followed by mask
+   tokens) runs bidirectionally with the checkpoint's `linear_spec_lora`
+   adapter added to every `o_proj`. Its head fills the window.
+3. A causal forward without the adapter reads the drafted window. The round
+   accepts the causal head's first token, plus one for every leading draft
+   token it reproduced. The KV caches are trimmed back to the accepted
+   positions.
+4. The window doubles (up to 32) after a fully accepted round and halves
+   (down to 8) after a round that accepted at most half.
+
+Every emitted token is the causal head's own choice, so at `--temp 0` the
+output is the autoregressive output up to floating-point rounding. With
+`--temp` above 0 the round compares two independent samples, as the reference
+does, so the output distribution is not exactly the autoregressive one.
+
+The adapter is `linear_spec_lora/adapter_model.safetensors` in the checkpoint
+directory (a PEFT LoRA, `r = 128`, `lora_alpha = 512`, target `o_proj`). It is
+loaded on the first self-speculative generation (a `linear_speculative`
+server loads it at startup and refuses to start when it is missing or
+invalid) and never fused into the weights. A missing adapter is an error that
+names the expected path; the reference drafts without it instead. `--profile` prints the rounds, the draft
+and verify forwards, and the mean tokens accepted per round.
+
+### Server
+
+`mlxcel serve --generation-mode diffusion` (or `linear_speculative`, also on
+`mlxcel-server`) serves the checkpoint in that mode for every request. The
+mode is fixed at startup; there is no per-request mode field. Without the
+flag the checkpoint's `default_generation_mode` applies, and `ar` keeps the
+batched scheduler.
+
+In the two model-owned modes requests are served one at a time, in arrival
+order, on the same single-stream loop as DiffusionGemma and LLaDA-2 MoE.
+`--max-queue-depth` applies and a full queue returns the standard overloaded
+response. A cancelled request stops within one denoising step or one
+self-speculative round.
+
+- Per request, on both OpenAI endpoints: `max_denoising_steps` and
+  `diffusion_threshold` override the serve flags, which override the
+  checkpoint's defaults. `temperature`, `top_k`, `top_p`, `seed`,
+  `max_tokens` and `stop_token_ids` apply.
+- The six sampler flags above are serve-level and apply to every request.
+- `diffusion_sampler` names DiffusionGemma's samplers and is ignored.
+  `diffusing: true` is ignored: committed tokens stream append-only.
+- Requests with image, audio or video input are rejected; the model is
+  text-only.
+
+Startup refuses a non-`ar` mode for any other model family, with tensor or
+pipeline parallelism, with a draft model, and on a non-hybrid `--node-role`.
+It also refuses `--generation-mode` and the sampler flags together with
+`--no-batch`: the legacy sequential worker serves the checkpoint in its own
+default mode with the engine defaults and does not read them.
+
+### `run` and `chat`
+
+`mlxcel run <model> -p "..." --generation-mode diffusion` (or
+`linear_speculative`, or any sampler flag) takes the `generate` path. The
+interactive REPL (`mlxcel run` without `-p`) refuses them, because it chats
+through an in-process server that fixes its mode at startup.
+
+Not supported: per-request mode or sampler fields, canvas previews
+(`diffusing`) for this family, the reference's `threshold=None` step
+schedule and chunked head scoring, and tensor or pipeline parallelism.
 
 ```
 mlxcel generate -m nvidia/Nemotron-Labs-Diffusion-3B \
   -p "Explain why the sky is blue in two sentences." \
   --max-tokens 96 --temp 0 --generation-mode diffusion
+
+mlxcel generate -m nvidia/Nemotron-Labs-Diffusion-3B \
+  -p "Explain why the sky is blue in two sentences." \
+  --max-tokens 96 --temp 0 --generation-mode diffusion \
+  --diffusion-transfer-sampler confidence_threshold_bound
+
+mlxcel generate -m nvidia/Nemotron-Labs-Diffusion-3B \
+  -p "Explain why the sky is blue in two sentences." \
+  --max-tokens 96 --temp 0 --generation-mode linear_speculative --profile
+
+mlxcel serve -m nvidia/Nemotron-Labs-Diffusion-3B --generation-mode diffusion
 ```
 
 ## Usage example

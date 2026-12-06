@@ -14,9 +14,9 @@
 
 //! Block-diffusion generation for Nemotron-Labs-Diffusion.
 //!
-//! A port of mlx-vlm `LanguageModel.generate_blocks` with its default
-//! `native` sampler, `head_scoring="full"`, `ar_weight=0` and
-//! `eos_early_stop=True`, as `mlx_vlm.generate` calls it:
+//! A port of mlx-vlm `LanguageModel.generate_blocks` with
+//! `head_scoring="full"` and `eos_early_stop=True`, as `mlx_vlm.generate`
+//! calls it:
 //!
 //! 1. The prompt is prefilled causally into per-layer KV caches and the
 //!    autoregressive head picks the next token.
@@ -24,159 +24,44 @@
 //!    remaining budget) holds that token followed by mask tokens. Up to
 //!    `min(steps, block_length)` denoising steps each run the block
 //!    bidirectionally against the frozen prefix, score only the still-masked
-//!    positions, and reveal every one whose chosen-token probability is at
-//!    least `threshold`, plus the single most confident one so every step
-//!    makes progress. The last step reveals everything left.
+//!    positions, and reveal the ones the sampler keeps
+//!    ([`super::sampler`]), always including the most confident one so every
+//!    step makes progress. The last step reveals everything left.
 //! 3. The finished block is committed causally into the caches and the head
 //!    picks the token that opens the next block.
 //! 4. Generation stops after the block that holds the first EOS, or at the
 //!    token budget.
 //!
 //! The confidence is `exp(logit[token] - logsumexp(logits))` in the logits'
-//! own dtype and the threshold compares in that dtype, as the reference's
-//! `token_prob >= threshold` does, so a bf16 model compares against
-//! `bf16(0.9) = 0.8984375`.
+//! own dtype and the samplers compare in that dtype, as the reference does,
+//! so a bf16 model compares against `bf16(0.9) = 0.8984375`.
 //!
-//! Every forward here uses the reference's f32 eager attention
-//! ([`super::eager_attention`]), which the `native` sampler switches on.
+//! With `ar_weight > 0` each step also runs the block causally (read-only)
+//! and scores `(1 - w) * h_bi + w * shift(h_causal)`, where the shift moves
+//! the causal hidden states one position right and keeps the bidirectional
+//! state of the opening token.
+//!
+//! The `native` sampler runs every forward with the reference's f32 eager
+//! attention; the other samplers use MLX's fast attention
+//! ([`super::NldAttention`]).
 //!
 //! One shortcut changes no output: a block whose opening token is already EOS
 //! is not denoised, because the reference truncates at that EOS anyway.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use mlxcel_core::{MlxArray, UniquePtr, dtype};
+use mlxcel_core::layers::KVCache;
+use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{NemotronLabsDiffusionModel, PREFILL_CHUNK};
-
-/// Default block length (mlx-vlm's `default_block_length or 32`).
-pub const DEFAULT_BLOCK_LENGTH: usize = 32;
-/// Default confidence threshold (mlx-vlm `DEFAULT_DIFFUSION_CONFIDENCE_THRESHOLD`
-/// and the `ModelConfig.default_diffusion_threshold` default).
-pub const DEFAULT_THRESHOLD: f32 = 0.9;
-
-/// How a request decodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NldGenerationMode {
-    /// Left-to-right decoding through the ordinary engine.
-    Ar,
-    /// Block diffusion through [`NemotronLabsDiffusionModel::generate_diffusion_streaming`].
-    Diffusion,
-}
-
-impl NldGenerationMode {
-    /// Parse a mode name. `ar` / `autoregressive` and `diffusion` /
-    /// `block-diffusion` / `block_diffusion` are accepted; the reference's
-    /// self-speculative `linear_speculative` mode is refused as not ported.
-    pub fn parse(name: &str) -> Result<Self, String> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "ar" | "autoregressive" => Ok(Self::Ar),
-            "diffusion" | "block-diffusion" | "block_diffusion" => Ok(Self::Diffusion),
-            "linear_speculative" | "linear_spec" | "linear-speculative" => Err(
-                "Nemotron-Labs-Diffusion self-speculative (linear_speculative) decoding is not \
-                 supported yet; use \"ar\" or \"diffusion\""
-                    .to_string(),
-            ),
-            other => Err(format!(
-                "unknown Nemotron-Labs-Diffusion generation mode {other:?}; expected \"ar\" or \
-                 \"diffusion\""
-            )),
-        }
-    }
-}
-
-/// Options for one block-diffusion generation.
-#[derive(Debug, Clone)]
-pub struct NldGenerateOptions {
-    /// Maximum number of new tokens.
-    pub max_new_tokens: usize,
-    /// Block length (positive).
-    pub block_length: usize,
-    /// Denoising steps per block; `None` takes the checkpoint's
-    /// `default_diffusion_steps`. Clamped to `[1, block length]`.
-    pub steps: Option<usize>,
-    /// Confidence threshold in `[0, 1]`; `None` takes the checkpoint's
-    /// `default_diffusion_threshold`, else [`DEFAULT_THRESHOLD`].
-    pub threshold: Option<f32>,
-    /// Sampling temperature; `<= 0` is greedy.
-    pub temperature: f32,
-    /// Top-k cutoff for `temperature > 0` (`<= 0` disables).
-    pub top_k: i32,
-    /// Top-p cutoff for `temperature > 0` (`>= 1` disables).
-    pub top_p: f32,
-    /// Extra stop ids, unioned with the checkpoint EOS set.
-    pub extra_eos_token_ids: Vec<i32>,
-    /// Polled once per denoising step.
-    pub cancel: Option<Arc<AtomicBool>>,
-}
-
-impl Default for NldGenerateOptions {
-    fn default() -> Self {
-        Self {
-            max_new_tokens: 256,
-            block_length: DEFAULT_BLOCK_LENGTH,
-            steps: None,
-            threshold: None,
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            extra_eos_token_ids: Vec::new(),
-            cancel: None,
-        }
-    }
-}
-
-/// Why a generation ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NldFinishReason {
-    /// Reached `max_new_tokens`.
-    Length,
-    /// Reached an EOS / stop token.
-    Stop,
-    /// The callback or the cancel flag stopped it.
-    Aborted,
-}
-
-/// Counters for one generation.
-#[derive(Debug, Clone)]
-pub struct NldGenerationStats {
-    pub prompt_tokens: usize,
-    pub prompt_time_s: f64,
-    pub prompt_tps: f64,
-    pub generated_tokens: usize,
-    pub generation_time_s: f64,
-    pub generation_tps: f64,
-    /// Bidirectional denoising forwards over all blocks.
-    pub denoising_steps: usize,
-    /// Blocks started.
-    pub blocks: usize,
-    pub finish_reason: NldFinishReason,
-}
-
-/// One forward of the block loop, for tracing against the reference.
-#[derive(Debug, Clone, PartialEq)]
-pub enum NldStepTrace {
-    /// The canvas fed to denoising step `step` of block `block`.
-    Denoise {
-        block: usize,
-        step: usize,
-        canvas: Vec<i32>,
-    },
-    /// What that step scored: the masked block positions, the token chosen
-    /// for each, and its confidence (absent on a step that reveals every
-    /// position without comparing).
-    Scored {
-        block: usize,
-        step: usize,
-        positions: Vec<i32>,
-        tokens: Vec<i32>,
-        confidence: Option<Vec<f32>>,
-    },
-    /// The finished canvas of block `block`, committed to the caches.
-    Commit { block: usize, canvas: Vec<i32> },
-}
+use super::forward::NldAttention;
+use super::options::{
+    DEFAULT_BOUND_SCALING_FACTOR, NldFinishReason, NldGenerateOptions, NldGenerationStats,
+    NldStepTrace,
+};
+use super::sampler::{NldSampler, RevealRule};
+use super::sampling::{to_vec_f32, to_vec_i32};
+use super::{FAST_PREFILL_CHUNK, NemotronLabsDiffusionModel, PREFILL_CHUNK};
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -201,159 +86,235 @@ pub fn denoise_step_count(steps: usize, len: usize) -> usize {
     if len <= 1 { 0 } else { steps.clamp(1, len) }
 }
 
-/// Which masked positions one denoising step reveals.
-///
-/// `keep[i]` says masked position `i` cleared the threshold and `conf[i]` is
-/// its confidence. On the forced last step, or when one position is left,
-/// every position is revealed. Otherwise the kept ones plus the most
-/// confident one (the first on a tie, like a stable descending sort).
-pub fn select_transfer(keep: &[bool], conf: &[f32], force: bool) -> Vec<bool> {
-    debug_assert_eq!(keep.len(), conf.len());
-    if force || keep.len() <= 1 {
-        return vec![true; keep.len()];
-    }
-    let mut out = keep.to_vec();
-    let mut best = 0;
-    for (i, &c) in conf.iter().enumerate() {
-        if c > conf[best] {
-            best = i;
-        }
-    }
-    out[best] = true;
-    out
-}
-
 /// Index of the first EOS in `tokens`.
 pub fn first_eos(tokens: &[i32], eos: &[i32]) -> Option<usize> {
     tokens.iter().position(|t| eos.contains(t))
 }
 
-/// The most negative finite value of `dt` (`mx.finfo(dt).min`).
-fn dtype_min(dt: i32) -> f32 {
-    if dt == dtype::BFLOAT16 {
-        -3.389_531_4e38
-    } else if dt == dtype::FLOAT16 {
-        -65504.0
-    } else {
-        f32::MIN
-    }
+/// The settings one block-diffusion generation runs with, after the request
+/// options fell back to the checkpoint's defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NldDiffusionSettings {
+    /// Denoising steps per block, at least one.
+    pub steps: usize,
+    /// The reveal rule and its parameters.
+    pub rule: RevealRule,
+    /// The attention every forward of the generation uses.
+    pub attention: NldAttention,
+    /// Weight of the causal hidden states mixed into each step.
+    pub ar_weight: f32,
 }
 
-fn to_vec_i32(array: &MlxArray) -> Vec<i32> {
-    let a = mlxcel_core::astype(array, dtype::INT32);
-    mlxcel_core::eval(&a);
-    mlxcel_core::array_to_raw_bytes(&a)
-        .chunks_exact(4)
-        .map(|b| i32::from_ne_bytes(b.try_into().expect("4-byte i32")))
-        .collect()
+/// What one denoising step produced for the masked positions it scored.
+pub(crate) struct NldStepOutcome {
+    /// The token chosen for each masked position.
+    pub tokens: Vec<i32>,
+    /// Its confidence; absent on a step that reveals without comparing.
+    pub confidence: Option<Vec<f32>>,
+    /// Whether the step reveals it.
+    pub reveal: Vec<bool>,
 }
 
-fn to_vec_f32(array: &MlxArray) -> Vec<f32> {
-    let a = mlxcel_core::astype(array, dtype::FLOAT32);
-    mlxcel_core::eval(&a);
-    mlxcel_core::array_to_raw_bytes(&a)
-        .chunks_exact(4)
-        .map(|b| f32::from_ne_bytes(b.try_into().expect("4-byte f32")))
-        .collect()
-}
-
-/// Apply temperature, top-k and top-p to `logits` `[..., vocab]` in their own
-/// dtype, as mlx-vlm `_sample_with_temperature_topk_topp` does before
-/// sampling: top-k keeps logits at or above the k-th largest, top-p keeps the
-/// smallest descending prefix whose f32 probability mass reaches `p`, and
-/// every dropped logit becomes the dtype's most negative finite value.
-pub(crate) fn process_logits(
-    logits: &MlxArray,
-    temperature: f32,
-    top_k: i32,
-    top_p: f32,
-) -> UniquePtr<MlxArray> {
-    let dt = mlxcel_core::array_dtype(logits);
-    let neg = mlxcel_core::full_f32(&[], dtype_min(dt), dt);
-    let mut out = if (temperature - 1.0).abs() > f32::EPSILON {
-        let t = mlxcel_core::full_f32(&[], temperature, dt);
-        mlxcel_core::divide(logits, &t)
-    } else {
-        mlxcel_core::copy(logits)
-    };
-    let vocab = *mlxcel_core::array_shape(&out)
-        .last()
-        .expect("logits rank >= 1");
-    if top_k > 0 && top_k < vocab {
-        let top = mlxcel_core::topk(&out, top_k, -1);
-        let kth = mlxcel_core::min_axis(&top, -1, true);
-        let drop = mlxcel_core::less(&out, &kth);
-        out = mlxcel_core::where_cond(&drop, &neg, &out);
+/// Tokens per prefill forward for `attention`.
+pub(super) fn prefill_chunk_len(attention: NldAttention) -> usize {
+    match attention {
+        NldAttention::Eager => PREFILL_CHUNK,
+        NldAttention::Fast => FAST_PREFILL_CHUNK,
     }
-    if top_p < 1.0 {
-        let order = mlxcel_core::argsort(&mlxcel_core::negative(&out), -1);
-        let sorted = mlxcel_core::take_along_axis(&out, &order, -1);
-        let probs = mlxcel_core::softmax_precise(&mlxcel_core::astype(&sorted, dtype::FLOAT32), -1);
-        let cumulative = mlxcel_core::cumsum(&probs, -1, false, true);
-        let p = mlxcel_core::full_f32(&[], top_p, dtype::FLOAT32);
-        let over = mlxcel_core::greater(&cumulative, &p);
-        // Shift right by one so the token that crosses `p` is kept.
-        let shape = mlxcel_core::array_shape(&over);
-        let rank = shape.len();
-        let mut head_stop = shape.clone();
-        head_stop[rank - 1] = vocab - 1;
-        let starts = vec![0; rank];
-        let head = mlxcel_core::slice(&over, &starts, &head_stop);
-        let mut first_shape = shape.clone();
-        first_shape[rank - 1] = 1;
-        let first = mlxcel_core::astype(
-            &mlxcel_core::zeros(&first_shape, dtype::INT32),
-            mlxcel_core::array_dtype(&over),
-        );
-        let sorted_drop = mlxcel_core::concatenate(&first, &head, -1);
-        let inverse = mlxcel_core::argsort(&order, -1);
-        let drop = mlxcel_core::take_along_axis(&sorted_drop, &inverse, -1);
-        out = mlxcel_core::where_cond(&drop, &neg, &out);
-    }
-    out
 }
 
 impl NemotronLabsDiffusionModel {
-    /// Tokens for `logits` `[1, R, vocab]`: argmax when greedy, otherwise a
-    /// categorical draw from the processed logits. With `want_conf`, also
-    /// the chosen token's probability under the (processed) logits, in the
-    /// logits' dtype.
-    pub(super) fn choose(
+    /// Resolve `options` against the checkpoint defaults and validate them.
+    pub fn resolve_diffusion_settings(
         &self,
-        logits: &MlxArray,
         options: &NldGenerateOptions,
-        want_conf: bool,
-    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
-        let processed = if options.temperature > 0.0 {
-            process_logits(logits, options.temperature, options.top_k, options.top_p)
-        } else {
-            mlxcel_core::copy(logits)
-        };
-        let tokens = if options.temperature > 0.0 {
-            mlxcel_core::random_categorical(&mlxcel_core::astype(&processed, dtype::FLOAT32), -1)
-        } else {
-            mlxcel_core::argmax(&processed, -1, false)
-        };
-        let tokens = mlxcel_core::astype(&tokens, dtype::INT32);
-        if !want_conf {
-            return (tokens, None);
+    ) -> Result<NldDiffusionSettings, String> {
+        if options.block_length == 0 {
+            return Err("Nemotron-Labs-Diffusion: block length must be a positive integer".into());
         }
-        let chosen = mlxcel_core::squeeze_axis(
-            &mlxcel_core::take_along_axis(&processed, &mlxcel_core::expand_dims(&tokens, -1), -1),
-            -1,
-        );
-        let lse = mlxcel_core::logsumexp_axis(&processed, -1, false);
-        let conf = mlxcel_core::exp(&mlxcel_core::subtract(&chosen, &lse));
-        (tokens, Some(conf))
+        let unit = |name: &str, value: f32| {
+            if (0.0..=1.0).contains(&value) {
+                Ok(value)
+            } else {
+                Err(format!(
+                    "Nemotron-Labs-Diffusion: {name} {value} is outside [0, 1]"
+                ))
+            }
+        };
+        let threshold = unit(
+            "diffusion threshold",
+            options.threshold.unwrap_or(self.default_threshold),
+        )?;
+        if !(0.0..=1.0).contains(&options.ar_weight) {
+            return Err(format!(
+                "Nemotron-Labs-Diffusion: ar_weight must be between 0.0 and 1.0 (got {})",
+                options.ar_weight
+            ));
+        }
+        let sampler = match options.sampler {
+            Some(sampler) => sampler,
+            None => NldSampler::parse(&self.default_sampler)
+                .and_then(|parsed| {
+                    parsed.ok_or_else(|| "\"default\" does not name a sampler".to_string())
+                })
+                .map_err(|e| {
+                    format!(
+                        "Nemotron-Labs-Diffusion: invalid default_diffusion_sampler in config.json: {e}"
+                    )
+                })?,
+        };
+        let min_threshold = unit(
+            "diffusion min threshold",
+            options.min_threshold.unwrap_or(self.default_min_threshold),
+        )?;
+        let scaling_factor = options.sampling_scaling_factor.unwrap_or(match sampler {
+            NldSampler::ConfidenceThresholdBound => self
+                .default_scaling_factor
+                .unwrap_or(DEFAULT_BOUND_SCALING_FACTOR),
+            _ => 1.0,
+        });
+        if !scaling_factor.is_finite() {
+            return Err(format!(
+                "Nemotron-Labs-Diffusion: diffusion scaling factor {scaling_factor} is not finite"
+            ));
+        }
+        Ok(NldDiffusionSettings {
+            steps: options.steps.unwrap_or(self.default_steps).max(1),
+            rule: RevealRule {
+                sampler,
+                threshold,
+                min_threshold,
+                scaling_factor,
+                num_to_transfer: options.num_to_transfer,
+                max_transfer_per_step: options
+                    .max_transfer_per_step
+                    .map(|cap| cap.clamp(1, options.block_length)),
+            },
+            attention: sampler.attention(),
+            ar_weight: options.ar_weight,
+        })
     }
 
-    /// The token the autoregressive head picks after `hidden` `[1, L, H]`.
-    fn next_token(&self, hidden: &MlxArray, options: &NldGenerateOptions) -> i32 {
-        let shape = mlxcel_core::array_shape(hidden);
-        let last = mlxcel_core::slice(hidden, &[0, shape[1] - 1, 0], &[1, shape[1], shape[2]]);
-        let logits = self.project(&last);
-        let (token, _) = self.choose(&logits, options, false);
-        to_vec_i32(&token)[0]
+    /// Final-normed hidden states one denoising step scores for the block
+    /// `ids` `[1, L]`: the bidirectional states, mixed with the shifted
+    /// causal ones when `ar_weight > 0`.
+    pub(crate) fn denoise_hidden(
+        &self,
+        ids: &MlxArray,
+        caches: &[KVCache],
+        attention: NldAttention,
+        ar_weight: f32,
+    ) -> UniquePtr<MlxArray> {
+        let hidden = self.hidden_readonly(ids, caches, attention);
+        if ar_weight <= 0.0 {
+            return hidden;
+        }
+        let causal = self.hidden_readonly_causal(ids, caches, attention);
+        let shape = mlxcel_core::array_shape(&hidden);
+        let (len, width) = (shape[1], shape[2]);
+        let first = mlxcel_core::slice(&hidden, &[0, 0, 0], &[1, 1, width]);
+        let rest = mlxcel_core::slice(&causal, &[0, 0, 0], &[1, len - 1, width]);
+        let shifted = mlxcel_core::concatenate(&first, &rest, 1);
+        // `(1.0 - w) * h + w * shifted` with the scalars in the activation
+        // dtype, as Python's weak floats are.
+        let dt = mlxcel_core::array_dtype(&hidden);
+        let keep = mlxcel_core::full_f32(&[], (1.0 - f64::from(ar_weight)) as f32, dt);
+        let mix = mlxcel_core::full_f32(&[], ar_weight, dt);
+        let mixed = mlxcel_core::add(
+            &mlxcel_core::multiply(&keep, &hidden),
+            &mlxcel_core::multiply(&mix, &shifted),
+        );
+        mlxcel_core::astype(&mixed, dt)
+    }
+
+    /// One denoising step over `block` against the frozen `caches`: score
+    /// the `masked` positions and decide which to reveal. `force` is the
+    /// block's last step, which reveals everything.
+    pub(crate) fn denoise_step(
+        &self,
+        block: &[i32],
+        masked: &[i32],
+        caches: &[KVCache],
+        settings: &NldDiffusionSettings,
+        options: &NldGenerateOptions,
+        force: bool,
+    ) -> NldStepOutcome {
+        let ids = mlxcel_core::from_slice_i32(block, &[1, block.len() as i32]);
+        let hidden = self.denoise_hidden(&ids, caches, settings.attention, settings.ar_weight);
+        let index = mlxcel_core::from_slice_i32(masked, &[masked.len() as i32]);
+        let rows = mlxcel_core::take(&hidden, &index, 1);
+        let logits = self.project(&rows);
+        let need_conf = !force && masked.len() > 1;
+        let (tokens, conf) = self.choose(&logits, options, need_conf);
+        let tokens = to_vec_i32(&tokens);
+        match conf {
+            Some(conf) => {
+                let conf = mlxcel_core::reshape(&conf, &[masked.len() as i32]);
+                let host = to_vec_f32(&conf);
+                let reveal = settings.rule.select(&conf, &host, false);
+                NldStepOutcome {
+                    tokens,
+                    confidence: Some(host),
+                    reveal,
+                }
+            }
+            None => NldStepOutcome {
+                tokens,
+                confidence: None,
+                reveal: vec![true; masked.len()],
+            },
+        }
+    }
+
+    /// Causal prefill of `prompt_tokens` into `caches`, returning the last
+    /// forward's hidden states. `Eager` prefills in [`PREFILL_CHUNK`] chunks
+    /// to bound its f32 score tensor; `Fast` in [`FAST_PREFILL_CHUNK`] chunks
+    /// to bound the MLP activations, which keeps a prompt that short in one
+    /// pass, as the reference runs it.
+    pub(super) fn prefill(
+        &self,
+        prompt_tokens: &[i32],
+        caches: &mut [KVCache],
+        attention: NldAttention,
+    ) -> UniquePtr<MlxArray> {
+        let mut last_hidden = None;
+        for chunk in prompt_tokens.chunks(prefill_chunk_len(attention)) {
+            let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
+            let hidden = self.hidden_append(&ids, caches, attention);
+            for cache in caches.iter() {
+                cache.eval_state();
+            }
+            last_hidden = Some(hidden);
+        }
+        last_hidden.expect("non-empty prompt")
+    }
+
+    /// The checks every model-owned decode loop runs on its prompt.
+    pub(super) fn validate_prompt(&self, prompt_tokens: &[i32]) -> Result<(), String> {
+        if prompt_tokens.is_empty() {
+            return Err("Nemotron-Labs-Diffusion: the prompt must hold at least one token".into());
+        }
+        if let Some(&bad) = prompt_tokens
+            .iter()
+            .find(|&&t| t < 0 || t >= self.vocab_size)
+        {
+            return Err(format!(
+                "Nemotron-Labs-Diffusion: prompt token {bad} is out of range for vocab_size {}",
+                self.vocab_size
+            ));
+        }
+        Ok(())
+    }
+
+    /// The checkpoint EOS set unioned with the request's extra stop ids.
+    pub(super) fn stop_ids(&self, options: &NldGenerateOptions) -> Vec<i32> {
+        let mut eos = self.eos_token_ids.clone();
+        for &id in &options.extra_eos_token_ids {
+            if !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
+        eos
     }
 
     /// Stream one block-diffusion generation. `on_token` gets each committed
@@ -381,37 +342,10 @@ impl NemotronLabsDiffusionModel {
         F: FnMut(i32) -> bool,
         T: FnMut(&NldStepTrace),
     {
-        if prompt_tokens.is_empty() {
-            return Err("Nemotron-Labs-Diffusion: the prompt must hold at least one token".into());
-        }
-        if options.block_length == 0 {
-            return Err("Nemotron-Labs-Diffusion: block length must be a positive integer".into());
-        }
-        let threshold = options
-            .threshold
-            .or(self.default_threshold)
-            .unwrap_or(DEFAULT_THRESHOLD);
-        if !(0.0..=1.0).contains(&threshold) {
-            return Err(format!(
-                "Nemotron-Labs-Diffusion: diffusion threshold {threshold} is outside [0, 1]"
-            ));
-        }
-        if let Some(&bad) = prompt_tokens
-            .iter()
-            .find(|&&t| t < 0 || t >= self.vocab_size)
-        {
-            return Err(format!(
-                "Nemotron-Labs-Diffusion: prompt token {bad} is out of range for vocab_size {}",
-                self.vocab_size
-            ));
-        }
-        let steps = options.steps.unwrap_or(self.default_steps).max(1);
-        let mut eos = self.eos_token_ids.clone();
-        for &id in &options.extra_eos_token_ids {
-            if !eos.contains(&id) {
-                eos.push(id);
-            }
-        }
+        self.validate_prompt(prompt_tokens)?;
+        let settings = self.resolve_diffusion_settings(options)?;
+        let attention = settings.attention;
+        let eos = self.stop_ids(options);
         let cancelled = || {
             options
                 .cancel
@@ -420,34 +354,16 @@ impl NemotronLabsDiffusionModel {
         };
 
         let prompt_len = prompt_tokens.len();
-        let mut stats = NldGenerationStats {
-            prompt_tokens: prompt_len,
-            prompt_time_s: 0.0,
-            prompt_tps: 0.0,
-            generated_tokens: 0,
-            generation_time_s: 0.0,
-            generation_tps: 0.0,
-            denoising_steps: 0,
-            blocks: 0,
-            finish_reason: NldFinishReason::Length,
-        };
+        let mut stats = NldGenerationStats::new(prompt_len);
         if options.max_new_tokens == 0 {
             return Ok(stats);
         }
 
-        // 1. Prefill, chunked to bound the eager f32 score tensor.
+        // 1. Prefill.
         let prefill_start = Instant::now();
         let mut caches = self.make_diffusion_caches();
-        let mut last_hidden = None;
-        for chunk in prompt_tokens.chunks(PREFILL_CHUNK) {
-            let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
-            let hidden = self.hidden_append(&ids, &mut caches);
-            for cache in &caches {
-                cache.eval_state();
-            }
-            last_hidden = Some(hidden);
-        }
-        let mut next = self.next_token(last_hidden.as_ref().expect("non-empty prompt"), options);
+        let last_hidden = self.prefill(prompt_tokens, &mut caches, attention);
+        let mut next = self.next_token(&last_hidden, options);
         drop(last_hidden);
         mlxcel_core::clear_memory_cache();
         stats.prompt_time_s = prefill_start.elapsed().as_secs_f64().max(1e-9);
@@ -464,7 +380,7 @@ impl NemotronLabsDiffusionModel {
             let block_steps = if eos.contains(&next) {
                 0
             } else {
-                denoise_step_count(steps, len)
+                denoise_step_count(settings.steps, len)
             };
 
             // 2. Denoise. Like the reference, the step scores the first
@@ -494,43 +410,29 @@ impl NemotronLabsDiffusionModel {
                     step,
                     canvas: block.clone(),
                 });
-                let ids = mlxcel_core::from_slice_i32(&block, &[1, len as i32]);
-                let hidden = self.hidden_readonly(&ids, &caches);
-                let index = mlxcel_core::from_slice_i32(&masked, &[masked.len() as i32]);
-                let rows = mlxcel_core::take(&hidden, &index, 1);
-                let logits = self.project(&rows);
-                let need_conf = !force && masked.len() > 1;
-                let (tokens, conf) = self.choose(&logits, options, need_conf);
+                let outcome =
+                    self.denoise_step(&block, &masked, &caches, &settings, options, force);
                 stats.denoising_steps += 1;
-                let tokens = to_vec_i32(&tokens);
-                let (transfer, confidence) = match conf {
-                    Some(conf) => {
-                        let cut =
-                            mlxcel_core::full_f32(&[], threshold, mlxcel_core::array_dtype(&conf));
-                        let keep = to_vec_i32(&mlxcel_core::greater_equal(&conf, &cut));
-                        let keep: Vec<bool> = keep.iter().map(|&k| k != 0).collect();
-                        let conf = to_vec_f32(&conf);
-                        (select_transfer(&keep, &conf, false), Some(conf))
-                    }
-                    None => (vec![true; masked.len()], None),
-                };
+                if settings.ar_weight > 0.0 {
+                    stats.mixed_ar_forwards += 1;
+                }
                 on_step(&NldStepTrace::Scored {
                     block: block_idx,
                     step,
                     positions: masked.clone(),
-                    tokens: tokens.clone(),
-                    confidence,
+                    tokens: outcome.tokens.clone(),
+                    confidence: outcome.confidence,
                 });
-                for (i, &reveal) in transfer.iter().enumerate() {
+                for (i, &reveal) in outcome.reveal.iter().enumerate() {
                     if reveal {
-                        block[masked[i] as usize] = tokens[i];
+                        block[masked[i] as usize] = outcome.tokens[i];
                     }
                 }
                 mlxcel_core::clear_memory_cache();
                 if force {
                     break;
                 }
-                masked_count -= transfer.iter().filter(|&&r| r).count();
+                masked_count -= outcome.reveal.iter().filter(|&&r| r).count();
             }
 
             // 3. Emit up to the first EOS.
@@ -557,7 +459,7 @@ impl NemotronLabsDiffusionModel {
                 canvas: block.clone(),
             });
             let ids = mlxcel_core::from_slice_i32(&block, &[1, len as i32]);
-            let hidden = self.hidden_append(&ids, &mut caches);
+            let hidden = self.hidden_append(&ids, &mut caches, attention);
             for cache in &caches {
                 cache.eval_state();
             }

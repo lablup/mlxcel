@@ -1023,7 +1023,8 @@ fn fused_qk_norm_enabled_from(value: Option<&str>) -> bool {
 /// backend whose `quantized_matmul` runs the same GEMM for this shape
 /// ([`ffi::quantized_matmul_matches_dense_gemm`]). The dense path is an
 /// optimization, so wherever it runs it must return the bytes
-/// `quantized_matmul` would have.
+/// `quantized_matmul` would have, except on NAX GPUs (below), where no shape
+/// does and the hardware default decides by speed.
 ///
 /// With matching dtypes the dequantized weight equals what `quantized_matmul`
 /// reconstructs in registers, so on Metal the two differ only if they tile the
@@ -1033,6 +1034,16 @@ fn fused_qk_norm_enabled_from(value: Option<&str>) -> bool {
 /// example M 1024 with N 512 or narrower), where `qmm_splitk` targets about 512
 /// threadgroups. Those narrow projections stay on `quantized_matmul`. On Metal
 /// and CUDA the backend check always passes, so the tile count is the rule.
+///
+/// The sweep predates GPUs with Neural Accelerators (Apple M5 and later). On
+/// those MLX sends the dense GEMM to its NAX steel kernels, and the bytes stop
+/// matching `quantized_matmul`: the nightly on Apple M6 (run 47637371606) and
+/// the same failure on `lablup-macmini14` show f16 at 1024 x 1024 x 2048
+/// differing. There speed decides instead of byte identity: the hardware
+/// default ([`crate::hardware::prefill_dense_gemm_min_rows_default`]) keeps
+/// NAX GPUs on `quantized_matmul` because the dense path measured slower on
+/// M5 Max, and an explicit `MLXCEL_PREFILL_DEQUANT_MIN_M` still turns the
+/// dense path on where a measurement shows it faster (#3797).
 ///
 /// On ROCm the tile count says nothing: which kernel `quantized_matmul` runs
 /// depends on dtype, rows and device, and only one of its routes matches the
@@ -7404,6 +7415,14 @@ mod tests {
                 continue;
             }
             assert!(eligible, "dtype {dt}");
+            // NAX GPUs run the dense GEMM on kernels whose bytes differ from
+            // qmm's; there the path is a speed choice, kept off by default.
+            if crate::hardware::mlx_nax_available() {
+                eprintln!(
+                    "skipping dtype {dt} byte check: the NAX dense GEMM does not return qmm's bytes (lablup/mlxcel#3797)"
+                );
+                continue;
+            }
             for b in [None, Some(&bias)] {
                 let bias_ptr = b
                     .map(|b| b.as_ref().unwrap() as *const MlxArray)
@@ -7424,8 +7443,10 @@ mod tests {
                 assert_eq!(
                     raw_bytes(&got),
                     raw_bytes(&want),
-                    "dtype {dt} bias {}: dense GEMM must match qmm bytes",
-                    b.is_some()
+                    "dtype {dt} bias {}: dense GEMM must match qmm bytes ({:?}, Metal NAX {})",
+                    b.is_some(),
+                    crate::hardware::get_hardware().silicon_gen,
+                    ffi::metal_nax_available()
                 );
             }
         }
