@@ -519,3 +519,15 @@ s57-09,2026-12-06,57-tc-ring-512,trace,ring 512 at default floor (gather at glob
 s57-10,2026-12-06,57-tc-ring-512,serving,ring 512 (default) 4 runs,test-fast,on,512x128 c=8,throughput,646.1,tok/s,mean of 663.0/660.8/653.5/607.0; TPOT 10.10; c=1 TPOT 7.46 TTFT 55.5
 s57-11,2026-12-06,57-tc-ring-512,serving,ring 512 outlier run,test-fast,on,512x128 c=8,throughput,414.8,tok/s,TPOT 15.90; excluded from mean
 s57-12,2026-12-06,57-tc-ring-512,serving,CUDA-core 512 (RING512=0) 5 runs,test-fast,on,512x128 c=8,throughput,638.6,tok/s,mean of 655.0/614.5/652.0/619.7/652.0; TPOT 10.23; c=1 TPOT 7.58 TTFT 56.2
+s58-01,2026-12-06,58-cudnn-wide-prefill,server,fallback (before) sampling c=8,test-fast,on,c=8 sampled nsys,prefill interval,41.6,ms,kernels 31.4 ms; decode step 8.02 ms (greedy 7.81)
+s58-02,2026-12-06,58-cudnn-wide-prefill,server,W4A4 prefill on,test-fast,on,c=8 sampled nsys,prefill interval,41.2,ms,no effect
+s58-03,2026-12-06,58-cudnn-wide-prefill,server,cuDNN at 256 only,test-fast,on,c=8 sampled nsys,prefill interval,35.1,ms,kernels 23.2 ms
+s58-04,2026-12-06,58-cudnn-wide-prefill,server,cuDNN at 256 and 512,test-fast,on,c=8 sampled nsys,prefill interval,34.8,ms,kernels 21.4 ms; host gaps ~13 ms
+s58-05,2026-12-06,58-cudnn-wide-prefill,trace,fallback prefill vs decode ref lw1 W16,test-fast,off,full-forward 256x2,top-1 disagreement,23.05,%,decided 47/372; ppl +50.8%
+s58-06,2026-12-06,58-cudnn-wide-prefill,trace,cuDNN 256 fallback 512 vs lw1,test-fast,off,full-forward 256x2,top-1 disagreement,3.71,%,decided 0/372; ppl +2.8%
+s58-07,2026-12-06,58-cudnn-wide-prefill,trace,cuDNN 256+512 vs lw1,test-fast,off,full-forward 256x2,top-1 disagreement,5.47,%,decided 5/372; ppl -10.2%
+s58-08,2026-12-06,58-cudnn-wide-prefill,trace,negative control scale halved vs fallback,test-fast,off,full-forward 512x2,top-1 disagreement,67.68,%,decided 504/810
+s58-09,2026-12-06,58-cudnn-wide-prefill,test,kernel probe unit scale fallback,test-fast,n/a,L256 d256/d512,RMS,1.5e-2,,d512 2.3e-2; cuDNN 1.3e-3 / 1.2e-3
+s58-10,2026-12-06,58-cudnn-wide-prefill,serving,cuDNN (default) 3 runs,test-fast,on,512x128 c=8,throughput,739.4,tok/s,TPOT 9.39 TTFT 187.7; c=1 TPOT 7.35 TTFT 50.2
+s58-11,2026-12-06,58-cudnn-wide-prefill,serving,cuDNN outlier run,test-fast,on,512x128 c=8,throughput,589.0,tok/s,TPOT 11.39 TTFT 231.6; excluded
+s58-12,2026-12-06,58-cudnn-wide-prefill,serving,fallback (WIDE=0) 4 runs,test-fast,on,512x128 c=8,throughput,659.9,tok/s,TPOT 9.97 TTFT 278.6; c=1 TPOT 7.47 TTFT 56.6

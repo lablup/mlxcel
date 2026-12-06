@@ -886,8 +886,20 @@ bool supports_sdpa_cudnn(
   }
 
   // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  // mlxcel: on compute capability 10.x cuDNN also runs multi-query (prefill)
+  // attention at head dim 256 and 512, Gemma 4's sliding and global layers.
+  // The ops fallback those calls took otherwise rounds the scores to bf16
+  // before the softmax: at Gemma 4's unit scale (q/k norms, scores in the
+  // tens) that put prefill attention 10 to 17 times further from an f32
+  // reference than cuDNN, and moved 12.6% of decided next-token predictions
+  // in a teacher-forced trace (Report Step 58). A single query keeps its
+  // routing. `MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM=0` restores the 128 limit.
+  static const bool wide_ok =
+      config::get("MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM", 1) != 0 &&
+      cu::device(s.device).compute_capability_major() == 10;
+  const int max_d = (wide_ok && q.shape(2) > 1) ? 512 : 128;
+  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > max_d) || (v.shape(-1) % 8 != 0) ||
+      (v.shape(-1) > max_d)) {
     return false;
   }
 

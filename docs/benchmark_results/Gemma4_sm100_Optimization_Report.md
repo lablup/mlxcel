@@ -1179,6 +1179,36 @@ The two arms differ at 4.5% of positions against each other, the spread summatio
 
 The 2% shorter step shows as 1.3% in TPOT, inside the run-to-run range. Against SGLang (c=1 TPOT 6.90 ms, c=8 884 tok/s at TPOT 7.58 ms) attention is no longer the gap at either layer type: what remains is outside it (sandwich norms, the q/k norm and RoPE prologue, the step-boundary gap).
 
+## Step 58: prefill attention at head dim 256 and 512 on cuDNN (fixes a precision loss)
+
+With attention at parity in decode, the serving gap moved to prefill. A c=8 nsys run with the benchmark's sampling (temperature 1, top-k 64, top-p 0.95) shows the decode step at 8.02 ms (7.81 greedy; the top-k sampler adds about 0.25 ms) and, at the start of each wave of eight requests, nine intervals of about 41 ms: the eight prompts prefill one at a time (Gemma 4 does not implement `supports_batched_prefill`), and a request whose first token came early waits for the other seven before its decode starts. That wait is in its TPOT. On the same benchmark SGLang's TTFT at c=8 is 168 to 194 ms against our 275 to 297.
+
+Inside one 420-token prefill (41.6 ms between sampler launches, 31.4 ms of kernels): the W4A4 MLP 5.2 ms, the bf16 attention projections about 5 ms, and attention unfused, about 270 us per layer: a batched QK^T, the causal mask built with `where`, a softmax, a chain of seven elementwise kernels and the PV product. MLX's CUDA SDPA hands a multi-query call to cuDNN only up to head dim 128 (`supports_sdpa_cudnn` in the overlay), so every Gemma 4 layer (256 sliding, 512 global) took MLX's ops fallback. `MLXCEL_NVFP4_W4A4_PREFILL=1` did not move the prefill (41.2 ms): the projections it targets are not where the time is.
+
+cuDNN 9.26 on the B200 runs both widths. Allowing it at 256 alone took the prefill to 35.1 ms. The teacher-forced trace (full-forward prefill, W16 MLP) then disagreed with the base on 9.5% of decided positions at a perplexity 35% lower, too large for a kernel swap, so both arms were traced against the decode-path reference (`lw1`, one row, 256-token chunks):
+
+| Prefill arm against the decode-path reference | top-1 disagreement | decided (gap >= 1) | perplexity |
+|---|---|---|---|
+| Ops fallback at 256 and 512 (before) | 23.0% | 47 / 372 | +50.8% |
+| cuDNN at 256, fallback at 512 | 3.7% | 0 / 372 | +2.8% |
+| cuDNN at 256 and 512 (this step) | 5.5% | 5 / 372 | -10.2% |
+
+The trace sees an attention change of this kind: halving the scale on the cuDNN path (negative control, 512-token chunks against the fallback arm) moved 504 of 810 decided positions. The fallback was the arm that was off. It rounds the scores to bf16 before the softmax, and Gemma 4 attends at unit scale (q and k are RMS-normed, `scale = 1`), so its scores run in the tens, where bf16 keeps two or three significant digits. A kernel probe at unit scale measured the fallback at 1.5e-2 (256) and 2.3e-2 (512) RMS against an f32 score-matrix reference, and cuDNN at 1.3e-3 and 1.2e-3; at scale 1/sqrt(d) the two are within 2x of each other, which is why nothing caught it. Decode never took the fallback (the paged and dense decode kernels keep f32 scores), so prompts were processed less accurately than generated tokens: the KV cache a prompt leaves and the first token were affected, not later tokens' attention arithmetic.
+
+On compute capability 10.x a multi-query call now goes to cuDNN up to head dim 512 (`MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM=0` restores 128). A single query keeps its routing. Other devices keep the 128 limit because only the B200 was checked; Hopper and GB10 (sm_121) run the same fallback, so the precision loss stands there (follow-up issue). `wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale` (`sdpa_plan_bucket_tests.rs`) bounds both widths at 2.5e-3 RMS on 10.x: 1.0e-3 and 9.9e-4 with the change, 3.8e-3 and 7.1e-3 without.
+
+The same 420-token prefill: 41.6 to 34.8 ms, kernels 31.4 to 21.4 ms (cuDNN about 17 us per layer). The rest of the interval, about 13 ms, is host time, mostly four gaps (4.8, 1.7, 1.0 and 0.4 ms) before the first kernels of the forward: building and dispatching the 60-layer prefill graph, paid once per request. Batching the eight prefills into one forward (`supports_batched_prefill` for Gemma 4) would pay it once per wave, and is the next step.
+
+`serving_compare` 512x128 with Gemma sampling, interleaved pairs (c=1 from the first pair):
+
+| Arm | c=1 TPOT | c=1 TTFT | c=8 tok/s | c=8 TPOT | c=8 TTFT |
+|---|---|---|---|---|---|
+| Fallback (`MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM=0`), 4 runs | 7.47 ms | 56.6 ms | 659.9 (658.5 to 663.0) | 9.97 ms | 278.6 ms |
+| cuDNN (default), 3 runs | 7.35 ms | 50.2 ms | 739.4 (738.4 to 740.1) | 9.39 ms | 187.7 ms |
+| SGLang (Step 51 bench) | 6.90 ms | 67.7 ms | 884 to 911 | 7.52 to 7.58 ms | 168 to 194 ms |
+
+The fourth cuDNN run gave 589.0 tok/s at TPOT 11.39 ms and TTFT 231.6 ms, the third run of this kind (Steps 53 and 57); it is in the CSV and not in the mean. c=8 TTFT is now inside SGLang's range. The c=8 TPOT gap (9.39 against 7.55 ms) is the 8.0 ms decode step against SGLang's, plus the serial prefill wait.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

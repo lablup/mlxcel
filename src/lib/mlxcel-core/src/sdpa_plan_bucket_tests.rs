@@ -186,3 +186,48 @@ fn sdpa_plan_bucket_last_verify_row_is_unaffected_by_the_padded_tail() {
         );
     }
 }
+
+/// Multi-query attention at Gemma 4's head dims and unit scale (q/k norms put
+/// the scores in the tens) must stay at cuDNN's accuracy on compute capability
+/// 10.x (Report Step 58). The ops fallback these calls took before rounds the
+/// scores to bf16 before the softmax: on these inputs it measured 3.8e-3 (head
+/// dim 256) and 7.1e-3 (512) RMS against the f32 reference, cuDNN 1.0e-3 and
+/// 9.9e-4. Other devices keep the fallback, so the bound applies to 10.x only.
+#[test]
+fn wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale() {
+    if !default_device_is_gpu() {
+        return;
+    }
+    if crate::cuda_arch::cuda_compute_capability().map(|(major, _)| major) != Some(10) {
+        return;
+    }
+    let l = 256;
+    for (heads, d) in [(4, 256), (2, 512)] {
+        let q = astype(
+            &multiply(
+                &test_tensor(&[1, heads, l, d]),
+                &from_slice_f32(&[2.0], &[1]),
+            ),
+            crate::dtype::BFLOAT16,
+        );
+        let k = astype(
+            &multiply(
+                &test_tensor(&[1, heads, l, d]),
+                &from_slice_f32(&[1.7], &[1]),
+            ),
+            crate::dtype::BFLOAT16,
+        );
+        let v = bf16_tensor(&[1, heads, l, d]);
+        let out = crate::causal_attention(&q, &k, &v, 1.0, 0.0, 0);
+        let mask = astype(
+            &crate::utils::create_causal_mask(l, 0),
+            crate::dtype::FLOAT32,
+        );
+        let reference = reference_attention(&q, &k, &v, 1.0, &mask);
+        let diff = subtract(&astype(&out, crate::dtype::FLOAT32), &reference);
+        let rms = scalar_f32(&sqrt(&mean_all(&multiply(&diff, &diff))));
+        eprintln!("head dim {d}: RMS against the f32 reference {rms:.3e}");
+        assert!(!has_nan(&out), "head dim {d}: NaN");
+        assert!(rms < 2.5e-3, "head dim {d}: RMS {rms}");
+    }
+}
