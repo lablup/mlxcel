@@ -90,6 +90,18 @@ fn qwen4_is_detected_from_model_type_with_tiktoken_model() {
 }
 
 #[test]
+fn a_qwen4_load_parses_tokenizer_config_once() {
+    crate::tokenizer::tiktoken::reset_tokenizer_config_reads_for_test();
+    let (_dir, tok) = synthetic_qwen4();
+    assert_eq!(tok.family(), TiktokenFamily::Qwen4);
+    assert_eq!(
+        crate::tokenizer::tiktoken::tokenizer_config_reads_for_test(),
+        1,
+        "one load must parse tokenizer_config.json once, not once per consumer"
+    );
+}
+
+#[test]
 fn qwen4_is_detected_from_the_tokenizer_class_or_auto_map() {
     let by_class = synthetic_dir(
         3,

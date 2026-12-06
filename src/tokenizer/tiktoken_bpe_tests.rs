@@ -73,7 +73,15 @@ fn random_vocab(rng: &mut Rng, alphabet: &[u8], merges: usize) -> HashMap<Vec<u8
     }
     let mut vocab = HashMap::new();
     for (token, rank) in tokens.into_iter().zip(ranks) {
-        let rank = if rng.below(10) == 0 { rank / 2 } else { rank };
+        // `u32::MAX` is `bpe_merge`'s "not mergeable" rank, so a multi-byte
+        // token carrying it exercises the branch that drops the pair.
+        let rank = if token.len() > 1 && rng.below(8) == 0 {
+            u32::MAX
+        } else if rng.below(10) == 0 {
+            rank / 2
+        } else {
+            rank
+        };
         vocab.insert(token, rank);
     }
     vocab
@@ -106,6 +114,40 @@ fn random_vocabularies_match_the_linear_scan() {
             assert_matches_oracle(&vocab, &piece);
         }
     }
+}
+
+/// Pieces of 200 to 400 bytes over both alphabets, which is far past the
+/// 48-byte pieces `random_vocabularies_match_the_linear_scan` uses: long pieces
+/// are where the heap holds thousands of entries and where a stale entry has
+/// the most chances to be misread as live.
+#[test]
+fn long_pieces_with_max_ranks_match_the_linear_scan() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut unmergeable = 0usize;
+    for round in 0..200 {
+        let alphabet: &[u8] = if round % 2 == 0 {
+            b"abc"
+        } else {
+            b"ab!\xF0\x9F\x98\x80"
+        };
+        let merges = 8 + rng.below(40);
+        let vocab = random_vocab(&mut rng, alphabet, merges);
+        unmergeable += vocab
+            .iter()
+            .filter(|(token, rank)| token.len() > 1 && **rank == u32::MAX)
+            .count();
+        for _ in 0..3 {
+            let len = 200 + rng.below(201);
+            let piece: Vec<u8> = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            assert_matches_oracle(&vocab, &piece);
+        }
+    }
+    assert!(
+        unmergeable > 200,
+        "random_vocab must keep assigning u32::MAX to multi-byte tokens, saw {unmergeable}"
+    );
 }
 
 #[test]
@@ -184,4 +226,36 @@ fn one_megabyte_piece_encodes_quickly() {
         tokenizer.encode_text(&small).expect("encode"),
         bpe_merge_oracle(&tokenizer.encoder, small.as_bytes())
     );
+}
+
+#[test]
+fn heap_entries_are_twelve_bytes() {
+    // The heap holds up to about three entries per part, so this width is what
+    // keeps peak memory proportional to the piece instead of tripling it.
+    assert_eq!(std::mem::size_of::<HeapEntry<u32>>(), 12);
+}
+
+#[test]
+fn the_u32_and_usize_instances_agree() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    for round in 0..200 {
+        let alphabet: &[u8] = if round % 2 == 0 {
+            b"abc"
+        } else {
+            b"ab!\xF0\x9F\x98\x80"
+        };
+        let merges = 4 + rng.below(30);
+        let vocab = random_vocab(&mut rng, alphabet, merges);
+        for _ in 0..5 {
+            let len = 2 + rng.below(400);
+            let piece: Vec<u8> = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            assert_eq!(
+                bpe_merge_with::<u32>(&vocab, &piece),
+                bpe_merge_with::<usize>(&vocab, &piece),
+                "piece {piece:?}"
+            );
+        }
+    }
 }
