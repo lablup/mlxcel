@@ -1034,6 +1034,14 @@ fn fused_qk_norm_enabled_from(value: Option<&str>) -> bool {
 /// threadgroups. Those narrow projections stay on `quantized_matmul`. On Metal
 /// and CUDA the backend check always passes, so the tile count is the rule.
 ///
+/// The sweep predates GPUs with Neural Accelerators (Apple M5 and later). On
+/// those MLX sends the dense GEMM to its NAX steel kernels, and the bytes stop
+/// matching `quantized_matmul`: the nightly on Apple M6 (run 47637371606) and
+/// the same failure on `lablup-macmini14` show f16 at 1024 x 1024 x 2048
+/// differing. No NAX shape is known to match, so the dense path is refused
+/// wherever [`crate::hardware::mlx_nax_available`] holds. It is on by default
+/// only on M1, so this changes nothing there.
+///
 /// On ROCm the tile count says nothing: which kernel `quantized_matmul` runs
 /// depends on dtype, rows and device, and only one of its routes matches the
 /// dense path. Measured on gfx1151 (#2081), bf16, x `[1, 1024, 2048]` against
@@ -1072,6 +1080,9 @@ pub(crate) fn prefill_dense_gemm_eligible(
         .product();
     let tiles = ((rows + 31) / 32) * ((w_shape[0] as i64 + 31) / 32);
     if rows < min_rows || tiles <= DENSE_GEMM_MIN_OUTPUT_TILES {
+        return false;
+    }
+    if crate::hardware::mlx_nax_available() {
         return false;
     }
     // SAFETY: every reference is a live array owned by `x` or `weight`, and
@@ -7396,6 +7407,10 @@ mod tests {
             // hipBLASLt at 1024 rows; elsewhere a refused shape skips the byte
             // check instead of failing it.
             let eligible = prefill_dense_gemm_eligible(&x, &wide, 1024);
+            if crate::hardware::mlx_nax_available() {
+                assert!(!eligible, "dtype {dt}: NAX GPUs stay on qmm");
+                continue;
+            }
             let rocm = crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Rocm;
             if rocm && !rocm_measured_route() && !eligible {
                 eprintln!(
