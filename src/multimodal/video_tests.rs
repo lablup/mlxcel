@@ -1415,7 +1415,13 @@ fn synth_color_increment_video(
     }
 
     // Create temp directory for per-frame PNGs.
-    let tmp_dir = std::env::temp_dir().join(format!("mlxcel-synth-color-{fps}fps-{frames}f"));
+    // Unique per call: tests synthesizing the same frame count and rate run in
+    // parallel, and a shared directory let one call delete the other's PNGs
+    // before ffmpeg read them.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mlxcel-synth-color-{fps}fps-{frames}f-{}",
+        uuid::Uuid::new_v4()
+    ));
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         // Diagnostic only. The caller decides skip vs fail via
         // `skip_or_fail_video_fixture`.
@@ -1476,7 +1482,13 @@ fn synth_moving_square_video(
         return false;
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("mlxcel-synth-square-{fps}fps-{frames}f"));
+    // Unique per call: tests synthesizing the same frame count and rate run in
+    // parallel, and a shared directory let one call delete the other's PNGs
+    // before ffmpeg read them.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mlxcel-synth-square-{fps}fps-{frames}f-{}",
+        uuid::Uuid::new_v4()
+    ));
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         // Diagnostic only. The caller decides skip vs fail via
         // `skip_or_fail_video_fixture`.
