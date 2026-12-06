@@ -170,6 +170,18 @@ fn all_ten_families_pass_scheduler_under_paged_decode_override() {
 #[test]
 fn all_ten_families_record_snapshot_hits_in_two_turn_scheduler_cache_stats() {
     let _guard = mlx_test_guard();
+    // Both prefill forms on every host: the padded one is what M5 and later
+    // run by default, and turn 2 resumes it on top of a restored snapshot, so
+    // a sliding layer's window-trimmed keys meet the padded prefill there
+    // (#3797: Muse Glimmer aborted on a mask sized for the full key axis).
+    for aligned in [false, true] {
+        set_alignment_override_for_test(Some(aligned));
+        two_turn_snapshot_hits_for_all_families(aligned);
+    }
+    set_alignment_override_for_test(None);
+}
+
+fn two_turn_snapshot_hits_for_all_families(aligned: bool) {
     for (idx, spec) in all_families().iter().enumerate() {
         let store = Arc::new(PromptCacheStore::with_config(PromptCacheConfig::new(
             true,
@@ -198,23 +210,33 @@ fn all_ten_families_record_snapshot_hits_in_two_turn_scheduler_cache_stats() {
         };
         let turn1 = token_seq(8, spec.vocab, idx);
         let out1 = drive_one_request(&mut sched, turn1.clone(), 2, Some(ctx.clone()));
-        assert_eq!(out1.len(), 2, "{}: turn 1 output", spec.name);
+        assert_eq!(
+            out1.len(),
+            2,
+            "{} (aligned {aligned}): turn 1 output",
+            spec.name
+        );
         assert_eq!(
             store.stats().snapshot_entries,
             1,
-            "{}: turn 1 must donate a snapshot",
+            "{} (aligned {aligned}): turn 1 must donate a snapshot",
             spec.name
         );
 
         let mut turn2 = turn1;
         turn2.extend(token_seq(3, spec.vocab, idx + 20));
         let out2 = drive_one_request(&mut sched, turn2, 2, Some(ctx));
-        assert_eq!(out2.len(), 2, "{}: turn 2 output", spec.name);
+        assert_eq!(
+            out2.len(),
+            2,
+            "{} (aligned {aligned}): turn 2 output",
+            spec.name
+        );
 
         let stats = store.stats();
         assert!(
             stats.snapshot_hits >= 1,
-            "{}: expected /v1/cache/stats snapshot_hits >= 1 after two-turn conversation, got {:?}",
+            "{} (aligned {aligned}): expected /v1/cache/stats snapshot_hits >= 1 after two-turn conversation, got {:?}",
             spec.name,
             stats
         );
