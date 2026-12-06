@@ -1688,23 +1688,37 @@ async fn stream_chat_completion(
 
                         // Drain the parallel lp_data buffer in lockstep with the
                         // filter's consumed_positions output:
-                        //   - Emitted positions (consumed, not suppressed): drop.
+                        //   - Emitted positions (consumed, not suppressed): one
+                        //     per token, kept only to cover a token that
+                        //     produced no visible text (#3801).
                         //   - Suppressed positions: collect for placeholder chunks.
-                        let suppressed_lp: Vec<Option<TokenLogprobData>> = if logprobs_enabled
-                            && emit.consumed_positions > 0
-                        {
+                        let (emitted_lp, suppressed_lp): (
+                            Vec<Option<TokenLogprobData>>,
+                            Vec<Option<TokenLogprobData>>,
+                        ) = if logprobs_enabled && emit.consumed_positions > 0 {
                             let emitted = emit.consumed_positions - emit.suppressed_positions;
+                            let mut emitted_out = Vec::with_capacity(emitted);
                             let mut suppressed_out = Vec::with_capacity(emit.suppressed_positions);
                             for _ in 0..emitted {
-                                cb.lp_buffer.pop_front();
+                                emitted_out.push(cb.lp_buffer.pop_front().flatten());
                             }
                             for _ in 0..emit.suppressed_positions {
                                 suppressed_out.push(cb.lp_buffer.pop_front().flatten());
                             }
-                            suppressed_out
+                            (emitted_out, suppressed_out)
                         } else {
-                            Vec::new()
+                            (Vec::new(), Vec::new())
                         };
+
+                        // Whether this token produced any visible text at all.
+                        // A held-back partial-UTF-8 token reaches the filter as
+                        // an empty fragment: it consumes one position but emits
+                        // neither content nor reasoning, so its logprobs still
+                        // have to leave on an empty-content placeholder or
+                        // `logprobs.content` ends up shorter than the token
+                        // count for CJK/emoji output (#3801).
+                        let textless_position = emit.content.as_deref().is_none_or(str::is_empty)
+                            && emit.reasoning.as_deref().is_none_or(str::is_empty);
 
                         // Where the thoughts go is `--reasoning-format`'s
                         // decision: `deepseek` / `auto` route them to
@@ -1779,6 +1793,20 @@ async fn stream_chat_completion(
                         // per-token lp_data.
                         if logprobs_enabled && emit.suppressed_positions > 0 {
                             for slot_lp in suppressed_lp {
+                                let logprobs = slot_lp.as_ref().map(|lp| {
+                                    build_single_token_chat_logprobs(&tokenizer, lp, top_k)
+                                });
+                                pending.push(ChatCompletionChunk::content_with_logprobs(
+                                    request_id_inner.clone(),
+                                    model_id_inner.clone(),
+                                    String::new(),
+                                    logprobs,
+                                ));
+                            }
+                        } else if logprobs_enabled && textless_position {
+                            // One empty-content entry per emitted position that
+                            // produced no visible text (#3801).
+                            for slot_lp in emitted_lp {
                                 let logprobs = slot_lp.as_ref().map(|lp| {
                                     build_single_token_chat_logprobs(&tokenizer, lp, top_k)
                                 });

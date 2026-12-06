@@ -453,20 +453,41 @@ impl OutputThread {
                 };
                 self.stats.tokens.fetch_add(1, Ordering::Relaxed);
                 // Exactly the scheduler's `stop_text` with an inactive stop
-                // matcher: a piece only when the detokenizer emits one, and
-                // the token's logprobs ride that piece or are dropped.
-                if let Some(text) = row.state.on_token(token, &self.tokenizer) {
-                    let meta = TokenMeta {
-                        token_id: Some(token),
-                        decoded: Some(decoded),
-                        ..TokenMeta::default()
-                    };
-                    let event = match logprobs {
-                        Some(lp) => GenerateEvent::TokenWithLogprobs(text, meta, lp),
-                        None => GenerateEvent::Token(text, meta),
-                    };
-                    let _ = row.client.send(event);
-                }
+                // matcher: a piece only when the detokenizer emits one.
+                //
+                // A token whose bytes do not complete a UTF-8 character is
+                // held back by the detokenizer (`on_token` returns `None`) and
+                // emits no text now, but its logprobs must still reach the
+                // client: clients pair `tokens`/`token_logprobs` with the
+                // generated token list, so dropping the entry makes the arrays
+                // shorter than `usage.completion_tokens` for CJK/emoji output
+                // (#3801). Send an empty piece carrying the logprobs instead;
+                // the following token supplies the withheld text. Without
+                // logprobs the empty piece carries nothing and is skipped, as
+                // before.
+                let Some(logprobs) = logprobs else {
+                    if let Some(text) = row.state.on_token(token, &self.tokenizer) {
+                        let meta = TokenMeta {
+                            token_id: Some(token),
+                            decoded: Some(decoded),
+                            ..TokenMeta::default()
+                        };
+                        let _ = row.client.send(GenerateEvent::Token(text, meta));
+                    }
+                    return;
+                };
+                let held = row
+                    .state
+                    .on_token(token, &self.tokenizer)
+                    .unwrap_or_default();
+                let meta = TokenMeta {
+                    token_id: Some(token),
+                    decoded: Some(decoded),
+                    ..TokenMeta::default()
+                };
+                let _ = row
+                    .client
+                    .send(GenerateEvent::TokenWithLogprobs(held, meta, logprobs));
             }
             OutputRecord::Event { key, event } => {
                 if let Some(row) = self.rows.get(&key) {

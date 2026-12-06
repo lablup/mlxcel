@@ -491,10 +491,16 @@ async fn stream_completion(
                         let _ = token_events.json(&chunk);
                         return;
                     }
-                    if token.is_empty() {
+                    // A held-back partial-UTF-8 token arrives with empty text
+                    // and keeps its logprobs (#3801): it still needs a chunk so
+                    // `logprobs.tokens` has one entry per sampled token. Without
+                    // logprobs an empty piece carries nothing, so skip it.
+                    if token.is_empty() && !(logprobs_enabled && lp_data.is_some()) {
                         return;
                     }
-                    slot.on_token(&token);
+                    if !token.is_empty() {
+                        slot.on_token(&token);
+                    }
                     let logprobs = if logprobs_enabled {
                         lp_data.as_ref().map(|lp| {
                             let chunk_lp = build_single_token_completion_logprobs(
