@@ -7424,8 +7424,10 @@ mod tests {
                 assert_eq!(
                     raw_bytes(&got),
                     raw_bytes(&want),
-                    "dtype {dt} bias {}: dense GEMM must match qmm bytes",
-                    b.is_some()
+                    "dtype {dt} bias {}: dense GEMM must match qmm bytes ({:?}, Metal NAX {})",
+                    b.is_some(),
+                    crate::hardware::get_hardware().silicon_gen,
+                    ffi::metal_nax_available()
                 );
             }
         }
