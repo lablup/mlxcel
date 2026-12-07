@@ -22,7 +22,7 @@ All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
    - `TECHNICAL_REPORTS/README.md`: the version example, when the minor line changes.
    - `SECURITY.md`: the supported line, only when a stable release opens a new minor line.
    - The first-release notes in `docs/docker.md`, `docs/kubernetes.md` and their Korean versions, when they name a release.
-5. When the minor line changes, run `make reports-index` so the line that just shipped gets its `TECHNICAL_REPORTS/<X.Y>/README.md` index, then `make verify-reports-index`.
+5. When the minor line changes, run `make reports-index` so the line that just shipped gets its `TECHNICAL_REPORTS/<X.Y>/README.md` index, and stage it with `git add -f`: `TECHNICAL_REPORTS/` is in `.gitignore`, so a plain `git add` skips it and `make verify-reports-index` still passes locally while CI's python tooling job fails.
 6. Make sure the GitHub milestone for the next line exists, and close the finished one after a stable release.
 7. Run the cheap gates (`make verify-versions`, `make verify-reports-index`, `python3 scripts/ci/check_binary_assets.py`, `cargo fmt --check`), commit, and push to `main`.
 8. Create an annotated tag (`git tag -a vX.Y.Z -m vX.Y.Z`) and push it.
