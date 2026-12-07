@@ -112,9 +112,9 @@ __device__ __forceinline__ void mlxcel_kv_to_f32(const T* x, float* out) {
 }
 )";
 
-// Grid (in blocks): (Hq / G, Splits, B); 128 threads. Template args: Dim,
-// G (query heads per CTA), NRep (query heads per KV head), PageSize, Splits,
-// ScaleBits (the softmax scale's f32 bit pattern).
+// Grid (in blocks): (Hq / G, Splits, B); 128 threads, `Splits` read from
+// gridDim.y. Template args: Dim, G (query heads per CTA), NRep (query heads
+// per KV head), PageSize, ScaleBits (the softmax scale's f32 bit pattern).
 constexpr const char* SPLIT_SOURCE = R"(
     constexpr int D = Dim;
     // `Lpt` lanes hold one key (`VPT` values each), so a warp scores
@@ -840,19 +840,30 @@ Kernels& kernels() {
         const std::vector<std::string> in = {
             "q", "k_pool", "v_pool", "indices", "indptr", "last_page_len", "first_page_offset"};
         const std::vector<std::string> out = {"part_o", "part_ml"};
+        // The split count is a runtime value (the grid's y extent, the
+        // partials' third axis), not a template argument. It follows the
+        // batch size (one wave of CTAs over rows x head groups), so as a
+        // template argument every new batch size and KV tier compiled a new
+        // split and combine kernel through NVRTC, 1.3 to 1.6 s each, inside a
+        // serving step: a request that joined a wave late cost its batch
+        // 100 ms to 3.5 s (Report Step 62).
+        const std::string split_count = "    const int Splits = (int)gridDim.y;\n";
         k.split_float = mlx::core::fast::cuda_kernel(
-            "mlxcel_paged_decode_split", in, out, SPLIT_SOURCE, SPLIT_HEADER_FLOAT);
+            "mlxcel_paged_decode_split", in, out, split_count + SPLIT_SOURCE,
+            SPLIT_HEADER_FLOAT);
         k.split_fp8 = mlx::core::fast::cuda_kernel(
-            "mlxcel_paged_decode_split_fp8", in, out, SPLIT_SOURCE, SPLIT_HEADER_FP8);
+            "mlxcel_paged_decode_split_fp8", in, out, split_count + SPLIT_SOURCE,
+            SPLIT_HEADER_FP8);
         k.split_tcr = mlx::core::fast::cuda_kernel(
-            "mlxcel_paged_decode_split_tcr", in, out, TCR_SOURCE, TC_HEADER, true,
-            kRingSmemBytes);
+            "mlxcel_paged_decode_split_tcr", in, out, split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytes);
         k.split_tcr_direct = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_split_tcr_direct", in, {"out"},
-            std::string("#define MLXCEL_TCR_DIRECT\n") + TCR_SOURCE, TC_HEADER, true,
-            kRingSmemBytes);
+            std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytes);
         k.combine = mlx::core::fast::cuda_kernel(
-            "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"}, COMBINE_SOURCE);
+            "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"},
+            std::string("    const int Splits = (int)part_ml_shape[2];\n") + COMBINE_SOURCE);
     });
     return k;
 }
@@ -997,11 +1008,9 @@ mlx::core::array paged_decode_split(
 
     auto& ks = kernels();
     auto combine = [&](const mlx::core::array& part_o,
-                       const mlx::core::array& part_ml,
-                       int nsplits) -> mlx::core::array {
+                       const mlx::core::array& part_ml) -> mlx::core::array {
         std::vector<std::pair<std::string, TemplateArg>> combine_args = {
             {"Dim", d},
-            {"Splits", nsplits},
             {"OType", q.dtype()},
         };
         return (*ks.combine)(
@@ -1049,7 +1058,6 @@ mlx::core::array paged_decode_split(
             {"G", tg},
             {"NRep", n_rep},
             {"PageSize", page_size},
-            {"Splits", tsplits},
             {"W", kRingWarps},
             {"Stages", kRingStages},
             {"ScaleBits", scale_bits},
@@ -1069,7 +1077,7 @@ mlx::core::array paged_decode_split(
             {Shape{b, hq, tsplits, d}, Shape{b, hq, tsplits, 2}},
             {mlx::core::float32, mlx::core::float32},
             grid, block, tcr_args, std::nullopt, false, {});
-        return combine(parts[0], parts[1], tsplits);
+        return combine(parts[0], parts[1]);
     }
 
     std::vector<std::pair<std::string, TemplateArg>> split_args = {
@@ -1077,7 +1085,6 @@ mlx::core::array paged_decode_split(
         {"G", g},
         {"NRep", n_rep},
         {"PageSize", page_size},
-        {"Splits", splits},
         {"Lpt", lpt},
         {"ScaleBits", scale_bits},
         {"QType", q.dtype()},
@@ -1094,7 +1101,7 @@ mlx::core::array paged_decode_split(
         std::nullopt,
         false,
         {});
-    return combine(parts[0], parts[1], splits);
+    return combine(parts[0], parts[1]);
 }
 
 } // namespace mlxcel::turbo
