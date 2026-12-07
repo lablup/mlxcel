@@ -55,14 +55,15 @@ pub struct ChatLogprobs {
 /// Logprobs container for legacy text completion choices
 #[derive(Debug, Clone, Serialize)]
 pub struct CompletionLogprobs {
-    /// Decoded token strings
+    /// Decoded token strings; a token holding part of a multi-byte character
+    /// is reported as its raw bytes in OpenAI's legacy `bytes:\xNN` form
     pub tokens: Vec<String>,
     /// Log probability of each token
     pub token_logprobs: Vec<f32>,
     /// Character offset of each token within the completion text
     pub text_offset: Vec<usize>,
     /// Top-k alternatives at each position (each entry is `null` or a map of
-    /// token→logprob)
+    /// token→logprob, keyed the same way as `tokens`)
     pub top_logprobs: Vec<Option<std::collections::HashMap<String, f32>>>,
 }
 

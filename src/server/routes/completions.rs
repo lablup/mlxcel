@@ -18,6 +18,7 @@
 //! this module only translates the HTTP request/response shape.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use axum::{
     Json,
@@ -50,8 +51,63 @@ use super::chat::{
 #[path = "completion_prompt_tests.rs"]
 mod completion_prompt_tests;
 
+#[cfg(test)]
+#[path = "completion_logprobs_tests.rs"]
+mod completion_logprobs_tests;
+
 fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
     super::generation_error_to_response(err)
+}
+
+/// The string a token is reported under in the legacy `tokens` and
+/// `top_logprobs` fields, given its decoded text and its raw bytes.
+///
+/// A token holding part of a multi-byte character decodes to U+FFFD on its
+/// own, so every such candidate would share the `top_logprobs` key `"\u{FFFD}"`
+/// and overwrite the others (#3836). Such a token is reported under its raw
+/// bytes in OpenAI's legacy form instead (`bytes:\xf0\x9f`, lowercase hex);
+/// every other token keeps its decoded text. `text` and `text_offset` are not
+/// affected.
+fn completion_token_key(text: String, raw_bytes: &[u8]) -> String {
+    if !text.contains('\u{FFFD}') {
+        return text;
+    }
+    let mut key = String::with_capacity("bytes:".len() + raw_bytes.len() * 4);
+    key.push_str("bytes:");
+    for byte in raw_bytes {
+        // Writing into a `String` cannot fail.
+        let _ = write!(key, "\\x{byte:02x}");
+    }
+    key
+}
+
+/// [`completion_token_key`] for a token id.
+fn decoded_completion_token_key(tokenizer: &MlxcelTokenizer, token_id: i32) -> String {
+    let text = decode_token(tokenizer, token_id);
+    let raw_bytes = logprob_token_bytes(tokenizer, token_id, &text);
+    completion_token_key(text, &raw_bytes)
+}
+
+/// The `top_logprobs` map of one position: up to `top_k` alternatives keyed by
+/// [`completion_token_key`], or `None` when none were requested or recorded.
+///
+/// Alternatives arrive in descending probability, so a key two candidates
+/// still share (distinct tokens with the same text) keeps the first, highest
+/// logprob.
+fn completion_top_logprobs(
+    tokenizer: &MlxcelTokenizer,
+    lp: &TokenLogprobData,
+    top_k: usize,
+) -> Option<HashMap<String, f32>> {
+    if top_k == 0 || lp.top_alternatives.is_empty() {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(top_k.min(lp.top_alternatives.len()));
+    for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
+        map.entry(decoded_completion_token_key(tokenizer, alt_id))
+            .or_insert(alt_lp);
+    }
+    Some(map)
 }
 
 /// Build a `CompletionLogprobs` from a list of `TokenLogprobData` (legacy format).
@@ -80,21 +136,11 @@ fn build_completion_logprobs(
             offset -= 1;
         }
         text_offset.push(offset);
-        byte_offset += logprob_token_bytes(tokenizer, lp.token_id, &token_text).len();
-        tokens.push(token_text);
+        let token_bytes = logprob_token_bytes(tokenizer, lp.token_id, &token_text);
+        byte_offset += token_bytes.len();
+        tokens.push(completion_token_key(token_text, &token_bytes));
         token_logprobs.push(lp.logprob);
-
-        let top_map = if top_k > 0 && !lp.top_alternatives.is_empty() {
-            let mut map = HashMap::new();
-            for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
-                let alt_text = decode_token(tokenizer, alt_id);
-                map.insert(alt_text, alt_lp);
-            }
-            Some(map)
-        } else {
-            None
-        };
-        top_logprobs_list.push(top_map);
+        top_logprobs_list.push(completion_top_logprobs(tokenizer, lp, top_k));
     }
 
     CompletionLogprobs {
@@ -112,22 +158,11 @@ fn build_single_token_completion_logprobs(
     top_k: usize,
     char_offset: usize,
 ) -> CompletionLogprobs {
-    let token_text = decode_token(tokenizer, lp.token_id);
-    let top_map = if top_k > 0 && !lp.top_alternatives.is_empty() {
-        let mut map = HashMap::new();
-        for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
-            let alt_text = decode_token(tokenizer, alt_id);
-            map.insert(alt_text, alt_lp);
-        }
-        Some(map)
-    } else {
-        None
-    };
     CompletionLogprobs {
-        tokens: vec![token_text],
+        tokens: vec![decoded_completion_token_key(tokenizer, lp.token_id)],
         token_logprobs: vec![lp.logprob],
         text_offset: vec![char_offset],
-        top_logprobs: vec![top_map],
+        top_logprobs: vec![completion_top_logprobs(tokenizer, lp, top_k)],
     }
 }
 
