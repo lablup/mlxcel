@@ -417,3 +417,72 @@ fn the_flat_tool_call_shape_is_marked_and_checked() {
         "name"
     );
 }
+
+/// An agent loop that echoes reasoning back inline, after the latest user
+/// turn and with an earlier image, still takes the flat render when nothing
+/// spells a control token — moving the reasoning into `reasoning_content`
+/// keeps the request accepted (issue #3796 item 4).
+///
+/// This is the accepting half of the `>` media refusal above: the
+/// refusal is about the spelling, not the media or the history shape.
+#[tokio::test]
+async fn a_media_request_with_prior_reasoning_as_a_field_is_accepted() {
+    for backend in backends() {
+        let name = backend.name;
+        let prepared = backend
+            .prepare(json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                ]},
+                {"role": "assistant", "content": "answer", "reasoning_content": "I looked at it", "tool_calls": [{
+                    "id": "call_a", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": "call_a", "content": "done"},
+            ]))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        // No spelling, so the segment path hands the request back and the
+        // prompt is tokenized flat.
+        assert!(prepared.prompt_token_ids.is_none(), "{name}");
+        assert!(
+            prepared.prompt.contains("I looked at it"),
+            "{name}: {:?}",
+            prepared.prompt
+        );
+    }
+}
+
+/// The inline form of the same agent loop is refused: the reasoning echoed
+/// back inside `content` carries the closing `` separator, so the
+/// message text spells a control token after the latest user turn and the
+/// media request cannot be encoded by segment (issue #3796 item 4).
+///
+/// Fail-closed by design; this names the shape an agent loop hits so the
+/// refusal stays anchored to it.
+#[tokio::test]
+async fn a_media_request_with_inline_reasoning_is_refused() {
+    for backend in backends() {
+        let error = backend
+            .prepare(json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                ]},
+                {"role": "assistant", "content": "I looked at it</think>\nanswer", "tool_calls": [{
+                    "id": "call_a", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                }]},
+                {"role": "tool", "tool_call_id": "call_a", "content": "done"},
+            ]))
+            .await
+            .map(|prepared| prepared.prompt)
+            .expect_err("refused");
+        assert!(
+            error.downcast_ref::<MediaWithControlSpelling>().is_some(),
+            "{}: {error:#}",
+            backend.name
+        );
+    }
+}
