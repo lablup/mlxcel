@@ -149,6 +149,14 @@ pub async fn create_response(
         .into_response();
     }
 
+    // Codex `compaction_trigger` (issue #2523): a terminal trigger answers
+    // with one compaction item and no generation, on either arm. The request
+    // validations above are the ones it shares, so nothing below this point
+    // runs — the trigger never reaches the translator.
+    if request.input.contains_compaction_trigger() {
+        return super::responses_compact::compaction_trigger_response(state, request).await;
+    }
+
     // -- Translate Responses request → ChatCompletionRequest ---------------
     let mut translated = match responses_request_to_chat_with_mcp(
         &request,

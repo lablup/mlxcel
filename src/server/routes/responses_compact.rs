@@ -42,6 +42,8 @@ use crate::server::responses_compaction::{
     default_keep_tokens, encode_capsule, input_item_to_json, resolve_compaction,
 };
 use crate::server::responses_translator::responses_request_to_chat;
+use crate::server::responses_translator::{OutboundContext, build_response_object};
+use crate::server::streaming_responses::{ResponseStreamEmitter, responses_sse_channel_resumable};
 use crate::server::tool_calls;
 use crate::server::types::ErrorResponse;
 use crate::server::types::request::ChatCompletionRequest;
@@ -49,6 +51,10 @@ use crate::server::types::responses_request::{
     CreateResponseRequest, ResponseInput, ResponseInputContent, ResponseInputItem,
     ResponseInputRole, ResponseReasoningConfig,
 };
+use crate::server::types::responses_response::{
+    ResponseCompactionItem, ResponseOutputItem, ResponseStatus,
+};
+use crate::server::types::responses_stream::ResponseStreamEvent;
 use crate::server::{AppState, LiveSettings};
 
 /// POST /v1/responses/compact and POST /responses/compact
@@ -73,13 +79,64 @@ async fn compact(state: &AppState, body: Value) -> Result<Value, CompactionError
                 .map_err(|err| invalid(format!("Invalid request: keep_tokens: {err}")))?,
         ),
     };
-    let mut request: CreateResponseRequest =
+    let request: CreateResponseRequest =
         serde_json::from_value(body).map_err(|err| invalid(format!("Invalid request: {err}")))?;
+    // `POST /v1/responses/compact` is never streamed, while the
+    // `compaction_trigger` item on `/v1/responses` answers on either arm.
     if request.stream {
         return Err(invalid(
             "compaction is not streamed; omit stream".to_string(),
         ));
     }
+    let answer = compact_core(state, request, keep_tokens).await?;
+    Ok(answer.into_json())
+}
+
+/// What one compaction produced, before it is rendered as JSON or as a
+/// streamed response (issue #2523).
+pub(crate) struct CompactionAnswer {
+    /// The retained instructions and items, then the capsule, already in
+    /// replay form so the JSON and the streamed arms share one shape.
+    pub output: Vec<Value>,
+    pub summary: SummaryPass,
+    /// The model id the answer names, read from the live state.
+    pub summary_model: String,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// The capsule id and encrypted content, kept apart so the streamed arm
+    /// can open and close the `compaction` item by identity.
+    pub capsule: ResponseCompactionItem,
+}
+
+impl CompactionAnswer {
+    /// The `response.compaction` body `POST /v1/responses/compact` answers.
+    pub fn into_json(self) -> Value {
+        json!({
+            "id": format!("resp_{}", uuid::Uuid::new_v4().simple()),
+            "object": "response.compaction",
+            "created_at": crate::server::clock::unix_seconds_now(),
+            "model": self.summary_model,
+            "output": self.output,
+            "usage": {
+                "input_tokens": self.summary.prompt_tokens,
+                "input_tokens_details": {"cached_tokens": self.summary.cached_tokens},
+                "output_tokens": self.summary.completion_tokens,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": self.summary.prompt_tokens + self.summary.completion_tokens,
+            },
+        })
+    }
+}
+
+/// The compaction itself, once the body is parsed: shared by
+/// `POST /v1/responses/compact` and the `/v1/responses`
+/// `compaction_trigger` answer (issue #2523).
+async fn compact_core(
+    state: &AppState,
+    mut request: CreateResponseRequest,
+    keep_tokens: Option<usize>,
+) -> Result<CompactionAnswer, CompactionError> {
+    let invalid = |message: String| CompactionError::InvalidRequest(message);
     if request.previous_response_id.is_some() || request.conversation.is_some() {
         return Err(invalid(
             "compaction takes the full history in input; previous_response_id and \
@@ -137,28 +194,183 @@ async fn compact(state: &AppState, body: Value) -> Result<Value, CompactionError
         state.display_model_id(),
         crate::server::app::main_json_body_limit_bytes(),
     )?;
-    let pass = &outcome.summary;
-    let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     tracing::info!(
-        response_id = %id,
         input_tokens_before = outcome.tokens_before,
         input_tokens_after = outcome.tokens_after,
         "Responses compaction answered"
     );
-    Ok(json!({
-        "id": id,
-        "object": "response.compaction",
-        "created_at": crate::server::clock::unix_seconds_now(),
-        "model": state.display_model_id(),
-        "output": output,
-        "usage": {
-            "input_tokens": pass.prompt_tokens,
-            "input_tokens_details": {"cached_tokens": pass.cached_tokens},
-            "output_tokens": pass.completion_tokens,
-            "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": pass.prompt_tokens + pass.completion_tokens,
+    Ok(CompactionAnswer {
+        output,
+        summary: outcome.summary,
+        summary_model: state.display_model_id().to_string(),
+        tokens_before: outcome.tokens_before,
+        tokens_after: outcome.tokens_after,
+        capsule,
+    })
+}
+
+/// Answer a `/v1/responses` request whose input ends with a
+/// `compaction_trigger` (issue #2523).
+///
+/// The trigger asks for the history above it to be summarized instead of
+/// answered, so the response carries exactly one `compaction` item and no
+/// generated item, and `usage` describes the summary pass. Both arms send the
+/// same object; only the transport differs. Nothing is stored, matching
+/// `POST /v1/responses/compact`.
+pub(crate) async fn compaction_trigger_response(
+    state: AppState,
+    mut request: CreateResponseRequest,
+) -> Response {
+    let stream = request.stream;
+    if let Err(message) = request.input.strip_compaction_trigger() {
+        return ErrorResponse::new(message, "invalid_request_error").into_response();
+    }
+    // A trigger is a compaction request, so it takes the compact route's
+    // inputs: the full history in `input`, and no id to chain from.
+    if request.previous_response_id.is_some() || request.conversation.is_some() {
+        return ErrorResponse::new(
+            "compaction_trigger takes the full history in input; previous_response_id and \
+             conversation are not accepted with it",
+            "invalid_request_error",
+        )
+        .into_response();
+    }
+    if request.input.clone().into_items().is_empty() {
+        return ErrorResponse::new(
+            "compaction_trigger needs a history to summarize; input was empty",
+            "invalid_request_error",
+        )
+        .into_response();
+    }
+    // `keep_tokens` is a `/compact`-only field; a trigger uses the default
+    // retention the automatic path uses.
+    let answer = match compact_core(&state, request.clone(), None).await {
+        Ok(answer) => answer,
+        Err(err) => return err.into_error_response().into_response(),
+    };
+    tracing::info!(
+        input_tokens_before = answer.tokens_before,
+        input_tokens_after = answer.tokens_after,
+        stream,
+        "Responses compaction_trigger answered"
+    );
+    // The item is the whole answer, so the retained turns the JSON
+    // `/compact` body lists stay inside the capsule.
+    let item = ResponseOutputItem::Compaction(answer.capsule.clone());
+    if stream {
+        stream_compaction_answer(&state, &request, &answer, item)
+    } else {
+        let completed = compaction_response_object(
+            &state,
+            &request,
+            &answer,
+            ResponseStatus::Completed,
+            Some(crate::server::clock::unix_seconds_now() as f64),
+            vec![item],
+        );
+        Json(completed).into_response()
+    }
+}
+
+/// The `response` object a trigger answers with, in either arm.
+fn compaction_response_object(
+    state: &AppState,
+    request: &CreateResponseRequest,
+    answer: &CompactionAnswer,
+    status: ResponseStatus,
+    completed_at: Option<f64>,
+    output: Vec<ResponseOutputItem>,
+) -> crate::server::types::responses_response::ResponseObject {
+    let mut response = build_response_object(OutboundContext {
+        response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+        model_id: state.display_model_id().to_string(),
+        created_at: crate::server::clock::unix_seconds_now() as f64,
+        completed_at: completed_at.unwrap_or(0.0),
+        status,
+        prompt_tokens: answer.summary.prompt_tokens,
+        completion_tokens: answer.summary.completion_tokens,
+        cached_tokens: answer.summary.cached_tokens,
+        reasoning_tokens: 0,
+        text: String::new(),
+        reasoning_text: None,
+        parsed_tool_calls: None,
+        max_tool_calls: None,
+        request,
+        error: None,
+        incomplete_reason: None,
+        finish_reason: "stop".to_string(),
+    });
+    response.output = output;
+    response
+}
+
+/// The streamed arm of [`compaction_trigger_response`].
+///
+/// The event order matches the generation path — `response.created`,
+/// `response.in_progress`, the item's `.added`/`.done`, then
+/// `response.completed` — so a client that already streams `/v1/responses`
+/// needs no new shape. The terminal object is the same one the JSON arm
+/// answers, minus the status and completion time.
+fn stream_compaction_answer(
+    state: &AppState,
+    request: &CreateResponseRequest,
+    answer: &CompactionAnswer,
+    item: ResponseOutputItem,
+) -> Response {
+    let created = compaction_response_object(
+        state,
+        request,
+        answer,
+        ResponseStatus::InProgress,
+        None,
+        Vec::new(),
+    );
+    let completed = compaction_response_object(
+        state,
+        request,
+        answer,
+        ResponseStatus::Completed,
+        Some(crate::server::clock::unix_seconds_now() as f64),
+        vec![item.clone()],
+    );
+
+    let (sender, stream, _cancelled, keepalive) =
+        responses_sse_channel_resumable(8, state.config.sse_ping_interval, None);
+    let mut emitter = ResponseStreamEmitter::new();
+    let events = [
+        ResponseStreamEvent::Created {
+            sequence_number: emitter.next_seq(),
+            response: created.clone(),
         },
-    }))
+        ResponseStreamEvent::InProgress {
+            sequence_number: emitter.next_seq(),
+            response: created,
+        },
+        ResponseStreamEvent::OutputItemAdded {
+            sequence_number: emitter.next_seq(),
+            output_index: 0,
+            item: item.clone(),
+        },
+        ResponseStreamEvent::OutputItemDone {
+            sequence_number: emitter.next_seq(),
+            output_index: 0,
+            item,
+        },
+        ResponseStreamEvent::Completed {
+            sequence_number: emitter.next_seq(),
+            response: completed,
+        },
+    ];
+    // `send_event` uses `blocking_send`, so it must leave the async worker.
+    // The stream is already constructed, so the task only has to fill it.
+    tokio::task::spawn_blocking(move || {
+        for event in &events {
+            if sender.send_event(event).is_err() {
+                break;
+            }
+        }
+    });
+    crate::server::streaming::sse_response(stream, keepalive)
 }
 
 /// The retained items appear both in plain output and in the version-1

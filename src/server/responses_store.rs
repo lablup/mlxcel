@@ -1075,6 +1075,8 @@ pub(crate) fn response_input_item_size_bytes(item: &ResponseInputItem) -> usize 
         } => 48usize
             .saturating_add(str_size_bytes(approval_request_id))
             .saturating_add(reason.as_deref().map(str_size_bytes).unwrap_or(0)),
+        // A trigger carries no payload of its own.
+        ResponseInputItem::CompactionTrigger => 24usize,
     }
 }
 

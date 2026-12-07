@@ -195,6 +195,57 @@ pub enum ResponseInput {
 }
 
 impl ResponseInput {
+    /// Whether the input carries a `compaction_trigger` item anywhere (issue
+    /// #2523). A trigger is only valid as the last item; this gate routes
+    /// every such request into the trigger handler, which answers the
+    /// misplacement with its own message instead of a rendering error.
+    pub fn contains_compaction_trigger(&self) -> bool {
+        matches!(
+            self,
+            ResponseInput::Items(items)
+                if items
+                    .iter()
+                    .any(|item| matches!(item, ResponseInputItem::CompactionTrigger))
+        )
+    }
+
+    /// Whether the input ends with a `compaction_trigger` item (issue
+    /// #2523): the caller asked for a summary instead of an answer.
+    ///
+    /// Only a terminal trigger is valid, as upstream has it: a trigger
+    /// anywhere else would leave turns below the summary with no answer.
+    pub fn ends_with_compaction_trigger(&self) -> bool {
+        matches!(
+            self,
+            ResponseInput::Items(items)
+                if matches!(items.last(), Some(ResponseInputItem::CompactionTrigger))
+        )
+    }
+
+    /// Drop a terminal `compaction_trigger`, leaving the history it asks to
+    /// summarize. A trigger anywhere else is an invalid request.
+    pub fn strip_compaction_trigger(&mut self) -> Result<(), String> {
+        let items = match self {
+            ResponseInput::Text(_) => return Ok(()),
+            ResponseInput::Items(items) => items,
+        };
+        if !items
+            .iter()
+            .any(|item| matches!(item, ResponseInputItem::CompactionTrigger))
+        {
+            return Ok(());
+        }
+        if !matches!(items.last(), Some(ResponseInputItem::CompactionTrigger)) {
+            return Err(
+                "compaction_trigger must be the last input item; the items below it are the \
+                 history to summarize"
+                    .to_string(),
+            );
+        }
+        items.pop();
+        Ok(())
+    }
+
     /// Materialise the input as a vector of items so downstream code can
     /// iterate uniformly. A bare string yields a single user message.
     pub fn into_items(self) -> Vec<ResponseInputItem> {
@@ -297,6 +348,10 @@ pub enum ResponseInputItem {
         approve: bool,
         reason: Option<String>,
     },
+    /// Codex `compaction_trigger` (issue #2523): a terminal input item that
+    /// asks the server to summarize the history above it instead of
+    /// generating an answer. It carries no content of its own.
+    CompactionTrigger,
 }
 
 /// Wire form of [`ResponseInputItem`] once `type` is known to be present.
@@ -354,6 +409,7 @@ enum TaggedInputItem {
         #[serde(default)]
         reason: Option<String>,
     },
+    CompactionTrigger {},
 }
 
 impl TryFrom<serde_json::Value> for ResponseInputItem {
@@ -437,6 +493,7 @@ impl TryFrom<serde_json::Value> for ResponseInputItem {
                 approve,
                 reason,
             },
+            TaggedInputItem::CompactionTrigger {} => Self::CompactionTrigger,
         })
     }
 }
