@@ -249,16 +249,22 @@ impl RaonMhc {
     /// The selector GEMM `flat @ [phi_pre; phi_post; phi_z]^T` in the model
     /// dtype, `flat` being `[.., n*D]`.
     ///
-    /// A product of exactly one row (a decode step, or one row of a
-    /// speculative verify block, which is split per row) is formed as
-    /// `selector @ flat^T` over the row-major plane. With the transposed
-    /// plane on the right MLX runs its transposed gemv kernel there, which
-    /// took about 255 us for this `[n*D, 17]` shape on an M3 Ultra against
-    /// about 35 us row-major, at 50 sites per token (issue #3458). Decode
-    /// steps and verify rows both take this form, so they stay bit-equal;
-    /// products of several rows (prefill, batched decode) keep the plain
-    /// matmul and its bytes.
+    /// With the row-invariant matvec kernel on, every row of the product is
+    /// formed in one call over the row-major plane, so a verify block reads
+    /// each weight row once and still matches its decode step bit for bit
+    /// (issue #3469 precondition 1). Otherwise a product of exactly one row
+    /// (a decode step, or one row of a speculative verify block, which is
+    /// split per row) is formed as `selector @ flat^T` over the row-major
+    /// plane. With the transposed plane on the right MLX runs its transposed
+    /// gemv kernel there, which took about 255 us for this `[n*D, 17]` shape
+    /// on an M3 Ultra against about 35 us row-major, at 50 sites per token
+    /// (issue #3458). Decode steps and verify rows both take this form, so
+    /// they stay bit-equal; products of several rows (prefill, batched
+    /// decode) keep the plain matmul and its bytes.
     fn selector_product(&self, flat: &MlxArray) -> UniquePtr<MlxArray> {
+        if mlxcel_core::row_invariant::kernel_enabled() {
+            return mlxcel_core::row_invariant::dense(flat, &self.selector);
+        }
         let shape = mlxcel_core::array_shape(flat);
         let (lead, width) = shape.split_at(shape.len() - 1);
         if !self.row_major_single || lead.iter().product::<i32>() != 1 {
@@ -285,7 +291,13 @@ impl RaonMhc {
         let inv = mlxcel_core::rsqrt(&mlxcel_core::add(&ms, &eps));
         // One row at a time inside a speculative verify block, so each row
         // equals its decode step (issue #3436); a plain matmul elsewhere.
-        let proj = mlxcel_core::row_invariant::per_row(&flat, |x| self.selector_product(x));
+        // With the row-invariant kernel on, the whole block is one product
+        // instead (issue #3469 precondition 1).
+        let proj = if mlxcel_core::row_invariant::kernel_enabled() {
+            self.selector_product(&flat)
+        } else {
+            mlxcel_core::row_invariant::per_row(&flat, |x| self.selector_product(x))
+        };
         let proj = mlxcel_core::multiply(&mlxcel_core::astype(&proj, dtype::FLOAT32), &inv);
 
         let part = |start: i32, end: i32| mlxcel_core::slice(&proj, &[0, 0, start], &[b, l, end]);
