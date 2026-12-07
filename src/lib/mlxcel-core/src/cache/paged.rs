@@ -1931,6 +1931,18 @@ impl PagedBlockPool {
         let n_new = last_abs - first_abs;
         let first_block = (first_abs / block_size) as usize;
         let last_block = ((last_abs - 1) / block_size) as usize;
+        // Freed rows are pushed in release order and popped last-in first-out,
+        // so a span drawing on rows a finished sequence released gets them in
+        // descending order and every block becomes its own run: 17 writes per
+        // layer and side for a 525-token prompt instead of one, about 8600
+        // copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
+        // eager step after the prefill. Popping the smallest free row first
+        // (the list kept in descending order) hands the span ascending rows,
+        // so recycled rows that were contiguous merge again.
+        let free = &mut self.free_rows[layer_idx];
+        if !free.is_sorted_by(|a, b| a >= b) {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
         // (slab, first token row in the slab, first prefill token, length)
         let mut runs: Vec<(usize, i32, i32, i32)> = Vec::new();
         for block_index in first_block..=last_block {

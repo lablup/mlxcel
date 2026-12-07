@@ -523,6 +523,69 @@ fn released_row_is_recycled_and_serves_fresh_data() {
     assert_eq!(flatten_fp32(&gv), flatten_fp32(&dense_v));
 }
 
+/// A prefill drawing on rows another sequence released gets them in
+/// ascending order, so the multi-block write merges into one run per side
+/// instead of one write per block. The free list is last-in first-out, and
+/// handing rows released head first back in pop order (descending) split a
+/// 525-token Gemma 4 prompt into 17 writes per layer and side.
+#[test]
+fn write_prefill_reuses_released_rows_in_ascending_order() {
+    let block_size = 4usize;
+    let total = 16i32;
+    let mut pool = fp16_pool(block_size, 1);
+
+    let mut first = PagedSequenceState::new(pool.layout());
+    pool.write_prefill(
+        &mut first,
+        0,
+        &make_block(1.0, total),
+        &make_block(2.0, total),
+    )
+    .unwrap();
+    let first_rows: Vec<usize> = first
+        .layer(0)
+        .unwrap()
+        .block_ids
+        .iter()
+        .map(|&id| pool.debug_row_of(id, 0).expect("written block has a row"))
+        .collect();
+    assert_eq!(first_rows, vec![0, 1, 2, 3]);
+    // Released head first, as a sliding layer retires its blocks and as a
+    // donated prompt-cache entry hands its block table back, so the free
+    // list holds the rows ascending and its last-in first-out pop would
+    // return them descending.
+    for id in first.layer(0).unwrap().block_ids.clone() {
+        pool.release_block(id).unwrap();
+    }
+
+    let mut second = PagedSequenceState::new(pool.layout());
+    let k_prefill = make_block(100.0, total);
+    let v_prefill = make_block(500.0, total);
+    pool.write_prefill(&mut second, 0, &k_prefill, &v_prefill)
+        .unwrap();
+    let second_rows: Vec<usize> = second
+        .layer(0)
+        .unwrap()
+        .block_ids
+        .iter()
+        .map(|&id| pool.debug_row_of(id, 0).expect("written block has a row"))
+        .collect();
+    assert_eq!(
+        second_rows,
+        vec![0, 1, 2, 3],
+        "released rows must come back ascending"
+    );
+
+    let (gk, gv) = pool
+        .gather_visible(&second, 0)
+        .unwrap()
+        .expect("gather must return data");
+    let dense_k = dense_reference(&[(make_block(100.0, total), 0)], total, 0, total);
+    let dense_v = dense_reference(&[(make_block(500.0, total), 0)], total, 0, total);
+    assert_eq!(flatten_fp32(&gk), flatten_fp32(&dense_k));
+    assert_eq!(flatten_fp32(&gv), flatten_fp32(&dense_v));
+}
+
 // ---------------------------------------------------------------------------
 // 7. pool_tensor_bytes reflects allocated pool tensors
 // ---------------------------------------------------------------------------
@@ -1371,17 +1434,20 @@ fn slab_growth_appends_without_copy_and_fragmented_gather_round_trips() {
     // starts in the THIRD slab (rows 66..71) and then drops back to row 0,
     // crossing slab boundaries non-monotonically. The gather must split the
     // row list into per-slab runs and still round-trip byte-identically.
+    // C is written one block at a time: a multi-block `write_prefill` takes
+    // the freed rows in ascending order, and single-block writes keep the
+    // last-in first-out reuse that scatters the block table.
     pool.release_sequence(&mut state_a).unwrap();
     pool.release_sequence(&mut state_d).unwrap();
     let mut state_c = PagedSequenceState::new(pool.layout());
     let c_tokens = 184i32;
-    pool.write_prefill(
-        &mut state_c,
-        0,
-        &make_block(300.0, c_tokens),
-        &make_block(700.0, c_tokens),
-    )
-    .unwrap();
+    let (c_k, c_v) = (make_block(300.0, c_tokens), make_block(700.0, c_tokens));
+    for start in (0..c_tokens).step_by(block_size) {
+        let end = start + block_size as i32;
+        let window = |a: &MlxArray| ffi::slice(a, &[0, 0, start, 0], &[1, H, end, D]);
+        pool.write_prefill(&mut state_c, 0, &window(&c_k), &window(&c_v))
+            .unwrap();
+    }
     {
         let layer = state_c.layer(0).unwrap();
         let rows: Vec<usize> = layer

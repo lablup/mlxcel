@@ -548,3 +548,10 @@ s59-14,2026-12-06,59-plan-buckets,serving,both buckets row loop 3 runs,test-fast
 s59-15,2026-12-06,59-plan-buckets,serving,both buckets cohort forward 3 runs,test-fast,on,512x128 c=8,throughput,659.6,tok/s,TPOT 9.67 TTFT 284.3; c=1 TPOT 7.39 TTFT 45.4
 s59-16,2026-12-06,59-plan-buckets,serving,SDPA bucket only row loop 3 runs,test-fast,on,512x128 c=8,throughput,672.3,tok/s,"runs 670.7, 635.6, 710.7; c=1 TTFT 44.9"
 s59-17,2026-12-06,59-plan-buckets,serving,SDPA bucket only cohort forward 3 runs,test-fast,on,512x128 c=8,throughput,703.9,tok/s,"runs 705.7, 704.4, 701.5"
+s60-01,2026-12-08,60-pool-row-order,serving,prompt cache on 3 runs,test-fast,on,512x128 c=8,throughput,716.2,tok/s,"runs 711.1, 702.1, 735.3; TPOT 9.11; c=1 TPOT 7.38 TTFT 45.4"
+s60-02,2026-12-08,60-pool-row-order,serving,prompt cache off (MLXCEL_PROMPT_CACHE_ENABLED=0) 3 runs,test-fast,on,512x128 c=8,throughput,669.8,tok/s,"runs 665.5, 707.2, 636.6; TPOT 9.57; negative: batched prefill not taken; c=1 TPOT 7.33"
+s60-03,2026-12-08,60-pool-row-order,profile,base nsys serving workload,test-fast,on,512x128 c=8,idle_time,1175.0,ms,"window 6093 ms; 527 graph steps 7.90 ms; 12 slow steps 695 ms wall 70 ms busy; 8 prefills 1136 ms"
+s60-04,2026-12-08,60-pool-row-order,profile,ascending reuse nsys serving workload,test-fast,on,512x128 c=8,idle_time,498.7,ms,"window 5414 ms; 512 graph steps 8.07 ms; 4 slow steps 96 ms; 31 prefills 1161 ms; 753.9 tok/s"
+s60-05,2026-12-08,60-pool-row-order,serving,base descending reuse 4 runs,test-fast,on,512x128 c=8,throughput,680.9,tok/s,"runs 726.7, 635.0, 724.4, 637.5; TPOT 9.88 TTFT 209.1; c=1 TPOT 7.39 TTFT 45.7"
+s60-06,2026-12-08,60-pool-row-order,serving,ascending reuse 4 runs,test-fast,on,512x128 c=8,throughput,761.5,tok/s,"runs 759.5, 760.1, 760.7, 765.6; TPOT 9.25 TTFT 164.9; c=1 TPOT 7.31 TTFT 45.5"
+s60-07,2026-12-08,60-pool-row-order,profile,SGLang 1.0.0 nsys c=8 greedy,n/a,on,c=8 decode step,step_period,7.89,ms,"median; kernel sum 7.37 ms; mlxcel same mode 7.85 ms"

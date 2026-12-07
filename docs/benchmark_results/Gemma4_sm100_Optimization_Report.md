@@ -1245,6 +1245,29 @@ An earlier set with the SDPA bucket alone gave the same c=1 TTFT (44.9 ms) and c
 
 Planning cohorts at all costs TTFT: every prompt of a wave waits for the whole cohort before any first token, so mean c=8 TTFT is about 250 ms against Step 58's 188. Gemma 4 therefore reports `supports_batched_prefill` only under `MLXCEL_GEMMA4_COHORT_PREFILL=1`, and the default serving path is Step 58's one prefill per request plus the two buckets. The cohort code stays in tree, tested and opt-in, for longer prompts or a GEMM-bound prefill where one `[B, L]` forward may pay off. Why it loses at 512 tokens is not settled; the plan builds above hit both arms alike, so they do not explain it.
 
+## Step 60: recycled pool rows handed to a prefill in ascending order
+
+Against SGLang's own c=8 profile (`sg8`, same client), the decode step is no longer the gap: under the same nsys mode the median eight-row step is 7.85 ms for mlxcel and 7.89 ms for SGLang (SGLang's kernel sum is 7.37 ms, led by FlashInfer's CUTLASS GEMMs). The c=8 TPOT gap (9.1 against 7.55 ms) sits between decode steps.
+
+An nsys run of the `serving_compare` workload itself (warmup 8, then 32 prompts of 525 tokens at c=8, Gemma sampling) split the 6.09 s measure window into 527 graph decode steps (4.17 s, 7.90 ms each), 8 prefill intervals (1.14 s, 0.72 s of it kernels) and 12 steps of 16 to 115 ms with almost no kernel time (0.70 s wall, 0.07 s busy). The slowest of those held 8649 kernels and no forward: for each of 4 admitted prompts, 2 sides and 60 layers one `unary_v` plus 17 `copy_gg_nd` of 32 tokens (16 full blocks and one of 13), built as a graph with 8645 `cudaGraphAddKernelNode`, 87 `cudaGraphExecUpdate` and 10 `cudaGraphInstantiate` calls.
+
+These are `PagedBlockPool::write_prefill_runs` writes. Step 49 made a prefill write each layer in contiguous runs, one `slice_update` per run and side, but a run only extends while the next block's row follows the last. Freed rows go on a last-in first-out list, and they are freed head first (a sliding layer retiring its window, a prompt-cache entry handing its block table back), so a prompt drawing on them got its rows in descending order and every block became its own run. The first wave of a run gets fresh, ascending rows, which is why the cost only showed after it.
+
+The fix keeps each layer's free list in descending order before a multi-block prefill write (a sort only when it is not already sorted), so the span pops the smallest rows first and rows that were contiguous merge again. The stored bytes do not change; only the physical row a block lands on does, so no logit trace applies. Single-block writes and decode writes keep their order. `write_prefill_reuses_released_rows_in_ascending_order` releases a four-block sequence head first and checks the next prefill gets rows `[0, 1, 2, 3]` and gathers byte-identically; without the sort it gets `[3, 2, 1, 0]` and fails. `slab_growth_appends_without_copy_and_fragmented_gather_round_trips` needed a scattered block table across slabs and got it from that last-in first-out reuse, so its third sequence is now written one block at a time, which keeps the old pop order.
+
+The same nsys run with the fix: the measure window 5.41 s (from 6.09), idle 0.50 s (from 1.18), 4 slow steps for 96 ms (from 12 for 695 ms); 753.9 tok/s against 668.7 for the profiled runs.
+
+A negative result came first: with `MLXCEL_PROMPT_CACHE_ENABLED=0` (three interleaved pairs) c=8 was slower, 669.8 tok/s (665.5, 707.2, 636.6) against 716.2 (711.1, 702.1, 735.3) with the cache on. Its profile has the slow steps cut to 273 ms but 34 single prefills (1.95 s) in place of 8 batched ones (1.14 s): the batched prefill path is not taken without the cache.
+
+`serving_compare` 512x128 with Gemma sampling, four interleaved pairs (c=1 in the first), the base arm being the same build with the sort disabled:
+
+| Arm | c=1 TPOT | c=1 TTFT | c=8 tok/s | c=8 mean | c=8 TPOT | c=8 TTFT (p99) |
+|---|---|---|---|---|---|---|
+| Base (descending reuse) | 7.39 ms | 45.7 ms | 726.7, 635.0, 724.4, 637.5 | 680.9 | 9.88 ms | 209.1 ms (506) |
+| Ascending reuse | 7.31 ms | 45.5 ms | 759.5, 760.1, 760.7, 765.6 | 761.5 | 9.25 ms | 164.9 ms (294) |
+
+c=8 throughput rises 11.8%, and the recurring low run every arm since Step 53 showed (590 to 670 tok/s) is gone: the four runs now spread 6 tok/s. c=8 TTFT is below SGLang's (168 to 194 ms). Against SGLang at c=8 (884 to 911 tok/s, TPOT 7.55 ms), the remaining gap is prefill time (1.16 s of the 5.41 s window, 0.82 s of it kernels) and the 7.9 ms step under concurrent prefills.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1314,3 +1337,4 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |
 | Gemma 4 batched prefill (one `[B, L]` forward per cohort) | done as opt-in, Step 59 (`MLXCEL_GEMMA4_COHORT_PREFILL=1`); about 5% slower at c=8, cause not settled |
 | Plan and heuristic caches keyed on exact prefill shapes (cuDNN SDPA, cuBLASLt) | done, Step 59: length buckets for both, default on; c=1 p99 TTFT 109 to 47 ms |
+| Prefill KV writes split per block after the first wave (recycled pool rows reused in descending order) | done, Step 60: ascending reuse, c=8 680.9 to 761.5 tok/s, low-run outlier gone |
