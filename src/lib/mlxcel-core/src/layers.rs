@@ -7383,8 +7383,18 @@ mod tests {
     /// dequantize + hipBLASLt route, so the ROCm block below checks the
     /// guarantee itself on shapes that reach other routes: any shape the rule
     /// accepts must match, and a shape whose bytes differ must be refused.
+    ///
+    /// The byte-identity guarantee is a Metal property: it is what the M1
+    /// measurements (#1994, #2001) established, and `prefill_dense_gemm_eligible`
+    /// is backend-blind, so a CPU or CUDA run of this shape would pick the dense
+    /// GEMM and compare it against `quantized_matmul` on paths nothing measured
+    /// equal. Off a Metal build there is no claim to check, so the test returns
+    /// early; the gate is the build feature, as elsewhere in this crate.
     #[test]
     fn prefill_dense_gemm_matches_qmm_bytes_where_eligible() {
+        if !cfg!(feature = "metal") {
+            return;
+        }
         let (rows, k) = (1024, 2048);
         for dt in [crate::dtype::FLOAT16, crate::dtype::BFLOAT16] {
             let x = ffi::astype(&seeded(&[1, rows, k], 11), dt);
