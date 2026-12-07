@@ -748,3 +748,48 @@ fn the_warmup_opt_out_follows_the_segment_path() {
         None
     ));
 }
+
+/// The segment check builds the raw JSON messages to scan them, and the
+/// raw-render branch that follows consumes what it built instead of building
+/// the same messages again (issue #3796).
+#[tokio::test]
+async fn a_flat_qwen4_request_builds_the_raw_json_messages_once() {
+    use crate::server::chat_request::{
+        raw_json_message_builds_for_test, reset_raw_json_message_builds_for_test,
+    };
+    let processor = qwen4_processor(Arc::new(char_tokenizer()));
+    let req: crate::server::types::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "Qwen4-35B-A3B-4bit-text",
+        "messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "f", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ],
+        "chat_template_kwargs": {"reasoning_effort": "high", "preserve_thinking": true},
+    }))
+    .expect("request deserializes");
+
+    reset_raw_json_message_builds_for_test();
+    let prepared = Box::pin(crate::server::chat_request::prepare_chat_request(
+        &processor, &req, None,
+    ))
+    .await
+    .unwrap();
+    // Nothing spells a control token, so the segment path hands the request
+    // back and the ids stay flat.
+    assert!(prepared.prompt_token_ids.is_none());
+    assert!(
+        prepared.prompt.contains("sunny"),
+        "the tool history reached the prompt: {}",
+        prepared.prompt
+    );
+    assert_eq!(
+        raw_json_message_builds_for_test(),
+        1,
+        "the segment check's raw JSON messages are reused by the raw-render branch"
+    );
+}

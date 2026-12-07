@@ -123,6 +123,29 @@ fn history_boundary_render_attempted() {
 #[cfg(not(test))]
 fn history_boundary_render_attempted() {}
 
+#[cfg(test)]
+thread_local! {
+    static RAW_JSON_MESSAGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_raw_json_message_builds_for_test() {
+    RAW_JSON_MESSAGE_BUILDS.with(|builds| builds.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn raw_json_message_builds_for_test() -> usize {
+    RAW_JSON_MESSAGE_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn raw_json_message_built() {
+    RAW_JSON_MESSAGE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
+#[cfg(not(test))]
+fn raw_json_message_built() {}
+
 pub(crate) struct PreparedChatRequest {
     pub(crate) prompt: String,
     /// Token ids a native (non-Jinja) chat renderer produced for this prompt
@@ -1109,6 +1132,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     // appended (#3785): the continued text, used in place of the ordinary
     // append below so the ids and the text stay one encoding.
     let mut qwen4_continued: Option<String> = None;
+    // The raw JSON messages the Qwen4 segment check already built, when it ran
+    // and handed the request back to the flat render. The raw-render branch
+    // below reuses them instead of building and scanning the same messages a
+    // second time (issue #3796).
+    let mut qwen4_raw_messages: Option<serde_json::Value> = None;
     let (prompt, history_render, root_render) = if processor.deepseek_v4().is_some() {
         // DeepSeek-V4 renders through the native port of its official
         // encoder (#3205) instead of the checkpoint template, which ignores
@@ -1155,7 +1183,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             native_tokens = Some(super::deepseek_vl2_chat::encode_turns(tokenizer, &turns)?);
         }
         (turns.concat(), None, None)
-    } else if let Some(segmented) = qwen4_segmented_prompt(
+    } else if let Some(segmented) = match qwen4_segmented_prompt(
         processor,
         request,
         preserve_thinking,
@@ -1165,6 +1193,12 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         declared_images + declared_audio + declared_videos > 0,
         thinking_markers,
     )? {
+        super::qwen4_chat_segments::Qwen4Prompt::Segmented(segmented) => Some(segmented),
+        super::qwen4_chat_segments::Qwen4Prompt::Flat(raw_messages) => {
+            qwen4_raw_messages = raw_messages;
+            None
+        }
+    } {
         // Qwen4 (issues #3767, #3785): some message text or the prefill
         // spells a control token, so the prompt is encoded by data segment
         // and its ids are final. No boundary render is kept: a history string
@@ -1184,20 +1218,29 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         // shape. The typed `ChatMessage` path only carries role + flattened
         // text, which would otherwise drop image/audio/video positions before
         // processor-aware templates can render their placeholder tokens.
-        let mut raw_messages = build_raw_json_messages_with_thinking(
-            request,
-            preserve_thinking,
-            processor.numbered_image_tags(),
-            processor.keeps_typed_media_content(),
-        );
+        let mut raw_messages = match qwen4_raw_messages.take() {
+            // The Qwen4 segment check already built these and popped the
+            // prefill turn, so only the media filtering is still owed.
+            Some(raw_messages) => raw_messages,
+            None => {
+                let mut raw_messages = build_raw_json_messages_with_thinking(
+                    request,
+                    preserve_thinking,
+                    processor.numbered_image_tags(),
+                    processor.keeps_typed_media_content(),
+                );
+                // Under a prefill the continuation message is not rendered by
+                // the template: it is appended after the generation prompt
+                // below.
+                if prefill.is_some()
+                    && let Some(array) = raw_messages.as_array_mut()
+                {
+                    array.pop();
+                }
+                raw_messages
+            }
+        };
         drop_unsupported_media_items(&mut raw_messages, processor);
-        // Under a prefill the continuation message is not rendered by the
-        // template: it is appended after the generation prompt below.
-        if prefill.is_some()
-            && let Some(array) = raw_messages.as_array_mut()
-        {
-            array.pop();
-        }
         // Build the stripped ChatMessages in parallel so the fallback path can
         // use them without re-running strip_rolling_checkpoint.
         let stripped = build_chat_messages_with_thinking(
@@ -1523,9 +1566,12 @@ fn prepare_kimi_k3_chat_request(
 /// Render and encode a Qwen4 (`qwen4_moe`) prompt by data segment when the
 /// request needs it (issues #3767, #3785, [`super::qwen4_chat_segments`]).
 ///
-/// `Ok(None)` hands the request back to the ordinary render: the loaded model
-/// is not a Qwen4 one, or neither the message text nor the prefill spells a
-/// control token, so the flat encoding already is the reference's.
+/// [`Qwen4Prompt::Flat`] hands the request back to the ordinary render: the
+/// loaded model is not a Qwen4 one, or neither the message text nor the prefill
+/// spells a control token, so the flat encoding already is the reference's. It
+/// carries the raw JSON messages this check had to build, with the prefill turn
+/// already popped, so the raw-render branch that follows does not build and
+/// scan them a second time (issue #3796).
 ///
 /// A prefill is handled here rather than handed back: the trailing assistant
 /// message is left out of the render, and its text is appended after the
@@ -1553,9 +1599,9 @@ fn qwen4_segmented_prompt(
     prefill: Option<&super::assistant_prefill::AssistantPrefill>,
     declares_media: bool,
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
-) -> Result<Option<super::qwen4_chat_segments::SegmentedPrompt>> {
+) -> Result<super::qwen4_chat_segments::Qwen4Prompt> {
     let Some(encoder) = processor.qwen4_segments() else {
-        return Ok(None);
+        return Ok(super::qwen4_chat_segments::Qwen4Prompt::Flat(None));
     };
     let mut raw_messages = build_raw_json_messages_with_thinking(
         request,
@@ -1576,7 +1622,9 @@ fn qwen4_segmented_prompt(
     let spelled = encoder.messages_spell_control_token(&raw_messages)
         || prefill.is_some_and(|prefill| encoder.spells_control_token(&prefill.text));
     if !spelled {
-        return Ok(None);
+        return Ok(super::qwen4_chat_segments::Qwen4Prompt::Flat(Some(
+            raw_messages,
+        )));
     }
     if declares_media {
         return Err(anyhow::Error::new(
@@ -1609,7 +1657,7 @@ fn qwen4_segmented_prompt(
                 .map_err(|msg| anyhow::Error::new(Qwen4PrefillRefused(msg)))
         },
     )
-    .map(Some)
+    .map(super::qwen4_chat_segments::Qwen4Prompt::Segmented)
     .map_err(qwen4_segment_failure)
 }
 
@@ -2482,6 +2530,7 @@ fn build_raw_json_messages_with_thinking(
     image_tags: Option<NumberedImageTags>,
     keeps_typed_media_content: bool,
 ) -> serde_json::Value {
+    raw_json_message_built();
     let mut ordered_media =
         OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     // Decide which assistant messages (by index) need their think blocks

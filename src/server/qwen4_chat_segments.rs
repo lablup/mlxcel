@@ -747,6 +747,24 @@ pub(crate) struct SegmentedPrompt {
     pub(crate) ids: Vec<i32>,
 }
 
+/// What a Qwen4 request's segment check found.
+///
+/// The check has to build the raw JSON messages to scan them, so it reports
+/// them back instead of discarding them: the ordinary raw-render branch that
+/// follows would otherwise build and scan the same messages a second time
+/// (issue #3796). `Flat` carries them with the prefill turn already popped, the
+/// shape that branch consumes; a request with no Qwen4 encoder attached has no
+/// messages to carry, and the branch builds its own.
+#[derive(Debug, Clone)]
+pub(crate) enum Qwen4Prompt {
+    /// The text spells a control token: the prompt is encoded by data segment
+    /// and its ids are final.
+    Segmented(SegmentedPrompt),
+    /// The flat render is the reference's. Carries the raw JSON messages the
+    /// scan built, when one was built at all.
+    Flat(Option<serde_json::Value>),
+}
+
 /// Render `messages` with message text marked as data, append an optional
 /// continuation (an assistant prefill) inside its own data span, and encode
 /// the whole by segment. The caller has already decided the path applies.
