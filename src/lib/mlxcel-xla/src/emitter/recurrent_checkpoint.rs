@@ -535,7 +535,23 @@ impl Config {
             // torch `[C, 1, K]`, or the MLX conversion's `[C, K, 1]` (same bytes).
             let conv = format!("{m}conv1d.weight");
             let conv_shape = shape(&conv)?.as_slice();
-            let ok = conv_shape == [cd, 1, k] || conv_shape == [cd, k, 1];
+            let mlx_layout = conv_shape == [cd, k, 1];
+            // An mlx-lm conversion has already folded every muP multiplier
+            // into its weights, while this emitter applies them at runtime
+            // (issue #3806). The layout is the only evidence available here,
+            // so a folded checkpoint is refused rather than scaled twice.
+            // `key_multiplier` is the exception mlx-lm never folds, but one
+            // unfolded factor does not make the rest safe.
+            if mlx_layout && self.applies_mup_multipliers() {
+                return Err(format!(
+                    "checkpoint tensor {conv} has the mlx-lm conversion layout [{cd}, {k}, 1] \
+                     ({conv_shape:?}); that checkpoint already has the Falcon-H1 muP multipliers \
+                     folded into its weights, and the OpenXLA path applies them at runtime, so it \
+                     would scale them twice. Use the original Hugging Face checkpoint \
+                     (tiiuae/Falcon-H1-0.5B-Instruct) on this path"
+                ));
+            }
+            let ok = conv_shape == [cd, 1, k] || mlx_layout;
             expect(&conv, ok, format!("[{cd}, 1, {k}]"))?;
             if ssm.use_conv_bias {
                 vector(&format!("{m}conv1d.bias"), cd)?;

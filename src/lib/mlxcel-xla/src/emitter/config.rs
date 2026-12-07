@@ -883,6 +883,19 @@ impl Config {
             .is_some_and(|moe| moe.scoring == MoeScoring::Softmax)
     }
 
+    /// Whether this config makes the emitter multiply weights at runtime by a
+    /// muP multiplier read from `config.json`.
+    ///
+    /// True for Falcon-H1, whose `ssm`, `embedding`, `lm_head`, `attention`,
+    /// `ssm` and `mlp` multipliers the OpenXLA path applies while emitting
+    /// (issue #3414). An mlx-lm conversion has already folded the same factors
+    /// into its weights, so the layout check in the recurrent checkpoint reader
+    /// uses this to refuse one instead of scaling it twice (issue #3806).
+    #[must_use]
+    pub fn applies_mup_multipliers(&self) -> bool {
+        self.falcon_h1.is_some()
+    }
+
     /// Hard-coded Llama-3.2-1B-Instruct values (config.json of the spike model).
     pub fn llama_3_2_1b() -> Self {
         Config {
