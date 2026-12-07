@@ -1406,13 +1406,22 @@ bool mlxcel_nvfp4_w4a4_gemm(
     const char* e = std::getenv("MLXCEL_NVFP4_W4A4_NARROW");
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
-  // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 16 or 32 for the 8- or
-  // 16-wide 1-SM tile.
+  // A 128-wide activation tile on the SM pair once a GEMM has 128 rows or
+  // more (prefill). Measured on a B200, Gemma 4 31B, 1024 rows: gate+up 135.6
+  // to 96.7 us, down 67.5 to 51.9 us; pp512 16040 to 16870 tok/s; the sums
+  // are unchanged (one MMA chain along K per output). A 256-wide tile halved
+  // pp512 (7225 tok/s). MLXCEL_NVFP4_W4A4_WIDE=0 keeps the 64-wide tile.
+  static const bool wide = [] {
+    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_WIDE");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 2 for the 128-wide 2-SM
+  // tile, 16 or 32 for the 8- or 16-wide 1-SM tile.
   auto run = [&](auto tag, auto n_tag) {
     using TD = decltype(tag);
     constexpr int kTag = decltype(n_tag)::value;
-    constexpr bool kTwo = kTag == 1;
-    constexpr int kTileN = kTag >= 16 ? kTag / 2 : 64;
+    constexpr bool kTwo = kTag == 1 || kTag == 2;
+    constexpr int kTileN = kTag >= 16 ? kTag / 2 : (kTag == 2 ? 128 : 64);
     using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN>::Kernel;
     if (kTwo && M % 256 != 0) {
       return;
@@ -1483,6 +1492,9 @@ bool mlxcel_nvfp4_w4a4_gemm(
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 16>{});
     } else if (narrow && rows <= 16) {
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 32>{});
+    }
+    if (two_sm && !launched && wide && rows >= 128) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 2>{});
     }
     if (two_sm && !launched) {
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});

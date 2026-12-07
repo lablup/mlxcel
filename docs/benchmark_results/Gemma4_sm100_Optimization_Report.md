@@ -1285,6 +1285,41 @@ The Step 60 arm hit the low-run mode twice in three runs (see the corrected Step
 
 Cohort prefill rechecked on the Step 60 binary (`MLXCEL_GEMMA4_COHORT_PREFILL=1`, three interleaved pairs): 673.1, 693.5, 722.5 tok/s against 772.4, 762.4, 770.1 with it off, TTFT 239 against 160 ms. Under nsys the cohort run batched 31 prefills into 8, but total prefill GPU busy time stayed at 776 ms against 820 ms: GEMMs got about 20% cheaper per prompt, while the cohort's norms, attention (bucket padded to the longest prompt) and per-layer copies grew, and one cohort had a 42 ms host gap. Batching prompts does not help until per-token prefill work comes down, so it stays opt-in.
 
+## Step 62: W4A4 prefill GEMMs on a 128-wide activation tile
+
+SGLang's FP4 GEMMs cost 6.2 ms for one 525-token prompt and 18.5 ms for a batch of seven (2.6 ms a prompt); mlxcel's W4A4 MLP GEMMs cost 7.2 ms for one prompt and 24 ms for a four-prompt cohort. Every W4A4 GEMM ran on the 2-SM tile that is 64 wide on the activation side, the shape chosen for decode. GEMMs with 128 rows or more now take a 2-SM tile 128 wide (`W4A4Gemm<TD, true, 128>`); `MLXCEL_NVFP4_W4A4_WIDE=0` keeps the 64-wide tile.
+
+| 1024-row chunk (logit trace, nsys) | 64-wide | 128-wide |
+|---|---|---|
+| gate+up GEMM | 135.6 us | 96.7 us |
+| down GEMM | 67.5 us | 51.9 us |
+
+| pp512/tg256 | 64-wide | 128-wide |
+|---|---|---|
+| prefill, five runs | 16036, 16040, 16240, 16142, 16772 (avg 16246) | 16863, 16877, 17069, 16948, 17072 (avg 16966) |
+| decode | 134.47 to 134.98 | 134.54 to 134.82 |
+
+Each output is still one MMA chain along K, so the 1024-token logit trace is byte-identical with and without it (and against Step 61's), and `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` (300 rows on the new tile against 21 rows on the old one) passes. A 256-wide 2-SM tile ran pp512 at 7225 tok/s and was dropped. In serving the gain is a few ms of TTFT per prompt and was not separable from noise in three pairs.
+
+Parked alongside: giving the static activation quantization eight values a lane for prefill-sized inputs (`parked/cuda-nvfp4-quant-static-two-lanes.patch`). Byte-identical (packing the halves in the wrong order breaks 99.4% of trace positions, so the branch is reached), but pp512 moved within noise in both directions and decode read 0.35% lower in five pairs.
+
+## Step 63: paged split attention takes its split count at runtime
+
+The recurring low c=8 run (640 to 690 tok/s against 760 to 775) happens exactly when the server log shows a decode graph captured for batch 7: one request of a wave arrives after the other seven have started decoding. A client that sends seven requests and then one more 300 ms later, against a fresh server, reproduces it: the first 7+1 wave stalled 2967 to 3473 ms between two tokens, and the first wave at an unseen batch size of 5 or 3 stalled 3.4 and 6.0 s, while a repeat of either pattern stalled only 94 to 224 ms (the late prompt's own prefill).
+
+The stalls are NVRTC compilations. The paged split attention kernels (`paged_decode_split_tcr`, `_fp8`, and the combine) took the split count as a template argument, and the split count follows the batch size and KV tier (`sm_count / (head blocks x rows)`), so every new combination compiled a new split and combine kernel, 1.3 to 1.6 s each, inside a decode step; the PTX cache held 20 `tcr` and 48 `fp8` variants. The split count is only a loop bound and an index stride, so it now comes from the grid (`gridDim.y`) in the split kernels and from the partials' shape in the combine, and it is no longer part of the cache key: one kernel per head dim serves every batch size.
+
+The logit trace at eight rows through the FP8 pool is byte-identical to the template version; reading one split too many (`gridDim.y + 1`) aborts the trace, so the kernel is the one run. `paged_decode_split_matches_the_gathered_window` and `paged_decode_split_fp8_is_bit_identical_to_its_decoded_values` pass. The repro on a second server start (kernels cached once): first 7+1 wave 297 ms, unseen batch sizes 6 and 2 at 186 and 209 ms.
+
+Serving 512x128 c=8, each run with an empty PTX cache (`MLX_PTX_CACHE_DIR`), as a newly deployed server sees it:
+
+| Arm | runs (tok/s) | 7+1 waves |
+|---|---|---|
+| split count as template argument | 301.9, 774.1, 774.8, 768.2 | run 1 (TTFT 1348 ms, p99 5270 ms) |
+| split count at runtime | 769.5, 775.1, 769.6, 769.4 | none |
+
+A late request still costs its wave one prefill and a batch-7 graph capture (about 30 ms), which SGLang avoids by padding to captured batch sizes; Gemma 4 rows keep model-owned layer state, so mlxcel's decode padding does not apply to them yet. The `rs` arm also carried the parked quantization change.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1355,3 +1390,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma 4 batched prefill (one `[B, L]` forward per cohort) | done as opt-in, Step 59 (`MLXCEL_GEMMA4_COHORT_PREFILL=1`); about 5% slower at c=8, cause not settled |
 | Plan and heuristic caches keyed on exact prefill shapes (cuDNN SDPA, cuBLASLt) | done, Step 59: length buckets for both, default on; c=1 p99 TTFT 109 to 47 ms |
 | Prefill KV writes split per block after the first wave (recycled pool rows reused in descending order) | done, Step 60: ascending reuse, c=8 680.9 to 761.5 tok/s |
+| W4A4 prefill GEMMs on the decode-shaped 64-wide tile | done, Step 62: 128-wide 2-SM tile at 128 rows or more, pp512 +4.4% |
+| Low c=8 runs when a request joins its wave late (NVRTC compiles per batch size in paged split attention) | done, Step 63: split count at runtime, first 7+1 wave 3 s to 0.3 s |
+| Decode padding for Gemma 4 rows (model-owned layer state) | open |

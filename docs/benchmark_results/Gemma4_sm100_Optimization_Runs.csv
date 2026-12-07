@@ -559,3 +559,13 @@ s61-01,2026-12-08,61-sdpa-pad-tail,serving,Step 60 binary 3 runs,test-fast,on,51
 s61-02,2026-12-08,61-sdpa-pad-tail,serving,tail-only zero fill 3 runs,test-fast,on,512x128 c=8,throughput,766.3,tok/s,"runs 771.3, 768.1, 759.5; TPOT 9.21 TTFT 160.2; c=1 TPOT 7.33"
 s61-03,2026-12-08,61-sdpa-pad-tail,serving,cohort prefill on 3 runs,test-fast,on,512x128 c=8,throughput,696.4,tok/s,"runs 673.1, 693.5, 722.5; TTFT 239.4; off arm 772.4, 762.4, 770.1"
 s61-04,2026-12-08,61-sdpa-pad-tail,profile,cohort prefill on nsys,test-fast,on,c=8 prefill busy,busy,776.1,ms,"8 prefill intervals wall 1126.6; row path 31 intervals busy 820.2"
+s62-01,2026-12-08,62-w4a4-wide-tile,kernel,gate+up 1024 rows 64-wide,test-fast,on,1024-row chunk,gemm,135.6,us,nsys logit trace
+s62-02,2026-12-08,62-w4a4-wide-tile,kernel,gate+up 1024 rows 128-wide,test-fast,on,1024-row chunk,gemm,96.7,us,down 67.5 to 51.9 us
+s62-03,2026-12-08,62-w4a4-wide-tile,model,64-wide 5 runs,test-fast,on,pp512/tg256 warmup200,prefill,16246,tok/s,"16036, 16040, 16240, 16142, 16772"
+s62-04,2026-12-08,62-w4a4-wide-tile,model,128-wide 5 runs,test-fast,on,pp512/tg256 warmup200,prefill,16966,tok/s,"16863, 16877, 17069, 16948, 17072; decode 134.54 to 134.82"
+s62-05,2026-12-08,62-w4a4-wide-tile,model,256-wide 2SM,test-fast,on,pp512/tg256 warmup200,prefill,7225,tok/s,dropped
+s62-06,2026-12-08,62-w4a4-wide-tile,model,quant two lanes (parked),test-fast,on,pp512/tg256 warmup200,decode,134.07,tok/s,"off 134.55 over five pairs; prefill within noise"
+s63-01,2026-12-08,63-runtime-splits,serving,repro fresh server template splits,test-fast,on,7+1 first wave,max_itl,2967,ms,"second start 3473; unseen batch 5: 3377, batch 3: 6018"
+s63-02,2026-12-08,63-runtime-splits,serving,repro runtime splits second start,test-fast,on,7+1 first wave,max_itl,297,ms,"unseen batch 6: 186, batch 2: 209"
+s63-03,2026-12-08,63-runtime-splits,serving,template splits empty PTX cache 4 runs,test-fast,on,512x128 c=8,throughput,654.8,tok/s,"runs 301.9, 774.1, 774.8, 768.2; run 1 had a 7+1 wave"
+s63-04,2026-12-08,63-runtime-splits,serving,runtime splits empty PTX cache 4 runs,test-fast,on,512x128 c=8,throughput,770.9,tok/s,"runs 769.5, 775.1, 769.6, 769.4; TPOT 9.19 TTFT 154.8"
