@@ -1266,7 +1266,24 @@ A negative result came first: with `MLXCEL_PROMPT_CACHE_ENABLED=0` (three interl
 | Base (descending reuse) | 7.39 ms | 45.7 ms | 726.7, 635.0, 724.4, 637.5 | 680.9 | 9.88 ms | 209.1 ms (506) |
 | Ascending reuse | 7.31 ms | 45.5 ms | 759.5, 760.1, 760.7, 765.6 | 761.5 | 9.25 ms | 164.9 ms (294) |
 
-c=8 throughput rises 11.8%, and the recurring low run every arm since Step 53 showed (590 to 670 tok/s) is gone: the four runs now spread 6 tok/s. c=8 TTFT is below SGLang's (168 to 194 ms). Against SGLang at c=8 (884 to 911 tok/s, TPOT 7.55 ms), the remaining gap is prefill time (1.16 s of the 5.41 s window, 0.82 s of it kernels) and the 7.9 ms step under concurrent prefills.
+c=8 throughput rises 11.8%, and c=8 TTFT is below SGLang's (168 to 194 ms). The four runs spread only 6 tok/s here, but the recurring low run is not gone: the same binary gave 753.0, 640.5 and 669.1 tok/s in Step 61's pairs. Low runs capture decode graphs for batch 7 and 1 as well as 8; one request falls out of step with its wave, and every later wave then pays a second prefill and some partial-batch decode steps. Against SGLang at c=8 (884 to 911 tok/s, TPOT 7.55 ms), the remaining gap is prefill time (1.16 s of the 5.41 s window, 0.82 s of it kernels) and the 7.9 ms step under concurrent prefills.
+
+## Step 61: SDPA prefill bucket zeroes only the padded tail
+
+Step 59's prefill bucket pads q, k and v to a multiple of 128 before cuDNN. `pad_kv_to_bucket` allocated the bucket, filled all of it with zeros and then copied the real rows over the fill, so every row was written twice. On a 525-token Gemma 4 prompt (bucket 640) the fills were `copy_s` launches of 10 to 15 us, three per layer: 1.4 ms of the 28.9 ms of kernels in one prefill. The copy now writes the real rows into fresh memory and a strided zero copy covers rows `len..bucket` only.
+
+`bucketed_prefill_attention_matches_the_f32_reference_across_lengths` passes; pointing the zero copy at offset 0 instead of the tail (zeroing real rows) fails it, so the test reaches the changed branch.
+
+Serving A/B, 512x128, Gemma sampling, interleaved against the Step 60 binary:
+
+| Arm | c=8 runs (tok/s) | mean | TPOT | TTFT | c=1 TPOT |
+|---|---|---|---|---|---|
+| Step 60 | 753.0, 640.5, 669.1 | 687.5 | 9.80 | 183.3 | 7.33 |
+| tail-only zero | 771.3, 768.1, 759.5 | 766.3 | 9.21 | 160.2 | 7.33 |
+
+The Step 60 arm hit the low-run mode twice in three runs (see the corrected Step 60 note); the padding arm did not in three. Compared with Step 60's clean runs (761.5) the gain is about 5 tok/s and 5 ms of TTFT, in line with 1.4 ms less work per prefill.
+
+Cohort prefill rechecked on the Step 60 binary (`MLXCEL_GEMMA4_COHORT_PREFILL=1`, three interleaved pairs): 673.1, 693.5, 722.5 tok/s against 772.4, 762.4, 770.1 with it off, TTFT 239 against 160 ms. Under nsys the cohort run batched 31 prefills into 8, but total prefill GPU busy time stayed at 776 ms against 820 ms: GEMMs got about 20% cheaper per prompt, while the cohort's norms, attention (bucket padded to the longest prompt) and per-layer copies grew, and one cohort had a 42 ms host gap. Batching prompts does not help until per-token prefill work comes down, so it stays opt-in.
 
 ## Build times on this host
 
@@ -1337,4 +1354,4 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |
 | Gemma 4 batched prefill (one `[B, L]` forward per cohort) | done as opt-in, Step 59 (`MLXCEL_GEMMA4_COHORT_PREFILL=1`); about 5% slower at c=8, cause not settled |
 | Plan and heuristic caches keyed on exact prefill shapes (cuDNN SDPA, cuBLASLt) | done, Step 59: length buckets for both, default on; c=1 p99 TTFT 109 to 47 ms |
-| Prefill KV writes split per block after the first wave (recycled pool rows reused in descending order) | done, Step 60: ascending reuse, c=8 680.9 to 761.5 tok/s, low-run outlier gone |
+| Prefill KV writes split per block after the first wave (recycled pool rows reused in descending order) | done, Step 60: ascending reuse, c=8 680.9 to 761.5 tok/s |

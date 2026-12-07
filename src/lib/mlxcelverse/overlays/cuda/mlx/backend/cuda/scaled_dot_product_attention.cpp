@@ -484,21 +484,40 @@ array pad_kv_to_bucket(
     int bucket,
     Stream s) {
   Shape padded_shape = kv.shape();
+  int len = padded_shape[2];
   padded_shape[2] = bucket;
   array padded(padded_shape, kv.dtype(), nullptr, {});
-  array zero(0, kv.dtype());
-  encoder.add_temporary(zero);
-  fill_gpu(zero, padded, s);
+  padded.set_data(cu::malloc_async(padded.nbytes(), encoder));
+  Strides out_strides = make_contiguous_strides(padded_shape);
   copy_gpu_inplace(
       kv,
       padded,
       kv.shape(),
       kv.strides(),
-      make_contiguous_strides(padded_shape),
+      out_strides,
       /* i_offset */ 0,
       /* o_offset */ 0,
       CopyType::GeneralGeneral,
       s);
+  // Zero only the rows past the real length. Filling the whole bucket first
+  // and copying over it wrote every row twice: on a 525-token Gemma 4 prefill
+  // (bucket 640) the three fills cost about 34 us a layer, 1.4 ms a prompt.
+  if (bucket > len) {
+    array zero(0, kv.dtype());
+    encoder.add_temporary(zero);
+    Shape tail_shape = padded_shape;
+    tail_shape[2] = bucket - len;
+    copy_gpu_inplace(
+        zero,
+        padded,
+        tail_shape,
+        Strides(tail_shape.size(), 0),
+        out_strides,
+        /* i_offset */ 0,
+        /* o_offset */ static_cast<int64_t>(len) * out_strides[2],
+        CopyType::GeneralGeneral,
+        s);
+  }
   encoder.add_temporary(padded);
   return padded;
 }
