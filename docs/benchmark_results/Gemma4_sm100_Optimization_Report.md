@@ -1392,6 +1392,16 @@ The ceiling of this work is about 4.5 ms per prefill, about 3% of a c=8 wave; th
 
 **Cohort prefill** (`MLXCEL_GEMMA4_COHORT_PREFILL=1`, Step 59) rechecked on the Step 68 code, three interleaved pairs: 811.3, 770.6, 776.2 tok/s on against 797.1, 803.0, 795.9 off. TPOT improves on every run (8.54 to 8.67 against 8.81 to 8.86 ms) and TTFT worsens (172 to 225 against 150 to 157 ms, p99 up to 459). Under nsys the cohorts were 4, 3 and 1 prompts, and a cohort of four kept the GPU busy about 100 ms, 25 ms a prompt against about 26 alone: per prompt the bf16 GEMMs fell from 7.6 to 5.8 ms and the W4A4 GEMMs from 5.8 to 3.9 ms, while attention, padded to the longest prompt, rose from 2.1 to 3.8 ms. It stays opt-in.
 
+## Step 71: multi-row causal prefill folds the batch into the heads
+
+The cohort profile of Step 70 put attention at 3.8 ms a prompt against 2.1 alone, with nothing overlapping the kernels. In isolation, cuDNN's causal SDPA at `B = 4` took 5 to 12x one row's time for 4x the work: 388 against 30 us at head_dim 256 (32 query heads, 16 KV heads, 526 tokens) and 540 against 73 us at head_dim 512. `causal_attention` now runs a multi-row, multi-token causal call on CUDA as one row whose heads are the rows' heads side by side (`[B, H, L, D]` to `[1, B*H, L, D]`, keys and values likewise). Query head `b*H + h` still reads key head `b*Hkv + h/(H/Hkv)`, so each row's GQA pairing is unchanged and the output is bit-identical. Being in the shared function, it applies to every family whose batched prefill takes the maskless causal route; `MLXCEL_SDPA_BATCH_FOLD=0` turns it off.
+
+- `a_batched_causal_prefill_matches_each_row_alone` (bf16, head_dim 128/256/512, with and without a cache offset): bit-identical; it fails when the fold pairs the wrong key heads.
+- Batched logit trace (`lt66_off`): byte-identical.
+- Folded in isolation: 71 us (head_dim 256) and 245 us (head_dim 512) at `B = 4`.
+- In the cohort (nsys, 512x128 c=8): sliding SDPA 231 to 67 us at four rows and 265 to 55 us at three; global 427 to 233 and 335 to 175 us.
+- Serving with cohort prefill on, six runs: 721.9, 803.6, 818.4, 798.5, 777.6, 792.7 tok/s (mean 785.5), TPOT 8.47 to 9.08 ms, TTFT 167 to 246 ms; without the fold (three runs) 790.9, 768.0, 785.6. Cohort off: mean 792.4, TPOT 8.82 to 9.05, TTFT 151 to 172. The cohort's TPOT gain is real, but its TTFT cost still outweighs it, so it stays opt-in. The first run of each arm was low on every arm.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1472,4 +1482,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Overlap prefill graph build with GPU work (Step 69) | parked: within noise |
 | GPU outputs never reuse host-touched unified buffers (Step 70) | done: test slowdowns gone, serving unchanged |
 | Cohort prefill recheck (Step 70) | opt-in: TPOT better, TTFT worse |
+| Multi-row causal prefill folds batch into heads (Step 71) | done: cohort attention 3.4x faster, bit-identical |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

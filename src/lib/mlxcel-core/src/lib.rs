@@ -4987,8 +4987,62 @@ pub fn causal_attention(
         return layers::metal4_causal_attention(q, k, v, scale);
     }
 
+    if let Some(out) = batch_folded_causal_attention(q, k, v, scale) {
+        return out;
+    }
+
     ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
 }
+
+/// A multi-row causal prefill on CUDA, run as one row whose heads are the
+/// rows' heads side by side: `[B, H, L, D]` becomes `[1, B*H, L, D]`, and the
+/// keys and values `[1, B*Hkv, L, D]`. Query head `b*H + h` then reads key head
+/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had, so the result is
+/// bit-identical. cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
+/// over the same total work (a 526-token Gemma 4 cohort: 388 against 71 us at
+/// head_dim 256, 540 against 245 us at head_dim 512, Gemma 4 sm_100 report
+/// Step 71). `None` off CUDA, for one row, and for a single query.
+///
+/// Used by: [`causal_attention`] (batched prefill of every family that takes
+/// the maskless causal route, such as the Gemma 4 cohort prefill)
+fn batch_folded_causal_attention(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+) -> Option<UniquePtr<MlxArray>> {
+    let (qs, ks, vs) = (
+        ffi::array_shape(q),
+        ffi::array_shape(k),
+        ffi::array_shape(v),
+    );
+    if qs.len() != 4 || qs[0] <= 1 || qs[2] <= 1 || batch_fold_disabled() {
+        return None;
+    }
+    if hardware::gpu_backend_kind() != hardware::GpuBackendKind::Cuda {
+        return None;
+    }
+    let fold = |a: &MlxArray, s: &[i32]| reshape(a, &[1, s[0] * s[1], s[2], s[3]]);
+    let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
+        &fold(q, &qs),
+        &fold(k, &ks),
+        &fold(v, &vs),
+        scale,
+    );
+    Some(reshape(&out, &[qs[0], qs[1], qs[2], vs[3]]))
+}
+
+/// `MLXCEL_SDPA_BATCH_FOLD=0` keeps a multi-row causal prefill as one cuDNN
+/// call over the batch axis, for A/B traces of
+/// [`batch_folded_causal_attention`].
+fn batch_fold_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_BATCH_FOLD").as_deref() == Ok("0"))
+}
+
+#[cfg(test)]
+#[path = "causal_attention_batch_fold_tests.rs"]
+mod causal_attention_batch_fold_tests;
 
 /// Causal SDPA wrapper with transparent M5 Neural Accelerator routing.
 ///
