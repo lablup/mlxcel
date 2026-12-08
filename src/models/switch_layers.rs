@@ -1001,6 +1001,28 @@ impl SwitchLinear {
                          quantized `.scales`; the stacked weight carries none"
                     ));
                 }
+                // The unquantized MoE plane reaches MLX through `gather_mm`,
+                // whose CPU backend implements float32 only and throws on
+                // anything else. That throw crosses the cxx bridge as an
+                // uncatchable abort at the first routed forward pass, so a CPU
+                // process asked for an f16/bf16 plane is refused here instead
+                // (same reason as `validate_native_global_scale`, issue #2351).
+                let dtype = mlxcel_core::array_dtype(&weight);
+                if !mlxcel_core::default_device_is_gpu()
+                    && matches!(
+                        dtype,
+                        mlxcel_core::dtype::FLOAT16 | mlxcel_core::dtype::BFLOAT16
+                    )
+                {
+                    return Err(format!(
+                        "{prefix}: an f16/bf16 expert plane runs on MLX's `gather_mm`, whose CPU \
+                         backend implements float32 only and throws on every other dtype; this \
+                         process runs on the {} backend, so the load is refused rather than \
+                         aborting the first routed forward pass. Cast the expert stack to f32, or \
+                         run on a GPU backend",
+                        mlxcel_core::hardware::gpu_backend_kind().display_name()
+                    ));
+                }
                 Ok(Self::Regular { weight })
             }
         }
