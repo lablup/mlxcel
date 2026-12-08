@@ -610,3 +610,8 @@ s71-04,2026-12-08,71-sdpa-fold,serving,cohort prefill on with fold 6 runs,test-f
 s71-05,2026-12-08,71-sdpa-fold,serving,cohort prefill off 6 runs,test-fast,on,512x128 c=8,throughput,792.4,tok/s,"764.7, 797.0, 796.3, 792.0, 801.5, 802.7; TPOT 8.82-9.05; TTFT 151-172"
 s72-01,2026-12-09,72-cohort,serving,cohort prefill off 2 runs,test-fast,on,512x2 c=8,request_rate,28.28,req/s,"28.71, 27.84; TTFT 146.4, 151.0"
 s72-02,2026-12-09,72-cohort,serving,cohort prefill on 2 runs,test-fast,on,512x2 c=8,request_rate,31.31,req/s,"30.04, 32.58; TTFT 176.4, 158.1"
+s73-01,2026-12-09,73-hnr,kernel,head norm rope q d256 525 tokens one block per head (device offsets),test-fast,on,probe,latency,19.5,us,host offsets 25
+s73-02,2026-12-09,73-hnr,kernel,head norm rope q d256 525 tokens warp per row (device offsets),test-fast,on,probe,latency,21,us,parked
+s73-03,2026-12-09,73-fused-qkv,trace,fused QKV sliding projection 1024 tokens,test-fast,on,logit_trace prefill,latency,123.5,us,separate 125.8
+s73-04,2026-12-09,73-offsets,serving,device rope offsets off 3 runs,test-fast,on,512x128 c=8,throughput,794.9,tok/s,"793.7, 804.5, 786.4"
+s73-05,2026-12-09,73-offsets,serving,device rope offsets on 3 runs,test-fast,on,512x128 c=8,throughput,796.3,tok/s,"796.7, 791.7, 800.5; reverted"

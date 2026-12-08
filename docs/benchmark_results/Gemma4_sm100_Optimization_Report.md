@@ -1406,6 +1406,15 @@ The cohort profile of Step 70 put attention at 3.8 ms a prompt against 2.1 alone
 
 With Step 71 in, the cohort leaves the GPU busy 5848 ms over the 512x128 c=8 run against 6055 ms without it, about 5 ms a prompt, and the scheduler holds no request back to form one (it drains whatever the prefill queue holds). On a prefill-heavy load (512x2, c=8, two runs each) the cohort serves 30.04 and 32.58 req/s against 28.71 and 27.84, 10 to 15% more prompts a second, at a mean TTFT of 176 and 158 ms against 146 and 151 ms: every row of a cohort gets its first token when the whole cohort finishes. At 512x128, prefill is about 16% of GPU time, so the same saving is worth about 2%, inside the run-to-run spread: leaving out each arm's first run, 798.2 tok/s on against 797.9 off (Step 71 runs). It stays opt-in: it helps prefill-bound serving and costs TTFT at low load. 512x1 cannot be measured with `serving_compare.py`, which rejects a cell with no decode steps.
 
+## Step 73: prefill head norm and RoPE kernel (negative results)
+
+Per-prompt prefill kernel time in the 512x128 c=8 profile, by category over 38 single prefills of about 525 tokens: bf16 GEMMs (the unquantized attention projections) 7.6 ms, norms 6.5 ms, copies 2.5, cuDNN attention 2.1, activation FP4 quantization 2.0. The fused head norm and RoPE's average (47 us for the sliding queries) is inflated by launches that overlap the key and value GEMMs on other streams; its median is 21 us, and at 0.8 TB/s it is still about twice MLX's own elementwise kernels at this size (11 us for a multiply over the same slice). Three attempts, none kept:
+
+- Fused QKV projection (`MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1`, already in the tree): reached (one N = 16384 GEMM per sliding layer), byte-identical batched logit trace, but 123.5 us against 125.8 for the three GEMMs at 1024 tokens; the bf16 GEMMs already run at about 65% of peak at that size.
+- Cosine and sine out of the kernel (replaced by constants, wrong output, timing only): no change, so the angles are not the cost.
+- One warp per head row, four rows per warp, all loads issued first (parked as `head-norm-rope-warp-per-row.patch`): bit-identical but slower at every shape (sliding queries 21 against 19.5 us, global keys and values 19.7 against 8.5 us, both with device offsets).
+- Device-resident RoPE offsets (`rope_offsets_array` as a lazy GPU copy instead of a host array): in the standalone probe the host-resident offsets cost the kernel 5 to 9 us a launch, and the copy removed it; logit traces stayed byte-identical. Serving was unchanged (793.7, 804.5, 786.4 against 796.7, 791.7, 800.5 tok/s; the kernel medians 21.0 and 21.3 us before and after), because its prefill offsets are already in device memory. Reverted.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1488,4 +1497,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Cohort prefill recheck (Step 70) | opt-in: TPOT better, TTFT worse |
 | Multi-row causal prefill folds batch into heads (Step 71) | done: cohort attention 3.4x faster, bit-identical |
 | Cohort prefill on prefill-heavy load (Step 72) | opt-in: +10 to 15% req/s at 512x2, neutral at 512x128 |
+| Prefill head norm and RoPE kernel, fused QKV (Step 73) | negative: no serving change; warp-per-row parked |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
