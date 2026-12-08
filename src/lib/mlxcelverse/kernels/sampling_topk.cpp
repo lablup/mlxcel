@@ -21,6 +21,7 @@
 #include <mlx/ops.h>
 #include <mlx/random.h>
 
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -67,8 +68,96 @@ constexpr const char* TOPK_BITONIC = R"(
     }
 )";
 
-const std::string& partial_source() {
-    static const std::string src = std::string(R"(
+// Top-K selection without sorting whole slices. Every warp sorts its own
+// SortSize / warps entries in shared memory with warp barriers only, then
+// sorted runs are merged pairwise down to one, keeping the first K of each
+// (a run's best K against the other's reversed best K gives a bitonic
+// sequence that holds the K best of both; six half-cleaner stages order it).
+// Same comparator as TOPK_BITONIC, so the K entries and their order are the
+// full sort's first K. The full sort spent 78 block barriers on 4096 entries
+// per slice; this is warp barriers plus 7 block barriers per merge level.
+constexpr const char* TOPK_WARP_SORT = R"(
+    {
+        const uint32_t lane = t & 31u;
+        const uint32_t seg = (uint32_t)SortSize / ((uint32_t)TgSize / 32u);
+        float* wv = sv + (t >> 5) * seg;
+        uint32_t* wi = si + (t >> 5) * seg;
+        for (uint32_t k = 2u; k <= seg; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                for (uint32_t i = lane; i < seg; i += 32u) {
+                    uint32_t p = i ^ j;
+                    if (p > i) {
+                        float av = wv[i];
+                        float bv = wv[p];
+                        uint32_t ai = wi[i];
+                        uint32_t bi = wi[p];
+                        bool a_first = av > bv || (av == bv && ai < bi);
+                        bool descending = (i & k) == 0u;
+                        if (descending != a_first) {
+                            wv[i] = bv;
+                            wv[p] = av;
+                            wi[i] = bi;
+                            wi[p] = ai;
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+    }
+)";
+
+// Merges `RunCount` sorted runs spaced `RunStride` apart (both runtime
+// values named by the caller) down to the K best in sv[0..K).
+constexpr const char* TOPK_MERGE_RUNS = R"(
+    for (uint32_t nruns = RunCount, stride = RunStride; nruns > 1u;
+         nruns >>= 1, stride <<= 1) {
+        const uint32_t work = (nruns >> 1) * (uint32_t)K;
+        for (uint32_t e = t; e < work; e += (uint32_t)TgSize) {
+            const uint32_t q = e / (uint32_t)K;
+            const uint32_t i = e % (uint32_t)K;
+            const uint32_t a = 2u * q * stride + i;
+            const uint32_t b = (2u * q + 1u) * stride + ((uint32_t)K - 1u - i);
+            float av = sv[a];
+            float bv = sv[b];
+            uint32_t ai = si[a];
+            uint32_t bi = si[b];
+            bool a_first = av > bv || (av == bv && ai < bi);
+            if (!a_first) {
+                sv[a] = bv;
+                si[a] = bi;
+            }
+        }
+        __syncthreads();
+        for (uint32_t j = (uint32_t)K >> 1; j > 0u; j >>= 1) {
+            for (uint32_t e = t; e < work; e += (uint32_t)TgSize) {
+                const uint32_t q = e / (uint32_t)K;
+                const uint32_t i = e % (uint32_t)K;
+                const uint32_t p = i ^ j;
+                if (p > i) {
+                    const uint32_t x = 2u * q * stride + i;
+                    const uint32_t y = 2u * q * stride + p;
+                    float av = sv[x];
+                    float bv = sv[y];
+                    uint32_t ai = si[x];
+                    uint32_t bi = si[y];
+                    bool a_first = av > bv || (av == bv && ai < bi);
+                    if (!a_first) {
+                        sv[x] = bv;
+                        sv[y] = av;
+                        si[x] = bi;
+                        si[y] = ai;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+)";
+
+std::string partial_source(bool full_sort) {
+    return std::string(R"(
     uint32_t t = threadIdx.x;
     uint32_t split = blockIdx.y;
     uint32_t row = blockIdx.z;
@@ -113,7 +202,11 @@ const std::string& partial_source() {
         red[t >> 5] = lsum;
     }
     __syncthreads();
-)") + TOPK_BITONIC + R"(
+)") + (full_sort ? std::string(TOPK_BITONIC)
+                 : std::string(TOPK_WARP_SORT) +
+                       "    const uint32_t RunCount = (uint32_t)TgSize / 32u;\n"
+                       "    const uint32_t RunStride = (uint32_t)SortSize / RunCount;\n" +
+                       TOPK_MERGE_RUNS) + R"(
     size_t out = ((size_t)row * splits + split) * (uint32_t)K;
     for (uint32_t i = t; i < (uint32_t)K; i += (uint32_t)TgSize) {
         cand_val[out + i] = sv[i];
@@ -129,11 +222,12 @@ const std::string& partial_source() {
         part[p + 1] = s;
     }
 )";
-    return src;
 }
 
-const std::string& finish_source() {
-    static const std::string src = std::string(R"(
+// The candidates arrive as `splits` runs of K, each already sorted by the
+// first launch, so the merge path only merges them.
+std::string finish_source(bool full_sort) {
+    return std::string(R"(
     uint32_t t = threadIdx.x;
     uint32_t row = blockIdx.z;
     uint32_t n = (uint32_t)cand_val_shape[1];
@@ -146,7 +240,10 @@ const std::string& finish_source() {
         si[i] = live ? cand_idx[(size_t)row * n + i] : 0xffffffffu;
     }
     __syncthreads();
-)") + TOPK_BITONIC + R"(
+)") + (full_sort ? std::string(TOPK_BITONIC)
+                 : std::string("    const uint32_t RunCount = (uint32_t)SortSize / (uint32_t)K;\n"
+                               "    const uint32_t RunStride = (uint32_t)K;\n") +
+                       TOPK_MERGE_RUNS) + R"(
     if (t == 0u) {
         // The row's normalizer from the slices' (max, sum) pairs.
         const float* pr = part + (size_t)row * splits * 2u;
@@ -210,29 +307,39 @@ const std::string& finish_source() {
         token[row] = pick == 0xffffffffu ? 0u : pick;
     }
 )";
-    return src;
 }
 
 struct TopkKernels {
     std::optional<mlx::core::fast::CustomKernelFunction> partial;
     std::optional<mlx::core::fast::CustomKernelFunction> finish;
+    std::optional<mlx::core::fast::CustomKernelFunction> partial_sort;
+    std::optional<mlx::core::fast::CustomKernelFunction> finish_sort;
     std::once_flag init;
 
     void build() {
         std::call_once(init, [this] {
+            const std::vector<std::string> p_in = {"logits", "temp"};
+            const std::vector<std::string> p_out = {"cand_val", "cand_idx", "part"};
+            const std::vector<std::string> f_in = {
+                "cand_val", "cand_idx", "part", "rng_key", "params_i", "params_f"};
             partial = mlx::core::fast::cuda_kernel(
-                "mlxcel_topk_sample_partial",
-                {"logits", "temp"},
-                {"cand_val", "cand_idx", "part"},
-                partial_source());
+                "mlxcel_topk_sample_partial_merge", p_in, p_out, partial_source(false));
             finish = mlx::core::fast::cuda_kernel(
-                "mlxcel_topk_sample_finish",
-                {"cand_val", "cand_idx", "part", "rng_key", "params_i", "params_f"},
-                {"token"},
-                finish_source());
+                "mlxcel_topk_sample_finish_merge", f_in, {"token"}, finish_source(false));
+            partial_sort = mlx::core::fast::cuda_kernel(
+                "mlxcel_topk_sample_partial", p_in, p_out, partial_source(true));
+            finish_sort = mlx::core::fast::cuda_kernel(
+                "mlxcel_topk_sample_finish", f_in, {"token"}, finish_source(true));
         });
     }
 };
+
+// `MLXCEL_TOPK_FULL_SORT=1` sorts every slice and the candidate list in
+// full, as before the merge path (read per call so a test can compare both).
+bool topk_full_sort() {
+    const char* v = std::getenv("MLXCEL_TOPK_FULL_SORT");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 
 TopkKernels& topk_kernels() {
     // Leaked on purpose, like the other samplers' holders: process-lifetime
@@ -285,9 +392,11 @@ mlx::core::array topk_sample(
     float top_p,
     float min_p) {
     using mlx::core::fast::TemplateArg;
-    auto& partial = mlxcel::select_kernel_port(
+    auto& merge_partial = mlxcel::select_kernel_port(
         "topk_sample", "rejection kernel or argpartition chain", topk_ports());
-    auto& finish = *topk_kernels().finish;
+    const bool full_sort = topk_full_sort();
+    auto& partial = full_sort ? *topk_kernels().partial_sort : merge_partial;
+    auto& finish = full_sort ? *topk_kernels().finish_sort : *topk_kernels().finish;
 
     const int batch = logits.shape(0);
     const int vocab = logits.shape(1);

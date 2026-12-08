@@ -199,3 +199,51 @@ fn topk_kernel_repeats_under_a_seed() {
         distinct.len()
     );
 }
+
+/// The merge path (per-warp sorts, then pairwise merges keeping the best K)
+/// selects the same K candidates in the same order as sorting every slice in
+/// full, so under one seed both draw the same tokens. Rows tie at many
+/// values, so the index tie-break decides places inside and at the edge of
+/// the top K, and the vocab sizes cover one slice, a partial last slice and
+/// Gemma's 262144.
+#[test]
+fn topk_merge_path_draws_what_the_full_sort_draws() {
+    if !kernel_here() {
+        eprintln!("skipping topk_merge_path_draws_what_the_full_sort_draws: needs CUDA");
+        return;
+    }
+    for &(vocab, rows) in &[(3000usize, 64usize), (20_000, 64), (262_144, 16)] {
+        let mut state = vocab as u64;
+        let mut data = Vec::with_capacity(vocab * rows);
+        for _ in 0..vocab * rows {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // 64 distinct levels: every value repeats, so ties are common.
+            data.push(((state >> 40) % 64) as f32 * 0.25 - 4.0);
+        }
+        let logits = from_slice_f32(&data, &[rows as i32, vocab as i32]);
+        for &(top_k, top_p, min_p) in &[(64, 1.0f32, 0.0f32), (40, 0.95, 0.0), (64, 0.9, 0.05)] {
+            let run = |full_sort: bool| {
+                // SAFETY: the tests run on one thread (`--test-threads=1`).
+                unsafe {
+                    if full_sort {
+                        std::env::set_var("MLXCEL_TOPK_FULL_SORT", "1");
+                    } else {
+                        std::env::remove_var("MLXCEL_TOPK_FULL_SORT");
+                    }
+                }
+                random_seed(91);
+                let tokens = fused_sample(&logits, 1.0, top_k, top_p, min_p);
+                array_to_raw_bytes(&tokens)
+            };
+            let merged = run(false);
+            let sorted = run(true);
+            unsafe { std::env::remove_var("MLXCEL_TOPK_FULL_SORT") };
+            assert_eq!(
+                merged, sorted,
+                "vocab {vocab}, top_k {top_k}, top_p {top_p}, min_p {min_p}"
+            );
+        }
+    }
+}
