@@ -1381,6 +1381,17 @@ A prefill step at c=8 (one 526-token prompt plus the decode rows beside it) took
 
 The ceiling of this work is about 4.5 ms per prefill, about 3% of a c=8 wave; the larger gap is the prefill's GPU work (26 ms per prompt against SGLang's 12 ms when it prefills eight prompts as one batch).
 
+## Step 70: GPU outputs no longer reuse host-touched buffers; cohort prefill rechecked
+
+**Allocator.** Chasing a fused-kernel launch that took 1.0 to 3.1 ms in its parity test (18 us when run alone) found the cause outside the kernel. Reading an array on the host (`Buffer::raw_ptr`) moves its device buffer to unified memory; once freed it goes back into the buffer cache, which matches on size alone, so a later GPU output could be handed that buffer and its kernel wrote into managed pages sitting on the host. After one parity check, MLX's own `copy_v` and `rbitsc` launches took 1 to 7 ms. The f16 variant had looked 100x slower than bf16 only because it ran second: with the dtype order swapped the bf16 launches were the slow ones, and alone both take about 20 us. The CUDA allocator overlay now frees such a buffer (unified, a page or more) instead of serving a GPU output from it; host requests still reuse unified buffers. `UnifiedAllocStats::dropped` counts the drops.
+
+- `a_gpu_output_never_reuses_a_buffer_a_host_read_moved`: fails with the check disabled (`dropped` stays 0).
+- Kernels over 0.5 ms in the head norm and RoPE tests: 25 (51 ms) to 0.
+- Serving 512x128 c=8 does not read large arrays on the host, and is unchanged: 800.2, 801.7, 794.7 tok/s against 793.7, 794.5, 797.4.
+- Two leads that turned out wrong on the way: copying the kernel's `offsets` into device memory and making the proportional RoPE table device-resident (`device_resident`) changed neither the slow launches nor MLX's `rope_freqs` (48.6 against 51.5 us), so both were reverted.
+
+**Cohort prefill** (`MLXCEL_GEMMA4_COHORT_PREFILL=1`, Step 59) rechecked on the Step 68 code, three interleaved pairs: 811.3, 770.6, 776.2 tok/s on against 797.1, 803.0, 795.9 off. TPOT improves on every run (8.54 to 8.67 against 8.81 to 8.86 ms) and TTFT worsens (172 to 225 against 150 to 157 ms, p99 up to 459). Under nsys the cohorts were 4, 3 and 1 prompts, and a cohort of four kept the GPU busy about 100 ms, 25 ms a prompt against about 26 alone: per prompt the bf16 GEMMs fell from 7.6 to 5.8 ms and the W4A4 GEMMs from 5.8 to 3.9 ms, while attention, padded to the longest prompt, rose from 2.1 to 3.8 ms. It stays opt-in.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1459,4 +1470,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | fp8 encode inside the KV row scatter (Step 67) | done: 113 cast launches per step removed, c=8 about +10 tok/s |
 | Head norm and RoPE kernel on prefill chunks (Step 68) | done: bit-identical, prefill wall time unchanged |
 | Overlap prefill graph build with GPU work (Step 69) | parked: within noise |
+| GPU outputs never reuse host-touched unified buffers (Step 70) | done: test slowdowns gone, serving unchanged |
+| Cohort prefill recheck (Step 70) | opt-in: TPOT better, TTFT worse |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

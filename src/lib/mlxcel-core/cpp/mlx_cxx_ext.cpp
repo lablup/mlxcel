@@ -654,13 +654,14 @@ bool cuda_graph_commit_stats(rust::Slice<uint64_t> out) {
 }
 
 // Unified (host-visible) buffer counters of the CUDA allocator overlay
-// (lablup/mlxcel#3667): requests, moves to unified memory, driver allocations.
+// (lablup/mlxcel#3667): requests, moves to unified memory, driver allocations,
+// and cached unified buffers dropped instead of serving a GPU output.
 bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out) {
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     if (!mlx::core::cu::is_available()) {
         return false;
     }
-    uint64_t fields[3] = {0, 0, 0};
+    uint64_t fields[4] = {0, 0, 0, 0};
     mlx::core::cu::mlxcel_unified_alloc_stats(fields);
     const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
     for (size_t i = 0; i < n; ++i) {

@@ -458,16 +458,21 @@ pub struct UnifiedAllocStats {
     pub moves: u64,
     /// Driver allocations of unified memory behind both.
     pub driver_allocs: u64,
+    /// Cached unified buffers of a page or more that a GPU output would have
+    /// reused, freed instead so the kernel writes device memory (a host read
+    /// leaves their pages on the host, and writing them page-faulted).
+    pub dropped: u64,
 }
 
 /// [`UnifiedAllocStats`] of this process, or `None` off CUDA.
 #[must_use]
 pub fn unified_alloc_stats() -> Option<UnifiedAllocStats> {
-    let mut raw = [0u64; 3];
+    let mut raw = [0u64; 4];
     ffi::cuda_unified_alloc_stats(&mut raw).then_some(UnifiedAllocStats {
         requests: raw[0],
         moves: raw[1],
         driver_allocs: raw[2],
+        dropped: raw[3],
     })
 }
 
@@ -519,6 +524,36 @@ mod tests {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A device buffer the host read is moved to unified memory and, once
+    /// freed, cached. A GPU output of the same size must not reuse it: its
+    /// pages are on the host, and a kernel writing into them page-faulted
+    /// (custom kernels and copies of a few microseconds took 1 to 7 ms).
+    #[test]
+    fn a_gpu_output_never_reuses_a_buffer_a_host_read_moved() {
+        let _guard = memory_test_lock();
+        let _device = crate::streams::lock_default_device();
+        let Some(before) = unified_alloc_stats() else {
+            eprintln!("skipping: the unified buffer counters are CUDA only");
+            return;
+        };
+        let data: Vec<f32> = (0..16 * 1024).map(|i| i as f32).collect();
+        let x = from_slice_f32(&data, &[data.len() as i32]);
+        let y = ffi::add(&x, &x);
+        eval(&y);
+        let _ = ffi::array_to_raw_bytes(&y);
+        drop(y);
+        let read = unified_alloc_stats().expect("CUDA backend");
+        assert!(read.moves > before.moves, "the host read moved no buffer");
+        let z = ffi::add(&x, &x);
+        eval(&z);
+        let after = unified_alloc_stats().expect("CUDA backend");
+        assert!(
+            after.dropped > read.dropped,
+            "a GPU output reused a unified buffer a host read had moved ({read:?} -> {after:?})"
+        );
+        assert_eq!(ffi::array_to_raw_bytes(&z)[4..8], 2.0f32.to_le_bytes());
     }
 
     #[test]

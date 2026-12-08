@@ -13,6 +13,10 @@
 // larger than the scalar pool's block (whether the buffer cache or the driver
 // served them), the device buffers moved to unified memory for a host read,
 // and the driver allocations behind both.
+// Modified by mlxcel: a GPU output is never served from a cached unified
+// buffer of a page or more (one a host read moved out of device memory); the
+// buffer is freed and the output gets device memory, because writing into
+// host-resident managed pages page-faulted on every kernel that reused one.
 
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/device.h"
@@ -54,11 +58,13 @@ constexpr int small_pool_size = 4 * page_size;
 std::atomic<uint64_t> unified_requests_{0};
 std::atomic<uint64_t> unified_moves_{0};
 std::atomic<uint64_t> unified_driver_allocs_{0};
+std::atomic<uint64_t> unified_dropped_{0};
 
 void mlxcel_unified_alloc_stats(uint64_t* out) {
   out[0] = unified_requests_.load(std::memory_order_relaxed);
   out[1] = unified_moves_.load(std::memory_order_relaxed);
   out[2] = unified_driver_allocs_.load(std::memory_order_relaxed);
+  out[3] = unified_dropped_.load(std::memory_order_relaxed);
 }
 
 bool supports_managed_memory() {
@@ -243,6 +249,17 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   // a host array freed, which the graph would then keep reading.
   CudaBuffer* buf =
       capturing ? nullptr : buffer_cache_.reuse_from_cache(size);
+  // mlxcel: the cache matches on size alone, so a GPU output could be handed
+  // a unified buffer that a host read had moved out of device memory
+  // (`Buffer::raw_ptr`). Its pages sit on the host after that read, and the
+  // kernel writing into it page-faults: plain copies and custom kernels of a
+  // few microseconds took 1 to 7 ms. Such a buffer is freed here and the
+  // output gets device memory. Unified buffers stay cached for host requests.
+  if (buf && device >= 0 && buf->device == -1 && buf->size >= page_size) {
+    free_cuda_buffer(buf);
+    buf = nullptr;
+    unified_dropped_.fetch_add(1, std::memory_order_relaxed);
+  }
   if (!buf) {
     // If we have a lot of memory pressure try to reclaim memory from the cache.
     auto cache_size = buffer_cache_.cache_size();

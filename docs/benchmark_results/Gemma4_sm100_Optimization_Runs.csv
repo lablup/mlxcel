@@ -597,3 +597,9 @@ s69-01,2026-12-08,69-prefill-host,serving,pipeline_hint block:8,test-fast,on,512
 s69-02,2026-12-08,69-prefill-host,serving,prefill layer eval every 15,test-fast,on,512x128 c=8,throughput,807.9,tok/s,"runs 808.2, 807.6; off 797.4, 806.0"
 s69-03,2026-12-08,69-prefill-host,nsys,prefill step idle median off / every 15 / every 8,test-fast,on,512x128 c=8,idle_us,8764,us,"7453 and 8535 on the eval arms"
 s69-04,2026-12-08,69-prefill-host,serving,MLX_MAX_OPS_PER_BUFFER=50,test-fast,on,512x128 c=8,throughput,807.8,tok/s,"runs 808.5, 807.1; default 801.2, 802.5; 300 gave 797.9, 805.5"
+s70-01,2026-12-08,70-allocator,test,kernels over 0.5 ms in head_norm_rope tests,test-fast,on,parity tests,count,0,count,was 25 (51 ms)
+s70-02,2026-12-08,70-allocator,serving,allocator fix off 3 runs,test-fast,on,512x128 c=8,throughput,795.2,tok/s,"runs 793.7, 794.5, 797.4"
+s70-03,2026-12-08,70-allocator,serving,allocator fix on 3 runs,test-fast,on,512x128 c=8,throughput,798.9,tok/s,"runs 800.2, 801.7, 794.7"
+s70-04,2026-12-08,70-cohort,serving,cohort prefill off 3 runs,test-fast,on,512x128 c=8,throughput,798.7,tok/s,"runs 797.1, 803.0, 795.9; TPOT 8.81-8.86; TTFT 150-157"
+s70-05,2026-12-08,70-cohort,serving,cohort prefill on 3 runs,test-fast,on,512x128 c=8,throughput,786.0,tok/s,"runs 811.3, 770.6, 776.2; TPOT 8.54-8.67; TTFT 172-225"
+s70-06,2026-12-08,70-cohort,nsys,GPU busy per prompt in a cohort of four,test-fast,on,512x128 c=8,busy_ms,25,ms,about 26 alone
