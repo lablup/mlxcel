@@ -420,6 +420,8 @@ fn a_stop_string_with_an_angle_bracket_keeps_marker_matching() {
     assert!(stream_controls(Some(&controls), None).is_some());
     assert!(stream_controls(Some(&controls), Some(&["END".into()])).is_some());
     assert!(stream_controls(Some(&controls), Some(&["</".into()])).is_none());
+    assert!(stream_controls(Some(&controls), Some(&["k>".into()])).is_none());
+    assert!(stream_controls(Some(&controls), Some(&[">>>".into()])).is_none());
     assert!(stream_controls(None, None).is_none());
 }
 

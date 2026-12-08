@@ -143,16 +143,17 @@ impl ThinkControls {
 /// The controls to use for one request's stream, or `None` to keep plain
 /// marker matching.
 ///
-/// A stop string that contains `<` can make the stop matcher hold a control
-/// marker's text back and release it with a later, ordinary token's id, which
-/// would turn a real `</think>` into text and send the whole answer to the
-/// reasoning channel. Such a request keeps today's marker matching.
+/// A stop string that contains `<` or `>` can make the stop matcher hold a
+/// control marker's text (its head, or a tail such as `k>`) back and release
+/// it with a later, ordinary token's id, which would turn a real `</think>`
+/// into text. Every held part of a marker either starts at its `<` or ends at
+/// its `>`, so such a request keeps today's marker matching.
 pub(crate) fn stream_controls(
     controls: Option<&ThinkControls>,
     stop_sequences: Option<&[String]>,
 ) -> Option<ThinkControls> {
     let stop_may_hold_a_marker =
-        stop_sequences.is_some_and(|stops| stops.iter().any(|stop| stop.contains('<')));
+        stop_sequences.is_some_and(|stops| stops.iter().any(|stop| stop.contains(['<', '>'])));
     if stop_may_hold_a_marker {
         return None;
     }
