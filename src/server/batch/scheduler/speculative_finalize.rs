@@ -323,7 +323,7 @@ impl BatchScheduler {
                     // `BatchedBurstRow` now carries the
                     // per-row prompt/committed token vectors and the
                     // healthy-finish flag, so the batched arm calls
-                    // `donate_finished_sequence_cache` per row BEFORE
+                    // `donate_finished_burst_cache` per row BEFORE
                     // the `remove`/`release` — symmetric with the B=1
                     // arm and the classic `finalize_completed` path.
                     // The donate helper chooses the model's supported
@@ -344,7 +344,7 @@ impl BatchScheduler {
                         healthy_finish,
                     } in rows
                     {
-                        self.donate_finished_sequence_cache(
+                        self.donate_finished_burst_cache(
                             seq_id,
                             &prompt_tokens,
                             &generated_tokens,
@@ -471,7 +471,7 @@ impl BatchScheduler {
         //
         // donate the finished sequence's KV
         // cache back to the prompt-cache store BEFORE the
-        // `remove`/`release` below; `donate_finished_sequence_cache`
+        // `remove`/`release` below; `donate_finished_burst_cache`
         // both consumes the `prompt_cache_seq_ctx` entry and
         // needs the cache slot still attached. This mirrors
         // the classic path's `finalize_completed`, keeping
@@ -481,12 +481,7 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_sequence_cache(
-            seq_id,
-            &prompt_tokens,
-            &generated_tokens,
-            healthy_finish,
-        );
+        self.donate_finished_burst_cache(seq_id, &prompt_tokens, &generated_tokens, healthy_finish);
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus

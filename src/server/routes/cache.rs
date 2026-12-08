@@ -87,6 +87,7 @@ pub(crate) struct RejectReasonStats {
     pub model_owned_state: u64,
     pub kv_mode_not_snapshotable: u64,
     pub sliding_window_evicted: u64,
+    pub state_offset_mismatch: u64,
     pub last_reason: Option<String>,
     pub last_seq_id: Option<u64>,
     pub last_context_len: Option<u64>,
@@ -112,6 +113,7 @@ impl RejectReasonStats {
             model_owned_state: snap.prompt_cache_reject_model_owned_state,
             kv_mode_not_snapshotable: snap.prompt_cache_reject_kv_mode_not_snapshotable,
             sliding_window_evicted: snap.prompt_cache_reject_sliding_window_evicted,
+            state_offset_mismatch: snap.prompt_cache_reject_state_offset_mismatch,
             last_reason: last.map(|r| r.reason.to_string()),
             last_seq_id: last.and_then(|r| r.seq_id),
             last_context_len: last.map(|r| r.context_len),
@@ -331,6 +333,10 @@ pub struct CacheStatsResponse {
     /// past the minimum prefix still held every sliding block its window
     /// needs (issue #3256, adopt path only).
     pub reject_sliding_window_evicted: u64,
+    /// Speculative burst donations declined because the state's offset did
+    /// not describe a prefix of the prompt plus its committed tail (issue
+    /// #3794, donate path only).
+    pub reject_state_offset_mismatch: u64,
     /// Reason label of the most recent reject/decline event, if any has
     /// happened yet.
     pub last_reject_reason: Option<String>,
@@ -509,6 +515,7 @@ pub(crate) fn build_stats_response(
                 reject_model_owned_state: reject.model_owned_state,
                 reject_kv_mode_not_snapshotable: reject.kv_mode_not_snapshotable,
                 reject_sliding_window_evicted: reject.sliding_window_evicted,
+                reject_state_offset_mismatch: reject.state_offset_mismatch,
                 last_reject_reason: reject.last_reason,
                 last_reject_seq_id: reject.last_seq_id,
                 last_reject_context_len: reject.last_context_len,
@@ -584,6 +591,7 @@ pub(crate) fn build_stats_response(
             reject_model_owned_state: reject.model_owned_state,
             reject_kv_mode_not_snapshotable: reject.kv_mode_not_snapshotable,
             reject_sliding_window_evicted: reject.sliding_window_evicted,
+            reject_state_offset_mismatch: reject.state_offset_mismatch,
             last_reject_reason: reject.last_reason,
             last_reject_seq_id: reject.last_seq_id,
             last_reject_context_len: reject.last_context_len,
