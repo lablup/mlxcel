@@ -381,12 +381,18 @@ impl ToolLoop<'_> {
                 return Stop::Bound(INCOMPLETE_MAX_OUTPUT_TOKENS);
             }
             let calls = if tool_calls::should_parse_tool_calls(&chat) {
-                tool_calls::parse_tool_calls_with_context(
+                let shaping = crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+                    round.think_controls.as_ref(),
                     &round.raw,
+                    &round.raw_controls,
+                );
+                let mut parsed = tool_calls::parse_tool_calls_with_context(
+                    &shaping.text,
                     chat.tools.as_deref(),
                     round.primed_open_thinking,
-                )
-                .tool_calls
+                );
+                shaping.unmask_parsed(&mut parsed);
+                parsed.tool_calls
             } else {
                 Vec::new()
             };

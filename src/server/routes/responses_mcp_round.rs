@@ -218,6 +218,10 @@ pub(super) struct RoundOutput {
     pub(super) result: GenerationResult,
     /// Everything the model emitted, tool-call markup included.
     pub(super) raw: String,
+    /// Byte ranges of `raw` a Qwen4 thinking control token produced (#3796).
+    pub(super) raw_controls: Vec<std::ops::Range<usize>>,
+    /// The Qwen4 thinking control ids, `None` for other models.
+    pub(super) think_controls: Option<crate::server::qwen4_output_markers::ThinkControls>,
     /// The visible message text of this turn.
     pub(super) message_text: String,
     /// The reasoning text of this turn.
@@ -249,7 +253,13 @@ pub(super) fn run_round(
         Some(options.max_tokens as i64),
     );
     let mut raw = String::new();
+    let mut raw_controls = Vec::new();
     let mut reasoning = String::new();
+    // Qwen4 (#3796): only control-produced thinking markers are structural.
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let mut filter = if primed_open_thinking {
         StreamFilter::new_primed_open_thinking()
     } else {
@@ -259,7 +269,7 @@ pub(super) fn run_round(
 
     let result = state
         .model_provider
-        .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+        .generate_streaming_with_meta_reserved_live(
             prepared.prompt,
             options,
             prepared.image_data,
@@ -269,10 +279,26 @@ pub(super) fn run_round(
             queue_reservation,
             cancelled,
             live,
-            |token, _logprobs| {
+            |token, meta, logprobs| {
+                // Skip the stop matcher's empty hold-back pieces, as the
+                // plain drain does.
+                if token.is_empty() && logprobs.is_none() {
+                    return;
+                }
                 slot.on_token(&token);
+                if let Some(range) = think_controls
+                    .as_ref()
+                    .and_then(|c| c.marker_range(&token, meta.token_id, raw.len()))
+                {
+                    raw_controls.push(range);
+                }
                 raw.push_str(&token);
-                let out = filter.feed(&token);
+                let out = crate::server::qwen4_output_markers::feed_with_provenance(
+                    think_controls.as_ref(),
+                    &mut filter,
+                    &token,
+                    meta.token_id,
+                );
                 if let Some(text) = out.reasoning.filter(|text| !text.is_empty()) {
                     events.reasoning_delta(text);
                 }
@@ -311,6 +337,8 @@ pub(super) fn run_round(
     Ok(RoundOutput {
         result,
         raw,
+        raw_controls,
+        think_controls,
         message_text,
         reasoning_text: Some(reasoning).filter(|text| !text.trim().is_empty()),
         primed_open_thinking,
