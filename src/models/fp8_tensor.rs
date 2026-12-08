@@ -262,7 +262,8 @@ pub fn rewrite_per_tensor_fp8(weights: &mut WeightMap) -> Result<usize, String> 
         mlxcel_core::eval(&as_f32);
         let Some((exponent, residual)) = split_scale(mlxcel_core::item_f32(&as_f32)) else {
             return Err(format!(
-                "{scale_key} is not a positive finite scale; no E8M0 group scale can carry it"
+                "{scale_key} is not a positive finite scale, so it is outside the E8M0 range \
+                 mxfp8 can carry (bytes {E8M0_MIN}..={E8M0_MAX}): no group scale can encode it"
             ));
         };
         let byte = E8M0_ONE + exponent;
