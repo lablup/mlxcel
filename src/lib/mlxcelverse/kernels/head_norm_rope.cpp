@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA only.
+// Per-head RMSNorm plus RoPE over `[B, L, H * D]` projections, CUDA only:
+// batched decode (L = 1) and uniform prefill chunks (token `t` of row `b` at
+// position offsets[b] + t).
 //
 // Gemma 4 attention normalizes every query, key and value head and rotates
 // the queries and keys. Unfused, a decode step at batch 8 of Gemma 4 31B ran
@@ -20,7 +22,7 @@
 // contiguous copy per layer, about 180 norm and 120 rope launches of 3 to 7 us
 // each, all latency (Gemma 4 sm_100 report, Step 66). Here one block per head
 // row loads it once, normalizes, and rotates it from shared memory, and
-// writes the heads straight into the `[B, H, 1, D]` layout attention reads:
+// writes the heads straight into the `[B, H, L, D]` layout attention reads:
 // one launch for the queries and one for the keys and values.
 //
 // Rounding follows the unfused ops so the results agree with them. The norm
@@ -63,34 +65,44 @@ constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
 // query projection on its own stream, as the separate ops did; one launch for
 // all three waited for every projection and made the step slower.
 constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
-    const uint32_t row = blockIdx.x / (uint32_t)Heads;
+    // Block (row, token, head); token `t` sits at position offsets[row] + t.
+    const uint32_t tokens = (uint32_t)q_shape[1];
+    const uint32_t bt = blockIdx.x / (uint32_t)Heads;
     const uint32_t h = blockIdx.x % (uint32_t)Heads;
-    const T* src = q + (int64_t)row * q_strides[0] + (int64_t)h * (uint32_t)Dim;
+    const uint32_t row = bt / tokens;
+    const uint32_t t = bt % tokens;
+    const T* src = q + (int64_t)row * q_strides[0] + (int64_t)t * q_strides[1] +
+        (int64_t)h * (uint32_t)Dim;
     const T* w = q_w;
-    T* dst = q_out + ((uint64_t)row * (uint32_t)Heads + h) * (uint32_t)Dim;
+    T* dst = q_out + (((uint64_t)row * (uint32_t)Heads + h) * tokens + t) * (uint32_t)Dim;
     const float e = __int_as_float(EpsBits);
     const bool plain = false;
 )";
 
 constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
     const uint32_t hk = (uint32_t)Heads;
-    const uint32_t row = blockIdx.x / (2u * hk);
+    const uint32_t tokens = (uint32_t)k_shape[1];
+    const uint32_t bt = blockIdx.x / (2u * hk);
     const uint32_t h = blockIdx.x % (2u * hk);
+    const uint32_t row = bt / tokens;
+    const uint32_t t = bt % tokens;
     const bool plain = h >= hk;
     const T* src;
     const T* w;
     T* dst;
     float e;
     if (!plain) {
-        src = k + (int64_t)row * k_strides[0] + (int64_t)h * (uint32_t)Dim;
+        src = k + (int64_t)row * k_strides[0] + (int64_t)t * k_strides[1] +
+            (int64_t)h * (uint32_t)Dim;
         w = k_w;
-        dst = k_out + ((uint64_t)row * hk + h) * (uint32_t)Dim;
+        dst = k_out + (((uint64_t)row * hk + h) * tokens + t) * (uint32_t)Dim;
         e = __int_as_float(EpsBits);
     } else {
         const uint32_t hh = h - hk;
-        src = v + (int64_t)row * v_strides[0] + (int64_t)hh * (uint32_t)Dim;
+        src = v + (int64_t)row * v_strides[0] + (int64_t)t * v_strides[1] +
+            (int64_t)hh * (uint32_t)Dim;
         w = nullptr;
-        dst = v_out + ((uint64_t)row * hk + hh) * (uint32_t)Dim;
+        dst = v_out + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
         e = __int_as_float(EpsVBits);
     }
 )";
@@ -155,7 +167,7 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     // over every thread (the angles depend only on the row's position).
     __shared__ float cos_t[half];
     __shared__ float sin_t[half];
-    const float L = __int_as_float(ScaleBits) * (float)(offsets[row]);
+    const float L = __int_as_float(ScaleBits) * (float)(offsets[row] + (int)t);
     for (uint32_t p = lid; p < half; p += blockDim.x) {
         float inv_freq;
         if constexpr (UseFreqs) {
@@ -236,12 +248,12 @@ Kernels& kernels() {
     return k;
 }
 
-// The decode row of a projection: `[B, 1, H * D]` with a dense last axis and a
-// row stride that keeps every head 16-byte aligned.
-bool decode_rows(const mlx::core::array& a, int batch, int width) {
-    return a.ndim() == 3 && a.shape(0) == batch && a.shape(1) == 1 &&
-        a.shape(2) == width && a.strides(2) == 1 && a.strides(0) % 8 == 0 &&
-        a.strides(0) >= width;
+// A projection's `[B, L, H * D]` tokens with a dense last axis and row and
+// token strides that keep every head 16-byte aligned.
+bool token_rows(const mlx::core::array& a, int batch, int tokens, int width) {
+    return a.ndim() == 3 && a.shape(0) == batch && a.shape(1) == tokens &&
+        a.shape(2) == width && a.strides(2) == 1 && a.strides(1) % 8 == 0 &&
+        a.strides(0) % 8 == 0 && (tokens == 1 || a.strides(1) >= width);
 }
 
 } // namespace
@@ -283,9 +295,10 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         return {};
     }
     const int batch = q.ndim() == 3 ? q.shape(0) : 0;
-    if (batch <= 0 || !decode_rows(q, batch, n_heads * head_dim) ||
-        !decode_rows(k, batch, n_kv_heads * head_dim) ||
-        !decode_rows(v, batch, n_kv_heads * head_dim)) {
+    const int tokens = q.ndim() == 3 ? q.shape(1) : 0;
+    if (batch <= 0 || tokens <= 0 || !token_rows(q, batch, tokens, n_heads * head_dim) ||
+        !token_rows(k, batch, tokens, n_kv_heads * head_dim) ||
+        !token_rows(v, batch, tokens, n_kv_heads * head_dim)) {
         return {};
     }
     if (k.dtype() != t || v.dtype() != t || q_w.dtype() != t || k_w.dtype() != t ||
@@ -315,7 +328,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"Heads", heads},
             {"RopeHalf", rope_dims / 2},
             {"UseFreqs", use_freqs},
-            {"SingleRow", batch == 1 && !use_freqs},
+            {"SingleRow", batch == 1 && tokens == 1 && !use_freqs},
             {"EpsBits", float_bits(eps)},
             {"EpsVBits", float_bits(eps_v)},
             {"Log2BaseBits", float_bits(std::log2(base))},
@@ -325,9 +338,9 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     auto& ks = kernels();
     auto q_out = (*ks.q)(
         {q, q_w, offsets, freqs},
-        {{batch, n_heads, 1, head_dim}},
+        {{batch, n_heads, tokens, head_dim}},
         {t},
-        std::make_tuple(threads * batch * n_heads, 1, 1),
+        std::make_tuple(threads * batch * tokens * n_heads, 1, 1),
         std::make_tuple(threads, 1, 1),
         args(n_heads),
         std::nullopt,
@@ -335,9 +348,9 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         {});
     auto kv_out = (*ks.kv)(
         {k, v, k_w, offsets, freqs},
-        {{batch, n_kv_heads, 1, head_dim}, {batch, n_kv_heads, 1, head_dim}},
+        {{batch, n_kv_heads, tokens, head_dim}, {batch, n_kv_heads, tokens, head_dim}},
         {t, t},
-        std::make_tuple(threads * batch * 2 * n_kv_heads, 1, 1),
+        std::make_tuple(threads * batch * tokens * 2 * n_kv_heads, 1, 1),
         std::make_tuple(threads, 1, 1),
         args(n_kv_heads),
         std::nullopt,

@@ -2517,7 +2517,21 @@ impl Attention {
             && l > 1
             && tree_positions.is_none()
             && rope_offsets.is_none();
-        let queries = if row_rope {
+        // The uniform path's head norms and rotation in two launches where
+        // the kernel runs (CUDA): q in one, k and v in the other, written in
+        // the `[B, H, L, D]` layout the cache and attention take.
+        let fused_heads = if !row_rope && tree_positions.is_none() && rope_offsets.is_none() {
+            self.fused_uniform_heads(x, &q_proj_out, fused_kv.as_ref(), b, offset)
+        } else {
+            None
+        };
+        let (fused_queries, fused_new_kv) = match fused_heads {
+            Some((q, k, v)) => (Some(q), Some((k, v))),
+            None => (None, None),
+        };
+        let queries = if let Some(queries) = fused_queries {
+            queries
+        } else if row_rope {
             self.head_rows_like_decode(&q_proj_out, &self.q_norm, self.n_heads, offset)
         } else if let Some(positions) = tree_positions {
             // Draft-tree verify: each node rotates at its own depth. Runs of
@@ -2600,16 +2614,19 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
 
-        let (new_keys, new_values) = self.project_kv_tensors(
-            x,
-            fused_kv,
-            b,
-            l,
-            offset,
-            rope_offsets,
-            tree_positions,
-            row_rope,
-        );
+        let (new_keys, new_values) = match fused_new_kv {
+            Some(kv) => kv,
+            None => self.project_kv_tensors(
+                x,
+                fused_kv,
+                b,
+                l,
+                offset,
+                rope_offsets,
+                tree_positions,
+                row_rope,
+            ),
+        };
         if l == 1
             && mask.is_none()
             && !mtp_verify
@@ -2702,6 +2719,65 @@ impl Attention {
         let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.n_heads * self.head_dim]);
         self.o_proj.forward(&attn_out)
+    }
+
+    /// [`mlxcel_core::layers::head_norm_rope_batched`] over the uniform path's
+    /// q, k and v at `offset`: `None` on a KV-shared layer, when the kernel
+    /// cannot run, or when `MLXCEL_HEAD_NORM_ROPE=0`. The k and v projections
+    /// built here for a separate-projection layer are lazy and only run when
+    /// the kernel does.
+    fn fused_uniform_heads(
+        &self,
+        x: &MlxArray,
+        q_proj_out: &MlxArray,
+        fused_kv: Option<&(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        b: i32,
+        offset: i32,
+    ) -> Option<(
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    )> {
+        if self.is_kv_shared_layer {
+            return None;
+        }
+        let k_norm = self.k_norm.as_ref()?;
+        let separate;
+        let (raw_keys, raw_values): (&MlxArray, &MlxArray) = match (&self.projection, fused_kv) {
+            (AttentionProjection::Fused(_), Some((k, v))) => (k, v),
+            (AttentionProjection::Separate { k_proj, v_proj, .. }, _) => {
+                let keys = k_proj.forward(x);
+                let values = if self.use_k_eq_v {
+                    None
+                } else {
+                    Some(v_proj.as_ref()?.forward(x))
+                };
+                separate = (keys, values);
+                (&*separate.0, separate.1.as_deref().unwrap_or(&*separate.0))
+            }
+            _ => return None,
+        };
+        let rope = match self.proportional_rope_freqs.as_deref() {
+            Some(freqs) => mlxcel_core::layers::HeadRope::Freqs(freqs),
+            None => mlxcel_core::layers::HeadRope::Base {
+                dims: self.rope_dims,
+                base: self.rope_theta,
+                scale: 1.0,
+            },
+        };
+        mlxcel_core::layers::head_norm_rope_batched(
+            q_proj_out,
+            raw_keys,
+            raw_values,
+            &self.q_norm,
+            k_norm,
+            self.v_norm.eps(),
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            rope,
+            &vec![offset; b.max(0) as usize],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

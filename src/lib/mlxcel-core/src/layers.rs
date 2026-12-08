@@ -1476,17 +1476,19 @@ pub enum HeadRope<'a> {
     Freqs(&'a MlxArray),
 }
 
-/// Batched single-token decode heads in one CUDA launch:
+/// Attention heads in two CUDA launches (q, then k and v):
 /// `q = rope(q_norm(q))`, `k = rope(k_norm(k))`, `v = rms_norm(v, v_eps)`,
-/// returned as `[B, H, 1, D]`. `q` is `[B, 1, n_heads * head_dim]`, `k` and
-/// `v` are `[B, 1, n_kv_heads * head_dim]` (column slices of one projection
-/// are fine) and `offsets` holds each row's position. The rounding follows
+/// returned as `[B, H, L, D]`. `q` is `[B, L, n_heads * head_dim]`, `k` and
+/// `v` are `[B, L, n_kv_heads * head_dim]` (column slices of one projection
+/// are fine) and token `t` of row `b` sits at position `offsets[b] + t`:
+/// batched decode at `L = 1`, or a uniform prefill chunk. The rounding follows
 /// `fast::rms_norm` and `fast::rope` (see `head_norm_rope.cpp`). `None` when
 /// the kernel cannot run or the inputs are not eligible (non-CUDA backend,
 /// head wider than 512, `MLXCEL_HEAD_NORM_ROPE=0`); the caller then runs the
 /// separate ops.
 ///
-/// Used by: Gemma 4 (`Attention::forward_batched_decode`)
+/// Used by: Gemma 4 (`Attention::forward_batched_decode`, the uniform path
+/// of `Attention::forward`)
 #[allow(clippy::too_many_arguments)]
 pub fn head_norm_rope_batched(
     q: &MlxArray,

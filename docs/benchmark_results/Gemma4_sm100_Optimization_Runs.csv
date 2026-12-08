@@ -589,3 +589,11 @@ s67-01,2026-12-08,67-scatter-fp8,trace,batched paged decode fp8 scatter vs Step 
 s67-02,2026-12-08,67-scatter-fp8,nsys,unary_v launches per step,test-fast,on,512x128 c=8,launches,7.3,count,was 120.3; step median 7712 to 7699 us
 s67-03,2026-12-08,67-scatter-fp8,serving,fp8 encode in scatter off 3 runs,test-fast,on,512x128 c=8,throughput,790.6,tok/s,"runs 781.6, 801.1, 789.0"
 s67-04,2026-12-08,67-scatter-fp8,serving,fp8 encode in scatter on 3 runs,test-fast,on,512x128 c=8,throughput,800.0,tok/s,"runs 793.7, 803.6, 802.5; TPOT 8.78-8.87"
+s68-01,2026-12-08,68-head-norm-rope-prefill,trace,1024-token prefill fused vs separate,test-fast,on,2048 positions,argmax_disagreement,0,%,byte-identical
+s68-02,2026-12-08,68-head-norm-rope-prefill,trace,negative control (angle of token t doubled),test-fast,on,2048 positions,argmax_disagreement,41.4,%,perplexity 5298 to 9865
+s68-03,2026-12-08,68-head-norm-rope-prefill,nsys,prefill step wall median separate vs fused,test-fast,on,512x128 c=8,step_us,33069,us,separate 33141
+s68-04,2026-12-08,68-head-norm-rope-prefill,nsys,prefill norm+rope kernel sum HeadsPerBlock 8,test-fast,on,512x128 c=8,kernel_ms,6.05,ms,one head per block 4.80; reverted
+s69-01,2026-12-08,69-prefill-host,serving,pipeline_hint block:8,test-fast,on,512x128 c=8,throughput,589.0,tok/s,"runs 595.9, 581.9; decode graphs split"
+s69-02,2026-12-08,69-prefill-host,serving,prefill layer eval every 15,test-fast,on,512x128 c=8,throughput,807.9,tok/s,"runs 808.2, 807.6; off 797.4, 806.0"
+s69-03,2026-12-08,69-prefill-host,nsys,prefill step idle median off / every 15 / every 8,test-fast,on,512x128 c=8,idle_us,8764,us,"7453 and 8535 on the eval arms"
+s69-04,2026-12-08,69-prefill-host,serving,MLX_MAX_OPS_PER_BUFFER=50,test-fast,on,512x128 c=8,throughput,807.8,tok/s,"runs 808.5, 807.1; default 801.2, 802.5; 300 gave 797.9, 805.5"

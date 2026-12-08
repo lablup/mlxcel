@@ -147,3 +147,64 @@ fn head_norm_rope_matches_the_separate_ops() {
         check(dt, 3, 8, 2, 128, false);
     }
 }
+
+/// A prefill chunk: `l` tokens of one or more rows at a shared offset, the
+/// way Gemma 4's uniform prefill path rotates them (scalar-offset
+/// `fast::rope`, or the full-head proportional rope with its table).
+fn check_prefill(dt: i32, batch: i32, l: i32, hq: i32, hk: i32, d: i32, proportional: bool) {
+    let width = (hq + 2 * hk) * d;
+    let qkv = random(31, &[batch, l, width], dt, 0.0, 2.0);
+    let q = slice_last_dim(&qkv, 0, hq * d);
+    let k = slice_last_dim(&qkv, hq * d, (hq + hk) * d);
+    let v = slice_last_dim(&qkv, (hq + hk) * d, width);
+    let q_norm = RMSNorm::new(random(32, &[d], dt, 1.0, 0.3), 1e-6);
+    let k_norm = RMSNorm::new(random(33, &[d], dt, 1.0, 0.3), 1e-6);
+    let offset = 37;
+    let offsets = vec![offset; batch as usize];
+    let freqs = proportional
+        .then(|| crate::rope_proportional::compute_proportional_rope_freqs(d, 0.25, 1.0e6, 1.0))
+        .flatten();
+    let rope = match freqs.as_deref() {
+        Some(f) => HeadRope::Freqs(f),
+        None => HeadRope::Base {
+            dims: d,
+            base: 10_000.0,
+            scale: 1.0,
+        },
+    };
+    let (gq, gk, gv) = head_norm_rope_batched(
+        &q, &k, &v, &q_norm, &k_norm, 1e-6, hq, hk, d, rope, &offsets,
+    )
+    .expect("eligible inputs run fused");
+    let rotate = |x: &MlxArray| match freqs.as_deref() {
+        Some(f) => crate::rope_proportional::apply_proportional_rope(x, d, 0.25, offset, Some(f)),
+        None => fast_rope(x, d, false, 10_000.0, 1.0, offset),
+    };
+    let split = |x: &MlxArray, h: i32| reshape(x, &[batch, l, h, d]);
+    let wq = rotate(&transpose_axes(
+        &q_norm.forward(&split(&q, hq)),
+        &[0, 2, 1, 3],
+    ));
+    let wk = rotate(&transpose_axes(
+        &k_norm.forward(&split(&k, hk)),
+        &[0, 2, 1, 3],
+    ));
+    let wv = transpose_axes(
+        &fast_rms_norm_no_weight(&split(&v, hk), 1e-6),
+        &[0, 2, 1, 3],
+    );
+    let label = format!("prefill dtype {dt} batch {batch} l {l} d {d} proportional {proportional}");
+    assert_identical(&format!("{label} q"), &gq, &wq);
+    assert_identical(&format!("{label} k"), &gk, &wk);
+    assert_identical(&format!("{label} v"), &gv, &wv);
+}
+
+#[test]
+fn head_norm_rope_matches_the_separate_ops_over_a_prefill_chunk() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        check_prefill(dt, 1, 526, 32, 16, 256, false);
+        check_prefill(dt, 1, 526, 32, 4, 512, true);
+        check_prefill(dt, 2, 77, 8, 2, 128, false);
+    }
+}

@@ -1363,6 +1363,24 @@ With the fp8 KV cache, every batched decode write ran `to_fp8` on the new key an
 - nsys at c=8: `unary_v` 120.3 to 7.3 launches per step; the step median moved 7712 to 7699 us.
 - Serving 512x128 c=8, same binary, three interleaved pairs: 793.7, 803.6, 802.5 tok/s on (TPOT 8.78 to 8.87 ms) against 781.6, 801.1, 789.0 off (TPOT 8.85 to 8.95). A first A/B run beside a logit trace on the same GPU is discarded.
 
+## Step 68: head norm and RoPE kernel on prefill chunks
+
+The Step 66 kernel now takes `[B, L, H * D]` projections and puts token `t` of row `b` at position `offsets[b] + t`. Gemma 4's uniform path in `Attention::forward` (prefill chunks, no per-row or tree positions) calls it through `fused_uniform_heads`; the per-row, tree and row-rope verify paths keep the separate ops. `head_norm_rope_matches_the_separate_ops_over_a_prefill_chunk` compares it with the scalar-offset `fast::rope` and the proportional rope the prefill path uses (L 526 and 77, head dims 256, 512 and 128, bf16 and f16, every element equal).
+
+- Logit trace, 1024-token prefill chunks: on and `MLXCEL_HEAD_NORM_ROPE=0` byte-identical (2048 positions). Negative control (the angle of token `t` doubled, decode untouched): 41.4% of argmaxes moved, perplexity 5298 to 9865, so the prefill path runs the kernel. The batched decode trace stays byte-identical to the Step 66 reference.
+- Prefill GPU time per 526-token prompt: norm plus rope 7.53 to 7.14 ms by kernel sum, but the prefill step's wall time did not move (33.1 ms on both). In prefill these launches run beside the k and v projection GEMMs on other streams, so their duration is shared SM time rather than critical path. The kernel stays for its launch count (two launches per layer instead of five to seven).
+- Several heads per block (`HeadsPerBlock` 8, one angle table per token group) made it slower (kernel sum 4.80 to 6.05 ms) and was reverted.
+
+## Step 69: prefill host time (negative results)
+
+A prefill step at c=8 (one 526-token prompt plus the decode rows beside it) took 33 to 35 ms of wall time with the GPU busy for 26 ms. Most of the idle time sits before the prefill's first kernel: the scheduler thread made no CUDA call for 3.1 ms (graph build measured at 1.8 to 2.0 ms with a temporary timer around `engine.prefill`, the rest admission and piece setup), then spent 1.4 ms encoding the first CUDA graph, including a 0.4 ms `cudaGraphExecUpdate`. Three attempts to overlap that with GPU work:
+
+- `MLXCEL_PIPELINE_GRANULARITY=block:8` (existing `pipeline_hint`) also splits decode and broke the decode step graphs: 596 and 582 tok/s against 793 and 802.
+- A prefill-only variant (`async_eval` of the hidden state every N layers at 64 rows or more, parked as `parked/gemma4-prefill-layer-eval.patch`): every 8 layers 805 and 805 tok/s, every 15 layers 808 and 808, off 797 and 806. Prefill-step idle stayed between 7.5 and 8.8 ms on every arm.
+- `MLX_MAX_OPS_PER_BUFFER`: 50 gave 808.5 and 807.1 tok/s, 300 gave 797.9 and 805.5, the default (100 on B200) 801.2 and 802.5. Left at MLX's default.
+
+The ceiling of this work is about 4.5 ms per prefill, about 3% of a c=8 wave; the larger gap is the prefill's GPU work (26 ms per prompt against SGLang's 12 ms when it prefills eight prompts as one batch).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1439,4 +1457,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | 7+1 split waves from a contended prefill cut 512 + 14 | done, Step 65: no sliver tail under contention |
 | Per-head q/k/v norm and RoPE launches (300 per step at batch 8) | done, Step 66: two fused launches per layer, c=8 +1.8% |
 | fp8 encode inside the KV row scatter (Step 67) | done: 113 cast launches per step removed, c=8 about +10 tok/s |
+| Head norm and RoPE kernel on prefill chunks (Step 68) | done: bit-identical, prefill wall time unchanged |
+| Overlap prefill graph build with GPU work (Step 69) | parked: within noise |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
