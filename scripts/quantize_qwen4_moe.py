@@ -271,8 +271,10 @@ def convert(src: Path, dst: Path, recipe) -> dict[str, int]:
     )
     config = json.loads((src / "config.json").read_text())
     block = quantization_block(quantized, recipe)
-    config.pop("quantization", None)
-    config.pop("quantization_config", None)
+    # The loader prefers a text_config block over the top-level one.
+    for scope in (config, config.get("text_config") or {}):
+        scope.pop("quantization", None)
+        scope.pop("quantization_config", None)
     if block is not None:
         config["quantization"] = block
         config["quantization_config"] = block

@@ -59,8 +59,15 @@ fn is_mixer_module(module: &str) -> bool {
     }
 }
 
+/// At or below the measured 4-bit, group-64 pair: fewer than 4 bits at any
+/// group size, or 4 bits with group size 64 or larger.
+fn is_coarse(group_size: i32, bits: i32) -> bool {
+    bits < 4 || (bits == 4 && group_size >= 64)
+}
+
 /// The warning to log when a `qwen4_moe` checkpoint loads its hyper-connection
-/// mixers at 4 bits or fewer with group size 64 or larger, or `None`.
+/// mixers at 4 bits with group size 64 or larger, or at fewer than 4
+/// bits, or `None`.
 ///
 /// `weight_keys` are the sanitized text weight keys; a mixer is quantized when
 /// its `.scales` tensor is present, and it loads at the pair
@@ -81,7 +88,7 @@ pub(crate) fn coarse_hyper_connection_warning<'a>(
         .filter_map(|key| key.strip_suffix(".scales"))
         .filter(|module| is_mixer_module(module))
         .map(|module| (module, quantization.for_module(module)))
-        .filter(|(_, (group_size, bits))| *bits <= 4 && *group_size >= 64)
+        .filter(|(_, (group_size, bits))| is_coarse(*group_size, *bits))
         .collect();
     coarse.sort_unstable();
     let (first, (group_size, bits)) = *coarse.first()?;

@@ -405,6 +405,36 @@ fn coarse_hyper_connection_quantization_warns_at_load() {
         );
     }
 
+    // Below 4 bits is coarser than the measured pair at any group size.
+    let three_bit = with(json!({ "group_size": 32, "bits": 3 }));
+    assert!(warning(&three_bit, &quantized).is_some());
+
+    // mlx-lm layout: the inject split out of a merged mix-down has no entry of
+    // its own and loads at the mix-down's pair through `inherit`.
+    let inject = "model.layers.0.attn_hyper_connection.block_inject_weight";
+    let merged: Vec<String> = [mixer, inject]
+        .iter()
+        .flat_map(|module| ["weight", "scales", "biases"].map(|s| format!("{module}.{s}")))
+        .collect();
+    for (bits, warns) in [(8, false), (4, true)] {
+        let mut quantization = json!({ "group_size": 64, "bits": 8 });
+        quantization[mixer] = json!({ "group_size": 64, "bits": bits });
+        let mut config = with(quantization);
+        config.quantization.inherit(inject, mixer);
+        let message = warning(&config, &merged);
+        assert_eq!(
+            message.is_some(),
+            warns,
+            "mix-down at {bits} bits: {message:?}"
+        );
+        if let Some(message) = message {
+            assert!(
+                message.contains("2 hyper-connection mixer weights"),
+                "{message}"
+            );
+        }
+    }
+
     // The FP8 build keeps the mixers dense: no mixer scales, no warning.
     let fp8 = with(json!({
         "quant_method": "fp8",
