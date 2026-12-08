@@ -379,7 +379,11 @@ fn coarse_hyper_connection_quantization_warns_at_load() {
         message.contains("3 hyper-connection mixer weights"),
         "{message}"
     );
-    assert!(message.contains(mixer), "{message}");
+    // Named in sorted order, so the example is stable across loads.
+    assert!(
+        message.contains("e.g. model.hyper_connection_mixer.input_mix_weight_up"),
+        "{message}"
+    );
     assert!(message.contains("docs/supported-models.md"), "{message}");
 
     // The script's default recipe (mixers at 4 bits, group 32) and the
@@ -414,6 +418,6 @@ fn coarse_hyper_connection_quantization_warns_at_load() {
         &fixture,
         Some(&json!({ "quantization": { "group_size": 64, "bits": 4 } })),
     );
-    assert_eq!(qwen4_exp.raw.model_type, "qwen4_exp");
+    assert_eq!(qwen4_exp.raw.model_type, "qwen4_exp_text");
     assert_eq!(warning(&qwen4_exp, &quantized), None);
 }
