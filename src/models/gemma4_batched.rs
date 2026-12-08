@@ -103,7 +103,41 @@ impl Attention {
             }
             AttentionProjection::KvShared { q_proj } => (q_proj.forward(x), None, None),
         };
-        let queries = self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets);
+        // Q/K/V head norms and the Q/K rotation in one launch where the
+        // kernel runs (CUDA); the separate ops below otherwise.
+        let mut fused_heads = None;
+        if shared_kv.is_none()
+            && let (Some(raw_keys), Some(k_norm)) = (raw_keys.as_deref(), self.k_norm.as_ref())
+        {
+            let rope = match self.proportional_rope_freqs.as_deref() {
+                Some(freqs) => mlxcel_core::layers::HeadRope::Freqs(freqs),
+                None => mlxcel_core::layers::HeadRope::Base {
+                    dims: self.rope_dims,
+                    base: self.rope_theta,
+                    scale: 1.0,
+                },
+            };
+            fused_heads = mlxcel_core::layers::head_norm_rope_batched(
+                &raw_queries,
+                raw_keys,
+                raw_values.as_deref().unwrap_or(raw_keys),
+                &self.q_norm,
+                k_norm,
+                self.v_norm.eps(),
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                rope,
+                &offsets,
+            );
+        }
+        let (queries, mut fused_kv) = match fused_heads {
+            Some((q, k, v)) => (q, Some((k, v))),
+            None => (
+                self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets),
+                None,
+            ),
+        };
 
         // A decode-graph step of a checkpoint with no KV-shared layer does not
         // keep the donor rows: nothing reads them, and producing them takes
@@ -122,19 +156,25 @@ impl Attention {
             }
             concatenate_rows(outputs)
         } else {
-            let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
-            let k_norm = self
-                .k_norm
-                .as_ref()
-                .expect("non-shared Gemma 4 attention needs k_norm");
-            let keys = self.heads_batched_decode(&raw_keys, k_norm, self.n_kv_heads, &offsets);
-            let raw_values = raw_values.as_deref().unwrap_or(&raw_keys);
-            let values = mlxcel_core::reshape(
-                raw_values,
-                &[shape[0], shape[1], self.n_kv_heads, self.head_dim],
-            );
-            let values = self.v_norm.forward(&values);
-            let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
+            let (keys, values) = match fused_kv.take() {
+                Some(kv) => kv,
+                None => {
+                    let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
+                    let k_norm = self
+                        .k_norm
+                        .as_ref()
+                        .expect("non-shared Gemma 4 attention needs k_norm");
+                    let keys =
+                        self.heads_batched_decode(&raw_keys, k_norm, self.n_kv_heads, &offsets);
+                    let raw_values = raw_values.as_deref().unwrap_or(&raw_keys);
+                    let values = mlxcel_core::reshape(
+                        raw_values,
+                        &[shape[0], shape[1], self.n_kv_heads, self.head_dim],
+                    );
+                    let values = self.v_norm.forward(&values);
+                    (keys, mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]))
+                }
+            };
 
             if !store_rows
                 && let Some(batched) = C::attend_batch(&queries, &keys, &values, caches, self.scale)

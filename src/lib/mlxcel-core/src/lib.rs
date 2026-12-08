@@ -2102,6 +2102,32 @@ mod ffi {
         /// Whether the fused Gemma sandwich-norm kernels can run.
         fn gemma_norm_fused_available() -> bool;
 
+        /// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA
+        /// only (`head_norm_rope.cpp`). Returns false, leaving the outputs
+        /// alone, when the inputs are not eligible.
+        #[allow(clippy::too_many_arguments)]
+        fn head_norm_rope_batched(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            q_w: &MlxArray,
+            k_w: &MlxArray,
+            eps: f32,
+            eps_v: f32,
+            n_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            rope_dims: i32,
+            base: f32,
+            scale: f32,
+            offsets: &MlxArray,
+            freqs: &MlxArray,
+            use_freqs: bool,
+            q_out: &mut UniquePtr<MlxArray>,
+            k_out: &mut UniquePtr<MlxArray>,
+            v_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
         ///
         /// Takes the whole row-contiguous fused-QKV projection output
@@ -5465,6 +5491,9 @@ mod fused_norm_parity_tests;
 #[cfg(test)]
 #[path = "gemma_norm_tests.rs"]
 mod gemma_norm_tests;
+#[cfg(test)]
+#[path = "head_norm_rope_tests.rs"]
+mod head_norm_rope_tests;
 
 // Experimental cuda-oxide route behind the fused residual-add RMSNorm kernel
 // (#2833). Present only in a build made with

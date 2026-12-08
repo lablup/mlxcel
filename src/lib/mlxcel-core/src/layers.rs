@@ -1450,6 +1450,104 @@ fn gemma_fused_norms_available() -> bool {
     gemma_fused_norms_enabled() && gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
 }
 
+/// Whether `MLXCEL_HEAD_NORM_ROPE` leaves the fused per-head norm + RoPE on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
+fn head_norm_rope_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_HEAD_NORM_ROPE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// The rotation [`head_norm_rope_batched`] applies to queries and keys: the
+/// non-traditional `fast::rope` over the first `dims` channels with `base`, or
+/// over the whole head with a per-pair frequency table.
+pub enum HeadRope<'a> {
+    /// `fast_rope(x, dims, false, base, scale, offset)`.
+    Base { dims: i32, base: f32, scale: f32 },
+    /// `fast_rope_with_freqs(x, head_dim, false, 1.0, offset, freqs)`, freqs
+    /// float32 `[head_dim / 2]`.
+    Freqs(&'a MlxArray),
+}
+
+/// Batched single-token decode heads in one CUDA launch:
+/// `q = rope(q_norm(q))`, `k = rope(k_norm(k))`, `v = rms_norm(v, v_eps)`,
+/// returned as `[B, H, 1, D]`. `q` is `[B, 1, n_heads * head_dim]`, `k` and
+/// `v` are `[B, 1, n_kv_heads * head_dim]` (column slices of one projection
+/// are fine) and `offsets` holds each row's position. The rounding follows
+/// `fast::rms_norm` and `fast::rope` (see `head_norm_rope.cpp`). `None` when
+/// the kernel cannot run or the inputs are not eligible (non-CUDA backend,
+/// head wider than 512, `MLXCEL_HEAD_NORM_ROPE=0`); the caller then runs the
+/// separate ops.
+///
+/// Used by: Gemma 4 (`Attention::forward_batched_decode`)
+#[allow(clippy::too_many_arguments)]
+pub fn head_norm_rope_batched(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    q_norm: &RMSNorm,
+    k_norm: &RMSNorm,
+    v_eps: f32,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rope: HeadRope<'_>,
+    offsets: &[i32],
+) -> Option<(
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+)> {
+    static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if q_norm.keep_input_dtype
+        || k_norm.keep_input_dtype
+        || q_norm.eps != k_norm.eps
+        || !head_norm_rope_enabled()
+        || !gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+    {
+        return None;
+    }
+    let offsets = crate::rope_offsets_array(offsets);
+    let (rope_dims, base, scale, freqs, use_freqs) = match rope {
+        HeadRope::Base { dims, base, scale } => (dims, base, scale, &*q_norm.weight, false),
+        HeadRope::Freqs(freqs) => (head_dim, 1.0, 1.0, freqs, true),
+    };
+    let mut q_out = UniquePtr::null();
+    let mut k_out = UniquePtr::null();
+    let mut v_out = UniquePtr::null();
+    match ffi::head_norm_rope_batched(
+        q,
+        k,
+        v,
+        &q_norm.weight,
+        &k_norm.weight,
+        q_norm.eps,
+        v_eps,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dims,
+        base,
+        scale,
+        &offsets,
+        freqs,
+        use_freqs,
+        &mut q_out,
+        &mut k_out,
+        &mut v_out,
+    ) {
+        Ok(true) => Some((q_out, k_out, v_out)),
+        _ => None,
+    }
+}
+
 /// `(residual + norm1(h), norm2(residual + norm1(h)))` in one CUDA kernel, the
 /// Gemma post-attention norm, residual add and pre-feed-forward norm. `None`
 /// when the kernel cannot run or the inputs are not eligible (non-CUDA

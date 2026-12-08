@@ -700,6 +700,10 @@ impl RMSNormNoScale {
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         mlxcel_core::fast_rms_norm_no_weight(x, self.eps)
     }
+
+    pub(crate) fn eps(&self) -> f32 {
+        self.eps
+    }
 }
 
 struct SwitchGeGLU {

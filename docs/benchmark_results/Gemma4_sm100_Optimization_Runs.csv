@@ -578,3 +578,10 @@ s64-06,2026-12-08,64-topk-merge,serving,merge c=8 five runs,test-fast,on,512x128
 s65-01,2026-12-08,65-sliver-tail,serving,late-request repro before,test-fast,on,7+1 late 300 ms,late_tail,191,ms,"wave wall 1515-1705 ms; tails 123-214"
 s65-02,2026-12-08,65-sliver-tail,serving,late-request repro after,test-fast,on,7+1 late 300 ms,late_tail,86,ms,"wave wall 1371-1421 ms; tails 73-97"
 s65-03,2026-12-08,65-sliver-tail,serving,c=8 five runs with rule,test-fast,on,512x128 c=8,throughput,785.3,tok/s,"runs 790.2, 788.1, 787.8, 782.5, 778.0; no run split on either arm"
+s66-01,2026-12-08,66-head-norm-rope,trace,batched paged decode fused vs separate,test-fast,on,256 positions 8 rows,decided_disagreement,0,%,byte-identical; unpinned fma version 15.6%
+s66-02,2026-12-08,66-head-norm-rope,nsys,step median separate ops,test-fast,on,512x128 c=8,step_us,7864,us,Step 64 binary
+s66-03,2026-12-08,66-head-norm-rope,nsys,step median one launch q+k+v,test-fast,on,512x128 c=8,step_us,8070,us,lost overlap with the q GEMM
+s66-04,2026-12-08,66-head-norm-rope,nsys,step median q and kv launches,test-fast,on,512x128 c=8,step_us,7930,us,q launch 6.8 us
+s66-05,2026-12-08,66-head-norm-rope,nsys,step median q and kv launches + angle table,test-fast,on,512x128 c=8,step_us,7712,us,q launch 3.2 us
+s66-06,2026-12-08,66-head-norm-rope,serving,fused off 4 runs,test-fast,on,512x128 c=8,throughput,783.0,tok/s,"runs 763.3, 781.8, 780.8, 786.3; mean of last 3"
+s66-07,2026-12-08,66-head-norm-rope,serving,fused on 4 runs,test-fast,on,512x128 c=8,throughput,797.1,tok/s,"runs 800.2, 792.2, 800.2, 795.7; TPOT 8.84-8.90"

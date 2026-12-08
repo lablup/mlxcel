@@ -1340,6 +1340,20 @@ The split runs that Step 63 did not remove came from the scheduler, not from com
 - Serving 512x128 c=8, five interleaved runs per arm: 778.0 to 790.2 tok/s with the rule, 778.8 to 787.7 without. None of these ten runs split, so they show no regression but not the fix; the repro above does.
 - Tests: `contended_chunk_does_not_cut_a_sliver_tail`, and the scheduler test that pinned 512 + 512 + 512 + 1 for a 1537-token prompt now expects 512 + 512 + 513.
 
+## Step 66: per-head norm and RoPE in two launches
+
+Per decode step at batch 8 (serving nsys, Step 64 binary), Gemma 4 31B ran 181 `rms_norm_small` launches (q, k and v head norms, 675 us), 100 `rope` and 20 `rope_freqs` launches (486 us), and the contiguous copies in front of them. Every one is a 2 to 7 us latency-bound kernel on a few hundred head rows.
+
+`src/lib/mlxcelverse/kernels/head_norm_rope.cpp` (shared, `mlxcel_core::layers::head_norm_rope_batched`) takes the projection's `[B, 1, H * D]` column slices as they are, normalizes each head row with MLX's `rms_norm_small` reduction order and rounding, rotates it from shared memory with MLX's `rope` expressions, and writes `[B, H, 1, D]`. The angle table is computed once per block. Gemma 4's batched decode (`Attention::forward_batched_decode`) uses it; `MLXCEL_HEAD_NORM_ROPE=0` restores the separate ops.
+
+Two findings shaped it:
+
+- **Exactness.** NVRTC contracted `x1 * sin + x2 * cos` into a different fma than nvcc does in MLX's kernels, which moved 4 of 65536 elements by one bf16 ulp and was enough to flip 15.6% of decided positions in the batched trace. The kernel now spells the contraction out, and MLX's one-row `rope_single` contracts the second output the other way round from the batched `rope`, so batch 1 without a table takes that form (`SingleRow`). `head_norm_rope_matches_the_separate_ops` requires every element to match (bf16 and f16, batch 1, 3 and 8, head dims 128, 256 and 512, base and frequency-table rotation). The batched paged-decode trace (256 positions, 8 rows) is byte-identical to `MLXCEL_HEAD_NORM_ROPE=0`. The unpinned version that changed the trace is the negative control and shows the path is reached.
+- **Launch split.** One launch for q, k and v cut 224 kernels per step but made the step slower (7864 to 8070 us). The q, k and v projections run on three streams, the q GEMM is the longest (25 us against 16), and the key path had been running beside it. With one launch, everything waited for all three. Now there is one launch for q and one for k and v (7930 us), and the shared angle table took the q launch from 6.8 to 3.2 us (7712 us).
+
+- Serving 512x128 c=8, same binary, 4 interleaved runs: 792.2 to 800.2 tok/s on, TPOT 8.84 to 8.90 ms, against 780.8 to 786.3 off, TPOT 9.02 to 9.04 (the first off run, 763.3, is left out of the range). c=1 TPOT 7.23 against 7.24 ms.
+- nsys step median: 7864 us (Step 64) to 7712 us.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1414,4 +1428,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Low c=8 runs when a request joins its wave late (NVRTC compiles per batch size in paged split attention) | done, Step 63: split count at runtime, first 7+1 wave 3 s to 0.3 s |
 | Top-k sampler cost at batch 8 (256 us against SGLang 59) | done, Step 64: merge-based selection, 102 us |
 | 7+1 split waves from a contended prefill cut 512 + 14 | done, Step 65: no sliver tail under contention |
+| Per-head q/k/v norm and RoPE launches (300 per step at batch 8) | done, Step 66: two fused launches per layer, c=8 +1.8% |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

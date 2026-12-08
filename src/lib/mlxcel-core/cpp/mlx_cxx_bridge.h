@@ -3063,6 +3063,30 @@ bool gemma_norm_add_scale_norm(
     std::unique_ptr<MlxArray>& normed_out);
 bool gemma_norm_fused_available();
 
+// Per-head RMSNorm plus RoPE for batched decode (CUDA only), see
+// `src/lib/mlxcelverse/kernels/head_norm_rope.cpp`. Returns false, leaving the
+// outputs untouched, when the inputs are not eligible.
+bool head_norm_rope_batched(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out);
+
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
 //
 // Wraps `mlxcel::turbo::fused_rope_qk_append`. Reads the row-contiguous fused

@@ -237,6 +237,7 @@ fn main() {
         // pre-feed-forward norm; post-feed-forward norm, residual add and
         // layer scalar), CUDA only.
         .file("../mlxcelverse/kernels/gemma_norm.cpp")
+        .file("../mlxcelverse/kernels/head_norm_rope.cpp")
         .file("../mlxcelverse/kernels/fused_rope_append.cpp")
         // In-place decode KV row write (#1959): a primitive whose output
         // adopts the cache buffer, since slice_update copies it whole while the
@@ -559,6 +560,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/head_norm_rope.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_cuda.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_hip.h");

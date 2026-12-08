@@ -1,0 +1,349 @@
+// Copyright 2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA only.
+//
+// Gemma 4 attention normalizes every query, key and value head and rotates
+// the queries and keys. Unfused, a decode step at batch 8 of Gemma 4 31B ran
+// three `rms_norm_small` launches (q, k, v), two `rope` launches and a
+// contiguous copy per layer, about 180 norm and 120 rope launches of 3 to 7 us
+// each, all latency (Gemma 4 sm_100 report, Step 66). Here one block per head
+// row loads it once, normalizes, and rotates it from shared memory, and
+// writes the heads straight into the `[B, H, 1, D]` layout attention reads:
+// one launch for the queries and one for the keys and values.
+//
+// Rounding follows the unfused ops so the results agree with them. The norm
+// reproduces MLX's `rms_norm_small` at widths up to 64 vectors (one vector per
+// lane, 64 lanes, the block reduction of gemma_norm.cpp), scales in fp32,
+// rounds to the activation dtype and multiplies by the weight in that dtype.
+// The rotation is MLX's CUDA `rope` kernel expression for expression: angle
+// `scale * position * inv_freq`, `inv_freq = exp2(-(i / half) * log2(base))`
+// or `1.0 / freqs[i]`, `x1 * cos - x2 * sin` and `x1 * sin + x2 * cos` in fp32.
+
+#include "head_norm_rope.h"
+
+#include <mlx/fast.h>
+#include <mlx/ops.h>
+
+#include <mlx/backend/cuda/cuda.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace mlxcel::turbo {
+
+namespace {
+
+constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+)";
+
+// Section selection of the two launches. The queries take one launch and
+// the keys and values another, so the key path still runs beside the longer
+// query projection on its own stream, as the separate ops did; one launch for
+// all three waited for every projection and made the step slower.
+constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
+    const uint32_t row = blockIdx.x / (uint32_t)Heads;
+    const uint32_t h = blockIdx.x % (uint32_t)Heads;
+    const T* src = q + (int64_t)row * q_strides[0] + (int64_t)h * (uint32_t)Dim;
+    const T* w = q_w;
+    T* dst = q_out + ((uint64_t)row * (uint32_t)Heads + h) * (uint32_t)Dim;
+    const float e = __int_as_float(EpsBits);
+    const bool plain = false;
+)";
+
+constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
+    const uint32_t hk = (uint32_t)Heads;
+    const uint32_t row = blockIdx.x / (2u * hk);
+    const uint32_t h = blockIdx.x % (2u * hk);
+    const bool plain = h >= hk;
+    const T* src;
+    const T* w;
+    T* dst;
+    float e;
+    if (!plain) {
+        src = k + (int64_t)row * k_strides[0] + (int64_t)h * (uint32_t)Dim;
+        w = k_w;
+        dst = k_out + ((uint64_t)row * hk + h) * (uint32_t)Dim;
+        e = __int_as_float(EpsBits);
+    } else {
+        const uint32_t hh = h - hk;
+        src = v + (int64_t)row * v_strides[0] + (int64_t)hh * (uint32_t)Dim;
+        w = nullptr;
+        dst = v_out + ((uint64_t)row * hk + hh) * (uint32_t)Dim;
+        e = __int_as_float(EpsVBits);
+    }
+)";
+
+constexpr const char* HEAD_NORM_ROPE_BODY = R"(
+    const uint32_t lid = threadIdx.x;
+    constexpr uint32_t dim = (uint32_t)Dim;
+    constexpr int NR = 16 / (int)sizeof(T);
+    constexpr uint32_t nvec = dim / (uint32_t)NR;
+    constexpr uint32_t half = (uint32_t)RopeHalf;
+    __shared__ float red[2];
+    __shared__ T sx[dim];
+    auto cta = cooperative_groups::this_thread_block();
+    auto warp = cooperative_groups::tiled_partition<32>(cta);
+
+    // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
+    // squares added in order within the vector, then the block reduction.
+    const AlignedVector<T, NR> xv = load_vector<NR>(src, lid, dim, T(0));
+    float acc = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < NR; j++) {
+        const float t = (float)xv[j];
+        acc += t * t;
+    }
+    float r = cooperative_groups::reduce(warp, acc, cooperative_groups::plus<float>());
+    if (warp.thread_rank() == 0) {
+        red[warp.meta_group_rank()] = r;
+    }
+    cta.sync();
+    r = warp.thread_rank() < 2u ? red[warp.thread_rank()] : 0.0f;
+    r = cooperative_groups::reduce(warp, r, cooperative_groups::plus<float>());
+    const float n = rsqrtf(r / (float)dim + e);
+
+    AlignedVector<T, NR> y;
+    if (w != nullptr) {
+        const AlignedVector<T, NR> g = load_vector<NR>(w, lid, dim, T(0));
+        #pragma unroll
+        for (int j = 0; j < NR; j++) {
+            const T t = (T)((float)xv[j] * n);
+            y[j] = (T)((float)g[j] * (float)t);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < NR; j++) {
+            y[j] = (T)((float)xv[j] * n);
+        }
+    }
+    if (plain) {
+        if (lid < nvec) {
+            store_vector<NR>(dst, lid, y, dim);
+        }
+        return;
+    }
+
+    if (lid < nvec) {
+        #pragma unroll
+        for (int j = 0; j < NR; j++) {
+            sx[lid * NR + j] = y[j];
+        }
+    }
+    // Each angle once per block, shared by the pair's two outputs and spread
+    // over every thread (the angles depend only on the row's position).
+    __shared__ float cos_t[half];
+    __shared__ float sin_t[half];
+    const float L = __int_as_float(ScaleBits) * (float)(offsets[row]);
+    for (uint32_t p = lid; p < half; p += blockDim.x) {
+        float inv_freq;
+        if constexpr (UseFreqs) {
+            inv_freq = 1.0 / (double)(float)freqs[p];
+        } else {
+            const float d = (float)p / (float)half;
+            inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
+        }
+        const float theta = L * inv_freq;
+        cos_t[p] = cos(theta);
+        sin_t[p] = sin(theta);
+    }
+    __syncthreads();
+    if (lid >= nvec) {
+        return;
+    }
+    AlignedVector<T, NR> o;
+    #pragma unroll
+    for (int j = 0; j < NR; j++) {
+        const uint32_t i = lid * NR + j;
+        if (i < 2u * half) {
+            const uint32_t p = i < half ? i : i - half;
+            const float costheta = cos_t[p];
+            const float sintheta = sin_t[p];
+            const float x1 = (float)sx[p];
+            const float x2 = (float)sx[p + half];
+            // Contracted as nvcc contracts MLX's own kernels, so the result
+            // matches them bit for bit (NVRTC left to itself picked a
+            // different fma for a few elements in 10^4). One row without a
+            // table runs MLX's `rope_single`, which contracts the second
+            // output the other way round from the batched `rope`.
+            float rx;
+            if (i < half) {
+                rx = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
+            } else if constexpr (SingleRow) {
+                rx = __fmaf_rn(x2, costheta, __fmul_rn(x1, sintheta));
+            } else {
+                rx = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
+            }
+            o[j] = (T)rx;
+        } else {
+            o[j] = sx[i];
+        }
+    }
+    store_vector<NR>(dst, lid, o, dim);
+)";
+
+int float_bits(float f) {
+    int i;
+    std::memcpy(&i, &f, sizeof(i));
+    return i;
+}
+
+struct Kernels {
+    std::optional<mlx::core::fast::CustomKernelFunction> q;
+    std::optional<mlx::core::fast::CustomKernelFunction> kv;
+    std::once_flag flag;
+};
+
+Kernels& kernels() {
+    static Kernels k;
+    std::call_once(k.flag, [] {
+        k.q = mlx::core::fast::cuda_kernel(
+            "mlxcel_head_norm_rope_q",
+            {"q", "q_w", "offsets", "freqs"},
+            {"q_out"},
+            std::string(HEAD_NORM_ROPE_Q_PRELUDE) + HEAD_NORM_ROPE_BODY,
+            HEAD_NORM_ROPE_HEADER,
+            /*ensure_row_contiguous=*/false);
+        k.kv = mlx::core::fast::cuda_kernel(
+            "mlxcel_head_norm_rope_kv",
+            {"k", "v", "k_w", "offsets", "freqs"},
+            {"k_out", "v_out"},
+            std::string(HEAD_NORM_ROPE_KV_PRELUDE) + HEAD_NORM_ROPE_BODY,
+            HEAD_NORM_ROPE_HEADER,
+            /*ensure_row_contiguous=*/false);
+    });
+    return k;
+}
+
+// The decode row of a projection: `[B, 1, H * D]` with a dense last axis and a
+// row stride that keeps every head 16-byte aligned.
+bool decode_rows(const mlx::core::array& a, int batch, int width) {
+    return a.ndim() == 3 && a.shape(0) == batch && a.shape(1) == 1 &&
+        a.shape(2) == width && a.strides(2) == 1 && a.strides(0) % 8 == 0 &&
+        a.strides(0) >= width;
+}
+
+} // namespace
+
+std::vector<mlx::core::array> head_norm_rope_batched(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array& v,
+    const mlx::core::array& q_w,
+    const mlx::core::array& k_w,
+    float eps,
+    float eps_v,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int rope_dims,
+    float base,
+    float scale,
+    const mlx::core::array& offsets,
+    const mlx::core::array& freqs,
+    bool use_freqs) {
+    using mlx::core::fast::TemplateArg;
+    if (!(mlx::core::default_device() == mlx::core::Device::gpu &&
+          mlx::core::cu::is_available())) {
+        return {};
+    }
+    const auto t = q.dtype();
+    if (t != mlx::core::bfloat16 && t != mlx::core::float16) {
+        return {};
+    }
+    // Up to 64 vectors per head, the widths at which MLX's `rms_norm_small`
+    // runs 64 lanes of one vector, so the reduction order matches.
+    if (head_dim <= 0 || head_dim % 8 != 0 || head_dim > 512 || n_heads <= 0 ||
+        n_kv_heads <= 0) {
+        return {};
+    }
+    if (rope_dims <= 0 || rope_dims % 2 != 0 || rope_dims > head_dim ||
+        (use_freqs && rope_dims != head_dim)) {
+        return {};
+    }
+    const int batch = q.ndim() == 3 ? q.shape(0) : 0;
+    if (batch <= 0 || !decode_rows(q, batch, n_heads * head_dim) ||
+        !decode_rows(k, batch, n_kv_heads * head_dim) ||
+        !decode_rows(v, batch, n_kv_heads * head_dim)) {
+        return {};
+    }
+    if (k.dtype() != t || v.dtype() != t || q_w.dtype() != t || k_w.dtype() != t ||
+        q_w.ndim() != 1 || k_w.ndim() != 1 || q_w.shape(0) != head_dim ||
+        k_w.shape(0) != head_dim || !q_w.flags().row_contiguous ||
+        !k_w.flags().row_contiguous) {
+        return {};
+    }
+    if (offsets.dtype() != mlx::core::int32 || offsets.ndim() != 1 ||
+        offsets.shape(0) != batch || !offsets.flags().row_contiguous) {
+        return {};
+    }
+    if (use_freqs &&
+        (freqs.dtype() != mlx::core::float32 || freqs.ndim() != 1 ||
+         freqs.shape(0) != head_dim / 2 || !freqs.flags().row_contiguous)) {
+        return {};
+    }
+    const int threads = 64;
+    auto args = [&](int heads) {
+        return std::vector<std::pair<std::string, TemplateArg>>{
+            // Every input whose dtype can vary names it (`make
+            // verify-kernel-dtype-keys`): q, k, v and the weights share `T`.
+            {"T", t},
+            {"OffT", offsets.dtype()},
+            {"FreqT", freqs.dtype()},
+            {"Dim", head_dim},
+            {"Heads", heads},
+            {"RopeHalf", rope_dims / 2},
+            {"UseFreqs", use_freqs},
+            {"SingleRow", batch == 1 && !use_freqs},
+            {"EpsBits", float_bits(eps)},
+            {"EpsVBits", float_bits(eps_v)},
+            {"Log2BaseBits", float_bits(std::log2(base))},
+            {"ScaleBits", float_bits(scale)},
+        };
+    };
+    auto& ks = kernels();
+    auto q_out = (*ks.q)(
+        {q, q_w, offsets, freqs},
+        {{batch, n_heads, 1, head_dim}},
+        {t},
+        std::make_tuple(threads * batch * n_heads, 1, 1),
+        std::make_tuple(threads, 1, 1),
+        args(n_heads),
+        std::nullopt,
+        false,
+        {});
+    auto kv_out = (*ks.kv)(
+        {k, v, k_w, offsets, freqs},
+        {{batch, n_kv_heads, 1, head_dim}, {batch, n_kv_heads, 1, head_dim}},
+        {t, t},
+        std::make_tuple(threads * batch * 2 * n_kv_heads, 1, 1),
+        std::make_tuple(threads, 1, 1),
+        args(n_kv_heads),
+        std::nullopt,
+        false,
+        {});
+    return {q_out[0], kv_out[0], kv_out[1]};
+}
+
+} // namespace mlxcel::turbo

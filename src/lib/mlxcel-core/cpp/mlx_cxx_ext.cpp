@@ -10,6 +10,7 @@
 #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
 #include "paged_decode_split.h"     // CUDA single-query paged decode.
 #include "fused_norm.h"
+#include "head_norm_rope.h"        // per-head norm + RoPE for batched decode (CUDA).
 #include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
@@ -454,6 +455,39 @@ bool gemma_norm_add_scale_norm(
 
 bool gemma_norm_fused_available() {
     return mlxcel::turbo::gemma_norm_fused_available();
+}
+
+bool head_norm_rope_batched(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out) {
+    auto outs = mlxcel::turbo::head_norm_rope_batched(
+        q.inner, k.inner, v.inner, q_w.inner, k_w.inner, eps, eps_v, n_heads,
+        n_kv_heads, head_dim, rope_dims, base, scale, offsets.inner, freqs.inner,
+        use_freqs);
+    if (outs.size() != 3) {
+        return false;
+    }
+    q_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    k_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    v_out = std::make_unique<MlxArray>(std::move(outs[2]));
+    return true;
 }
 
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
