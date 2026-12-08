@@ -76,9 +76,14 @@ GROUPS: dict[str, list[str]] = {
     "G8": [LAYER + r"ple\.(key_proj|value_proj)\.weight$"],
 }
 
-# Measured against the bf16 model on the issue #3795 protocol; see
-# docs/supported-models.md for the table this recipe comes from.
-DEFAULT_RECIPE: dict[str, list[int] | str] = {g: [4, 64] for g in GROUPS}
+# Measured against the bf16 model on the issue #3795 protocol (table in
+# docs/supported-models.md): the hyper-connection mixers (G5) cause most of
+# the loss at 4 bits with group size 64. Group size 32 recovers it within one
+# decided position of 8 bits for 0.15 GB less, so G5 takes [4, 32] and every
+# other group the 4-bit public builds' [4, 64].
+DEFAULT_RECIPE: dict[str, list[int] | str] = {g: [4, 64] for g in GROUPS} | {
+    "G5": [4, 32]
+}
 
 VALID_BITS = (2, 3, 4, 5, 6, 8)
 VALID_GROUP_SIZES = (32, 64, 128)

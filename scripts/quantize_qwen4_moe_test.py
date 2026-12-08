@@ -273,6 +273,17 @@ class QuantizeQwen4MoeTest(unittest.TestCase):
         # Sixteen times the levels: the 8-bit error must be far below 4-bit's.
         self.assertLess(mean_error[8], mean_error[4] / 8, mean_error)
 
+    def test_default_recipe_keeps_the_mixers_at_group_size_32(self):
+        _, config, _ = self.build(None)
+        quant = config["quantization"]
+        self.assertEqual((quant["bits"], quant["group_size"]), (4, 64))
+        for key, (_, group) in BF16_KEYS.items():
+            if group in (None, "G1"):
+                continue
+            pair = quant[module_of(key)]
+            expected = (4, 32) if group == "G5" else (4, 64)
+            self.assertEqual((pair["bits"], pair["group_size"]), expected, key)
+
     def test_dense_g1_writes_no_global_pair(self):
         recipe = {g: "dense" for g in ALL4} | {"G2": [4, 64]}
         _, config, out = self.build(recipe)
