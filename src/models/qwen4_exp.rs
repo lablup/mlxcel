@@ -93,6 +93,8 @@ pub mod ple_stats;
 pub mod ple_storage;
 #[path = "qwen4_exp_qsa.rs"]
 mod qsa;
+#[path = "qwen4_exp_quant_advice.rs"]
+pub(crate) mod quant_advice;
 #[path = "qwen4_exp_rollback.rs"]
 pub(crate) mod rollback;
 #[path = "qwen4_exp_sanitize.rs"]
