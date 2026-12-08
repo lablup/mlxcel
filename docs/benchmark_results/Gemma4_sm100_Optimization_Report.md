@@ -1320,6 +1320,26 @@ Serving 512x128 c=8, each run with an empty PTX cache (`MLX_PTX_CACHE_DIR`), as 
 
 A late request still costs its wave one prefill and a batch-7 graph capture (about 30 ms), which SGLang avoids by padding to captured batch sizes; Gemma 4 rows keep model-owned layer state, so mlxcel's decode padding does not apply to them yet. The `rs` arm also carried the parked quantization change.
 
+## Step 64: top-k sampling selects by merging, not by sorting whole slices
+
+The serving decode step's exclusive-time attribution against SGLang (Step 63 profiles) put sampling at 256 us per step at batch 8 against SGLang's 59 us: `topk_sample_partial` 185 us and `topk_sample_finish` 71 us. The partial kernel bitonic-sorted every 4096-entry slice in full with a block barrier per stage (78 stages), and the finish kernel sorted all 64 x 64 candidates again, although only the best 64 of each were ever read.
+
+`src/lib/mlxcelverse/kernels/sampling_topk.cpp` now has each warp sort its 256 entries with warp barriers only, then merges the sorted runs pairwise down to one, keeping the best K at each level (a run's best K against the other's reversed best K forms a bitonic sequence holding the K best of both; six half-cleaner stages order it). The finish kernel receives runs that are already sorted and only merges. The comparator is the full sort's (value descending, index ascending), so the selected K and their order are unchanged and so are the drawn tokens. `MLXCEL_TOPK_FULL_SORT=1` keeps the old kernels. This is the shared sampler, so every model that samples with top-k on CUDA gets it.
+
+- Exactness: `topk_merge_path_draws_what_the_full_sort_draws` draws under one seed with both paths over vocab 3000, 20000 and 262144, on rows of 64 repeated levels so index tie-breaks decide places inside and at the edge of the top K. The tokens match byte for byte. Negative control: merging each run against the other's unreversed list fails the test.
+- Reach and kernel time (nsys, serving 512x128 c=8): `topk_sample_partial_merge` 84.2 us and `topk_sample_finish_merge` 17.4 us at batch 8, against 185.2 and 70.9 us before. Sampling is 102 us per step, down from 256.
+- Serving: c=1 TPOT 7.33 to 7.24 ms. At c=8, unsplit runs went from 767 (full sort) to 779 to 786 tok/s, TPOT 9.21 to 8.98 to 9.04 ms. The interleaved A/B also had 7+1 split runs on both arms (657, 673 full sort; 686, 666 merge). Step 65 is the cause and the fix for those.
+
+## Step 65: a contended prefill no longer cuts off a sliver tail
+
+The split runs that Step 63 did not remove came from the scheduler, not from compilation. With scheduler debug logs on, the late request of a split wave had 526 prompt tokens and was admitted while seven others decoded, so the contended chunk (512) cut it into 512 + 14. The 14-token piece then waited the prefill grant interval of 16 decode ticks (`prefill_grant_wait=16`, about 130 ms) before it ran, and the request finished that much behind its wave. Each later wave inherited the offset as a 7 + 1 split, with one row decoding alone at the end.
+
+`PrefillChunkPolicy::chunk_for_span` (shared, `src/lib/mlxcel-core/src/prefill_plan.rs`) now returns the alone chunk while others decode when the remaining span is at most one and a half contended chunks, so a prompt just over 512 runs as one piece and a long prompt's last piece is never under half a chunk. The scheduler's prefill plan uses it (`prefill_chunk_for_seq`). An explicit `--prefill-chunk-size` pins both states and is still honored as given. The 8192-token ITL protection from PR #2226 is unchanged, since that path still cuts 512-token pieces until the last 768.
+
+- Late-request repro (7 requests, then an 8th 300 ms later, 526-token prompts, 128 tokens out, 4 waves, 2 servers per arm): the late request finished 123 to 214 ms after the other seven before and 73 to 97 ms after, and the wave took 1515 to 1705 ms before and 1371 to 1421 ms after.
+- Serving 512x128 c=8, five interleaved runs per arm: 778.0 to 790.2 tok/s with the rule, 778.8 to 787.7 without. None of these ten runs split, so they show no regression but not the fix; the repro above does.
+- Tests: `contended_chunk_does_not_cut_a_sliver_tail`, and the scheduler test that pinned 512 + 512 + 512 + 1 for a 1537-token prompt now expects 512 + 512 + 513.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1392,4 +1412,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill KV writes split per block after the first wave (recycled pool rows reused in descending order) | done, Step 60: ascending reuse, c=8 680.9 to 761.5 tok/s |
 | W4A4 prefill GEMMs on the decode-shaped 64-wide tile | done, Step 62: 128-wide 2-SM tile at 128 rows or more, pp512 +4.4% |
 | Low c=8 runs when a request joins its wave late (NVRTC compiles per batch size in paged split attention) | done, Step 63: split count at runtime, first 7+1 wave 3 s to 0.3 s |
+| Top-k sampler cost at batch 8 (256 us against SGLang 59) | done, Step 64: merge-based selection, 102 us |
+| 7+1 split waves from a contended prefill cut 512 + 14 | done, Step 65: no sliver tail under contention |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

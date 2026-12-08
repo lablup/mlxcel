@@ -105,6 +105,24 @@ impl PrefillChunkPolicy {
             self.alone
         }
     }
+
+    /// [`Self::chunk`] for a prefill with `remaining` tokens still to
+    /// forward. While others decode, a span no longer than one and a half
+    /// contended chunks takes the alone chunk instead: cutting it would leave
+    /// a tail under half a chunk, which saves the live rows almost nothing
+    /// but parks the sequence for a grant interval of decode ticks before
+    /// that tail runs. A 526-token prompt admitted next to seven decoding
+    /// rows went 512 + 14 and trailed its wave by about 130 ms on B200,
+    /// which kept every later wave split 7 + 1 (Gemma 4 report, Step 65).
+    #[must_use]
+    pub fn chunk_for_span(&self, others_decoding: bool, remaining: usize) -> usize {
+        let chunk = self.chunk(others_decoding);
+        if others_decoding && chunk > 0 && remaining <= chunk + chunk / 2 {
+            self.alone.max(chunk)
+        } else {
+            chunk
+        }
+    }
 }
 
 /// The chunk policy: `MLXCEL_PREFILL_CHUNK` (tokens, `0` forces a single-pass

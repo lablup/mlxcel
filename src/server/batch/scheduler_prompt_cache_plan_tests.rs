@@ -148,8 +148,9 @@ fn finish_recorded_prefill(sched: &mut BatchScheduler, rx: &mpsc::Receiver<Gener
 
 #[test]
 fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
-    // A live decode row selects 512 for every executed piece, including the
-    // one-token terminal continuation.
+    // A live decode row selects 512 for every executed piece until the rest
+    // is at most one and a half chunks; that rest runs as one piece instead
+    // of 512 plus a one-token sliver (`PrefillChunkPolicy::chunk_for_span`).
     {
         let mut sched = adaptive_plan_scheduler();
         let (live, _live_rx) = queued_prompt(&mut sched, 8);
@@ -157,7 +158,7 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
         let (contended, rx) = queued_prompt(&mut sched, 1537);
         start_recorded_prefill(&mut sched, contended);
         finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 512, 1]);
+        assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 513]);
     }
 
     // With no other row decoding, the same execution path selects 2048.

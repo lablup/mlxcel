@@ -85,9 +85,22 @@ impl BatchScheduler {
             seq.prefill_start_offset,
             self.snapshot_splits(seq),
             seq.prefill_offset,
-            self.prefill_chunk_for_tick(),
+            self.prefill_chunk_for_seq(seq),
             caps,
         )
+    }
+
+    /// [`Self::prefill_chunk_for_tick`] for `seq`'s remaining span, so a
+    /// prompt just over the contended chunk is not cut into a sliver tail
+    /// (see `PrefillChunkPolicy::chunk_for_span`).
+    pub(super) fn prefill_chunk_for_seq(&self, seq: &SequenceInfo) -> usize {
+        if let Some(chunk) = self.prefill_chunk_override {
+            return chunk;
+        }
+        let done = seq.prefill_offset.max(seq.prefill_start_offset);
+        let remaining = seq.prompt_tokens.len().saturating_sub(done);
+        self.prefill_chunk_policy
+            .chunk_for_span(!self.active_batch.is_empty(), remaining)
     }
 
     /// Chunk selected for this scheduler tick.
@@ -301,7 +314,7 @@ impl BatchScheduler {
     /// first piece starts after it.
     pub(super) fn start_chunked_prefill(&mut self, mut seq: SequenceInfo) {
         let plan = self.prefill_plan_for(&seq);
-        let selected_chunk = self.prefill_chunk_for_tick();
+        let selected_chunk = self.prefill_chunk_for_seq(&seq);
         let _span = tracing::info_span!(
             "chunked_prefill_start",
             seq_id = %seq.seq_id,
