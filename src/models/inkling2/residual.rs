@@ -69,17 +69,16 @@ impl AttentionResidual {
         // Both products depend on the block length. `[B, L, S, H] @ [H, Q]`
         // shares its right operand, so MLX folds the positions into
         // M = L * S, and the mix runs L batches where a decode step runs one.
-        // On GPU generations 13 and 14 (M1, M2) the matmul overlay sends a
-        // product of at most 6 rows in a single batch through per-row GEMV
-        // and anything else through the steel GEMM tile, which sums in
-        // another order, so a verify block parted from the chain there
-        // (issue #3468). Inside a verify block on those generations each
-        // position runs alone, at its decode step's shapes. Generation 15
-        // and later have no such route, the block already matched the chain
-        // there (M3 Ultra), and the split costs a verify round several
-        // percent, so they keep the single mix. CUDA and ROCm have no such
-        // route and keep it too.
-        if mlxcel_core::hardware::get_hardware().few_row_dense_gemv() {
+        // Metal picks the kernel for such a product by its row count on every
+        // Apple generation: on 13 and 14 (M1, M2) the matmul overlay sends at
+        // most 6 rows through per-row GEMV and more through the steel GEMM
+        // tile (issue #3468); on 15 and later upstream `gemv_wide` takes 2 to
+        // 12 float32 rows since the MLX pin reached ml-explore/mlx#4977
+        // (#3685), with a per-lane K share set by the row count (issue
+        // #3797). Either way a verify block parts from the chain, so inside
+        // one each position runs alone, at its decode step's shapes. CUDA and
+        // ROCm have neither route and keep the single mix.
+        if mlxcel_core::hardware::get_hardware().dense_kernel_follows_row_count() {
             mlxcel_core::row_invariant::per_position(&states, |states| self.mix(states))
         } else {
             self.mix(&states)

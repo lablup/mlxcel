@@ -296,3 +296,28 @@ fn block_diffusion_without_a_prompt_is_refused_before_loading() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn self_speculative_and_sampler_flags_follow_the_block_diffusion_rules() {
+    // `linear_speculative` and the block-diffusion sampler flags run in
+    // `generate`'s driver too (#3792): one-shot stays there, the REPL refuses.
+    let model = std::path::Path::new("/nonexistent/model");
+    for flags in [
+        &["--generation-mode", "linear_speculative"][..],
+        &["--ar-weight", "0.5"][..],
+        &["--diffusion-transfer-sampler", "fixed"][..],
+    ] {
+        let mut argv = vec!["mlxcel", "run", "m", "-p", "x"];
+        argv.extend_from_slice(flags);
+        assert!(
+            super::one_shot_stays_on_generate(&parse_run(&argv).generation, model),
+            "{flags:?}"
+        );
+        let mut argv = vec!["mlxcel", "run", "m"];
+        argv.extend_from_slice(flags);
+        let err = super::run_run(parse_run(&argv)).expect_err("REPL must refuse");
+        let message = err.to_string();
+        assert!(message.contains("one-shot prompt"), "{message}");
+        assert!(message.contains(flags[0]), "{message}");
+    }
+}

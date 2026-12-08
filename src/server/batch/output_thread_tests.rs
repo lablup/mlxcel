@@ -467,3 +467,101 @@ fn the_output_thread_is_cuda_only_and_has_a_kill_switch() {
         );
     }
 }
+
+/// Issue #3801: a token whose bytes do not complete a UTF-8 character is held
+/// back by the detokenizer, so the output thread emits no text for it. That
+/// token was still sampled, and when it carries logprobs they must leave on an
+/// empty-text piece instead of being dropped: clients pair `tokens` with
+/// `token_logprobs`, so a dropped entry makes the arrays shorter than
+/// `usage.completion_tokens` for CJK/emoji output.
+///
+/// Runs off the all-byte-fallback stub tokenizer, so no checkpoint is needed:
+/// "한" is `<0xED><0x95><0x9C>`, where the first two ids each decode to an
+/// incomplete sequence and only the third completes the character.
+#[test]
+fn a_held_back_token_keeps_its_logprobs_on_an_empty_piece() {
+    held_back_tokens_keep_their_logprobs(true);
+}
+
+/// The same contract on the scheduler thread (`SequenceFinishHooks::stop_text`),
+/// which every Metal, ROCm and CPU request and every CUDA request's first
+/// token (streamed by the prefill, before routing) goes through (#3801).
+#[test]
+fn a_held_back_token_keeps_its_logprobs_on_the_scheduler_thread() {
+    held_back_tokens_keep_their_logprobs(false);
+}
+
+fn held_back_tokens_keep_their_logprobs(routed: bool) {
+    let tokenizer = Arc::new(MlxcelTokenizer::stub_all_byte_fallback());
+    let prompt = tokenizer.encode("go", false).expect("tokenize prompt");
+    let prompt: Vec<i32> = prompt.into_iter().map(|t| t as i32).collect();
+    // The three byte-fallback ids of "한", plus an ASCII token to close.
+    let tokens: Vec<i32> = vec![0xED, 0x95, 0x9C, 0x61];
+
+    let mut worker = OutputWorker::spawn(Arc::clone(&tokenizer), None).expect("spawn");
+    let (mut seq, rx) = sequence(&tokenizer, &prompt, tokens.len());
+    if routed {
+        assert!(worker.attach(&mut seq, &tokenizer));
+    }
+
+    for (idx, &token) in tokens.iter().enumerate() {
+        let lp = TokenLogprobData {
+            token_id: token,
+            logprob: -0.1 * (idx as f32 + 1.0),
+            top_alternatives: Vec::new(),
+        };
+        finish_decode_token(
+            &mut seq,
+            &tokenizer,
+            token,
+            Some(lp),
+            false,
+            ContextBound::default(),
+        );
+    }
+    finalize(&mut seq, &tokenizer);
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut lp_ids: Vec<i32> = Vec::new();
+    let mut done_tokens = 0;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(10)) {
+        match event {
+            GenerateEvent::TokenWithLogprobs(text, _, lp) => {
+                texts.push(text);
+                lp_ids.push(lp.token_id);
+            }
+            GenerateEvent::Token(text, _) => texts.push(text),
+            GenerateEvent::Done(result) => {
+                done_tokens = result.completion_tokens;
+                break;
+            }
+            GenerateEvent::Error(err) => panic!("unexpected error: {err}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        done_tokens,
+        tokens.len(),
+        "every sampled token is counted: {texts:?}"
+    );
+    assert_eq!(
+        lp_ids.len(),
+        done_tokens,
+        "one logprob entry per sampled token, held-back ones included: {texts:?}"
+    );
+    // Same ids, in the sampled order.
+    assert_eq!(lp_ids, tokens, "entries keep the sampled order");
+    // The held-back ids carry empty text; the completing token carries "한".
+    assert_eq!(texts[0], "", "the first byte of 한 is held back");
+    assert_eq!(texts[1], "", "the second byte is held back");
+    assert!(
+        texts[2].ends_with('한'),
+        "the third byte completes the character: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().map(String::len).sum::<usize>(),
+        "한".len() + "a".len(),
+        "no text is duplicated or lost: {texts:?}"
+    );
+}

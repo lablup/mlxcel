@@ -238,6 +238,11 @@ impl ModelProvider {
         Self::closed_worker_for_route_tests(false, true)
     }
 
+    /// A chat worker that has neither loaded nor reached a terminal state yet.
+    pub(crate) fn loading_chat_worker_for_route_tests() -> Self {
+        Self::closed_worker_for_route_tests(false, false)
+    }
+
     fn closed_worker_for_route_tests(chat_unavailable: bool, loaded: bool) -> Self {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         drop(request_rx);

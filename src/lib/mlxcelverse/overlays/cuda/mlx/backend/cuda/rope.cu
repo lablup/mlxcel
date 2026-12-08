@@ -7,15 +7,21 @@
 // the broadcast axis shared one output element: eight rows broadcast along
 // the sequence axis and rotated at positions 16..23 all came back as the
 // rotation at position 16.
-// Modified by mlxcel (lablup/mlxcel#3724): every kernel computes the angle and
-// the rotation through `rope_angle` and `rope_rotate`, whose products and sums
-// are explicitly rounded, so the compiler cannot contract them into FMAs
-// differently per kernel. Upstream wrote the same expressions in
-// `rope_single_impl` and `rope_impl`, but the two compiled to different
-// roundings: a row rotated alone (`rope_single*`, B == 1) and the same row in
-// an array-offset batch (`rope*`) differed by one ulp in about 1 in 100k
-// elements, enough to change greedy decode tokens on an FP8 KV pool depending
-// on how many requests shared the step.
+// Modified by mlxcel (lablup/mlxcel#3724, #3825): every kernel computes the
+// angle and the rotation through `rope_angle` and `rope_rotate`, which spell
+// out each product, sum and FMA with an explicit rounding intrinsic, so the
+// compiler cannot contract them differently per kernel. Upstream wrote the
+// same expressions in `rope_single_impl` and `rope_impl`, but nvcc contracted
+// the forward `rx2` as fma(x2, cos, x1 * sin) in the single-row kernel and as
+// fma(x1, sin, x2 * cos) in the batched one: a row rotated alone
+// (`rope_single*`, B == 1) and the same row in an array-offset batch (`rope*`)
+// differed by one ulp in about 1 in 100k elements, enough to change greedy
+// decode tokens on an FP8 KV pool depending on how many requests shared the
+// step. The helpers reproduce the batched kernel's upstream FMA sequence (read
+// from its sm_121 SASS), so prefill numerics match upstream and the
+// single-row kernel now matches the batched one. #3813 first used unfused
+// products here, which also removed the dependence but moved every batched
+// result away from upstream and broke two parity oracles (#3825).
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -38,8 +44,9 @@ rope_angle(float L, float inv_freq, float& costheta, float& sintheta) {
   sintheta = sin(theta);
 }
 
-// mlxcel (#3724): rotate one pair with explicitly rounded products and sums,
-// so the result does not depend on which kernel the rotation was inlined into.
+// mlxcel (#3724, #3825): rotate one pair with the FMA sequence upstream's
+// batched kernel compiled to, spelled out with rounding intrinsics so the
+// result does not depend on which kernel the rotation was inlined into.
 template <bool forward>
 __device__ __forceinline__ void rope_rotate(
     float x1,
@@ -49,11 +56,13 @@ __device__ __forceinline__ void rope_rotate(
     float& rx1,
     float& rx2) {
   if (forward) {
-    rx1 = __fsub_rn(__fmul_rn(x1, costheta), __fmul_rn(x2, sintheta));
-    rx2 = __fadd_rn(__fmul_rn(x1, sintheta), __fmul_rn(x2, costheta));
+    // x1 * cos - x2 * sin, x1 * sin + x2 * cos
+    rx1 = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
+    rx2 = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
   } else {
-    rx1 = __fadd_rn(__fmul_rn(x2, sintheta), __fmul_rn(x1, costheta));
-    rx2 = __fsub_rn(__fmul_rn(x2, costheta), __fmul_rn(x1, sintheta));
+    // x2 * sin + x1 * cos, x2 * cos - x1 * sin
+    rx1 = __fmaf_rn(x1, costheta, __fmul_rn(x2, sintheta));
+    rx2 = __fmaf_rn(x2, costheta, -__fmul_rn(x1, sintheta));
   }
 }
 

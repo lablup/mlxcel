@@ -259,7 +259,24 @@ fn cross_states() -> UniquePtr<MlxArray> {
 /// Do not tighten this back to `0.0`. The sibling assertion in
 /// `src/models/mllama/text.rs` was moved off exact equality for the same reason
 /// in #953, and this file's cases were missed at the time.
-const TILE_SELECTION_REASSOCIATION_TOL: f32 = 1e-6;
+///
+/// On a GPU with Neural Accelerators (Apple M5 and later), MLX runs float32
+/// GEMMs through the NAX steel kernels in TF32 (`MLX_ENABLE_TF32`, on by
+/// default) once the product is too tall for `gemv_wide`, which takes float32
+/// products of 2 to 12 rows at full precision since the MLX pin of #3685
+/// (ml-explore/mlx#4977). One real tile here is 5 rows (`gemv_wide`) and four
+/// are 20 (TF32), so the two sides differ by about one TF32 ulp: 4.8e-4 on
+/// Apple M6 (`lablup-macmini15`, nightly run 47637371606) and the same on
+/// `lablup-macmini14`, against outputs near 1, where a TF32 ulp is 2^-11.
+/// The NAX bound leaves 4x headroom and stays about 500 times below the 1e0
+/// scale a real row-selection or padding error produces.
+fn tile_selection_reassociation_tol() -> f32 {
+    if mlxcel_core::hardware::mlx_nax_available() {
+        2e-3
+    } else {
+        1e-6
+    }
+}
 
 /// Max absolute elementwise difference between two arrays.
 fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
@@ -543,7 +560,8 @@ fn states_rows(states: &MlxArray, start: i32, end: i32) -> UniquePtr<MlxArray> {
 /// change lane position inside the reduction: selecting 1 real tile of 4 makes
 /// the vision encoder reduce over a 1-tile extent instead of a 4-tile one, and
 /// f32 addition is not associative, so the equivalence that holds in exact
-/// arithmetic does not imply bitwise equality. Measured on Apple M5 Max, the
+/// arithmetic does not imply bitwise equality. Measured on Apple M5 Max before
+/// #3685 (see [`tile_selection_reassociation_tol`] for NAX GPUs since), the
 /// difference is 5.9604645e-8 (2^-24) against an output whose largest element
 /// is 1.1521907, where 1 ULP is 1.1920929e-7. That is 0.5 ULP, the smallest
 /// nonzero difference representable there. A real row-selection or padding
@@ -568,9 +586,10 @@ fn sub_max_real_tiles_keep_the_legacy_real_rows_byte_identical() {
     let expected = states_rows(&full, 0, V_PATCHES);
     let diff = max_abs_diff(&sub, &expected);
     assert!(
-        diff <= TILE_SELECTION_REASSOCIATION_TOL,
+        diff <= tile_selection_reassociation_tol(),
         "real-tile states diverged from the legacy states' real rows by {diff}, \
-         over the {TILE_SELECTION_REASSOCIATION_TOL} reassociation tolerance"
+         over the {} reassociation tolerance",
+        tile_selection_reassociation_tol()
     );
 }
 
@@ -623,9 +642,10 @@ fn ragged_multi_image_states_concatenate_real_rows() {
     let expected = mlxcel_core::concatenate(&media0, &media1, 1);
     let diff = max_abs_diff(&sub, &expected);
     assert!(
-        diff <= TILE_SELECTION_REASSOCIATION_TOL,
+        diff <= tile_selection_reassociation_tol(),
         "ragged selection must keep each image's real rows in media-major order, got \
-         max|delta|={diff} over the {TILE_SELECTION_REASSOCIATION_TOL} reassociation tolerance"
+         max|delta|={diff} over the {} reassociation tolerance",
+        tile_selection_reassociation_tol()
     );
 }
 

@@ -280,6 +280,28 @@ pub(crate) fn decode_token(tokenizer: &MlxcelTokenizer, token_id: i32) -> String
         .unwrap_or_default()
 }
 
+/// The `bytes` of one logprob entry: the token's own raw bytes.
+///
+/// A token holding part of a multi-byte character decodes to U+FFFD on its
+/// own, whose UTF-8 is not what the token stands for. OpenAI reports the raw
+/// bytes so a client can join the entries of a split character back into it
+/// (#3801), so such a token reports its vocabulary bytes instead; every other
+/// token keeps the bytes of its decoded text.
+pub(crate) fn logprob_token_bytes(
+    tokenizer: &MlxcelTokenizer,
+    token_id: i32,
+    text: &str,
+) -> Vec<u8> {
+    if text.contains('\u{FFFD}')
+        && let Some(raw) = u32::try_from(token_id)
+            .ok()
+            .and_then(|id| tokenizer.token_piece_bytes(id))
+    {
+        return raw;
+    }
+    text.as_bytes().to_vec()
+}
+
 /// Convert a `TokenLogprobData` to a `TokenLogprob` response struct.
 ///
 /// `top_k` controls how many top alternatives to include. Pass 0 to include
@@ -290,7 +312,7 @@ pub(crate) fn token_lp_to_response(
     top_k: usize,
 ) -> TokenLogprob {
     let token_text = decode_token(tokenizer, lp.token_id);
-    let bytes = token_text.as_bytes().to_vec();
+    let bytes = logprob_token_bytes(tokenizer, lp.token_id, &token_text);
 
     let top_logprobs: Vec<TopLogprob> = lp
         .top_alternatives
@@ -298,7 +320,7 @@ pub(crate) fn token_lp_to_response(
         .take(top_k)
         .map(|&(alt_id, alt_lp)| {
             let alt_text = decode_token(tokenizer, alt_id);
-            let alt_bytes = alt_text.as_bytes().to_vec();
+            let alt_bytes = logprob_token_bytes(tokenizer, alt_id, &alt_text);
             TopLogprob {
                 token: alt_text,
                 logprob: alt_lp,
@@ -339,6 +361,27 @@ pub(crate) fn build_single_token_chat_logprobs(
     ChatLogprobs {
         content: Some(vec![token_lp_to_response(tokenizer, lp, top_k)]),
     }
+}
+
+/// Pop the logprob entries of the positions one stream-filter step consumed,
+/// in token order: `(emitted, suppressed)`.
+///
+/// `buffer` holds one entry per token fed to the filter and not yet consumed,
+/// so popping `consumed_positions` entries keeps `logprobs.content` one entry
+/// per sampled token, in order, whichever chunk each entry rides (#3801).
+fn take_position_logprobs(
+    buffer: &mut std::collections::VecDeque<Option<TokenLogprobData>>,
+    emit: &FilterOutput,
+) -> (Vec<TokenLogprobData>, Vec<Option<TokenLogprobData>>) {
+    let suppressed = emit.suppressed_positions.min(emit.consumed_positions);
+    let emitted = emit.consumed_positions - suppressed;
+    let emitted_lp = (0..emitted)
+        .filter_map(|_| buffer.pop_front().flatten())
+        .collect();
+    let suppressed_lp = (0..suppressed)
+        .map(|_| buffer.pop_front().flatten())
+        .collect();
+    (emitted_lp, suppressed_lp)
 }
 
 /// POST /v1/chat/completions
@@ -1635,7 +1678,12 @@ async fn stream_chat_completion(
                         }
                         return;
                     }
-                    if token.is_empty() {
+                    // An empty piece with logprobs is a sampled token whose
+                    // bytes do not complete a character yet (#3801): it still
+                    // owns one `logprobs.content` entry, so it runs through the
+                    // filter as an empty fragment. Without logprobs an empty
+                    // piece carries nothing.
+                    if token.is_empty() && !(logprobs_enabled && lp_data.is_some()) {
                         return;
                     }
                     slot.on_token(&token);
@@ -1687,23 +1735,13 @@ async fn stream_chat_completion(
                         };
 
                         // Drain the parallel lp_data buffer in lockstep with the
-                        // filter's consumed_positions output:
-                        //   - Emitted positions (consumed, not suppressed): drop.
-                        //   - Suppressed positions: collect for placeholder chunks.
-                        let suppressed_lp: Vec<Option<TokenLogprobData>> = if logprobs_enabled
-                            && emit.consumed_positions > 0
-                        {
-                            let emitted = emit.consumed_positions - emit.suppressed_positions;
-                            let mut suppressed_out = Vec::with_capacity(emit.suppressed_positions);
-                            for _ in 0..emitted {
-                                cb.lp_buffer.pop_front();
-                            }
-                            for _ in 0..emit.suppressed_positions {
-                                suppressed_out.push(cb.lp_buffer.pop_front().flatten());
-                            }
-                            suppressed_out
+                        // filter's consumed_positions output, in token order:
+                        // the emitted positions ride this fragment's visible
+                        // chunk, the suppressed ones go out as placeholders.
+                        let (mut emitted_lp, suppressed_lp) = if logprobs_enabled {
+                            take_position_logprobs(&mut cb.lp_buffer, &emit)
                         } else {
-                            Vec::new()
+                            (Vec::new(), Vec::new())
                         };
 
                         // Where the thoughts go is `--reasoning-format`'s
@@ -1754,18 +1792,31 @@ async fn stream_chat_completion(
                             if echo_enabled {
                                 cb.echo_content.push_str(&text);
                             }
-                            let logprobs = if logprobs_enabled {
-                                lp_data.as_ref().map(|lp| {
-                                    build_single_token_chat_logprobs(&tokenizer, lp, top_k)
-                                })
-                            } else {
-                                None
-                            };
+                            // Every position this fragment emitted rides
+                            // its text, which can be more than this token
+                            // when the filter released held text (#3801).
+                            let emitted = std::mem::take(&mut emitted_lp);
+                            let logprobs = (!emitted.is_empty())
+                                .then(|| build_chat_logprobs(&tokenizer, &emitted, top_k));
                             pending.push(ChatCompletionChunk::content_with_logprobs(
                                 request_id_inner.clone(),
                                 model_id_inner.clone(),
                                 text,
                                 logprobs,
+                            ));
+                        }
+
+                        // Emitted positions that produced no visible content
+                        // (a partial-UTF-8 token, reasoning text, a tool-call
+                        // payload) still own their entries: one empty-content
+                        // placeholder each, the shape the suppressed
+                        // delimiters below use (#3801).
+                        for lp in emitted_lp {
+                            pending.push(ChatCompletionChunk::content_with_logprobs(
+                                request_id_inner.clone(),
+                                model_id_inner.clone(),
+                                String::new(),
+                                Some(build_single_token_chat_logprobs(&tokenizer, &lp, top_k)),
                             ));
                         }
 
@@ -1855,7 +1906,9 @@ async fn stream_chat_completion(
         // Flush any remaining buffered content from the stream filter, and
         // resolve its thoughts-in-content form under `none` / `deepseek-legacy`
         // exactly as the per-token callback does.
-        let (remaining, remaining_thoughts) = cb_state
+        // The positions the filter still held leave with that tail, so the
+        // streamed `logprobs.content` ends with one entry per token (#3801).
+        let (remaining, remaining_thoughts, mut remaining_lp) = cb_state
             .lock()
             .ok()
             .map(|mut cb| {
@@ -1865,7 +1918,8 @@ async fn stream_chat_completion(
                 } else {
                     None
                 };
-                (remaining, thoughts)
+                let held: Vec<TokenLogprobData> = cb.lp_buffer.drain(..).flatten().collect();
+                (remaining, thoughts, held)
             })
             .unwrap_or_default();
         // Copies of the flushed tail for the reasoning re-echo record (#2110)
@@ -1907,14 +1961,26 @@ async fn stream_chat_completion(
         if let Some(text) = remaining.content
             && !text.is_empty()
         {
+            let held = std::mem::take(&mut remaining_lp);
+            let logprobs =
+                (!held.is_empty()).then(|| build_chat_logprobs(&tokenizer, &held, top_k));
             let chunk = ChatCompletionChunk::content_with_logprobs(
                 request_id_clone.clone(),
                 model_id_clone.clone(),
                 text,
-                None,
+                logprobs,
             );
             let _ = finish_events.json(&chunk);
             remaining_had_content = true;
+        }
+        for lp in remaining_lp {
+            let chunk = ChatCompletionChunk::content_with_logprobs(
+                request_id_clone.clone(),
+                model_id_clone.clone(),
+                String::new(),
+                Some(build_single_token_chat_logprobs(&tokenizer, &lp, top_k)),
+            );
+            let _ = finish_events.json(&chunk);
         }
         if (remaining_had_content || remaining_had_reasoning)
             && let Ok(mut cb) = cb_state.lock()
@@ -2852,6 +2918,74 @@ mod tests {
     /// call, not for a grammar, and the same request was served without any
     /// constraint before the choice was enforced. The compile failure degrades
     /// to the instruction-only path instead.
+    /// Issue #3801: the streamed `logprobs.content` keeps one entry per token,
+    /// in token order, across reasoning, held-back partial-UTF-8 tokens (empty
+    /// fragments), text the filter holds while a delimiter may be starting, and
+    /// tool-call delimiters and payload, once the end-of-stream tail drains
+    /// what the filter still held.
+    #[test]
+    fn streamed_logprob_entries_cover_every_token_in_order() {
+        let fragments = [
+            "<think>",
+            "plan",
+            "</think>",
+            "\n\n",
+            "Hi ",
+            "",
+            "",
+            "\u{1F600}",
+            " <",
+            "tool_call>",
+            "{\"name\": \"f\", \"arguments\": {}}",
+            "</tool_call>",
+            " done <",
+        ];
+        let mut filter = StreamFilter::new();
+        let mut buffer = std::collections::VecDeque::new();
+        let mut seen = Vec::new();
+        for (id, fragment) in fragments.iter().enumerate() {
+            buffer.push_back(Some(TokenLogprobData {
+                token_id: id as i32,
+                logprob: -0.5,
+                top_alternatives: Vec::new(),
+            }));
+            let emit = filter.feed(fragment);
+            let (emitted, suppressed) = take_position_logprobs(&mut buffer, &emit);
+            seen.extend(emitted.iter().map(|lp| lp.token_id));
+            seen.extend(suppressed.iter().flatten().map(|lp| lp.token_id));
+        }
+        let _ = filter.flush();
+        seen.extend(buffer.drain(..).flatten().map(|lp| lp.token_id));
+        let expected: Vec<i32> = (0..fragments.len() as i32).collect();
+        assert_eq!(seen, expected, "one entry per token, in token order");
+    }
+
+    /// Issue #3801: a token holding part of a character reports its own raw
+    /// bytes, so the entries of a split character join back into it, while a
+    /// whole-character token keeps the bytes of its text.
+    #[test]
+    fn logprob_bytes_are_the_token_raw_bytes_for_a_split_character() {
+        let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+        let joined: Vec<u8> = [0xED, 0x95, 0x9C]
+            .into_iter()
+            .flat_map(|id| logprob_token_bytes(&tokenizer, id, &decode_token(&tokenizer, id)))
+            .collect();
+        assert_eq!(
+            joined,
+            "\u{D55C}".as_bytes(),
+            "the split bytes rejoin into the character"
+        );
+        let lp = TokenLogprobData {
+            token_id: 0xED,
+            logprob: -0.25,
+            top_alternatives: vec![(0xED, -0.25), (0x61, -2.0)],
+        };
+        let entry = token_lp_to_response(&tokenizer, &lp, 2);
+        assert_eq!(entry.bytes, Some(vec![0xED]));
+        assert_eq!(entry.top_logprobs[0].bytes, Some(vec![0xED]));
+        assert_eq!(entry.top_logprobs[1].bytes, Some(b"a".to_vec()));
+    }
+
     #[test]
     fn a_grammar_that_does_not_compile_degrades_to_instruction_only() {
         let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();

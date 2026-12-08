@@ -4,8 +4,8 @@ description: mlxcel-server, an OpenAI and llama-server compatible inference serv
 type: application
 # version and appVersion move in lockstep with the mlxcel release (no leading v);
 # `make bump-version` sets both and `make verify-versions` checks them.
-version: 0.9.0
-appVersion: "0.9.0"
+version: 0.10.0-beta.1
+appVersion: "0.10.0-beta.1"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/lablup/mlxcel
 sources:

@@ -15,9 +15,10 @@
 //! `mlxcel generate --generation-mode` for Nemotron-Labs-Diffusion.
 //!
 //! The family decodes autoregressively through the ordinary engine by
-//! default. `--generation-mode diffusion` (or a checkpoint whose
-//! `default_generation_mode` is not `ar`) routes the prompt to
-//! [`NemotronLabsDiffusionModel::generate_diffusion_streaming`] instead.
+//! default. `--generation-mode diffusion` or `linear_speculative` (or a
+//! checkpoint whose `default_generation_mode` is not `ar`) routes the prompt
+//! to [`NemotronLabsDiffusionModel::generate_diffusion_streaming`] or
+//! [`NemotronLabsDiffusionModel::generate_linear_speculative_streaming`].
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,42 +26,37 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail};
 use mlxcel::models::NemotronLabsDiffusionModel;
 use mlxcel::models::nemotron_labs_diffusion::{
-    NldGenerateOptions, NldGenerationMode, NldGenerationStats,
+    NldGenerateOptions, NldGenerationMode, NldGenerationStats, NldModeRequest, NldSampler,
+    validate_mode_request,
 };
 use mlxcel::server::model_provider::model_worker::StreamingDecodeState;
 use mlxcel::tokenizer::MlxcelTokenizer;
 
 use super::generate::{print_generation_preamble, print_token_ids_if_requested};
-use crate::GenerateArgs;
+use crate::{GenerateArgs, NldDiffusionCliOptions};
 
-/// Refuse `--generation-mode diffusion` before loading anything when the
-/// checkpoint has no block-diffusion mode, or when the run asks for a
-/// parallel or speculative path the block loop does not take.
+/// Refuse a non-`ar` decode mode, or a block-diffusion sampler flag, before
+/// loading anything when the checkpoint is not Nemotron-Labs-Diffusion, when
+/// the run asks for a parallel or speculative path the model-owned loops do
+/// not take, or when a sampler flag meets a mode that does not read it
+/// ([`validate_mode_request`]).
 pub(crate) fn validate_generation_mode(args: &GenerateArgs) -> Result<()> {
-    if args.generation.diffusion.generation_mode.as_deref() != Some("diffusion") {
-        return Ok(());
-    }
-    let model_type = mlxcel::models::get_model_type(Path::new(&args.model.model)).ok();
-    if model_type != Some(mlxcel::models::ModelType::NemotronLabsDiffusion) {
-        bail!(
-            "--generation-mode diffusion is only supported for Nemotron-Labs-Diffusion \
-             checkpoints; DiffusionGemma and LLaDA-2 MoE always decode by diffusion and other \
-             models decode autoregressively"
-        );
-    }
-    if args.tensor_parallel.tp_size > 1
-        || args.pipeline_parallel.pp_size > 1
-        || args.pipeline_parallel.pp_layers.is_some()
-    {
-        bail!("--generation-mode diffusion does not support tensor or pipeline parallelism");
-    }
-    if args.model.draft_model.is_some() {
-        bail!(
-            "--generation-mode diffusion does not support --draft-model; block diffusion already \
-             denoises a whole block per step"
-        );
-    }
-    Ok(())
+    // Runs for every checkpoint: one whose `default_generation_mode` is not
+    // `ar` takes a model-owned loop without the flag.
+    let diffusion = &args.generation.diffusion;
+    validate_mode_request(
+        Path::new(&args.model.model),
+        &NldModeRequest {
+            generation_mode: diffusion.generation_mode.as_deref(),
+            sampler_flag: diffusion.nld.first_set(),
+            parallel: args.tensor_parallel.tp_size > 1
+                || args.pipeline_parallel.pp_size > 1
+                || args.pipeline_parallel.pp_layers.is_some(),
+            draft_model: args.model.draft_model.is_some(),
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// The mode this run decodes in: `--generation-mode`, else the checkpoint's
@@ -75,21 +71,46 @@ pub(crate) fn resolve_generation_mode(
     }
 }
 
-fn nld_options_from_args(args: &GenerateArgs) -> NldGenerateOptions {
+/// Copy the block-diffusion sampler flags into engine options. Unset flags
+/// stay `None` so the checkpoint defaults apply.
+pub(crate) fn apply_nld_sampler_flags(
+    flags: &NldDiffusionCliOptions,
+    options: &mut NldGenerateOptions,
+) -> Result<()> {
+    if let Some(name) = flags.diffusion_transfer_sampler.as_deref() {
+        options.sampler = NldSampler::parse(name).map_err(|e| anyhow!("{e}"))?;
+    }
+    options.min_threshold = flags.diffusion_min_threshold;
+    options.sampling_scaling_factor = flags.diffusion_scaling_factor;
+    if let Some(count) = flags.diffusion_num_to_transfer {
+        options.num_to_transfer = count;
+    }
+    options.max_transfer_per_step = flags.diffusion_max_transfer_per_step;
+    if let Some(weight) = flags.ar_weight {
+        options.ar_weight = weight;
+    }
+    Ok(())
+}
+
+pub(crate) fn nld_options_from_args(args: &GenerateArgs) -> Result<NldGenerateOptions> {
     let diffusion = &args.generation.diffusion;
-    NldGenerateOptions {
+    let mut options = NldGenerateOptions {
         max_new_tokens: args.generation.max_tokens,
         steps: diffusion.max_denoising_steps,
-        threshold: Some(diffusion.diffusion_threshold),
+        // Unset stays `None`: the engine then takes the checkpoint's
+        // `default_diffusion_threshold`.
+        threshold: diffusion.diffusion_threshold,
         temperature: args.sampling.temp,
         top_k: args.sampling.top_k,
         top_p: args.sampling.top_p,
         extra_eos_token_ids: mlxcel::read_eos_token_ids(&args.model.model),
         ..NldGenerateOptions::default()
-    }
+    };
+    apply_nld_sampler_flags(&diffusion.nld, &mut options)?;
+    Ok(options)
 }
 
-fn print_stats(stats: &NldGenerationStats, profile: bool) {
+fn print_stats(stats: &NldGenerationStats, mode: NldGenerationMode, profile: bool) {
     println!();
     println!();
     println!(
@@ -102,17 +123,31 @@ fn print_stats(stats: &NldGenerationStats, profile: bool) {
             "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
             stats.prompt_tokens, stats.prompt_time_s, stats.prompt_tps
         );
-        println!(
-            "  Blocks: {}, denoising steps: {}",
-            stats.blocks, stats.denoising_steps
-        );
+        if mode == NldGenerationMode::LinearSpeculative {
+            println!(
+                "  Rounds: {}, draft forwards: {}, verify forwards: {}",
+                stats.spec_rounds, stats.draft_forwards, stats.verify_forwards
+            );
+            println!(
+                "  Accepted tokens: {}, mean accepted per round: {:.2}",
+                stats.accepted_tokens,
+                stats.mean_accepted_per_round()
+            );
+        } else {
+            println!(
+                "  Blocks: {}, denoising steps: {}, mixed AR forwards: {}",
+                stats.blocks, stats.denoising_steps, stats.mixed_ar_forwards
+            );
+        }
         println!("  Finish reason: {:?}", stats.finish_reason);
     }
 }
 
-/// Run one block-diffusion generation for `mlxcel generate`.
-pub(crate) fn run_nld_diffusion_generation(
+/// Run one block-diffusion or self-speculative generation for
+/// `mlxcel generate`.
+pub(crate) fn run_nld_generation(
     model: &NemotronLabsDiffusionModel,
+    mode: NldGenerationMode,
     args: &GenerateArgs,
     tokenizer: &MlxcelTokenizer,
     prompt_tokens: &[i32],
@@ -126,7 +161,7 @@ pub(crate) fn run_nld_diffusion_generation(
             "Nemotron-Labs-Diffusion is text-only; run with a text prompt (no --image/--audio/--video)"
         );
     }
-    let options = nld_options_from_args(args);
+    let options = nld_options_from_args(args)?;
     if let Some(seed) = args.sampling.seed {
         mlxcel_core::random_seed(seed);
     }
@@ -137,17 +172,22 @@ pub(crate) fn run_nld_diffusion_generation(
     let mut generated: Vec<i32> = Vec::with_capacity(options.max_new_tokens.min(4096));
     let mut streamed = String::new();
     let mut stdout = io::stdout();
-    let stats = model
-        .generate_diffusion_streaming(prompt_tokens, &options, |token_id| {
-            generated.push(token_id);
-            if let Some(text) = decode_state.on_token(token_id, tokenizer) {
-                print!("{text}");
-                let _ = stdout.flush();
-                streamed.push_str(&text);
-            }
-            true
-        })
-        .map_err(|e| anyhow!("{e}"))?;
+    let on_token = |token_id: i32| {
+        generated.push(token_id);
+        if let Some(text) = decode_state.on_token(token_id, tokenizer) {
+            print!("{text}");
+            let _ = stdout.flush();
+            streamed.push_str(&text);
+        }
+        true
+    };
+    let stats = match mode {
+        NldGenerationMode::LinearSpeculative => {
+            model.generate_linear_speculative_streaming(prompt_tokens, &options, on_token)
+        }
+        _ => model.generate_diffusion_streaming(prompt_tokens, &options, on_token),
+    }
+    .map_err(|e| anyhow!("{e}"))?;
 
     let ids: Vec<u32> = generated.iter().map(|&t| t as u32).collect();
     let full_text = tokenizer.decode(&ids, true).unwrap_or_default();
@@ -155,10 +195,14 @@ pub(crate) fn run_nld_diffusion_generation(
         && !tail.is_empty()
     {
         print!("{tail}");
-        let _ = stdout.flush();
+        let _ = io::stdout().flush();
     }
-    print_stats(&stats, args.generation.profile);
+    print_stats(&stats, mode, args.generation.profile);
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "generate_nld_tests.rs"]
+mod tests;

@@ -1528,7 +1528,7 @@ kernel is not a fix on its own.
 | 32K decode reading | deferred — best-effort per epic; useful only after the kernel regression for `turbo4-asym` is investigated |
 | Cross-hardware consistency check vs. M1 Ultra | done — M5 Max numbers are 1.4–2.4× M1 Ultra on Turbo decode |
 | CSV committed under `benchmarks/turbo_kv/` | done |
-| Docs summary in `docs/model_tests_m5max.md` | done (this section) |
+| Docs summary in `docs/benchmark_results/model_tests_m5max.md` | done (this section) |
 | Failed-gate perf bug filed | follow-up — file an issue tracking (a) the `turbo4-asym` fused-kernel regression vs. graph fallback on M5 Max, and (b) the 0.27× ceiling on `turbo4-delegated` 4K decode |
 
 ### Deferred
