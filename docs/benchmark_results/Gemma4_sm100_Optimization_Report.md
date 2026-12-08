@@ -1402,6 +1402,10 @@ The cohort profile of Step 70 put attention at 3.8 ms a prompt against 2.1 alone
 - In the cohort (nsys, 512x128 c=8): sliding SDPA 231 to 67 us at four rows and 265 to 55 us at three; global 427 to 233 and 335 to 175 us.
 - Serving with cohort prefill on, six runs: 721.9, 803.6, 818.4, 798.5, 777.6, 792.7 tok/s (mean 785.5), TPOT 8.47 to 9.08 ms, TTFT 167 to 246 ms; without the fold (three runs) 790.9, 768.0, 785.6. Cohort off: mean 792.4, TPOT 8.82 to 9.05, TTFT 151 to 172. The cohort's TPOT gain is real, but its TTFT cost still outweighs it, so it stays opt-in. The first run of each arm was low on every arm.
 
+## Step 72: where cohort prefill pays (prefill-heavy load)
+
+With Step 71 in, the cohort leaves the GPU busy 5848 ms over the 512x128 c=8 run against 6055 ms without it, about 5 ms a prompt, and the scheduler holds no request back to form one (it drains whatever the prefill queue holds). On a prefill-heavy load (512x2, c=8, two runs each) the cohort serves 30.04 and 32.58 req/s against 28.71 and 27.84, 10 to 15% more prompts a second, at a mean TTFT of 176 and 158 ms against 146 and 151 ms: every row of a cohort gets its first token when the whole cohort finishes. At 512x128, prefill is about 16% of GPU time, so the same saving is worth about 2%, inside the run-to-run spread: leaving out each arm's first run, 798.2 tok/s on against 797.9 off (Step 71 runs). It stays opt-in: it helps prefill-bound serving and costs TTFT at low load. 512x1 cannot be measured with `serving_compare.py`, which rejects a cell with no decode steps.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1483,4 +1487,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | GPU outputs never reuse host-touched unified buffers (Step 70) | done: test slowdowns gone, serving unchanged |
 | Cohort prefill recheck (Step 70) | opt-in: TPOT better, TTFT worse |
 | Multi-row causal prefill folds batch into heads (Step 71) | done: cohort attention 3.4x faster, bit-identical |
+| Cohort prefill on prefill-heavy load (Step 72) | opt-in: +10 to 15% req/s at 512x2, neutral at 512x128 |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

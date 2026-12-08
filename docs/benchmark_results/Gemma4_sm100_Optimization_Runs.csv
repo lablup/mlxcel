@@ -608,3 +608,5 @@ s71-02,2026-12-08,71-sdpa-fold,kernel,cuDNN causal SDPA B=4 head_dim 512 unfolde
 s71-03,2026-12-08,71-sdpa-fold,nsys,cohort sliding SDPA four rows,test-fast,on,512x128 c=8 cohort,latency,67,us,was 231
 s71-04,2026-12-08,71-sdpa-fold,serving,cohort prefill on with fold 6 runs,test-fast,on,512x128 c=8,throughput,785.5,tok/s,"721.9, 803.6, 818.4, 798.5, 777.6, 792.7; TPOT 8.47-9.08; TTFT 167-246"
 s71-05,2026-12-08,71-sdpa-fold,serving,cohort prefill off 6 runs,test-fast,on,512x128 c=8,throughput,792.4,tok/s,"764.7, 797.0, 796.3, 792.0, 801.5, 802.7; TPOT 8.82-9.05; TTFT 151-172"
+s72-01,2026-12-09,72-cohort,serving,cohort prefill off 2 runs,test-fast,on,512x2 c=8,request_rate,28.28,req/s,"28.71, 27.84; TTFT 146.4, 151.0"
+s72-02,2026-12-09,72-cohort,serving,cohort prefill on 2 runs,test-fast,on,512x2 c=8,request_rate,31.31,req/s,"30.04, 32.58; TTFT 176.4, 158.1"
