@@ -84,7 +84,15 @@ impl PagedBlockPool {
         }
         // An FP8 pool encodes the step's rows once, so the batched in-place
         // write below moves E4M3 bytes into the byte slabs (issue #3666).
+        let (k_float, v_float) = (k, v);
         let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k, v)?;
+        // At unit scale the batched write encodes the float rows itself, so
+        // the conversion above only runs (lazily) for rows the per-row write
+        // takes. A scaled pool keeps the separate encode.
+        let encode_in_scatter = k_enc.is_some() && v_enc.is_some() && kv_scatter_encodes_fp8() && {
+            let scale = self.kv_scale(layer_idx);
+            scale.k == 1.0 && scale.v == 1.0
+        };
         let k: &MlxArray = k_enc.as_deref().unwrap_or(k);
         let v: &MlxArray = v_enc.as_deref().unwrap_or(v);
         let dtype = ffi::array_dtype(k);
@@ -182,8 +190,13 @@ impl PagedBlockPool {
             // `[B, 1, Hkv, D]`: one token row of `Hkv * D` elements per
             // sequence, the slab's own row layout. Swapping a size-1 axis
             // leaves the memory order of the `[B, 1, Hkv, D]` projection.
-            let k_rows = ffi::transpose_axes(k, &[0, 2, 1, 3]);
-            let v_rows = ffi::transpose_axes(v, &[0, 2, 1, 3]);
+            let (k_src, v_src) = if encode_in_scatter {
+                (k_float, v_float)
+            } else {
+                (k, v)
+            };
+            let k_rows = ffi::transpose_axes(k_src, &[0, 2, 1, 3]);
+            let v_rows = ffi::transpose_axes(v_src, &[0, 2, 1, 3]);
             for (slab, pairs) in batched {
                 let n = (pairs.len() / 2) as i32;
                 // A view of the persistent step-input buffer inside a CUDA
@@ -205,3 +218,18 @@ impl PagedBlockPool {
 #[cfg(test)]
 #[path = "paged_batch_write_tests.rs"]
 mod tests;
+
+/// Whether `MLXCEL_KV_SCATTER_FP8_ENCODE` leaves the in-scatter FP8 encode on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
+fn kv_scatter_encodes_fp8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_KV_SCATTER_FP8_ENCODE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}

@@ -585,3 +585,7 @@ s66-04,2026-12-08,66-head-norm-rope,nsys,step median q and kv launches,test-fast
 s66-05,2026-12-08,66-head-norm-rope,nsys,step median q and kv launches + angle table,test-fast,on,512x128 c=8,step_us,7712,us,q launch 3.2 us
 s66-06,2026-12-08,66-head-norm-rope,serving,fused off 4 runs,test-fast,on,512x128 c=8,throughput,783.0,tok/s,"runs 763.3, 781.8, 780.8, 786.3; mean of last 3"
 s66-07,2026-12-08,66-head-norm-rope,serving,fused on 4 runs,test-fast,on,512x128 c=8,throughput,797.1,tok/s,"runs 800.2, 792.2, 800.2, 795.7; TPOT 8.84-8.90"
+s67-01,2026-12-08,67-scatter-fp8,trace,batched paged decode fp8 scatter vs Step 66 separate ops,test-fast,on,256 positions 8 rows,decided_disagreement,0,%,byte-identical
+s67-02,2026-12-08,67-scatter-fp8,nsys,unary_v launches per step,test-fast,on,512x128 c=8,launches,7.3,count,was 120.3; step median 7712 to 7699 us
+s67-03,2026-12-08,67-scatter-fp8,serving,fp8 encode in scatter off 3 runs,test-fast,on,512x128 c=8,throughput,790.6,tok/s,"runs 781.6, 801.1, 789.0"
+s67-04,2026-12-08,67-scatter-fp8,serving,fp8 encode in scatter on 3 runs,test-fast,on,512x128 c=8,throughput,800.0,tok/s,"runs 793.7, 803.6, 802.5; TPOT 8.78-8.87"

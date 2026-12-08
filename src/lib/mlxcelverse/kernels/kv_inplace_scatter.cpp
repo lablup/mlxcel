@@ -39,6 +39,9 @@ namespace {
 // One thread per element of the written rows. Elements are moved as raw bits
 // of their width, so one kernel per width serves every dtype of that size.
 constexpr const char* kScatterRowsSource = R"(
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #define MLXCEL_SCATTER_ROWS(NAME, T)                                          \
 extern "C" __global__ void NAME(                                             \
     const T* src, T* dst, const int* pairs, int n_pairs, long long row_elems) \
@@ -56,6 +59,28 @@ extern "C" __global__ void NAME(                                             \
 MLXCEL_SCATTER_ROWS(mlxcel_kv_scatter_rows_1, unsigned char)
 MLXCEL_SCATTER_ROWS(mlxcel_kv_scatter_rows_2, unsigned short)
 MLXCEL_SCATTER_ROWS(mlxcel_kv_scatter_rows_4, unsigned int)
+
+// A float row written into an FP8 E4M3 byte slab, encoded on the way exactly
+// as MLX's `to_fp8` (`ToFP8`: `__nv_fp8_e4m3(x).__x`), so a decode step does
+// not launch a separate conversion for K and for V per layer.
+#define MLXCEL_SCATTER_ROWS_FP8(NAME, T)                                      \
+extern "C" __global__ void NAME(                                             \
+    const T* src, unsigned char* dst, const int* pairs, int n_pairs,         \
+    long long row_elems)                                                     \
+{                                                                            \
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;          \
+    if (i >= (long long)n_pairs * row_elems) {                               \
+        return;                                                              \
+    }                                                                        \
+    int j = (int)(i / row_elems);                                            \
+    long long e = i - (long long)j * row_elems;                              \
+    long long s = (long long)pairs[2 * j];                                   \
+    long long d = (long long)pairs[2 * j + 1];                               \
+    dst[d * row_elems + e] = __nv_fp8_e4m3(src[s * row_elems + e]).__x;      \
+}
+MLXCEL_SCATTER_ROWS_FP8(mlxcel_kv_scatter_rows_fp8_bf16, __nv_bfloat16)
+MLXCEL_SCATTER_ROWS_FP8(mlxcel_kv_scatter_rows_fp8_f16, __half)
+MLXCEL_SCATTER_ROWS_FP8(mlxcel_kv_scatter_rows_fp8_f32, float)
 )";
 #endif
 
@@ -107,18 +132,29 @@ class InplaceScatterRows : public mx::UnaryPrimitive {
     // run of rows of that size, whatever its own shape.
     const int64_t row_elems = src.size() / src.shape(0);
     const size_t width = out.itemsize();
-    const char* kernel_name = width == 1 ? "mlxcel_kv_scatter_rows_1"
-        : width == 2                     ? "mlxcel_kv_scatter_rows_2"
-                                         : "mlxcel_kv_scatter_rows_4";
+    const char* kernel_name;
+    if (src.dtype() != out.dtype()) {
+      // A float source into an E4M3 byte slab (checked at construction).
+      kernel_name = src.dtype() == mx::bfloat16 ? "mlxcel_kv_scatter_rows_fp8_bf16"
+          : src.dtype() == mx::float16          ? "mlxcel_kv_scatter_rows_fp8_f16"
+                                                : "mlxcel_kv_scatter_rows_fp8_f32";
+    } else {
+      kernel_name = width == 1 ? "mlxcel_kv_scatter_rows_1"
+          : width == 2         ? "mlxcel_kv_scatter_rows_2"
+                               : "mlxcel_kv_scatter_rows_4";
+    }
     cu::JitModule& mod =
-        cu::get_jit_module(encoder.device(), "mlxcel_kv_scatter_rows", []() {
+        cu::get_jit_module(encoder.device(), "mlxcel_kv_scatter_rows_v2", []() {
           return std::make_tuple(
               false,
               std::string(kScatterRowsSource),
               std::vector<std::string>{
                   "mlxcel_kv_scatter_rows_1",
                   "mlxcel_kv_scatter_rows_2",
-                  "mlxcel_kv_scatter_rows_4"});
+                  "mlxcel_kv_scatter_rows_4",
+                  "mlxcel_kv_scatter_rows_fp8_bf16",
+                  "mlxcel_kv_scatter_rows_fp8_f16",
+                  "mlxcel_kv_scatter_rows_fp8_f32"});
         });
     CUfunction kernel = mod.get_kernel(kernel_name);
 
@@ -179,9 +215,15 @@ mx::array inplace_scatter_rows(
     throw std::invalid_argument(
         "[inplace_scatter_rows] needs a CUDA build with the GPU as the default device");
   }
-  if (dst.ndim() < 1 || src.ndim() < 1 || dst.dtype() != src.dtype()) {
+  // A float source may also be written into an FP8 E4M3 byte slab (`uint8`),
+  // encoded as `to_fp8` encodes it.
+  const bool fp8_encode = dst.dtype() == mx::uint8 &&
+      (src.dtype() == mx::bfloat16 || src.dtype() == mx::float16 ||
+       src.dtype() == mx::float32);
+  if (dst.ndim() < 1 || src.ndim() < 1 ||
+      (dst.dtype() != src.dtype() && !fp8_encode)) {
     throw std::invalid_argument(
-        "[inplace_scatter_rows] dst and src must share a dtype and have a leading row axis");
+        "[inplace_scatter_rows] dst and src must share a dtype (or be an fp8 byte slab and a float source) and have a leading row axis");
   }
   const auto itemsize = dst.itemsize();
   if (itemsize != 1 && itemsize != 2 && itemsize != 4) {

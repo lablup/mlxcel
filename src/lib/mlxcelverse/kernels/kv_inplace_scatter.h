@@ -31,6 +31,9 @@
 // (`PagedBlockPool::write_decode_rows`) applies that test per row and sends
 // the rows that fail it through the per-row write instead.
 //
+// A `uint8` `dst` (an FP8 E4M3 slab) also takes a bf16, f16 or f32 `src`,
+// encoded element by element exactly as MLX's `to_fp8` encodes it.
+//
 // `dst` must be row-contiguous; `src` is copied to a row-contiguous layout
 // first when it is not. `pairs` is an int32 `[n, 2]` array of (source row,
 // destination row). CUDA only: there is no Metal or ROCm port, and the caller

@@ -1354,6 +1354,15 @@ Two findings shaped it:
 - Serving 512x128 c=8, same binary, 4 interleaved runs: 792.2 to 800.2 tok/s on, TPOT 8.84 to 8.90 ms, against 780.8 to 786.3 off, TPOT 9.02 to 9.04 (the first off run, 763.3, is left out of the range). c=1 TPOT 7.23 against 7.24 ms.
 - nsys step median: 7864 us (Step 64) to 7712 us.
 
+## Step 67: fp8 encode inside the KV row scatter
+
+With the fp8 KV cache, every batched decode write ran `to_fp8` on the new key and value rows (one `unary_v` launch per side and layer, 120 per step at batch 8, 2.3 us each) and then the in-place row scatter. The scatter now takes the bf16, f16 or f32 rows and writes E4M3 bytes itself (`mlxcel_kv_scatter_rows_fp8_*` in `kv_inplace_scatter.cpp`, the same `__nv_fp8_e4m3(x).__x` conversion MLX's `ToFP8` uses), so one launch replaces two. `PagedBlockPool::write_decode_rows` takes this path when both sides are fp8 and the layer's scale is 1; a scaled layer keeps encoding first. `MLXCEL_KV_SCATTER_FP8_ENCODE=0` restores the separate cast.
+
+- `write_decode_rows_encodes_fp8_as_the_per_row_write_does` (bf16, f16, f32 sources) compares the pool bytes against per-row writes. With a fresh PTX cache, an arm that encoded E5M2 instead failed it, so the test reaches the new kernel. (With the old cache the stale module was served and the broken arm passed: the module name changed to `mlxcel_kv_scatter_rows_v2` for that reason.)
+- The batched paged-decode trace (256 positions, 8 rows, fp8 KV) is byte-identical to the Step 66 separate-op reference.
+- nsys at c=8: `unary_v` 120.3 to 7.3 launches per step; the step median moved 7712 to 7699 us.
+- Serving 512x128 c=8, same binary, three interleaved pairs: 793.7, 803.6, 802.5 tok/s on (TPOT 8.78 to 8.87 ms) against 781.6, 801.1, 789.0 off (TPOT 8.85 to 8.95). A first A/B run beside a logit trace on the same GPU is discarded.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1429,4 +1438,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Top-k sampler cost at batch 8 (256 us against SGLang 59) | done, Step 64: merge-based selection, 102 us |
 | 7+1 split waves from a contended prefill cut 512 + 14 | done, Step 65: no sliver tail under contention |
 | Per-head q/k/v norm and RoPE launches (300 per step at batch 8) | done, Step 66: two fused launches per layer, c=8 +1.8% |
+| fp8 encode inside the KV row scatter (Step 67) | done: 113 cast launches per step removed, c=8 about +10 tok/s |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

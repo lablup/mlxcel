@@ -15,7 +15,7 @@
 //! `PagedBlockPool::write_decode_rows` against the per-row writer it replaces
 //! (issue #3665).
 
-use super::super::{PagedBlockPool, PagedKvLayout, PagedSequenceState};
+use super::super::{PagedBlockPool, PagedKvDtype, PagedKvLayout, PagedSequenceState};
 use super::DecodeRowsWrite;
 use crate::dtype;
 use crate::ffi;
@@ -71,8 +71,19 @@ fn bytes(a: &MlxArray) -> Vec<u8> {
 /// and through per-row `write_prefill` on another: every sequence gathers the
 /// same K and V, and the pool slabs are identical.
 fn batched_write_matches_per_row(dt: i32) -> Vec<DecodeRowsWrite> {
+    batched_write_matches_per_row_in(dt, false)
+}
+
+/// [`batched_write_matches_per_row`] on two FP8 E4M3 pools: the batched write
+/// encodes the float rows inside the scatter, the per-row write through
+/// `to_fp8`, and the bytes must agree.
+fn batched_write_matches_per_row_in(dt: i32, fp8: bool) -> Vec<DecodeRowsWrite> {
     let prompt_lens = [1, 2, 5, 4];
     let (mut a, mut b) = (pool(), pool());
+    if fp8 {
+        a.set_kv_dtype(PagedKvDtype::Fp8E4m3, None).unwrap();
+        b.set_kv_dtype(PagedKvDtype::Fp8E4m3, None).unwrap();
+    }
     let mut states_a: Vec<PagedSequenceState> = Vec::new();
     let mut states_b: Vec<PagedSequenceState> = Vec::new();
     for (i, &len) in prompt_lens.iter().enumerate() {
@@ -121,6 +132,14 @@ fn batched_write_matches_per_row(dt: i32) -> Vec<DecodeRowsWrite> {
 fn write_decode_rows_matches_per_row_writes_f32() {
     let summaries = batched_write_matches_per_row(dtype::FLOAT32);
     check_routing(&summaries);
+}
+
+#[test]
+fn write_decode_rows_encodes_fp8_as_the_per_row_write_does() {
+    for dt in [dtype::BFLOAT16, dtype::FLOAT16, dtype::FLOAT32] {
+        let summaries = batched_write_matches_per_row_in(dt, true);
+        check_routing(&summaries);
+    }
 }
 
 #[test]
