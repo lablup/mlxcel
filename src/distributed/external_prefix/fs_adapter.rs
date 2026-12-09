@@ -91,6 +91,10 @@ struct Writer {
     manifest: Box<[u8]>,
     references: Vec<Digest>,
     written: Vec<bool>,
+    /// Shards this writer renamed into place itself; only these are removed
+    /// when it gives up. A shard it found present belongs to a duplicate
+    /// writer, possibly in another process.
+    created: Vec<bool>,
 }
 
 enum Operation {
@@ -275,9 +279,14 @@ impl PrefixAdapter for FsAdapter {
             // The path is derived from the key, so a manifest there that is
             // oversized or does not verify against this spec is damaged, not
             // foreign: unpublish it so a writer can repair the chunk.
-            let references = Self::read_bounded(&path, MAX_MANIFEST_BYTES)
-                .ok()
-                .and_then(|bytes| verify_manifest(spec, &bytes).ok());
+            // A manifest removed after the metadata call (eviction or expiry
+            // in another process) is a plain miss: discarding then could
+            // remove a generation another writer is filling.
+            let references = match Self::read_bounded(&path, MAX_MANIFEST_BYTES) {
+                Ok(bytes) => verify_manifest(spec, &bytes).ok(),
+                Err(StoreError::Limit) => None,
+                Err(_) => break,
+            };
             let Some(references) = references else {
                 self.discard(spec);
                 break;
@@ -352,6 +361,7 @@ impl PrefixAdapter for FsAdapter {
             return Err(StoreError::Limit);
         }
         let written = vec![false; references.len()];
+        let created = written.clone();
         self.lease(
             ttl,
             Operation::Writer(Box::new(Writer {
@@ -359,6 +369,7 @@ impl PrefixAdapter for FsAdapter {
                 manifest,
                 references,
                 written,
+                created,
             })),
         )
     }
@@ -390,6 +401,7 @@ impl PrefixAdapter for FsAdapter {
         }
         if let Some((_, Operation::Writer(entry))) = self.leases.get_mut(&writer) {
             entry.written[index] = true;
+            entry.created[index] |= !present;
         }
         Ok(())
     }
@@ -410,11 +422,32 @@ impl PrefixAdapter for FsAdapter {
             let path = self.shard_path(&entry.spec.key(), index, digest);
             manifest_names.extend(path.file_name().map(Into::into));
         }
+        let shard_paths: Vec<PathBuf> = entry
+            .references
+            .iter()
+            .enumerate()
+            .map(|(index, digest)| self.shard_path(&entry.spec.key(), index, digest))
+            .collect();
         let outcome = self.locked(|a| {
+            let target = dir.join(MANIFEST);
+            // A published manifest is never replaced: converge or conflict.
+            if let Ok(existing) = fs::read(&target) {
+                return Ok(if existing == *manifest {
+                    Ok(())
+                } else {
+                    Err(StoreError::Conflict)
+                });
+            }
+            // A duplicate writer in another process that gave up removes the
+            // shards it created, which may be files this writer found present
+            // and skipped. Under the lock nothing else removes them, so check
+            // they are all still there before naming them.
+            if shard_paths.iter().any(|path| !path.is_file()) {
+                return Ok(Err(StoreError::Incomplete));
+            }
             // Every shard must be durable before the manifest names it.
             sync_dir(&dir)?;
             let temp = a.write_private(&manifest)?;
-            let target = dir.join(MANIFEST);
             // `hard_link` refuses an existing target, which is the
             // conditional publish: a committed manifest is never replaced.
             let linked = fs::hard_link(&temp, &target);
@@ -441,9 +474,9 @@ impl PrefixAdapter for FsAdapter {
                 self.leases.remove(&writer);
                 Ok(())
             }
-            Ok(Err(conflict)) => {
+            Ok(Err(refused)) => {
                 self.release(writer);
-                Err(conflict)
+                Err(refused)
             }
             Err(err) => Err(io_error(&err)),
         }
@@ -462,24 +495,28 @@ impl PrefixAdapter for FsAdapter {
             return;
         };
         // Unpublished shards are removed unless a duplicate writer published
-        // a manifest that names them.
+        // a manifest that names them. Under the lock, so a manifest cannot be
+        // published between the check and the removal.
         let key = entry.spec.key();
         let dir = self.chunk_dir(&key);
-        let published = fs::read(dir.join(MANIFEST))
-            .ok()
-            .and_then(|bytes| verify_manifest(&entry.spec, &bytes).ok());
-        for (index, digest) in entry.references.iter().enumerate() {
-            let named = published
-                .as_ref()
-                .is_some_and(|refs| refs.get(index) == Some(digest));
-            if entry.written[index] && !named {
-                let _ = fs::remove_file(self.shard_path(&key, index, digest));
+        let _ = self.locked(|a| {
+            let published = fs::read(dir.join(MANIFEST))
+                .ok()
+                .and_then(|bytes| verify_manifest(&entry.spec, &bytes).ok());
+            for (index, digest) in entry.references.iter().enumerate() {
+                let named = published
+                    .as_ref()
+                    .is_some_and(|refs| refs.get(index) == Some(digest));
+                if entry.created[index] && !named {
+                    let _ = fs::remove_file(a.shard_path(&key, index, digest));
+                }
             }
-        }
-        if published.is_none() {
-            // Succeeds only when no other writer left a shard behind.
-            let _ = fs::remove_dir(&dir);
-        }
+            if published.is_none() {
+                // Succeeds only when no other writer left a shard behind.
+                let _ = fs::remove_dir(&dir);
+            }
+            Ok(())
+        });
     }
 }
 

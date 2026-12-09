@@ -195,6 +195,8 @@ struct Queues {
     /// A restore / a publication is being processed right now.
     reading: bool,
     writing: bool,
+    /// Key of the publication being processed, if any.
+    writing_key: Option<Digest>,
     stop: bool,
 }
 
@@ -276,13 +278,16 @@ impl PrefixWorker {
         queues.writes.len() + usize::from(queues.writing)
     }
 
-    /// Whether `key` is remembered as stored.
+    /// Whether `key` is remembered as stored, or is already queued or being
+    /// written, so the caller need not stage it again.
     pub fn is_known(&self, key: &Digest) -> bool {
-        self.shared
-            .lock()
+        let queues = self.shared.lock();
+        queues
             .known
             .get(key)
             .is_some_and(|at| at.elapsed() < KNOWN_KEY_AGE)
+            || queues.writing_key.as_ref() == Some(key)
+            || queues.writes.iter().any(|write| write.spec.key() == *key)
     }
 
     /// Queue a restore. Returns it back when too many are already in flight.
@@ -397,9 +402,12 @@ enum Job {
 
 fn run(mut adapter: Box<dyn PrefixAdapter + Send>, shared: &Shared) {
     loop {
+        // The job is taken and marked in flight under one lock, so no
+        // observer (`drain`, `pending_*`, the read bound in `submit_restore`)
+        // ever sees it in neither place.
         let job = {
             let mut queues = shared.lock();
-            loop {
+            let job = loop {
                 if let Some(read) = queues.reads.pop_front() {
                     break Job::Read(read);
                 }
@@ -410,14 +418,16 @@ fn run(mut adapter: Box<dyn PrefixAdapter + Send>, shared: &Shared) {
                     return;
                 }
                 queues = shared.wake.wait(queues).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        {
-            let mut queues = shared.lock();
+            };
             queues.reading = matches!(job, Job::Read(_));
             queues.writing = !queues.reading;
+            queues.writing_key = match &job {
+                Job::Write(write) => Some(write.spec.key()),
+                Job::Read(_) => None,
+            };
             shared.publish_gauges(&queues);
-        }
+            job
+        };
         let done = match job {
             Job::Read(request) => Some(restore(adapter.as_mut(), shared, request)),
             Job::Write(request) => {
@@ -428,6 +438,7 @@ fn run(mut adapter: Box<dyn PrefixAdapter + Send>, shared: &Shared) {
         let mut queues = shared.lock();
         queues.reading = false;
         queues.writing = false;
+        queues.writing_key = None;
         if let Some(done) = done {
             queues.done.push_back(done);
         }

@@ -228,6 +228,13 @@ pub(super) fn publish(adapter: &mut dyn PrefixAdapter, shared: &Shared, request:
         }
         Err(error) => {
             adapter.cancel(writer);
+            // A conflicting manifest means the store already holds this key
+            // (another writer's bytes for it): remember it, or every later
+            // donation would stage and rewrite the chunk only to conflict
+            // again.
+            if error == StoreError::Conflict {
+                remember(shared, key);
+            }
             drop_with(error);
         }
     }

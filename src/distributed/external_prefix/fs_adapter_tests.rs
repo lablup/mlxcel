@@ -234,6 +234,104 @@ fn duplicate_writers_converge_and_conflicting_content_is_refused() {
 }
 
 #[test]
+fn a_cancelled_duplicate_writer_never_breaks_the_other_writers_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = fixture_spec(None);
+    let mut a = open(dir.path(), limits());
+    let mut b = open(dir.path(), limits());
+    // `b` finds every shard `a` wrote already present; giving up must not
+    // remove them, or `a` would publish a manifest naming missing files.
+    let first = staged(&mut a, &spec, 7);
+    let duplicate = staged(&mut b, &spec, 7);
+    b.cancel(duplicate);
+    a.commit(first).unwrap();
+    let hit = a.lookup(std::slice::from_ref(&spec), TTL).unwrap();
+    assert_eq!(hit.chunks, 1);
+    for shard in 0..spec.shard_count() {
+        let payload = a.fetch(hit.generation, 0, shard, usize::MAX).unwrap();
+        assert_eq!(&*payload, vec![7; spec.payload_bytes()]);
+    }
+    a.release(hit.generation);
+
+    // Shards that did vanish before the commit (an identical writer that
+    // replaced them and then gave up) are refused, never published.
+    let other = fixture_spec(Some(&spec));
+    let writer = staged(&mut a, &other, 9);
+    let victim = fs::read_dir(a.chunk_dir(&other.key()))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    fs::remove_file(victim).unwrap();
+    assert_eq!(a.commit(writer), Err(StoreError::Incomplete));
+    assert!(!a.chunk_dir(&other.key()).join(MANIFEST).exists());
+    assert_eq!(a.open_handles() + b.open_handles(), 0);
+    assert_eq!(a.temp_files().unwrap(), 0);
+}
+
+#[test]
+fn simultaneous_readers_in_two_processes_see_verified_bytes_or_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = chain3();
+    {
+        let mut writer = open(dir.path(), limits());
+        for (spec, value) in chain.iter().zip([1u8, 2, 3]) {
+            publish(&mut writer, spec, value);
+        }
+    }
+    // Two adapters over one directory stand in for two serving processes;
+    // a third keeps unpublishing and republishing the last chunk meanwhile.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = {
+        let (path, spec, stop) = (dir.path().to_path_buf(), chain[2].clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut store = open(&path, limits());
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                store.discard(&spec);
+                publish(&mut store, &spec, 3);
+            }
+        })
+    };
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (path, chain) = (dir.path().to_path_buf(), chain.clone());
+            std::thread::spawn(move || {
+                let mut store = open(&path, limits());
+                for _ in 0..50 {
+                    let hit = store.lookup(&chain, TTL).unwrap();
+                    assert!(hit.chunks >= 2, "the stable prefix is always found");
+                    for (chunk, value) in (0..hit.chunks).zip([1u8, 2, 3]) {
+                        for shard in 0..chain[chunk].shard_count() {
+                            match store.fetch(hit.generation, chunk, shard, usize::MAX) {
+                                Ok(payload) => {
+                                    assert_eq!(&*payload, vec![value; chain[chunk].payload_bytes()])
+                                }
+                                // Only the churned chunk may vanish mid-read.
+                                Err(StoreError::Miss) if chunk == 2 => {}
+                                Err(err) => panic!("chunk {chunk} shard {shard}: {err:?}"),
+                            }
+                        }
+                    }
+                    store.release(hit.generation);
+                }
+                assert_eq!(store.open_handles(), 0);
+            })
+        })
+        .collect();
+    // How often a reader caught the churned chunk whole is timing; what
+    // matters is that no read ever returned unverified bytes or an error.
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    churn.join().unwrap();
+    let mut store = open(dir.path(), limits());
+    assert_eq!(coverage(&mut store, &chain), 3);
+    assert_eq!(store.temp_files().unwrap(), 0);
+}
+
+#[test]
 fn a_wrong_revision_or_namespace_is_a_miss() {
     use super::super::codec::tests::{identity, layout};
     use super::super::codec::{ChunkSpec, Identity};
