@@ -51,7 +51,7 @@ pub(crate) const LOOP_GATE_KEYS: [&str; 2] = [
 pub const SENSENOVA_SPECULATIVE_REFUSAL: &str = "SenseNova Loop (sensenova_loop) does not support speculative decoding: \
      the Qwen 3.5 verify, capture and MTP paths run the physical layers once each and bypass the \
      mHC residual router, so they cannot reproduce the looped decoder. Omit \
-     --draft-model / --draft-kind / --draft-block-size to run classic decode.";
+     --draft-model / --draft-kind / --draft-block-size / --prompt-lookup to run classic decode.";
 
 /// Manifold-constrained hyper-connection settings (`config.json::mhc`).
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -687,6 +687,51 @@ fn batched_rows_match_the_rows_run_separately() {
     crate::models::batched_decode_harness::assert_model_owned_fresh_and_mixed(pooled_tiny);
 }
 
+/// The server's batched prefill: an equal-length cold cohort runs as one
+/// `[B, L]` forward through `forward_layer_state` (the scheduler batches only
+/// equal-length rows for this family, which does not pad), so it crosses the
+/// routed block with `B > 1` and splits each visit's cache back into the rows.
+/// Both rows, and one batched decode step after them, must match each row run
+/// alone.
+#[test]
+fn an_equal_length_batched_prefill_matches_the_rows_run_separately() {
+    use mlxcel_core::cache::{LayerState, LayerStateForward, SequenceId};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(true, true);
+    let ids = [SequenceId::from_raw(83_000), SequenceId::from_raw(83_001)];
+    for id in ids {
+        model.prepare_sequence_state(id);
+    }
+    let run = |rows: &mut [&mut [LayerState]], seq_ids: &[SequenceId], tokens: &[i32]| {
+        let len = (tokens.len() / rows.len()) as i32;
+        let input = mlxcel_core::from_slice_i32(tokens, &[rows.len() as i32, len]);
+        let request = LayerStateForward::tokens(&input).with_seq_ids(Some(seq_ids));
+        values(&model.forward_layer_state(&request, rows).expect("forward"))
+    };
+    let prompts = [[3, 7, 1, 12, 5], [9, 2, 14, 6, 4]];
+
+    let mut a = model.make_layer_state().expect("state");
+    let mut b = model.make_layer_state().expect("state");
+    let flat: Vec<i32> = prompts.iter().flatten().copied().collect();
+    let batched_prefill = run(&mut [&mut a[..], &mut b[..]], &ids, &flat);
+    let batched_decode = run(&mut [&mut a[..], &mut b[..]], &ids, &[8, 11]);
+
+    let mut alone_prefill = Vec::new();
+    let mut alone_decode = Vec::new();
+    for (row, (prompt, next)) in prompts.iter().zip([8, 11]).enumerate() {
+        let mut state = model.make_layer_state().expect("state");
+        alone_prefill.extend(run(&mut [&mut state[..]], &ids[row..=row], prompt));
+        alone_decode.extend(run(&mut [&mut state[..]], &ids[row..=row], &[next]));
+    }
+    assert_close(&batched_prefill, &alone_prefill, 1e-5, "batched prefill");
+    assert_close(
+        &batched_decode,
+        &alone_decode,
+        1e-5,
+        "decode after batched prefill",
+    );
+}
+
 #[test]
 fn the_speculative_entry_points_return_the_named_refusal() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
