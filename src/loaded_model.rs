@@ -186,6 +186,7 @@ pub enum LoadedModel {
     DeepSeekV41(models::DeepSeekV41Model),
     /// DeepSeek-V4.1 with the ViT tower and space-to-depth Aligner.
     DeepSeekV41VLM(vision::DeepSeekV41VlModel),
+    Glm5NextVLM(vision::Glm5NextVLModel),
     Xing40(models::Xing40Model),
     Dots1(models::Dots1Model),
     Cohere(models::CohereModel),
@@ -416,6 +417,7 @@ macro_rules! delegate_language_model {
             LoadedModel::DeepSeekV4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DeepSeekV41(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DeepSeekV41VLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Glm5NextVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Xing40(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Dots1(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Cohere(inner) => LanguageModel::$method(inner, $($arg),*),

@@ -560,6 +560,22 @@ impl ChatTemplateProcessor {
             template
         };
 
+        // GLM-5 Next (issue #2403): the mlx-community conversion ships a
+        // text-only template that turns every image or video part into a
+        // "you are unable to process this" reminder. The release template
+        // renders the `<|begin_of_image|><|image|><|end_of_image|>` and
+        // `<|begin_of_video|><|video|><|end_of_video|>` blocks the prompt
+        // expansion fills, so it replaces any template without them.
+        let template = if family == Some(crate::models::ModelType::Glm5NextVLM)
+            && !template
+                .as_deref()
+                .is_some_and(|t| t.contains(GLM5_NEXT_IMAGE_MARKER))
+        {
+            Some(GLM5_NEXT_CHAT_TEMPLATE.to_string())
+        } else {
+            template
+        };
+
         // Converted V4.1 packs without a template use direct chat by default.
         // Explicit thinking requests still select the full upstream reasoning prompt.
         let prefer_direct_answers = family == Some(crate::models::ModelType::MiniCPMOcrVLM)
@@ -2612,6 +2628,13 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// the normalized path (mixed casing, tolerated JSON) silently fall back to
 /// the generic `User:`/`Assistant:` template, which for Florence-2 rejects
 /// every request at the task-marker parse.
+/// The release GLM-5 Next template, bundled for checkpoints whose own
+/// template cannot render media (issue #2403).
+pub(crate) const GLM5_NEXT_CHAT_TEMPLATE: &str = include_str!("glm5_next_chat_template.jinja");
+
+/// The marker a GLM-5 Next template must emit for an image part.
+const GLM5_NEXT_IMAGE_MARKER: &str = "<|begin_of_image|>";
+
 fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
     match family? {
         crate::models::ModelType::DeepSeekV41 | crate::models::ModelType::DeepSeekV41VLM => {

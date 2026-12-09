@@ -741,6 +741,7 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
             | ModelType::Qwen35MoeVLM
             | ModelType::Qwen4ExpVLM
             | ModelType::MiMoV2VLM
+            | ModelType::Glm5NextVLM
     )
 }
 
@@ -1332,6 +1333,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         }
         "glm4v" => Ok(ModelType::Glm4v),
         "glm4v_moe" => Ok(ModelType::Glm4vMoe),
+        // GLM-5 Next (GLM-5.3-Flash, issue #2403): always the VLM; the text
+        // stack has no standalone export.
+        "glm5_next" => Ok(ModelType::Glm5NextVLM),
         "glm_ocr" => Ok(ModelType::GlmOcr),
         // Text-only Youtu-LLM. The vendor checkpoint labels itself `youtu` and
         // a community conversion `youtu_llm`; both were rejected outright

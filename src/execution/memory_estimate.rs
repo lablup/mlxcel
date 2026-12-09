@@ -1272,6 +1272,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::JinaVLM => "jina_vlm",
         ModelType::Glm4v => "glm4v",
         ModelType::Glm4vMoe => "glm4v_moe",
+        ModelType::Glm5NextVLM => "glm5_next",
         ModelType::GlmOcr => "glm_ocr",
         ModelType::YoutuLLM => "youtu_llm",
         ModelType::YoutuVLM => "youtu_vlm",

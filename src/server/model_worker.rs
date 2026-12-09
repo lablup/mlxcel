@@ -3788,6 +3788,19 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
+    // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
+    // group's source timestamp, sharing the image placeholder id.
+    if let LoadedModel::Glm5NextVLM(glm) = model {
+        return prepare_glm5_next_video_embeddings(
+            glm,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            video_knobs,
+        );
+    }
+
     // Kimi-VL / Kimi-VL 2.5 (kimi_k25) MoonViT 3D video path (issue #551).
     if let LoadedModel::KimiVL(kimi) = model {
         return prepare_kimi_vl_video_embeddings(kimi, prompt_tokens, images, videos, video_knobs);
@@ -4086,6 +4099,84 @@ pub(crate) fn prepare_inkling_video_embeddings(
 /// patchifies per frame, builds the mixed `(t, h, w)` / `(h, w)` media-grid
 /// list, expands `<|media_pad|>` placeholders in media order, and runs the
 /// MoonViT tower with the temporal position embedding + temporal pooling.
+/// Decode `videos` at the GLM-5 Next processor's sampling policy and build
+/// the merged image + video embeddings (issue #2403).
+fn prepare_glm5_next_video_embeddings(
+    glm: &crate::vision::Glm5NextVLModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::glm5_next_prompt::{Glm5NextClip, compute_glm5_next_media_embeddings};
+    use crate::multimodal::video;
+
+    if !video::ffmpeg_available() {
+        return Err(anyhow!(
+            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
+             on macOS or `apt install ffmpeg` on Linux) and retry."
+        ));
+    }
+    let policy = video_knobs.apply_to(glm.processor.video_sampling_policy());
+    let limits = video::VideoLimits::from_env();
+    let mut clips = Vec::with_capacity(videos.len());
+    for resolved in videos {
+        let fps = resolved.fps.unwrap_or(glm.processor.video_fps);
+        let sampled = video::load_video_source_sampled_with_policy(
+            &resolved.source,
+            Some(fps),
+            video_knobs.num_frames,
+            policy,
+            &limits,
+        )
+        .map_err(|err| {
+            anyhow!(
+                "Failed to load GLM-5 Next video {:?}: {}",
+                resolved.source.canonical_path(),
+                err
+            )
+        })?;
+        let source_fps = if sampled.source_fps.is_finite() && sampled.source_fps > 0.0 {
+            sampled.source_fps
+        } else {
+            fps
+        };
+        let frame_times = sampled
+            .frame_indices
+            .iter()
+            .map(|&i| i as f64 / source_fps)
+            .collect();
+        clips.push(Glm5NextClip {
+            frames: sampled.frames,
+            frame_times,
+        });
+    }
+    tracing::info!(
+        "GLM-5 Next video request: decoded {} video(s) ({} total frames after sampling)",
+        clips.len(),
+        clips.iter().map(|c| c.frames.len()).sum::<usize>()
+    );
+    let decoded_images = if images.is_empty() {
+        Vec::new()
+    } else {
+        decode_request_images(images)?
+    };
+    let (embeddings, stats) =
+        compute_glm5_next_media_embeddings(glm, prompt_tokens, &decoded_images, &clips, |text| {
+            tokenizer
+                .encode(text, false)
+                .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+                .unwrap_or_default()
+        })?;
+    tracing::info!(
+        image_tokens = stats.total_image_tokens,
+        video_tokens = stats.total_video_tokens,
+        "GLM-5 Next video request prepared"
+    );
+    Ok(Some(embeddings))
+}
+
 fn prepare_kimi_vl_video_embeddings(
     kimi: &crate::vision::KimiVLModel,
     prompt_tokens: &mut Vec<i32>,

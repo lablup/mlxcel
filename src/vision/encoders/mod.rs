@@ -35,6 +35,7 @@ pub mod gemma3n;
 pub mod gemma4;
 pub mod gemma4_unified;
 pub mod glm4v;
+pub mod glm5_next;
 pub mod glm_ocr;
 pub mod hunyuan_vl;
 pub mod inkling2_vit;

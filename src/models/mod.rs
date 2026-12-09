@@ -239,6 +239,7 @@ pub mod glm4_moe_lite_mtp_drafter;
 pub mod glm4_moe_lite_mtp_target;
 pub mod glm4v;
 pub mod glm4v_moe;
+pub mod glm5_next;
 pub mod glm_moe_dsa;
 pub mod gpt2;
 pub mod gpt_bigcode;
@@ -476,6 +477,7 @@ pub use glm4_moe::Glm4MoeModel;
 pub use glm4_moe_lite::Glm4MoeLiteModel;
 pub use glm4v::Glm4vTextModel;
 pub use glm4v_moe::Glm4vMoeTextModel;
+pub use glm5_next::Glm5NextModel;
 pub use gpt_bigcode::GptBigCodeModel;
 pub use gpt_neox::GptNeoxModel;
 pub use gpt_oss::{GptOssModel, GptOssWrapper};
@@ -682,6 +684,7 @@ pub enum ModelType {
     JinaVLM,           // Jina VLM (SigLIP-class ViT + Molmo-style connector + Qwen2 text)
     Glm4v,             // GLM-4V (GLM-4V ViT + GLM-4 text w/ sectioned MRoPE)
     Glm4vMoe,          // GLM-4V MoE (GLM-4V ViT + GLM-4 MoE text w/ MRoPE)
+    Glm5NextVLM,       // GLM-5 Next (KDA + NoPE sparse MLA + HyperConnection MoE, image and video)
     GlmOcr,            // GLM-OCR (GLM-OCR ViT + GLM-4 text w/ full-width MRoPE)
     YoutuLLM,          // Youtu-LLM (text-only Youtu MLA decoder, no vision tower)
     YoutuVLM,          // Youtu-VL (SigLIP2 windowed-attn + DeepSeek-V3-style MLA)
@@ -1076,6 +1079,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::JinaVLM,
     ModelType::Glm4v,
     ModelType::Glm4vMoe,
+    ModelType::Glm5NextVLM,
     ModelType::GlmOcr,
     ModelType::YoutuLLM,
     ModelType::YoutuVLM,
@@ -1339,6 +1343,10 @@ impl ModelType {
             ),
             ModelType::Glm4v => ("GLM-4V", "GLM VLM"),
             ModelType::Glm4vMoe => ("GLM-4V MoE", "GLM VLM"),
+            ModelType::Glm5NextVLM => (
+                "GLM-5 Next (KDA + NoPE sparse MLA + HyperConnection MoE, image and video)",
+                "GLM VLM",
+            ),
             ModelType::GlmOcr => ("GLM-OCR", "GLM VLM"),
             ModelType::Qwen35VLM => ("Qwen 3.5 / 3.8 VLM", "Qwen VLM"),
             ModelType::Qwen35MoeVLM => ("Qwen 3.5 / 3.6 MoE VLM", "Qwen VLM"),
@@ -1906,6 +1914,7 @@ mod metadata_tests {
             JinaVLM,
             Glm4v,
             Glm4vMoe,
+            Glm5NextVLM,
             GlmOcr,
             YoutuLLM,
             YoutuVLM,

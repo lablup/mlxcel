@@ -239,6 +239,8 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Glm => "glm",
         ModelType::Glm4 | ModelType::Glm4v | ModelType::GlmOcr => "glm4",
         ModelType::Glm4Moe | ModelType::Glm4vMoe => "glm4_moe",
+        // GLM-5 Next is not TP-enabled; this arm keeps the dispatch table total.
+        ModelType::Glm5NextVLM => "glm5_next",
         ModelType::Glm4MoeLite => "glm4_moe_lite",
         ModelType::GlmMoeDsa => "glm_moe_dsa",
         ModelType::Ernie45 | ModelType::PaddleOcrVL => "ernie4_5",
