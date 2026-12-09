@@ -25,7 +25,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 #[path = "worker_test_support.rs"]
 mod support;
-pub(crate) use support::{AfterLookup, Gate, Gated};
+pub(crate) use support::{AfterLookup, Gate, Gated, Overreporting};
 
 struct Rig {
     worker: Arc<PrefixWorker>,
@@ -415,4 +415,36 @@ fn shutdown_commits_queued_writes_and_refuses_new_work() {
     assert!(rig.worker.submit_restore(request(&chain, 1, 0)).is_err());
     assert_eq!(rig.worker.staging().used(), 0);
     rig.worker.shutdown();
+}
+
+#[test]
+fn a_lookup_reporting_more_chunks_than_asked_is_clamped_to_the_chain() {
+    let metrics = Arc::new(ExternalPrefixMetrics::default());
+    let adapter = Overreporting {
+        inner: MemoryAdapter::default(),
+        extra: 5,
+    };
+    let worker = PrefixWorker::spawn(Box::new(adapter), limits(), Arc::clone(&metrics)).unwrap();
+    let rig = Rig {
+        worker,
+        gate: Arc::new(Gate::default()),
+        metrics,
+    };
+    let chain = chain();
+    for (spec, value) in chain.iter().zip([21u8, 22, 23]) {
+        assert!(publish(&rig, spec, value));
+    }
+    assert!(rig.worker.drain(WAIT));
+    // Twice: the worker thread must survive the first restore.
+    for generation in [90, 91] {
+        rig.worker
+            .submit_restore(request(&chain, generation, 0))
+            .ok()
+            .unwrap();
+        let done = completion(&rig);
+        assert_eq!(done.status, RestoreStatus::Ready);
+        assert_eq!((done.manifest_chunks, done.chunks.len()), (3, 3));
+        drop(done);
+        at_rest(&rig);
+    }
 }

@@ -60,18 +60,21 @@ pub(super) fn restore(
             return done;
         }
     };
-    done.manifest_chunks = coverage.chunks;
+    // An adapter cannot cover chunks it was not asked about; a count past the
+    // chain is clamped, so a misbehaving store cannot index past it.
+    let covered = coverage.chunks.min(request.chain.len());
+    done.manifest_chunks = covered;
     // Everything the lookup confirmed is stored; everything past it is not.
     {
         let mut queues = shared.lock();
-        for spec in &request.chain[coverage.chunks.min(request.chain.len())..] {
+        for spec in &request.chain[covered..] {
             queues.known.remove(&spec.key());
         }
     }
-    for spec in &request.chain[..coverage.chunks.min(request.chain.len())] {
+    for spec in &request.chain[..covered] {
         remember(shared, spec.key());
     }
-    if coverage.chunks <= request.first_chunk {
+    if covered <= request.first_chunk {
         adapter.release(coverage.generation);
         return done;
     }
@@ -81,7 +84,7 @@ pub(super) fn restore(
         .fetch_add(1, Ordering::Relaxed);
     let mut lease: Option<StagingLease> = None;
     let mut stop = None;
-    'chunks: for index in request.first_chunk..coverage.chunks {
+    'chunks: for index in request.first_chunk..covered {
         let spec = &request.chain[index];
         let mut shards = Vec::with_capacity(spec.shard_count());
         for shard in 0..spec.shard_count() {

@@ -129,6 +129,19 @@ pub fn chunk_chain(
     Ok(chain)
 }
 
+/// A 0700 temporary directory for tests: `tempfile::tempdir()` applies the
+/// umask, and under `umask 002` the store refuses the group-writable result.
+#[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().expect("temporary directory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

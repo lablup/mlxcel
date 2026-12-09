@@ -21,7 +21,7 @@ use super::*;
 #[test]
 fn a_restarted_process_restores_two_chunks_and_matches_the_cold_control() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
 
     // Process A publishes both full chunks and exits after the commit.
@@ -77,7 +77,7 @@ fn a_restarted_process_restores_two_chunks_and_matches_the_cold_control() {
 #[test]
 fn an_exact_prompt_hit_still_recomputes_the_final_token() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let block = DEFAULT_PAGED_BLOCK_SIZE;
     // The prompt is exactly two chunks: the store covers every token.
     let prompt = tokens(2 * CHUNK, 1);
@@ -117,7 +117,7 @@ fn an_exact_prompt_hit_still_recomputes_the_final_token() {
 #[test]
 fn the_local_hit_is_kept_and_only_additional_coverage_is_fetched() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
     {
         let mut a = process(dir.path());
@@ -166,7 +166,7 @@ fn the_local_hit_is_kept_and_only_additional_coverage_is_fetched() {
 #[test]
 fn a_wrong_namespace_or_revision_misses_and_prefills_cold() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
     {
         let mut a = process(dir.path());

@@ -24,7 +24,7 @@ use crate::distributed::external_prefix::metrics::PublishDrop;
 #[test]
 fn corruption_and_a_missing_middle_chunk_end_the_attached_prefix() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     // Three chunks, so the middle one can go missing.
     let mut writer_prompt = tokens(3 * CHUNK, 1);
     writer_prompt.extend(tokens(5, 2));
@@ -122,7 +122,7 @@ fn corruption_and_a_missing_middle_chunk_end_the_attached_prefix() {
 #[test]
 fn an_exhausted_disk_quota_drops_the_write_and_serving_continues() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
     // Too small for a single chunk.
     let config = ExternalPrefixConfig {
@@ -148,7 +148,7 @@ fn an_exhausted_disk_quota_drops_the_write_and_serving_continues() {
 #[test]
 fn full_staging_and_a_full_write_queue_drop_optional_writes() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, _) = prompt_pair(2 * CHUNK);
     // Staging smaller than one chunk: the copy is never made.
     let config = ExternalPrefixConfig {
@@ -190,7 +190,7 @@ fn a_crash_between_object_write_and_manifest_commit_is_invisible_to_the_next_pro
     use crate::distributed::external_prefix::adapter::PrefixAdapter;
     use crate::distributed::external_prefix::codec::{encode_manifest, encode_shard};
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
     // Derive the first chunk's real key, then write its objects and die
     // before the manifest commit.

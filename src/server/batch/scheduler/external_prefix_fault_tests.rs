@@ -105,7 +105,7 @@ pub(super) fn tick_until(
 #[test]
 fn a_request_cancelled_during_its_restore_attaches_nothing() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     let (mut b, gate) = gated_process(dir.path(), tier_config(dir.path()));
     let metrics = runtime(&b).metrics.clone();
@@ -148,7 +148,7 @@ fn a_request_cancelled_during_its_restore_attaches_nothing() {
 #[test]
 fn a_restore_past_its_deadline_falls_back_and_its_late_completion_is_dropped() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     let config = ExternalPrefixConfig {
         restore_timeout: Duration::from_millis(40),
@@ -187,7 +187,7 @@ fn a_restore_past_its_deadline_falls_back_and_its_late_completion_is_dropped() {
 #[test]
 fn a_reservation_given_up_to_decode_leaves_the_request_on_its_local_boundary() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     let (mut b, gate) = gated_process(dir.path(), tier_config(dir.path()));
     let metrics = runtime(&b).metrics.clone();
@@ -224,7 +224,7 @@ fn a_reservation_given_up_to_decode_leaves_the_request_on_its_local_boundary() {
 #[test]
 fn a_prefix_evicted_under_pressure_is_restored_from_the_store() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (writer_prompt, reader_prompt) = prompt_pair(2 * CHUNK);
     let mut a = process(dir.path());
     let metrics = runtime(&a).metrics.clone();
@@ -259,7 +259,7 @@ fn a_prefix_evicted_under_pressure_is_restored_from_the_store() {
 #[test]
 fn two_requests_parked_at_once_each_attach_their_own_restore() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     let mut other_prompt = reader_prompt[..2 * CHUNK].to_vec();
     other_prompt.extend(tokens(6, 5));
@@ -292,7 +292,7 @@ fn two_requests_parked_at_once_each_attach_their_own_restore() {
 #[test]
 fn a_restore_the_pool_cannot_hold_is_not_started() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     // A budget of one block per layer: no room for the two chunks the store
     // offers. A short first request creates the pool the budget applies to.
@@ -310,7 +310,7 @@ fn a_restore_the_pool_cannot_hold_is_not_started() {
 #[test]
 fn a_parked_request_keeps_its_queue_slot_and_is_never_rejected_on_return() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::distributed::external_prefix::private_tempdir();
     let (_, reader_prompt) = publish_two_chunks(dir.path());
     let (mut b, gate) = gated_process(dir.path(), tier_config(dir.path()));
     let metrics = runtime(&b).metrics.clone();

@@ -211,6 +211,10 @@ impl ChunkSpec {
     pub fn payload_bytes(&self) -> usize {
         self.payload_bytes
     }
+    /// Size of one encoded shard: its header plus [`Self::payload_bytes`].
+    pub fn shard_object_bytes(&self) -> usize {
+        shard_header(self, 0).len() + self.payload_bytes
+    }
 
     fn header(&self, magic: &[u8; 4]) -> Vec<u8> {
         let mut header = Vec::with_capacity(128);

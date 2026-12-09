@@ -34,19 +34,21 @@
 //! commit never yields a partial hit.
 //!
 //! Directories are created 0700 and files 0600. The operator's directory must
-//! belong to the serving user and not be world-writable; the
-//! tier's own directories must be real directories (never links) owned by
-//! that user, and the collector never follows a link it finds inside
-//! `chunks`. These checks run at open: the directory's ancestors, and its
-//! group when it is group-writable, must be trusted not to swap a path
-//! component afterwards. Digests protect integrity, not authenticity: the
+//! belong to the serving user and be writable by neither group nor others,
+//! and every ancestor must pass the HuggingFace cache component rule (owned
+//! by that user or root, not group- or other-writable, a root-owned sticky
+//! directory accepted). The tier's own directories must be real directories
+//! (never links) owned by that user, and the collector never follows a link
+//! it finds inside `chunks`. These checks run at open; because no other
+//! account can write any component of the path, only the same user or root
+//! can swap one afterwards. Digests protect integrity, not authenticity: the
 //! directory must stay private to the deployment.
 
 use super::adapter::{Capabilities, Coverage, Generation, PrefixAdapter, StoreError};
 use super::codec::{ChunkSpec, Digest, decode_shard, verify_manifest, verify_shard};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -213,23 +215,6 @@ impl FsAdapter {
         Ok(handle)
     }
 
-    fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, StoreError> {
-        let file = File::open(path).map_err(|e| io_error(&e))?;
-        let len = file.metadata().map_err(|e| io_error(&e))?.len();
-        if len > max {
-            return Err(StoreError::Limit);
-        }
-        let mut bytes = Vec::with_capacity(len as usize);
-        // `take` keeps a file that grows after the size check inside the bound.
-        file.take(max + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| io_error(&e))?;
-        if bytes.len() as u64 > max {
-            return Err(StoreError::Limit);
-        }
-        Ok(bytes)
-    }
-
     fn write_private(&mut self, bytes: &[u8]) -> io::Result<PathBuf> {
         let temp = self.temp_path();
         let result = (|| {
@@ -287,7 +272,7 @@ impl PrefixAdapter for FsAdapter {
             // A manifest removed after the metadata call (eviction or expiry
             // in another process) is a plain miss: discarding then could
             // remove a generation another writer is filling.
-            let references = match Self::read_bounded(&path, MAX_MANIFEST_BYTES) {
+            let references = match read_bounded(&path, MAX_MANIFEST_BYTES) {
                 Ok(bytes) => verify_manifest(spec, &bytes).ok(),
                 Err(StoreError::Limit) => None,
                 Err(_) => break,
@@ -326,8 +311,16 @@ impl PrefixAdapter for FsAdapter {
         let (spec, references) = hits.get(chunk).ok_or(StoreError::Miss)?;
         let digest = references.get(shard).ok_or(StoreError::Invalid)?;
         let path = self.shard_path(&spec.key(), shard, digest);
-        let limit = max_bytes.min(self.limits.max_object_bytes) as u64;
-        let mut bytes = Self::read_bounded(&path, limit)?;
+        // The layout fixes the object's size, so nothing larger is read: a
+        // file past it at a content-addressed path is damaged, not foreign.
+        let expected = spec.shard_object_bytes();
+        if expected > max_bytes.min(self.limits.max_object_bytes) {
+            return Err(StoreError::Limit);
+        }
+        let mut bytes = match read_bounded(&path, expected as u64) {
+            Err(StoreError::Limit) => return Err(StoreError::Invalid),
+            read => read?,
+        };
         let header = {
             let payload =
                 decode_shard(spec, shard, digest, &bytes).map_err(|_| StoreError::Invalid)?;
@@ -529,7 +522,9 @@ impl PrefixAdapter for FsAdapter {
 mod gc;
 #[path = "fs_io.rs"]
 mod io_support;
-use io_support::{age, hex, io_error, operator_dir, private_dir, private_file, sync_dir};
+use io_support::{
+    age, hex, io_error, operator_dir, private_dir, private_file, read_bounded, sync_dir,
+};
 
 #[cfg(test)]
 #[path = "fs_adapter_tests.rs"]

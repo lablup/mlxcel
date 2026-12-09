@@ -129,3 +129,54 @@ impl<A: PrefixAdapter> PrefixAdapter for Gated<A> {
         self.inner.discard(spec);
     }
 }
+
+/// A store whose lookup claims more chunks than the chain it was asked about.
+pub(crate) struct Overreporting<A> {
+    pub(crate) inner: A,
+    pub(crate) extra: usize,
+}
+
+impl<A: PrefixAdapter> PrefixAdapter for Overreporting<A> {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn lookup(&mut self, chain: &[ChunkSpec], ttl: u64) -> Result<Coverage, StoreError> {
+        let mut coverage = self.inner.lookup(chain, ttl)?;
+        coverage.chunks += self.extra;
+        Ok(coverage)
+    }
+    fn fetch(
+        &self,
+        reader: Generation,
+        chunk: usize,
+        shard: usize,
+        max_bytes: usize,
+    ) -> Result<Box<[u8]>, StoreError> {
+        self.inner.fetch(reader, chunk, shard, max_bytes)
+    }
+    fn begin(
+        &mut self,
+        spec: ChunkSpec,
+        manifest: Box<[u8]>,
+        ttl: u64,
+    ) -> Result<Generation, StoreError> {
+        self.inner.begin(spec, manifest, ttl)
+    }
+    fn write(
+        &mut self,
+        writer: Generation,
+        index: usize,
+        bytes: Box<[u8]>,
+    ) -> Result<(), StoreError> {
+        self.inner.write(writer, index, bytes)
+    }
+    fn commit(&mut self, writer: Generation) -> Result<(), StoreError> {
+        self.inner.commit(writer)
+    }
+    fn release(&mut self, handle: Generation) {
+        self.inner.release(handle);
+    }
+    fn discard(&mut self, spec: &ChunkSpec) {
+        self.inner.discard(spec);
+    }
+}

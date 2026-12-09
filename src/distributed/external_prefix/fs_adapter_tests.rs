@@ -18,6 +18,8 @@
 
 use super::super::codec::{encode_manifest, encode_shard, tests::fixture_spec};
 use super::*;
+use crate::distributed::external_prefix::private_tempdir;
+use std::fs::File;
 
 const TTL: u64 = 60;
 
@@ -93,7 +95,7 @@ fn files(dir: &Path) -> Vec<String> {
 
 #[test]
 fn a_second_process_reads_what_the_first_committed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let [first, second, _] = chain3();
     {
         let mut writer = open(dir.path(), limits());
@@ -130,7 +132,7 @@ fn a_second_process_reads_what_the_first_committed() {
 #[test]
 fn the_tier_is_private() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut store = open(dir.path(), limits());
     let spec = fixture_spec(None);
     publish(&mut store, &spec, 1);
@@ -146,7 +148,7 @@ fn the_tier_is_private() {
 
 #[test]
 fn a_crash_before_the_manifest_commit_is_never_a_hit_and_is_collected() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let spec = fixture_spec(None);
     {
         let mut crashed = open(dir.path(), limits());
@@ -183,7 +185,7 @@ fn a_crash_before_the_manifest_commit_is_never_a_hit_and_is_collected() {
 
 #[test]
 fn coverage_stops_at_a_missing_middle_chunk() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut store = open(dir.path(), limits());
     let chain = chain3();
     publish(&mut store, &chain[0], 1);
@@ -205,7 +207,7 @@ fn coverage_stops_at_a_missing_middle_chunk() {
 
 #[test]
 fn duplicate_writers_converge_and_conflicting_content_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let spec = fixture_spec(None);
     // Two processes share the directory.
     let mut a = open(dir.path(), limits());
@@ -235,7 +237,7 @@ fn duplicate_writers_converge_and_conflicting_content_is_refused() {
 
 #[test]
 fn a_cancelled_duplicate_writer_never_breaks_the_other_writers_chunk() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let spec = fixture_spec(None);
     let mut a = open(dir.path(), limits());
     let mut b = open(dir.path(), limits());
@@ -272,7 +274,7 @@ fn a_cancelled_duplicate_writer_never_breaks_the_other_writers_chunk() {
 
 #[test]
 fn simultaneous_readers_in_two_processes_see_verified_bytes_or_a_miss() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let chain = chain3();
     {
         let mut writer = open(dir.path(), limits());
@@ -335,7 +337,7 @@ fn simultaneous_readers_in_two_processes_see_verified_bytes_or_a_miss() {
 fn a_wrong_revision_or_namespace_is_a_miss() {
     use super::super::codec::tests::{identity, layout};
     use super::super::codec::{ChunkSpec, Identity};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut store = open(dir.path(), limits());
     let tokens = [0x01020304, -7];
     let spec_for = |identity: Identity<'_>| {
@@ -366,7 +368,7 @@ fn a_wrong_revision_or_namespace_is_a_miss() {
 
 #[test]
 fn corrupted_lengths_and_bytes_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let mut store = open(dir.path(), limits());
     let [first, second, _] = chain3();
     publish(&mut store, &first, 1);
@@ -392,12 +394,17 @@ fn corrupted_lengths_and_bytes_are_rejected() {
     let mut bytes = fs::read(&flipped).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&flipped, &bytes).unwrap();
+    // A shard grown past its object size is refused from its length alone.
+    let grown = shard_of(&store, &second, 0);
+    let mut bytes = fs::read(&grown).unwrap();
+    bytes.extend_from_slice(&[0; 64]);
+    fs::write(&grown, &bytes).unwrap();
     let chain = [first.clone(), second.clone()];
     let hit = store.lookup(&chain, TTL).unwrap();
     assert_eq!(hit.chunks, 2, "manifests are intact");
-    for shard in [0, 1] {
+    for (chunk, shard) in [(0, 0), (0, 1), (1, 0)] {
         assert_eq!(
-            store.fetch(hit.generation, 0, shard, usize::MAX),
+            store.fetch(hit.generation, chunk, shard, usize::MAX),
             Err(StoreError::Invalid)
         );
     }
@@ -436,11 +443,11 @@ fn corrupted_lengths_and_bytes_are_rejected() {
 
 #[test]
 fn quota_evicts_the_coldest_chunk_and_refuses_what_cannot_fit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let chain = chain3();
     // Size the quota from a real chunk so the test tracks the codec.
     let one_chunk = {
-        let probe = tempfile::tempdir().unwrap();
+        let probe = private_tempdir();
         let mut store = open(probe.path(), limits());
         publish(&mut store, &chain[0], 1);
         store.used_bytes().unwrap()
@@ -472,7 +479,7 @@ fn quota_evicts_the_coldest_chunk_and_refuses_what_cannot_fit() {
     assert_eq!(coverage(&mut store, &chain), 1, "chunk 1 was evicted");
     assert!(store.chunk_dir(&chain[2].key()).join(MANIFEST).exists());
     // A chunk larger than the whole quota is refused and leaves nothing.
-    let tiny = tempfile::tempdir().unwrap();
+    let tiny = private_tempdir();
     let mut store = open(
         tiny.path(),
         FsLimits {
@@ -491,7 +498,7 @@ fn quota_evicts_the_coldest_chunk_and_refuses_what_cannot_fit() {
 
 #[test]
 fn chunks_expire_and_a_fetch_after_expiry_misses() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let spec = fixture_spec(None);
     let mut store = open(dir.path(), limits());
     publish(&mut store, &spec, 4);
@@ -523,7 +530,7 @@ fn chunks_expire_and_a_fetch_after_expiry_misses() {
 
 #[test]
 fn handles_are_bounded_released_idempotently_and_cancel_cleans_up() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let spec = fixture_spec(None);
     let mut store = open(
         dir.path(),
