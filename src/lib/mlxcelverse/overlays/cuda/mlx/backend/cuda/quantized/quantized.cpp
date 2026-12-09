@@ -567,8 +567,14 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         encoder.device().compute_capability_major() == 12 &&
         encoder.device().compute_capability_minor() == 1;
     int64_t min_rows = tuned_tiled_rhs ? 512 : 22;
+    // The documented contract is a positive integer. `atoll` reads an
+    // unparsable value as 0 and keeps a sign, and either would put every
+    // sorted gather on this path, so anything below 1 keeps the default.
     if (const char* e = std::getenv("MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS")) {
-      min_rows = std::atoll(e);
+      const long long parsed = std::atoll(e);
+      if (parsed > 0) {
+        min_rows = parsed;
+      }
     }
     return static_cast<int64_t>(B) >= min_rows * E;
   };
