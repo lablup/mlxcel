@@ -694,7 +694,8 @@ pub(crate) struct ModelOptions {
     /// ordinary smaller checkpoint that shares the target's tokenizer
     /// (`--draft-kind full-model`, auto-detected for any other model directory),
     /// which drafts from its own KV caches on the engine's token-only loop.
-    /// A target checkpoint that keeps its own MTP head (Inkling, or a
+    /// A target checkpoint that keeps its own MTP head (Inkling, a Nemotron 3.5
+    /// Super VL `nemotron_h_omni` checkpoint, or a
     /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
     /// with `mtp.*` tensors) is passed again here, as the same directory as
     /// `-m`.

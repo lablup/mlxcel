@@ -2320,6 +2320,41 @@ fn every_mtp_dispatch_site_covers_every_capable_variant() {
     );
 }
 
+/// Issue #3260: the family gate admits both loaded shapes of Nemotron-H, the
+/// text model and the Omni wrapper Nemotron 3.5 Super VL loads as, and the
+/// capable gate follows the measured exactness verdict.
+#[test]
+fn mtp_family_gate_admits_nemotron_h_and_its_omni_wrapper() {
+    for site in ["fn mtp_target_family_supported(", "fn mtp_capable_target("] {
+        let variants = loaded_model_variants(mtp_fn_body(SRC_SPECULATIVE_BURST, site));
+        for expected in ["NemotronH", "NemotronHNanoOmniVLM"] {
+            assert!(
+                variants.iter().any(|variant| variant == expected),
+                "{site} must accept LoadedModel::{expected}; found {variants:?}"
+            );
+        }
+    }
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let text = crate::models::nemotron_h::tests::hybrid_mtp_model();
+    let key = |block_size: u32| crate::models::speculative_exactness::ProbeKey {
+        block_size,
+        hidden_size: 8,
+        num_hidden_layers: 3,
+    };
+    crate::models::speculative_exactness::seed_decision_for_test(key(3260), false);
+    crate::models::speculative_exactness::seed_decision_for_test(key(3261), true);
+    let model = crate::LoadedModel::NemotronH(text);
+    assert!(super::speculative_burst::mtp_target_family_supported(
+        &model
+    ));
+    assert!(
+        !super::speculative_burst::mtp_capable_target(&model, 3260),
+        "a Nemotron-H target whose verify block diverges from the chain must decline MTP"
+    );
+    assert!(super::speculative_burst::mtp_capable_target(&model, 3261));
+}
+
 // ── Burst timings (issue #1592) ───────────────────────────────────────────────
 //
 // The burst runs every verify round before a token reaches the sequence, so

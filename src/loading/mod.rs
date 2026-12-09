@@ -111,6 +111,9 @@ pub(crate) use self::vlm::load_lfm3_vl_decision;
 pub(crate) use self::vlm::{
     is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
 };
+// The Nemotron-H MTP drafter reads its head through the VLM loader's dtype
+// policy (issue #3260).
+pub(crate) use self::vlm::load_vlm_weights_common_index_filtered;
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
