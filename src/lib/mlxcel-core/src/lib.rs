@@ -5279,7 +5279,7 @@ mod grouped_gemm_arch_tests;
 #[path = "grouped_gemm_numeric_tests.rs"]
 mod grouped_gemm_numeric_tests;
 
-// Where the CUDA sorted GatherQMM leaves the per-pair kernels for the #629
+// Where CUDA affine sorted GatherQMM leaves the per-pair kernels for the #629
 // dequantize + grouped GEMM path (`MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS`, default
 // 22 pairs per expert): below it a sorted gather has the unsorted gather's
 // bits, from it the float grouped GEMM's. Needs a CUDA default device; skips
