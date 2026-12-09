@@ -35,8 +35,8 @@
 // shape and block reduction too, so each output is bit-identical to the
 // separate ops, and a norm taken here equals the one the next op would take.
 //
-// One block per row (grid-stride over rows) of `Lanes * Chunks` threads, one
-// 16-byte vector each.
+// One block per row, launched with exactly as many blocks as rows (the row
+// count is `gridDim.x`); see the prologue for the two thread layouts.
 
 #include "gemma_norm.h"
 
@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -59,37 +60,70 @@ namespace mlxcel::turbo {
 
 namespace {
 
-// Shared prologue. A block has `Lanes * Chunks` threads and thread `v` owns
-// 16-byte vector `v` of the row. MLX's `rms_norm_small` instead runs `Lanes`
-// threads that each load `Chunks` vectors (`Lanes * i + lane`) and add their
-// squares in sequence; `sumsq` reproduces exactly that order, and then MLX's
-// BlockBroadcastReduce over those `Lanes` threads, so the normalizer is
-// bit-identical to `fast::rms_norm`'s, while every vector still has its own
-// thread for the loads (128 threads of six vectors measured 7% slower decode
-// on Gemma 4 31B).
+// Shared prologue. MLX's `rms_norm_small` runs `Lanes` threads that each load
+// `Chunks` 16-byte vectors (`Lanes * i + lane`) and add their squares in
+// sequence, then a BlockBroadcastReduce over those `Lanes` threads; `sumsq`
+// reproduces exactly that order, so the normalizer is bit-identical to
+// `fast::rms_norm`'s whatever the thread layout. Two layouts, by `PerThread`:
+//
+// - `PerThread == 1`: `Lanes * Chunks` threads, thread `v` owns vector `v`,
+//   and `sumsq` stages the row in shared memory so the `Lanes` reducing
+//   threads read MLX's vectors. Every vector has its own thread for the loads,
+//   which is what a single decode row needs (128 threads of six vectors
+//   measured 7% slower decode on Gemma 4 31B).
+// - `PerThread == Chunks`: `Lanes` threads, thread `lane` owns MLX's vectors
+//   `Lanes * i + lane` in registers and sums them with no staging and one
+//   fewer barrier, like `rms_norm_small` itself. The norm weights are read
+//   where they are used rather than up front, which keeps the registers to
+//   two rows of vectors. With hundreds of prefill rows the GPU is filled by
+//   rows rather than by threads per row: at 525 rows of 5376 bf16 on B200,
+//   add_norm takes 9.5 us against 15.6 for the one-vector layout (Gemma 4
+//   sm_100 report, Step 77).
+//
+// The row loop runs once per block: an earlier version capped the grid at
+// 1024 blocks and strided over rows computed from `h_shape`, and that form
+// alone cost 525-row launches 16.4 against 9.5 us.
+//
+// Thread `lid` owns vectors `lid + k * threads` for `k < PerThread`.
 constexpr const char* GEMMA_NORM_REDUCE = R"(
     const uint32_t lid = threadIdx.x;
     constexpr uint32_t dim = (uint32_t)Dim;
     constexpr uint32_t lanes = (uint32_t)Lanes;
     constexpr uint32_t chunks = (uint32_t)Chunks;
+    constexpr uint32_t pt = (uint32_t)PerThread;
+    constexpr uint32_t threads = lanes * chunks / pt;
     constexpr int NR = 16 / (int)sizeof(T);
     constexpr uint32_t nvec = dim / (uint32_t)NR;
+    static_assert(pt == 1u || pt == chunks, "PerThread is 1 or Chunks");
     __shared__ float red[32];
-    __shared__ AlignedVector<T, NR> xs[lanes * chunks];
+    __shared__ AlignedVector<T, NR> xs[pt == 1u ? lanes * chunks : 1u];
     auto cta = cooperative_groups::this_thread_block();
     auto warp = cooperative_groups::tiled_partition<32>(cta);
-    auto sumsq = [&](const AlignedVector<T, NR>& x) -> float {
-        xs[lid] = x;
-        cta.sync();
+    auto sumsq = [&](const AlignedVector<T, NR>* x) -> float {
         float acc = 0.0f;
-        if (lid < lanes) {
+        if constexpr (pt == 1u) {
+            xs[lid] = x[0];
+            cta.sync();
+            if (lid < lanes) {
+                #pragma unroll
+                for (uint32_t i = 0; i < chunks; i++) {
+                    const uint32_t v = lanes * i + lid;
+                    if (v < nvec) {
+                        #pragma unroll
+                        for (int j = 0; j < NR; j++) {
+                            const float t = (float)xs[v][j];
+                            acc += t * t;
+                        }
+                    }
+                }
+            }
+        } else {
             #pragma unroll
             for (uint32_t i = 0; i < chunks; i++) {
-                const uint32_t v = lanes * i + lid;
-                if (v < nvec) {
+                if (lanes * i + lid < nvec) {
                     #pragma unroll
                     for (int j = 0; j < NR; j++) {
-                        const float t = (float)xs[v][j];
+                        const float t = (float)x[i][j];
                         acc += t * t;
                     }
                 }
@@ -109,13 +143,24 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
         cta.sync();
         return r;
     };
-    // Rows from the shape, eps from the template: scalar arrays built per
-    // call live in the CUDA scalar pool (managed memory), and on a discrete
-    // GPU each read of one was a PCIe round trip in the decode chain.
-    uint64_t rows = 1;
-    for (int i = 0; i < h_ndim - 1; ++i) {
-        rows *= (uint64_t)h_shape[i];
-    }
+    auto load_row = [&](const T* p, AlignedVector<T, NR>* x) {
+        #pragma unroll
+        for (uint32_t k = 0; k < pt; k++) {
+            x[k] = load_vector<NR>(p, lid + k * threads, dim, T(0));
+        }
+    };
+    auto store_row = [&](T* p, const AlignedVector<T, NR>* x) {
+        #pragma unroll
+        for (uint32_t k = 0; k < pt; k++) {
+            if (lid + k * threads < nvec) {
+                store_vector<NR>(p, lid + k * threads, x[k], dim);
+            }
+        }
+    };
+    // One block per row; eps comes from the template, because scalar arrays
+    // built per call live in the CUDA scalar pool (managed memory), and on a
+    // discrete GPU each read of one was a PCIe round trip in the decode chain.
+    const uint64_t rows = gridDim.x;
 )";
 
 constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
@@ -123,31 +168,37 @@ constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
     const float e2 = __int_as_float(Eps2Bits);
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        const AlignedVector<T, NR> hv = load_vector<NR>(h + base, lid, dim, T(0));
-        const AlignedVector<T, NR> rv = load_vector<NR>(residual + base, lid, dim, T(0));
-        const AlignedVector<T, NR> g1 = load_vector<NR>(w1, lid, dim, T(0));
-        const AlignedVector<T, NR> g2 = load_vector<NR>(w2, lid, dim, T(0));
+        AlignedVector<T, NR> hv[pt], rv[pt];
+        load_row(h + base, hv);
+        load_row(residual + base, rv);
+        AlignedVector<T, NR> g1p, g2p;
+        if constexpr (pt == 1u) {
+            g1p = load_vector<NR>(w1, lid, dim, T(0));
+            g2p = load_vector<NR>(w2, lid, dim, T(0));
+        }
         const float n1 = rsqrtf(sumsq(hv) / (float)dim + e1);
-        AlignedVector<T, NR> av;
         #pragma unroll
-        for (int j = 0; j < NR; j++) {
-            const T y = (T)((float)hv[j] * n1);
-            const T nn = (T)((float)g1[j] * (float)y);
-            av[j] = (T)((float)rv[j] + (float)nn);
+        for (uint32_t k = 0; k < pt; k++) {
+            const AlignedVector<T, NR> g1 = pt == 1u ? g1p : load_vector<NR>(w1, lid + k * threads, dim, T(0));
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const T y = (T)((float)hv[k][j] * n1);
+                const T nn = (T)((float)g1[j] * (float)y);
+                hv[k][j] = (T)((float)rv[k][j] + (float)nn);
+            }
         }
-        if (lid < nvec) {
-            store_vector<NR>(new_residual + base, lid, av, dim);
-        }
-        const float n2 = rsqrtf(sumsq(av) / (float)dim + e2);
-        AlignedVector<T, NR> o;
+        store_row(new_residual + base, hv);
+        const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
         #pragma unroll
-        for (int j = 0; j < NR; j++) {
-            const T y = (T)((float)av[j] * n2);
-            o[j] = (T)((float)g2[j] * (float)y);
+        for (uint32_t k = 0; k < pt; k++) {
+            const AlignedVector<T, NR> g2 = pt == 1u ? g2p : load_vector<NR>(w2, lid + k * threads, dim, T(0));
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const T y = (T)((float)hv[k][j] * n2);
+                rv[k][j] = (T)((float)g2[j] * (float)y);
+            }
         }
-        if (lid < nvec) {
-            store_vector<NR>(normed + base, lid, o, dim);
-        }
+        store_row(normed + base, rv);
     }
 )";
 
@@ -156,21 +207,26 @@ constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
     const float sc = (float)scale[0];
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        const AlignedVector<T, NR> hv = load_vector<NR>(h + base, lid, dim, T(0));
-        const AlignedVector<T, NR> rv = load_vector<NR>(residual + base, lid, dim, T(0));
-        const AlignedVector<T, NR> g = load_vector<NR>(w, lid, dim, T(0));
+        AlignedVector<T, NR> hv[pt], rv[pt];
+        load_row(h + base, hv);
+        load_row(residual + base, rv);
+        AlignedVector<T, NR> gp;
+        if constexpr (pt == 1u) {
+            gp = load_vector<NR>(w, lid, dim, T(0));
+        }
         const float n = rsqrtf(sumsq(hv) / (float)dim + e);
-        AlignedVector<T, NR> o;
         #pragma unroll
-        for (int j = 0; j < NR; j++) {
-            const T y = (T)((float)hv[j] * n);
-            const T nn = (T)((float)g[j] * (float)y);
-            const T a = (T)((float)rv[j] + (float)nn);
-            o[j] = (T)((float)a * sc);
+        for (uint32_t k = 0; k < pt; k++) {
+            const AlignedVector<T, NR> g = pt == 1u ? gp : load_vector<NR>(w, lid + k * threads, dim, T(0));
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const T y = (T)((float)hv[k][j] * n);
+                const T nn = (T)((float)g[j] * (float)y);
+                const T a = (T)((float)rv[k][j] + (float)nn);
+                hv[k][j] = (T)((float)a * sc);
+            }
         }
-        if (lid < nvec) {
-            store_vector<NR>(out + base, lid, o, dim);
-        }
+        store_row(out + base, hv);
     }
 )";
 
@@ -183,32 +239,38 @@ constexpr const char* GEMMA_NORM_ADD_SCALE_NORM_BODY = R"(
     const float sc = (float)scale[0];
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        const AlignedVector<T, NR> hv = load_vector<NR>(h + base, lid, dim, T(0));
-        const AlignedVector<T, NR> rv = load_vector<NR>(residual + base, lid, dim, T(0));
-        const AlignedVector<T, NR> g = load_vector<NR>(w, lid, dim, T(0));
-        const AlignedVector<T, NR> g2 = load_vector<NR>(w2, lid, dim, T(0));
+        AlignedVector<T, NR> hv[pt], rv[pt];
+        load_row(h + base, hv);
+        load_row(residual + base, rv);
+        AlignedVector<T, NR> gp, g2p;
+        if constexpr (pt == 1u) {
+            gp = load_vector<NR>(w, lid, dim, T(0));
+            g2p = load_vector<NR>(w2, lid, dim, T(0));
+        }
         const float n = rsqrtf(sumsq(hv) / (float)dim + e);
-        AlignedVector<T, NR> o;
         #pragma unroll
-        for (int j = 0; j < NR; j++) {
-            const T y = (T)((float)hv[j] * n);
-            const T nn = (T)((float)g[j] * (float)y);
-            const T a = (T)((float)rv[j] + (float)nn);
-            o[j] = (T)((float)a * sc);
+        for (uint32_t k = 0; k < pt; k++) {
+            const AlignedVector<T, NR> g = pt == 1u ? gp : load_vector<NR>(w, lid + k * threads, dim, T(0));
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const T y = (T)((float)hv[k][j] * n);
+                const T nn = (T)((float)g[j] * (float)y);
+                const T a = (T)((float)rv[k][j] + (float)nn);
+                hv[k][j] = (T)((float)a * sc);
+            }
         }
-        if (lid < nvec) {
-            store_vector<NR>(out + base, lid, o, dim);
-        }
-        const float n2 = rsqrtf(sumsq(o) / (float)dim + e2);
-        AlignedVector<T, NR> q;
+        store_row(out + base, hv);
+        const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
         #pragma unroll
-        for (int j = 0; j < NR; j++) {
-            const T y = (T)((float)o[j] * n2);
-            q[j] = (T)((float)g2[j] * (float)y);
+        for (uint32_t k = 0; k < pt; k++) {
+            const AlignedVector<T, NR> g2 = pt == 1u ? g2p : load_vector<NR>(w2, lid + k * threads, dim, T(0));
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const T y = (T)((float)hv[k][j] * n2);
+                rv[k][j] = (T)((float)g2[j] * (float)y);
+            }
         }
-        if (lid < nvec) {
-            store_vector<NR>(normed + base, lid, q, dim);
-        }
+        store_row(normed + base, rv);
     }
 )";
 
@@ -216,8 +278,6 @@ constexpr const char* GEMMA_NORM_HEADER = R"(
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 )";
-
-constexpr std::int64_t GEMMA_NORM_MAX_BLOCKS = 1024;
 
 int float_bits(float f) {
     int i;
@@ -289,6 +349,18 @@ std::pair<int, int> launch_shape(int dim, int n_reads) {
     return {128, (nvec + 127) / 128};
 }
 
+// Vectors per thread for `rows` rows: one (a thread per vector) for decode-
+// sized batches, `chunks` (a thread per MLX lane) once there are enough rows
+// to fill the GPU with blocks. `MLXCEL_GEMMA_NORM_LANE_ROWS` overrides the
+// threshold (0 keeps one vector per thread at every size).
+int per_thread_vectors(std::int64_t rows, int chunks) {
+    static const std::int64_t threshold = [] {
+        const char* v = std::getenv("MLXCEL_GEMMA_NORM_LANE_ROWS");
+        return v != nullptr ? std::atoll(v) : std::int64_t{64};
+    }();
+    return threshold > 0 && rows >= threshold ? chunks : 1;
+}
+
 bool eligible(
     const mlx::core::array& h,
     const mlx::core::array& residual,
@@ -344,8 +416,9 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int threads = lanes * chunks;
-    const std::int64_t blocks = std::min(rows, GEMMA_NORM_MAX_BLOCKS);
+    const int per_thread = per_thread_vectors(rows, chunks);
+    const int threads = lanes * chunks / per_thread;
+    const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {
         // Every input whose dtype can vary names it (`make
         // verify-kernel-dtype-keys`): h, residual, w1 and w2 share `T`.
@@ -353,6 +426,7 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
         {"Dim", dim},
         {"Lanes", lanes},
         {"Chunks", chunks},
+        {"PerThread", per_thread},
         {"Eps1Bits", float_bits(eps1)},
         {"Eps2Bits", float_bits(eps2)},
     };
@@ -384,14 +458,16 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int threads = lanes * chunks;
-    const std::int64_t blocks = std::min(rows, GEMMA_NORM_MAX_BLOCKS);
+    const int per_thread = per_thread_vectors(rows, chunks);
+    const int threads = lanes * chunks / per_thread;
+    const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {
         // h, residual, w and scale share `T` (checked by `eligible`).
         {"T", h.dtype()},
         {"Dim", dim},
         {"Lanes", lanes},
         {"Chunks", chunks},
+        {"PerThread", per_thread},
         {"EpsBits", float_bits(eps)},
     };
     return add_scale_kernel()(
@@ -425,14 +501,16 @@ std::vector<mlx::core::array> gemma_norm_add_scale_norm(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int threads = lanes * chunks;
-    const std::int64_t blocks = std::min(rows, GEMMA_NORM_MAX_BLOCKS);
+    const int per_thread = per_thread_vectors(rows, chunks);
+    const int threads = lanes * chunks / per_thread;
+    const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {
         // h, residual, w, scale and w2 share `T` (checked by `eligible`).
         {"T", h.dtype()},
         {"Dim", dim},
         {"Lanes", lanes},
         {"Chunks", chunks},
+        {"PerThread", per_thread},
         {"EpsBits", float_bits(eps)},
         {"Eps2Bits", float_bits(eps2)},
     };

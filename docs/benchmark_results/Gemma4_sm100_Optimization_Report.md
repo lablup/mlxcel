@@ -1421,7 +1421,7 @@ SGLang puts no row cap on a prefill batch (`prefill_max_requests` defaults to un
 
 ## Step 75: prefill sandwich norms with one thread per lane (negative result)
 
-The fused sandwich norms take about 19 us at 525 rows in serving (medians: add_scale_norm 19.8 us, add_norm 18.7 us), about 1.1 TB/s for the four 5.6 MB rows they move. They run one 768-thread block per row, a thread per 16-byte vector, and stage the row in shared memory so 128 threads can sum it in MLX's lane order. A second layout for 64 rows and above gave each of 128 threads its six vectors in registers, summed in the same order, without the staging or its barrier. It is bit-identical (the parity tests, now extended to 64, 525 and 2100 rows and to 1024, 2560 and 8192 widths, pass; reversing the lane order fails them at every multi-row size), and the batched and 1024-token prefill logit traces stay byte-identical. It is slower: add_scale_norm 23.6 us and add_norm 23.0 us at 525 rows, c=8 throughput 795.1 and 789.8 tok/s against 797.0 and 805.8 (512x2: 28.71 and 27.33 against 28.55 and 27.91 req/s). Parked as `gemma-norm-lane-per-thread.patch`; the extended tests stay.
+The fused sandwich norms take about 19 us at 525 rows in serving (medians: add_scale_norm 19.8 us, add_norm 18.7 us), about 1.1 TB/s for the four 5.6 MB rows they move. They run one 768-thread block per row, a thread per 16-byte vector, and stage the row in shared memory so 128 threads can sum it in MLX's lane order. A second layout for 64 rows and above gave each of 128 threads its six vectors in registers, summed in the same order, without the staging or its barrier. It is bit-identical (the parity tests, now extended to 64, 525 and 2100 rows and to 1024, 2560 and 8192 widths, pass; reversing the lane order fails them at every multi-row size), and the batched and 1024-token prefill logit traces stay byte-identical. It is slower: add_scale_norm 23.6 us and add_norm 23.0 us at 525 rows, c=8 throughput 795.1 and 789.8 tok/s against 797.0 and 805.8 (512x2: 28.71 and 27.33 against 28.55 and 27.91 req/s). Parked as `gemma-norm-lane-per-thread.patch`; the extended tests stay. Step 77 found the two costs behind the loss and adopted the layout.
 
 ## Step 76: prefill copies (cuDNN bucketing pads and 16-byte strided copies)
 
@@ -1432,6 +1432,17 @@ Turning the bucketing off (`MLXCEL_SDPA_PREFILL_BUCKET=0`) removes the pads: 512
 The kept change is in the shared copy (overlay `copy/copy_general.cu`, every model on CUDA): a same-dtype strided copy whose output's last axis is contiguous and a whole number of 16-byte vectors, and whose input's last axis is contiguous or broadcast, moves one 16-byte vector per thread. In the serving profile the q pads went from 5.8 to 3.2 us and the zero tails from 6.3 to 4.3 us, and all copy kernels together from 173.1 to 142.8 ms over the run, about 0.8 ms a prompt. `half_precision_strided_copies_match_the_f32_copy` compares bf16 and f16 transposes, slices (one starting off a vector boundary), pads and broadcast fills against the f32 copy bit for bit, including widths that are not a whole number of vectors; launching a four-element kernel in place of the wide one fails it (pad), and doing that for broadcast inputs only fails the fill case. Both logit traces (batched and 1024-token prefill) stay byte-identical. Serving, two interleaved runs: 512x128 c=8 805.3 and 803.8 tok/s against 796.8 and 799.1 (TTFT 148.6 and 149.2 ms against 156.8 and 152.5); 512x2 28.07 and 28.91 req/s against 28.55 and 29.28 (within noise).
 
 The pads remain, as copies. Removing them needs the producers (the head norm and RoPE kernels) to write into bucket-padded buffers that SDPA can take without a copy.
+
+## Step 77: prefill sandwich norms, lane layout with lazy weights and one block per row
+
+Step 75's one-thread-per-lane layout lost because of two costs that had nothing to do with the layout. First, each thread loaded both norm weight vectors for all six of its chunks up front, so a thread held four rows of vectors in registers. Second, the kernel read the row count from `h_shape` and strided over rows with the grid capped at 1024 blocks. A standalone probe (bf16, 5376 wide, B200) separates the costs. With the grid set to exactly one block per row, and the row count taken from `gridDim.x`, add_norm at 525 rows went from 16.4 to 9.5 us in the lane layout, while the 768-thread layout stayed at 15.6 us. The weights are now loaded where they are used, so a thread holds two rows of vectors, and the second pass writes over the input registers. At 4096 rows the lane layout takes 84.7 us against 125.6. The change is in the shared kernel (`gemma_norm.cpp`, used by Gemma 4's `finish_layer` and by any model that calls `gemma_norm_add_norm`, `gemma_norm_add_scale` or `gemma_norm_add_scale_norm`). The lane layout applies from 64 rows (`MLXCEL_GEMMA_NORM_LANE_ROWS`, 0 keeps one vector per thread). Decode keeps the 768-thread layout and also gains from the exact grid: 4.9 against 5.3 us (add_norm) and 5.7 against 6.0 us (add_scale_norm) in the serving profile.
+
+The parity tests (64 to 2100 rows, 1024 to 8192 wide, bf16 and f16) pass bit-identically, and both logit traces (batched and 1024-token prefill) stay byte-identical. Reading the second norm's weight from chunk 0 for every chunk fails the tests at every multi-row size (about 20% of the outputs identical). In the 512x128 serving profile, the sandwich norms at 525 and 526 rows take 13.4 to 13.9 us against 18.7 to 19.8 us, and 72.0 against 100.3 ms over the run. Serving, two interleaved runs against the Step 76 binary:
+
+- 512x128 c=8: 803.1 and 809.2 tok/s against 803.2 and 803.3 (TPOT 8.80 and 8.75 against 8.82 and 8.80 ms).
+- 512x2 c=8: 29.98 and 29.71 req/s against 28.12 and 29.42 (TTFT 139.7 and 140.8 against 149.9 and 143.3 ms).
+
+The Step 75 parked patch is superseded and removed.
 
 ## Build times on this host
 
@@ -1517,7 +1528,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Cohort prefill on prefill-heavy load (Step 72) | opt-in: +10 to 15% req/s at 512x2, neutral at 512x128 |
 | Prefill head norm and RoPE kernel, fused QKV (Step 73) | negative: no serving change; warp-per-row parked |
 | SGLang prefill batch limits, 64 rows and 16384 tokens (Step 74) | negative: slower than 4 rows on 512x2 and 512x128 |
-| Prefill sandwich norms, one thread per lane (Step 75) | negative: slower at 525 rows; parked |
+| Prefill sandwich norms, one thread per lane (Step 75) | superseded by Step 77 |
 | 16-byte strided copies for prefill bucketing pads (Step 76) | done: copies 173 to 143 ms per profile; bucket-off and cuDNN dynamic shape measured, not kept |
+| Prefill sandwich norms, lane layout with lazy weights and exact grid (Step 77) | done: 525-row norms 18.7 to 13.4 us; 512x2 TTFT about 6 ms lower |
 | Bucket-padded producers so SDPA takes q, k, v without a pad copy | open |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

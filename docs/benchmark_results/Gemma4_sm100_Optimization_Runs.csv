@@ -631,3 +631,7 @@ s76-05,2026-12-09,76-wide-copy,serving,copy_gg four elements per thread 2 runs,t
 s76-06,2026-12-09,76-wide-copy,serving,copy_gg 16-byte vectors 2 runs,test-fast,on,512x128 c=8,throughput,804.6,tok/s,"805.3, 803.8; copies 142.8 ms per profile"
 s76-07,2026-12-09,76-wide-copy,serving,copy_gg four elements per thread 2 runs,test-fast,on,512x2 c=8,throughput,28.92,req/s,"28.55, 29.28"
 s76-08,2026-12-09,76-wide-copy,serving,copy_gg 16-byte vectors 2 runs,test-fast,on,512x2 c=8,throughput,28.49,req/s,"28.07, 28.91"
+s77-01,2026-12-10,77-norm-lane-lazy,serving,Step 76 binary 2 runs,test-fast,on,512x128 c=8,throughput,803.3,tok/s,"803.2, 803.3"
+s77-02,2026-12-10,77-norm-lane-lazy,serving,lane norms with lazy weights and exact grid 2 runs,test-fast,on,512x128 c=8,throughput,806.2,tok/s,"803.1, 809.2; 525-row norms 13.4 us against 18.7"
+s77-03,2026-12-10,77-norm-lane-lazy,serving,Step 76 binary 2 runs,test-fast,on,512x2 c=8,throughput,28.77,req/s,"28.12, 29.42"
+s77-04,2026-12-10,77-norm-lane-lazy,serving,lane norms with lazy weights and exact grid 2 runs,test-fast,on,512x2 c=8,throughput,29.85,req/s,"29.98, 29.71"
