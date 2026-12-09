@@ -635,3 +635,7 @@ s77-01,2026-12-10,77-norm-lane-lazy,serving,Step 76 binary 2 runs,test-fast,on,5
 s77-02,2026-12-10,77-norm-lane-lazy,serving,lane norms with lazy weights and exact grid 2 runs,test-fast,on,512x128 c=8,throughput,806.2,tok/s,"803.1, 809.2; 525-row norms 13.4 us against 18.7"
 s77-03,2026-12-10,77-norm-lane-lazy,serving,Step 76 binary 2 runs,test-fast,on,512x2 c=8,throughput,28.77,req/s,"28.12, 29.42"
 s77-04,2026-12-10,77-norm-lane-lazy,serving,lane norms with lazy weights and exact grid 2 runs,test-fast,on,512x2 c=8,throughput,29.85,req/s,"29.98, 29.71"
+s78-01,2026-12-10,78-sdpa-q-view,serving,Step 77 binary 2 runs,test-fast,on,512x128 c=8,throughput,803.2,tok/s,"800.8, 805.5"
+s78-02,2026-12-10,78-sdpa-q-view,serving,in-place padded q and output view 2 runs,test-fast,on,512x128 c=8,throughput,813.5,tok/s,"815.9, 811.1; copies 146.6 to 92.2 ms per profile"
+s78-03,2026-12-10,78-sdpa-q-view,serving,Step 77 binary 2 runs,test-fast,on,512x2 c=8,throughput,29.35,req/s,"28.54, 30.15"
+s78-04,2026-12-10,78-sdpa-q-view,serving,in-place padded q and output view 2 runs,test-fast,on,512x2 c=8,throughput,30.21,req/s,"30.52, 29.90"

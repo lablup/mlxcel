@@ -51,6 +51,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+namespace mlx::core {
+// Defined in the CUDA SDPA overlay (`scaled_dot_product_attention.cpp`).
+int64_t mlxcel_sdpa_prefill_rows(int64_t len);
+} // namespace mlx::core
+#endif
+
 namespace mlxcel::turbo {
 
 namespace {
@@ -66,11 +73,17 @@ constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
 // all three waited for every projection and made the step slower.
 constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
     // Block (row, token, head); token `t` sits at position offsets[row] + t.
-    const uint32_t tokens = (uint32_t)q_shape[1];
+    // The output may have more token rows than the input (`out_tokens`, the
+    // grid's), padded for the attention call; their blocks write nothing.
+    const uint32_t out_tokens = gridDim.x / ((uint32_t)q_shape[0] * (uint32_t)Heads);
     const uint32_t bt = blockIdx.x / (uint32_t)Heads;
     const uint32_t h = blockIdx.x % (uint32_t)Heads;
-    const uint32_t row = bt / tokens;
-    const uint32_t t = bt % tokens;
+    const uint32_t row = bt / out_tokens;
+    const uint32_t t = bt % out_tokens;
+    if (t >= (uint32_t)q_shape[1]) {
+        return;
+    }
+    const uint32_t tokens = out_tokens;
     const T* src = q + (int64_t)row * q_strides[0] + (int64_t)t * q_strides[1] +
         (int64_t)h * (uint32_t)Dim;
     const T* w = q_w;
@@ -335,12 +348,29 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"ScaleBits", float_bits(scale)},
         };
     };
+    // Prefill queries go into a buffer of as many rows as the attention call
+    // pads them to, and the leading `tokens` rows are returned: the cuDNN
+    // SDPA then reads the buffer in place instead of copying q into a padded
+    // one (Gemma 4 sm_100 report, Step 78). `MLXCEL_HEAD_NORM_ROPE_PAD_Q=0`
+    // writes exactly `tokens` rows.
+    static const bool pad_q = [] {
+        const char* e = std::getenv("MLXCEL_HEAD_NORM_ROPE_PAD_Q");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    const int q_rows = pad_q && tokens > 1
+        ? static_cast<int>(mlx::core::mlxcel_sdpa_prefill_rows(tokens))
+        : tokens;
+#else
+    const int q_rows = tokens;
+    (void)pad_q;
+#endif
     auto& ks = kernels();
     auto q_out = (*ks.q)(
         {q, q_w, offsets, freqs},
-        {{batch, n_heads, tokens, head_dim}},
+        {{batch, n_heads, q_rows, head_dim}},
         {t},
-        std::make_tuple(threads * batch * tokens * n_heads, 1, 1),
+        std::make_tuple(threads * batch * q_rows * n_heads, 1, 1),
         std::make_tuple(threads, 1, 1),
         args(n_heads),
         std::nullopt,
@@ -356,7 +386,10 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         std::nullopt,
         false,
         {});
-    return {q_out[0], kv_out[0], kv_out[1]};
+    auto q_ret = q_rows == tokens
+        ? q_out[0]
+        : mlx::core::slice(q_out[0], {0, 0, 0, 0}, {batch, n_heads, tokens, head_dim});
+    return {q_ret, kv_out[0], kv_out[1]};
 }
 
 } // namespace mlxcel::turbo

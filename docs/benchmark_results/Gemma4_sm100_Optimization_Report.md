@@ -1444,6 +1444,22 @@ The parity tests (64 to 2100 rows, 1024 to 8192 wide, bf16 and f16) pass bit-ide
 
 The Step 75 parked patch is superseded and removed.
 
+## Step 78: prefill SDPA without the q pad and the output copy-back
+
+The cuDNN prefill bucketing of Step 59 copied q, k and v into buffers padded to the next multiple of 128 rows, and then copied the first rows of the padded output back out. Two of those copies need no new contract, and both are now gone in the shared CUDA SDPA overlay (`scaled_dot_product_attention.cpp`, every model that reaches cuDNN prefill bucketing):
+
+- The output is returned as a view of the padded buffer's leading rows, with its strides, instead of a copy. The consumers already take strided inputs; the usual one, the transpose to `[B, L, H, D]` before the output projection, copies anyway.
+- q is read in place when it is a leading slice, at offset 0, of a buffer of exactly the bucket's rows. Its padding rows need no contents, because attention is row-wise in q and those rows reach only output rows the call never returns. The overlay exports `mlxcel_sdpa_prefill_rows(len)`, the one place that knows the bucket. The shared head norm and RoPE kernel (`head_norm_rope.cpp`, CUDA builds) allocates its prefill q output with that many rows and returns the leading `len` rows. Its padding blocks write nothing. `MLXCEL_HEAD_NORM_ROPE_PAD_Q=0` writes exact rows.
+
+k and v are still copied. Every query reads their padding rows, and a NaN there turns into one through the zero softmax weight (0 times NaN). The overlay cannot prove that a buffer's tail is zero, nor that it is free to zero: a rotating cache's tail holds live keys. Dropping those copies needs an explicit producer contract, which is still open.
+
+The 1024-token prefill trace does not reach the padding (1024 is a whole bucket), so the check uses 1000-token chunks (1001 rows with BOS, bucket 1024). That trace is byte-identical with the q pad on and off, and also byte-identical to bucketing off. A profile of it shows the q pad copy (`copy_gg_nd`, 1001 blocks, 7.5 us per layer) only with the pad off. Writing the padded q with the unpadded row stride, so rows land at the wrong offsets, changes the trace. The bucketing, head norm and causal attention tests pass (62).
+
+The serving profile (512x128 c=8) has copy kernels down from 146.6 to 92.2 ms over the run, and 6540 fewer copy launches. Serving, two interleaved runs against the Step 77 binary:
+
+- 512x128 c=8: 815.9 and 811.1 tok/s against 800.8 and 805.5 (TPOT 8.70 and 8.72 against 8.82 and 8.76 ms; TTFT 143.2 and 147.8 against 152.6 and 151.5 ms).
+- 512x2 c=8: 30.52 and 29.90 req/s against 28.54 and 30.15.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1531,5 +1547,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill sandwich norms, one thread per lane (Step 75) | superseded by Step 77 |
 | 16-byte strided copies for prefill bucketing pads (Step 76) | done: copies 173 to 143 ms per profile; bucket-off and cuDNN dynamic shape measured, not kept |
 | Prefill sandwich norms, lane layout with lazy weights and exact grid (Step 77) | done: 525-row norms 18.7 to 13.4 us; 512x2 TTFT about 6 ms lower |
-| Bucket-padded producers so SDPA takes q, k, v without a pad copy | open |
+| SDPA prefill output view and in-place padded q (Step 78) | done: copies 146.6 to 92.2 ms per profile; 512x128 813.5 against 803.2 tok/s |
+| Bucket-padded k and v with a zero-tail producer contract | open |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

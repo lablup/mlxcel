@@ -359,6 +359,22 @@ inline int64_t sdpa_prefill_bucket_len(
   return (static_cast<int64_t>(len) + step - 1) / step * step;
 }
 
+} // namespace
+
+// The rows a prefill attention call over |len| tokens is padded to (|len|
+// itself when bucketing is off or does not apply). A producer of q that
+// allocates this many rows and returns the leading |len| saves the call its
+// copy of q. Declared where it is used, in `head_norm_rope.cpp`.
+int64_t mlxcel_sdpa_prefill_rows(int64_t len) {
+  int step = sdpa_prefill_bucket();
+  if (step <= 0 || len <= 1) {
+    return len;
+  }
+  return (len + step - 1) / step * step;
+}
+
+namespace {
+
 // How a call reaches its bucketed key width.
 struct SdpaBucketPlan {
   bool apply = false;
@@ -1068,7 +1084,20 @@ static void sdpa_cudnn_impl(
     encoder.add_temporary(*seq_len_kv);
     if (prefill_bucket != prefill_len) {
       int to = static_cast<int>(prefill_bucket);
-      q = pad_kv_to_bucket(encoder, q, to, s);
+      // A producer that wrote q into a buffer of exactly |to| rows (see
+      // `mlxcel_sdpa_prefill_rows`) hands over a leading slice of it, and the
+      // graph reads the whole buffer in place. q's padding rows need no
+      // contents: attention is row-wise in q, so they reach only output rows
+      // past |prefill_len|, which the call never returns. k and v are always
+      // copied, because their padding rows are read by every query (a NaN
+      // there turns into one through the zero softmax weight), and nothing
+      // here can prove a buffer tail is zero, nor that it is free to zero.
+      if (kv_cache_slice_extent(q) == prefill_bucket) {
+        q = unslice_kv(q);
+        encoder.add_temporary(q);
+      } else {
+        q = pad_kv_to_bucket(encoder, q, to, s);
+      }
       k = pad_kv_to_bucket(encoder, k, to, s);
       v = pad_kv_to_bucket(encoder, v, to, s);
       Shape o_shape = o_out.shape();
@@ -1208,19 +1237,17 @@ static void sdpa_cudnn_impl(
   CHECK_CUDNN_ERROR(graph.encode_graph(encoder, std::move(variant_pack)));
 
   if (o.data_shared_ptr() != o_out.data_shared_ptr()) {
-    // The first |prefill_len| rows of the padded output are the call's.
-    encoder.set_input_array(o);
-    encoder.set_output_array(o_out);
-    copy_gpu_inplace(
-        o,
-        o_out,
-        o_out.shape(),
-        o.strides(),
-        o_out.strides(),
-        /* i_offset */ 0,
-        /* o_offset */ 0,
-        CopyType::GeneralGeneral,
-        s);
+    // The first |prefill_len| rows of the padded output are the call's. The
+    // output becomes a view of them, with the padded buffer's strides, rather
+    // than a copy (Gemma 4 sm_100 report, Step 78): its consumers already
+    // take strided inputs, and the usual one, the transpose to [B, L, H, D]
+    // before the output projection, copies anyway. A call with one row per
+    // head group (B * H == 1) is still dense.
+    // col_contiguous is left false, which is only ever conservative.
+    bool dense = o_out.shape(0) * o_out.shape(1) == 1;
+    array::Flags flags{dense, dense, false};
+    o_out.copy_shared_buffer(
+        o, o.strides(), flags, dense ? o_out.size() : o.data_size());
   }
 }
 
