@@ -1205,6 +1205,7 @@ mod config;
 mod decode_graphs;
 mod decode_tick;
 pub(crate) mod external_prefix;
+mod external_prefix_attach;
 mod external_prefix_publish;
 mod external_prefix_restore;
 mod graph_pipeline;

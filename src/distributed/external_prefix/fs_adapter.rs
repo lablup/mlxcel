@@ -108,70 +108,6 @@ pub struct FsAdapter {
     leases: HashMap<Generation, (SystemTime, Operation)>,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
-fn io_error(err: &io::Error) -> StoreError {
-    match err.kind() {
-        io::ErrorKind::NotFound => StoreError::Miss,
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => StoreError::Limit,
-        _ => StoreError::Io,
-    }
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-fn private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-fn sync_dir(path: &Path) -> io::Result<()> {
-    // Directory fsync is how a rename or link becomes durable on POSIX; other
-    // platforms either reject the open or need no equivalent.
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-fn age(meta: &fs::Metadata, now: SystemTime) -> Duration {
-    meta.modified()
-        .ok()
-        .and_then(|at| now.duration_since(at).ok())
-        .unwrap_or_default()
-}
-
-/// One chunk directory as the collector sees it.
-struct ChunkDir {
-    path: PathBuf,
-    bytes: u64,
-    /// Manifest modification time (refreshed by every lookup hit), `None`
-    /// for an unpublished generation.
-    published: Option<SystemTime>,
-    dir_age: Duration,
-}
-
 impl FsAdapter {
     /// Open (creating if needed) the tier rooted at `dir` and collect what a
     /// previous process left behind.
@@ -198,19 +134,6 @@ impl FsAdapter {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Bytes currently held, temporary files included.
-    pub fn used_bytes(&self) -> io::Result<u64> {
-        let mut total: u64 = self
-            .chunk_dirs(SystemTime::now())?
-            .iter()
-            .map(|c| c.bytes)
-            .sum();
-        for entry in fs::read_dir(self.root.join("tmp"))? {
-            total += entry?.metadata().map(|m| m.len()).unwrap_or(0);
-        }
-        Ok(total)
     }
 
     /// Temporary files present (zero at rest).
@@ -253,136 +176,6 @@ impl FsAdapter {
         self.root
             .join("tmp")
             .join(format!("{}.{}.tmp", self.instance, self.next_temp))
-    }
-
-    fn chunk_dirs(&self, now: SystemTime) -> io::Result<Vec<ChunkDir>> {
-        let mut dirs = Vec::new();
-        for fan in fs::read_dir(self.root.join("chunks"))? {
-            let fan = fan?.path();
-            let Ok(entries) = fs::read_dir(&fan) else {
-                continue;
-            };
-            for entry in entries {
-                let path = entry?.path();
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                let (mut bytes, mut published) = (0, None);
-                if let Ok(files) = fs::read_dir(&path) {
-                    for file in files.flatten() {
-                        let Ok(file_meta) = file.metadata() else {
-                            continue;
-                        };
-                        bytes += file_meta.len();
-                        if file.file_name() == MANIFEST {
-                            published = Some(file_meta.modified().unwrap_or(now));
-                        }
-                    }
-                }
-                dirs.push(ChunkDir {
-                    path,
-                    bytes,
-                    published,
-                    dir_age: age(&meta, now),
-                });
-            }
-        }
-        Ok(dirs)
-    }
-
-    /// Remove stale temporary files, abandoned generations and expired
-    /// chunks. Caller holds the lock.
-    fn collect(&mut self, now: SystemTime) -> io::Result<Recovery> {
-        let mut recovery = Recovery::default();
-        for entry in fs::read_dir(self.root.join("tmp"))? {
-            let entry = entry?;
-            let own = entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("{}.", self.instance));
-            let stale = entry
-                .metadata()
-                .map(|m| age(&m, now) >= self.limits.lease)
-                .unwrap_or(true);
-            if !own && stale && fs::remove_file(entry.path()).is_ok() {
-                recovery.temp_files += 1;
-            }
-        }
-        for chunk in self.chunk_dirs(now)? {
-            let abandoned = chunk.published.is_none()
-                && chunk.dir_age >= self.limits.lease
-                && !self.writes_into(&chunk.path);
-            let expired = chunk
-                .published
-                .is_some_and(|at| now.duration_since(at).unwrap_or_default() >= self.limits.ttl);
-            if abandoned && fs::remove_dir_all(&chunk.path).is_ok() {
-                recovery.abandoned_chunks += 1;
-            } else if expired && Self::remove_chunk(&chunk.path).is_ok() {
-                recovery.expired_chunks += 1;
-            }
-        }
-        Ok(recovery)
-    }
-
-    /// Whether one of this adapter's own open writers targets `dir`.
-    fn writes_into(&self, dir: &Path) -> bool {
-        self.leases.values().any(|(_, op)| match op {
-            Operation::Writer(w) => self.chunk_dir(&w.spec.key()) == dir,
-            Operation::Reader(_) => false,
-        })
-    }
-
-    /// Unpublish first, so a concurrent reader sees a miss, never a chunk
-    /// with some shards gone.
-    fn remove_chunk(dir: &Path) -> io::Result<()> {
-        match fs::remove_file(dir.join(MANIFEST)) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        fs::remove_dir_all(dir)
-    }
-
-    /// Make room for `need` more bytes: collect, then evict published chunks
-    /// least recently looked up first. Caller holds the lock.
-    fn make_room(&mut self, need: u64, keep: &Path) -> io::Result<bool> {
-        if need > self.limits.quota_bytes {
-            return Ok(false);
-        }
-        let now = SystemTime::now();
-        self.collect(now)?;
-        let mut used = self.used_bytes()?;
-        if used + need <= self.limits.quota_bytes {
-            return Ok(true);
-        }
-        let mut victims: Vec<_> = self
-            .chunk_dirs(now)?
-            .into_iter()
-            .filter(|c| c.path != keep && !self.writes_into(&c.path))
-            .filter_map(|c| c.published.map(|at| (at, c)))
-            .collect();
-        victims.sort_by_key(|(at, _)| *at);
-        for (_, victim) in victims {
-            if used + need <= self.limits.quota_bytes {
-                break;
-            }
-            if Self::remove_chunk(&victim.path).is_ok() {
-                used = used.saturating_sub(victim.bytes);
-            }
-        }
-        Ok(used + need <= self.limits.quota_bytes)
-    }
-
-    /// Remove files a committed chunk does not name (shards of a generation
-    /// that crashed before its manifest). Caller holds the lock.
-    fn remove_unreferenced(&self, dir: &Path, keep: &[std::ffi::OsString]) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if !keep.contains(&entry.file_name()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
     }
 
     fn expire_leases(&mut self) {
@@ -479,10 +272,14 @@ impl PrefixAdapter for FsAdapter {
             if age(&meta, now) >= self.limits.ttl {
                 break;
             }
-            let Ok(bytes) = Self::read_bounded(&path, MAX_MANIFEST_BYTES) else {
-                break;
-            };
-            let Ok(references) = verify_manifest(spec, &bytes) else {
+            // The path is derived from the key, so a manifest there that is
+            // oversized or does not verify against this spec is damaged, not
+            // foreign: unpublish it so a writer can repair the chunk.
+            let references = Self::read_bounded(&path, MAX_MANIFEST_BYTES)
+                .ok()
+                .and_then(|bytes| verify_manifest(spec, &bytes).ok());
+            let Some(references) = references else {
+                self.discard(spec);
                 break;
             };
             // Refresh recency so eviction takes cold chunks first. A root is
@@ -652,6 +449,14 @@ impl PrefixAdapter for FsAdapter {
         }
     }
 
+    fn discard(&mut self, spec: &ChunkSpec) {
+        let dir = self.chunk_dir(&spec.key());
+        if self.writes_into(&dir) {
+            return;
+        }
+        let _ = self.locked(|_| Self::remove_chunk(&dir));
+    }
+
     fn release(&mut self, handle: Generation) {
         let Some((_, Operation::Writer(entry))) = self.leases.remove(&handle) else {
             return;
@@ -677,6 +482,12 @@ impl PrefixAdapter for FsAdapter {
         }
     }
 }
+
+#[path = "fs_gc.rs"]
+mod gc;
+#[path = "fs_io.rs"]
+mod io_support;
+use io_support::{age, hex, io_error, private_dir, private_file, sync_dir};
 
 #[cfg(test)]
 #[path = "fs_adapter_tests.rs"]

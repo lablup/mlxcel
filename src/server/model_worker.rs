@@ -1119,6 +1119,20 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     .as_ref()
                     .and_then(|store| store.external_prefix_config())
                 {
+                    // The disaggregated role loops drive the scheduler without
+                    // its run loop, which is what polls restores.
+                    if !matches!(
+                        sched_config.serving_mode,
+                        crate::distributed::disaggregated::ServingMode::Hybrid
+                            | crate::distributed::disaggregated::ServingMode::Router
+                    ) {
+                        chat_unavailable.store(true, Ordering::Release);
+                        tracing::error!(
+                            "--external-prefix-dir is not supported on a prefill-only or \
+                             decode-only node (--node-role)"
+                        );
+                        return;
+                    }
                     let runtime = match external_prefix_runtime.clone() {
                         Some(runtime) => runtime,
                         None => match scheduler.open_external_prefix(

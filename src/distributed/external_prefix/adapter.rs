@@ -125,6 +125,11 @@ pub trait PrefixAdapter {
     fn cancel(&mut self, handle: Generation) {
         self.release(handle);
     }
+    /// Unpublish a chunk whose stored bytes failed verification, so the next
+    /// writer can repair it instead of converging on the damaged copy. A
+    /// store that cannot remove entries keeps the default; readers then miss
+    /// on that chunk until it expires.
+    fn discard(&mut self, _spec: &ChunkSpec) {}
 }
 
 struct Chunk {

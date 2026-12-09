@@ -310,8 +310,19 @@ fn corrupted_lengths_and_bytes_are_rejected() {
     let bytes = fs::read(&manifest).unwrap();
     fs::write(&manifest, &bytes[..bytes.len() - 3]).unwrap();
     assert_eq!(coverage(&mut store, &chain), 1);
+    // A damaged manifest is unpublished, so the chunk can be written again
+    // rather than conflicting with the damaged copy forever.
+    assert!(!store.chunk_dir(&second.key()).exists());
+    publish(&mut store, &second, 2);
+    assert_eq!(coverage(&mut store, &chain), 2);
     fs::write(&manifest, vec![0u8; MAX_MANIFEST_BYTES as usize + 1]).unwrap();
     assert_eq!(coverage(&mut store, &chain), 1);
+    publish(&mut store, &second, 2);
+    // A reader that hits damaged shard bytes discards the chunk the same way.
+    store.discard(&first);
+    assert_eq!(coverage(&mut store, &chain), 0);
+    publish(&mut store, &first, 1);
+    assert_eq!(coverage(&mut store, &chain), 2);
     // A writer cannot stage a malformed shard either.
     let third = fixture_spec(Some(&second));
     let (manifest, _) = objects(&third, 3);
