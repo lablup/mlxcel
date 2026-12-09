@@ -3289,6 +3289,7 @@ pub fn model_variant_label(model: &LoadedModel) -> &'static str {
         LoadedModel::Laguna(_) => "Laguna",
         LoadedModel::Inkling2VLM(_) => "Inkling2VLM",
         LoadedModel::Glm4MoeLite(_) => "Glm4MoeLite",
+        LoadedModel::Mellum(_) => "Mellum",
         LoadedModel::MuseGlimmerVLM(_) => "MuseGlimmerVLM",
         LoadedModel::Raon1Mini(_) => "Raon1Mini",
         _ => "other",

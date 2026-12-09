@@ -425,13 +425,19 @@ fn sliding_rollback_after_verify_matches_shorter_forward() {
         );
         let (spec_logits, _) = spec.mtp_verify_for_sequence(&next, None);
 
-        // The classic chain: prefill, then one decode step per kept token.
+        // The classic chain through the plain `LanguageModel::forward` path
+        // (no lookahead scope, no undo log): prefill, then one decode step
+        // per kept token.
         let chain = tiny_random_wrapper();
-        chain.mtp_prefill_for_sequence(&prompt, std::slice::from_ref(&whole), None);
+        let classic = |ids: &[i32]| {
+            let ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+            mlxcel_core::generate::LanguageModel::forward(&chain, &ids, &mut [], None)
+        };
+        classic(&prompt);
         for &token in &block[..keep] {
-            chain.mtp_verify_for_sequence(&[token], None);
+            classic(&[token]);
         }
-        let (chain_logits, _) = chain.mtp_verify_for_sequence(&next, None);
+        let chain_logits = classic(&next);
 
         let (a, b) = (logits_of(&spec_logits), logits_of(&chain_logits));
         let diff = a

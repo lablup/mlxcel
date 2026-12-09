@@ -445,7 +445,7 @@ fn run_baseline(target_dir: &Path, prompt: &str, max_tokens: usize) -> Result<(f
 /// variants and reports every other one as `other`, so the message also names
 /// the target directory to identify the checkpoint.
 const MTP_SUPPORTED_FAMILIES: &str = "Gemma 4 (Gemma4, Gemma4VLM, Gemma4Unified), \
-     Qwen 3.5 (Qwen35, Qwen35Moe, Qwen35VLM, Qwen35MoeVLM), Qwen3.8-Flash-Next (Qwen4ExpVLM) \
+     Qwen 3.5 (Qwen35, Qwen35Moe, Qwen35VLM, Qwen35MoeVLM), Qwen3.8-Flash-Next (Qwen4ExpVLM), \
      GLM-4.7-Flash (Glm4MoeLite) and Mellum (Mellum)";
 
 /// Whether [`run_mtp`] can build an `MtpTarget` adapter for this variant.
