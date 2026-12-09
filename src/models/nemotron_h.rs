@@ -1494,15 +1494,21 @@ enum NemotronHMixer {
     MoE(NemotronHMoE),
 }
 
-#[allow(dead_code)]
-struct NemotronHBlock {
+pub(crate) struct NemotronHBlock {
     norm: RMSNorm,
     block_type: BlockType,
     mixer: NemotronHMixer,
 }
 
 impl NemotronHBlock {
-    fn forward(
+    /// Used by: the `nemotron_h_mtp` drafter, to hand its KV cache to the
+    /// attention blocks only.
+    pub(crate) fn block_type(&self) -> BlockType {
+        self.block_type
+    }
+
+    /// Used by: the model's layer stack, and the `nemotron_h_mtp` drafter.
+    pub(crate) fn forward(
         &self,
         x: &MlxArray,
         attn_mask: Option<&MlxArray>,
@@ -1519,6 +1525,264 @@ impl NemotronHBlock {
         };
 
         mlxcel_core::add(x, &out)
+    }
+}
+
+impl NemotronHBlock {
+    /// Build the block stored under `prefix` (`{prefix}.norm.weight` and
+    /// `{prefix}.mixer.*`), draining the tensors it owns out of `weights`.
+    /// `i` only names the layer in error messages.
+    ///
+    /// Used by: `NemotronHModel::from_weights`, and the `nemotron_h_mtp`
+    /// drafter, whose attention and LatentMoE blocks are these blocks
+    /// (issue #3260).
+    pub(crate) fn from_weights(
+        config: &NemotronHConfig,
+        weights: &mut WeightMap,
+        prefix: &str,
+        i: usize,
+        block_type: BlockType,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Norm
+        let norm_weight = weights
+            .remove(&format!("{}.norm.weight", prefix))
+            .ok_or(format!("Missing norm weight for layer {}", i))?;
+        let norm = RMSNorm::new(norm_weight, config.layer_norm_epsilon);
+
+        // Mixer based on block type
+        let mixer = match block_type {
+            BlockType::Mamba => {
+                let mixer_prefix = format!("{}.mixer", prefix);
+                let intermediate_size = config.get_mamba_intermediate_size();
+                let conv_dim = config.get_conv_dim();
+                let mamba_group_size = intermediate_size / config.n_groups;
+
+                let conv_weight = weights
+                    .remove(&format!("{}.conv1d.weight", mixer_prefix))
+                    .ok_or(format!("Missing conv1d weight for layer {}", i))?;
+                let conv_bias = weights.remove(&format!("{}.conv1d.bias", mixer_prefix));
+
+                let in_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.in_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+                let out_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.out_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+
+                let dt_bias = weights
+                    .remove(&format!("{}.dt_bias", mixer_prefix))
+                    .ok_or(format!("Missing dt_bias for layer {}", i))?;
+                let a_log = weights
+                    .remove(&format!("{}.A_log", mixer_prefix))
+                    .ok_or(format!("Missing A_log for layer {}", i))?;
+                let d_param = weights
+                    .remove(&format!("{}.D", mixer_prefix))
+                    .ok_or(format!("Missing D for layer {}", i))?;
+
+                let norm_weight = weights
+                    .remove(&format!("{}.norm.weight", mixer_prefix))
+                    .ok_or(format!("Missing mixer norm weight for layer {}", i))?;
+
+                NemotronHMixer::Mamba(NemotronHMamba2Mixer {
+                    num_heads: config.mamba_num_heads,
+                    hidden_size: config.hidden_size,
+                    ssm_state_size: config.ssm_state_size,
+                    conv_kernel_size: config.conv_kernel,
+                    intermediate_size,
+                    n_groups: config.n_groups,
+                    head_dim: config.mamba_head_dim,
+                    time_step_limit: config.effective_time_step_limit(),
+                    chunk_size: config.chunk_size,
+                    conv_dim,
+                    conv_weight,
+                    conv_bias,
+                    in_proj,
+                    dt_bias,
+                    a_log,
+                    d_param,
+                    norm: MambaRMSNormGated {
+                        weight: norm_weight,
+                        eps: config.layer_norm_epsilon,
+                        group_size: mamba_group_size,
+                    },
+                    out_proj,
+                })
+            }
+            BlockType::Attention => {
+                let mixer_prefix = format!("{}.mixer", prefix);
+                let head_dim = config.get_head_dim();
+
+                let q_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.q_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+                let k_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.k_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+                let v_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.v_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+                let o_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.o_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+
+                NemotronHMixer::Attention(NemotronHAttention {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    n_heads: config.num_attention_heads,
+                    n_kv_heads: config.num_key_value_heads,
+                    head_dim,
+                    scale: (head_dim as f32).powf(-0.5),
+                })
+            }
+            BlockType::MLP => {
+                let mixer_prefix = format!("{}.mixer", prefix);
+                let up_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.up_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+                let down_proj = UnifiedLinear::from_weights(
+                    weights,
+                    &format!("{}.down_proj", mixer_prefix),
+                    group_size,
+                    bits,
+                )?;
+
+                NemotronHMixer::MLP(NemotronHMLP { up_proj, down_proj })
+            }
+            BlockType::MoE => {
+                let mixer_prefix = format!("{}.mixer", prefix);
+                let n_routed = config.n_routed_experts.unwrap_or(1);
+                let _moe_hidden = config
+                    .moe_intermediate_size
+                    .unwrap_or(config.intermediate_size);
+                let top_k = config.num_experts_per_tok.unwrap_or(1);
+
+                // Gate
+                let gate_weight = weights
+                    .remove(&format!("{}.gate.weight", mixer_prefix))
+                    .ok_or(format!("Missing gate weight for layer {}", i))?;
+                let e_score_bias = weights
+                    .remove(&format!("{}.gate.e_score_correction_bias", mixer_prefix))
+                    .unwrap_or_else(|| {
+                        mlxcel_core::zeros(&[n_routed as i32], mlxcel_core::dtype::FLOAT32)
+                    });
+
+                // Switch MLP (quantized in any mode, or regular). The mode
+                // follows from the planes as for the dense layers: affine
+                // carries `.biases`, nvfp4 / mxfp4 / mxfp8 carry uint8
+                // scales and none (issue #2665). The declared pair is
+                // bounded first, as before (issue #958); a bf16 expert
+                // plane carries no packing and stays loadable at any pair.
+                let switch_linear = |fc: &str| -> Result<SwitchLinear, String> {
+                    let fc_prefix = format!("{mixer_prefix}.switch_mlp.{fc}");
+                    if !weights.contains_key(&format!("{fc_prefix}.weight")) {
+                        return Err(format!("Missing switch_mlp.{fc}.weight for layer {i}"));
+                    }
+                    if weights.contains_key(&format!("{fc_prefix}.scales")) {
+                        validate_expert_quantization_params(&fc_prefix, group_size, bits)?;
+                        if !weights.contains_key(&format!("{fc_prefix}.biases"))
+                            && !weights
+                                .get(&format!("{fc_prefix}.scales"))
+                                .is_some_and(|s| {
+                                    mlxcel_core::array_dtype(s) == mlxcel_core::dtype::UINT8
+                                })
+                        {
+                            return Err(format!("Missing switch_mlp.{fc}.biases for layer {i}"));
+                        }
+                    }
+                    SwitchLinear::from_weights(weights, &fc_prefix, group_size, bits)
+                };
+                let fc1 = switch_linear("fc1")?;
+                let fc2 = switch_linear("fc2")?;
+                for fc in ["fc1", "fc2"] {
+                    for leaf in ["weight", "scales", "biases", INV_GLOBAL_SCALE_LEAF] {
+                        weights.remove(&format!("{mixer_prefix}.switch_mlp.{fc}.{leaf}"));
+                    }
+                }
+
+                // Shared experts (optional, quantized)
+                // An optional projection is absent only when its weight is.
+                // A constructor error on a present weight (a runtime LoRA
+                // term of the wrong width, a bad quantization layout) is the
+                // load's error, not a missing layer (#2445).
+                let optional_linear = |prefix: String| -> Result<Option<UnifiedLinear>, String> {
+                    if !weights.contains_key(&format!("{prefix}.weight")) {
+                        return Ok(None);
+                    }
+                    UnifiedLinear::from_weights(weights, &prefix, group_size, bits).map(Some)
+                };
+                let shared_experts = if config.n_shared_experts.is_some() {
+                    let up_proj =
+                        optional_linear(format!("{}.shared_experts.up_proj", mixer_prefix))?;
+                    let down_proj =
+                        optional_linear(format!("{}.shared_experts.down_proj", mixer_prefix))?;
+
+                    if let (Some(up), Some(down)) = (up_proj, down_proj) {
+                        Some(NemotronHMLP {
+                            up_proj: up,
+                            down_proj: down,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Latent projection layers (NemotronSuper)
+                let (fc1_latent_proj, fc2_latent_proj) = if config.moe_latent_size.is_some() {
+                    let fc1_lp = optional_linear(format!("{}.fc1_latent_proj", mixer_prefix))?;
+                    let fc2_lp = optional_linear(format!("{}.fc2_latent_proj", mixer_prefix))?;
+                    (fc1_lp, fc2_lp)
+                } else {
+                    (None, None)
+                };
+
+                NemotronHMixer::MoE(NemotronHMoE {
+                    gate: NemotronHMoEGate {
+                        weight: gate_weight,
+                        e_score_correction_bias: e_score_bias,
+                        top_k,
+                        routed_scaling_factor: config.routed_scaling_factor.unwrap_or(1.0),
+                        norm_topk_prob: config.norm_topk_prob.unwrap_or(false),
+                    },
+                    switch_mlp: SwitchMLP { fc1, fc2 },
+                    shared_experts,
+                    fc1_latent_proj,
+                    fc2_latent_proj,
+                })
+            }
+        };
+
+        Ok(NemotronHBlock {
+            norm,
+            block_type,
+            mixer,
+        })
     }
 }
 
@@ -1648,6 +1912,71 @@ impl Drop for LentNemotronCaches<'_> {
             }
         }
     }
+}
+
+/// Adopt the tensor scales an MLX-layout NVFP4 conversion keeps beside its
+/// packed planes (issue #3260).
+///
+/// mlx-vlm's "native NVFP4" export of Nemotron 3.5 Super VL stores every
+/// quantized plane as MLX `weight` (uint32 codes) and `scales` (uint8 E4M3
+/// block scales) plus the checkpoint's per-tensor `weight_scale_2`, a scalar
+/// on a dense linear and one value per expert on a stacked `switch_mlp`
+/// plane. Nothing reads that name: the dense loader looks for
+/// `{plane}.global_scale` and the expert loader for
+/// `{plane}.inv_global_scale`, both post-matmul multipliers with exactly
+/// `weight_scale_2`'s meaning (`y = (x @ W^T) * s2`), so left alone the scale
+/// is dropped and every such layer runs off by it. This moves each one under
+/// the name its loader reads.
+///
+/// A ModelOpt-layout plane (`weight_scale` beside `weight_scale_2`) is not
+/// touched: the NVFP4 repack owns those and removes both keys. A plane with
+/// no uint8 `scales` is left alone too.
+///
+/// Used by: [`NemotronHModel::sanitize_weights`], which the text model, the
+/// Omni wrapper and the `nemotron_h_mtp` drafter all load through.
+fn adopt_mlx_nvfp4_tensor_scales(weights: &mut WeightMap) -> Result<(), String> {
+    const SUFFIX: &str = ".weight_scale_2";
+    let planes: Vec<String> = weights
+        .keys()
+        .filter_map(|key| key.strip_suffix(SUFFIX))
+        .filter(|plane| {
+            !weights.contains_key(&format!("{plane}.weight_scale"))
+                && weights
+                    .get(&format!("{plane}.scales"))
+                    .is_some_and(|s| mlxcel_core::array_dtype(s) == mlxcel_core::dtype::UINT8)
+        })
+        .map(str::to_string)
+        .collect();
+    for plane in planes {
+        let Some(weight) = weights.get(&format!("{plane}.weight")) else {
+            continue;
+        };
+        let stacked = mlxcel_core::array_shape(weight).len() == 3;
+        let scale = weights
+            .remove(&format!("{plane}{SUFFIX}"))
+            .expect("key just enumerated");
+        let scale = mlxcel_core::astype(&scale, mlxcel_core::dtype::FLOAT32);
+        let (leaf, scale) = if stacked {
+            (INV_GLOBAL_SCALE_LEAF, mlxcel_core::reshape(&scale, &[-1]))
+        } else {
+            let count: i32 = mlxcel_core::array_shape(&scale).iter().product();
+            if count != 1 {
+                return Err(format!(
+                    "{plane}{SUFFIX}: a dense NVFP4 plane needs a single tensor scale, got {count} \
+                     elements"
+                ));
+            }
+            ("global_scale", scale)
+        };
+        let target = format!("{plane}.{leaf}");
+        if weights.contains_key(&target) {
+            return Err(format!(
+                "{plane}: the checkpoint stores both weight_scale_2 and {leaf} for one NVFP4 plane"
+            ));
+        }
+        weights.insert(target, scale);
+    }
+    Ok(())
 }
 
 // Full Model.
@@ -2505,6 +2834,7 @@ impl NemotronHModel {
     ) -> Result<WeightMap, String> {
         // Filter out multi-token prediction (mtp.*) weights (NemotronSuper)
         weights.retain(|k, _| !k.starts_with("mtp."));
+        adopt_mlx_nvfp4_tensor_scales(&mut weights)?;
 
         // Handle conv1d weight transpose
         let keys: Vec<String> = weights.keys().cloned().collect();
@@ -2581,249 +2911,15 @@ impl NemotronHModel {
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for (i, &block_type) in block_types.iter().enumerate() {
             let prefix = format!("backbone.layers.{}", i);
-
-            // Norm
-            let norm_weight = weights
-                .remove(&format!("{}.norm.weight", prefix))
-                .ok_or(format!("Missing norm weight for layer {}", i))?;
-            let norm = RMSNorm::new(norm_weight, config.layer_norm_epsilon);
-
-            // Mixer based on block type
-            let mixer = match block_type {
-                BlockType::Mamba => {
-                    let mixer_prefix = format!("{}.mixer", prefix);
-                    let intermediate_size = config.get_mamba_intermediate_size();
-                    let conv_dim = config.get_conv_dim();
-                    let mamba_group_size = intermediate_size / config.n_groups;
-
-                    let conv_weight = weights
-                        .remove(&format!("{}.conv1d.weight", mixer_prefix))
-                        .ok_or(format!("Missing conv1d weight for layer {}", i))?;
-                    let conv_bias = weights.remove(&format!("{}.conv1d.bias", mixer_prefix));
-
-                    let in_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.in_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-                    let out_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.out_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-
-                    let dt_bias = weights
-                        .remove(&format!("{}.dt_bias", mixer_prefix))
-                        .ok_or(format!("Missing dt_bias for layer {}", i))?;
-                    let a_log = weights
-                        .remove(&format!("{}.A_log", mixer_prefix))
-                        .ok_or(format!("Missing A_log for layer {}", i))?;
-                    let d_param = weights
-                        .remove(&format!("{}.D", mixer_prefix))
-                        .ok_or(format!("Missing D for layer {}", i))?;
-
-                    let norm_weight = weights
-                        .remove(&format!("{}.norm.weight", mixer_prefix))
-                        .ok_or(format!("Missing mixer norm weight for layer {}", i))?;
-
-                    NemotronHMixer::Mamba(NemotronHMamba2Mixer {
-                        num_heads: config.mamba_num_heads,
-                        hidden_size: config.hidden_size,
-                        ssm_state_size: config.ssm_state_size,
-                        conv_kernel_size: config.conv_kernel,
-                        intermediate_size,
-                        n_groups: config.n_groups,
-                        head_dim: config.mamba_head_dim,
-                        time_step_limit: config.effective_time_step_limit(),
-                        chunk_size: config.chunk_size,
-                        conv_dim,
-                        conv_weight,
-                        conv_bias,
-                        in_proj,
-                        dt_bias,
-                        a_log,
-                        d_param,
-                        norm: MambaRMSNormGated {
-                            weight: norm_weight,
-                            eps: config.layer_norm_epsilon,
-                            group_size: mamba_group_size,
-                        },
-                        out_proj,
-                    })
-                }
-                BlockType::Attention => {
-                    let mixer_prefix = format!("{}.mixer", prefix);
-                    let head_dim = config.get_head_dim();
-
-                    let q_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.q_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-                    let k_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.k_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-                    let v_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.v_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-                    let o_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.o_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-
-                    NemotronHMixer::Attention(NemotronHAttention {
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                        o_proj,
-                        n_heads: config.num_attention_heads,
-                        n_kv_heads: config.num_key_value_heads,
-                        head_dim,
-                        scale: (head_dim as f32).powf(-0.5),
-                    })
-                }
-                BlockType::MLP => {
-                    let mixer_prefix = format!("{}.mixer", prefix);
-                    let up_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.up_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-                    let down_proj = UnifiedLinear::from_weights(
-                        &weights,
-                        &format!("{}.down_proj", mixer_prefix),
-                        group_size,
-                        bits,
-                    )?;
-
-                    NemotronHMixer::MLP(NemotronHMLP { up_proj, down_proj })
-                }
-                BlockType::MoE => {
-                    let mixer_prefix = format!("{}.mixer", prefix);
-                    let n_routed = config.n_routed_experts.unwrap_or(1);
-                    let _moe_hidden = config
-                        .moe_intermediate_size
-                        .unwrap_or(config.intermediate_size);
-                    let top_k = config.num_experts_per_tok.unwrap_or(1);
-
-                    // Gate
-                    let gate_weight = weights
-                        .remove(&format!("{}.gate.weight", mixer_prefix))
-                        .ok_or(format!("Missing gate weight for layer {}", i))?;
-                    let e_score_bias = weights
-                        .remove(&format!("{}.gate.e_score_correction_bias", mixer_prefix))
-                        .unwrap_or_else(|| {
-                            mlxcel_core::zeros(&[n_routed as i32], mlxcel_core::dtype::FLOAT32)
-                        });
-
-                    // Switch MLP (quantized in any mode, or regular). The mode
-                    // follows from the planes as for the dense layers: affine
-                    // carries `.biases`, nvfp4 / mxfp4 / mxfp8 carry uint8
-                    // scales and none (issue #2665). The declared pair is
-                    // bounded first, as before (issue #958); a bf16 expert
-                    // plane carries no packing and stays loadable at any pair.
-                    let switch_linear = |fc: &str| -> Result<SwitchLinear, String> {
-                        let fc_prefix = format!("{mixer_prefix}.switch_mlp.{fc}");
-                        if !weights.contains_key(&format!("{fc_prefix}.weight")) {
-                            return Err(format!("Missing switch_mlp.{fc}.weight for layer {i}"));
-                        }
-                        if weights.contains_key(&format!("{fc_prefix}.scales")) {
-                            validate_expert_quantization_params(&fc_prefix, group_size, bits)?;
-                            if !weights.contains_key(&format!("{fc_prefix}.biases"))
-                                && !weights
-                                    .get(&format!("{fc_prefix}.scales"))
-                                    .is_some_and(|s| {
-                                        mlxcel_core::array_dtype(s) == mlxcel_core::dtype::UINT8
-                                    })
-                            {
-                                return Err(format!(
-                                    "Missing switch_mlp.{fc}.biases for layer {i}"
-                                ));
-                            }
-                        }
-                        SwitchLinear::from_weights(&weights, &fc_prefix, group_size, bits)
-                    };
-                    let fc1 = switch_linear("fc1")?;
-                    let fc2 = switch_linear("fc2")?;
-                    for fc in ["fc1", "fc2"] {
-                        for leaf in ["weight", "scales", "biases", INV_GLOBAL_SCALE_LEAF] {
-                            weights.remove(&format!("{mixer_prefix}.switch_mlp.{fc}.{leaf}"));
-                        }
-                    }
-
-                    // Shared experts (optional, quantized)
-                    // An optional projection is absent only when its weight is.
-                    // A constructor error on a present weight (a runtime LoRA
-                    // term of the wrong width, a bad quantization layout) is the
-                    // load's error, not a missing layer (#2445).
-                    let optional_linear =
-                        |prefix: String| -> Result<Option<UnifiedLinear>, String> {
-                            if !weights.contains_key(&format!("{prefix}.weight")) {
-                                return Ok(None);
-                            }
-                            UnifiedLinear::from_weights(&weights, &prefix, group_size, bits)
-                                .map(Some)
-                        };
-                    let shared_experts = if config.n_shared_experts.is_some() {
-                        let up_proj =
-                            optional_linear(format!("{}.shared_experts.up_proj", mixer_prefix))?;
-                        let down_proj =
-                            optional_linear(format!("{}.shared_experts.down_proj", mixer_prefix))?;
-
-                        if let (Some(up), Some(down)) = (up_proj, down_proj) {
-                            Some(NemotronHMLP {
-                                up_proj: up,
-                                down_proj: down,
-                            })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Latent projection layers (NemotronSuper)
-                    let (fc1_latent_proj, fc2_latent_proj) = if config.moe_latent_size.is_some() {
-                        let fc1_lp = optional_linear(format!("{}.fc1_latent_proj", mixer_prefix))?;
-                        let fc2_lp = optional_linear(format!("{}.fc2_latent_proj", mixer_prefix))?;
-                        (fc1_lp, fc2_lp)
-                    } else {
-                        (None, None)
-                    };
-
-                    NemotronHMixer::MoE(NemotronHMoE {
-                        gate: NemotronHMoEGate {
-                            weight: gate_weight,
-                            e_score_correction_bias: e_score_bias,
-                            top_k,
-                            routed_scaling_factor: config.routed_scaling_factor.unwrap_or(1.0),
-                            norm_topk_prob: config.norm_topk_prob.unwrap_or(false),
-                        },
-                        switch_mlp: SwitchMLP { fc1, fc2 },
-                        shared_experts,
-                        fc1_latent_proj,
-                        fc2_latent_proj,
-                    })
-                }
-            };
-
-            layers.push(NemotronHBlock {
-                norm,
+            layers.push(NemotronHBlock::from_weights(
+                &config,
+                &mut weights,
+                &prefix,
+                i,
                 block_type,
-                mixer,
-            });
+                group_size,
+                bits,
+            )?);
         }
 
         // Final norm
@@ -3358,6 +3454,17 @@ impl LanguageModel for NemotronHModel {
         self.forward_last_logits_with_sequence_id(input_ids, seq_id, caches, mask, last_pos)
     }
 
+    /// The input embedding table, shared with the bundled MTP head's drafter
+    /// (issue #3260).
+    fn embed_tokens_module(&self) -> Option<UnifiedEmbedding> {
+        Some(self.embeddings.clone_shared())
+    }
+
+    /// The untied output head, shared with the bundled MTP head's drafter.
+    fn lm_head_module(&self) -> Option<UnifiedLinear> {
+        Some(self.lm_head.clone_shared())
+    }
+
     fn supports_snapshot_reuse(&self) -> bool {
         true
     }
@@ -3370,6 +3477,10 @@ impl LanguageModel for NemotronHModel {
         vec![11] // <|im_end|>
     }
 }
+
+#[path = "nemotron_h_mtp_hooks.rs"]
+mod mtp_hooks;
+pub(crate) use mtp_hooks::NemotronSpeculativeCapture;
 
 #[cfg(test)]
 #[path = "nemotron_h_tests.rs"]

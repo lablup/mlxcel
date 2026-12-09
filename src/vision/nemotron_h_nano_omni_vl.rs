@@ -599,6 +599,16 @@ impl LanguageModel for NemotronHNanoOmniVlModel {
         Some(self.text_model.input_embeddings(input_ids))
     }
 
+    /// The text model's embedding table and LM head, for the bundled MTP
+    /// head's drafter (issue #3260).
+    fn embed_tokens_module(&self) -> Option<mlxcel_core::layers::UnifiedEmbedding> {
+        self.text_model.embed_tokens_module()
+    }
+
+    fn lm_head_module(&self) -> Option<mlxcel_core::layers::UnifiedLinear> {
+        self.text_model.lm_head_module()
+    }
+
     fn make_caches(&self) -> Vec<KVCache> {
         // NemotronH owns its mixed-cache state internally and exposes
         // empty `KVCache` placeholders to satisfy the trait — the VLM
