@@ -43,7 +43,9 @@ use crate::server::responses_compaction::{
 };
 use crate::server::responses_translator::responses_request_to_chat;
 use crate::server::responses_translator::{OutboundContext, build_response_object};
-use crate::server::streaming_responses::{ResponseStreamEmitter, responses_sse_channel_resumable};
+use crate::server::streaming_responses::{
+    ResponseStreamEmitter, ResponseStreamSender, responses_sse_channel_resumable,
+};
 use crate::server::tool_calls;
 use crate::server::types::ErrorResponse;
 use crate::server::types::request::ChatCompletionRequest;
@@ -52,7 +54,7 @@ use crate::server::types::responses_request::{
     ResponseInputRole, ResponseReasoningConfig,
 };
 use crate::server::types::responses_response::{
-    ResponseCompactionItem, ResponseOutputItem, ResponseStatus,
+    ResponseCompactionItem, ResponseErrorBody, ResponseOutputItem, ResponseStatus,
 };
 use crate::server::types::responses_stream::ResponseStreamEvent;
 use crate::server::{AppState, LiveSettings};
@@ -81,6 +83,15 @@ async fn compact(state: &AppState, body: Value) -> Result<Value, CompactionError
     };
     let request: CreateResponseRequest =
         serde_json::from_value(body).map_err(|err| invalid(format!("Invalid request: {err}")))?;
+    // The route is itself the compaction request; a `compaction_trigger`
+    // item in its input would only reach the translator as a rendering error.
+    if request.input.contains_compaction_trigger() {
+        return Err(invalid(
+            "compaction_trigger belongs on /v1/responses; POST /v1/responses/compact takes \
+             the history alone"
+                .to_string(),
+        ));
+    }
     // `POST /v1/responses/compact` is never streamed, while the
     // `compaction_trigger` item on `/v1/responses` answers on either arm.
     if request.stream {
@@ -221,7 +232,6 @@ pub(crate) async fn compaction_trigger_response(
     state: AppState,
     mut request: CreateResponseRequest,
 ) -> Response {
-    let stream = request.stream;
     if let Err(message) = request.input.strip_compaction_trigger() {
         return ErrorResponse::new(message, "invalid_request_error").into_response();
     }
@@ -235,6 +245,16 @@ pub(crate) async fn compaction_trigger_response(
         )
         .into_response();
     }
+    // The answer is computed in the request and never stored, so a
+    // background job or a stored response would promise an id nothing can
+    // retrieve later.
+    if request.background == Some(true) {
+        return ErrorResponse::new(
+            "compaction_trigger is answered synchronously; background is not accepted with it",
+            "invalid_request_error",
+        )
+        .into_response();
+    }
     if request.input.clone().into_items().is_empty() {
         return ErrorResponse::new(
             "compaction_trigger needs a history to summarize; input was empty",
@@ -242,54 +262,73 @@ pub(crate) async fn compaction_trigger_response(
         )
         .into_response();
     }
+    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    let created_at = crate::server::clock::unix_seconds_now() as f64;
+    if request.stream {
+        return stream_compaction_answer(state, request, response_id, created_at);
+    }
     // `keep_tokens` is a `/compact`-only field; a trigger uses the default
     // retention the automatic path uses.
     let answer = match compact_core(&state, request.clone(), None).await {
         Ok(answer) => answer,
         Err(err) => return err.into_error_response().into_response(),
     };
+    log_trigger_answer(&answer, false);
+    // The item is the whole answer, so the retained turns the JSON
+    // `/compact` body lists stay inside the capsule.
+    let item = ResponseOutputItem::Compaction(answer.capsule.clone());
+    let completed = compaction_response_object(
+        &state,
+        &request,
+        TriggerFrame {
+            response_id,
+            created_at,
+            status: ResponseStatus::Completed,
+            completed_at: Some(crate::server::clock::unix_seconds_now() as f64),
+        },
+        Some(&answer),
+        vec![item],
+    );
+    Json(completed).into_response()
+}
+
+fn log_trigger_answer(answer: &CompactionAnswer, stream: bool) {
     tracing::info!(
         input_tokens_before = answer.tokens_before,
         input_tokens_after = answer.tokens_after,
         stream,
         "Responses compaction_trigger answered"
     );
-    // The item is the whole answer, so the retained turns the JSON
-    // `/compact` body lists stay inside the capsule.
-    let item = ResponseOutputItem::Compaction(answer.capsule.clone());
-    if stream {
-        stream_compaction_answer(&state, &request, &answer, item)
-    } else {
-        let completed = compaction_response_object(
-            &state,
-            &request,
-            &answer,
-            ResponseStatus::Completed,
-            Some(crate::server::clock::unix_seconds_now() as f64),
-            vec![item],
-        );
-        Json(completed).into_response()
-    }
 }
 
-/// The `response` object a trigger answers with, in either arm.
+/// The identity and state of one `response` object a trigger emits. Every
+/// event of one stream shares the id and creation time.
+struct TriggerFrame {
+    response_id: String,
+    created_at: f64,
+    status: ResponseStatus,
+    completed_at: Option<f64>,
+}
+
+/// The `response` object a trigger answers with, in either arm. `answer` is
+/// `None` before the summary pass has run, which reports zero usage.
 fn compaction_response_object(
     state: &AppState,
     request: &CreateResponseRequest,
-    answer: &CompactionAnswer,
-    status: ResponseStatus,
-    completed_at: Option<f64>,
+    frame: TriggerFrame,
+    answer: Option<&CompactionAnswer>,
     output: Vec<ResponseOutputItem>,
 ) -> crate::server::types::responses_response::ResponseObject {
+    let usage = |pick: fn(&SummaryPass) -> usize| answer.map(|a| pick(&a.summary)).unwrap_or(0);
     let mut response = build_response_object(OutboundContext {
-        response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+        response_id: frame.response_id,
         model_id: state.display_model_id().to_string(),
-        created_at: crate::server::clock::unix_seconds_now() as f64,
-        completed_at: completed_at.unwrap_or(0.0),
-        status,
-        prompt_tokens: answer.summary.prompt_tokens,
-        completion_tokens: answer.summary.completion_tokens,
-        cached_tokens: answer.summary.cached_tokens,
+        created_at: frame.created_at,
+        completed_at: frame.completed_at.unwrap_or(0.0),
+        status: frame.status,
+        prompt_tokens: usage(|s| s.prompt_tokens),
+        completion_tokens: usage(|s| s.completion_tokens),
+        cached_tokens: usage(|s| s.cached_tokens),
         reasoning_tokens: 0,
         text: String::new(),
         reasoning_text: None,
@@ -306,71 +345,124 @@ fn compaction_response_object(
 
 /// The streamed arm of [`compaction_trigger_response`].
 ///
-/// The event order matches the generation path — `response.created`,
-/// `response.in_progress`, the item's `.added`/`.done`, then
-/// `response.completed` — so a client that already streams `/v1/responses`
-/// needs no new shape. The terminal object is the same one the JSON arm
-/// answers, minus the status and completion time.
+/// The event order matches the generation path: `response.created` and
+/// `response.in_progress` go out before the summary pass runs, so a client or
+/// proxy idle timeout sees the stream open (and the keepalive pings) during a
+/// long summary instead of a silent connection. The item's `.added`/`.done`
+/// and `response.completed` follow it; a failed pass ends the stream with
+/// `response.failed` carrying the same error the JSON arm answers.
 fn stream_compaction_answer(
-    state: &AppState,
-    request: &CreateResponseRequest,
-    answer: &CompactionAnswer,
-    item: ResponseOutputItem,
+    state: AppState,
+    request: CreateResponseRequest,
+    response_id: String,
+    created_at: f64,
 ) -> Response {
-    let created = compaction_response_object(
-        state,
-        request,
-        answer,
-        ResponseStatus::InProgress,
-        None,
-        Vec::new(),
-    );
-    let completed = compaction_response_object(
-        state,
-        request,
-        answer,
-        ResponseStatus::Completed,
-        Some(crate::server::clock::unix_seconds_now() as f64),
-        vec![item.clone()],
-    );
-
-    let (sender, stream, _cancelled, keepalive) =
+    let (sender, stream, cancelled, keepalive) =
         responses_sse_channel_resumable(8, state.config.sse_ping_interval, None);
-    let mut emitter = ResponseStreamEmitter::new();
-    let events = [
-        ResponseStreamEvent::Created {
-            sequence_number: emitter.next_seq(),
-            response: created.clone(),
-        },
-        ResponseStreamEvent::InProgress {
-            sequence_number: emitter.next_seq(),
-            response: created,
-        },
-        ResponseStreamEvent::OutputItemAdded {
-            sequence_number: emitter.next_seq(),
-            output_index: 0,
-            item: item.clone(),
-        },
-        ResponseStreamEvent::OutputItemDone {
-            sequence_number: emitter.next_seq(),
-            output_index: 0,
-            item,
-        },
-        ResponseStreamEvent::Completed {
-            sequence_number: emitter.next_seq(),
-            response: completed,
-        },
-    ];
-    // `send_event` uses `blocking_send`, so it must leave the async worker.
-    // The stream is already constructed, so the task only has to fill it.
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
+        let mut emitter = ResponseStreamEmitter::new();
+        let frame = |status, completed_at| TriggerFrame {
+            response_id: response_id.clone(),
+            created_at,
+            status,
+            completed_at,
+        };
+        let created = compaction_response_object(
+            &state,
+            &request,
+            frame(ResponseStatus::InProgress, None),
+            None,
+            Vec::new(),
+        );
+        let opening = vec![
+            ResponseStreamEvent::Created {
+                sequence_number: emitter.next_seq(),
+                response: created.clone(),
+            },
+            ResponseStreamEvent::InProgress {
+                sequence_number: emitter.next_seq(),
+                response: created,
+            },
+        ];
+        send_events(&sender, opening).await;
+        // A client that hung up before the summary pass gets none: the
+        // sender flips this token when the receiver is gone.
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let closing = match compact_core(&state, request.clone(), None).await {
+            Ok(answer) => {
+                log_trigger_answer(&answer, true);
+                let item = ResponseOutputItem::Compaction(answer.capsule.clone());
+                let completed = compaction_response_object(
+                    &state,
+                    &request,
+                    frame(
+                        ResponseStatus::Completed,
+                        Some(crate::server::clock::unix_seconds_now() as f64),
+                    ),
+                    Some(&answer),
+                    vec![item.clone()],
+                );
+                vec![
+                    ResponseStreamEvent::OutputItemAdded {
+                        sequence_number: emitter.next_seq(),
+                        output_index: 0,
+                        item: item.clone(),
+                    },
+                    ResponseStreamEvent::OutputItemDone {
+                        sequence_number: emitter.next_seq(),
+                        output_index: 0,
+                        item,
+                    },
+                    ResponseStreamEvent::Completed {
+                        sequence_number: emitter.next_seq(),
+                        response: completed,
+                    },
+                ]
+            }
+            Err(err) => {
+                let detail = err.into_error_response().error;
+                let error_type = if detail.error_type == "invalid_request_error" {
+                    "invalid_request_error"
+                } else {
+                    "server_error"
+                };
+                let mut failed = compaction_response_object(
+                    &state,
+                    &request,
+                    frame(ResponseStatus::Failed, None),
+                    None,
+                    Vec::new(),
+                );
+                failed.error = Some(ResponseErrorBody {
+                    error_type: Some(error_type),
+                    code: detail.code.unwrap_or_else(|| detail.error_type.clone()),
+                    message: detail.message,
+                });
+                vec![ResponseStreamEvent::Failed {
+                    sequence_number: emitter.next_seq(),
+                    response: failed,
+                }]
+            }
+        };
+        send_events(&sender, closing).await;
+    });
+    crate::server::streaming::sse_response(stream, keepalive)
+}
+
+/// Send `events` in order off the async worker: `send_event` blocks on a
+/// full channel.
+async fn send_events(sender: &ResponseStreamSender, events: Vec<ResponseStreamEvent>) {
+    let sender = sender.clone();
+    let _ = tokio::task::spawn_blocking(move || {
         for event in &events {
             if sender.send_event(event).is_err() {
                 break;
             }
         }
-    });
-    crate::server::streaming::sse_response(stream, keepalive)
+    })
+    .await;
 }
 
 /// The retained items appear both in plain output and in the version-1

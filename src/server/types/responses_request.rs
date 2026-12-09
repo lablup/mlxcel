@@ -209,19 +209,6 @@ impl ResponseInput {
         )
     }
 
-    /// Whether the input ends with a `compaction_trigger` item (issue
-    /// #2523): the caller asked for a summary instead of an answer.
-    ///
-    /// Only a terminal trigger is valid, as upstream has it: a trigger
-    /// anywhere else would leave turns below the summary with no answer.
-    pub fn ends_with_compaction_trigger(&self) -> bool {
-        matches!(
-            self,
-            ResponseInput::Items(items)
-                if matches!(items.last(), Some(ResponseInputItem::CompactionTrigger))
-        )
-    }
-
     /// Drop a terminal `compaction_trigger`, leaving the history it asks to
     /// summarize. A trigger anywhere else is an invalid request.
     pub fn strip_compaction_trigger(&mut self) -> Result<(), String> {
@@ -229,16 +216,19 @@ impl ResponseInput {
             ResponseInput::Text(_) => return Ok(()),
             ResponseInput::Items(items) => items,
         };
-        if !items
+        let triggers = items
             .iter()
-            .any(|item| matches!(item, ResponseInputItem::CompactionTrigger))
-        {
+            .filter(|item| matches!(item, ResponseInputItem::CompactionTrigger))
+            .count();
+        if triggers == 0 {
             return Ok(());
         }
-        if !matches!(items.last(), Some(ResponseInputItem::CompactionTrigger)) {
+        // Exactly one, last: a second trigger would survive the strip and
+        // reach the translator as a rendering error.
+        if triggers > 1 || !matches!(items.last(), Some(ResponseInputItem::CompactionTrigger)) {
             return Err(
-                "compaction_trigger must be the last input item; the items below it are the \
-                 history to summarize"
+                "compaction_trigger must be the last input item, and appear once; the items \
+                 below it are the history to summarize"
                     .to_string(),
             );
         }
