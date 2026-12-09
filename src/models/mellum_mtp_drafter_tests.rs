@@ -311,3 +311,78 @@ fn split_directory_loads_through_the_binary_loader() {
     assert_eq!(kind, mlxcel_core::drafter::DrafterKind::Mtp);
     assert_eq!(drafter.configured_block_size(), Some(3));
 }
+
+/// Load the target-layout head with one tensor swapped for another shape.
+fn load_with_tensor(name: &str, shape: &[i32]) -> Result<MellumMtpDraftModel, DrafterError> {
+    let dir = tempfile::tempdir().unwrap();
+    write_target_checkpoint(dir.path(), 1);
+    let (config, mut weights) = mellum_mtp_config::load_target_dir(dir.path()).expect("load");
+    let n: i32 = shape.iter().product();
+    weights.insert(
+        name.into(),
+        mlxcel_core::from_slice_f32(&ramp(n as usize, 3), shape),
+    );
+    MellumMtpDraftModel::from_weights(&weights, config)
+}
+
+#[test]
+fn refuses_a_fc_weight_of_the_wrong_shape() {
+    let h = HIDDEN as i32;
+    // Right row count, wrong width (hidden instead of 2 * hidden).
+    let err = load_with_tensor("fc.weight", &[h, h]).expect_err("narrow fc");
+    assert!(err.to_string().contains("fc.weight"), "{err}");
+    // Wrong row count.
+    let err = load_with_tensor("fc.weight", &[h + 2, 2 * h]).expect_err("tall fc");
+    assert!(err.to_string().contains("fc.weight"), "{err}");
+}
+
+#[test]
+fn refuses_a_norm_of_the_wrong_length() {
+    for key in [
+        "pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hidden.weight",
+        "norm.weight",
+    ] {
+        let err = load_with_tensor(key, &[HIDDEN as i32 + 1]).expect_err(key);
+        assert!(err.to_string().contains(key), "{key}: {err}");
+    }
+}
+
+#[test]
+fn well_shaped_head_still_loads() {
+    let h = HIDDEN as i32;
+    load_with_tensor("fc.weight", &[h, 2 * h]).expect("the real shape loads");
+}
+
+#[test]
+fn refuses_a_block_size_above_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "mellum_mtp",
+            "block_size": u64::MAX,
+            "text_config": target_config(1)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = MellumMtpConfig::from_split_dir(dir.path()).expect_err("huge block");
+    assert!(
+        err.to_string().contains("config block_size") && err.to_string().contains("16"),
+        "{err}"
+    );
+
+    // The cap itself is allowed.
+    let at_cap = mellum_mtp_config::MAX_BLOCK_SIZE;
+    mellum_mtp_config::check_block_size(at_cap, "x").expect("cap is allowed");
+    assert!(mellum_mtp_config::check_block_size(at_cap + 1, "x").is_err());
+}
+
+#[test]
+fn the_server_and_cli_gate_declines_an_oversized_block() {
+    let target = tiny_target();
+    assert!(target.mtp_exactness_allows(2));
+    assert!(!target.mtp_exactness_allows(mellum_mtp_config::MAX_BLOCK_SIZE + 1));
+    assert!(!target.mtp_exactness_allows(usize::MAX));
+}

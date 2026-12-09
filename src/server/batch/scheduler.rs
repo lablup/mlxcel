@@ -119,7 +119,25 @@ impl BatchScheduler {
             static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             let first = !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
-            let reason = if crate::server::batch::speculative_burst::mtp_target_family_supported(
+            let mellum_reason = match self.engine.model() {
+                LoadedModel::Mellum(mellum) => {
+                    Some(mellum.mtp_decline_reason().unwrap_or_else(|| {
+                        format!(
+                            "block_size={block_size} is outside the Mellum MTP range \
+                             (2..={})",
+                            crate::models::mellum_mtp_config::MAX_BLOCK_SIZE
+                        )
+                    }))
+                }
+                _ => None,
+            };
+            let reason = if let Some(reason) = mellum_reason {
+                // The Mellum verify replays decode steps, so the exactness
+                // probe never applies and `MLXCEL_MTP_ALLOW_INEXACT` does not
+                // help; only the rollback's FP16 requirement or the block
+                // range can decline.
+                format!("Mellum: {reason}")
+            } else if crate::server::batch::speculative_burst::mtp_target_family_supported(
                 self.engine.model(),
             ) {
                 // A supported family only lands here when the block-vs-chain

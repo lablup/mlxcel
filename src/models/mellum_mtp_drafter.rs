@@ -125,6 +125,7 @@ impl MellumMtpDraftModel {
             )));
         }
         let args = config.layer_args();
+        check_head_shapes(weights, args.hidden_size).map_err(load)?;
         let (group_size, bits) = (args.group_size(), args.bits());
         let fc_rows = weights
             .get("fc.weight")
@@ -468,6 +469,8 @@ impl Drafter for MellumMtpDraftModel {
         if block_size <= 1 {
             return Ok(Vec::new());
         }
+        mellum_mtp_config::check_block_size(block_size, "draft block size")
+            .map_err(DrafterError::Config)?;
         let mut tokens: Vec<i32> = Vec::with_capacity(block_size - 1);
         self.round_appended = 0;
         let (mut tok, mut h_prev): (i32, UniquePtr<MlxArray>) =
@@ -501,6 +504,42 @@ impl Drafter for MellumMtpDraftModel {
     fn kind(&self) -> DrafterKind {
         DrafterKind::Mtp
     }
+}
+
+/// Refuse head tensors whose shapes cannot run, naming the tensor, so a
+/// malformed checkpoint fails at load rather than at the first MTP request.
+///
+/// `fc.weight` must be `[hidden, 2 * hidden]` (the width check is skipped for
+/// a quantized `fc`, whose packed columns differ) and the three norms must
+/// hold `hidden` values.
+fn check_head_shapes(weights: &WeightMap, hidden: usize) -> Result<(), String> {
+    let shape_of = |key: &str| weights.get(key).map(|w| mlxcel_core::array_shape(w));
+    if let Some(shape) = shape_of("fc.weight") {
+        let quantized = weights.contains_key("fc.scales");
+        let wanted = [hidden as i32, 2 * hidden as i32];
+        let ok = shape.len() == 2 && shape[0] == wanted[0] && (quantized || shape[1] == wanted[1]);
+        if !ok {
+            return Err(format!(
+                "mellum_mtp drafter: fc.weight has shape {shape:?}, expected {wanted:?} \
+                 (hidden_size = {hidden})"
+            ));
+        }
+    }
+    for key in [
+        "pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hidden.weight",
+        "norm.weight",
+    ] {
+        if let Some(shape) = shape_of(key)
+            && shape.as_slice() != [hidden as i32]
+        {
+            return Err(format!(
+                "mellum_mtp drafter: {key} has shape {shape:?}, expected [{hidden}] \
+                 (hidden_size = {hidden})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

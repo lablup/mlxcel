@@ -159,6 +159,11 @@ impl MellumWrapper {
     /// A layer whose undo log cannot cover `rejected` writes (non-FP16
     /// sliding storage; [`Self::mtp_exactness_allows`] declines those).
     ///
+    /// The layers are rewound in order and not checked up front: the rotating
+    /// cache's validation is interleaved with its apply step in core, so an
+    /// all-or-nothing pre-check would need a core refactor. The up-front
+    /// decline keeps the failure unreachable for a supported configuration.
+    ///
     /// Used by: `MellumMtpTargetAdapter::verify_finalize`.
     pub(crate) fn mtp_rollback_for_sequence(
         &self,
@@ -205,6 +210,12 @@ impl MellumWrapper {
     /// `run_offline_mtp` gate.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         if block_size < 2 {
+            return false;
+        }
+        if let Err(reason) =
+            crate::models::mellum_mtp_config::check_block_size(block_size, "block size")
+        {
+            tracing::warn!("Mellum MTP declined: {reason}");
             return false;
         }
         match self.mtp_decline_reason() {

@@ -2804,7 +2804,7 @@ fn run_offline_mtp(
         return Err(anyhow!(
             "Mellum MTP speculative decoding declined at --draft-block-size {block_size}: \
              the verify rollback needs FP16 sliding-window caches and at least two rows. \
-             Use the default --kv-cache-mode and a block size of 2 or more, or omit \
+             Use the default --kv-cache-mode and a block size from 2 to 16, or omit \
              --draft-model."
         ));
     }

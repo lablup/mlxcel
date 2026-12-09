@@ -36,6 +36,22 @@ pub(crate) const LAYER_PREFIX: &str = "layers.0";
 /// Field naming the head's depth in the target's config.
 const DEPTH_FIELD: &str = "num_nextn_predict_layers";
 
+/// Largest verify width the Mellum MTP head accepts, from a split config's
+/// `block_size` or a CLI / server `--draft-block-size`. Matches the other
+/// MTP-style drafters' cap and bounds the per-round allocations.
+pub const MAX_BLOCK_SIZE: usize = 16;
+
+/// Refuse a verify width above [`MAX_BLOCK_SIZE`], naming where it came from.
+pub fn check_block_size(block_size: usize, source: &str) -> Result<(), String> {
+    if block_size > MAX_BLOCK_SIZE {
+        return Err(format!(
+            "{MELLUM_MTP_MODEL_TYPE} drafter: {source} {block_size} exceeds the maximum block \
+             size {MAX_BLOCK_SIZE}"
+        ));
+    }
+    Ok(())
+}
+
 /// Every tensor the head reads starts with one of these.
 const KNOWN_ROOTS: [&str; 5] = [
     "fc.",
@@ -83,7 +99,8 @@ impl MellumMtpConfig {
         let block_size = raw
             .get("block_size")
             .and_then(Value::as_u64)
-            .map_or(2, |n| n as usize);
+            .map_or(2, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        check_block_size(block_size, "config block_size").map_err(DrafterError::Config)?;
         Ok(Self {
             raw,
             text,
