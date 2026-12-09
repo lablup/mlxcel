@@ -75,10 +75,7 @@ impl ExternalPrefixRuntime {
             ..FsLimits::default()
         };
         let (adapter, recovery) = FsAdapter::open(&config.dir, limits).map_err(|err| {
-            anyhow::anyhow!(
-                "external prefix directory {}: {err}",
-                config.dir.display()
-            )
+            anyhow::anyhow!("external prefix directory {}: {err}", config.dir.display())
         })?;
         tracing::info!(
             dir = %config.dir.display(),
@@ -259,7 +256,9 @@ impl BatchScheduler {
         adapter: Option<&std::path::Path>,
     ) -> Result<Arc<ExternalPrefixRuntime>, String> {
         let geometry = self.external_prefix_geometry().map_err(|why| {
-            format!("--external-prefix-dir is not supported for this model and configuration: {why}")
+            format!(
+                "--external-prefix-dir is not supported for this model and configuration: {why}"
+            )
         })?;
         // A runtime RoPE override changes every key the model writes; bind
         // it. Families whose table depends on the prompt length are declined

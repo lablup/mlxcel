@@ -64,7 +64,9 @@ fn gated_process(dir: &Path, config: ExternalPrefixConfig) -> (BatchScheduler, A
 
 /// Files under the tier's temporary directory.
 fn temp_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join("v1").join("tmp")).unwrap().count()
+    std::fs::read_dir(dir.join("v1").join("tmp"))
+        .unwrap()
+        .count()
 }
 
 /// Every shard file of the tier, sorted by path.
@@ -106,14 +108,21 @@ fn a_request_cancelled_during_its_restore_attaches_nothing() {
     let (_rx, cancelled) = submit(&mut b, &reader_prompt, 4);
     assert_eq!(b.external_prefix_parked(), 1, "parked, not queued");
     assert!(b.prefill_queue.is_empty());
-    assert!(b.external_prefix_reserved_blocks() > 0, "capacity set aside");
+    assert!(
+        b.external_prefix_reserved_blocks() > 0,
+        "capacity set aside"
+    );
     gate.wait_blocked();
 
     // The client goes away while the worker is inside the read.
     cancelled.store(true, Ordering::Relaxed);
     tick(&mut b);
     assert_eq!(b.external_prefix_parked(), 0);
-    assert_eq!(b.external_prefix_reserved_blocks(), 0, "reservation unwound");
+    assert_eq!(
+        b.external_prefix_reserved_blocks(),
+        0,
+        "reservation unwound"
+    );
     assert_eq!(metrics.fallbacks(FallbackReason::Cancelled), 1);
 
     // The read finishes afterwards: its completion carries a generation no
@@ -247,8 +256,16 @@ fn corruption_and_a_missing_middle_chunk_end_the_attached_prefix() {
             .unwrap()
     };
     let chunk_dir = |index: usize| {
-        let name: String = specs[index].key().iter().map(|b| format!("{b:02x}")).collect();
-        dir.path().join("v1").join("chunks").join(&name[..2]).join(name)
+        let name: String = specs[index]
+            .key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        dir.path()
+            .join("v1")
+            .join("chunks")
+            .join(&name[..2])
+            .join(name)
     };
     let (control, _) = cold(&reader_prompt, 8);
 
@@ -258,7 +275,10 @@ fn corruption_and_a_missing_middle_chunk_end_the_attached_prefix() {
     let mut b = process(dir.path());
     let result = run(&mut b, &reader_prompt, 8);
     let last = runtime(&b).metrics.last_frontiers();
-    assert_eq!((last.manifest, last.verified, last.attached), (CHUNK, CHUNK, CHUNK));
+    assert_eq!(
+        (last.manifest, last.verified, last.attached),
+        (CHUNK, CHUNK, CHUNK)
+    );
     assert_eq!(result.cached_tokens, CHUNK);
     assert_parity(&control, &result);
     assert_baseline(&mut b);
@@ -348,7 +368,11 @@ fn full_staging_and_a_full_write_queue_drop_optional_writes() {
     run(&mut b, &writer_prompt, 2);
     let metrics = runtime(&b).metrics.clone();
     assert_eq!(metrics.publish_dropped(PublishDrop::WriteBackpressure), 1);
-    assert_eq!(loaded(&metrics.source_pins), 0, "pins never outlive the copy");
+    assert_eq!(
+        loaded(&metrics.source_pins),
+        0,
+        "pins never outlive the copy"
+    );
     gate.release();
     settle(&b);
     assert_eq!(published(&b), 1, "the chunk that was queued commits");
@@ -382,7 +406,11 @@ fn a_crash_between_object_write_and_manifest_commit_is_invisible_to_the_next_pro
             .map(|i| encode_shard(spec, i, &payload).unwrap())
             .unzip();
         let writer = crashed
-            .begin(spec.clone(), encode_manifest(spec, &digests).unwrap().into(), 60)
+            .begin(
+                spec.clone(),
+                encode_manifest(spec, &digests).unwrap().into(),
+                60,
+            )
             .unwrap();
         for (i, shard) in shards.into_iter().enumerate() {
             crashed.write(writer, i, shard.into()).unwrap();
@@ -396,7 +424,10 @@ fn a_crash_between_object_write_and_manifest_commit_is_invisible_to_the_next_pro
     let mut b = process(dir.path());
     let result = run(&mut b, &reader_prompt, 8);
     let metrics = runtime(&b).metrics.clone();
-    assert_eq!(result.cached_tokens, 0, "a partial generation is never a hit");
+    assert_eq!(
+        result.cached_tokens, 0,
+        "a partial generation is never a hit"
+    );
     assert_eq!(metrics.fallbacks(FallbackReason::Miss), 1);
     let (control, _) = cold(&reader_prompt, 8);
     assert_parity(&control, &result);

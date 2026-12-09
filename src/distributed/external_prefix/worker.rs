@@ -361,21 +361,24 @@ impl PrefixWorker {
             }
             self.shared.wake.notify_all();
         }
-        self.drain(DRAIN_TIMEOUT);
+        let drained = self.drain(DRAIN_TIMEOUT);
         {
             let mut queues = self.shared.lock();
             for _ in queues.writes.drain(..) {
-                self.shared.metrics.record_publish_drop(PublishDrop::Shutdown);
+                self.shared
+                    .metrics
+                    .record_publish_drop(PublishDrop::Shutdown);
             }
             self.shared.publish_gauges(&queues);
             self.shared.wake.notify_all();
         }
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(thread) = thread {
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // A store that never answers must not hold the process at exit: the
+        // thread is joined only when it is known to be idle, and otherwise
+        // left to finish (or not) on its own. It owns everything it touches.
+        if let Some(thread) = thread
+            && drained
+        {
             let _ = thread.join();
         }
     }

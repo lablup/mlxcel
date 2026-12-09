@@ -263,7 +263,11 @@ impl ExternalPrefixMetrics {
             );
         };
         for (name, help, counter) in [
-            ("lookups_total", "External prefix restore lookups", &self.lookups_total),
+            (
+                "lookups_total",
+                "External prefix restore lookups",
+                &self.lookups_total,
+            ),
             (
                 "lookup_hits_total",
                 "Lookups whose manifests covered tokens past the local hit",
@@ -294,9 +298,21 @@ impl ExternalPrefixMetrics {
                 "Restore completions dropped because their request generation was gone",
                 &self.late_completions_total,
             ),
-            ("bytes_read_total", "Verified payload bytes read from the store", &self.bytes_read_total),
-            ("bytes_written_total", "Object bytes committed to the store", &self.bytes_written_total),
-            ("chunks_published_total", "Chunks committed to the store", &self.chunks_published_total),
+            (
+                "bytes_read_total",
+                "Verified payload bytes read from the store",
+                &self.bytes_read_total,
+            ),
+            (
+                "bytes_written_total",
+                "Object bytes committed to the store",
+                &self.bytes_written_total,
+            ),
+            (
+                "chunks_published_total",
+                "Chunks committed to the store",
+                &self.chunks_published_total,
+            ),
             (
                 "publish_duplicates_total",
                 "Publications skipped because the chunk was already stored",
@@ -307,8 +323,16 @@ impl ExternalPrefixMetrics {
         }
         for (name, help, gauge) in [
             ("pending_reads", "Restores in flight", &self.pending_reads),
-            ("pending_writes", "Publications queued or in flight", &self.pending_writes),
-            ("staging_bytes", "Host bytes held by read and write staging", &self.staging_bytes),
+            (
+                "pending_writes",
+                "Publications queued or in flight",
+                &self.pending_writes,
+            ),
+            (
+                "staging_bytes",
+                "Host bytes held by read and write staging",
+                &self.staging_bytes,
+            ),
             (
                 "reserved_blocks",
                 "Pool blocks set aside for restores in flight",

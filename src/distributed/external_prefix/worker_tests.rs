@@ -212,7 +212,11 @@ fn completion(rig: &Rig) -> RestoreCompletion {
 
 fn at_rest(rig: &Rig) {
     assert!(rig.worker.drain(WAIT));
-    assert_eq!(rig.worker.staging().used(), 0, "staging returns to baseline");
+    assert_eq!(
+        rig.worker.staging().used(),
+        0,
+        "staging returns to baseline"
+    );
     assert_eq!(rig.worker.pending_reads(), 0);
     assert_eq!(rig.worker.pending_writes(), 0);
 }
@@ -307,7 +311,10 @@ fn optional_writes_are_dropped_when_the_queue_is_full() {
     rig.gate.wait_blocked();
     assert!(publish(&rig, &chain[1], 2));
     assert!(!publish(&rig, &chain[2], 3));
-    assert_eq!(rig.metrics.publish_dropped(PublishDrop::WriteBackpressure), 1);
+    assert_eq!(
+        rig.metrics.publish_dropped(PublishDrop::WriteBackpressure),
+        1
+    );
     rig.gate.release();
     at_rest(&rig);
     assert_eq!(
@@ -415,7 +422,9 @@ fn a_chunk_evicted_between_lookup_and_fetch_ends_the_verified_prefix() {
     let victim = chain[1].key();
     let rig = rig_with(
         limits(),
-        Some(Box::new(move |store: &mut MemoryAdapter| store.evict(&victim))),
+        Some(Box::new(move |store: &mut MemoryAdapter| {
+            store.evict(&victim)
+        })),
     );
     for (spec, value) in chain.iter().zip([1u8, 2, 3]) {
         assert!(publish(&rig, spec, value));

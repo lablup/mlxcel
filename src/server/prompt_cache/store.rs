@@ -700,6 +700,7 @@ impl PromptCacheStore {
     /// Whether the store will accept inserts. When `false`, `insert` short
     /// circuits to [`InsertError::Disabled`] and lookups immediately return
     /// `None`.
+    pub fn is_enabled(&self) -> bool {
         self.inner
             .read()
             .map(|g| g.config.is_enabled())

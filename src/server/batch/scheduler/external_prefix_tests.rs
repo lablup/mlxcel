@@ -22,6 +22,7 @@
 //! `external_prefix_fault_tests` covers cancellation, deadlines, corruption,
 //! quota and capacity on the same harness.
 
+use super::super::external_prefix_restore::attachable_tokens;
 use super::super::scheduler_model_owned_cache_tests::options;
 use super::*;
 use crate::LoadedModel;
@@ -113,13 +114,17 @@ pub(super) fn tiny_f16_llama() -> crate::models::Llama3Model {
 /// prompt cache and no external tier.
 pub(super) fn local_scheduler() -> BatchScheduler {
     let (_tx, rx) = mpsc::channel();
-    let store = Arc::new(PromptCacheStore::with_config(PromptCacheConfig::new(
-        true,
-        1 << 24,
-        32,
-        Duration::from_secs(600),
-        4,
-    )));
+    // APC on, as the serve binaries default it, so a local hit may stop at a
+    // block boundary inside a stored entry.
+    let store = Arc::new(PromptCacheStore::with_config(
+        PromptCacheConfig::new(true, 1 << 24, 32, Duration::from_secs(600), 4).with_apc(
+            crate::server::prompt_cache::ApcConfig {
+                enabled: true,
+                block_size: DEFAULT_PAGED_BLOCK_SIZE,
+                ..Default::default()
+            },
+        ),
+    ));
     let sched = BatchScheduler::with_config(
         LoadedModel::Llama(tiny_f16_llama()),
         MlxcelTokenizer::stub(),
@@ -166,7 +171,10 @@ pub(super) fn process(dir: &Path) -> BatchScheduler {
     process_with(tier_config(dir), identity("ns"))
 }
 
-pub(super) fn process_with(config: ExternalPrefixConfig, identity: ModelIdentity) -> BatchScheduler {
+pub(super) fn process_with(
+    config: ExternalPrefixConfig,
+    identity: ModelIdentity,
+) -> BatchScheduler {
     let sched = local_scheduler();
     let geometry = sched
         .external_prefix_geometry()
@@ -262,11 +270,19 @@ pub(super) fn finish(
     rx: &mpsc::Receiver<GenerateEvent>,
 ) -> Result<GenerationResult, String> {
     let deadline = Instant::now() + WAIT;
+    // Per-step log-probabilities arrive on the token events.
+    let mut steps = Vec::new();
     loop {
         tick(sched);
         while let Ok(event) = rx.try_recv() {
             match event {
-                GenerateEvent::Done(result) => return Ok(result),
+                GenerateEvent::TokenWithLogprobs(_, _, step) => steps.push(step),
+                GenerateEvent::Done(mut result) => {
+                    if result.logprobs.is_none() {
+                        result.logprobs = Some(steps);
+                    }
+                    return Ok(result);
+                }
                 GenerateEvent::Error(err) => return Err(err),
                 _ => {}
             }
@@ -275,7 +291,11 @@ pub(super) fn finish(
     }
 }
 
-pub(super) fn run(sched: &mut BatchScheduler, prompt: &[i32], max_tokens: usize) -> GenerationResult {
+pub(super) fn run(
+    sched: &mut BatchScheduler,
+    prompt: &[i32],
+    max_tokens: usize,
+) -> GenerationResult {
     let (rx, _) = submit(sched, prompt, max_tokens);
     finish(sched, &rx).expect("the request succeeds")
 }
@@ -330,6 +350,7 @@ pub(super) fn assert_parity(cold: &GenerationResult, warm: &GenerationResult) {
         warm.logprobs.as_ref().expect("warm logprobs"),
     );
     assert_eq!(cold.len(), warm.len());
+    assert!(!cold.is_empty(), "the comparison has steps to compare");
     for (step, (c, w)) in cold.iter().zip(warm).enumerate() {
         assert_eq!(c.token_id, w.token_id, "step {step}");
         assert!(
@@ -368,7 +389,11 @@ fn a_restarted_process_restores_two_chunks_and_matches_the_cold_control() {
         let first = run(&mut a, &writer_prompt, 4);
         assert_eq!(first.cached_tokens, 0, "the writer starts cold");
         settle(&a);
-        assert_eq!(published(&a), 2, "two full chunks, the partial tail stays local");
+        assert_eq!(
+            published(&a),
+            2,
+            "two full chunks, the partial tail stays local"
+        );
         assert_baseline(&mut a);
     }
 
@@ -391,7 +416,11 @@ fn a_restarted_process_restores_two_chunks_and_matches_the_cold_control() {
     assert_eq!(loaded(&metrics.tokens_adopted_total), (2 * CHUNK) as u64);
     assert_eq!(loaded(&metrics.suffix_tokens_total), (n - 2 * CHUNK) as u64);
     assert_eq!(loaded(&metrics.local_hit_tokens_total), 0);
-    assert_eq!(warm.cached_tokens, 2 * CHUNK, "the request reports the reuse");
+    assert_eq!(
+        warm.cached_tokens,
+        2 * CHUNK,
+        "the request reports the reuse"
+    );
     // The prefill really ran the suffix only.
     assert_eq!(
         b.prefill_forward_lengths.iter().sum::<usize>(),

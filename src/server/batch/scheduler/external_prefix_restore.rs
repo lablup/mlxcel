@@ -165,7 +165,10 @@ impl BatchScheduler {
     /// Whether `need` blocks are acquirable beyond every reservation, after
     /// evicting cold local prefixes if that is what it takes.
     fn external_restore_room(&mut self, need: usize) -> bool {
-        if self.available_paged_blocks().is_none_or(|free| free >= need) {
+        if self
+            .available_paged_blocks()
+            .is_none_or(|free| free >= need)
+        {
             return true;
         }
         reclaim_blocks(self, need, usize::MAX, None, false).fits
@@ -332,6 +335,10 @@ impl BatchScheduler {
             return self.abandon_external_restore(runtime, parked, FallbackReason::CapacityLost);
         }
         let mut seq = *parked.seq;
+        // The attach writes pool blocks, as this request's prefill would:
+        // settle any prebuilt decode lookahead first, the way a prefill
+        // action does (#632, #3669).
+        self.prepare_admission();
         match self.attach_external_prefix(
             runtime,
             seq_id,
@@ -365,7 +372,9 @@ impl BatchScheduler {
                     "external prefix attach failed ({err}); prefilling cold"
                 );
                 runtime.metrics.record_frontiers(frontiers);
-                runtime.metrics.record_fallback(FallbackReason::AttachFailed);
+                runtime
+                    .metrics
+                    .record_fallback(FallbackReason::AttachFailed);
                 if !self.rebind_sequence_cold(&mut seq) {
                     return;
                 }
@@ -476,7 +485,8 @@ impl BatchScheduler {
                     if lo < hi {
                         let base = side * half;
                         bytes.extend_from_slice(
-                            &staged.shards[layer][base + (lo - start) * row..base + (hi - start) * row],
+                            &staged.shards[layer]
+                                [base + (lo - start) * row..base + (hi - start) * row],
                         );
                     }
                 }
@@ -508,7 +518,9 @@ impl BatchScheduler {
         to: usize,
     ) -> Result<(), String> {
         let pool = self.engine.pool();
-        let state = pool.get_paged_state(seq_id).ok_or("the sequence vanished")?;
+        let state = pool
+            .get_paged_state(seq_id)
+            .ok_or("the sequence vanished")?;
         let blocks = pool.paged_pool_ref().ok_or("no paged pool")?;
         let block = state.block_size.max(1);
         for (layer_idx, layer) in state.layers.iter().enumerate() {

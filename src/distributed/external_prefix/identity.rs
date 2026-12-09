@@ -139,7 +139,10 @@ impl ModelIdentity {
         ensure!(!namespace.is_empty(), "external prefix namespace is empty");
         let weights = match weights_revision {
             Some(revision) => {
-                ensure!(!revision.is_empty(), "external prefix weights revision is empty");
+                ensure!(
+                    !revision.is_empty(),
+                    "external prefix weights revision is empty"
+                );
                 format!("rev:{revision}").into_bytes()
             }
             None => {
@@ -313,7 +316,9 @@ mod tests {
         std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
         std::fs::remove_file(dir.path().join("tokenizer_config.json")).unwrap();
         assert!(ModelIdentity::from_model_dir(dir.path(), "ns", None, None, "static").is_err());
-        assert!(ModelIdentity::from_model_dir(model_dir().path(), "", None, None, "static").is_err());
+        assert!(
+            ModelIdentity::from_model_dir(model_dir().path(), "", None, None, "static").is_err()
+        );
     }
 
     #[test]
@@ -337,7 +342,16 @@ mod tests {
         assert_ne!(f16.fingerprint, bf16.fingerprint);
         assert_eq!(f16.chunk_tokens, 64);
         // float32 KV and a chunk that splits a block are not representable.
-        assert!(runtime_layout(PoolGeometry { dtype: 10, ..geometry }, 64).is_err());
+        assert!(
+            runtime_layout(
+                PoolGeometry {
+                    dtype: 10,
+                    ..geometry
+                },
+                64
+            )
+            .is_err()
+        );
         assert!(runtime_layout(geometry, 48).is_err());
     }
 }

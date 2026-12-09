@@ -337,7 +337,8 @@ fn quota_evicts_the_coldest_chunk_and_refuses_what_cannot_fit() {
         store.used_bytes().unwrap()
     };
     let begin_estimate = |spec: &ChunkSpec| {
-        objects(spec, 0).0.len() as u64 + (spec.payload_bytes() as u64 + 256) * spec.shard_count() as u64
+        objects(spec, 0).0.len() as u64
+            + (spec.payload_bytes() as u64 + 256) * spec.shard_count() as u64
     };
     // Room for two stored chunks plus the admission estimate of a third.
     let two = FsLimits {

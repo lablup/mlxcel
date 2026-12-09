@@ -141,8 +141,7 @@ pub struct BatchMetrics {
     pub prompt_cache_entries: AtomicU64,
     /// External prefix tier counters (issue #3699), shared with the tier's
     /// I/O worker. Reports nothing until the tier is configured.
-    pub external_prefix:
-        Arc<crate::distributed::external_prefix::metrics::ExternalPrefixMetrics>,
+    pub external_prefix: Arc<crate::distributed::external_prefix::metrics::ExternalPrefixMetrics>,
 }
 
 impl Default for BatchMetrics {

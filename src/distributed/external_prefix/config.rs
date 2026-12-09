@@ -82,56 +82,61 @@ pub struct ExternalPrefixArgs {
     /// Off when unset. Requires the prompt cache and a text-only
     /// full-attention model on the paged FP16 KV backend; startup fails
     /// otherwise. Also reads `MLXCEL_EXTERNAL_PREFIX_DIR`.
-    #[arg(long = "external-prefix-dir", env = "MLXCEL_EXTERNAL_PREFIX_DIR")]
+    #[arg(
+        long = "external-prefix-dir",
+        value_name = "DIR",
+        env = "MLXCEL_EXTERNAL_PREFIX_DIR"
+    )]
     pub external_prefix_dir: Option<PathBuf>,
 
     /// Deployment namespace bound into every external prefix key. Replicas
     /// share prefixes only under the same namespace (default `default`).
     #[arg(
         long = "external-prefix-namespace",
+        value_name = "NAME",
         env = "MLXCEL_EXTERNAL_PREFIX_NAMESPACE"
     )]
     pub external_prefix_namespace: Option<String>,
 
     /// Tokens per external prefix chunk (default 256). Must be a multiple of
     /// the paged KV block size (32).
-    #[arg(long = "external-prefix-chunk-tokens")]
+    #[arg(long = "external-prefix-chunk-tokens", value_name = "N")]
     pub external_prefix_chunk_tokens: Option<usize>,
 
     /// Byte quota of the external prefix directory (default 4 GiB). The least
     /// recently used chunks are evicted to stay under it.
-    #[arg(long = "external-prefix-quota-bytes")]
+    #[arg(long = "external-prefix-quota-bytes", value_name = "BYTES")]
     pub external_prefix_quota_bytes: Option<u64>,
 
     /// Seconds an external prefix chunk survives without a lookup (default
     /// 86400).
-    #[arg(long = "external-prefix-ttl-seconds")]
+    #[arg(long = "external-prefix-ttl-seconds", value_name = "SECONDS")]
     pub external_prefix_ttl_seconds: Option<u64>,
 
     /// Host memory, in bytes, that external prefix reads and writes may stage
     /// at once (default 256 MiB). Publications that do not fit are dropped.
-    #[arg(long = "external-prefix-staging-bytes")]
+    #[arg(long = "external-prefix-staging-bytes", value_name = "BYTES")]
     pub external_prefix_staging_bytes: Option<usize>,
 
     /// Milliseconds a request waits for an external prefix restore before it
     /// prefills from its local boundary (default 1000).
-    #[arg(long = "external-prefix-restore-timeout-ms")]
+    #[arg(long = "external-prefix-restore-timeout-ms", value_name = "MS")]
     pub external_prefix_restore_timeout_ms: Option<u64>,
 
     /// External prefix restores in flight at once (default 8); further
     /// requests skip the tier.
-    #[arg(long = "external-prefix-max-pending-reads")]
+    #[arg(long = "external-prefix-max-pending-reads", value_name = "N")]
     pub external_prefix_max_pending_reads: Option<usize>,
 
     /// Queued external prefix publications (default 16); further ones are
     /// dropped.
-    #[arg(long = "external-prefix-max-pending-writes")]
+    #[arg(long = "external-prefix-max-pending-writes", value_name = "N")]
     pub external_prefix_max_pending_writes: Option<usize>,
 
     /// Immutable weights revision bound into every external prefix key, for
     /// example the hub commit hash. When unset the server hashes the weight
     /// files once at startup.
-    #[arg(long = "external-prefix-weights-revision")]
+    #[arg(long = "external-prefix-weights-revision", value_name = "REV")]
     pub external_prefix_weights_revision: Option<String>,
 }
 
@@ -141,11 +146,26 @@ impl ExternalPrefixArgs {
     pub fn resolve(&self) -> Result<Option<ExternalPrefixConfig>, String> {
         let Some(dir) = self.external_prefix_dir.clone() else {
             let stray = [
-                ("--external-prefix-namespace", self.external_prefix_namespace.is_some()),
-                ("--external-prefix-chunk-tokens", self.external_prefix_chunk_tokens.is_some()),
-                ("--external-prefix-quota-bytes", self.external_prefix_quota_bytes.is_some()),
-                ("--external-prefix-ttl-seconds", self.external_prefix_ttl_seconds.is_some()),
-                ("--external-prefix-staging-bytes", self.external_prefix_staging_bytes.is_some()),
+                (
+                    "--external-prefix-namespace",
+                    self.external_prefix_namespace.is_some(),
+                ),
+                (
+                    "--external-prefix-chunk-tokens",
+                    self.external_prefix_chunk_tokens.is_some(),
+                ),
+                (
+                    "--external-prefix-quota-bytes",
+                    self.external_prefix_quota_bytes.is_some(),
+                ),
+                (
+                    "--external-prefix-ttl-seconds",
+                    self.external_prefix_ttl_seconds.is_some(),
+                ),
+                (
+                    "--external-prefix-staging-bytes",
+                    self.external_prefix_staging_bytes.is_some(),
+                ),
                 (
                     "--external-prefix-restore-timeout-ms",
                     self.external_prefix_restore_timeout_ms.is_some(),
@@ -239,7 +259,12 @@ mod tests {
             external_prefix_chunk_tokens: Some(64),
             ..Default::default()
         };
-        assert!(stray.resolve().unwrap_err().contains("--external-prefix-dir"));
+        assert!(
+            stray
+                .resolve()
+                .unwrap_err()
+                .contains("--external-prefix-dir")
+        );
     }
 
     #[test]
@@ -255,7 +280,10 @@ mod tests {
         assert_eq!(config.namespace, "team-a");
         assert_eq!(config.chunk_tokens, 64);
         assert_eq!(config.restore_timeout, Duration::from_millis(250));
-        assert_eq!(config.quota_bytes, ExternalPrefixConfig::DEFAULT_QUOTA_BYTES);
+        assert_eq!(
+            config.quota_bytes,
+            ExternalPrefixConfig::DEFAULT_QUOTA_BYTES
+        );
         let zero = ExternalPrefixArgs {
             external_prefix_quota_bytes: Some(0),
             ..args

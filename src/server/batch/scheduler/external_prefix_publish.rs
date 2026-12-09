@@ -204,11 +204,7 @@ impl BatchScheduler {
         blocks: &[Vec<PagedBlockId>],
         payload_bytes: usize,
     ) -> Result<Vec<Box<[u8]>>, String> {
-        let pool = self
-            .engine
-            .pool()
-            .paged_pool_ref()
-            .ok_or("no paged pool")?;
+        let pool = self.engine.pool().paged_pool_ref().ok_or("no paged pool")?;
         let mut shards = Vec::with_capacity(blocks.len());
         for (layer_idx, ids) in blocks.iter().enumerate() {
             let mut keys = Vec::with_capacity(ids.len());
