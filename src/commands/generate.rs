@@ -2842,6 +2842,20 @@ fn run_offline_mtp(
         ));
     }
 
+    // Mellum (#3263): the same single call the server's `mtp_capable_target`
+    // makes. The verify replays decode steps, so only the rollback's FP16
+    // rotating-storage requirement can decline.
+    if let LoadedModel::Mellum(mellum) = model
+        && !mellum.mtp_exactness_allows(block_size)
+    {
+        return Err(anyhow!(
+            "Mellum MTP speculative decoding declined at --draft-block-size {block_size}: \
+             the verify rollback needs FP16 sliding-window caches and at least two rows. \
+             Use the default --kv-cache-mode and a block size from 2 to 16, or omit \
+             --draft-model."
+        ));
+    }
+
     // Resolve the concrete target reference the drafter binds to, and reject any
     // non-MTP-capable target. Mirrors the server burst dispatch
     // (`run_mtp_burst`): bind to the same concrete Gemma 4 model the adapter
@@ -2886,6 +2900,7 @@ fn run_offline_mtp(
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
         LoadedModel::Glm4MoeLite(glm) => glm as &dyn LanguageModel,
+        LoadedModel::Mellum(mellum) => mellum as &dyn LanguageModel,
         // Nemotron-H (#3260): text model, or the Omni wrapper Nemotron 3.5
         // Super VL loads as.
         LoadedModel::NemotronH(nemotron) => nemotron as &dyn LanguageModel,
@@ -2894,7 +2909,7 @@ fn run_offline_mtp(
             return Err(anyhow!(
                 "--draft-kind mtp is only supported for Gemma 4 (text, VLM, or \
                  Unified), Qwen 3.5 (text or VLM), Qwen3.8-Flash-Next (qwen4_exp), \
-                 Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), and Nemotron-H \
+                 Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), Mellum, and Nemotron-H \
                  (text or Omni VLM) targets; the \
                  loaded target is not MTP-capable. Use --prompt-lookup for speculation \
                  without a drafter checkpoint, or omit --draft-model."
@@ -3060,6 +3075,17 @@ fn run_offline_mtp(
         // MTP fallback slot, the offline / single-row CLI shape.
         LoadedModel::Glm4MoeLite(glm) => drive_offline_mtp(
             mlxcel::models::glm4_moe_lite_mtp_target::Glm4MoeLiteMtpTargetAdapter::new(glm, None),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
+        // Mellum (#3263): the wrapper's fallback slot, the slot classic
+        // `mlxcel generate` decodes on.
+        LoadedModel::Mellum(mellum) => drive_offline_mtp(
+            mlxcel::models::mellum_mtp_target::MellumMtpTargetAdapter::fallback(mellum),
             drafter,
             prompt_tokens,
             max_tokens,

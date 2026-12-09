@@ -370,6 +370,9 @@ pub fn drafter_kind_by_model_type() -> &'static HashMap<&'static str, DrafterKin
         // drafter (it reuses the `qwen4_exp` QSA layer, MoE block and
         // hyper-connection mixer), refused by name in [`load_drafter`].
         m.insert(QWEN4_EXP_MTP_MODEL_TYPE, DrafterKind::Mtp);
+        // A split Mellum MTP head (issue #3263), built in the binary crate
+        // because it reuses the `mellum` decoder layer.
+        m.insert(MELLUM_MTP_MODEL_TYPE, DrafterKind::Mtp);
         // The Nemotron-H native MTP head (`nemotron_h_mtp`, issue #3260):
         // built in the binary crate too (it reuses the Nemotron-H attention
         // and LatentMoE blocks), refused by name in [`load_drafter`].
@@ -605,6 +608,18 @@ pub const GLM4_MOE_LITE_MTP_MODEL_TYPE: &str = "glm4_moe_lite_mtp";
 /// Public for the same reason as [`GLM4_MOE_LITE_MTP_MODEL_TYPE`]: the drafter
 /// is built by the binary crate's `mlxcel::models::drafter_loader`.
 pub const QWEN4_EXP_MTP_MODEL_TYPE: &str = "qwen4_exp_mtp";
+
+/// `model_type` of a split Mellum MTP head (upstream `MellumMTPSplitter`,
+/// issue #3263). The drafter reuses the `mellum` decoder layer, so the binary
+/// crate's `mlxcel::models::drafter_loader` builds it and core refuses it by
+/// name.
+pub const MELLUM_MTP_MODEL_TYPE: &str = "mellum_mtp";
+
+/// `model_type` of a Mellum target checkpoint. Passed as its own drafter, a
+/// checkpoint that bundles the `mtp.*` head resolves to [`DrafterKind::Mtp`]
+/// through the generic bundled-MTP detection and is built by the binary crate
+/// (issue #3263).
+pub const MELLUM_MODEL_TYPE: &str = "mellum";
 
 /// `model_type` of a Qwen3.8-Flash-Next (`qwen4_exp`) target checkpoint.
 /// Passed as its own drafter, a checkpoint that keeps its `mtp.*` head
@@ -1009,6 +1024,33 @@ pub fn peek_qwen35_mtp_configured_block_size(model_path: &Path) -> Option<usize>
 /// Used by `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_glm4_moe_lite_mtp_configured_block_size(model_path: &Path) -> Option<usize> {
     peek_configured_block_size_for(model_path, GLM4_MOE_LITE_MTP_MODEL_TYPE)
+}
+
+/// Default verify width of a Mellum MTP head at `model_path` (issue #3263):
+/// a split `mellum_mtp` directory's `block_size` (upstream default 2), or
+/// `num_nextn_predict_layers + 1` for a `mellum` checkpoint that declares its
+/// bundled head. The verify replays each row as a classic decode step, so a
+/// wider block only adds rejected steps. `None` for any other directory.
+///
+/// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
+pub fn peek_mellum_mtp_configured_block_size(model_path: &Path) -> Option<usize> {
+    let bytes = fs::read(model_path.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let as_usize = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    match config
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)?
+    {
+        MELLUM_MTP_MODEL_TYPE => Some(as_usize(config.get("block_size")).unwrap_or(2)),
+        MELLUM_MODEL_TYPE => as_usize(config.get("num_nextn_predict_layers"))
+            .filter(|&depth| depth > 0)
+            .map(|depth| depth + 1),
+        _ => None,
+    }
 }
 
 /// Derive Inkling's default verify width (`num_mtp_layers + 2`) from its
@@ -2140,6 +2182,14 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                         model_type: mt.to_string(),
                     })
                 }
+                // The Mellum MTP head, split or bundled in the target
+                // checkpoint (issue #3263): it runs the binary crate's
+                // `mellum` decoder layer.
+                Some(mt @ (MELLUM_MTP_MODEL_TYPE | MELLUM_MODEL_TYPE)) => {
+                    Err(DrafterError::BinaryCrateDrafter {
+                        model_type: mt.to_string(),
+                    })
+                }
                 // The Nemotron-H head (#3260), split or embedded in its
                 // target checkpoint: its layers are the binary crate's
                 // Nemotron-H blocks.
@@ -2344,9 +2394,11 @@ mod tests {
             map.get(DEEPSEEK_V41_DSPARK_MODEL_TYPE),
             Some(&DrafterKind::Dflash)
         );
+        // The split Mellum MTP head (issue #3263).
+        assert_eq!(map.get(MELLUM_MTP_MODEL_TYPE), Some(&DrafterKind::Mtp));
         // The Nemotron-H native MTP head (issue #3260).
         assert_eq!(map.get("nemotron_h_mtp"), Some(&DrafterKind::Mtp));
-        assert_eq!(map.len(), 8);
+        assert_eq!(map.len(), 9);
     }
 
     #[test]
@@ -2362,6 +2414,53 @@ mod tests {
             matches!(err, DrafterError::BinaryCrateDrafter { ref model_type } if model_type == "qwen4_exp_mtp"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn mellum_heads_default_to_their_configured_verify_width() {
+        let split = tempdir().unwrap();
+        write_drafter_config(&split, Some(MELLUM_MTP_MODEL_TYPE));
+        assert_eq!(peek_mellum_mtp_configured_block_size(split.path()), Some(2));
+        let bundled = tempdir().unwrap();
+        fs::write(
+            bundled.path().join("config.json"),
+            r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            peek_mellum_mtp_configured_block_size(bundled.path()),
+            Some(2)
+        );
+        let other = tempdir().unwrap();
+        write_drafter_config(&other, Some("qwen3_5_mtp"));
+        assert_eq!(peek_mellum_mtp_configured_block_size(other.path()), None);
+    }
+
+    #[test]
+    fn mellum_heads_resolve_to_mtp_and_are_refused_by_name_here() {
+        // Issue #3263: a split `mellum_mtp` head, and a `mellum` target that
+        // bundles its `mtp.*` head passed again as its own drafter, both
+        // resolve to MTP and are built by the binary crate.
+        let split = tempdir().unwrap();
+        write_drafter_config(&split, Some(MELLUM_MTP_MODEL_TYPE));
+        let bundled = tempdir().unwrap();
+        fs::write(
+            bundled.path().join("config.json"),
+            r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        write_one_tensor(&bundled.path().join("model.safetensors"), "mtp.fc.weight");
+        for (dir, model_type) in [
+            (&split, MELLUM_MTP_MODEL_TYPE),
+            (&bundled, MELLUM_MODEL_TYPE),
+        ] {
+            assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+            let err = load(dir.path(), None).expect_err("must refuse");
+            assert!(
+                matches!(err, DrafterError::BinaryCrateDrafter { model_type: ref mt } if mt == model_type),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     /// A one-tensor safetensors file whose header names `name`.

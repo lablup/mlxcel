@@ -351,3 +351,104 @@ fn sanitize_refuses_a_mismatched_expert_plane() {
         "{err}"
     );
 }
+
+/// The bundled MTP head's tensors are not the target's: the target loader
+/// drops every `mtp.*` key so a checkpoint that ships the head loads as a plain
+/// target (issue #3263).
+#[test]
+fn sanitize_drops_mtp_tensors() {
+    let args = tiny_config(false);
+    let mut weights = tiny_weights(&args);
+    weights.insert("mtp.fc.weight".into(), zeros(&[8, 16]));
+    weights.insert(
+        "mtp.layers.0.mlp.experts.0.up_proj.weight".into(),
+        zeros(&[4, 8]),
+    );
+    MellumModel::sanitize(&mut weights, &args).expect("sanitize");
+    assert!(weights.keys().all(|k| !k.starts_with("mtp.")));
+    MellumModel::from_weights(&weights, &args).expect("loads as a plain target");
+}
+
+/// A tiny Mellum with non-degenerate weights and a 4-token sliding window, so
+/// a short prompt wraps the rotating ring.
+fn tiny_random_wrapper() -> super::mellum::MellumWrapper {
+    let mut args = tiny_config(false);
+    args.sliding_window = 4;
+    let mut weights = tiny_weights(&args);
+    // Sorted: the map's iteration order differs between instances.
+    let mut names: Vec<String> = weights.keys().cloned().collect();
+    names.sort();
+    for (salt, name) in names.iter().enumerate() {
+        let shape = mlxcel_core::array_shape(&weights[name]);
+        let n: i32 = shape.iter().product();
+        let norm = name.ends_with("norm.weight");
+        let values: Vec<f32> = (0..n as usize)
+            .map(|i| {
+                let v = ((i * 31 + salt * 17) % 23) as f32 / 23.0 - 0.5;
+                if norm { 1.0 + 0.2 * v } else { 0.6 * v }
+            })
+            .collect();
+        weights.insert(name.clone(), mlxcel_core::from_slice_f32(&values, &shape));
+    }
+    MellumModel::sanitize(&mut weights, &args).expect("sanitize");
+    super::mellum::MellumWrapper::new(MellumModel::from_weights(&weights, &args).expect("build"))
+}
+
+fn logits_of(array: &mlxcel_core::MlxArray) -> Vec<f32> {
+    let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&array);
+    mlxcel_core::array_to_raw_bytes(&array)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes")))
+        .collect()
+}
+
+/// The MTP verify past the sliding window, rolled back to any accepted
+/// prefix, leaves the state the classic chain over that prefix leaves: the
+/// next decode step's logits are identical (issue #3263).
+#[test]
+fn sliding_rollback_after_verify_matches_shorter_forward() {
+    let prompt = [1, 5, 2, 7, 3, 6, 4];
+    let block = [2, 6, 1];
+    let next = [5];
+    let whole = 0..prompt.len();
+    let mut diffs = Vec::new();
+    for keep in 0..=block.len() {
+        let spec = tiny_random_wrapper();
+        spec.mtp_prefill_for_sequence(&prompt, std::slice::from_ref(&whole), None);
+        spec.mtp_verify_for_sequence(&block, None);
+        spec.mtp_rollback_for_sequence(None, (block.len() - keep) as i32)
+            .expect("rollback");
+        assert_eq!(
+            spec.mtp_cache_offset_for_sequence(None),
+            (prompt.len() + keep) as i32
+        );
+        let (spec_logits, _) = spec.mtp_verify_for_sequence(&next, None);
+
+        // The classic chain through the plain `LanguageModel::forward` path
+        // (no lookahead scope, no undo log): prefill, then one decode step
+        // per kept token.
+        let chain = tiny_random_wrapper();
+        let classic = |ids: &[i32]| {
+            let ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+            mlxcel_core::generate::LanguageModel::forward(&chain, &ids, &mut [], None)
+        };
+        classic(&prompt);
+        for &token in &block[..keep] {
+            classic(&[token]);
+        }
+        let chain_logits = classic(&next);
+
+        let (a, b) = (logits_of(&spec_logits), logits_of(&chain_logits));
+        let diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        diffs.push((keep, diff));
+    }
+    assert!(
+        diffs.iter().all(|(_, diff)| *diff == 0.0),
+        "max |logit difference| per kept count: {diffs:?}"
+    );
+}

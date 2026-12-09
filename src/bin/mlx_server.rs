@@ -732,8 +732,8 @@ struct ServerArgs {
     /// A target checkpoint that keeps its own MTP head (Inkling, a Nemotron 3.5
     /// Super VL `nemotron_h_omni` checkpoint, a
     /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
-    /// with `mtp.*` tensors, or a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
-    /// issue #2400) is
+    /// with `mtp.*` tensors, a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
+    /// issue #2400, or a Mellum checkpoint with `mtp.*` tensors) is
     /// passed again here, as the same directory as `--model`.
     ///
     /// Whether the singleton (B=1) speculative burst runs is decided by an
