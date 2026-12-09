@@ -1087,11 +1087,7 @@ impl FalconH1Model {
             head.forward(&h)
         } else {
             let logits = self.embed_tokens.as_linear(&h);
-            if self.tied_head_factor != 1.0 {
-                mlxcel_core::multiply_scalar(&logits, self.tied_head_factor)
-            } else {
-                logits
-            }
+            scale_tied_head_logits(logits, self.tied_head_factor)
         }
     }
 
@@ -1165,11 +1161,7 @@ impl FalconH1Model {
             head.forward(&h)
         } else {
             let logits = self.embed_tokens.as_linear(&h);
-            if self.tied_head_factor != 1.0 {
-                mlxcel_core::multiply_scalar(&logits, self.tied_head_factor)
-            } else {
-                logits
-            }
+            scale_tied_head_logits(logits, self.tied_head_factor)
         }
     }
 
@@ -1198,6 +1190,17 @@ impl FalconH1Model {
         } else {
             args.attention_in_multiplier
         };
+        // The correction assumes mlx-lm's `sanitize()` (checked on 0.32.2),
+        // which folds `attention_in_multiplier` into q_proj and k_proj but not
+        // v_proj. Logged like the bias fold above, so a conversion from a
+        // future mlx-lm that closes the gap is visible if it is applied twice.
+        if value_input_multiplier != 1.0 {
+            tracing::info!(
+                "Falcon-H1: mlx-lm conversion, scaling the v_proj input by \
+                 attention_in_multiplier {value_input_multiplier}, which mlx-lm (0.32.2) does \
+                 not fold into v_proj"
+            );
+        }
 
         let gs = args.group_size();
         let bits = args.bits();
@@ -1361,6 +1364,27 @@ impl FalconH1Model {
             fallback: RefCell::new(internal_caches),
         })
     }
+}
+
+/// Multiply tied-head logits by `factor`, the
+/// `lm_head_multiplier / embedding_multiplier` ratio.
+///
+/// A subnormal factor is applied as a normal factor times an exact power of
+/// two: Metal flushes a subnormal scalar operand to zero, which turned every
+/// logit to 0 even where the product is a normal f32. Scaling a subnormal by
+/// 2^64 is exact, and so is the final 2^-64 step for any normal result, so
+/// normal logits keep the single-multiply bits; only a product that is itself
+/// subnormal may still be flushed (issue #3806).
+fn scale_tied_head_logits(logits: UniquePtr<MlxArray>, factor: f32) -> UniquePtr<MlxArray> {
+    if factor == 1.0 {
+        return logits;
+    }
+    if factor != 0.0 && !factor.is_normal() {
+        const SHIFT: i32 = 64;
+        let scaled = mlxcel_core::multiply_scalar(&logits, factor * 2f32.powi(SHIFT));
+        return mlxcel_core::multiply_scalar(&scaled, 2f32.powi(-SHIFT));
+    }
+    mlxcel_core::multiply_scalar(&logits, factor)
 }
 
 // Weight sanitize.

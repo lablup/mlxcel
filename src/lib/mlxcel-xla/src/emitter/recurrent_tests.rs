@@ -695,8 +695,13 @@ fn checkpoint_cross_check_bounds_every_ssm_dim() {
         }
     }
     write(&mlx);
-    c.validate_recurrent_checkpoint(dir.path())
-        .expect("MLX conv layout");
+    // Only Falcon-H1 adopts a layout (#3806): a plain Mamba2 scheme applies
+    // no runtime multiplier, so it accepts the MLX layout and reports none.
+    assert_eq!(
+        c.validate_recurrent_checkpoint(dir.path()),
+        Ok(None),
+        "MLX conv layout"
+    );
 
     // A config asking for a larger state than the checkpoint holds is refused.
     let mut wider = c.clone();
