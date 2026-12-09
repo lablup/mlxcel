@@ -2747,8 +2747,16 @@ fn runtime_kind_for_maps_qwen3_moe_to_its_runtime() {
 /// #2405 acceptance: an f16 Qwen3 MoE (8 experts, a dense layer between two
 /// sparse ones) gives the single-rank logits at tp 2 and 4 within 1e-3, on a
 /// prompt whose tokens route to more experts than any one token picks.
+///
+/// The unquantized MoE plane reaches MLX through `gather_mm`, whose CPU
+/// backend implements float32 only, so an f16 stack is a GPU-backend property
+/// and this returns early on the CPU. `SwitchLinear::from_stacked_parts`
+/// refuses the load there rather than aborting the first routed pass.
 #[test]
 fn tensor_parallel_qwen3_moe_f16_matches_single_rank_logits() {
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_qwen3_moe_args();
     let weights = cast_weight_map(

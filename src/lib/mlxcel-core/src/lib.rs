@@ -5097,6 +5097,10 @@ pub mod rope_parameters;
 // target config in the model crate and the MTP drafter config here (#3215).
 pub mod gemma4_per_layer;
 
+// Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
+// from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
+pub mod falcon_h1_layout;
+
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
 // that choice from inside a chunked prefill (Phi-3 / Phi-4 LongRoPE, #1358).
@@ -5279,7 +5283,7 @@ mod grouped_gemm_arch_tests;
 #[path = "grouped_gemm_numeric_tests.rs"]
 mod grouped_gemm_numeric_tests;
 
-// Where the CUDA sorted GatherQMM leaves the per-pair kernels for the #629
+// Where CUDA affine sorted GatherQMM leaves the per-pair kernels for the #629
 // dequantize + grouped GEMM path (`MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS`, default
 // 22 pairs per expert): below it a sorted gather has the unsorted gather's
 // bits, from it the float grouped GEMM's. Needs a CUDA default device; skips

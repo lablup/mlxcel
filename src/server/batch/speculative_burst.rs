@@ -595,11 +595,14 @@ pub(crate) fn mtp_b1_burst_enabled(target_supports_batching: bool) -> bool {
 /// matching classic attention geometry; that correction has a measured cost,
 /// so the pre-probe #1217 speedups are not promises for the corrected path.
 /// See docs/benchmark_results/versions/v0.8.0.md#gemma4-31b-mtp-exactness-2026-09-26.
-/// Used by: Gemma 4 and Qwen 3.5 MTP policy fallback.
 ///
 /// `wide_quantized_projections` is the host's Apple GPU generation reduced to
 /// the one property that decides whether a verify block amortizes; see
 /// [`mtp_b1_burst_enabled`] for what it is and what measured it.
+///
+/// Used by: `mtp_b1_burst_enabled` and `MtpPolicy::static_default`, i.e.
+///          every MTP target family: Gemma 4, Qwen 3.5, qwen4_exp
+///          (Qwen3.8-Flash-Next) and qwen4_moe (Qwen4-35B-A3B).
 pub(crate) fn mtp_b1_default(
     env_override: Option<&str>,
     target_supports_batching: bool,

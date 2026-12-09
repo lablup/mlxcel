@@ -25,6 +25,8 @@
 
 use serde_json::Value;
 
+use crate::models::deepseek_v32::IndexerType;
+
 use super::partition::LayerAdjacencyGroup;
 
 /// Populate the per-layer byte vector, accounting for MoE expert layers
@@ -365,16 +367,25 @@ fn kimi_k3_per_layer_bytes(
 
 /// Build the adjacency constraints implied by the model type.
 ///
-/// Currently Gemma 4 is the only supported model with a mandatory adjacency
-/// invariant: each of its `num_kv_shared_layers` consumers reads its keys
-/// and values from the most recent earlier layer with the same
-/// `layer_types[i]` value.
+/// Two supported families have a mandatory adjacency invariant:
+///
+/// - Gemma 4: each of its `num_kv_shared_layers` consumers reads its keys
+///   and values from the most recent earlier layer with the same
+///   `layer_types[i]` value.
+/// - `glm_moe_dsa`: each `shared` DSA indexer layer (`#2964`) reuses the
+///   top-k selection of the nearest earlier `full` layer, so a stage
+///   boundary between the producer and its consumer would leave the consumer
+///   without the selection it reads.
+///
 pub(super) fn build_adjacency(
     root: &Value,
     text: Option<&Value>,
     model_type: &str,
     num_layers: usize,
 ) -> Vec<LayerAdjacencyGroup> {
+    if model_type == "glm_moe_dsa" {
+        return glm_moe_dsa_adjacency(text.unwrap_or(root), num_layers);
+    }
     let mut out = Vec::new();
     if !(model_type == "gemma4" || model_type == "gemma4_vlm") {
         return out;
@@ -411,6 +422,41 @@ pub(super) fn build_adjacency(
                     consumer, source
                 ),
             });
+        }
+    }
+    out
+}
+
+/// The adjacency groups of a `glm_moe_dsa` config's IndexShare schedule.
+///
+/// A `shared` layer reuses the top-k selection of the nearest earlier `full`
+/// layer, so every stage boundary between the two would break the consumer.
+/// Groups are pushed in ascending consumer order, so `forbidden_boundaries`
+/// and `validate_adjacency` report the lowest offending consumer first. A
+/// schedule that does not resolve emits nothing: the model refuses such a
+/// config at load, and a partitioner must not invent constraints for it.
+fn glm_moe_dsa_adjacency(text: &Value, num_layers: usize) -> Vec<LayerAdjacencyGroup> {
+    let Some(schedule) = crate::models::glm_moe_dsa::indexshare::indexer_schedule(text, num_layers)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut producer = None;
+    for (layer, kind) in schedule.iter().enumerate() {
+        match kind {
+            IndexerType::Full => producer = Some(layer),
+            IndexerType::Shared => {
+                // `resolve` rejects a `shared` layer 0, so a producer always
+                // exists by here; skip defensively rather than panic.
+                let Some(p) = producer else { continue };
+                out.push(LayerAdjacencyGroup {
+                    layers: p..(layer + 1),
+                    reason: format!(
+                        "glm_moe_dsa shared DSA indexer layer {layer} reuses the top-k \
+                         selection of its producer layer {p}"
+                    ),
+                });
+            }
         }
     }
     out

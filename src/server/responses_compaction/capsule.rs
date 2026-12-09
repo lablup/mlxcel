@@ -300,5 +300,6 @@ pub(crate) fn input_item_to_json(item: &ResponseInputItem) -> Value {
             "approve": approve,
             "reason": reason,
         }),
+        ResponseInputItem::CompactionTrigger => json!({"type": "compaction_trigger"}),
     }
 }

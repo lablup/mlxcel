@@ -275,9 +275,9 @@ enum GatherCase {
     DecodeUnsorted,
     /// `SwitchGLU` prefill below the sort threshold: 6 tokens x 4 experts.
     PrefillUnsorted,
-    /// `SwitchGLU` prefill above the sort threshold: 32 tokens x 4 experts,
+    /// `SwitchGLU` prefill above the sort threshold: the given token count x 4 experts,
     /// sorted through `gather_sort`, which selects the sorted rhs schedule.
-    PrefillSorted,
+    PrefillSorted(usize),
     /// One shared activation row gathered against 32 sorted expert slots,
     /// four per expert, the sorted schedule with a zero activation stride.
     /// The slot count is load-bearing: the ROCm schedule needs `B >= 16` and
@@ -293,7 +293,7 @@ const DENSE_ROWS: [usize; 3] = [1, 4, 64];
 const GATHER_CASES: [GatherCase; 5] = [
     GatherCase::DecodeUnsorted,
     GatherCase::PrefillUnsorted,
-    GatherCase::PrefillSorted,
+    GatherCase::PrefillSorted(32),
     GatherCase::SortedSharedActivation,
     GatherCase::MultiRow,
 ];
@@ -336,8 +336,8 @@ fn run_gather(
             );
             (mlxcel_core::astype(&x, act_dtype), indices, false, top_k)
         }
-        GatherCase::PrefillSorted => {
-            let (tokens, top_k) = (32, 4);
+        GatherCase::PrefillSorted(tokens) => {
+            let top_k = 4;
             let x = mlxcel_core::from_slice_f32(
                 &synthetic(tokens * k, 11),
                 &[tokens as i32, 1, 1, k as i32],
@@ -510,7 +510,9 @@ fn mxfp4_gather_qmm_matches_host_reference() {
 
 /// Unlike the 320-wide tail cases, this width admits CUDA's sorted RHS GEMM.
 /// gather_sort expands 32 tokens x 4 experts into 128 physical rows, also
-/// exercising the consumer Blackwell 128-row CTA policy.
+/// exercising the consumer Blackwell 128-row CTA policy. The 64-token case
+/// has 32 rows per expert: above the affine grouped-GEMM threshold, but in
+/// the tiled block-float prefill range (#3757).
 #[test]
 fn mxfp_sorted_prefill_aligned_width_matches_host_reference() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -518,7 +520,7 @@ fn mxfp_sorted_prefill_aligned_width_matches_host_reference() {
         check_gather(
             mode,
             384,
-            &[GatherCase::PrefillSorted],
+            &[GatherCase::PrefillSorted(32), GatherCase::PrefillSorted(64)],
             &[ACTIVATIONS[0], ACTIVATIONS[1]],
         );
     }

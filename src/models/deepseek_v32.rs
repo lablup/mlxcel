@@ -1738,6 +1738,7 @@ fn load_stacked_switch_linear(
         ));
     }
     if !weights.contains_key(&format!("{stacked}.scales")) {
+        crate::models::switch_layers::refuse_cpu_half_expert_plane(&stacked, &weight)?;
         return Ok(Some(SwitchLinear::Regular { weight }));
     }
     validate_expert_quantization_params(&stacked, group_size, bits)?;
@@ -1828,6 +1829,10 @@ fn load_switch_linear(
             )?);
         }
         let weight = mlxcel_core::utils::stack_arrays(&expert_weights, 0);
+        crate::models::switch_layers::refuse_cpu_half_expert_plane(
+            &format!("{prefix}.{weight_name}"),
+            &weight,
+        )?;
         Ok(SwitchLinear::Regular { weight })
     }
 }

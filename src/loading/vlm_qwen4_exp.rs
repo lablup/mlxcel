@@ -233,6 +233,11 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
     for (inject, source) in &split_injects {
         text_config.quantization.inherit(inject, source);
     }
+    models::qwen4_exp::quant_advice::warn_coarse_hyper_connections(
+        &text_config.raw.model_type,
+        &text_config.quantization,
+        text.keys().map(String::as_str),
+    );
     let text_model = models::Qwen4ExpModel::from_weights(&text, &text_config)
         .map_err(|error| anyhow::anyhow!("Failed to load Qwen4-Exp text model: {error}"))?;
     drop(text);

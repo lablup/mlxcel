@@ -2,16 +2,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Raw Hugging Face Falcon-H1 dimensions and muP semantics.
+//!
+//! The config alone describes a raw Hugging Face checkpoint, whose weights
+//! carry no muP multiplier, so every factor is applied at runtime. An mlx-lm
+//! conversion (`mlx-community/Falcon-H1-*`) already has every multiplier
+//! except `key_multiplier` folded into its weights, with two gaps: `v_proj`
+//! lacks `attention_in_multiplier` and no bias is scaled. [`Config::from_json`]
+//! tells the two apart from the checkpoint's `conv1d.weight` orientation
+//! ([`mlxcel_core::falcon_h1_layout`], shared with the MLX loader) and
+//! [`adopt_checkpoint_layout`] then sets the folded factors to 1.0 and records
+//! the two gaps ([`MlxFoldGaps`]) for the emitter to close, so both backends
+//! read a checkpoint under the same contract (#3806).
+use super::builder::{Builder, Val};
 use super::config::{
     Config, MixerKind, QuantConfig, RopeScaling, SsmConfig, SsmKind, WeightScheme,
     check_layer_count,
 };
 use super::recurrent_config::json_f32;
+use super::ssm::{scale, to_f32};
+use mlxcel_core::falcon_h1_layout::FalconH1Layout;
 use serde_json::Value;
 
 /// Runtime factors for original HF weights, which have not folded muP scaling.
+/// For an mlx-lm conversion ([`FalconH1Layout::Mlx`]) every factor but `key`
+/// is 1.0 here, since the weights already carry it (see the module docs).
 #[derive(Clone, Debug)]
 pub struct FalconH1Config {
+    /// The checkpoint contract these factors follow. Parsing a config alone
+    /// assumes [`FalconH1Layout::RawHf`]; [`Config::from_json`] reads it from
+    /// the checkpoint.
+    pub layout: FalconH1Layout,
+    /// What an mlx-lm conversion's weights still owe on top of the factors
+    /// below; [`MlxFoldGaps::NONE`] for a raw checkpoint, whose runtime
+    /// factors already cover every weight and bias.
+    pub mlx_gaps: MlxFoldGaps,
     pub attention_in: f32,
     pub attention_out: f32,
     pub key: f32,
@@ -22,6 +46,43 @@ pub struct FalconH1Config {
     pub rms_norm: bool,
     pub norm_before_gate: bool,
     pub out_bias: bool,
+}
+
+/// The muP scaling an mlx-lm conversion leaves out of its weights (#3806).
+/// mlx-lm `falcon_h1.py` `sanitize()` folds `attention_in_multiplier` into
+/// `q_proj` and `k_proj` but not `v_proj`, and scales `*.weight` tensors
+/// only, so every bias keeps its raw value while the reference scales it by
+/// the output-side factor of its module (the input-side `attention_in` and
+/// `ssm_in` never reach a bias: `(W (s x) + b) t = s t W x + t b`). The
+/// emitter closes both gaps at runtime, so the weights (packed or not) are
+/// used as stored. `key_multiplier` is applied to the `k_proj` output,
+/// bias included, on both layouts, so `k_proj` owes nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MlxFoldGaps {
+    /// `attention_in_multiplier`, owed by the `v_proj` weight only:
+    /// `v = value_in * (W_v x) + b_v`.
+    pub value_in: f32,
+    /// `attention_out_multiplier`, owed by the `o_proj` bias.
+    pub attention_out_bias: f32,
+    /// `ssm_out_multiplier`, owed by the `mamba.out_proj` bias.
+    pub ssm_out_bias: f32,
+    /// `mlp_multipliers`, owed by the `gate_proj` and `down_proj` biases.
+    pub mlp_bias: [f32; 2],
+    /// `ssm_multipliers` (the `mup_vector` segments `z, x, B, C, dt`), owed
+    /// by the `mamba.in_proj` bias.
+    pub ssm_channels_bias: [f32; 5],
+}
+
+impl MlxFoldGaps {
+    /// Nothing owed: a raw checkpoint, or a conversion whose config has every
+    /// gap factor at 1.0 (every released Falcon-H1 config).
+    pub const NONE: Self = Self {
+        value_in: 1.0,
+        attention_out_bias: 1.0,
+        ssm_out_bias: 1.0,
+        mlp_bias: [1.0; 2],
+        ssm_channels_bias: [1.0; 5],
+    };
 }
 
 pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<Config, String> {
@@ -200,6 +261,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         ssm: Some(ssm),
         quantization,
         falcon_h1: Some(FalconH1Config {
+            layout: FalconH1Layout::RawHf,
+            mlx_gaps: MlxFoldGaps::NONE,
             attention_in: float("attention_in_multiplier", 1.0)?,
             attention_out: float("attention_out_multiplier", 1.0)?,
             key: float("key_multiplier", 1.0)?,
@@ -213,4 +276,145 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         }),
         ..Config::llama_3_2_1b()
     })
+}
+
+/// Whether every factor the raw layout leaves unfolded (all but `key`) is
+/// 1.0, so a raw and an mlx-lm checkpoint of this config carry the same
+/// weights: the `fold_is_identity` input of
+/// [`mlxcel_core::falcon_h1_layout::falcon_h1_layout`].
+pub(super) fn raw_fold_is_identity(c: &Config, f: &FalconH1Config) -> bool {
+    [
+        c.embedding_multiplier.unwrap_or(1.0),
+        c.logit_mul.unwrap_or(1.0),
+        f.attention_in,
+        f.attention_out,
+        f.ssm_in,
+        f.ssm_out,
+    ]
+    .into_iter()
+    .chain(f.mlp)
+    .chain(f.ssm_channels)
+    .all(|factor| factor == 1.0)
+}
+
+/// Adopt the muP contract of the checkpoint `layout` (#3806), the one the MLX
+/// loader uses (`src/models/falcon_h1.rs`):
+///
+/// - [`FalconH1Layout::RawHf`]: nothing changes; every factor stays a runtime
+///   factor, as in `transformers` `modeling_falcon_h1.py`.
+/// - [`FalconH1Layout::Mlx`]: mlx-lm's `sanitize()` folded every multiplier
+///   except `key_multiplier` into the weights (it routes that one to a
+///   `key_proj.weight` no checkpoint has, ml-explore/mlx-lm#2144), so the
+///   folded factors become 1.0 and `key` stays a runtime factor, applied
+///   exactly once. `embed_tokens` carries `embedding_multiplier`, so a tied
+///   head scales its logits by `lm_head_multiplier / embedding_multiplier`
+///   (the reference's `E h * lm_head_multiplier`); an untied `lm_head`
+///   already carries `lm_head_multiplier`. What the fold left out (`v_proj`'s
+///   `attention_in_multiplier` and every bias's output-side factor) is
+///   recorded in [`FalconH1Config::mlx_gaps`] and applied at runtime, so a
+///   conversion of a config with non-unit factors and biases reads as the
+///   reference does. No released config has either gap.
+///
+/// A tied head on an mlx-lm conversion is refused when f32 cannot hold that
+/// logit ratio ([`mlxcel_core::falcon_h1_layout::tied_head_logit_ratio`]: not
+/// finite, or underflowing to zero while `lm_head_multiplier` is non-zero; a
+/// subnormal ratio is kept), naming both fields. The raw and untied readings
+/// never divide.
+///
+/// Adopting a layout the config already follows does nothing, so a second
+/// call cannot overwrite the recorded gaps with the factors the first one
+/// already set to 1.0.
+pub(super) fn adopt_checkpoint_layout(
+    c: &mut Config,
+    layout: FalconH1Layout,
+) -> Result<(), String> {
+    let Some(f) = c.falcon_h1.as_mut() else {
+        return Ok(());
+    };
+    if f.layout == layout {
+        return Ok(());
+    }
+    if f.layout == FalconH1Layout::Mlx {
+        return Err("falcon_h1 config already follows the MLX checkpoint layout".into());
+    }
+    // Only raw Hugging Face to MLX is left.
+    //
+    // Written as the factors a config without these keys parses to, so the
+    // graph is the one of the same config with the folded factors at 1.0
+    // (plus the gaps below, which emit nothing at 1.0).
+    let embedding = c.embedding_multiplier.unwrap_or(1.0);
+    let lm_head = c.logit_mul.unwrap_or(1.0);
+    c.logit_mul = Some(if c.tie_word_embeddings {
+        mlxcel_core::falcon_h1_layout::tied_head_logit_ratio(lm_head, embedding).ok_or_else(
+            || {
+                format!(
+                    "falcon_h1 `lm_head_multiplier` / `embedding_multiplier` ({lm_head} / \
+                     {embedding}) must be a finite f32 that does not underflow to zero for the \
+                     tied head of an mlx-lm conversion, whose embed_tokens already carries \
+                     embedding_multiplier"
+                )
+            },
+        )?
+    } else {
+        1.0
+    });
+    f.layout = layout;
+    f.mlx_gaps = MlxFoldGaps {
+        value_in: f.attention_in,
+        attention_out_bias: f.attention_out,
+        ssm_out_bias: f.ssm_out,
+        mlp_bias: f.mlp,
+        ssm_channels_bias: f.ssm_channels,
+    };
+    c.embedding_multiplier = Some(1.0);
+    f.attention_in = 1.0;
+    f.attention_out = 1.0;
+    f.ssm_in = 1.0;
+    f.ssm_out = 1.0;
+    f.ssm_channels = [1.0; 5];
+    f.mlp = [1.0; 2];
+    Ok(())
+}
+
+/// The bias a projection of an mlx-lm conversion adds in place of its stored
+/// `bias`, whose weight carries the output-side muP `factor` but whose bias
+/// does not ([`MlxFoldGaps`]): `factor * bias`, so the projection computes the
+/// reference `W' x + factor * b`, scaling the bias before the one add (a
+/// correction added after `W' x + b` can cancel in f32: `b = 2^26`,
+/// `factor = 2^-26` gives 0, not 1). The stored bias itself (no op emitted)
+/// at factor 1.0, so raw graphs and those of every released conversion are
+/// unchanged.
+pub(super) fn owed_bias(b: &mut Builder, bias: Option<&Val>, factor: f32) -> Option<Val> {
+    bias.map(|bias| {
+        let bias = to_f32(b, bias);
+        scale(b, &bias, factor)
+    })
+}
+
+/// `value_in * (W_v x) + b_v` from the head-shaped, bias-free `v = W_v x`
+/// (`[.., n_kv, head_dim]`) of an mlx-lm conversion, whose `v_proj` lacks
+/// `attention_in_multiplier` ([`MlxFoldGaps::value_in`]); the caller projects
+/// `v` without `b_v` whenever `value_in` is not 1.0, so `b_v` is added once,
+/// after the scaling (as in the reference `v_proj(attention_in * x)`; adding
+/// `(1 - value_in) * b_v` to `value_in * (W_v x + b_v)` instead can cancel in
+/// f32). At 1.0 `v` already carries `b_v` and nothing is emitted.
+pub(super) fn apply_owed_value_in(
+    b: &mut Builder,
+    v: Val,
+    bias: Option<&Val>,
+    value_in: f32,
+) -> Val {
+    if value_in == 1.0 {
+        return v;
+    }
+    let scaled = scale(b, &v, value_in);
+    let Some(bias) = bias else {
+        return scaled;
+    };
+    let rank = v.ty.shape.len();
+    let heads = v.ty.shape[rank - 2..].to_vec();
+    let bias = to_f32(b, bias);
+    let bias = b.reshape(&bias, heads);
+    let bias = b.broadcast(&bias, &[rank - 2, rank - 1], v.ty.shape.clone());
+    b.add(&scaled, &bias)
 }

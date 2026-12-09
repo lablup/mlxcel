@@ -485,9 +485,26 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = x.shape(-1);
   int B = out.size() / M / N;
 
+  auto supports = [&](auto&& f) {
+    return f(
+        x,
+        w,
+        scales,
+        biases,
+        out,
+        transpose_,
+        bits_,
+        group_size_,
+        mode_,
+        encoder.device());
+  };
+  const bool can_use_gather_qmm_rhs_sm80 = mode_ != QuantizationMode::Affine &&
+      right_sorted_ && !global_scale.has_value() &&
+      supports(supports_gather_qmm_rhs_sm80);
+
   // [mlxcel #629] Sorted MoE prefill fast path. With rhs_indices sorted and
   // M == 1 (the SwitchGLU prefill contract: x pre-gathered to one row per
-  // (token, expert) pair), the tiled qmm path below degenerates into B
+  // (token, expert) pair), a per-pair qmm path degenerates into B
   // independent 1-row GEMMs: every (token, expert) pair re-reads its expert's
   // full quantized weight matrix, ~B * N*K*bits/8 bytes of DRAM traffic per
   // call, which collapses CUDA MoE prefill 5-10x below Metal M1 Ultra on
@@ -495,7 +512,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   // (E * N*K traffic) and run one CUTLASS grouped GEMM over the
   // expert-contiguous token segments -- the same grouped-GEMM path the float
   // GatherMM M == 1 right-sorted case already uses. Gated on
-  // B >= min_rows * E (env MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS, default 22)
+  // B >= min_rows * E (env MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS)
   // where the dequant traffic amortizes; decode is unaffected (the models
   // only set sorted_indices on the >= 64-row prefill sort, and small sorted
   // batches fail the gate). Kill switch: MLXCEL_GATHER_QMM_GROUPED=0.
@@ -543,9 +560,21 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         return false;
       }
     }
-    int64_t min_rows = 22;
+    // Sorted block-float gathers supported by the tiled RHS kernel do
+    // not pay for unpacking the full expert stack. On GB10, grouped GEMM
+    // only approached this kernel at about 512 pairs per expert (#3757).
+    const bool tuned_tiled_rhs = can_use_gather_qmm_rhs_sm80 &&
+        encoder.device().compute_capability_major() == 12 &&
+        encoder.device().compute_capability_minor() == 1;
+    int64_t min_rows = tuned_tiled_rhs ? 512 : 22;
+    // The documented contract is a positive integer. `atoll` reads an
+    // unparsable value as 0 and keeps a sign, and either would put every
+    // sorted gather on this path, so anything below 1 keeps the default.
     if (const char* e = std::getenv("MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS")) {
-      min_rows = std::atoll(e);
+      const long long parsed = std::atoll(e);
+      if (parsed > 0) {
+        min_rows = parsed;
+      }
     }
     return static_cast<int64_t>(B) >= min_rows * E;
   };
@@ -590,26 +619,10 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  auto supports = [&](auto&& f) {
-    return f(
-        x,
-        w,
-        scales,
-        biases,
-        out,
-        transpose_,
-        bits_,
-        group_size_,
-        mode_,
-        encoder.device());
-  };
   // qmm_sm80 does not apply global scales yet; route such calls to the
   // naive kernel until it does.
   bool can_use_qmm_sm80 =
       !global_scale.has_value() && supports(supports_qmm_sm80);
-  bool can_use_gather_qmm_rhs_sm80 = mode_ != QuantizationMode::Affine &&
-      right_sorted_ && !global_scale.has_value() &&
-      supports(supports_gather_qmm_rhs_sm80);
   bool can_use_qmm_naive = supports(supports_qmm_naive);
   bool can_use_fp_gather_qmv = supports(supports_fp_gather_qmv);
   bool can_use_qmv = supports(supports_qmv) || can_use_fp_gather_qmv;

@@ -122,7 +122,7 @@ fn drive(
 
 /// The longest stored snapshot that prefixes `seen`, as
 /// `(entry token count, per-layer offset the snapshot carries)`.
-fn stored_len_and_offset(
+pub(super) fn stored_len_and_offset(
     sched: &BatchScheduler,
     store: &PromptCacheStore,
     seen: &[i32],

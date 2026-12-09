@@ -22,7 +22,7 @@
 //! does not shrink with `B`, so below the crossover it is slower than the
 //! per-pair path it replaces. With the old default of 8 rows per expert, a
 //! 128-token prompt on a 128-expert top-8 model (1024 pairs) took about twice
-//! as long to prefill as a 127-token one. The default is now 22.
+//! as long to prefill as a 127-token one. The default for these affine cases is now 22.
 //!
 //! Which path ran is read from the bits. Below the threshold a sorted gather
 //! must equal the same gather unsorted (`right_sorted_` only selects the
@@ -33,7 +33,8 @@
 //! checks that the two references differ, so a match identifies the path.
 //! The cases are affine. On an `mxfp4` stack (E = 8, N = 320, K = 256 and
 //! 2048) the per-pair and grouped results came out bit-identical, so the bits
-//! cannot name the path there; the gate itself does not look at the mode.
+//! cannot name the path there. Sorted block-float gathers eligible for the
+//! tiled RHS kernel on sm_121 have their own crossover (#3757).
 //!
 //! Needs a CUDA default device; skips otherwise, and when either
 //! `MLXCEL_GATHER_QMM_GROUPED` or `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS` is set
@@ -44,7 +45,7 @@
 use super::*;
 
 const GROUP: i32 = 64;
-/// The overlay's default `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS`.
+/// The overlay's default `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS` for affine weights.
 const MIN_ROWS: i32 = 22;
 
 fn randn(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {

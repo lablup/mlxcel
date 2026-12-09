@@ -55,7 +55,7 @@
 //! it is a load error rather than a silent mis-split.
 
 use super::granite::{self, Attention};
-use super::switch_layers::SwitchGLU;
+use super::switch_layers::{SwitchGLU, SwitchLinear};
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
@@ -149,12 +149,15 @@ pub(crate) struct GraniteMoeMoE {
 
 impl GraniteMoeMoE {
     fn from_weights(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result<Self, String> {
-        let gs = args.base.group_size();
-        let bits = args.base.bits();
-        let router =
-            UnifiedLinear::from_weights(weights, &format!("{prefix}.router.layer"), gs, bits)?;
+        let router = args
+            .base
+            .load_linear(weights, &format!("{prefix}.router.layer"))?;
         let switch_prefix = format!("{prefix}.switch_mlp");
-        let switch_mlp = SwitchGLU::from_weights(weights, &switch_prefix, gs, bits)?;
+        let switch_mlp = SwitchGLU::from_projections(|leaf| {
+            let key = format!("{switch_prefix}.{leaf}");
+            let (group, bits) = args.base.quant_for(&key)?;
+            SwitchLinear::from_weights(weights, &key, group, bits)
+        })?;
         switch_mlp.check_input_widths(
             &switch_prefix,
             args.base.hidden_size,
@@ -317,8 +320,7 @@ impl GraniteMoeModel {
         args.validate()?;
         sanitize_weights(weights, args)?;
 
-        let gs = args.base.group_size();
-        let bits = args.base.bits();
+        let (gs, bits) = args.base.quant_for("model.embed_tokens")?;
         let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", gs, bits)?;
         let layers = (0..args.base.num_hidden_layers)
             .map(|i| DecoderLayer::from_weights(weights, args, i))
@@ -330,7 +332,7 @@ impl GraniteMoeModel {
         let lm_head = if args.base.tie_word_embeddings {
             None
         } else {
-            Some(UnifiedLinear::from_weights(weights, "lm_head", gs, bits)?)
+            Some(args.base.load_linear(weights, "lm_head")?)
         };
 
         Ok(Self {

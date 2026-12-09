@@ -7383,6 +7383,15 @@ mod tests {
     /// dequantize + hipBLASLt route, so the ROCm block below checks the
     /// guarantee itself on shapes that reach other routes: any shape the rule
     /// accepts must match, and a shape whose bytes differ must be refused.
+    ///
+    /// The byte-identity guarantee is a Metal property: it is what the M1
+    /// measurements (#1994, #2001) established, and `prefill_dense_gemm_eligible`
+    /// is backend-blind, so a CPU or CUDA run of this shape would pick the dense
+    /// GEMM and compare it against `quantized_matmul` on paths nothing measured
+    /// equal. Off the Metal and ROCm backends there is no byte claim to check,
+    /// so only the byte comparison is skipped there; the eligibility rule is
+    /// backend-blind and stays checked everywhere, and the ROCm route guard
+    /// below still runs.
     #[test]
     fn prefill_dense_gemm_matches_qmm_bytes_where_eligible() {
         let (rows, k) = (1024, 2048);
@@ -7415,6 +7424,17 @@ mod tests {
                 continue;
             }
             assert!(eligible, "dtype {dt}");
+            // The runtime backend, not the `metal` feature: a default macOS
+            // build compiles the Metal backend without that feature, and a
+            // feature gate silently skipped the check there.
+            if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Metal
+                && !rocm
+            {
+                eprintln!(
+                    "skipping dtype {dt} byte check: dense GEMM byte identity is measured on Metal and ROCm only"
+                );
+                continue;
+            }
             // NAX GPUs run the dense GEMM on kernels whose bytes differ from
             // qmm's; there the path is a speed choice, kept off by default.
             if crate::hardware::mlx_nax_available() {

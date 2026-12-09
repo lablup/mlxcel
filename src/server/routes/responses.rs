@@ -122,6 +122,14 @@ pub async fn create_response(
         Ok(threshold) => threshold,
         Err(err) => return err.into_response(),
     };
+    // Codex `compaction_trigger` (issue #2523): a terminal trigger answers
+    // with one compaction item and no generation, on either arm. It is
+    // checked before the background and MCP setup, which a trigger never
+    // uses (`prepare_mcp` may contact MCP servers), so the trigger never
+    // reaches the translator either.
+    if request.input.contains_compaction_trigger() {
+        return super::responses_compact::compaction_trigger_response(state, request).await;
+    }
     // Background mode (issue #2898): the create call answers `queued` and the
     // generation runs as a detached job. Everything validated below still
     // returns a synchronous 400; the slow steps move into the job.

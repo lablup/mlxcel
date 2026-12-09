@@ -73,10 +73,15 @@
 //!   integers.
 //! - **MLX** (`[conv_dim, d_conv, 1]`, every mlx-lm conversion such as
 //!   `mlx-community/Falcon-H1-0.5B-Instruct-bf16`): mlx-lm already folded
-//!   every multiplier except `key_multiplier` into the weights, so nothing
-//!   is folded here. mlx-lm scales weights only, so a converted checkpoint
-//!   with biases keeps them without their output-side factor; the loader
-//!   warns (no released Falcon-H1 config sets a bias).
+//!   every multiplier except `key_multiplier` into the weights, so no weight
+//!   is folded here. Its fold has two gaps, closed here so the conversion
+//!   reads as the reference (#3806): it folds `attention_in_multiplier` into
+//!   `q_proj` and `k_proj` but not `v_proj`, so the attention applies it to
+//!   the `v_proj` input at runtime (`v = v_proj(x * attention_in_multiplier)`,
+//!   exact for quantized weights too); and it scales `*.weight` tensors only,
+//!   so each bias takes its output-side factor at load, as in the raw fold
+//!   (biases are never packed). No released Falcon-H1 config has either gap
+//!   (`attention_in_multiplier` is 1.0 and no bias is set).
 //!   mlx-lm's `sanitize()` routes `key_multiplier` to a tensor named
 //!   `key_proj.weight`, which no Falcon-H1 checkpoint has, so no mlx-lm
 //!   conversion carries it.
@@ -321,7 +326,12 @@ impl ModelArgs {
 
     /// Refuses a multiplier list of the wrong length and any non-finite
     /// multiplier, naming the field, before any weight is touched. A zero
-    /// `embedding_multiplier` is refused too: the tied head divides by it.
+    /// `embedding_multiplier` is refused too: the tied head divides by it,
+    /// and a tied head whose `lm_head_multiplier / embedding_multiplier` f32
+    /// cannot hold (not finite, or underflowing to zero while
+    /// `lm_head_multiplier` is non-zero:
+    /// [`mlxcel_core::falcon_h1_layout::tied_head_logit_ratio`]),
+    /// naming both fields.
     pub fn validate_multipliers(&self) -> Result<(), String> {
         let check = |name: &str, value: f32| {
             if value.is_finite() {
@@ -361,6 +371,21 @@ impl ModelArgs {
                     check(name, *value)?;
                 }
             }
+        }
+        // Two finite factors can still overflow or underflow the tied head's
+        // quotient.
+        if self.tie_word_embeddings
+            && mlxcel_core::falcon_h1_layout::tied_head_logit_ratio(
+                self.lm_head_multiplier,
+                self.embedding_multiplier,
+            )
+            .is_none()
+        {
+            return Err(format!(
+                "Falcon-H1 config `lm_head_multiplier` / `embedding_multiplier` ({} / {}) \
+                 must be a finite f32 that does not underflow to zero for a tied head",
+                self.lm_head_multiplier, self.embedding_multiplier
+            ));
         }
         Ok(())
     }
@@ -730,6 +755,10 @@ struct FalconH1Attention {
     /// `key_multiplier`, applied to the `k_proj` output at runtime for every
     /// checkpoint layout (see the module docs); never folded into `k_proj`.
     key_multiplier: f32,
+    /// The factor on the `v_proj` input: `attention_in_multiplier` for an
+    /// mlx-lm conversion, whose `v_proj` lacks it, and 1.0 for a raw
+    /// checkpoint, whose `v_proj` takes it at load (module docs, #3806).
+    value_input_multiplier: f32,
 }
 
 impl SplitAttention for FalconH1Attention {
@@ -766,6 +795,17 @@ impl FalconH1Attention {
         }
     }
 
+    /// `v_proj(x * value_input_multiplier)`, the reference value projection
+    /// on either layout. Every forward path takes its values from here.
+    fn project_values(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        if self.value_input_multiplier == 1.0 {
+            self.v_proj.forward(x)
+        } else {
+            let x = mlxcel_core::multiply_scalar(x, self.value_input_multiplier);
+            self.v_proj.forward(&x)
+        }
+    }
+
     fn forward_batched_decode(
         &self,
         x: &MlxArray,
@@ -773,7 +813,7 @@ impl FalconH1Attention {
     ) -> UniquePtr<MlxArray> {
         let q = self.q_proj.forward(x);
         let k = self.project_keys(x);
-        let v = self.v_proj.forward(x);
+        let v = self.project_values(x);
         let metadata = BatchedAttentionMetadata::uniform_kv_caches(caches, 1, 0)
             .expect("valid batched attention metadata");
         self.o_proj.forward(&forward_split_attention(
@@ -793,7 +833,7 @@ impl FalconH1Attention {
 
         let q = self.q_proj.forward(x);
         let k = self.project_keys(x);
-        let v = self.v_proj.forward(x);
+        let v = self.project_values(x);
 
         let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
         let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
@@ -1047,11 +1087,7 @@ impl FalconH1Model {
             head.forward(&h)
         } else {
             let logits = self.embed_tokens.as_linear(&h);
-            if (self.tied_head_factor - 1.0).abs() > f32::EPSILON {
-                mlxcel_core::multiply_scalar(&logits, self.tied_head_factor)
-            } else {
-                logits
-            }
+            scale_tied_head_logits(logits, self.tied_head_factor)
         }
     }
 
@@ -1125,11 +1161,7 @@ impl FalconH1Model {
             head.forward(&h)
         } else {
             let logits = self.embed_tokens.as_linear(&h);
-            if (self.tied_head_factor - 1.0).abs() > f32::EPSILON {
-                mlxcel_core::multiply_scalar(&logits, self.tied_head_factor)
-            } else {
-                logits
-            }
+            scale_tied_head_logits(logits, self.tied_head_factor)
         }
     }
 
@@ -1152,7 +1184,23 @@ impl FalconH1Model {
     /// the same canonical layout.
     pub fn from_weights(args: ModelArgs, weights: WeightMap) -> Result<Self, String> {
         args.validate_multipliers()?;
-        let weights = sanitize_weights(weights, &args)?;
+        let (weights, raw_hf) = sanitize_weights(weights, &args)?;
+        let value_input_multiplier = if raw_hf {
+            1.0
+        } else {
+            args.attention_in_multiplier
+        };
+        // The correction assumes mlx-lm's `sanitize()` (checked on 0.32.2),
+        // which folds `attention_in_multiplier` into q_proj and k_proj but not
+        // v_proj. Logged like the bias fold above, so a conversion from a
+        // future mlx-lm that closes the gap is visible if it is applied twice.
+        if value_input_multiplier != 1.0 {
+            tracing::info!(
+                "Falcon-H1: mlx-lm conversion, scaling the v_proj input by \
+                 attention_in_multiplier {value_input_multiplier}, which mlx-lm (0.32.2) does \
+                 not fold into v_proj"
+            );
+        }
 
         let gs = args.group_size();
         let bits = args.bits();
@@ -1244,6 +1292,7 @@ impl FalconH1Model {
                 scale: (args.head_dim as f32).powf(-0.5),
                 rope_base: args.rope_theta,
                 key_multiplier: args.key_multiplier,
+                value_input_multiplier,
             };
 
             // SwiGLU MLP.
@@ -1317,6 +1366,27 @@ impl FalconH1Model {
     }
 }
 
+/// Multiply tied-head logits by `factor`, the
+/// `lm_head_multiplier / embedding_multiplier` ratio.
+///
+/// A subnormal factor is applied as a normal factor times an exact power of
+/// two: Metal flushes a subnormal scalar operand to zero, which turned every
+/// logit to 0 even where the product is a normal f32. Scaling a subnormal by
+/// 2^64 is exact, and so is the final 2^-64 step for any normal result, so
+/// normal logits keep the single-multiply bits; only a product that is itself
+/// subnormal may still be flushed (issue #3806).
+fn scale_tied_head_logits(logits: UniquePtr<MlxArray>, factor: f32) -> UniquePtr<MlxArray> {
+    if factor == 1.0 {
+        return logits;
+    }
+    if factor != 0.0 && !factor.is_normal() {
+        const SHIFT: i32 = 64;
+        let scaled = mlxcel_core::multiply_scalar(&logits, factor * 2f32.powi(SHIFT));
+        return mlxcel_core::multiply_scalar(&scaled, 2f32.powi(-SHIFT));
+    }
+    mlxcel_core::multiply_scalar(&logits, factor)
+}
+
 // Weight sanitize.
 //
 // Depthwise conv weight orientation. PyTorch stores `conv1d.weight` as
@@ -1329,27 +1399,23 @@ impl FalconH1Model {
 // folded: a raw export has none folded, an mlx-lm conversion has every one
 // but `key_multiplier` folded. `key_multiplier` is never folded here; the
 // attention applies it at runtime for both layouts. See the module docs.
-fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
-    if checkpoint_is_raw_hf(&weights, args)? {
-        let folded = fold_raw_hf_multipliers(&mut weights, args)?;
+//
+// Returns the weights and whether the checkpoint was raw Hugging Face. An
+// mlx-lm conversion's biases take their output-side factor here, which
+// mlx-lm leaves out (#3806); its `v_proj` gap is closed by the attention.
+fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<(WeightMap, bool), String> {
+    let raw_hf = checkpoint_is_raw_hf(&weights, args)?;
+    if raw_hf {
+        let folded = fold_multipliers(&mut weights, args, FoldScope::RawHf)?;
         tracing::info!(
             "Falcon-H1: raw Hugging Face checkpoint, folded the muP multipliers into {folded} tensors"
         );
     } else {
-        if args.attention_in_multiplier != 1.0 {
-            // mlx-lm folds `attention_in_multiplier` into q_proj and k_proj only,
-            // so a converted checkpoint whose config sets it leaves v_proj
-            // unscaled. Every released Falcon-H1 config sets 1.0.
-            tracing::warn!(
-                "Falcon-H1: MLX-layout checkpoint with attention_in_multiplier = {}; \
-                 mlx-lm conversions do not fold it into v_proj, so values may be unscaled",
-                args.attention_in_multiplier
-            );
-        }
-        if let Some(bias) = unscaled_mlx_layout_bias(&weights, args) {
-            tracing::warn!(
-                "Falcon-H1: MLX-layout checkpoint with {bias} under a non-unit muP output \
-                 multiplier; mlx-lm conversions scale weights only, so this bias may be unscaled"
+        let folded = fold_multipliers(&mut weights, args, FoldScope::MlxLayoutBiases)?;
+        if folded > 0 {
+            tracing::info!(
+                "Falcon-H1: mlx-lm conversion, scaled {folded} biases by the muP output \
+                 multipliers mlx-lm folds into weights only"
             );
         }
     }
@@ -1367,7 +1433,7 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMa
             }
         }
     }
-    Ok(weights)
+    Ok((weights, raw_hf))
 }
 
 /// Whether the checkpoint is a raw Hugging Face export: its depthwise
@@ -1375,7 +1441,9 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMa
 /// rather than MLX `[conv_dim, d_conv, 1]`. This is equivalent to the test
 /// the mlx-lm reference `sanitize()` makes on layer 0, applied to every layer.
 ///
-/// Refused, naming the tensor:
+/// The classification is shared with the OpenXLA emitter
+/// ([`mlxcel_core::falcon_h1_layout::falcon_h1_layout`]), so both backends
+/// read a checkpoint under the same contract. Refused, naming the tensor:
 /// - a `conv1d.weight` that is neither layout for the config's `conv_dim`
 ///   and `mamba_d_conv`;
 /// - a checkpoint mixing both layouts across layers, since one half would be
@@ -1386,53 +1454,39 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMa
 ///   the answer does not matter and the checkpoint loads. Every released
 ///   Falcon-H1 config sets `mamba_d_conv = 4`.
 fn checkpoint_is_raw_hf(weights: &WeightMap, args: &ModelArgs) -> Result<bool, String> {
-    let conv_dim = args.conv_dim() as i32;
-    let d_conv = args.mamba_d_conv as i32;
-    let raw_shape = [conv_dim, 1, d_conv];
-    let mlx_shape = [conv_dim, d_conv, 1];
-    let mut raw: Vec<&str> = Vec::new();
-    let mut mlx: Vec<&str> = Vec::new();
-    for (name, value) in weights.iter() {
-        if !name.ends_with(".mamba.conv1d.weight") {
-            continue;
-        }
-        let shape = mlxcel_core::array_shape(value);
-        if shape == raw_shape && d_conv != 1 {
-            raw.push(name);
-        } else if shape == mlx_shape {
-            mlx.push(name);
-        } else {
-            return Err(format!(
-                "Falcon-H1 {name} has shape {shape:?}, but the config gives {raw_shape:?} \
-                 (raw Hugging Face) or {mlx_shape:?} (MLX); conv_dim = mamba_d_ssm {} + \
-                 2 x mamba_n_groups {} x mamba_d_state {}, mamba_d_conv {d_conv}",
-                args.mamba_d_ssm, args.mamba_n_groups, args.mamba_d_state
-            ));
-        }
-    }
-    if let (Some(r), Some(m)) = (raw.first(), mlx.first()) {
-        return Err(format!(
-            "Falcon-H1 checkpoint mixes conv1d layouts: {r} is PyTorch [C, 1, K] (raw Hugging Face) \
-             but {m} is MLX [C, K, 1]; the muP multipliers cannot be folded consistently"
-        ));
-    }
-    if d_conv == 1
-        && !args.raw_fold_is_identity()
-        && let Some(name) = mlx.first()
-    {
-        return Err(format!(
-            "Falcon-H1 config sets mamba_d_conv = 1, so {name} {mlx_shape:?} has the same shape \
-             in the raw Hugging Face and the MLX layout, and whether the muP multipliers are \
-             already folded cannot be told; refusing rather than guessing"
-        ));
-    }
-    Ok(!raw.is_empty())
+    use mlxcel_core::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
+    // A negative dim cannot occur; mapping it past every real one keeps it a mismatch.
+    let convs: Vec<(&str, Vec<usize>)> = weights
+        .iter()
+        .filter(|(name, _)| name.ends_with(".mamba.conv1d.weight"))
+        .map(|(name, value)| {
+            let shape = mlxcel_core::array_shape(value)
+                .into_iter()
+                .map(|d| usize::try_from(d).unwrap_or(usize::MAX))
+                .collect();
+            (name.as_str(), shape)
+        })
+        .collect();
+    let dims = FalconH1ConvDims {
+        d_ssm: args.mamba_d_ssm,
+        n_groups: args.mamba_n_groups,
+        d_state: args.mamba_d_state,
+        d_conv: args.mamba_d_conv,
+    };
+    let layout = falcon_h1_layout(
+        convs.iter().map(|(name, shape)| (*name, shape.as_slice())),
+        dims,
+        args.raw_fold_is_identity(),
+    )?;
+    Ok(layout == FalconH1Layout::RawHf)
 }
 
 /// The `(module prefix, weight factor, bias factor)` table of the raw
 /// Hugging Face fold for every module scaled by a single factor (all but
 /// `mamba.in_proj`, whose rows take the per-segment `mup_vector`).
-/// `key_multiplier` is not in it; the attention applies it at runtime.
+/// `key_multiplier` is not in it; the attention applies it at runtime. The
+/// bias column is also what an mlx-lm conversion's biases still owe
+/// ([`FoldScope::MlxLayoutBiases`]).
 fn raw_fold_factors(args: &ModelArgs) -> Vec<(String, f32, f32)> {
     let mut scalar: Vec<(String, f32, f32)> = vec![
         (
@@ -1474,38 +1528,43 @@ fn raw_fold_factors(args: &ModelArgs) -> Vec<(String, f32, f32)> {
     scalar
 }
 
-/// The first bias of an MLX-layout checkpoint that an mlx-lm conversion
-/// would have left without its output-side multiplier, if any. mlx-lm's
-/// `sanitize()` scales `*.weight` tensors only, so the biases of `o_proj`,
-/// `mamba.out_proj`, `gate_proj`, `down_proj` and `mamba.in_proj` keep
-/// their raw values. No released Falcon-H1 config sets a bias; the loader
-/// warns rather than guessing whether a converter scaled them.
-pub(super) fn unscaled_mlx_layout_bias(weights: &WeightMap, args: &ModelArgs) -> Option<String> {
-    let in_proj_scaled = args.ssm_segment_multipliers().iter().any(|&f| f != 1.0);
-    raw_fold_factors(args)
-        .into_iter()
-        .filter(|(_, _, bias_factor)| *bias_factor != 1.0)
-        .map(|(prefix, _, _)| format!("{prefix}.bias"))
-        .chain(
-            (0..args.num_hidden_layers)
-                .filter(|_| in_proj_scaled)
-                .map(|i| format!("model.layers.{i}.mamba.in_proj.bias")),
-        )
-        .find(|name| weights.contains_key(name))
+/// Which tensors [`fold_multipliers`] scales.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldScope {
+    /// A raw Hugging Face checkpoint: every weight and bias, as
+    /// `transformers` `FalconH1` applies the factors (module docs).
+    RawHf,
+    /// An mlx-lm conversion: biases only. mlx-lm's `sanitize()` scales
+    /// `*.weight` tensors only, so the biases of `o_proj`, `mamba.out_proj`,
+    /// `gate_proj`, `down_proj` and `mamba.in_proj` keep their raw values,
+    /// while the reference scales each by its output-side factor (#3806).
+    MlxLayoutBiases,
 }
 
-/// Folds the MUP multipliers of a raw Hugging Face checkpoint into its
-/// weights, matching `transformers` `FalconH1` (module docs). Returns the
-/// number of tensors changed. `key_multiplier` is left to the runtime.
+/// Folds the MUP multipliers into the tensors `scope` names, matching
+/// `transformers` `FalconH1` (module docs). Returns the number of tensors
+/// changed. `key_multiplier` is left to the runtime.
 ///
 /// A weight takes the product of its input- and output-side factors; a bias
 /// takes only the output-side factor, since an input scale does not reach it:
-/// `(W (s x) + b) t = (s t W) x + t b`.
-fn fold_raw_hf_multipliers(weights: &mut WeightMap, args: &ModelArgs) -> Result<usize, String> {
+/// `(W (s x) + b) t = (s t W) x + t b`. A bias is a plain array in every
+/// checkpoint format (quantization packs `.weight` only), so it can be
+/// scaled on either layout.
+fn fold_multipliers(
+    weights: &mut WeightMap,
+    args: &ModelArgs,
+    scope: FoldScope,
+) -> Result<usize, String> {
+    let raw = scope == FoldScope::RawHf;
     let mut folded = 0usize;
     for (prefix, weight_factor, bias_factor) in &raw_fold_factors(args) {
-        refuse_quantized_raw(weights, prefix)?;
+        if raw {
+            refuse_quantized_raw(weights, prefix)?;
+        }
         for (suffix, factor) in [("weight", *weight_factor), ("bias", *bias_factor)] {
+            if !raw && suffix == "weight" {
+                continue;
+            }
             let name = format!("{prefix}.{suffix}");
             if factor == 1.0 {
                 continue;
@@ -1533,8 +1592,13 @@ fn fold_raw_hf_multipliers(weights: &mut WeightMap, args: &ModelArgs) -> Result<
     ];
     for i in 0..args.num_hidden_layers {
         let prefix = format!("model.layers.{i}.mamba.in_proj");
-        refuse_quantized_raw(weights, &prefix)?;
+        if raw {
+            refuse_quantized_raw(weights, &prefix)?;
+        }
         for (suffix, input_factor) in [("weight", args.ssm_in_multiplier), ("bias", 1.0)] {
+            if !raw && suffix == "weight" {
+                continue;
+            }
             let name = format!("{prefix}.{suffix}");
             let Some(value) = weights.get(&name) else {
                 continue;

@@ -253,8 +253,8 @@ where
 /// the accessors below rather than failing deserialization, which matters for a
 /// family that reads the block out of an inherited sub-config.
 ///
-/// Used by: `crate::models::deepseek::ModelArgs` (issue #975),
-///          `crate::models::whisper::WhisperQuantization::from_config`
+/// Used by: DeepSeek (issue #975), Whisper and Omoikane configs; Flint and
+/// Granite/GraniteMoE use it to parse per-module quantization overrides.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuantizationArgs {
     #[serde(default)]

@@ -110,6 +110,10 @@ pub fn assemble_auto_partition(
         layer_ranges.len(),
         n_devices
     );
+    // The balancer is supposed to honour `forbidden_boundaries`; re-check the
+    // adjacency groups themselves so a balancer regression surfaces here as a
+    // planner error instead of a stage-loader failure later.
+    validate_adjacency(&layer_ranges, &model.adjacency)?;
     for (i, range) in layer_ranges.iter().enumerate() {
         if range.is_empty() {
             bail!(

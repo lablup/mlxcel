@@ -432,6 +432,24 @@ impl SequenceInfo {
         }
     }
 
+    /// The generated tokens a finished speculative burst's state holds, read
+    /// from the state's own attention `offset` rather than the classic rule
+    /// in [`Self::generated_in_state`] (#3794).
+    ///
+    /// Whether a burst's final committed token was forwarded depends on the
+    /// verify rollback and on the finish reason, so a burst donation keys its
+    /// entry by `generated[..offset - prompt_len]`. `None` when `offset` is
+    /// below `prompt_len` (the state does not hold the whole prompt) or above
+    /// `prompt_len + generated.len()` (it holds a position nobody committed);
+    /// the caller then declines the donation.
+    pub(crate) fn burst_generated_in_state(
+        prompt_len: usize,
+        generated: &[i32],
+        offset: usize,
+    ) -> Option<&[i32]> {
+        generated.get(..offset.checked_sub(prompt_len)?)
+    }
+
     /// Convenience: returns the number of generated tokens so far.
     pub fn completion_count(&self) -> usize {
         self.generated_tokens.len()
