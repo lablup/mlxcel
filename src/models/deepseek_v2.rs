@@ -1577,27 +1577,10 @@ fn load_switch_linear(
             bits,
         })
     } else {
-        // The unquantized plane reaches MLX through `gather_mm`, whose CPU
-        // backend implements float32 only and throws on anything else; that
-        // throw crosses the cxx bridge as an uncatchable abort at the first
-        // routed forward pass. `switch_layers::from_stacked_parts` refuses the
-        // same case for the shared MoE type (issue #2351 pattern); this family
-        // keeps its own expert type and so needs its own check.
-        let dtype = mlxcel_core::array_dtype(&weight);
-        if !mlxcel_core::default_device_is_gpu()
-            && matches!(
-                dtype,
-                mlxcel_core::dtype::FLOAT16 | mlxcel_core::dtype::BFLOAT16
-            )
-        {
-            return Err(format!(
-                "{prefix}.{weight_name}: an f16/bf16 expert plane runs on MLX's `gather_mm`, \
-                 whose CPU backend implements float32 only and throws on every other dtype; this \
-                 process runs on the {} backend, so the load is refused rather than aborting the \
-                 first routed forward pass. Cast the expert stack to f32, or run on a GPU backend",
-                mlxcel_core::hardware::gpu_backend_kind().display_name()
-            ));
-        }
+        crate::models::switch_layers::refuse_cpu_half_expert_plane(
+            &format!("{prefix}.{weight_name}"),
+            &weight,
+        )?;
         Ok(SwitchLinear::Regular { weight })
     }
 }
