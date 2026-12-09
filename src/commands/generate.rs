@@ -2112,6 +2112,19 @@ pub(super) fn run_generation_mode(
     language_bias: TokenBiasMap,
 ) -> Result<(Vec<i32>, GenerationStats)> {
     model.validate_generation_length(prompt_tokens.len(), max_tokens)?;
+    // SenseNova-Loop (#3217): every speculative round loop (MTP, DFlash, a
+    // full draft model) runs the Qwen 3.5 verify path over the physical
+    // layers, without the loop and the mHC router, so refuse any drafter
+    // flag by name before drafter IO.
+    if matches!(model, mlxcel::LoadedModel::SenseNovaLoopVLM(_))
+        && (args.model.draft_model.is_some()
+            || args.speculative.draft_kind.is_some()
+            || args.speculative.draft_block_size.is_some())
+    {
+        return Err(anyhow!(
+            mlxcel::models::sensenova_loop::SENSENOVA_SPECULATIVE_REFUSAL
+        ));
+    }
     // The request's effective token bias, composed once by the rule the server
     // uses too (#2169, `compose_token_bias`): `mlxcel generate` has no
     // per-request `logit_bias`, so the `--lang-bias` map applies, and the

@@ -993,6 +993,20 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35,
             ModelType::Qwen35VLM,
         ),
+        // SenseNova-Loop (#3217): a Qwen 3.5 VLM with a looped, mHC-routed
+        // decoder. No text-only release exists, so a config without a vision
+        // tower is refused rather than loaded through a path that would drop
+        // the loop.
+        "sensenova_loop" => {
+            if has_vision_config(v) {
+                Ok(ModelType::SenseNovaLoopVLM)
+            } else {
+                Err(anyhow::anyhow!(
+                    "SenseNova Loop (sensenova_loop) config.json has no vision_config; only the \
+                     vision-language release (SenseNovaLoopForConditionalGeneration) is supported"
+                ))
+            }
+        }
         // Prism's Hadamard-rotated Qwen3.5 packs (Ternary Bonsai 2). The pack
         // schema decides the layout: schema 1 is the text-only mlx-lm keying,
         // schema 2 the mlx-vlm vision-language one. Without a schema, fall back
