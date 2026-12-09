@@ -193,7 +193,11 @@ name and the session key are not part of the key, so replicas that share a
 directory and namespace share prefixes. Any difference in the bound inputs is
 a miss. Chunk digests protect integrity, not authenticity: keep the directory
 private to the deployment (it is created `0700`, files `0600`) and use a
-separate namespace or directory per tenant.
+separate namespace or directory per tenant. Startup refuses a directory that
+belongs to another user or that every account can write; a pre-existing
+directory keeps its mode, so trust its group if it is group-writable. The server never
+follows a link inside the directory, so collection and quota eviction cannot
+reach files outside it.
 
 Publication is optional work: a chunk is dropped, and counted, when staging,
 the write queue or the quota is full. Files are written to a temporary name,

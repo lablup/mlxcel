@@ -33,8 +33,12 @@
 //! quota decision), so a crash between the object writes and the manifest
 //! commit never yields a partial hit.
 //!
-//! Directories are created 0700 and files 0600. Digests protect integrity,
-//! not authenticity: the directory must stay private to the deployment.
+//! Directories are created 0700 and files 0600. The operator's directory must
+//! belong to the serving user and not be world-writable; the
+//! tier's own directories must be real directories (never links) owned by
+//! that user, and the collector never follows a link, so nothing outside the
+//! directory is ever changed or removed. Digests protect integrity, not
+//! authenticity: the directory must stay private to the deployment.
 
 use super::adapter::{Capabilities, Coverage, Generation, PrefixAdapter, StoreError};
 use super::codec::{ChunkSpec, Digest, decode_shard, verify_manifest, verify_shard};
@@ -116,8 +120,7 @@ impl FsAdapter {
     /// Open (creating if needed) the tier rooted at `dir` and collect what a
     /// previous process left behind.
     pub fn open(dir: &Path, limits: FsLimits) -> io::Result<(Self, Recovery)> {
-        let root = dir.join("v1");
-        private_dir(dir)?;
+        let root = operator_dir(dir)?.join("v1");
         private_dir(&root)?;
         private_dir(&root.join("tmp"))?;
         private_dir(&root.join("chunks"))?;
@@ -524,8 +527,12 @@ impl PrefixAdapter for FsAdapter {
 mod gc;
 #[path = "fs_io.rs"]
 mod io_support;
-use io_support::{age, hex, io_error, private_dir, private_file, sync_dir};
+use io_support::{age, hex, io_error, operator_dir, private_dir, private_file, sync_dir};
 
 #[cfg(test)]
 #[path = "fs_adapter_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "fs_trust_tests.rs"]
+mod trust_tests;

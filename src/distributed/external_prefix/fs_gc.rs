@@ -48,16 +48,26 @@ impl FsAdapter {
 
     pub(super) fn chunk_dirs(&self, now: SystemTime) -> io::Result<Vec<ChunkDir>> {
         let mut dirs = Vec::new();
+        // Links are skipped, never followed: a link planted under `chunks`
+        // must not lead the collector or the quota outside the store.
         for fan in fs::read_dir(self.root.join("chunks"))? {
-            let fan = fan?.path();
-            let Ok(entries) = fs::read_dir(&fan) else {
+            let fan = fan?;
+            if !fan.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(fan.path()) else {
                 continue;
             };
             for entry in entries {
-                let path = entry?.path();
-                let Ok(meta) = fs::metadata(&path) else {
+                let entry = entry?;
+                // `DirEntry::metadata` does not follow a link.
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let path = entry.path();
                 let (mut bytes, mut published) = (0, None);
                 if let Ok(files) = fs::read_dir(&path) {
                     for file in files.flatten() {
