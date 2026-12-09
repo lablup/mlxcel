@@ -565,7 +565,30 @@ other than `compaction`, or a `compact_threshold` that is not an integer from
 1 to 100000000) returns 400 `invalid_request_error`.
 
 Not implemented: automatic compaction on `/v1/chat/completions` and
-`/v1/messages`, and the Codex `compaction_trigger` input item.
+`/v1/messages`.
+
+### `compaction_trigger`
+
+A terminal `{"type": "compaction_trigger"}` input item on `/v1/responses`
+asks for the history above it to be summarized instead of answered (Codex's
+shape). The response carries exactly one `compaction` item and no generated
+item, and its `usage` describes the summary pass rather than an answer. Both
+arms answer the same object: without `stream` the response is the JSON object,
+and with `stream: true` the events are `response.created`,
+`response.in_progress`, the item's `response.output_item.added` /
+`response.output_item.done`, and `response.completed`, the generation path's
+own order with no delta events. Every event names the same response id. The
+first two events go out before the summary pass runs, so keepalive pings cover
+a long summary; a pass that fails ends the stream with `response.failed`
+carrying the error the JSON arm answers with as an HTTP status.
+
+The retained turns live inside the capsule, as in the `/v1/responses/compact`
+body, so `output` stays a single item. A trigger takes that route's inputs: the
+full history in `input`, so `previous_response_id` and `conversation` return
+400, as do an empty history, a trigger that is not the last item, a second
+trigger, and `background: true` (the answer is synchronous). Nothing is stored,
+matching `POST /v1/responses/compact`, so `store` has no effect. A trigger in
+the input of `POST /v1/responses/compact` itself is a 400.
 
 ## Tool choice enforcement
 

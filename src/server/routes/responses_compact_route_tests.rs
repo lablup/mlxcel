@@ -106,6 +106,35 @@ impl Harness {
             .expect("body collects");
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
+
+    /// POST `body` and return the raw SSE frames it answered with.
+    async fn post_sse(&self, path: &str, body: &Value, tokens: &[&str]) -> Vec<String> {
+        for token in tokens {
+            self.handle.token(token);
+        }
+        self.handle.finish();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request builds");
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body collects");
+        let text = String::from_utf8(bytes.to_vec()).expect("SSE is UTF-8");
+        text.split("\n\n")
+            .filter(|frame| !frame.trim().is_empty())
+            .map(|frame| frame.to_string())
+            .collect()
+    }
 }
 
 fn history() -> Value {
@@ -548,4 +577,256 @@ async fn excessive_images_are_rejected_before_compaction_prefetch() {
         "count limit must precede prefetch"
     );
     server.abort();
+}
+
+// -- `compaction_trigger` on /v1/responses (issue #2523) -----------------------
+
+/// `input` plus a terminal `compaction_trigger`, as Codex sends it.
+fn triggered_body() -> Value {
+    let mut items = history().as_array().cloned().expect("history is an array");
+    items.push(json!({"type": "compaction_trigger"}));
+    json!({"model": "compact-test-model", "input": items})
+}
+
+#[tokio::test]
+async fn a_compaction_trigger_answers_one_compaction_item_without_generating() {
+    let h = harness(ServerConfig::default());
+    let (status, response) = h
+        .post("/v1/responses", &triggered_body(), Some(&[SUMMARY]))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    let output = response["output"].as_array().expect("output is an array");
+    assert_eq!(output.len(), 1, "exactly one item: {output:?}");
+    assert_eq!(output[0]["type"], "compaction", "{output:?}");
+    assert!(
+        output[0]["encrypted_content"]
+            .as_str()
+            .is_some_and(|content| !content.is_empty())
+    );
+    assert_eq!(response["status"], "completed", "{response}");
+
+    // The capsule carries the retained turns, so the summary reached it.
+    let capsule = output[0]["encrypted_content"].as_str().expect("capsule");
+    let decoded = crate::server::responses_compaction::decode_capsule(capsule, 1 << 20)
+        .expect("capsule decodes");
+    assert!(
+        decoded.summary.contains(SUMMARY),
+        "summary missing from the capsule: {}",
+        decoded.summary
+    );
+
+    // One generation — the summary pass — and no answer.
+    let prompt = h.prompts.try_recv().expect("the summary pass ran");
+    assert!(
+        prompt.contains(OLD) && prompt.contains(&SUMMARY_INSTRUCTION[..40]),
+        "{prompt}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "no answer generation");
+}
+
+#[tokio::test]
+async fn a_compaction_trigger_streams_the_same_single_item() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["stream"] = json!(true);
+    let (status, _body) = h.post("/v1/responses", &body, Some(&[SUMMARY])).await;
+    // The route answers with an SSE stream, so the JSON body is empty here;
+    // the item shape is covered by the unstreamed test above and the event
+    // order by `compaction_trigger_stream_events`.
+    assert_eq!(status, StatusCode::OK);
+    let prompt = h.prompts.try_recv().expect("the summary pass ran");
+    assert!(prompt.contains(OLD), "{prompt}");
+    assert!(h.prompts.try_recv().is_err(), "no answer generation");
+}
+
+#[tokio::test]
+async fn a_trigger_that_is_not_last_is_rejected() {
+    let h = harness(ServerConfig::default());
+    let body = json!({"model": "compact-test-model", "input": [
+        {"type": "compaction_trigger"},
+        {"type": "message", "role": "user", "content": "late question"},
+    ]});
+    let (status, response) = h.post("/v1/responses", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("compaction_trigger must be the last")),
+        "{response}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "nothing generated");
+}
+
+#[tokio::test]
+async fn a_trigger_without_history_is_rejected() {
+    let h = harness(ServerConfig::default());
+    let body = json!({"model": "compact-test-model", "input": [
+        {"type": "compaction_trigger"},
+    ]});
+    let (status, response) = h.post("/v1/responses", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("needs a history")),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn a_trigger_refuses_a_chained_request() {
+    let h = harness(ServerConfig::default());
+    let body = json!({
+        "model": "compact-test-model",
+        "previous_response_id": "resp_missing",
+        "input": [{"type": "compaction_trigger"}],
+    });
+    let (status, response) = h.post("/v1/responses", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("full history in input")),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_trigger_stream_events_carry_one_item_and_no_generation() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["stream"] = json!(true);
+    // `post` collects the SSE body as JSON, which fails, so read the raw
+    // frames instead: the assertion below is on the event names.
+    let frames = h.post_sse("/v1/responses", &body, &[SUMMARY]).await;
+    let names: Vec<&str> = frames
+        .iter()
+        .map(|frame| frame.split('\n').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.output_item.added",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ],
+        "{frames:?}"
+    );
+    let done = frames
+        .iter()
+        .find(|frame| frame.contains("event: response.output_item.done"))
+        .expect("item done");
+    assert!(done.contains("\"type\":\"compaction\""), "{done}");
+    let completed = frames
+        .iter()
+        .find(|frame| frame.contains("event: response.completed"))
+        .expect("completed");
+    assert!(
+        completed.contains("\"status\":\"completed\""),
+        "{completed}"
+    );
+    assert!(
+        !completed.contains("\"type\":\"message\""),
+        "no generated item in the terminal object: {completed}"
+    );
+    assert!(h.prompts.try_recv().is_ok(), "the summary pass ran");
+    assert!(h.prompts.try_recv().is_err(), "no answer generation");
+}
+
+#[tokio::test]
+async fn a_second_trigger_is_rejected_by_name() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["input"]
+        .as_array_mut()
+        .expect("input array")
+        .push(json!({"type": "compaction_trigger"}));
+    let (status, response) = h.post("/v1/responses", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("appear once")),
+        "{response}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "nothing generated");
+}
+
+#[tokio::test]
+async fn the_compact_route_refuses_a_trigger_in_its_input() {
+    let h = harness(ServerConfig::default());
+    let mut items = history().as_array().cloned().expect("history is an array");
+    items.push(json!({"type": "compaction_trigger"}));
+    let (status, response) = h
+        .post("/v1/responses/compact", &compact_body(json!(items)), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("belongs on /v1/responses")),
+        "{response}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "nothing generated");
+}
+
+#[tokio::test]
+async fn a_background_trigger_is_rejected() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["background"] = json!(true);
+    let (status, response) = h.post("/v1/responses", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("background is not accepted")),
+        "{response}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "nothing generated");
+}
+
+/// Every event of one streamed trigger names the same response.
+#[tokio::test]
+async fn a_streamed_trigger_keeps_one_response_id() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["stream"] = json!(true);
+    let frames = h.post_sse("/v1/responses", &body, &[SUMMARY]).await;
+    let ids: Vec<String> = frames
+        .iter()
+        .filter_map(|frame| frame.split_once("data: "))
+        .filter_map(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|event| event["response"]["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids.len(), 3, "created, in_progress, completed: {frames:?}");
+    assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+}
+
+/// A streamed trigger whose summary pass fails ends with `response.failed`
+/// after the opening events, not with a dropped connection.
+#[tokio::test]
+async fn a_streamed_trigger_reports_a_failed_summary_as_response_failed() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["stream"] = json!(true);
+    // An empty summary is not a usable handoff.
+    let frames = h.post_sse("/v1/responses", &body, &[]).await;
+    let names: Vec<&str> = frames
+        .iter()
+        .map(|frame| frame.split('\n').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "event: response.created",
+            "event: response.in_progress",
+            "event: response.failed",
+        ],
+        "{frames:?}"
+    );
+    assert!(frames[2].contains("\"status\":\"failed\""), "{}", frames[2]);
 }
