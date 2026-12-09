@@ -3502,6 +3502,44 @@ impl KVCache {
         self.offset += n_new;
     }
 
+    /// Append already-computed K/V for `n_new` positions to this pool-backed
+    /// layer and advance `offset`, returning an error instead of panicking.
+    ///
+    /// Same pool write as [`Self::update`] on a [`Self::new_paged`] cache
+    /// (`[1, n_kv_heads, n_new, head_dim]` inputs, appended at the layer's
+    /// tail), for a caller that installs K/V it did not just compute and must
+    /// be able to unwind: restoring a verified external prefix (issue #3699).
+    /// On `Err` this layer is unchanged except for blocks a partially applied
+    /// append already acquired; the caller releases the whole sequence.
+    ///
+    /// Used by: `server::batch::scheduler::external_prefix` (restore attach).
+    pub fn try_append_paged(
+        &mut self,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+    ) -> Result<(), String> {
+        let backing = self
+            .paged_backing
+            .clone()
+            .ok_or_else(|| "try_append_paged: cache has no paged backing".to_string())?;
+        let k_shape = ffi::array_shape(new_keys);
+        let &[1, _, n_new, _] = k_shape.as_slice() else {
+            return Err(format!(
+                "try_append_paged: K must be [1, n_kv_heads, n_new, head_dim], got {k_shape:?}"
+            ));
+        };
+        if n_new <= 0 {
+            return Ok(());
+        }
+        {
+            let mut pool = backing.pool.borrow_mut();
+            let mut state = backing.state.borrow_mut();
+            pool.write_prefill(&mut state, backing.layer_idx, new_keys, new_values)?;
+        }
+        self.offset += n_new;
+        Ok(())
+    }
+
     /// Read path for `KVCacheMode::Turbo4Delegated` (K unified; cold-V dequant memo retired).
     ///
     /// K is a single unified FP16 buffer — returns

@@ -1557,6 +1557,13 @@ impl BatchScheduler {
             None => return,
         };
 
+        // External prefix tier (issue #3699): copy the prompt's full chunks to
+        // host staging while the sequence still owns its blocks. A no-op
+        // unless the tier is configured.
+        if backend == SequenceStateBackend::PagedKvCache && !paged_sliding {
+            self.publish_external_prefix(seq_id, &ctx, prompt_tokens);
+        }
+
         // Detach into the backend-appropriate variant.
         let kv_set: DetachedKvSet = match backend {
             SequenceStateBackend::DenseKvCache => match self.engine.pool_mut().detach(seq_id) {

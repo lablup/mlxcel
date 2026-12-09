@@ -1002,6 +1002,10 @@ struct ServerArgs {
     )]
     enable_vlm_prefix_cache: bool,
 
+    /// External prefix KV tier flags (`--external-prefix-*`, issue #3699).
+    #[command(flatten)]
+    external_prefix: mlxcel::distributed::external_prefix::config::ExternalPrefixArgs,
+
     /// Comma-separated list of allowed CORS origins (e.g.
     /// `https://app.example.com,https://admin.example.com`). When set,
     /// the server restricts cross-origin requests to exactly these origins
@@ -3328,6 +3332,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
+        // external prefix KV tier (#3699); resolved in into_startup_config.
+        external_prefix: args.external_prefix,
         // CORS allow-list origins (#244); validated in into_startup_config.
         allowed_origins: args.allowed_origins,
         // Responses API in-memory store limits. clap reads the matching env

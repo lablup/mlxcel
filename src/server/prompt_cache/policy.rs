@@ -100,6 +100,10 @@ pub struct PromptCacheConfig {
     /// `--ctx-checkpoints` / `--checkpoint-min-step` as given, resolved
     /// against the environment and the model at startup (issue #3255).
     pub ctx_checkpoint_flags: super::ctx_checkpoints::CtxCheckpointFlags,
+    /// External prefix tier (`--external-prefix-dir`, issue #3699): full
+    /// prompt chunks published to and restored from a store outside this
+    /// process. `None` (the default) leaves the cache purely local.
+    pub external_prefix: Option<crate::distributed::external_prefix::config::ExternalPrefixConfig>,
 }
 
 /// Operator kill switch for the history-boundary snapshot (issue #1143).
@@ -515,6 +519,7 @@ impl PromptCacheConfig {
             state_checkpoint_min_spacing_tokens: 0,
             checkpoint_interval_tokens: None,
             ctx_checkpoint_flags: super::ctx_checkpoints::CtxCheckpointFlags::default(),
+            external_prefix: None,
         }
     }
 
@@ -623,6 +628,7 @@ impl Default for PromptCacheConfig {
             state_checkpoint_min_spacing_tokens: 0,
             checkpoint_interval_tokens: None,
             ctx_checkpoint_flags: super::ctx_checkpoints::CtxCheckpointFlags::default(),
+            external_prefix: None,
         }
     }
 }

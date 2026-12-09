@@ -75,6 +75,14 @@ pub(super) trait PagedBlockReclaimer {
     fn release_spare_blocks(&mut self) -> bool {
         false
     }
+    /// Give up the blocks set aside for one external prefix restore still in
+    /// flight (issue #3699); its request then prefills from its local
+    /// boundary. `true` when a reservation was released. Counted in
+    /// [`Self::reserved_blocks`], so a view with nothing set aside keeps the
+    /// default.
+    fn cancel_pending_restore(&mut self) -> bool {
+        false
+    }
 }
 
 /// What one reclaim pass did.
@@ -134,6 +142,11 @@ pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
     while !room(r) && r.evict_cold_prefix() {
         outcome.evicted += 1;
     }
+    // 1b. Give up blocks set aside for external prefix restores still in
+    //     flight (issue #3699): a provisional reservation never outranks a
+    //     decode row or a parked chunk. Admission (`drop_queued` unset) waits
+    //     for the restore instead.
+    while drop_queued && !room(r) && r.cancel_pending_restore() {}
     // 2. Drop queued requests' adopted prefixes (issue #2088).
     while drop_queued && !room(r) && r.drop_queued_prefix() {
         outcome.dropped_adoptions += 1;
@@ -344,7 +357,11 @@ impl PagedBlockReclaimer for BatchScheduler {
     }
 
     fn reserved_blocks(&self) -> usize {
-        self.chunked_prefill_reserved_blocks()
+        self.chunked_prefill_reserved_blocks() + self.external_prefix_reserved_blocks()
+    }
+
+    fn cancel_pending_restore(&mut self) -> bool {
+        self.cancel_one_external_restore()
     }
 
     fn release_spare_blocks(&mut self) -> bool {

@@ -135,6 +135,92 @@ See [`CONTINUOUS_BATCHING.md`](CONTINUOUS_BATCHING.md) for scheduler and
 disaggregated-serving details and [`turbo-kv-cache.md`](turbo-kv-cache.md) for
 KV-cache modes.
 
+### External prefix tier
+
+`--external-prefix-dir DIR` (off by default) adds a second tier behind the
+prompt cache: full prompt chunks are published to a private directory and
+restored by any process that shares the directory, model content, namespace
+and KV layout. A prefix then survives local eviction and a server restart, and
+a request prefills only what follows the restored prefix. Design:
+[ADR 0011](adr/0011-external-prefix-kv.md).
+
+```bash
+mlxcel-server -m Qwen2.5-0.5B-Instruct-bf16 --parallel 4 \
+  --external-prefix-dir /var/cache/mlxcel-prefix \
+  --external-prefix-namespace team-a --metrics
+```
+
+The local prompt cache is always probed first and its hit is kept. The store
+is asked only when it could cover more block-aligned tokens than the local
+hit, and only the chunks past the local boundary are read. Storage I/O runs on
+its own thread; the scheduler never waits on it. A request waits for its
+restore for at most `--external-prefix-restore-timeout-ms` while other
+requests keep decoding, then prefills from its local boundary. A waiting
+request counts against the prefill queue limit, so it is never rejected as
+"queue full" when it returns to the queue. An exact prompt hit still
+recomputes the final token, as a local hit does.
+
+Scope: text-only requests on full-attention dense-KV families (Qwen, Llama) with
+the paged FP16 KV backend, which a batching server selects by default.
+Quantized KV modes, model-owned, recurrent and sliding-window families,
+runtime LoRA scales and multimodal prompts are not supported, and an
+out-of-scope request simply skips the tier. A configuration known to be
+unsupported before the model loads (a quantized KV mode, the dense decode
+backend, a disabled prompt cache, a chunk size that is not a multiple of 32)
+is a command-line error and the server does not start. A model or setting
+that can only be judged after the load (the model family, runtime LoRA, a
+prefill-only or decode-only node role) is handled like a failed model load:
+the error is logged and the server answers inference requests with an error
+instead of serving without the tier.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--external-prefix-dir DIR` | unset (off) | Private directory of the tier. Also `MLXCEL_EXTERNAL_PREFIX_DIR`. |
+| `--external-prefix-namespace NAME` | `default` | Deployment namespace bound into every key. Also `MLXCEL_EXTERNAL_PREFIX_NAMESPACE`. |
+| `--external-prefix-chunk-tokens N` | `256` | Tokens per chunk, a multiple of the 32-token KV block. Only full chunks are published. |
+| `--external-prefix-quota-bytes N` | `4294967296` | Directory byte quota. Least recently used chunks are evicted first. |
+| `--external-prefix-ttl-seconds N` | `86400` | A chunk not looked up for this long expires. |
+| `--external-prefix-staging-bytes N` | `268435456` | Host bytes reads and writes may stage at once. |
+| `--external-prefix-restore-timeout-ms N` | `1000` | Longest a request waits for a restore. |
+| `--external-prefix-max-pending-reads N` | `8` | Restores in flight; further requests skip the tier. |
+| `--external-prefix-max-pending-writes N` | `16` | Queued publications; further ones are dropped. |
+| `--external-prefix-weights-revision REV` | content hash | Immutable weights revision, for example a hub commit. Unset, the server hashes the weight files once at startup. |
+
+Keys bind the namespace, the content of the weights, tokenizer, chat template
+and adapter files, the request's template inputs, the tokens, and the KV
+layout including its element type (`float16` or `bfloat16`). The display model
+name and the session key are not part of the key, so replicas that share a
+directory and namespace share prefixes. Any difference in the bound inputs is
+a miss. Chunk digests protect integrity, not authenticity: keep the directory
+private to the deployment (it is created `0700`, files `0600`) and use a
+separate namespace or directory per tenant. Startup refuses a directory that
+belongs to another user or that its group or other accounts can write, and one
+with a parent directory (up to `/`) that belongs to an account other than the
+serving user or root, or that its group or other accounts can write (a
+root-owned sticky directory such as `/tmp` is accepted). A pre-existing
+directory keeps its mode; fix a refused one with `chmod go-w`. With these
+checks only the serving user or root can swap a path component after startup.
+Collection and quota eviction never follow a link found inside the directory.
+
+Publication is optional work: a chunk is dropped, and counted, when staging,
+the write queue or the quota is full. Files are written to a temporary name,
+fsynced and renamed, and a chunk becomes visible only when its manifest is
+linked last; a crash before that leaves nothing a reader can hit, and the next
+start collects the remains. A graceful shutdown gives queued writes up to ten
+seconds to commit.
+
+`/metrics` gains the `mlxcel_external_prefix_*` families and `/v1/cache/stats`
+an `external_prefix` object. The ones to watch:
+
+| Metric | Meaning |
+|--------|---------|
+| `mlxcel_external_prefix_tokens_adopted_total` | Prompt tokens skipped because a restored prefix was attached. This, not a lookup counter, is the measure of reuse. |
+| `mlxcel_external_prefix_suffix_tokens_total` | Prompt tokens those requests still prefilled. |
+| `mlxcel_external_prefix_fallbacks_total{reason}` | Requests that asked the store and prefilled from their local boundary: `miss`, `timeout`, `cancelled`, `corrupt`, `store_error`, `staging_full`, `read_backpressure`, `no_capacity`, `capacity_lost`, `local_boundary_moved`, `attach_failed`. |
+| `mlxcel_external_prefix_chunks_published_total`, `..._publish_dropped_total{reason}` | Chunks committed, and publications dropped by reason. |
+| `mlxcel_external_prefix_pending_reads`, `..._pending_writes`, `..._staging_bytes`, `..._reserved_blocks` | Bounded work in flight. |
+| `mlxcel_external_prefix_last_manifest_frontier_tokens`, `..._last_verified_frontier_tokens`, `..._last_attached_frontier_tokens` | How far the most recent restore got at each stage. |
+
 ## Multi-model router mode
 
 Start router mode without `-m`:

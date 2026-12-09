@@ -302,6 +302,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // installed would otherwise skew a second plan's free-memory read.
             let mut startup_memory_plan: Option<Option<crate::server::memory_plan::MemoryPlan>> =
                 None;
+            // The external prefix tier (issue #3699) is opened once per
+            // worker: a scheduler rebuilt on an idle-sleep wake reuses its I/O
+            // thread, staging budget and request-generation counter.
+            let mut external_prefix_runtime: Option<
+                Arc<crate::server::batch::scheduler::external_prefix::ExternalPrefixRuntime>,
+            > = None;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
@@ -1103,6 +1109,50 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 );
                 // #3670: say once when a configured token budget cannot apply.
                 scheduler.warn_budget_inactive_once();
+
+                // External prefix tier (issue #3699). An operator who named a
+                // directory asked for the tier, so a model or configuration
+                // the v1 codec cannot represent is fatal to serving rather
+                // than a silent local-only server.
+                if let Some(config) = sched_config
+                    .prompt_cache
+                    .as_ref()
+                    .and_then(|store| store.external_prefix_config())
+                {
+                    // The disaggregated role loops drive the scheduler without
+                    // its run loop, which is what polls restores.
+                    if !matches!(
+                        sched_config.serving_mode,
+                        crate::distributed::disaggregated::ServingMode::Hybrid
+                            | crate::distributed::disaggregated::ServingMode::Router
+                    ) {
+                        chat_unavailable.store(true, Ordering::Release);
+                        tracing::error!(
+                            "--external-prefix-dir is not supported on a prefill-only or \
+                             decode-only node (--node-role)"
+                        );
+                        return;
+                    }
+                    let runtime = match external_prefix_runtime.clone() {
+                        Some(runtime) => runtime,
+                        None => match scheduler.open_external_prefix(
+                            config,
+                            &model_path,
+                            adapter_path.as_deref(),
+                        ) {
+                            Ok(runtime) => {
+                                external_prefix_runtime = Some(Arc::clone(&runtime));
+                                runtime
+                            }
+                            Err(message) => {
+                                chat_unavailable.store(true, Ordering::Release);
+                                tracing::error!("{message}");
+                                return;
+                            }
+                        },
+                    };
+                    scheduler = scheduler.with_external_prefix(Some(runtime));
+                }
 
                 // The request that woke this worker from idle sleep is prefilled by
                 // the scheduler it just rebuilt, not answered separately (#1440):

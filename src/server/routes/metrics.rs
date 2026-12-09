@@ -423,6 +423,8 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 
     append_pipeline_metrics(&mut body, &pp_snapshot);
     append_expert_stream_metrics(&mut body);
+    // External prefix tier (issue #3699); empty unless the tier is configured.
+    body.push_str(&state.batch_metrics.external_prefix.render_prometheus());
     body.push_str(&metrics_process_memory::render_current());
 
     let mut full = String::new();

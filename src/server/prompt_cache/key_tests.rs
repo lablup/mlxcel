@@ -37,6 +37,32 @@ fn text_key<'a>(
 }
 
 #[test]
+fn digest_hashes_tokens_as_consecutive_little_endian_words() {
+    // Tokens are fed through a 1024-token stack buffer (issue #3699); the
+    // digest must equal the original one-update-per-token stream, negative
+    // ids included, on both sides of every buffer boundary.
+    let toks: Vec<i32> = (0..3000).map(|t| t * 7919 - 1_000_000).collect();
+    for prefix_len in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 3000] {
+        let mut key = text_key("m", Some("l"), "t", Some("s"), &toks);
+        key.prefix_len = prefix_len;
+        let mut reference = blake3::Hasher::new();
+        reference.update(b"mlxcel:prompt-cache:v3");
+        for field in [&b"m"[..], b"l", b"t", b"s"] {
+            write_field(&mut reference, field);
+        }
+        reference.update(&[0u8, 0u8]);
+        reference.update(MultimodalDigest::empty().as_bytes());
+        reference.update(&(prefix_len as u64).to_le_bytes());
+        for tok in &toks[..prefix_len] {
+            reference.update(&tok.to_le_bytes());
+        }
+        let mut expected = [0u8; 32];
+        reference.finalize_xof().fill(&mut expected);
+        assert_eq!(key.digest().0, expected, "prefix_len {prefix_len}");
+    }
+}
+
+#[test]
 fn digest_is_stable_for_identical_inputs() {
     let toks = tokens(16);
     let a = text_key("m", Some("l"), "tpl", Some("s"), &toks);

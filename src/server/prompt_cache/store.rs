@@ -686,6 +686,17 @@ impl PromptCacheStore {
         Arc::new(Self::new())
     }
 
+    /// The external prefix tier this store was configured with (issue
+    /// #3699), `None` when the cache is purely local.
+    pub fn external_prefix_config(
+        &self,
+    ) -> Option<crate::distributed::external_prefix::config::ExternalPrefixConfig> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.config.external_prefix.clone())
+    }
+
     /// Whether the store will accept inserts. When `false`, `insert` short
     /// circuits to [`InsertError::Disabled`] and lookups immediately return
     /// `None`.

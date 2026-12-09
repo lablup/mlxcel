@@ -139,6 +139,9 @@ pub struct BatchMetrics {
     pub prompt_cache_bytes: AtomicU64,
     /// Current number of live prompt-cache entries (gauge).
     pub prompt_cache_entries: AtomicU64,
+    /// External prefix tier counters (issue #3699), shared with the tier's
+    /// I/O worker. Reports nothing until the tier is configured.
+    pub external_prefix: Arc<crate::distributed::external_prefix::metrics::ExternalPrefixMetrics>,
 }
 
 impl Default for BatchMetrics {
@@ -171,6 +174,7 @@ impl BatchMetrics {
             prompt_cache_snapshot_evictions_ttl_total: AtomicU64::new(0),
             prompt_cache_bytes: AtomicU64::new(0),
             prompt_cache_entries: AtomicU64::new(0),
+            external_prefix: Arc::default(),
         }
     }
 

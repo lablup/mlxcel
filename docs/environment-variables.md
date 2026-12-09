@@ -533,6 +533,8 @@ These variables are applied when the corresponding CLI flag is absent.
 | `MLXCEL_PROMPT_CACHE_SNAPSHOT_MAX_ENTRIES` | unsigned integer | `4096` | `--prompt-cache-snapshot-max-entries` |
 | `MLXCEL_PROMPT_CACHE_SNAPSHOT_TTL` | unsigned integer seconds | `7200` | `--prompt-cache-snapshot-ttl` |
 | `MLXCEL_ENABLE_VLM_PREFIX_CACHE` | boolean | `false` | `--enable-vlm-prefix-cache` |
+| `MLXCEL_EXTERNAL_PREFIX_DIR` | directory path | unset (tier off) | `--external-prefix-dir` |
+| `MLXCEL_EXTERNAL_PREFIX_NAMESPACE` | string | `default` | `--external-prefix-namespace` |
 | `MLXCEL_RESPONSES_STORE_MAX_BYTES` | unsigned integer bytes | `268435456` | `--responses-store-max-bytes` |
 | `MLXCEL_RESPONSES_BACKGROUND_MAX_JOBS` | unsigned integer | `64` | `--responses-background-max-jobs` |
 | `MLXCEL_RESPONSES_BACKGROUND_EPHEMERAL_TTL_SECS` | unsigned integer seconds, at least `1` | `600` | `--responses-background-ephemeral-ttl-secs` |
@@ -606,6 +608,12 @@ supersede from capacity thrash.
 
 `MLXCEL_ENABLE_VLM_PREFIX_CACHE` opts same-image multimodal follow-up turns into
 prompt-prefix sharing while leaving text-only prompt-cache behavior unchanged.
+
+`MLXCEL_EXTERNAL_PREFIX_DIR` enables the external prefix tier on a private
+directory, and `MLXCEL_EXTERNAL_PREFIX_NAMESPACE` sets the namespace bound into
+its keys. See
+[External prefix tier](server-features.md#external-prefix-tier) for the scope,
+the remaining `--external-prefix-*` flags and the metrics.
 
 `MLXCEL_RESPONSES_STORE_MAX_BYTES` and
 `MLXCEL_CONVERSATION_STORE_MAX_BYTES` bound the approximate retained JSON bytes

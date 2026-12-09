@@ -389,9 +389,7 @@ impl<'a> PromptCacheKey<'a> {
 
         let prefix_len = self.effective_prefix_len();
         hasher.update(&(prefix_len as u64).to_le_bytes());
-        for tok in &self.tokens[..prefix_len] {
-            hasher.update(&tok.to_le_bytes());
-        }
+        hash_tokens(&mut hasher, &self.tokens[..prefix_len]);
 
         let mut out = [0u8; 32];
         hasher.finalize_xof().fill(&mut out);
@@ -416,6 +414,26 @@ impl PromptCacheKey<'_> {
 fn write_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+}
+
+/// Feed `tokens` to `hasher` as consecutive little-endian `i32`s.
+///
+/// Tokens are encoded into a 4 KiB stack buffer and each full buffer goes to
+/// one `update`: BLAKE3 hashes a long input several 1 KiB chunks at a time,
+/// while one 4-byte `update` per token pays the per-call overhead for every
+/// token. The external prefix tier digests every chunk-aligned prefix of a
+/// prompt (issue #3699), so this is on the scheduler thread. The byte stream,
+/// and so the digest, is the same as hashing each token's `to_le_bytes()`.
+fn hash_tokens(hasher: &mut blake3::Hasher, tokens: &[i32]) {
+    const TOKEN_BYTES: usize = std::mem::size_of::<i32>();
+    let mut buffer = [0u8; 4096];
+    for batch in tokens.chunks(buffer.len() / TOKEN_BYTES) {
+        let filled = batch.len() * TOKEN_BYTES;
+        for (slot, tok) in buffer[..filled].chunks_exact_mut(TOKEN_BYTES).zip(batch) {
+            slot.copy_from_slice(&tok.to_le_bytes());
+        }
+        hasher.update(&buffer[..filled]);
+    }
 }
 
 // ---------------------------------------------------------------------------
