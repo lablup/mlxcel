@@ -291,4 +291,49 @@ mod tests {
         };
         assert!(zero.resolve().is_err());
     }
+
+    #[derive(clap::Parser, Debug)]
+    struct Wrapper {
+        #[command(flatten)]
+        external_prefix: ExternalPrefixArgs,
+    }
+
+    #[test]
+    fn every_documented_flag_parses_from_the_command_line() {
+        use clap::Parser;
+        let parsed = Wrapper::try_parse_from([
+            "test",
+            "--external-prefix-dir",
+            "/x",
+            "--external-prefix-namespace",
+            "team-a",
+            "--external-prefix-chunk-tokens",
+            "64",
+            "--external-prefix-quota-bytes",
+            "1048576",
+            "--external-prefix-ttl-seconds",
+            "60",
+            "--external-prefix-staging-bytes",
+            "65536",
+            "--external-prefix-restore-timeout-ms",
+            "250",
+            "--external-prefix-max-pending-reads",
+            "2",
+            "--external-prefix-max-pending-writes",
+            "3",
+            "--external-prefix-weights-revision",
+            "abc123",
+        ])
+        .unwrap();
+        let config = parsed.external_prefix.resolve().unwrap().unwrap();
+        assert_eq!(config.namespace, "team-a");
+        assert_eq!(config.chunk_tokens, 64);
+        assert_eq!(config.quota_bytes, 1_048_576);
+        assert_eq!(config.ttl, Duration::from_secs(60));
+        assert_eq!(config.staging_bytes, 65_536);
+        assert_eq!(config.restore_timeout, Duration::from_millis(250));
+        assert_eq!(config.max_pending_reads, 2);
+        assert_eq!(config.max_pending_writes, 3);
+        assert_eq!(config.weights_revision.as_deref(), Some("abc123"));
+    }
 }
