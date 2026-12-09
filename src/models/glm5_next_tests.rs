@@ -212,6 +212,49 @@ fn config_refuses_indivisible_index_pool() {
 }
 
 #[test]
+fn config_refuses_an_empty_or_oversized_index_topk() {
+    // 0 is divisible by every pool size but would reach `argpartition` with
+    // kth = -1 on the first sparse step.
+    let err = resolve_err(|v| v["index_topk"] = json!(0));
+    assert!(err.contains("index_topk"), "{err}");
+    let err = resolve_err(|v| v["index_topk"] = json!(1u64 << 33));
+    assert!(err.contains("index_topk"), "{err}");
+    let err = resolve_err(|v| v["index_kpool"] = json!(1u64 << 33));
+    assert!(err.contains("index_kpool"), "{err}");
+}
+
+#[test]
+fn split_gate_up_halves_read_the_fused_quantization_entry() {
+    let mut config = text_config();
+    config.quantization = Some(json!({
+        "group_size": 64,
+        "bits": 4,
+        "model.layers.0.mlp.gate_up_proj": {"group_size": 32, "bits": 6},
+        "model.layers.1.mlp.gate_proj": {"group_size": 64, "bits": 5},
+    }));
+    let fused = "model.layers.0.mlp.gate_up_proj";
+    assert_eq!(
+        config.quantization_for_first(&["model.layers.0.mlp.gate_proj", fused]),
+        (32, 6)
+    );
+    // A per-half entry wins over the fused one; no entry keeps the default.
+    assert_eq!(
+        config.quantization_for_first(&[
+            "model.layers.1.mlp.gate_proj",
+            "model.layers.1.mlp.gate_up_proj"
+        ]),
+        (64, 5)
+    );
+    assert_eq!(
+        config.quantization_for_first(&[
+            "model.layers.2.mlp.up_proj",
+            "model.layers.2.mlp.gate_up_proj"
+        ]),
+        (64, 4)
+    );
+}
+
+#[test]
 fn config_refuses_a_leading_shared_layer() {
     let err = resolve_err(|v| v["indexer_types"] = json!(["full", "shared", "full", "full"]));
     assert!(err.contains("indexer_types[1]"), "{err}");

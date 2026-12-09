@@ -4172,13 +4172,25 @@ fn prepare_glm5_next_video_embeddings(
     } else {
         decode_request_images(images)?
     };
-    let (embeddings, stats) =
+    // A tokenizer failure on a timestamp would silently drop its tokens and
+    // shift the prompt away from the reference, so it fails the request.
+    let mut encode_error: Option<String> = None;
+    let prepared =
         compute_glm5_next_media_embeddings(glm, prompt_tokens, &decoded_images, &clips, |text| {
-            tokenizer
-                .encode(text, false)
-                .map(|ids| ids.into_iter().map(|id| id as i32).collect())
-                .unwrap_or_default()
-        })?;
+            match tokenizer.encode(text, false) {
+                Ok(ids) => ids.into_iter().map(|id| id as i32).collect(),
+                Err(err) => {
+                    encode_error.get_or_insert_with(|| format!("{text:?}: {err}"));
+                    Vec::new()
+                }
+            }
+        });
+    if let Some(err) = encode_error {
+        return Err(anyhow!(
+            "GLM-5 Next video request: failed to tokenize prompt text {err}"
+        ));
+    }
+    let (embeddings, stats) = prepared?;
     tracing::info!(
         image_tokens = stats.total_image_tokens,
         video_tokens = stats.total_video_tokens,

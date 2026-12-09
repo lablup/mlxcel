@@ -30,7 +30,6 @@
 //! Reference: references/mlx-vlm/mlx_vlm/models/glm5_next/processing.py
 
 use image::DynamicImage;
-use image::imageops::FilterType;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde_json::Value;
 
@@ -312,18 +311,21 @@ impl Glm5NextProcessor {
 
     /// Resize into the content box, pad to the canvas, rescale and normalize.
     /// Returns channel-planar `[3, H, W]` float32.
-    fn frame_planes(&self, image: &DynamicImage, g: &Glm5NextGeometry) -> Vec<f32> {
+    ///
+    /// The resize is Pillow `BICUBIC`, the reference's PIL resize backend.
+    fn frame_planes(&self, image: &DynamicImage, g: &Glm5NextGeometry) -> Result<Vec<f32>, String> {
         let rgb = image.to_rgb8();
         let resized = if (rgb.width() as usize, rgb.height() as usize) == (g.content_w, g.content_h)
         {
             rgb
         } else {
-            image::imageops::resize(
+            crate::vision::dense::preprocess::resize_pillow_rgb8(
                 &rgb,
                 g.content_w as u32,
                 g.content_h as u32,
-                FilterType::CatmullRom,
+                crate::vision::dense::preprocess::PillowResizeFilter::Bicubic,
             )
+            .map_err(|e| format!("glm5_next processor: resize failed: {e:#}"))?
         };
         let (h, w) = (g.target_h, g.target_w);
         let mut out = vec![0f32; 3 * h * w];
@@ -341,7 +343,7 @@ impl Glm5NextProcessor {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Flatten `frames` (each `[3, H, W]`, count a multiple of the temporal
@@ -387,7 +389,7 @@ impl Glm5NextProcessor {
                 image.width() as usize,
                 self.max_image_tokens,
             )?;
-            let planes = self.frame_planes(image, &g);
+            let planes = self.frame_planes(image, &g)?;
             let frames = vec![planes; self.temporal_patch_size];
             let (patch_rows, grid) = self.patchify(&frames, &g);
             rows.extend(patch_rows);
@@ -397,13 +399,18 @@ impl Glm5NextProcessor {
     }
 
     /// Process video clips (each a list of sampled frames).
-    pub fn preprocess_videos(
+    ///
+    /// Frames are normalized and patchified one temporal group at a time, so
+    /// the float planes of a whole clip are never held next to its patch rows.
+    pub fn preprocess_videos<V: AsRef<[DynamicImage]>>(
         &self,
-        videos: &[Vec<DynamicImage>],
+        videos: &[V],
     ) -> Result<Glm5NextPixels, String> {
         let mut rows = Vec::new();
         let mut grids = Vec::with_capacity(videos.len());
+        let tp = self.temporal_patch_size;
         for clip in videos {
+            let clip = clip.as_ref();
             let first = clip
                 .first()
                 .ok_or_else(|| "glm5_next processor: a video clip has no frames".to_string())?;
@@ -413,13 +420,21 @@ impl Glm5NextProcessor {
                 first.width() as usize,
                 self.max_video_tokens,
             )?;
-            let mut frames: Vec<Vec<f32>> = clip.iter().map(|f| self.frame_planes(f, &g)).collect();
-            while !frames.len().is_multiple_of(self.temporal_patch_size) {
-                let last = frames.last().expect("non-empty").clone();
-                frames.push(last);
+            // Pad the frame count to a multiple of the temporal patch with
+            // the last frame.
+            let groups = clip.len().div_ceil(tp);
+            let mut grid = (0i32, 0i32, 0i32);
+            for group in 0..groups {
+                let frames = (0..tp)
+                    .map(|f| {
+                        let index = (group * tp + f).min(clip.len() - 1);
+                        self.frame_planes(&clip[index], &g)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (patch_rows, (_, gh, gw)) = self.patchify(&frames, &g);
+                rows.extend(patch_rows);
+                grid = (grid.0 + 1, gh, gw);
             }
-            let (patch_rows, grid) = self.patchify(&frames, &g);
-            rows.extend(patch_rows);
             grids.push(grid);
         }
         Ok(self.pack(rows, grids))

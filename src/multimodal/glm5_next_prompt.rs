@@ -165,41 +165,63 @@ where
         spliced: splice_images || splice_videos,
     };
 
-    let splice_at = user_turn
-        .and_then(|user| prompt.iter().rposition(|&id| id == user))
-        .map_or(0, |pos| pos + 1);
+    // Splice only when a kind has no marker at all; otherwise every marker
+    // is expanded wherever it sits, including earlier user turns.
+    let splice_at = if splice_images || splice_videos {
+        user_turn
+            .and_then(|user| prompt.iter().rposition(|&id| id == user))
+            .map_or(0, |pos| pos + 1)
+    } else {
+        usize::MAX
+    };
     let mut out =
         Vec::with_capacity(prompt.len() + stats.total_image_tokens + stats.total_video_tokens);
-    out.extend_from_slice(&prompt[..splice_at]);
-    if splice_images {
-        for &count in image_counts {
-            out.extend(image_block(tokens, count));
+    let emit_splice = |out: &mut Vec<i32>, encode: &mut E| {
+        if splice_images {
+            for &count in image_counts {
+                out.extend(image_block(tokens, count));
+            }
         }
-    }
-    if splice_videos {
-        for layout in videos {
-            out.push(tokens.video_start);
-            out.extend(video_groups(tokens, layout, &mut encode));
-            out.push(tokens.video_end);
+        if splice_videos {
+            for layout in videos {
+                out.push(tokens.video_start);
+                out.extend(video_groups(tokens, layout, encode));
+                out.push(tokens.video_end);
+            }
         }
-    }
+    };
+    // The same depth walk as the count above, over the whole prompt, so the
+    // markers expanded here are exactly the markers counted there.
     let (mut next_image, mut next_video) = (0usize, 0usize);
     depth = 0;
-    for &id in &prompt[splice_at..] {
+    for (pos, &id) in prompt.iter().enumerate() {
+        if pos == splice_at {
+            emit_splice(&mut out, &mut encode);
+        }
         if id == tokens.video_start {
             depth += 1;
+            out.push(id);
         } else if id == tokens.video_end {
             depth -= 1;
-        }
-        if id == tokens.image && depth <= 0 && !splice_images {
-            out.extend(std::iter::repeat_n(tokens.image, image_counts[next_image]));
+            out.push(id);
+        } else if id == tokens.image && depth <= 0 && !splice_images {
+            let count = image_counts.get(next_image).copied().ok_or_else(|| {
+                anyhow!("glm5_next: image marker {next_image} has no supplied image")
+            })?;
+            out.extend(std::iter::repeat_n(tokens.image, count));
             next_image += 1;
         } else if id == tokens.video && !splice_videos {
-            out.extend(video_groups(tokens, &videos[next_video], &mut encode));
+            let layout = videos.get(next_video).ok_or_else(|| {
+                anyhow!("glm5_next: video marker {next_video} has no supplied video")
+            })?;
+            out.extend(video_groups(tokens, layout, &mut encode));
             next_video += 1;
         } else {
             out.push(id);
         }
+    }
+    if splice_at == prompt.len() {
+        emit_splice(&mut out, &mut encode);
     }
     *prompt = out;
     Ok(stats)
@@ -245,7 +267,7 @@ where
     let video_pixels = if clips.is_empty() {
         None
     } else {
-        let frames: Vec<Vec<DynamicImage>> = clips.iter().map(|c| c.frames.clone()).collect();
+        let frames: Vec<&[DynamicImage]> = clips.iter().map(|c| c.frames.as_slice()).collect();
         Some(
             processor
                 .preprocess_videos(&frames)
@@ -425,5 +447,48 @@ mod tests {
         let err =
             expand_glm5_next_media_tokens(&mut prompt, &t, &[1, 1], &[], None, encode).unwrap_err();
         assert!(err.to_string().contains("1 image marker") && err.to_string().contains("2 image"));
+    }
+
+    #[test]
+    fn expands_markers_in_earlier_user_turns() {
+        // A multi-turn chat with an image in the first user turn: the marker
+        // sits before the last `<|user|>` and must still expand.
+        let t = ids();
+        const USER: i32 = 900;
+        let mut prompt = vec![USER, t.image_start, t.image, t.image_end, 5, USER, 7];
+        let stats =
+            expand_glm5_next_media_tokens(&mut prompt, &t, &[2], &[], Some(USER), encode).unwrap();
+        assert!(!stats.spliced);
+        assert_eq!(
+            prompt,
+            vec![
+                USER,
+                t.image_start,
+                t.image,
+                t.image,
+                t.image_end,
+                5,
+                USER,
+                7
+            ]
+        );
+    }
+
+    #[test]
+    fn injected_video_span_before_the_last_user_turn_is_refused_not_a_panic() {
+        // Request text can carry special tokens. An unclosed
+        // `<|begin_of_video|>` before the last user turn hides later image
+        // markers from the count; the expansion must not then index past the
+        // supplied images.
+        let t = ids();
+        const USER: i32 = 900;
+        let mut prompt = vec![t.image, t.video_start, USER, t.image, t.image];
+        let result = expand_glm5_next_media_tokens(&mut prompt, &t, &[1], &[], Some(USER), encode);
+        // Every counted marker expands; the hidden ones stay video-span
+        // placeholders, which the feature-count check refuses later.
+        let stats = result.unwrap();
+        assert_eq!(stats.total_image_tokens, 1);
+        let (images, videos) = crate::vision::glm5_next::media_positions(&prompt, &t);
+        assert_eq!((images.len(), videos.len()), (1, 2));
     }
 }

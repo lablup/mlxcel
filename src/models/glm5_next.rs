@@ -436,6 +436,19 @@ impl Glm5NextTextConfig {
                 "glm5_next requires NoPE sparse attention: `mla_use_nope` must be true".to_string(),
             );
         }
+        // `index_topk = 0` would reach `argpartition` with kth = -1 on the
+        // first sparse step; both values are used as `i32` at runtime.
+        for (field, value) in [
+            ("index_topk", self.index_topk),
+            ("index_kpool", self.index_kpool),
+        ] {
+            if value == 0 || i32::try_from(value).is_err() {
+                return Err(format!(
+                    "glm5_next: `{field}` ({value}) must be between 1 and {}",
+                    i32::MAX
+                ));
+            }
+        }
         if self.index_kpool < 1 || !self.index_topk.is_multiple_of(self.index_kpool) {
             return Err(format!(
                 "glm5_next: `index_topk` ({}) must be divisible by `index_kpool` ({}), and \
@@ -575,6 +588,21 @@ impl Glm5NextTextConfig {
         (gs, bits)
     }
 
+    /// `(group_size, bits)` of the first of `paths` the quantization block
+    /// declares, falling back to the block's default pair. Lets a split
+    /// projection pick up the entry of the fused tensor it came from.
+    pub fn quantization_for_first(&self, paths: &[&str]) -> (i32, i32) {
+        let declared = |path: &str| {
+            self.quantization_object()
+                .and_then(|q| q.get(path))
+                .is_some_and(Value::is_object)
+        };
+        match paths.iter().find(|p| declared(p)) {
+            Some(path) => self.quantization_for(path),
+            None => self.group_size_and_bits(),
+        }
+    }
+
     /// `(group_size, bits)` declared for one module path, falling back to
     /// the block's default pair.
     pub fn quantization_for(&self, path: &str) -> (i32, i32) {
@@ -642,9 +670,16 @@ impl Glm5NextMlp {
         // Each projection reads its own declared width: the published
         // conversion stores the dense and shared-expert projections at 5
         // and 6 bits under per-path entries.
+        // A checkpoint that stores the fused `gate_up_proj` declares its
+        // width under that path; sanitize splits it into the two halves.
+        let fused = format!("{prefix}.gate_up_proj");
         let proj = |name: &str| {
             let path = format!("{prefix}.{name}");
-            let (gs, bits) = config.quantization_for(&path);
+            let (gs, bits) = if name == "down_proj" {
+                config.quantization_for(&path)
+            } else {
+                config.quantization_for_first(&[&path, &fused])
+            };
             UnifiedLinear::from_weights(weights, &path, gs, bits)
         };
         Ok(Self {
