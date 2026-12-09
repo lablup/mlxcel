@@ -227,6 +227,42 @@ fn released_config() -> Value {
     })
 }
 
+/// `mlxcel arch` and detection: the released config is the VLM family,
+/// listed under its own `model_type` with no drafter and no tensor or
+/// pipeline parallelism, and a config without a vision tower is refused by
+/// name.
+#[test]
+fn the_released_config_is_detected_and_listed_by_mlxcel_arch() {
+    let detect = |config: &Value| {
+        let dir = tempfile::tempdir().expect("temp model dir");
+        std::fs::write(dir.path().join("config.json"), config.to_string()).expect("config.json");
+        crate::models::get_model_type(dir.path())
+    };
+    assert_eq!(
+        detect(&released_config()).expect("detected"),
+        crate::models::ModelType::SenseNovaLoopVLM
+    );
+    let mut text_only = released_config();
+    text_only
+        .as_object_mut()
+        .expect("object")
+        .remove("vision_config");
+    let error = detect(&text_only).expect_err("no vision tower").to_string();
+    assert!(
+        error.contains("sensenova_loop") && error.contains("vision_config"),
+        "{error}"
+    );
+
+    let registry = crate::models::registry::build_architecture_registry("test");
+    let family = registry
+        .families
+        .iter()
+        .find(|family| family.model_types.contains(&SENSENOVA_LOOP_MODEL_TYPE))
+        .expect("mlxcel arch lists sensenova_loop");
+    assert!(family.drafters.is_empty());
+    assert!(!family.tensor_parallel && !family.pipeline_parallel);
+}
+
 #[test]
 fn the_released_config_runs_56_visits_with_14_kv_slots() {
     let plan = parse_loop_plan(&released_config()).expect("released config");
