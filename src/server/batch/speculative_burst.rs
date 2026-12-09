@@ -777,6 +777,11 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
         // over `KVCache`, no Metal-only kernel prerequisite: the whole
         // condition is the measured block-vs-chain probe.
         LoadedModel::Glm4MoeLite(m) => m.mtp_exactness_allows(block_size),
+        // Nemotron-H (issue #3260) paired with its bundled `nemotron_h_mtp`
+        // head. The verify forward is the single-token decode chain, so no
+        // backend prerequisite applies; the probe still decides.
+        LoadedModel::NemotronH(m) => m.mtp_exactness_allows(block_size),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         _ => false,
     }
 }
@@ -803,6 +808,8 @@ pub(crate) fn mtp_target_family_supported(model: &LoadedModel) -> bool {
             | LoadedModel::Inkling(_)
             | LoadedModel::InklingVLM(_)
             | LoadedModel::Glm4MoeLite(_)
+            | LoadedModel::NemotronH(_)
+            | LoadedModel::NemotronHNanoOmniVLM(_)
     )
 }
 
@@ -1266,6 +1273,10 @@ fn run_mtp_burst(
         // GLM-4.7-Flash (#1326): the drafter borrows nothing; bind only
         // re-checks the hidden width and vocabulary against the target.
         LoadedModel::Glm4MoeLite(glm) => glm as &dyn LanguageModel,
+        // Nemotron-H (#3260): the bundled head borrows the text model's
+        // embedding table and LM head, which the Omni wrapper forwards.
+        LoadedModel::NemotronH(nemotron) => nemotron as &dyn LanguageModel,
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm as &dyn LanguageModel,
         _ => {
             tracing::warn!(
                 "MTP speculative dispatch declined: target is {:?}, expected \
@@ -1578,6 +1589,64 @@ fn run_mtp_burst(
                     Some(seq.seq_id),
                 )
                 .with_prefill_start_offset(prefill_start_offset);
+            drive_mtp_generator(
+                adapter,
+                owned_drafter,
+                &prompt,
+                max_tokens,
+                &sampling,
+                &token_history,
+                block_size,
+                cancel,
+                &logprobs_config,
+                profile_probe_rounds,
+            )
+        }
+        // Nemotron-H (#3260): state is the pool's, for the text model and for
+        // the Omni wrapper's text model alike.
+        LoadedModel::NemotronH(nemotron) => {
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
+                    nemotron,
+                    seq.seq_id,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset)
+                .with_prefill_chunk_size(ctx.prefill_chunk_size);
+            drive_mtp_generator(
+                adapter,
+                owned_drafter,
+                &prompt,
+                max_tokens,
+                &sampling,
+                &token_history,
+                block_size,
+                cancel,
+                &logprobs_config,
+                profile_probe_rounds,
+            )
+        }
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
+                    vlm,
+                    seq.seq_id,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset)
+                .with_prefill_chunk_size(ctx.prefill_chunk_size);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -3254,6 +3323,8 @@ pub fn model_variant_label(model: &LoadedModel) -> &'static str {
         LoadedModel::Laguna(_) => "Laguna",
         LoadedModel::Inkling2VLM(_) => "Inkling2VLM",
         LoadedModel::Glm4MoeLite(_) => "Glm4MoeLite",
+        LoadedModel::NemotronH(_) => "NemotronH",
+        LoadedModel::NemotronHNanoOmniVLM(_) => "NemotronHNanoOmniVLM",
         LoadedModel::MuseGlimmerVLM(_) => "MuseGlimmerVLM",
         LoadedModel::Raon1Mini(_) => "Raon1Mini",
         _ => "other",

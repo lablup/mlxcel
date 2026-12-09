@@ -345,6 +345,27 @@ where
     Ok(weights)
 }
 
+/// [`load_vlm_weights_common_filtered`] through the safetensors index: only
+/// the shards the index maps a kept tensor to are opened, so a small head
+/// stored beside a large target is read without touching the target's shards.
+/// The dtype policy and the NVFP4 tensor-scale resolution are the full
+/// loader's, so the head lands in the dtype the target runs in.
+///
+/// Used by: the Nemotron-H MTP drafter (`NemotronHMtpDraftModel`, issue #3260).
+pub(crate) fn load_vlm_weights_common_index_filtered<F>(
+    model_path: &Path,
+    keep: F,
+) -> Result<WeightMap>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut weights = mlxcel_core::weights::load_weights_from_dir_index_filtered(model_path, keep)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    finish_vlm_weights_common(model_path, &mut weights, None, true)?;
+
+    Ok(weights)
+}
+
 /// Filtered canonical-checkpoint loader for host data paired with a backend
 /// that reads the checkpoint directly.
 ///
