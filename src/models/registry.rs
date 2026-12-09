@@ -761,6 +761,7 @@ impl ModelType {
             ModelType::Qwen35Moe => "qwen3_5_moe",
             ModelType::Qwen35MoeVLM => "qwen3_5_moe_vlm",
             ModelType::Qwen4ExpVLM => "qwen4_exp_vlm",
+            ModelType::SenseNovaLoopVLM => "sensenova_loop_vlm",
             ModelType::Gemma => "gemma",
             ModelType::Gemma2 => "gemma2",
             ModelType::Gemma3 => "gemma3",
@@ -1273,6 +1274,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Qwen35Moe | ModelType::Qwen35MoeVLM => &["qwen3_5_moe", "qwen3_5_moe_text"],
         // The one alias list every `qwen4_exp` gate shares (issue #3767).
         ModelType::Qwen4ExpVLM => &mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES,
+        ModelType::SenseNovaLoopVLM => &[crate::models::sensenova_loop::SENSENOVA_LOOP_MODEL_TYPE],
         ModelType::Qwen2Moe => &["qwen2_moe"],
         ModelType::Gemma => &["gemma"],
         ModelType::Gear => &["gear"],

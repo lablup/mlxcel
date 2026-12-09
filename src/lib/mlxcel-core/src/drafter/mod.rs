@@ -373,6 +373,10 @@ pub fn drafter_kind_by_model_type() -> &'static HashMap<&'static str, DrafterKin
         // A split Mellum MTP head (issue #3263), built in the binary crate
         // because it reuses the `mellum` decoder layer.
         m.insert(MELLUM_MTP_MODEL_TYPE, DrafterKind::Mtp);
+        // The Nemotron-H native MTP head (`nemotron_h_mtp`, issue #3260):
+        // built in the binary crate too (it reuses the Nemotron-H attention
+        // and LatentMoE blocks), refused by name in [`load_drafter`].
+        m.insert(NEMOTRON_H_MTP_MODEL_TYPE, DrafterKind::Mtp);
         // The Muse Glimmer assistant (issue #1343) is a DFlash-family block
         // drafter with its own `model_type`. It would resolve to the DFlash
         // default anyway; the explicit entry is what lets an explicit
@@ -823,6 +827,48 @@ pub fn has_qwen4_exp_mtp_tensors(path: &Path) -> Result<bool, DrafterError> {
         .map_err(|reason| DrafterError::WeightLoad { reason })
 }
 
+/// `model_type` value that identifies a Nemotron-H native MTP drafter
+/// directory (upstream `NemotronHMTPConfig`, issue #3260). Public for the
+/// same reason as [`GLM4_MOE_LITE_MTP_MODEL_TYPE`]: the drafter is built by
+/// the binary crate's `mlxcel::models::drafter_loader`.
+pub const NEMOTRON_H_MTP_MODEL_TYPE: &str = "nemotron_h_mtp";
+
+/// `model_type` spellings of the Nemotron-H target checkpoints that can keep
+/// the head inline: Nemotron 3.5 Super VL (`nemotron_h_omni`), the Nano Omni
+/// wrapper, and a text-only Nemotron-H. Passed as its own drafter, one that
+/// stores the head's tensors resolves to [`DrafterKind::Mtp`].
+pub const NEMOTRON_H_TARGET_MODEL_TYPES: [&str; 3] =
+    ["nemotron_h_omni", "nemotron_h_nano_omni", "nemotron_h"];
+
+/// Whether `model_type` is one of [`NEMOTRON_H_TARGET_MODEL_TYPES`].
+pub fn is_nemotron_h_target_model_type(model_type: &str) -> bool {
+    NEMOTRON_H_TARGET_MODEL_TYPES.contains(&model_type)
+}
+
+/// Tensor-name prefixes of the Nemotron-H MTP head in a target checkpoint,
+/// the two upstream's splitter selects (`language_model.mtp.` in a VLM pack,
+/// `mtp.` in a text checkpoint). The longer one is tried first.
+pub const NEMOTRON_H_MTP_PREFIXES: [&str; 2] = ["language_model.mtp.", "mtp."];
+
+/// `name` without its Nemotron-H MTP head prefix, or `None` when `name` is
+/// not a head tensor.
+///
+/// Used by: [`has_nemotron_h_mtp_tensors`] and the binary crate's
+/// `NemotronHMtpDraftModel` (the filtered load and its sanitize).
+pub fn strip_nemotron_h_mtp_prefix(name: &str) -> Option<&str> {
+    NEMOTRON_H_MTP_PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+}
+
+/// Whether the checkpoint at `path` stores any Nemotron-H MTP head tensor.
+/// Reads the index and the safetensors headers only, like
+/// [`has_qwen4_exp_mtp_tensors`].
+pub fn has_nemotron_h_mtp_tensors(path: &Path) -> Result<bool, DrafterError> {
+    crate::weights::dir_has_tensor_name(path, |name| strip_nemotron_h_mtp_prefix(name).is_some())
+        .map_err(|reason| DrafterError::WeightLoad { reason })
+}
+
 /// `model_type` values of the dense Qwen 3.5 / 3.6 / 3.8 base checkpoints
 /// that can carry their MTP head inline (issue #2400). `qwen3_5` is the
 /// multimodal export, whose text geometry (and `mtp_num_hidden_layers`) sits
@@ -1161,6 +1207,25 @@ pub fn resolve_drafter_kind(
         }
     }
 
+    // A Nemotron-H target checkpoint passed as its own drafter (issue #3260):
+    // `Mtp` only when the head's tensors exist. A conversion that dropped
+    // them keeps the resolution it had, and is kept out of the generic
+    // bundled-MTP rule below for that reason.
+    if model_type
+        .as_deref()
+        .is_some_and(is_nemotron_h_target_model_type)
+        && matches!(kind, None | Some(DrafterKind::Mtp))
+        && has_nemotron_h_mtp_tensors(model_path)?
+    {
+        tracing::info!(
+            drafter = %model_path.display(),
+            model_type = model_type.as_deref().unwrap_or_default(),
+            resolved = %DrafterKind::Mtp,
+            "Auto-detected the embedded MTP head of a Nemotron-H checkpoint from mtp.* tensors"
+        );
+        return Ok(DrafterKind::Mtp);
+    }
+
     // A DeepSeek-V4.1 checkpoint passed as its own drafter (issue #3262): its
     // bundled `mtp.*` DSpark stages are a DFlash-kind drafter, detected by the
     // last stage's `markov_head.*` tensors plus the config's stage count. This
@@ -1195,6 +1260,9 @@ pub fn resolve_drafter_kind(
         && !model_type
             .as_deref()
             .is_some_and(is_qwen4_exp_family_model_type)
+        && !model_type
+            .as_deref()
+            .is_some_and(is_nemotron_h_target_model_type)
         && (config_declares_mtp_layers(model_path) || has_native_mtp_tensors(model_path)?)
     {
         tracing::info!(
@@ -2122,6 +2190,16 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                         model_type: mt.to_string(),
                     })
                 }
+                // The Nemotron-H head (#3260), split or embedded in its
+                // target checkpoint: its layers are the binary crate's
+                // Nemotron-H blocks.
+                Some(mt)
+                    if mt == NEMOTRON_H_MTP_MODEL_TYPE || is_nemotron_h_target_model_type(mt) =>
+                {
+                    Err(DrafterError::BinaryCrateDrafter {
+                        model_type: mt.to_string(),
+                    })
+                }
                 _ => {
                     // A base checkpoint with a declared bundled head but no
                     // built-in runtime (`deepseek_v3`, `glm4_moe_lite`, …,
@@ -2318,7 +2396,9 @@ mod tests {
         );
         // The split Mellum MTP head (issue #3263).
         assert_eq!(map.get(MELLUM_MTP_MODEL_TYPE), Some(&DrafterKind::Mtp));
-        assert_eq!(map.len(), 8);
+        // The Nemotron-H native MTP head (issue #3260).
+        assert_eq!(map.get("nemotron_h_mtp"), Some(&DrafterKind::Mtp));
+        assert_eq!(map.len(), 9);
     }
 
     #[test]
@@ -2530,6 +2610,89 @@ mod tests {
             "language_model.model.embed_tokens.weight",
         );
         assert_eq!(resolve(dir.path(), None).unwrap(), DEFAULT_DRAFTER_KIND);
+    }
+
+    #[test]
+    fn nemotron_h_target_with_mtp_tensors_resolves_to_mtp_and_is_refused_by_name_here() {
+        // Issue #3260: the target checkpoint passed again as its own drafter.
+        for (model_type, name) in [
+            (
+                "nemotron_h_omni",
+                "language_model.mtp.layers.0.eh_proj.weight",
+            ),
+            (
+                "nemotron_h_nano_omni",
+                "language_model.mtp.layers.0.eh_proj.weight",
+            ),
+            ("nemotron_h", "mtp.layers.0.eh_proj.weight"),
+        ] {
+            let dir = tempdir().unwrap();
+            write_drafter_config(&dir, Some(model_type));
+            write_one_tensor(&dir.path().join("model.safetensors"), name);
+            assert!(
+                super::has_nemotron_h_mtp_tensors(dir.path()).unwrap(),
+                "{name}"
+            );
+            assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+            assert_eq!(
+                resolve(dir.path(), Some(DrafterKind::Mtp)).unwrap(),
+                DrafterKind::Mtp
+            );
+            let err = load(dir.path(), None).expect_err("must refuse");
+            assert!(
+                matches!(err, DrafterError::BinaryCrateDrafter { model_type: ref mt } if mt == model_type),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    /// A conversion that dropped the head does not resolve to `Mtp`, even
+    /// when its text config still declares the head's depth: the generic
+    /// bundled-MTP rule must not capture it.
+    #[test]
+    fn nemotron_h_target_without_mtp_tensors_does_not_resolve_to_mtp() {
+        for config in [
+            r#"{"model_type": "nemotron_h_omni", "llm_config": {"num_nextn_predict_layers": 1}}"#,
+            r#"{"model_type": "nemotron_h_omni", "text_config": {"num_nextn_predict_layers": 1}}"#,
+            r#"{"model_type": "nemotron_h", "num_nextn_predict_layers": 1}"#,
+        ] {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("config.json"), config).unwrap();
+            write_one_tensor(
+                &dir.path().join("model.safetensors"),
+                "language_model.backbone.embeddings.weight",
+            );
+            assert!(!super::has_nemotron_h_mtp_tensors(dir.path()).unwrap());
+            assert_eq!(
+                resolve(dir.path(), None).unwrap(),
+                DEFAULT_DRAFTER_KIND,
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn nemotron_h_mtp_split_resolves_to_mtp_kind_and_is_refused_by_name_here() {
+        let dir = tempdir().unwrap();
+        write_drafter_config(&dir, Some("nemotron_h_mtp"));
+        assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+        let err = load(dir.path(), None).expect_err("must refuse");
+        assert!(
+            matches!(err, DrafterError::BinaryCrateDrafter { ref model_type } if model_type == "nemotron_h_mtp"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            super::strip_nemotron_h_mtp_prefix("language_model.mtp.layers.1.norm.weight"),
+            Some("layers.1.norm.weight")
+        );
+        assert_eq!(
+            super::strip_nemotron_h_mtp_prefix("mtp.layers.1.norm.weight"),
+            Some("layers.1.norm.weight")
+        );
+        assert_eq!(
+            super::strip_nemotron_h_mtp_prefix("language_model.backbone.norm_f.weight"),
+            None
+        );
     }
 
     #[test]

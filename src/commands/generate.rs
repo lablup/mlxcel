@@ -744,6 +744,32 @@ fn validate_tensor_parallel_args(args: &GenerateArgs) -> Result<()> {
     .map(|_| ())
 }
 
+/// SenseNova-Loop (#3217) runs only on the classic single-device decode
+/// path: every speculative round loop (MTP, DFlash, a draft model, prompt
+/// lookup) and the tensor- and pipeline-parallel runtimes run the Qwen 3.5
+/// decoder over its physical layers, without the loop and the mHC router. Refused by name
+/// before the model loads, so no drafter or peer is ever contacted.
+fn validate_sensenova_loop_cli_unsupported_options(args: &GenerateArgs) -> Result<()> {
+    if !matches!(
+        mlxcel::models::get_model_type(&args.model.model),
+        Ok(mlxcel::models::ModelType::SenseNovaLoopVLM)
+    ) {
+        return Ok(());
+    }
+    let speculative = args.model.draft_model.is_some()
+        || args.speculative.draft_kind.is_some()
+        || args.speculative.draft_block_size.is_some()
+        || args.prompt_lookup.prompt_lookup;
+    match mlxcel::models::sensenova_loop::unsupported_runtime_reason(
+        speculative,
+        args.tensor_parallel.tp_size > 1,
+        cli_pipeline_requested(args),
+    ) {
+        Some(reason) => Err(anyhow!(reason)),
+        None => Ok(()),
+    }
+}
+
 fn muse_glimmer_cli_target(model_path: &Path) -> bool {
     matches!(
         mlxcel::models::get_model_type(model_path),
@@ -2772,6 +2798,27 @@ fn run_offline_mtp(
         ));
     }
 
+    // Nemotron-H exactness gate (#3260): the same single call the server's
+    // `mtp_capable_target` makes. The verify forward is the single-token
+    // decode chain, so the probe is expected to pass on every backend; a
+    // divergence still declines.
+    let nemotron_text = match model {
+        LoadedModel::NemotronH(nemotron) => Some(nemotron),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(&vlm.text_model),
+        _ => None,
+    };
+    if let Some(nemotron) = nemotron_text
+        && !nemotron.mtp_exactness_allows(block_size)
+    {
+        return Err(anyhow!(
+            "Nemotron-H MTP speculative decoding declined: at --draft-block-size \
+             {block_size} the verify block is not byte-identical to the single-token \
+             decode chain, so temperature-0 output would silently differ from \
+             `mlxcel generate` without --draft-model. Set MLXCEL_MTP_ALLOW_INEXACT=1 to \
+             engage anyway and forfeit the byte-identity contract."
+        ));
+    }
+
     // Inkling exactness gate (#1549): the same single call the server's
     // `mtp_capable_target` makes. No static kernel prerequisite; the measured
     // block-vs-chain probe is the whole condition. Before #3409 it declined
@@ -2854,11 +2901,16 @@ fn run_offline_mtp(
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
         LoadedModel::Glm4MoeLite(glm) => glm as &dyn LanguageModel,
         LoadedModel::Mellum(mellum) => mellum as &dyn LanguageModel,
+        // Nemotron-H (#3260): text model, or the Omni wrapper Nemotron 3.5
+        // Super VL loads as.
+        LoadedModel::NemotronH(nemotron) => nemotron as &dyn LanguageModel,
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm as &dyn LanguageModel,
         _ => {
             return Err(anyhow!(
                 "--draft-kind mtp is only supported for Gemma 4 (text, VLM, or \
                  Unified), Qwen 3.5 (text or VLM), Qwen3.8-Flash-Next (qwen4_exp), \
-                 Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), and Mellum targets; the \
+                 Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), Mellum, and Nemotron-H \
+                 (text or Omni VLM) targets; the \
                  loaded target is not MTP-capable. Use --prompt-lookup for speculation \
                  without a drafter checkpoint, or omit --draft-model."
             ));
@@ -2974,6 +3026,26 @@ fn run_offline_mtp(
             mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::fallback(
                 &vlm.text_model,
             ),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
+        // Nemotron-H (#3260): the adapter runs on the text model's fallback
+        // slot, the one classic CLI decode uses.
+        LoadedModel::NemotronH(nemotron) => drive_offline_mtp(
+            mlxcel::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::fallback(nemotron),
+            drafter,
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &token_history,
+            block_size,
+        ),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => drive_offline_mtp(
+            mlxcel::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::fallback_vl(vlm),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -3307,6 +3379,9 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         args.model.models_dir.as_deref(),
         args.model.revision.as_deref(),
     )?;
+    // Before the drafter is resolved and before any tensor- or
+    // pipeline-parallel setup reads the checkpoint (#3217).
+    validate_sensenova_loop_cli_unsupported_options(&args)?;
     // `--draft-model` takes the same path-or-repo-id shapes as `-m`, resolved
     // before the drafter kind is sniffed from its directory. `--revision`
     // belongs to the target and is not applied to it.

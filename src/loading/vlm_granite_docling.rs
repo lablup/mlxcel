@@ -83,9 +83,17 @@ fn canonical_key(key: &str) -> String {
     }
 }
 
-pub(crate) fn load_granite_docling_vlm(model_path: &Path) -> Result<LoadedModel> {
-    let (_, config) = super::read_sanitized_vlm_config(model_path)?;
-    let args = text_args(&config)?;
+/// The validated text and vision settings of a Granite Docling `config.json`.
+struct DoclingConfig {
+    args: ModelArgs,
+    vision: GraniteDoclingVisionConfig,
+    image_token_id: i32,
+}
+
+/// Parses and cross-checks `config.json` before any weight is read, so
+/// configuration errors surface as load errors without touching tensors.
+fn parse_config(config: &Value) -> Result<DoclingConfig> {
+    let args = text_args(config)?;
     let vision: GraniteDoclingVisionConfig = serde_json::from_value(
         config
             .get("vision_config")
@@ -117,14 +125,33 @@ pub(crate) fn load_granite_docling_vlm(model_path: &Path) -> Result<LoadedModel>
         image_token_id >= 0 && (image_token_id as usize) < args.vocab_size,
         "Docling image_token_id outside text vocabulary"
     );
+    Ok(DoclingConfig {
+        args,
+        vision,
+        image_token_id,
+    })
+}
+
+pub(crate) fn load_granite_docling_vlm(model_path: &Path) -> Result<LoadedModel> {
+    let (_, config) = super::read_sanitized_vlm_config(model_path)?;
+    let DoclingConfig {
+        args,
+        vision,
+        image_token_id,
+    } = parse_config(&config)?;
     let side = (vision.image_size / vision.patch_size / vision.scale_factor) as usize;
     let processor = GraniteDoclingProcessor::from_model_dir(
         model_path,
         vision.image_size as usize,
         side * side,
     )?;
+    // The tied head is dropped: on granite-docling-v2-2b (rev 1188de9c) the
+    // shipped lm_head.weight is bitwise equal to model.text_model.embed_tokens.weight.
+    // The fine connector path and density router (500M) are out of scope and
+    // never read, so they are not materialized either.
     let raw = super::load_vlm_weights_common_filtered(model_path, None, |k| {
         !k.starts_with("mtp.")
+            && !k.contains("vision_model.connector.fine.")
             && !k.ends_with("position_ids")
             && !k.starts_with("model.density_router.")
             && !k.starts_with("density_router.")
@@ -179,5 +206,63 @@ mod tests {
             assert_eq!(canonical_key(raw), expected);
             assert_eq!(canonical_key(expected), expected);
         }
+    }
+
+    fn fixture(revision: &str) -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/granite_docling")
+            .join(revision)
+            .join("config.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    // Published config.json files: ibm-granite/granite-docling-v2-2b rev 1188de9c
+    // (fixture "ref") and granite-docling-v2-500m rev 5c755096 ("ref-500m").
+    #[test]
+    fn granite_docling_published_configs_parse() {
+        for (revision, hidden, layers, logits, vision, depth, scale, taps, fine) in [
+            ("ref", 2048, 24, 8.0, 1152, 27, 2, vec![8, 16, 24], false),
+            ("ref-500m", 1024, 28, 4.0, 768, 12, 4, vec![3, 7, 10], true),
+        ] {
+            let parsed = parse_config(&fixture(revision)).unwrap();
+            let args = &parsed.args;
+            assert_eq!((args.hidden_size, args.num_hidden_layers), (hidden, layers));
+            assert_eq!(args.logits_scaling, logits);
+            assert_eq!(
+                (args.num_attention_heads, args.num_key_value_heads),
+                (16, 4)
+            );
+            // Top-level rope_theta is absent; rope_parameters carries 1e7.
+            assert_eq!(args.rope_theta, 10_000_000.);
+            assert!(args.tie_word_embeddings);
+            let v = &parsed.vision;
+            assert_eq!(
+                (v.hidden_size, v.num_hidden_layers, v.scale_factor),
+                (vision, depth, scale)
+            );
+            assert_eq!(v.deepstack_visual_indexes, taps);
+            assert_eq!(v.use_fine_route, fine);
+            assert_eq!(v.out_hidden_size as usize, hidden);
+            assert_eq!(parsed.image_token_id, 100337);
+        }
+    }
+
+    #[test]
+    fn granite_docling_config_cross_checks_are_load_errors() {
+        let mut config = fixture("ref");
+        config["vision_config"]["out_hidden_size"] = json!(1024);
+        let err = parse_config(&config).err().unwrap().to_string();
+        assert!(
+            err.contains("out_hidden_size (1024)") && err.contains("(2048)"),
+            "{err}"
+        );
+
+        let mut config = fixture("ref");
+        config["density_router_hidden_size"] = json!(128);
+        assert!(parse_config(&config).is_err());
+
+        let mut config = fixture("ref");
+        config["vision_config"]["scale_factor"] = json!(3);
+        assert!(parse_config(&config).is_err());
     }
 }

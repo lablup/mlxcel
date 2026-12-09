@@ -55,6 +55,10 @@ use self::config_backed::{
 use self::materialize::with_weight_materialization;
 use self::nonstandard::try_load_nonstandard_model_from_dir;
 use self::special::try_load_special_model_from_weights;
+/// The common VLM weight load (dtype policy included), for model-level tests
+/// that check it on a synthetic checkpoint (#3217).
+#[cfg(test)]
+pub(crate) use self::vlm::load_vlm_weights_common;
 use self::vlm::*;
 
 // The decoder config the KV cache rules read (`execution::config_fields`).
@@ -107,6 +111,9 @@ pub(crate) use self::vlm::load_lfm3_vl_decision;
 pub(crate) use self::vlm::{
     is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
 };
+// The Nemotron-H MTP drafter reads its head through the VLM loader's dtype
+// policy (issue #3260).
+pub(crate) use self::vlm::load_vlm_weights_common_index_filtered;
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
@@ -424,6 +431,7 @@ fn try_load_vlm_model_from_dir(
             })
         }
         ModelType::Qwen4ExpVLM => Some(load_qwen4_exp_vlm(model_path)?),
+        ModelType::SenseNovaLoopVLM => Some(load_sensenova_loop_vlm(model_path)?),
         ModelType::Gemma3VLM => Some(load_gemma3_vlm(model_path)?),
         ModelType::Gemma4VLM => Some(load_gemma4_vlm(model_path)?),
         ModelType::Gemma4Unified => Some(load_gemma4_unified(model_path)?),

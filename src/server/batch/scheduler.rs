@@ -59,6 +59,10 @@ impl BatchScheduler {
             // Qwen3.8-Flash-Next (#2880): the wrapper exposes the text
             // backbone's embed_tokens and lm_head the drafter borrows.
             LoadedModel::Qwen4ExpVLM(vlm) => compat_and_bind(drafter, vlm),
+            // Nemotron-H (#3260): the drafter borrows the text model's
+            // embedding table and LM head.
+            LoadedModel::NemotronH(nemotron) => compat_and_bind(drafter, nemotron),
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => compat_and_bind(drafter, vlm),
             LoadedModel::Inkling(inkling) => compat_and_bind(drafter, inkling),
             LoadedModel::InklingVLM(vlm) => compat_and_bind(drafter, &vlm.text),
             // GLM-4.7-Flash (#1326): the drafter borrows nothing, bind only
@@ -286,6 +290,8 @@ impl BatchScheduler {
             | LoadedModel::Qwen35VLM(_)
             | LoadedModel::Qwen35MoeVLM(_)
             | LoadedModel::Qwen4ExpVLM(_)
+            | LoadedModel::NemotronH(_)
+            | LoadedModel::NemotronHNanoOmniVLM(_)
             | LoadedModel::Inkling(_)
             | LoadedModel::InklingVLM(_)
             | LoadedModel::Mellum(_)
@@ -422,6 +428,56 @@ impl BatchScheduler {
                 let adapter =
                     crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
                         &vlm.text_model,
+                        seq.seq_id,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk);
+                Ok(
+                    crate::server::batch::speculative_slice::begin_slice_session(
+                        adapter,
+                        drafter,
+                        seq,
+                        &self.tokenizer,
+                        model_eos,
+                        block_size,
+                        probe_rounds,
+                        prefill_start_offset,
+                        &token_history,
+                        context_bound,
+                    ),
+                )
+            }
+            // Nemotron-H (#3260): the same slice-0 shape on the sequence's
+            // pool-owned layer state, text model or the Omni wrapper's.
+            LoadedModel::NemotronH(nemotron) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
+                        nemotron,
+                        seq.seq_id,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk);
+                Ok(
+                    crate::server::batch::speculative_slice::begin_slice_session(
+                        adapter,
+                        drafter,
+                        seq,
+                        &self.tokenizer,
+                        model_eos,
+                        block_size,
+                        probe_rounds,
+                        prefill_start_offset,
+                        &token_history,
+                        context_bound,
+                    ),
+                )
+            }
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
+                        vlm,
                         seq.seq_id,
                         pool.layer_state_mut(seq.seq_id),
                     )
@@ -639,6 +695,8 @@ impl BatchScheduler {
                 | LoadedModel::Qwen35VLM(_)
                 | LoadedModel::Qwen35MoeVLM(_)
                 | LoadedModel::Qwen4ExpVLM(_)
+                | LoadedModel::NemotronH(_)
+                | LoadedModel::NemotronHNanoOmniVLM(_)
                 | LoadedModel::Inkling(_)
                 | LoadedModel::InklingVLM(_)
                 | LoadedModel::Mellum(_)
@@ -736,6 +794,36 @@ impl BatchScheduler {
                 let adapter =
                     crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
                         &vlm.text_model,
+                        job.seq.seq_id,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset);
+                crate::server::batch::speculative_slice::step_slice_session(
+                    adapter,
+                    &mut job,
+                    &self.tokenizer,
+                );
+                true
+            }
+            LoadedModel::NemotronH(nemotron) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
+                        nemotron,
+                        job.seq.seq_id,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset);
+                crate::server::batch::speculative_slice::step_slice_session(
+                    adapter,
+                    &mut job,
+                    &self.tokenizer,
+                );
+                true
+            }
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
+                        vlm,
                         job.seq.seq_id,
                         pool.layer_state_mut(job.seq.seq_id),
                     )
@@ -867,6 +955,8 @@ impl BatchScheduler {
                 LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => Some(qwen),
                 LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => Some(vlm),
                 LoadedModel::Qwen4ExpVLM(vlm) => Some(vlm),
+                LoadedModel::NemotronH(nemotron) => Some(nemotron),
+                LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(vlm),
                 LoadedModel::Inkling(inkling) => Some(inkling),
                 LoadedModel::InklingVLM(vlm) => Some(&vlm.text),
                 // GLM-4.7-Flash (#1326): the slice path admits this family,
@@ -923,6 +1013,8 @@ impl BatchScheduler {
                 LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => Some(qwen),
                 LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => Some(vlm),
                 LoadedModel::Qwen4ExpVLM(vlm) => Some(vlm),
+                LoadedModel::NemotronH(nemotron) => Some(nemotron),
+                LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(vlm),
                 LoadedModel::Inkling(inkling) => Some(inkling),
                 LoadedModel::InklingVLM(vlm) => Some(&vlm.text),
                 // GLM-4.7-Flash (#1326): the slice path admits this family,

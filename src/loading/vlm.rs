@@ -207,6 +207,7 @@ pub(crate) use plamo2_vl::load_plamo2_vl;
 pub(crate) use qwen::{
     load_glm_ocr, load_glm4v, load_glm4v_moe, load_qwen2_5_vl, load_qwen2_vl, load_qwen3_5_moe_vlm,
     load_qwen3_5_vlm, load_qwen3_omni_moe, load_qwen3_vl, load_qwen3_vl_moe,
+    load_sensenova_loop_vlm,
 };
 #[cfg(feature = "xla-iree")]
 pub(crate) use qwen::{
@@ -345,6 +346,27 @@ where
     Ok(weights)
 }
 
+/// [`load_vlm_weights_common_filtered`] through the safetensors index: only
+/// the shards the index maps a kept tensor to are opened, so a small head
+/// stored beside a large target is read without touching the target's shards.
+/// The dtype policy and the NVFP4 tensor-scale resolution are the full
+/// loader's, so the head lands in the dtype the target runs in.
+///
+/// Used by: the Nemotron-H MTP drafter (`NemotronHMtpDraftModel`, issue #3260).
+pub(crate) fn load_vlm_weights_common_index_filtered<F>(
+    model_path: &Path,
+    keep: F,
+) -> Result<WeightMap>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut weights = mlxcel_core::weights::load_weights_from_dir_index_filtered(model_path, keep)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    finish_vlm_weights_common(model_path, &mut weights, None, true)?;
+
+    Ok(weights)
+}
+
 /// Filtered canonical-checkpoint loader for host data paired with a backend
 /// that reads the checkpoint directly.
 ///
@@ -429,6 +451,17 @@ fn finish_vlm_weights_common(
                 crate::models::convert_bf16_weights_with_keep(
                     weights,
                     crate::models::gemma3n_bf16_key,
+                )
+            } else if vlm_config
+                .as_ref()
+                .is_some_and(crate::models::sensenova_loop::is_sensenova_loop_config)
+            {
+                // The mHC routers are cast bf16 -> f32 by the SenseNova
+                // loader; through f16 first would flush small router weights
+                // (#3217). The released checkpoint already ships them f32.
+                crate::models::convert_bf16_weights_with_keep(
+                    weights,
+                    crate::models::sensenova_loop::is_mhc_key,
                 )
             } else if vlm_config.as_ref().is_some_and(is_minicpm_ocr) {
                 crate::models::convert_bf16_weights_with_keep(
@@ -782,6 +815,9 @@ struct QwenVisionTokenIds {
 enum Qwen35VlmVariant {
     Dense,
     Moe,
+    /// SenseNova-Loop (#3217): the dense Qwen 3.5 VLM with a looped,
+    /// mHC-routed decoder installed on its text model.
+    SenseNovaLoop,
 }
 
 fn qwen_vl_token_ids(
@@ -931,6 +967,7 @@ fn wrap_qwen35_vlm(vlm: vision::Qwen35VLModel, variant: Qwen35VlmVariant) -> Loa
     match variant {
         Qwen35VlmVariant::Dense => LoadedModel::Qwen35VLM(vlm),
         Qwen35VlmVariant::Moe => LoadedModel::Qwen35MoeVLM(vlm),
+        Qwen35VlmVariant::SenseNovaLoop => LoadedModel::SenseNovaLoopVLM(vlm),
     }
 }
 
