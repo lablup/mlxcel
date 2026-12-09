@@ -299,13 +299,26 @@ fn assert_close(actual: &[f32], expected: &[f32], tol: f32, what: &str) {
     }
 }
 
-const SINKHORN_2: [f32; 4] = [
+/// [`assert_close`] against a fixture printed by mlx-vlm: the float32 values
+/// widened to f64 and written at full width, so the constants carry them
+/// exactly.
+fn assert_matches_fixture(actual: &[f32], expected: &[f64], tol: f64, what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: length");
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (f64::from(*a) - e).abs() <= tol,
+            "{what}[{i}] = {a}, reference {e}"
+        );
+    }
+}
+
+const SINKHORN_2: [f64; 4] = [
     0.2153068333864212,
     0.7846931219100952,
     0.7846931219100952,
     0.2153068333864212,
 ];
-const SINKHORN_4: [f32; 16] = [
+const SINKHORN_4: [f64; 16] = [
     0.011734837666153908,
     0.2794691026210785,
     0.4908786714076996,
@@ -323,7 +336,7 @@ const SINKHORN_4: [f32; 16] = [
     0.059283725917339325,
     0.023365581408143044,
 ];
-const ROUTE_BRANCH: [f32; 8] = [
+const ROUTE_BRANCH: [f64; 8] = [
     0.6912068128585815,
     0.837561309337616,
     0.9398037791252136,
@@ -333,13 +346,13 @@ const ROUTE_BRANCH: [f32; 8] = [
     -0.5907853245735168,
     -0.7683039903640747,
 ];
-const ROUTE_POST: [f32; 4] = [
+const ROUTE_POST: [f64; 4] = [
     1.8706015348434448,
     0.19462013244628906,
     0.2470593899488449,
     1.8329010009765625,
 ];
-const ROUTE_MIX: [f32; 8] = [
+const ROUTE_MIX: [f64; 8] = [
     0.738955557346344,
     0.2610444724559784,
     0.2610444724559784,
@@ -349,7 +362,7 @@ const ROUTE_MIX: [f32; 8] = [
     0.4598396420478821,
     0.5401603579521179,
 ];
-const MERGE: [f32; 16] = [
+const MERGE: [f64; 16] = [
     1.108407974243164,
     2.0907444953918457,
     2.686384916305542,
@@ -367,7 +380,7 @@ const MERGE: [f32; 16] = [
     -0.7472283840179443,
     -1.7714169025421143,
 ];
-const IDENTITY_BRANCH: [f32; 8] = [
+const IDENTITY_BRANCH: [f64; 8] = [
     0.34560340642929077,
     0.418780654668808,
     0.4699018895626068,
@@ -384,7 +397,7 @@ fn sinkhorn_matches_upstream_and_is_doubly_stochastic() {
     for (n, expected) in [(2usize, &SINKHORN_2[..]), (4, &SINKHORN_4[..])] {
         let logits = det_array(&[1, 1, n as i32, n as i32], 0.7, 0.3, 3.0);
         let result = values(&sinkhorn(&logits, 20));
-        assert_close(&result, expected, 1e-6, &format!("sinkhorn {n}x{n}"));
+        assert_matches_fixture(&result, expected, 1e-6, &format!("sinkhorn {n}x{n}"));
         for i in 0..n {
             let row: f32 = (0..n).map(|j| result[i * n + j]).sum();
             let col: f32 = (0..n).map(|j| result[j * n + i]).sum();
@@ -420,12 +433,12 @@ fn route_and_merge_match_upstream_on_a_seeded_residual() {
     let router = MhcRouter::from_weights(&weights, "r", &settings, 4).expect("router");
     let residual = det_array(&[1, 2, 2, 4], 0.23, 0.7, 1.0);
     let route = router.route(&residual);
-    assert_close(&values(&route.branch), &ROUTE_BRANCH, 1e-5, "branch");
-    assert_close(&values(&route.post), &ROUTE_POST, 1e-5, "post");
-    assert_close(&values(&route.mix), &ROUTE_MIX, 1e-5, "mix");
+    assert_matches_fixture(&values(&route.branch), &ROUTE_BRANCH, 1e-5, "branch");
+    assert_matches_fixture(&values(&route.post), &ROUTE_POST, 1e-5, "post");
+    assert_matches_fixture(&values(&route.mix), &ROUTE_MIX, 1e-5, "mix");
     let sublayer = det_array(&[1, 2, 4], 0.53, 0.2, 1.0);
     let merged = merge(&residual, &sublayer, &route.post, &route.mix);
-    assert_close(&values(&merged), &MERGE, 1e-5, "merge");
+    assert_matches_fixture(&values(&merged), &MERGE, 1e-5, "merge");
 }
 
 #[test]
@@ -441,7 +454,7 @@ fn fixed_identity_routes_with_the_identity_mix() {
         0.0,
         "mix",
     );
-    assert_close(&values(&route.branch), &IDENTITY_BRANCH, 1e-5, "branch");
+    assert_matches_fixture(&values(&route.branch), &IDENTITY_BRANCH, 1e-5, "branch");
 }
 
 #[test]
@@ -909,10 +922,10 @@ fn yarn_from_the_released_rope_parameters_is_attached_to_every_visit() {
     );
     let config = tiny_text_config(&full);
     let yarn = config.yarn().expect("yarn parses").expect("yarn declared");
-    assert_eq!(
-        f64::from(yarn.attention_factor),
-        1.0693147180559945_f32 as f64
-    );
+    // transformers' attention factor for factor 2.0 (`0.1 * ln(2) + 1`),
+    // carried in f32.
+    let hf_attention_factor: f64 = 1.069_314_718_055_994_5;
+    assert!((f64::from(yarn.attention_factor) - hf_attention_factor).abs() < 1e-7);
     let expected_freqs = values(&yarn.freqs);
 
     let mut weights = tiny_weights();
