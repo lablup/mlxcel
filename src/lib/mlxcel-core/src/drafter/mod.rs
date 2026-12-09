@@ -980,6 +980,33 @@ pub fn peek_glm4_moe_lite_mtp_configured_block_size(model_path: &Path) -> Option
     peek_configured_block_size_for(model_path, GLM4_MOE_LITE_MTP_MODEL_TYPE)
 }
 
+/// Default verify width of a Mellum MTP head at `model_path` (issue #3263):
+/// a split `mellum_mtp` directory's `block_size` (upstream default 2), or
+/// `num_nextn_predict_layers + 1` for a `mellum` checkpoint that declares its
+/// bundled head. The verify replays each row as a classic decode step, so a
+/// wider block only adds rejected steps. `None` for any other directory.
+///
+/// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
+pub fn peek_mellum_mtp_configured_block_size(model_path: &Path) -> Option<usize> {
+    let bytes = fs::read(model_path.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let as_usize = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    match config
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)?
+    {
+        MELLUM_MTP_MODEL_TYPE => Some(as_usize(config.get("block_size")).unwrap_or(2)),
+        MELLUM_MODEL_TYPE => as_usize(config.get("num_nextn_predict_layers"))
+            .filter(|&depth| depth > 0)
+            .map(|depth| depth + 1),
+        _ => None,
+    }
+}
+
 /// Derive Inkling's default verify width (`num_mtp_layers + 2`) from its
 /// target-shaped config. Inkling deliberately has no drafter-only model_type.
 pub fn peek_inkling_mtp_configured_block_size(model_path: &Path) -> Option<usize> {
@@ -2307,6 +2334,26 @@ mod tests {
             matches!(err, DrafterError::BinaryCrateDrafter { ref model_type } if model_type == "qwen4_exp_mtp"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn mellum_heads_default_to_their_configured_verify_width() {
+        let split = tempdir().unwrap();
+        write_drafter_config(&split, Some(MELLUM_MTP_MODEL_TYPE));
+        assert_eq!(peek_mellum_mtp_configured_block_size(split.path()), Some(2));
+        let bundled = tempdir().unwrap();
+        fs::write(
+            bundled.path().join("config.json"),
+            r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            peek_mellum_mtp_configured_block_size(bundled.path()),
+            Some(2)
+        );
+        let other = tempdir().unwrap();
+        write_drafter_config(&other, Some("qwen3_5_mtp"));
+        assert_eq!(peek_mellum_mtp_configured_block_size(other.path()), None);
     }
 
     #[test]
