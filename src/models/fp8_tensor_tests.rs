@@ -421,9 +421,10 @@ fn rewrite_rejects_unusable_pairings_by_name() {
     );
     let error = rewrite_per_tensor_fp8(&mut zero).unwrap_err();
     assert!(
-        error.contains("positive finite"),
+        error.contains("positive finite") && error.contains("reads as 0e0"),
         "unhelpful error: {error}"
     );
+    assert!(error.contains("bytes 0..=254"), "unhelpful error: {error}");
 
     // A pre-decoded float plane has lost the byte-to-scale pairing.
     let mut decoded = per_tensor_fixture("model.layers.0.self_attn.v_proj", 4, 32, 1e-3);
