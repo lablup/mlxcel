@@ -408,7 +408,7 @@ impl BatchScheduler {
                     };
                     match received {
                         Ok(req) => {
-                            if self.handle_incoming(req) {
+                            if self.handle_incoming(req) || self.coalesce_after_idle_wake() {
                                 break;
                             }
                             self.publish_metrics();

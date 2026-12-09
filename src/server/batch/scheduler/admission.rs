@@ -62,6 +62,31 @@ impl BatchScheduler {
         }
     }
 
+    /// After an idle scheduler wakes on a request, keep receiving for as long
+    /// as further requests arrive within [`admission_coalesce_gap`] of each
+    /// other, up to four gaps in all, so that requests sent together are
+    /// admitted together. Returns `true` when a shutdown arrived.
+    ///
+    /// A blocking `recv` returns on the first request of a burst, and the
+    /// next tick prefilled it alone while the rest of the burst was still in
+    /// flight. A closed-loop client whose requests all finish on one decode
+    /// step resubmits them together, so one solo prefill split every later
+    /// wave: on Gemma 4 31B NVFP4 (B200), eight 512-token requests at c=8 ran
+    /// as 1 + 7 and kept the prefills interleaved with decode (Gemma 4
+    /// sm_100 report, Step 80). A busy scheduler needs no window, since its
+    /// next drain comes a whole step after the first arrival.
+    ///
+    /// Used by: the `Idle` arm of [`Self::run`].
+    pub(super) fn coalesce_after_idle_wake(&mut self) -> bool {
+        let Some(gap) = admission_coalesce_gap() else {
+            return false;
+        };
+        let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
+        let shutdown = receive_burst(&rx, gap, |req| self.handle_incoming(req));
+        self.request_rx = rx;
+        shutdown
+    }
+
     pub(super) fn handle_incoming(&mut self, req: ModelRequest) -> bool {
         match req {
             ModelRequest::Generate {
@@ -927,3 +952,57 @@ impl BatchScheduler {
         None
     }
 }
+
+/// The longest silence [`BatchScheduler::coalesce_after_idle_wake`] waits for
+/// the next request of a burst; `None` turns the window off.
+/// `MLXCEL_ADMISSION_COALESCE_US` sets it in microseconds (`0` is off).
+pub(super) fn admission_coalesce_gap() -> Option<std::time::Duration> {
+    static GAP: std::sync::LazyLock<Option<std::time::Duration>> = std::sync::LazyLock::new(|| {
+        parse_admission_coalesce_us(
+            std::env::var("MLXCEL_ADMISSION_COALESCE_US")
+                .ok()
+                .as_deref(),
+        )
+    });
+    *GAP
+}
+
+/// [`admission_coalesce_gap`]'s rule: unset takes the default, `0` turns the
+/// window off, and anything unparsable keeps the default.
+pub(super) fn parse_admission_coalesce_us(value: Option<&str>) -> Option<std::time::Duration> {
+    const DEFAULT_US: u64 = 0;
+    let us = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_US);
+    (us > 0).then(|| std::time::Duration::from_micros(us))
+}
+
+/// Receive from `rx` while each message arrives within `gap` of the one
+/// before, for at most four gaps in all, handing each to `handle`. Returns
+/// `true` when `handle` asks to stop or the channel closed.
+pub(super) fn receive_burst<T>(
+    rx: &mpsc::Receiver<T>,
+    gap: std::time::Duration,
+    mut handle: impl FnMut(T) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + gap * 4;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        match rx.recv_timeout(gap.min(deadline - now)) {
+            Ok(msg) => {
+                if handle(msg) {
+                    return true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "admission_coalesce_tests.rs"]
+mod admission_coalesce_tests;
