@@ -1071,10 +1071,14 @@ impl StreamFilter {
     /// delimiter starting inside a literal span is text (#3796) and the search
     /// moves past it.
     fn find_delimiter(&self, delim: &str, action: DelimiterAction) -> Option<usize> {
+        // Only the Qwen-style markers a literal feed can describe: a control
+        // token produces `<think>` / `</think>`, and no other family's
+        // delimiter (`<|channel>`, `◁think▷`, ...) has a control id the
+        // caller tracks, so the non-streamed mask leaves those matching too.
         let thinking = matches!(
             action,
             DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
-        );
+        ) && matches!(delim, "<think>" | "</think>");
         if !thinking || self.literal_spans.is_empty() {
             return self.buffer.find(delim);
         }

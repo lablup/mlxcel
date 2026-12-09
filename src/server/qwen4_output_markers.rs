@@ -213,6 +213,39 @@ pub(crate) fn control_marker_ranges(
     Some(ranges)
 }
 
+/// The first Basic Multilingual Plane private-use character that neither
+/// occurs in `text` nor is spelled there as a `\uXXXX` JSON escape.
+///
+/// The escape matters because tool-call parsers re-serialize arguments with
+/// `serde_json`, which turns a spelled `\ue000` into the raw character; a
+/// mark equal to it would then be deleted from the arguments by the unmask.
+/// One pass over `text` records every candidate in use, so the search does
+/// not rescan the reply per candidate.
+pub(crate) fn free_private_use_char(text: &str) -> Option<char> {
+    const FIRST: u32 = 0xE000;
+    const LAST: u32 = 0xF8FF;
+    let mut used = vec![false; (LAST - FIRST + 1) as usize];
+    let mut mark_used = |code: u32| {
+        if (FIRST..=LAST).contains(&code) {
+            used[(code - FIRST) as usize] = true;
+        }
+    };
+    for c in text.chars() {
+        mark_used(c as u32);
+    }
+    for (pos, _) in text.match_indices("\\u") {
+        if let Some(code) = text
+            .get(pos + 2..pos + 6)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        {
+            mark_used(code);
+        }
+    }
+    (FIRST..=LAST)
+        .find(|code| !used[(code - FIRST) as usize])
+        .and_then(char::from_u32)
+}
+
 /// A reversible rewrite of the thinking markers a reply spells in text.
 ///
 /// Each spelled `<think>` / `</think>` gets `mark` inserted after its `<`, so
@@ -238,7 +271,7 @@ impl LiteralThinkMask {
             return None;
         }
         literal.sort_unstable();
-        let mark = ('\u{E000}'..='\u{F8FF}').find(|&c| !text.contains(c))?;
+        let mark = free_private_use_char(text)?;
         let mut masked = String::with_capacity(text.len() + literal.len() * mark.len_utf8());
         let mut from = 0;
         for pos in literal {
@@ -308,7 +341,11 @@ impl<'a> ShapingText<'a> {
         raw: &'a str,
         generated_from: usize,
     ) -> Self {
+        // Nothing to mask unless the reply spells a marker; skip decoding the
+        // control runs for the common reply that spells none.
+        let spells_a_marker = raw.contains(THINK_OPEN) || raw.contains(THINK_CLOSE);
         let masked = controls
+            .filter(|_| spells_a_marker)
             .and_then(|controls| {
                 let generated = raw.get(generated_from..)?;
                 let ranges = control_marker_ranges(controls, tokenizer, ids, generated)?;

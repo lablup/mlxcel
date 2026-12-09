@@ -121,7 +121,7 @@ fn random_vocabularies_match_the_linear_scan() {
 #[test]
 fn long_pieces_with_max_ranks_match_the_linear_scan() {
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    let mut saw_max_rank = false;
+    let mut unmergeable = 0usize;
     for round in 0..200 {
         let alphabet: &[u8] = if round % 2 == 0 {
             b"abc"
@@ -130,7 +130,10 @@ fn long_pieces_with_max_ranks_match_the_linear_scan() {
         };
         let merges = 8 + rng.below(40);
         let vocab = random_vocab(&mut rng, alphabet, merges);
-        saw_max_rank |= vocab.values().any(|&rank| rank == u32::MAX);
+        unmergeable += vocab
+            .iter()
+            .filter(|(token, rank)| token.len() > 1 && **rank == u32::MAX)
+            .count();
         for _ in 0..3 {
             let len = 200 + rng.below(201);
             let piece: Vec<u8> = (0..len)
@@ -139,7 +142,12 @@ fn long_pieces_with_max_ranks_match_the_linear_scan() {
             assert_matches_oracle(&vocab, &piece);
         }
     }
-    assert!(saw_max_rank, "no vocabulary carried a u32::MAX rank");
+    // About one multi-byte token in eight gets the rank, so 200 vocabularies
+    // carry far more than 200; a count, not a flag, pins the rate (#3829).
+    assert!(
+        unmergeable > 200,
+        "random_vocab must keep assigning u32::MAX to multi-byte tokens, saw {unmergeable}"
+    );
 }
 
 /// The heap entry with `u32` offsets is half the `usize` layout, which is

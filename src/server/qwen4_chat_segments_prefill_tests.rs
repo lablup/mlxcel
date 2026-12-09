@@ -359,7 +359,7 @@ async fn media_with_a_kept_inline_think_end_is_refused() {
             backend.name
         );
 
-        backend
+        let accepted = backend
             .prepare(conversation(json!({
                 "role": "assistant",
                 "content": "answer",
@@ -368,6 +368,10 @@ async fn media_with_a_kept_inline_think_end_is_refused() {
             })))
             .await
             .unwrap_or_else(|error| panic!("{}: {error:#}", backend.name));
+        // Nothing spells a control token, so the media request renders flat
+        // and the kept reasoning reaches the prompt (#3835).
+        assert!(accepted.prompt_token_ids.is_none(), "{}", backend.name);
+        assert!(accepted.prompt.contains("let me look"), "{}", backend.name);
     }
 }
 
@@ -383,6 +387,9 @@ async fn a_flat_qwen4_request_builds_raw_messages_once() {
             .await
             .unwrap();
         assert!(prepared.prompt_token_ids.is_none(), "{}", backend.name);
+        // The reused messages are the ones rendered: the tool result is in
+        // the prompt (#3834).
+        assert!(prepared.prompt.contains("done"), "{}", backend.name);
         assert_eq!(
             crate::server::chat_request::raw_message_builds_for_test(),
             1,

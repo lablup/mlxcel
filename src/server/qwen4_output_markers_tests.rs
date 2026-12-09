@@ -20,7 +20,7 @@
 
 use crate::server::qwen4_output_markers::{
     LiteralThinkMask, ShapingText, ThinkControls, control_marker_ranges, feed_with_provenance,
-    stream_controls,
+    free_private_use_char, stream_controls,
 };
 use crate::server::tool_calls::stream_filter::{FilterOutput, StreamFilter};
 use crate::server::tool_calls::types::{ParsedToolCall, ToolCallParseResult};
@@ -442,4 +442,61 @@ fn only_qwen4_single_token_markers_get_controls() {
         ..markers
     };
     assert!(ThinkControls::for_model(true, &multi).is_none());
+}
+
+/// The mask character is free in the reply both as a character and as a
+/// `\uXXXX` escape: a tool-call parser re-serializes JSON arguments, turning
+/// a spelled `\ue000` into the raw character, which the unmask would delete.
+#[test]
+fn the_mark_avoids_characters_the_reply_spells_as_escapes() {
+    assert_eq!(free_private_use_char("plain"), Some('\u{E000}'));
+    assert_eq!(free_private_use_char("\u{E000}"), Some('\u{E001}'));
+    assert_eq!(free_private_use_char(r#"{"s":"\ue000"}"#), Some('\u{E001}'));
+    assert_eq!(
+        free_private_use_char(r#"\uE000 \uE001 \u{E002}"#),
+        Some('\u{E002}')
+    );
+    // A truncated or non-hex escape marks nothing.
+    assert_eq!(free_private_use_char(r#"\ue0 \uzzzz"#), Some('\u{E000}'));
+
+    let raw = r#"<think> {"s":"\ue000"}"#;
+    let (mask, masked) = LiteralThinkMask::mask(raw, &[]).unwrap();
+    // What a JSON round trip of the arguments would produce.
+    let reserialized = masked.replace(r"\ue000", "\u{E000}");
+    assert_eq!(
+        mask.unmask(&reserialized),
+        raw.replace(r"\ue000", "\u{E000}")
+    );
+}
+
+/// Literal feeding only demotes the Qwen `<think>` / `</think>` markers. Every
+/// other family's thinking delimiter matches as it does through `feed`, so a
+/// streamed reply and the non-streamed mask (which covers only those two)
+/// agree on it.
+#[test]
+fn literal_feeding_leaves_other_thinking_delimiters_alone() {
+    let channels = |literal: bool| {
+        let mut filter = StreamFilter::new();
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let mut absorb = |out: FilterOutput| {
+            reasoning.push_str(out.reasoning.as_deref().unwrap_or_default());
+            content.push_str(out.content.as_deref().unwrap_or_default());
+        };
+        for piece in [
+            "Gemma uses ",
+            "<|channel>",
+            "thought",
+            "<channel|>",
+            " done",
+        ] {
+            absorb(if literal {
+                filter.feed_literal(piece)
+            } else {
+                filter.feed(piece)
+            });
+        }
+        absorb(filter.flush());
+        (reasoning, content)
+    };
+    assert_eq!(channels(true), channels(false));
 }
