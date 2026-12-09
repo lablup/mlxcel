@@ -195,9 +195,10 @@ a miss. Chunk digests protect integrity, not authenticity: keep the directory
 private to the deployment (it is created `0700`, files `0600`) and use a
 separate namespace or directory per tenant. Startup refuses a directory that
 belongs to another user or that every account can write; a pre-existing
-directory keeps its mode, so trust its group if it is group-writable. The server never
-follows a link inside the directory, so collection and quota eviction cannot
-reach files outside it.
+directory keeps its mode, so trust its group if it is group-writable. Collection and quota
+eviction never follow a link found inside the directory. These checks run at
+startup, so the directory's parents must not be writable by untrusted
+accounts either.
 
 Publication is optional work: a chunk is dropped, and counted, when staging,
 the write queue or the quota is full. Files are written to a temporary name,

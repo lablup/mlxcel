@@ -36,9 +36,11 @@
 //! Directories are created 0700 and files 0600. The operator's directory must
 //! belong to the serving user and not be world-writable; the
 //! tier's own directories must be real directories (never links) owned by
-//! that user, and the collector never follows a link, so nothing outside the
-//! directory is ever changed or removed. Digests protect integrity, not
-//! authenticity: the directory must stay private to the deployment.
+//! that user, and the collector never follows a link it finds inside
+//! `chunks`. These checks run at open: the directory's ancestors, and its
+//! group when it is group-writable, must be trusted not to swap a path
+//! component afterwards. Digests protect integrity, not authenticity: the
+//! directory must stay private to the deployment.
 
 use super::adapter::{Capabilities, Coverage, Generation, PrefixAdapter, StoreError};
 use super::codec::{ChunkSpec, Digest, decode_shard, verify_manifest, verify_shard};
