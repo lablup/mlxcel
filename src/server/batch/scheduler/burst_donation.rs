@@ -27,22 +27,23 @@ use super::*;
 use mlxcel_core::cache::LayerState;
 
 impl BatchScheduler {
-    /// Tokens `seq_id`'s state holds, read from its pool entry: the offset of
-    /// the first attention layer of a scheduler-owned state (the offset
-    /// `qwen4_exp`'s snapshot capture checks), the largest layer offset when
-    /// no layer holds attention KV, or the largest dense or paged KV offset.
-    /// `None` when the pool holds no such state for the sequence, as for a
-    /// family whose state lives in the model.
-    pub(super) fn sequence_state_offset(&self, seq_id: SequenceId) -> Option<usize> {
+    /// The raw attention offset of `seq_id`'s state, read from its pool
+    /// entry: the offset of the first attention layer of a scheduler-owned
+    /// state (the offset `qwen4_exp`'s snapshot capture checks), the largest
+    /// layer offset when no layer holds attention KV, or the largest dense or
+    /// paged KV offset. `None` when the pool entry holds no state at all (a
+    /// purely model-owned entry). A family that keeps placeholder caches in
+    /// the pool while its real state lives elsewhere (`Glm4MoeLite`'s MTP
+    /// slot) reads as offset 0 here, and its donation is declined.
+    pub(super) fn sequence_state_offset(&self, seq_id: SequenceId) -> Option<i32> {
         let set = self.engine.pool().get(seq_id)?;
-        let offset = match set.layer_state() {
+        match set.layer_state() {
             Some(layers) => layers
                 .iter()
                 .find_map(|layer| layer.as_kv().map(|kv| kv.offset))
-                .or_else(|| layers.iter().map(LayerState::offset).max())?,
-            None => set.caches.iter().map(|cache| cache.offset).max()?,
-        };
-        usize::try_from(offset).ok()
+                .or_else(|| layers.iter().map(LayerState::offset).max()),
+            None => set.caches.iter().map(|cache| cache.offset).max(),
+        }
     }
 
     /// [`Self::donate_finished_sequence_cache`] for a finished speculative
@@ -53,13 +54,14 @@ impl BatchScheduler {
     /// not describe a prefix of `prompt ++ generated`
     /// ([`SequenceInfo::burst_generated_in_state`] returns `None`), nothing is
     /// stored and the decline is recorded as
-    /// [`PromptCacheRejectReason::StateOffsetMismatch`], except that a
-    /// detached-KV family whose state runs past the committed tail donates
-    /// under the whole tail (its KV holds every committed token). A family whose state
-    /// the pool does not hold (offset unreadable, as for a model-owned
-    /// `Glm4MoeLite` or a target that keeps its own snapshot hooks) keeps the
-    /// whole-tail key it donated under before #3794: the scheduler has no
-    /// offset to correct it with.
+    /// [`PromptCacheRejectReason::StateOffsetMismatch`]; see
+    /// [`burst_donation_key`] for the one-past-the-tail exception. A pool
+    /// entry that holds no state at all keeps the whole-tail key it donated
+    /// under before #3794: the scheduler has no offset to correct it with.
+    /// The batched arm's adapters own their caches, so its pool entries read
+    /// offset 0 (or an adopted prefix below the prompt) and its rows are
+    /// declined and counted rather than stored under a key their state does
+    /// not back.
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,
@@ -86,21 +88,15 @@ impl BatchScheduler {
             self.donate_finished_sequence_cache(seq_id, prompt_tokens, generated_tokens, true);
             return;
         };
-        let committed = prompt_tokens.len() + generated_tokens.len();
-        match SequenceInfo::burst_generated_in_state(prompt_tokens.len(), generated_tokens, offset)
-        {
+        let snapshot_family = self.engine.model().supports_snapshot_reuse();
+        match burst_donation_key(
+            offset,
+            prompt_tokens.len(),
+            generated_tokens,
+            snapshot_family,
+        ) {
             Some(held) => {
                 self.donate_finished_sequence_cache(seq_id, prompt_tokens, held, true);
-            }
-            // A KV state past the committed tail holds every committed token
-            // followed by positions nobody committed, such as an EOS drafted
-            // and forwarded inside the last verify block (measured on Gemma 4:
-            // offset 107 for 106 committed tokens). A detached KV entry keyed
-            // by the committed tokens is valid, because adoption truncates the
-            // KV to the matched length. A snapshot carries the whole state, so
-            // a snapshot family still declines it below.
-            None if offset > committed && !self.engine.model().supports_snapshot_reuse() => {
-                self.donate_finished_sequence_cache(seq_id, prompt_tokens, generated_tokens, true);
             }
             None => {
                 tracing::debug!(
@@ -119,4 +115,31 @@ impl BatchScheduler {
             }
         }
     }
+}
+
+/// The committed tokens a finished burst's donation is keyed by, given the
+/// raw state `offset`, or `None` to decline it (issue #3794).
+///
+/// - An offset inside `prompt_len..=prompt_len + generated.len()` keys the
+///   entry by the prefix the state holds.
+/// - An offset exactly one past the committed tail is an EOS drafted and
+///   forwarded inside the last verify block (measured on Gemma 4: offset 107
+///   for 106 committed tokens). A detached-KV family donates it under the
+///   whole tail, because adoption truncates the KV to the matched length; a
+///   snapshot carries the whole state, so a snapshot family declines it.
+/// - Anything else is declined: a negative offset, one below the prompt, and
+///   a state further past the tail, whose rows past the first uncommitted one
+///   could hold a rejected draft at a committed position (the #1754 class).
+pub(crate) fn burst_donation_key(
+    offset: i32,
+    prompt_len: usize,
+    generated: &[i32],
+    snapshot_family: bool,
+) -> Option<&[i32]> {
+    let offset = usize::try_from(offset).ok()?;
+    if let Some(held) = SequenceInfo::burst_generated_in_state(prompt_len, generated, offset) {
+        return Some(held);
+    }
+    let one_past = prompt_len + generated.len() + 1;
+    (offset == one_past && !snapshot_family).then_some(generated)
 }

@@ -77,6 +77,7 @@ fn stopped_mid_decode(
     let offset = sched
         .sequence_state_offset(seq_id)
         .expect("the tiny Gemma 3 state is the pool's");
+    let offset = usize::try_from(offset).expect("a non-negative offset");
     (sched, store, seq, offset)
 }
 
@@ -166,4 +167,30 @@ fn burst_generated_in_state_cuts_at_the_offset() {
     assert_eq!(cut(10), Some(&generated[..0]), "the prompt alone");
     assert_eq!(cut(9), None, "below the prompt");
     assert_eq!(cut(14), None, "past the committed tail");
+    assert_eq!(cut(11), Some(&generated[..1]), "a mid-tail cut");
+}
+
+/// The donation key a finished burst is stored under: the held prefix, the
+/// whole tail for exactly one forwarded-but-uncommitted position on a
+/// detached-KV family, and nothing otherwise (issue #3794).
+#[test]
+fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
+    use super::burst_donation::burst_donation_key;
+    let generated = [7, 8, 9];
+    for snapshot in [false, true] {
+        let key = |offset| burst_donation_key(offset, 10, &generated, snapshot);
+        assert_eq!(key(12), Some(&generated[..2]), "snapshot {snapshot}");
+        assert_eq!(key(13), Some(&generated[..]), "snapshot {snapshot}");
+        assert_eq!(key(9), None, "below the prompt, snapshot {snapshot}");
+        assert_eq!(key(-1), None, "a negative offset, snapshot {snapshot}");
+        assert_eq!(key(i32::MIN), None, "snapshot {snapshot}");
+        // Two positions past the tail: the second could hold a rejected
+        // draft at a committed position, so neither kind of family stores it.
+        assert_eq!(key(15), None, "two past the tail, snapshot {snapshot}");
+    }
+    assert_eq!(
+        burst_donation_key(14, 10, &generated, false),
+        Some(&generated[..])
+    );
+    assert_eq!(burst_donation_key(14, 10, &generated, true), None);
 }
