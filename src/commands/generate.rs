@@ -744,6 +744,32 @@ fn validate_tensor_parallel_args(args: &GenerateArgs) -> Result<()> {
     .map(|_| ())
 }
 
+/// SenseNova-Loop (#3217) runs only on the classic single-device decode
+/// path: every speculative round loop (MTP, DFlash, a draft model, prompt
+/// lookup) and the tensor- and pipeline-parallel runtimes run the Qwen 3.5
+/// decoder over its physical layers, without the loop and the mHC router. Refused by name
+/// before the model loads, so no drafter or peer is ever contacted.
+fn validate_sensenova_loop_cli_unsupported_options(args: &GenerateArgs) -> Result<()> {
+    if !matches!(
+        mlxcel::models::get_model_type(&args.model.model),
+        Ok(mlxcel::models::ModelType::SenseNovaLoopVLM)
+    ) {
+        return Ok(());
+    }
+    let speculative = args.model.draft_model.is_some()
+        || args.speculative.draft_kind.is_some()
+        || args.speculative.draft_block_size.is_some()
+        || args.prompt_lookup.prompt_lookup;
+    match mlxcel::models::sensenova_loop::unsupported_runtime_reason(
+        speculative,
+        args.tensor_parallel.tp_size > 1,
+        cli_pipeline_requested(args),
+    ) {
+        Some(reason) => Err(anyhow!(reason)),
+        None => Ok(()),
+    }
+}
+
 fn muse_glimmer_cli_target(model_path: &Path) -> bool {
     matches!(
         mlxcel::models::get_model_type(model_path),
@@ -3327,6 +3353,9 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         args.model.models_dir.as_deref(),
         args.model.revision.as_deref(),
     )?;
+    // Before the drafter is resolved and before any tensor- or
+    // pipeline-parallel setup reads the checkpoint (#3217).
+    validate_sensenova_loop_cli_unsupported_options(&args)?;
     // `--draft-model` takes the same path-or-repo-id shapes as `-m`, resolved
     // before the drafter kind is sniffed from its directory. `--revision`
     // belongs to the target and is not applied to it.

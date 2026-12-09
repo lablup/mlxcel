@@ -234,6 +234,115 @@ fn qwen35_vlm_checkpoint_counts_its_recurrent_state() {
     assert_eq!(rec.fixed_state_bytes, 78_446_592);
 }
 
+/// SenseNova-Loop (#3217) holds one state per execution visit: the 9B
+/// release runs 56 visits over 32 layers, 42 of them gated-delta and 14
+/// full-attention, so a snapshot carries 42 recurrent states and 14 KV slots
+/// where the same layers without the loop carry 24 and 8.
+#[test]
+fn sensenova_loop_sizes_snapshots_by_visit() {
+    let text = json!({
+        "model_type": "qwen3_5_text",
+        "num_hidden_layers": 32,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "hidden_size": 4096,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    });
+    let plain = json!({"model_type": "qwen3_5", "text_config": text});
+    let looped = json!({
+        "model_type": "sensenova_loop",
+        "text_config": text,
+        "vision_config": {"depth": 27},
+        "loop_settings": {"start": 4, "end": 28, "eval_count": 2, "counts": [2]},
+    });
+    let recommend = |cfg: &serde_json::Value| {
+        recommend_model_snapshot_capacity_from_config(
+            cfg,
+            8192,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            Some(64 * 1024 * 1024 * 1024),
+            KVCacheMode::Fp16,
+        )
+        .expect("recommendation")
+    };
+    let (plain, looped_rec) = (recommend(&plain), recommend(&looped));
+    assert_eq!(plain.fixed_state_bytes % 24, 0);
+    assert_eq!(
+        looped_rec.fixed_state_bytes,
+        plain.fixed_state_bytes / 24 * 42
+    );
+    assert_eq!(
+        looped_rec.kv_bytes_at_representative_tokens,
+        plain.kv_bytes_at_representative_tokens / 8 * 14
+    );
+    let plain_checkpoint =
+        state_checkpoint_bytes(&json!({"model_type": "qwen3_5", "text_config": text}));
+    assert_eq!(state_checkpoint_bytes(&looped), plain_checkpoint / 24 * 42);
+}
+
+/// Sizing reads the untrusted `config.json` at startup: a SenseNova-Loop
+/// config with a hostile loop count or layer count must size promptly (the
+/// plan is refused and the closed-form linear count applies), not loop over
+/// the declared count.
+#[test]
+fn sensenova_loop_sizing_returns_promptly_on_hostile_counts() {
+    let text = json!({
+        "model_type": "qwen3_5_text",
+        "num_hidden_layers": 32,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "hidden_size": 4096,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    });
+    let mut huge_loop = json!({
+        "model_type": "sensenova_loop",
+        "text_config": text,
+        "vision_config": {"depth": 27},
+        "loop_settings": {"start": 4, "end": 28, "eval_count": 1u64 << 62, "counts": [1u64 << 62]},
+    });
+    let mut huge_layers = huge_loop.clone();
+    huge_layers["loop_settings"] = json!({"start": 4, "end": 28, "eval_count": 2, "counts": [2]});
+    huge_layers["text_config"]["num_hidden_layers"] = json!(1u64 << 40);
+    for config in [&mut huge_loop, &mut huge_layers] {
+        // Only returning matters; the values themselves are not asserted.
+        let _ = recommend_model_snapshot_capacity_from_config(
+            config,
+            8192,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            Some(64 * 1024 * 1024 * 1024),
+            KVCacheMode::Fp16,
+        );
+        let _ = state_checkpoint_bytes(config);
+    }
+}
+
+#[test]
+fn the_closed_form_linear_count_matches_the_layer_walk() {
+    let config = json!({"model_type": "qwen3_5"});
+    for (layers, interval) in [(0u64, 1u64), (1, 1), (32, 4), (33, 4), (48, 3), (7, 8)] {
+        let walked = (0..layers)
+            .filter(|layer| !(layer + 1).is_multiple_of(interval))
+            .count() as u64;
+        assert_eq!(
+            linear_state_count(&config, layers, interval),
+            walked,
+            "{layers}/{interval}"
+        );
+    }
+}
+
 #[test]
 fn an_unset_context_size_sizes_for_the_representative_window() {
     // `context_size == 0` is the default launch (no `--ctx-size`).

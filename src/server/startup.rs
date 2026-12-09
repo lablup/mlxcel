@@ -4016,6 +4016,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     if !image_only {
         crate::loading::maybe_disable_cuda_graphs_for_model_for_path(&startup.model_path);
         validate_muse_glimmer_unsupported_startup(&startup)?;
+        validate_sensenova_loop_unsupported_startup(&startup)?;
         validate_nld_generation_mode_startup(&startup)?;
     }
 
@@ -5393,3 +5394,7 @@ mod tests;
 #[cfg(test)]
 #[path = "muse_glimmer_startup_guard_tests.rs"]
 mod muse_glimmer_startup_guard_tests;
+
+#[path = "sensenova_startup_guard.rs"]
+mod sensenova_startup_guard;
+pub(crate) use sensenova_startup_guard::validate_sensenova_loop_unsupported_startup;

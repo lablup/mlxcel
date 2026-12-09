@@ -173,6 +173,16 @@ impl UiLoadProfile {
                 )
             },
         )?;
+        crate::server::startup::validate_sensenova_loop_unsupported_startup(startup).map_err(
+            |err| {
+                ProfileError::unsupported(
+                    "load_profile",
+                    &format!(
+                        "this model does not support the resolved startup configuration: {err}"
+                    ),
+                )
+            },
+        )?;
         // The same Nemotron-Labs-Diffusion mode and sampler checks as
         // startup (#3792), so a next-load profile cannot admit a combination
         // the startup path refuses.

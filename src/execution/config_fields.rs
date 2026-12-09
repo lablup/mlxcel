@@ -114,6 +114,11 @@ pub(crate) fn kv_decoder_config(config: &Value) -> Cow<'_, Value> {
             "hidden_size":c.width, "num_attention_heads":c.heads, "num_key_value_heads":c.kv_heads
         }));
     }
+    // SenseNova-Loop holds one cache per execution visit, typed by the
+    // visited layer (56 slots, 14 of them KV, on the 9B release, #3217).
+    if let Some(visits) = crate::models::sensenova_loop::kv_visit_view(config) {
+        return Cow::Owned(visits);
+    }
     if let Some(text) = nested_text_config(config) {
         return Cow::Borrowed(text);
     }

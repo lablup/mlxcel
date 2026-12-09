@@ -184,6 +184,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Qwen35 | ModelType::Qwen35VLM => "qwen3_5",
         ModelType::Qwen35Moe | ModelType::Qwen35MoeVLM => "qwen3_5_moe",
         ModelType::Qwen4ExpVLM => "qwen4_exp",
+        // Not "qwen3_5": the looped, mHC-routed decoder is not a Qwen 3.5 TP
+        // runtime, and the server refuses tensor parallelism for it at
+        // startup (#3217). This arm only keeps the dispatch table total.
+        ModelType::SenseNovaLoopVLM => "sensenova_loop",
         ModelType::Gemma | ModelType::PaliGemmaVLM => "gemma",
         ModelType::Gemma2 => "gemma2",
         ModelType::Gemma3 | ModelType::Gemma3VLM => "gemma3",
