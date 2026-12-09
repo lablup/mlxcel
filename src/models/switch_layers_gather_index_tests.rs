@@ -222,6 +222,12 @@ fn expert_scales_path_is_bit_identical_to_the_per_call_gather_form() {
 /// path (1.7x to 4.8x slower MoE prefill on gfx1151).
 #[test]
 fn sorted_prefill_keeps_right_sorted_on_every_projection() {
+    // `regular_experts` stacks bf16 planes, and the unquantized MoE path runs
+    // them through MLX's `gather_mm`, whose CPU backend implements float32
+    // only, so the load is refused there.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let _device = lock_default_device();
     for (label, moe, quantized) in [
         ("quantized", honest_moe(), true),

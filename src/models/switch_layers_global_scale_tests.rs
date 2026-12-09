@@ -150,6 +150,12 @@ fn max_abs(v: &[f32]) -> f32 {
 
 #[test]
 fn native_global_scale_matches_dense_dequantized_reference() {
+    // The per-expert NVFP4 global_scale plane is a GPU-backend feature:
+    // `validate_native_global_scale` refuses the load on the CPU because MLX's
+    // `gather_qmm` takes the tensor scale only on Metal, CUDA and ROCm.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;

@@ -298,6 +298,7 @@ impl ExpertLinear {
                 mode: mode.to_string(),
             })
         } else {
+            crate::models::switch_layers::refuse_cpu_half_expert_plane(prefix, &weight)?;
             Ok(Self::Regular {
                 weight,
                 linear_bias,

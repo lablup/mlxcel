@@ -1054,6 +1054,7 @@ impl SwitchLinear {
                 num_experts,
             })
         } else {
+            crate::models::switch_layers::refuse_cpu_half_expert_plane(prefix, &weight)?;
             let shape = mlxcel_core::array_shape(&weight);
             let num_experts = shape[0] as usize;
             Ok(Self::Regular {
