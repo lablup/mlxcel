@@ -168,6 +168,28 @@ fn uniform_split_never_returns_a_forbidden_or_out_of_range_boundary() {
     assert_eq!(uniform_split(4, 2, &[1, 2, 3]), None);
     // The legal set is too small for the requested stage count.
     assert_eq!(uniform_split(3, 3, &[1]), None);
+    // A split exists whenever there are enough legal boundaries: the GLM-5.2
+    // fixture's {3, 4, 5, 7} leaves exactly 1, 2 and 6 for four stages. A
+    // bound by layers left instead of legal boundaries left picked 2 and 6
+    // first and then found nothing in (6, 7].
+    assert_eq!(uniform_split(8, 4, &[3, 4, 5, 7]), Some(vec![1, 2, 6]));
+    for n in 2..=12usize {
+        for k in 2..=n {
+            for mask in 0u32..(1 << (n - 1)) {
+                let forbidden: Vec<usize> = (1..n).filter(|b| mask & (1 << (b - 1)) != 0).collect();
+                let legal = n - 1 - forbidden.len();
+                let split = uniform_split(n, k, &forbidden);
+                assert_eq!(
+                    split.is_some(),
+                    legal >= k - 1,
+                    "n {n} k {k} forbidden {forbidden:?}"
+                );
+                if let Some(splits) = split {
+                    assert!(splits.windows(2).all(|w| w[0] < w[1]), "{splits:?}");
+                }
+            }
+        }
+    }
     for forbidden in [vec![], vec![2], vec![1, 3], vec![2, 4, 6]] {
         if let Some(splits) = uniform_split(8, 3, &forbidden) {
             for b in splits {

@@ -202,10 +202,6 @@ pub fn balance_layers(
     let splits = match splits {
         Some(v) => v,
         None => {
-            // Ultimate fallback — uniform contiguous split ignoring
-            // budgets. This keeps backward compatibility with tests that
-            // feed impossibly tight budgets; the caller re-validates
-            // capacity after the fact.
             // The greedy takes the largest end that fits, which can paint
             // itself into a corner when forbidden boundaries cluster: an
             // 8-layer model bounded at {3,4,5,7} is plannable at 4 stages only
@@ -219,6 +215,11 @@ pub fn balance_layers(
                 k_stages,
             ) {
                 Some((v, _)) => v,
+                // Ultimate fallback: a uniform contiguous split that ignores
+                // the budgets. This keeps backward compatibility with tests
+                // that feed impossibly tight budgets; the caller re-validates
+                // capacity after the fact. It returns `None` only when fewer
+                // legal boundaries exist than cuts are needed.
                 None => match uniform_split(n_layers, k_stages, forbidden_boundaries) {
                     Some(v) => v,
                     None => bail!(
@@ -455,16 +456,19 @@ fn uniform_split(n_layers: usize, k_stages: usize, forbidden: &[usize]) -> Optio
     for stage in 0..(k_stages - 1) {
         let count = per + if stage < rem { 1 } else { 0 };
         let want = (cursor + count).clamp(cursor + 1, n_layers);
-        // Smallest legal boundary at or after the ideal one; fall back to the
-        // largest legal one before it when the tail is too tight for the
-        // stages that still need a layer each.
-        let upper = n_layers - (k_stages - 1 - stage);
+        // The legal boundary closest to the ideal one, among those that
+        // leave enough legal boundaries after it for the stages still to be
+        // cut. Bounding by layers left instead (`n_layers - stages left`)
+        // could pick a cut with no legal boundary behind it, refusing a
+        // split that exists.
+        let still_needed = k_stages - 2 - stage;
+        let last_usable = legal.len() - 1 - still_needed;
         // Prefer the later candidate on a tie, matching the greedy in
         // `feasible`/`build_splits`, which take the largest end that fits.
-        let b = legal
+        let b = legal[..=last_usable]
             .iter()
             .copied()
-            .filter(|b| *b > cursor && *b <= upper)
+            .filter(|b| *b > cursor)
             .min_by_key(|b| (b.abs_diff(want), usize::MAX - *b))?;
         boundaries.push(b);
         cursor = b;
