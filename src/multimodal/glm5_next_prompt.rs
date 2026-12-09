@@ -37,6 +37,9 @@ use image::DynamicImage;
 use crate::vision::glm5_next::{Glm5NextMediaTokenIds, Glm5NextVLModel};
 use crate::vision::merge::InputEmbeddings;
 
+/// The user-turn marker a raw-prompt splice lands after.
+pub const USER_TURN: &str = "<|user|>";
+
 /// One decoded clip: its frames and each frame's source time in seconds.
 pub struct Glm5NextClip {
     pub frames: Vec<DynamicImage>,
@@ -107,12 +110,15 @@ where
 /// Expand the template's media markers in `prompt` (see the module docs).
 ///
 /// A prompt with no marker of a kind gets one block per item of that kind
-/// at its start (raw prompts); any other count disagreement is refused.
+/// where the template would have put it: right after the last `<|user|>`
+/// (`user_turn`), or at the start when there is none (a raw prompt). Any
+/// other count disagreement is refused.
 pub fn expand_glm5_next_media_tokens<E>(
     prompt: &mut Vec<i32>,
     tokens: &Glm5NextMediaTokenIds,
     image_counts: &[usize],
     videos: &[Glm5NextVideoLayout],
+    user_turn: Option<i32>,
     mut encode: E,
 ) -> Result<Glm5NextPromptStats>
 where
@@ -159,8 +165,12 @@ where
         spliced: splice_images || splice_videos,
     };
 
+    let splice_at = user_turn
+        .and_then(|user| prompt.iter().rposition(|&id| id == user))
+        .map_or(0, |pos| pos + 1);
     let mut out =
         Vec::with_capacity(prompt.len() + stats.total_image_tokens + stats.total_video_tokens);
+    out.extend_from_slice(&prompt[..splice_at]);
     if splice_images {
         for &count in image_counts {
             out.extend(image_block(tokens, count));
@@ -175,7 +185,7 @@ where
     }
     let (mut next_image, mut next_video) = (0usize, 0usize);
     depth = 0;
-    for &id in prompt.iter() {
+    for &id in &prompt[splice_at..] {
         if id == tokens.video_start {
             depth += 1;
         } else if id == tokens.video_end {
@@ -202,7 +212,7 @@ pub fn compute_glm5_next_media_embeddings<E>(
     prompt_tokens: &mut Vec<i32>,
     images: &[DynamicImage],
     clips: &[Glm5NextClip],
-    encode: E,
+    mut encode: E,
 ) -> Result<(InputEmbeddings, Glm5NextPromptStats)>
 where
     E: FnMut(&str) -> Vec<i32>,
@@ -260,13 +270,45 @@ where
         })
         .unwrap_or_default();
 
+    // The tokenizer splits added special tokens out of any text, so this is
+    // the `<|user|>` id when the vocabulary has one.
+    let user_turn = match encode(USER_TURN).as_slice() {
+        [id] => Some(*id),
+        _ => None,
+    };
     let stats = expand_glm5_next_media_tokens(
         prompt_tokens,
         &model.tokens,
         &image_counts,
         &layouts,
+        user_turn,
         encode,
     )?;
+    // Enough to tell two fronts' preparations apart without dumping the
+    // prompt: its length, an order-sensitive digest of the ids, and the
+    // timestamps each clip was labelled with.
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let digest = prompt_tokens
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+                (h ^ t as u32 as u64).wrapping_mul(0x0100_0000_01b3)
+            });
+        let pixel_sum = |p: Option<&crate::vision::processors::glm5_next::Glm5NextPixels>| {
+            p.map(|p| {
+                let s = mlxcel_core::sum_all(&p.pixel_values);
+                mlxcel_core::eval(&s);
+                mlxcel_core::item_f32(&s)
+            })
+        };
+        tracing::debug!(
+            prompt_len = prompt_tokens.len(),
+            prompt_digest = format!("{digest:016x}"),
+            timestamps = ?layouts.iter().map(|l| &l.timestamps).collect::<Vec<_>>(),
+            image_pixel_sum = ?pixel_sum(image_pixels.as_ref()),
+            video_pixel_sum = ?pixel_sum(video_pixels.as_ref()),
+            "glm5_next media prompt"
+        );
+    }
     let embeddings = model
         .input_embeddings(prompt_tokens, image_pixels.as_ref(), video_pixels.as_ref())
         .map_err(|e| anyhow!("{e}"))?;
@@ -320,6 +362,7 @@ mod tests {
             &t,
             &[3],
             std::slice::from_ref(&layout),
+            None,
             encode,
         )
         .unwrap();
@@ -350,15 +393,37 @@ mod tests {
     fn splices_blocks_into_a_raw_prompt_and_refuses_partial_markers() {
         let t = ids();
         let mut prompt = vec![7, 8];
-        let stats = expand_glm5_next_media_tokens(&mut prompt, &t, &[2], &[], encode).unwrap();
+        let stats =
+            expand_glm5_next_media_tokens(&mut prompt, &t, &[2], &[], None, encode).unwrap();
         assert!(stats.spliced);
         assert_eq!(
             prompt,
             vec![t.image_start, t.image, t.image, t.image_end, 7, 8]
         );
 
+        // With a user turn, the blocks open it, where the template puts them.
+        const USER: i32 = 900;
+        let mut prompt = vec![1, USER, 5, 2, USER, 7, 8];
+        expand_glm5_next_media_tokens(&mut prompt, &t, &[1], &[], Some(USER), encode).unwrap();
+        assert_eq!(
+            prompt,
+            vec![
+                1,
+                USER,
+                5,
+                2,
+                USER,
+                t.image_start,
+                t.image,
+                t.image_end,
+                7,
+                8
+            ]
+        );
+
         let mut prompt = vec![t.image_start, t.image, t.image_end];
-        let err = expand_glm5_next_media_tokens(&mut prompt, &t, &[1, 1], &[], encode).unwrap_err();
+        let err =
+            expand_glm5_next_media_tokens(&mut prompt, &t, &[1, 1], &[], None, encode).unwrap_err();
         assert!(err.to_string().contains("1 image marker") && err.to_string().contains("2 image"));
     }
 }

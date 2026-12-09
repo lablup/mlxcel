@@ -52,6 +52,46 @@ from laguna_oracle_trace import (  # noqa: E402
 from mlx_lm_logit_trace import trace  # noqa: E402
 
 
+def fused_quantization_view(model_dir: Path, scratch: Path) -> Path:
+    """Return a directory mlx-vlm can load the published conversion from.
+
+    mlx-vlm's sanitize fuses `gate_proj` and `up_proj` into `gate_up_proj`,
+    but the published `quantization` block lists the two halves only (6 bits
+    for the shared experts, 4 for the dense MLP), so the fused module falls
+    back to the default 4 bits and `load_weights` rejects the 6-bit tensor.
+    When that is the case, mirror each `gate_proj` entry onto `gate_up_proj`
+    in a symlinked copy of the directory. The weights are untouched.
+    """
+    import json
+
+    config = json.loads((model_dir / "config.json").read_text())
+    added = {}
+    for block in ("quantization", "quantization_config"):
+        quant = config.get(block)
+        if not isinstance(quant, dict):
+            continue
+        for key, value in list(quant.items()):
+            if key.endswith(".gate_proj") and isinstance(value, dict):
+                fused = key[: -len("gate_proj")] + "gate_up_proj"
+                if fused not in quant:
+                    quant[fused] = value
+                    added[fused] = value
+    if not added:
+        return model_dir
+    scratch.mkdir(parents=True, exist_ok=True)
+    for entry in model_dir.iterdir():
+        target = scratch / entry.name
+        if entry.name != "config.json" and not target.exists():
+            target.symlink_to(entry.resolve())
+    (scratch / "config.json").write_text(json.dumps(config, indent=2))
+    print(
+        f"mirrored {len(added)} gate_proj quantization entries onto gate_up_proj in {scratch}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return scratch
+
+
 def drop_gate_lower_bound(language) -> int:
     """Clear `lower_bound` on every KDA layer; return how many were cleared."""
     cleared = 0
@@ -114,7 +154,12 @@ def main(argv: list[str] | None = None) -> int:
         groups = plan_forwards(chunks, share_prefixes=not args.no_prefix_sharing)
 
         started = time.perf_counter()
-        model = load_model(model_dir)
+        import tempfile
+
+        view = fused_quantization_view(
+            model_dir, Path(tempfile.mkdtemp(prefix="glm5_next_oracle_")) / model_dir.name
+        )
+        model = load_model(view)
         language = model.language_model
         cleared = drop_gate_lower_bound(language) if args.no_gate_lower_bound else 0
         if args.no_gate_lower_bound and cleared == 0:

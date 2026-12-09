@@ -639,21 +639,18 @@ impl Glm5NextMlp {
         prefix: &str,
         config: &Glm5NextTextConfig,
     ) -> Result<Self, String> {
-        let (gs, bits) = config.group_size_and_bits();
+        // Each projection reads its own declared width: the published
+        // conversion stores the dense and shared-expert projections at 5
+        // and 6 bits under per-path entries.
+        let proj = |name: &str| {
+            let path = format!("{prefix}.{name}");
+            let (gs, bits) = config.quantization_for(&path);
+            UnifiedLinear::from_weights(weights, &path, gs, bits)
+        };
         Ok(Self {
-            gate_proj: UnifiedLinear::from_weights(
-                weights,
-                &format!("{prefix}.gate_proj"),
-                gs,
-                bits,
-            )?,
-            up_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.up_proj"), gs, bits)?,
-            down_proj: UnifiedLinear::from_weights(
-                weights,
-                &format!("{prefix}.down_proj"),
-                gs,
-                bits,
-            )?,
+            gate_proj: proj("gate_proj")?,
+            up_proj: proj("up_proj")?,
+            down_proj: proj("down_proj")?,
             limit: config.swiglu_limit,
         })
     }
