@@ -1253,6 +1253,22 @@ impl ServerStartupInput {
             .map(crate::server::model_source::parse_model_aliases)
             .unwrap_or_default();
 
+        // External prefix tier (issue #3699): refuse here, as a command-line
+        // error, every unsupported combination that is known before the
+        // model loads. The model-family check runs in the worker after load.
+        if prompt_cache.external_prefix.is_some() {
+            anyhow::ensure!(
+                kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
+                    && !batch_kv_quant.is_enabled(),
+                "--external-prefix-dir requires the FP16 KV cache mode; remove the KV cache \
+                 quantization flags (resolved mode: {kv_cache_mode})"
+            );
+            anyhow::ensure!(
+                self.decode_storage_backend != Some(DecodeStorageBackend::Dense),
+                "--external-prefix-dir requires the paged decode storage backend; remove \
+                 --decode-storage-backend dense"
+            );
+        }
         Ok(ServerStartupConfig {
             reasoning_format: self.chat_compat.reasoning_format,
             reasoning_alias_field: self.reasoning_alias_field,

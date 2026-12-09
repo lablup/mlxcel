@@ -161,9 +161,15 @@ hit still recomputes the final token, as a local hit does.
 Scope: text-only requests on full-attention dense-KV families (Qwen, Llama) with
 the paged FP16 KV backend, which a batching server selects by default.
 Quantized KV modes, model-owned, recurrent and sliding-window families,
-runtime LoRA scales and multimodal prompts are not supported: naming a
-directory for such a model or configuration is a startup error, and an
-out-of-scope request simply skips the tier.
+runtime LoRA scales and multimodal prompts are not supported, and an
+out-of-scope request simply skips the tier. A configuration known to be
+unsupported before the model loads (a quantized KV mode, the dense decode
+backend, a disabled prompt cache, a chunk size that is not a multiple of 32)
+is a command-line error and the server does not start. A model or setting
+that can only be judged after the load (the model family, runtime LoRA, a
+prefill-only or decode-only node role) is handled like a failed model load:
+the error is logged and the server answers inference requests with an error
+instead of serving without the tier.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

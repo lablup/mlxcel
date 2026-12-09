@@ -80,8 +80,9 @@ pub struct ExternalPrefixArgs {
     /// directory: full prompt chunks are published to it and restored by any
     /// process that shares the directory, model, namespace and layout.
     /// Off when unset. Requires the prompt cache and a text-only
-    /// full-attention model on the paged FP16 KV backend; startup fails
-    /// otherwise. Also reads `MLXCEL_EXTERNAL_PREFIX_DIR`.
+    /// full-attention model on the paged FP16 KV backend; an unsupported
+    /// configuration is refused instead of served without the tier. Also
+    /// reads `MLXCEL_EXTERNAL_PREFIX_DIR`.
     #[arg(
         long = "external-prefix-dir",
         value_name = "DIR",
