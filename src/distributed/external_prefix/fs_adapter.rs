@@ -309,18 +309,16 @@ impl FsAdapter {
             }
         }
         for chunk in self.chunk_dirs(now)? {
-            match chunk.published {
-                None if chunk.dir_age >= self.limits.lease && !self.writes_into(&chunk.path) => {
-                    if fs::remove_dir_all(&chunk.path).is_ok() {
-                        recovery.abandoned_chunks += 1;
-                    }
-                }
-                Some(at) if now.duration_since(at).unwrap_or_default() >= self.limits.ttl => {
-                    if Self::remove_chunk(&chunk.path).is_ok() {
-                        recovery.expired_chunks += 1;
-                    }
-                }
-                _ => {}
+            let abandoned = chunk.published.is_none()
+                && chunk.dir_age >= self.limits.lease
+                && !self.writes_into(&chunk.path);
+            let expired = chunk
+                .published
+                .is_some_and(|at| now.duration_since(at).unwrap_or_default() >= self.limits.ttl);
+            if abandoned && fs::remove_dir_all(&chunk.path).is_ok() {
+                recovery.abandoned_chunks += 1;
+            } else if expired && Self::remove_chunk(&chunk.path).is_ok() {
+                recovery.expired_chunks += 1;
             }
         }
         Ok(recovery)
