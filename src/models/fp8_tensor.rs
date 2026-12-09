@@ -260,9 +260,17 @@ pub fn rewrite_per_tensor_fp8(weights: &mut WeightMap) -> Result<usize, String> 
         // scalar is cast to f32 first: the sidecar is bf16 on the wire.
         let as_f32 = mlxcel_core::astype(scale, dtype::FLOAT32);
         mlxcel_core::eval(&as_f32);
-        let Some((exponent, residual)) = split_scale(mlxcel_core::item_f32(&as_f32)) else {
+        let value = mlxcel_core::item_f32(&as_f32);
+        let Some((exponent, residual)) = split_scale(value) else {
+            // `split_scale` decomposes every positive finite f32, subnormals
+            // included, so this branch means zero, a negative value or a
+            // non-finite one. A subnormal sidecar can still land here when the
+            // backend flushes it to zero on the cast above, so the value read
+            // is part of the message: it tells a reader which case they hit.
             return Err(format!(
-                "{scale_key} is not a positive finite scale; no E8M0 group scale can carry it"
+                "{scale_key} reads as {value:e}, which is not a positive finite scale (a \
+                 subnormal flushed to zero by the backend also reads as 0); no E8M0 group scale \
+                 can carry it, since mxfp8 encodes 2^-127..=2^127 (bytes {E8M0_MIN}..={E8M0_MAX})"
             ));
         };
         let byte = E8M0_ONE + exponent;
