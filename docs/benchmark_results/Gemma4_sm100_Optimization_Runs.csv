@@ -615,3 +615,7 @@ s73-02,2026-12-09,73-hnr,kernel,head norm rope q d256 525 tokens warp per row (d
 s73-03,2026-12-09,73-fused-qkv,trace,fused QKV sliding projection 1024 tokens,test-fast,on,logit_trace prefill,latency,123.5,us,separate 125.8
 s73-04,2026-12-09,73-offsets,serving,device rope offsets off 3 runs,test-fast,on,512x128 c=8,throughput,794.9,tok/s,"793.7, 804.5, 786.4"
 s73-05,2026-12-09,73-offsets,serving,device rope offsets on 3 runs,test-fast,on,512x128 c=8,throughput,796.3,tok/s,"796.7, 791.7, 800.5; reverted"
+s74-01,2026-12-09,74-sglang-caps,serving,cohort on rows 4 tokens 4096 2 runs,test-fast,on,512x2 c=8,throughput,29.63,req/s,"32.09, 27.16; TTFT 158.3, 189.3"
+s74-02,2026-12-09,74-sglang-caps,serving,cohort on rows 64 tokens 16384 2 runs,test-fast,on,512x2 c=8,throughput,26.38,req/s,"28.36, 24.40; TTFT 230.6, 268.5; cohorts of 7 rows"
+s74-03,2026-12-09,74-sglang-caps,serving,cohort on rows 4 tokens 4096 2 runs,test-fast,on,512x128 c=8,throughput,797.4,tok/s,"789.7, 805.1; TPOT 8.63, 8.49"
+s74-04,2026-12-09,74-sglang-caps,serving,cohort on rows 64 tokens 16384 2 runs,test-fast,on,512x128 c=8,throughput,774.0,tok/s,"747.6, 800.3; TPOT 8.41, 8.09"

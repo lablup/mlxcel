@@ -1415,6 +1415,10 @@ Per-prompt prefill kernel time in the 512x128 c=8 profile, by category over 38 s
 - One warp per head row, four rows per warp, all loads issued first (parked as `head-norm-rope-warp-per-row.patch`): bit-identical but slower at every shape (sliding queries 21 against 19.5 us, global keys and values 19.7 against 8.5 us, both with device offsets).
 - Device-resident RoPE offsets (`rope_offsets_array` as a lazy GPU copy instead of a host array): in the standalone probe the host-resident offsets cost the kernel 5 to 9 us a launch, and the copy removed it; logit traces stayed byte-identical. Serving was unchanged (793.7, 804.5, 786.4 against 796.7, 791.7, 800.5 tok/s; the kernel medians 21.0 and 21.3 us before and after), because its prefill offsets are already in device memory. Reverted.
 
+## Step 74: SGLang's prefill batch limits (negative result)
+
+SGLang puts no row cap on a prefill batch (`prefill_max_requests` defaults to unset) and bounds it by tokens only: `max_prefill_tokens` 16384, and on a GPU with more than 160 GB `chunked_prefill_size` 16384 (`memory_hook.py`; Gemma 4 has no override). mlxcel's defaults are `--max-batch-prefill 4` and a derived 4096-token budget. Matching SGLang (`--max-batch-prefill 64 --max-batch-prefill-tokens 16384`, cohort prefill on in both arms) is reached: the debug log of a 512x2 c=8 run shows cohorts of 7 rows padded to 526 and 527 tokens, after a first request that prefills alone. It is slower on both loads (two runs each, interleaved): 512x2 serves 28.36 and 24.40 req/s at a mean TTFT of 231 and 269 ms against 32.09 and 27.16 req/s at 158 and 189 ms; 512x128 gives 747.6 and 800.3 tok/s (TPOT 8.41, 8.09 ms; TTFT 293, 246 ms) against 789.7 and 805.1 (TPOT 8.63, 8.49; TTFT 194, 186). The lower TPOT does not make up for every row of a 7-row cohort waiting for the whole forward. SGLang's lower prefill cost per prompt therefore does not come from its larger prefill batches; at our kernel costs a 4-row cohort is the better setting. Defaults unchanged.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1498,4 +1502,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Multi-row causal prefill folds batch into heads (Step 71) | done: cohort attention 3.4x faster, bit-identical |
 | Cohort prefill on prefill-heavy load (Step 72) | opt-in: +10 to 15% req/s at 512x2, neutral at 512x128 |
 | Prefill head norm and RoPE kernel, fused QKV (Step 73) | negative: no serving change; warp-per-row parked |
+| SGLang prefill batch limits, 64 rows and 16384 tokens (Step 74) | negative: slower than 4 rows on 512x2 and 512x128 |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
