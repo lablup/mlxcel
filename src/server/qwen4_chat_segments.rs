@@ -804,3 +804,7 @@ mod tests;
 #[cfg(test)]
 #[path = "qwen4_chat_segments_prefill_tests.rs"]
 mod prefill_tests;
+
+#[cfg(test)]
+#[path = "qwen4_output_markers_tests.rs"]
+mod output_marker_tests;

@@ -108,12 +108,11 @@ pub(super) fn declares_qwen4_vocabulary(model_path: &Path) -> bool {
 /// flag, so encoding is unaffected. Decoding with `skip_special_tokens` is
 /// not: Hugging Face drops only the special ones, so the FIM and repo tokens
 /// (`<|fim_prefix|>` .. `<|file_sep|>`) stay in the text.
-pub(super) fn nonspecial_control_ids(model_path: &Path) -> HashSet<u32> {
-    let Some(config) = read_tokenizer_config(model_path) else {
-        return HashSet::new();
-    };
+///
+/// `config` is the parsed `tokenizer_config.json` the loader already read.
+pub(super) fn nonspecial_control_ids(config: Option<&serde_json::Value>) -> HashSet<u32> {
     let Some(decoder) = config
-        .get("added_tokens_decoder")
+        .and_then(|config| config.get("added_tokens_decoder"))
         .and_then(|v| v.as_object())
     else {
         return HashSet::new();
@@ -210,7 +209,18 @@ fn declared_vocab_size(model_path: &Path) -> Option<u64> {
         })
 }
 
-fn read_tokenizer_config(model_path: &Path) -> Option<serde_json::Value> {
+#[cfg(test)]
+thread_local! {
+    /// Parses of `tokenizer_config.json` on this thread, for the test that
+    /// pins one parse per tiktoken load after family detection.
+    pub(super) static TOKENIZER_CONFIG_PARSES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// `tokenizer_config.json` parsed as JSON, `None` when absent or malformed.
+pub(super) fn read_tokenizer_config(model_path: &Path) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    TOKENIZER_CONFIG_PARSES.with(|count| count.set(count.get() + 1));
     let content = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
     serde_json::from_str(&content).ok()
 }

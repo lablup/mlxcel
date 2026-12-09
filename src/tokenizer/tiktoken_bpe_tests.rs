@@ -38,7 +38,9 @@ impl Rng {
 /// A BPE-shaped random vocabulary over `alphabet`: some (not always all)
 /// single bytes, merges built from existing tokens, a few unreachable
 /// entries, and ranks shuffled with occasional duplicates so rank ties
-/// between different byte strings are exercised too.
+/// between different byte strings are exercised too. About one in eight
+/// multi-byte tokens gets rank `u32::MAX`, which [`bpe_merge`] must treat as
+/// unmergeable exactly as the linear scan does.
 fn random_vocab(rng: &mut Rng, alphabet: &[u8], merges: usize) -> HashMap<Vec<u8>, u32> {
     let mut tokens: Vec<Vec<u8>> = Vec::new();
     for &b in alphabet {
@@ -73,7 +75,13 @@ fn random_vocab(rng: &mut Rng, alphabet: &[u8], merges: usize) -> HashMap<Vec<u8
     }
     let mut vocab = HashMap::new();
     for (token, rank) in tokens.into_iter().zip(ranks) {
-        let rank = if rng.below(10) == 0 { rank / 2 } else { rank };
+        let rank = if token.len() > 1 && rng.below(8) == 0 {
+            u32::MAX
+        } else if rng.below(10) == 0 {
+            rank / 2
+        } else {
+            rank
+        };
         vocab.insert(token, rank);
     }
     vocab
@@ -104,6 +112,76 @@ fn random_vocabularies_match_the_linear_scan() {
                 .map(|_| alphabet[rng.below(alphabet.len())])
                 .collect();
             assert_matches_oracle(&vocab, &piece);
+        }
+    }
+}
+
+/// Long pieces against vocabularies that carry `u32::MAX` ranks: the
+/// in-tree mirror of the out-of-tree fuzz that pinned the heap merge.
+#[test]
+fn long_pieces_with_max_ranks_match_the_linear_scan() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut unmergeable = 0usize;
+    for round in 0..200 {
+        let alphabet: &[u8] = if round % 2 == 0 {
+            b"abc"
+        } else {
+            b"ab!\xF0\x9F\x98\x80"
+        };
+        let merges = 8 + rng.below(40);
+        let vocab = random_vocab(&mut rng, alphabet, merges);
+        unmergeable += vocab
+            .iter()
+            .filter(|(token, rank)| token.len() > 1 && **rank == u32::MAX)
+            .count();
+        for _ in 0..3 {
+            let len = 200 + rng.below(201);
+            let piece: Vec<u8> = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            assert_matches_oracle(&vocab, &piece);
+        }
+    }
+    // About one multi-byte token in eight gets the rank, so 200 vocabularies
+    // carry far more than 200; a count, not a flag, pins the rate (#3829).
+    assert!(
+        unmergeable > 200,
+        "random_vocab must keep assigning u32::MAX to multi-byte tokens, saw {unmergeable}"
+    );
+}
+
+/// The heap entry with `u32` offsets is half the `usize` layout, which is
+/// what bounds the transient memory of a long piece.
+#[test]
+fn u32_heap_entries_are_twelve_bytes() {
+    assert_eq!(std::mem::size_of::<HeapEntry<u32>>(), 12);
+    assert_eq!(std::mem::size_of::<HeapEntry<usize>>(), 24);
+}
+
+/// Both offset widths run the same algorithm and produce the same ids.
+#[test]
+fn u32_and_usize_offsets_agree() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for round in 0..200 {
+        let alphabet: &[u8] = if round % 2 == 0 {
+            b"abc"
+        } else {
+            b"ab!\xF0\x9F\x98\x80"
+        };
+        let merges = 4 + rng.below(30);
+        let vocab = random_vocab(&mut rng, alphabet, merges);
+        for _ in 0..10 {
+            let len = rng.below(300);
+            let piece: Vec<u8> = (0..len)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            let narrow = bpe_merge_with::<u32>(&vocab, &piece);
+            assert_eq!(
+                narrow,
+                bpe_merge_with::<usize>(&vocab, &piece),
+                "piece {piece:?}"
+            );
+            assert_eq!(narrow, bpe_merge(&vocab, &piece), "piece {piece:?}");
         }
     }
 }

@@ -262,6 +262,8 @@ impl TiktokenTokenizer {
 
         let mut special_encoder = HashMap::new();
         let mut special_decoder = HashMap::new();
+        // Only Qwen4 keeps control ids on a skipping decode.
+        let mut kept_on_skip = HashSet::new();
 
         match family {
             TiktokenFamily::HunYuan => {
@@ -288,7 +290,7 @@ impl TiktokenTokenizer {
             }
             TiktokenFamily::KimiK3 => {
                 Self::build_named_control_block(
-                    model_path,
+                    qwen4::read_tokenizer_config(model_path).as_ref(),
                     special_start_id,
                     KIMI_K3_RESERVED_CONTROL_TOKENS,
                     &mut special_encoder,
@@ -296,22 +298,24 @@ impl TiktokenTokenizer {
                 );
             }
             TiktokenFamily::Qwen4 => {
+                // Read `tokenizer_config.json` once for both the control-block
+                // names and the `special: false` ids (#3796). Family
+                // detection keeps its own read, since it runs before the
+                // family is known.
+                let config = qwen4::read_tokenizer_config(model_path);
                 Self::build_named_control_block(
-                    model_path,
+                    config.as_ref(),
                     special_start_id,
                     qwen4::QWEN4_RESERVED_CONTROL_TOKENS,
                     &mut special_encoder,
                     &mut special_decoder,
                 );
+                kept_on_skip = qwen4::nonspecial_control_ids(config.as_ref())
+                    .into_iter()
+                    .filter(|id| special_decoder.contains_key(id))
+                    .collect();
             }
         }
-        let kept_on_skip = match family {
-            TiktokenFamily::Qwen4 => qwen4::nonspecial_control_ids(model_path)
-                .into_iter()
-                .filter(|id| special_decoder.contains_key(id))
-                .collect(),
-            TiktokenFamily::HunYuan | TiktokenFamily::KimiK3 => HashSet::new(),
-        };
 
         let mut special_by_first_byte: Vec<Vec<(String, u32)>> = vec![Vec::new(); 256];
         for (name, &id) in &special_encoder {
@@ -355,14 +359,17 @@ impl TiktokenTokenizer {
     /// same block regardless of each entry's `special` flag, so `<|open|>`,
     /// `<|close|>` and `<|sep|>` (all `special: false` in the config) are
     /// control tokens here too, as are Qwen4's FIM and repo tokens.
+    ///
+    /// `config` is the parsed `tokenizer_config.json`, `None` when the file is
+    /// absent or malformed.
     fn build_named_control_block(
-        model_path: &Path,
+        config: Option<&serde_json::Value>,
         base: u32,
         count: u32,
         special_encoder: &mut HashMap<String, u32>,
         special_decoder: &mut HashMap<u32, String>,
     ) {
-        let named = Self::read_added_tokens_decoder(model_path);
+        let named = Self::read_added_tokens_decoder(config);
         for id in base..base + count {
             let name = named
                 .get(&id)
@@ -378,14 +385,11 @@ impl TiktokenTokenizer {
     /// An absent or malformed file yields an empty map, which leaves every K3
     /// control token on its `<|reserved_token_N|>` fallback name rather than
     /// failing the load.
-    fn read_added_tokens_decoder(model_path: &Path) -> HashMap<u32, String> {
+    fn read_added_tokens_decoder(config: Option<&serde_json::Value>) -> HashMap<u32, String> {
         let mut out = HashMap::new();
-        let config_path = model_path.join("tokenizer_config.json");
-        if let Ok(content) = std::fs::read_to_string(&config_path)
-            && let Ok(config) = serde_json::from_str::<serde_json::Value>(&content)
-            && let Some(decoder_map) = config
-                .get("added_tokens_decoder")
-                .and_then(|v| v.as_object())
+        if let Some(decoder_map) = config
+            .and_then(|config| config.get("added_tokens_decoder"))
+            .and_then(|v| v.as_object())
         {
             for (id_str, entry) in decoder_map {
                 if let (Ok(id), Some(token_content)) = (

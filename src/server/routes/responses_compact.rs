@@ -769,8 +769,17 @@ async fn generate_summary(
         result.generation_time_ms,
     );
     let reached_budget = result.finish_reason == "length";
-    let (text, _reasoning) =
-        super::responses::split_reasoning(&result.text, None, primed_open_thinking);
+    // Qwen4 (#3796): a thinking marker the summary spells is text.
+    let shaping = crate::server::qwen4_output_markers::ShapingText::new(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        &state.tokenizer,
+        &result.generated_token_ids,
+        &result.text,
+        0,
+    );
+    let (mut text, _reasoning) =
+        super::responses::split_reasoning(&shaping.text, None, primed_open_thinking);
+    shaping.unmask_in_place(&mut text);
     let text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
         tool_calls::strip_answer_wrapper(&text)
     } else {

@@ -320,6 +320,85 @@ async fn media_with_a_control_spelling_is_refused() {
     }
 }
 
+/// 1x1 PNG, so an accepted media request has an image that decodes.
+const TINY_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// An agent loop echoing raw reasoning inline: the assistant turn after the
+/// latest user turn keeps its `</think>`, so a request that also carries an
+/// image is refused (fail-closed), while the same reasoning sent in
+/// `reasoning_content` is accepted.
+#[tokio::test]
+async fn media_with_a_kept_inline_think_end_is_refused() {
+    let conversation = |assistant: Value| {
+        json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": TINY_PNG}},
+            ]},
+            assistant,
+            {"role": "tool", "tool_call_id": "call_a", "content": "done"},
+        ])
+    };
+    let tool_calls = json!([{
+        "id": "call_a", "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+    }]);
+    for backend in backends() {
+        let error = backend
+            .prepare(conversation(json!({
+                "role": "assistant",
+                "content": "let me look</think>answer",
+                "tool_calls": tool_calls,
+            })))
+            .await
+            .map(|prepared| prepared.prompt)
+            .expect_err("refused");
+        assert!(
+            error.downcast_ref::<MediaWithControlSpelling>().is_some(),
+            "{}: {error:#}",
+            backend.name
+        );
+
+        let accepted = backend
+            .prepare(conversation(json!({
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": "let me look",
+                "tool_calls": tool_calls,
+            })))
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error:#}", backend.name));
+        // Nothing spells a control token, so the media request renders flat
+        // and the kept reasoning reaches the prompt (#3835).
+        assert!(accepted.prompt_token_ids.is_none(), "{}", backend.name);
+        assert!(accepted.prompt.contains("let me look"), "{}", backend.name);
+    }
+}
+
+/// A Qwen4 request with tool-call history and no control spelling builds
+/// its raw JSON messages once: the raw render reuses the ones the spelling
+/// scan built.
+#[tokio::test]
+async fn a_flat_qwen4_request_builds_raw_messages_once() {
+    for backend in backends() {
+        crate::server::chat_request::reset_raw_message_builds_for_test();
+        let prepared = backend
+            .prepare(tool_conversation("lookup", r#"{"q": "x"}"#))
+            .await
+            .unwrap();
+        assert!(prepared.prompt_token_ids.is_none(), "{}", backend.name);
+        // The reused messages are the ones rendered: the tool result is in
+        // the prompt (#3834).
+        assert!(prepared.prompt.contains("done"), "{}", backend.name);
+        assert_eq!(
+            crate::server::chat_request::raw_message_builds_for_test(),
+            1,
+            "{}",
+            backend.name
+        );
+    }
+}
+
 fn tool_conversation(name: &str, arguments: &str) -> Value {
     json!([
         {"role": "user", "content": "hi"},

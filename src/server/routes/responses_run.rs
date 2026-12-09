@@ -474,6 +474,15 @@ pub(crate) fn drive_response_run(
     );
     let accumulated_raw = Arc::new(std::sync::Mutex::new(String::new()));
     let acc_clone = accumulated_raw.clone();
+    // Qwen4 (#3796): the thinking control ids, so a marker spelled with
+    // ordinary pieces stays text, and the ranges of `accumulated_raw` the
+    // controls produced, for the final parse.
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
+    let accumulated_controls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let controls_clone = accumulated_controls.clone();
     // A primed prompt starts the filter inside the thinking block, so the
     // close-only trace streams as reasoning rather than answer text
     // (#2123), matching the non-streaming split.
@@ -532,7 +541,7 @@ pub(crate) fn drive_response_run(
 
     let result = state
         .model_provider
-        .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+        .generate_streaming_with_meta_reserved_live(
             prepared.prompt,
             options,
             prepared.image_data,
@@ -542,16 +551,36 @@ pub(crate) fn drive_response_run(
             queue_reservation,
             cancelled,
             &live,
-            |token, _lp| {
+            |token, meta, lp| {
+                // The meta drain also forwards the stop matcher's empty
+                // hold-back pieces; only an empty piece with logprobs is a
+                // sampled token, as the plain drain forwards them.
+                if token.is_empty() && lp.is_none() {
+                    return;
+                }
                 announce_started();
                 slot.on_token(&token);
                 if let Ok(mut acc) = acc_clone.lock() {
+                    if let Some(range) = think_controls
+                        .as_ref()
+                        .and_then(|c| c.marker_range(&token, meta.token_id, acc.len()))
+                        && let Ok(mut ranges) = controls_clone.lock()
+                    {
+                        ranges.push(range);
+                    }
                     acc.push_str(&token);
                 }
                 let emit = filter_for_callback
                     .lock()
                     .ok()
-                    .map(|mut f| f.feed(&token))
+                    .map(|mut f| {
+                        crate::server::qwen4_output_markers::feed_with_provenance(
+                            think_controls.as_ref(),
+                            &mut f,
+                            &token,
+                            meta.token_id,
+                        )
+                    })
                     .unwrap_or_default();
 
                 // Reasoning chunk: lazily open the reasoning item
@@ -840,17 +869,35 @@ pub(crate) fn drive_response_run(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let control_ranges = accumulated_controls
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let shaping = crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+        think_controls.as_ref(),
+        &full_raw,
+        &control_ranges,
+    );
     let complete_prefix = parse_tools
-        .then(|| tool_calls::inkling_output_at_limit(&full_raw, &result.finish_reason))
+        .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
-    let parse_text = complete_prefix.unwrap_or(&full_raw);
+    let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
+    let mut masked_parsed = None;
     let (mut parsed_tools, origins) = if parse_tools {
-        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+        let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
             parse_text,
             tools_for_parser.as_deref(),
             primed_open_thinking,
         );
+        // The failed-status split below reads the masked parse with the
+        // masked text; everything else gets the unmasked one.
+        masked_parsed = shaping.mask.is_some().then(|| parsed.clone());
+        shaping.unmask_parsed(&mut parsed);
+        let origins = origins
+            .into_iter()
+            .map(|origin| shaping.raw_offset(origin))
+            .collect();
         (Some(parsed), origins)
     } else {
         (None, Vec::new())
@@ -987,7 +1034,12 @@ pub(crate) fn drive_response_run(
     // Streamed deltas are provisional. A failed object's text must come
     // from the parser, which removed the rejected regions.
     let message_text = if status == ResponseStatus::Failed {
-        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking).0
+        match shaping.mask {
+            Some(mask) => mask.unmask(
+                &split_reasoning(parse_text, masked_parsed.as_ref(), primed_open_thinking).0,
+            ),
+            None => split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking).0,
+        }
     } else {
         message_text
     };

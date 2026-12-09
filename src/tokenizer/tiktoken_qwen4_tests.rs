@@ -226,6 +226,38 @@ fn decode_skip_keeps_the_non_special_control_tokens() {
     assert_eq!(tok.decode(&ids, true).unwrap(), "a<|fim_prefix|>b");
 }
 
+/// A Qwen4 tiktoken load parses `tokenizer_config.json` once after family
+/// detection: the control-block names and the `special: false` ids share one
+/// read. Detection by `model_type` reads nothing; detection by
+/// `tokenizer_class` keeps its own read.
+#[test]
+fn tokenizer_config_is_parsed_once_per_load_after_detection() {
+    use super::TOKENIZER_CONFIG_PARSES;
+    let parses = || TOKENIZER_CONFIG_PARSES.with(|count| count.get());
+
+    TOKENIZER_CONFIG_PARSES.with(|count| count.set(0));
+    let (_dir, tok) = synthetic_qwen4();
+    assert_eq!(tok.family(), TiktokenFamily::Qwen4);
+    assert_eq!(parses(), 1, "model_type detection plus one loader read");
+
+    let by_class = synthetic_dir(
+        4,
+        "tiktoken.model",
+        None,
+        Some(json!({"tokenizer_class": "Qwen4Tokenizer"})),
+    );
+    TOKENIZER_CONFIG_PARSES.with(|count| count.set(0));
+    let tok =
+        TiktokenTokenizer::from_file(&by_class.path().join("tiktoken.model"), by_class.path())
+            .unwrap();
+    assert_eq!(tok.family(), TiktokenFamily::Qwen4);
+    assert_eq!(
+        parses(),
+        2,
+        "tokenizer_class detection read plus one loader read"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint tests
 // ---------------------------------------------------------------------------

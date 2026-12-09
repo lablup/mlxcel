@@ -250,10 +250,19 @@ impl InProcessServer {
         if let Some(prefill) = echo_prefill.as_deref() {
             text.deliver(passthrough(prefill), &mut on_delta);
         }
+        // Qwen4 (#3796): only a thinking marker its control token produced
+        // switches channel, as on the HTTP routes; a marker the reply spells
+        // with ordinary pieces is text. The final tool-call parse reads the
+        // reply with those spelled markers masked.
+        let think_controls = crate::server::qwen4_output_markers::stream_controls(
+            crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+            options.stop_sequences.as_deref(),
+        );
+        let mut raw_controls: Vec<std::ops::Range<usize>> = Vec::new();
         let reservation = state.model_provider.reserve_single_stream_queue_slot()?;
         let result = state
             .model_provider
-            .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+            .generate_streaming_with_meta_reserved_live(
                 prepared.prompt,
                 options,
                 prepared.image_data,
@@ -263,14 +272,24 @@ impl InProcessServer {
                 reservation,
                 cancel.clone(),
                 &live,
-                |token, _logprobs| {
+                |token, meta, _logprobs| {
                     if parse_tools {
+                        if let Some(range) = think_controls.as_ref().and_then(|controls| {
+                            controls.marker_range(&token, meta.token_id, text.raw.len())
+                        }) {
+                            raw_controls.push(range);
+                        }
                         text.raw.push_str(&token);
                     }
                     let emit = if skip_chat_parsing {
                         passthrough(&token)
                     } else {
-                        filter.feed(&token)
+                        crate::server::qwen4_output_markers::feed_with_provenance(
+                            think_controls.as_ref(),
+                            &mut filter,
+                            &token,
+                            meta.token_id,
+                        )
                     };
                     text.deliver(emit, &mut on_delta);
                 },
@@ -283,11 +302,17 @@ impl InProcessServer {
         let mut finish_reason = result.finish_reason.clone();
         let mut calls = Vec::new();
         if parse_tools {
-            let parsed = tool_calls::parse_tool_calls_with_context(
+            let shaping = crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+                think_controls.as_ref(),
                 &text.raw,
+                &raw_controls,
+            );
+            let mut parsed = tool_calls::parse_tool_calls_with_context(
+                &shaping.text,
                 request.tools.as_deref(),
                 primed_open_thinking,
             );
+            shaping.unmask_parsed(&mut parsed);
             if parsed.has_tool_calls() {
                 let specific = request
                     .tool_choice

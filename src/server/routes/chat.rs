@@ -764,18 +764,32 @@ pub(crate) async fn non_stream_chat_completion(
     // that defines it, exactly as the streaming filter does (#2394).
     let answer_wrapper = tool_calls::answer_wrapper_enabled(&state.tokenizer);
 
+    // Qwen4 (#3796): a thinking marker the reply spells with ordinary pieces
+    // is text, as the reference's id-based split keeps it; only the control
+    // tokens open and close the reasoning block. The shaping below matches
+    // marker text, so it reads a masked reply and its outputs are unmasked.
+    let shaping = crate::server::qwen4_output_markers::ShapingText::new(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        &state.tokenizer,
+        &result.generated_token_ids,
+        &result.text,
+        echo_prefill.as_deref().map_or(0, str::len),
+    );
+
     // Try to parse tool calls from the output
     if tool_calls::should_parse_tool_calls(&request) {
         let complete_prefix =
-            tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason);
-        let parse_text = complete_prefix.unwrap_or(&result.text);
-        let (shaped, parsed) = shape_tool_chat_reply(
+            tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason);
+        let parse_text = complete_prefix.unwrap_or(&shaping.text);
+        let (mut shaped, mut parsed) = shape_tool_chat_reply(
             parse_text,
             request.tools.as_deref(),
             primed_open_thinking,
             answer_wrapper,
             reasoning_format,
         );
+        shaping.unmask_shaped(&mut shaped);
+        shaping.unmask_parsed(&mut parsed);
         if parsed.failed(&result.finish_reason) {
             return Err(tool_call_parse_error(&parsed.errors[0]));
         }
@@ -842,12 +856,14 @@ pub(crate) async fn non_stream_chat_completion(
 
     // The no-tools reply shaping, shared with the disaggregated router's
     // non-stream chat reply so both return the same bytes (#2715).
-    let (cleaned_text, shaped) = plain_chat_reply(
-        &result.text,
+    let (mut cleaned_text, mut shaped) = plain_chat_reply(
+        &shaping.text,
         primed_open_thinking,
         answer_wrapper,
         reasoning_format,
     );
+    shaping.unmask_in_place(&mut cleaned_text);
+    shaping.unmask_shaped(&mut shaped);
 
     // Record the reply's reasoning first (issue #2110), then warm the next
     // turn's history prefix in the background (issue #1144). The warm-up
@@ -1007,6 +1023,13 @@ struct StreamCallbackState {
     /// Raw generated text accumulated for end-of-stream tool-call parsing. Only
     /// appended to when tool-call parsing is enabled.
     accumulated: String,
+    /// Byte ranges of `accumulated` that a Qwen4 thinking control token
+    /// produced (#3796), so the final parse treats every other spelled
+    /// marker as text.
+    accumulated_controls: Vec<std::ops::Range<usize>>,
+    /// The Qwen4 thinking control ids, `None` for every other model (and for
+    /// a request whose stop strings could hold a marker back).
+    think_controls: Option<crate::server::qwen4_output_markers::ThinkControls>,
     /// User-facing content accumulated for the post-completion prompt-cache
     /// warm-up (issue #1144). This is the filtered `delta.content` stream, not
     /// the raw generation, because it is what the client receives and therefore
@@ -1579,8 +1602,14 @@ async fn stream_chat_completion(
         let reasoning_format = state.config.reasoning_format;
         let reasoning_alias_field = state.config.reasoning_alias_field;
 
+        let think_controls = crate::server::qwen4_output_markers::stream_controls(
+            crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+            options.stop_sequences.as_deref(),
+        );
         let cb_state = std::sync::Arc::new(std::sync::Mutex::new(StreamCallbackState {
             accumulated: String::new(),
+            accumulated_controls: Vec::new(),
+            think_controls,
             warmup_content: String::new(),
             echo_content: String::new(),
             echo_reasoning: String::new(),
@@ -1704,6 +1733,11 @@ async fn stream_chat_completion(
                         let cb = &mut *cb;
 
                         if parse_tools {
+                            if let Some(range) = cb.think_controls.as_ref().and_then(|c| {
+                                c.marker_range(&token, meta.token_id, cb.accumulated.len())
+                            }) {
+                                cb.accumulated_controls.push(range);
+                            }
                             cb.accumulated.push_str(&token);
                         }
                         if logprobs_enabled {
@@ -1731,7 +1765,12 @@ async fn stream_chat_completion(
                                 post_thinking_gap: None,
                             }
                         } else {
-                            cb.stream_filter.feed(&token)
+                            crate::server::qwen4_output_markers::feed_with_provenance(
+                                cb.think_controls.as_ref(),
+                                &mut cb.stream_filter,
+                                &token,
+                                meta.token_id,
+                            )
                         };
 
                         // Drain the parallel lp_data buffer in lockstep with the
@@ -2040,16 +2079,31 @@ async fn stream_chat_completion(
             && result.is_ok()
             && let Ok(cb) = cb_state.lock()
         {
+            // Qwen4 (#3796): only control-produced thinking markers are
+            // structural for the final parse, as for the streamed filter.
+            let shaping = crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+                cb.think_controls.as_ref(),
+                &cb.accumulated,
+                &cb.accumulated_controls,
+            );
             let complete_prefix =
-                tool_calls::inkling_output_at_limit(&cb.accumulated, &finish_reason);
+                tool_calls::inkling_output_at_limit(&shaping.text, &finish_reason);
             let tools_ref = tools_for_parser.as_deref();
             let (mut parsed, origins) = match snapshot_calls {
                 Some(parsed) => (parsed, Vec::new()),
-                None => tool_calls::parse_tool_calls_for_stream(
-                    complete_prefix.unwrap_or(&cb.accumulated),
-                    tools_ref,
-                    primed_open_thinking,
-                ),
+                None => {
+                    let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+                        complete_prefix.unwrap_or(&shaping.text),
+                        tools_ref,
+                        primed_open_thinking,
+                    );
+                    shaping.unmask_parsed(&mut parsed);
+                    let origins = origins
+                        .into_iter()
+                        .map(|origin| shaping.raw_offset(origin))
+                        .collect();
+                    (parsed, origins)
+                }
             };
             if result.is_ok() && parsed.failed(&finish_reason) {
                 let _ = finish_events.json(&tool_call_parse_error(&parsed.errors[0]));
