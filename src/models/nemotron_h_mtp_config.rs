@@ -37,6 +37,11 @@ const SUPPORTED_MTP_DEPTH: u64 = 1;
 /// running the same module recursively.
 const DEFAULT_BLOCK_SIZE: usize = 2;
 
+/// Largest accepted `block_size`; mirrors the other block drafters
+/// (`raon_dflash2::MAX_BLOCK_SIZE`). A larger value would size the per-round
+/// draft loop and verify block from an unchecked config field.
+const MAX_BLOCK_SIZE: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct NemotronHMtpConfig {
     /// Total verify-round budget including the bonus token.
@@ -77,10 +82,10 @@ impl NemotronHMtpConfig {
             None | Some(Value::Null) => DEFAULT_BLOCK_SIZE,
             Some(value) => value
                 .as_u64()
-                .filter(|size| *size >= 2)
+                .filter(|size| (2..=MAX_BLOCK_SIZE as u64).contains(size))
                 .map(|size| size as usize)
                 .ok_or_else(|| {
-                    format!("NemotronHMtpConfig.block_size must be an integer of at least 2, got {value}")
+                    format!("NemotronHMtpConfig.block_size must be an integer in 2..={MAX_BLOCK_SIZE}, got {value}")
                 })?,
         };
         Self::from_text(text, block_size)

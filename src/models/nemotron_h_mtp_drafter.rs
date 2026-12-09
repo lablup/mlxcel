@@ -218,9 +218,34 @@ impl NemotronHMtpDraftModel {
             &mut weights,
             format!("backbone.layers.{last}.final_layernorm.weight"),
         )?;
+        // `eh_proj` fuses `concat(enorm(embed), hnorm(hidden))`, so it maps
+        // 2 * hidden_size to hidden_size. A quantized plane packs the input
+        // dim, so only the output dim is comparable there.
+        let eh_key = "backbone.layers.0.eh_proj";
+        let eh_weight = weights
+            .get(&format!("{eh_key}.weight"))
+            .ok_or_else(|| load(format!("nemotron_h_mtp drafter: missing {eh_key}.weight")))?;
+        let eh_shape = mlxcel_core::array_shape(eh_weight);
+        let eh_quantized = weights.contains_key(&format!("{eh_key}.scales"));
+        let hidden = text.hidden_size as i32;
+        let eh_ok = if eh_quantized {
+            eh_shape.len() == 2 && eh_shape[0] == hidden
+        } else {
+            eh_shape == [hidden, 2 * hidden]
+        };
+        if !eh_ok {
+            let expected = if eh_quantized {
+                format!("[{hidden}, packed 2 * {hidden}]")
+            } else {
+                format!("[{hidden}, {}]", 2 * hidden)
+            };
+            return Err(load(format!(
+                "nemotron_h_mtp drafter: {eh_key}.weight has shape {eh_shape:?}, expected \
+                 {expected} (text_config.hidden_size)"
+            )));
+        }
         let eh_proj =
-            UnifiedLinear::from_weights(&weights, "backbone.layers.0.eh_proj", group_size, bits)
-                .map_err(load)?;
+            UnifiedLinear::from_weights(&weights, eh_key, group_size, bits).map_err(load)?;
         let mut blocks = Vec::with_capacity(config.block_types.len());
         for (index, block_type) in config.block_types.iter().enumerate() {
             let prefix = format!("backbone.layers.{index}");

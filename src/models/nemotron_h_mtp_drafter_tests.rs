@@ -547,3 +547,59 @@ fn prefill_draft_and_accept_keep_the_cache_aligned_with_the_target() {
         .expect("anchor");
     assert_eq!(drafter.state_probe().1, 40);
 }
+
+/// `eh_proj` must map `2 * hidden_size` to `hidden_size`; a head of another
+/// width is refused at load with the tensor named. A quantized plane packs the
+/// input dim, so only its output dim is compared.
+#[test]
+fn refuses_an_eh_proj_of_the_wrong_shape() {
+    let _guard = mlx_test_guard();
+    let key = "backbone.layers.0.eh_proj.weight";
+    let load_with = |shape: &[i32], quantized: bool| {
+        let config = head_config();
+        let mut weights = NemotronHMtpDraftModel::sanitize_weights(
+            weight_map(&stacked_head(), str::to_string),
+            &config,
+        )
+        .expect("sanitize");
+        let count: i32 = shape.iter().product();
+        weights.insert(
+            key.to_string(),
+            mlxcel_core::from_slice_f32(&vec![0.1; count as usize], shape),
+        );
+        if quantized {
+            weights.insert(
+                "backbone.layers.0.eh_proj.scales".to_string(),
+                mlxcel_core::zeros(&[shape[0], 1], dtype::UINT8),
+            );
+        }
+        NemotronHMtpDraftModel::from_weights(weights, config)
+    };
+    for (shape, quantized) in [
+        (vec![HIDDEN, HIDDEN], false),
+        (vec![HIDDEN + 2, 2 * HIDDEN], false),
+        (vec![HIDDEN + 2, 4], true),
+    ] {
+        let err = load_with(&shape, quantized).expect_err("wrong eh_proj");
+        assert!(
+            matches!(err, DrafterError::WeightLoad { ref reason } if reason.contains("eh_proj.weight")),
+            "{shape:?} quantized={quantized}: {err}"
+        );
+    }
+}
+
+/// `block_size` sizes the draft loop and the verify block, so it is capped.
+#[test]
+fn block_size_is_capped() {
+    let split = |size: Value| json!({"model_type": "nemotron_h_mtp", "block_size": size, "text_config": text_config()});
+    assert_eq!(
+        NemotronHMtpConfig::from_json(&split(json!(16)))
+            .expect("at the cap")
+            .block_size,
+        16
+    );
+    for bad in [json!(17), json!(1_000_000), json!(1)] {
+        let err = NemotronHMtpConfig::from_json(&split(bad.clone())).expect_err("out of range");
+        assert!(err.contains("block_size"), "{bad}: {err}");
+    }
+}

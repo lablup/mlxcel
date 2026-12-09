@@ -1959,6 +1959,13 @@ fn adopt_mlx_nvfp4_tensor_scales(weights: &mut WeightMap) -> Result<(), String> 
         let (leaf, scale) = if stacked {
             (INV_GLOBAL_SCALE_LEAF, mlxcel_core::reshape(&scale, &[-1]))
         } else {
+            let count: i32 = mlxcel_core::array_shape(&scale).iter().product();
+            if count != 1 {
+                return Err(format!(
+                    "{plane}{SUFFIX}: a dense NVFP4 plane needs a single tensor scale, got {count} \
+                     elements"
+                ));
+            }
             ("global_scale", scale)
         };
         let target = format!("{plane}.{leaf}");

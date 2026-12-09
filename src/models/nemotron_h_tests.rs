@@ -2285,3 +2285,25 @@ fn mlx_layout_nvfp4_tensor_scales_move_to_the_loader_names() {
     weights.insert("d.global_scale".to_string(), scalar(1.0));
     assert!(super::adopt_mlx_nvfp4_tensor_scales(&mut weights).is_err());
 }
+
+/// A dense NVFP4 plane adopts `weight_scale_2` as a scalar `global_scale`, so a
+/// multi-element tensor is refused with the key named.
+#[test]
+fn dense_nvfp4_tensor_scale_must_hold_one_element() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = WeightMap::new();
+    weights.insert(
+        "a.up_proj.weight".to_string(),
+        mlxcel_core::zeros(&[4, 2], dtype::UINT32),
+    );
+    weights.insert(
+        "a.up_proj.scales".to_string(),
+        mlxcel_core::zeros(&[4, 1], dtype::UINT8),
+    );
+    weights.insert(
+        "a.up_proj.weight_scale_2".to_string(),
+        mlxcel_core::from_slice_f32(&[1.0, 2.0], &[2]),
+    );
+    let err = super::adopt_mlx_nvfp4_tensor_scales(&mut weights).unwrap_err();
+    assert!(err.contains("a.up_proj.weight_scale_2"), "{err}");
+}
