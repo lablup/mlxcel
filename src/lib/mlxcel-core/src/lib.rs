@@ -5097,6 +5097,10 @@ pub mod rope_parameters;
 // target config in the model crate and the MTP drafter config here (#3215).
 pub mod gemma4_per_layer;
 
+// Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
+// from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
+pub mod falcon_h1_layout;
+
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
 // that choice from inside a chunked prefill (Phi-3 / Phi-4 LongRoPE, #1358).
