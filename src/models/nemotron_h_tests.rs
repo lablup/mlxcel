@@ -1942,3 +1942,368 @@ fn nemotron_h_ssm_a_is_float32_and_finite_for_an_f16_a_log() {
         );
     }
 }
+
+/// A three-layer hybrid (Mamba, attention, MoE) with synthetic dense weights:
+/// every block kind the MTP verify and rollback hooks touch (issue #3260).
+pub(crate) fn hybrid_mtp_model() -> super::NemotronHModel {
+    use crate::models::embedding_test_support::Rng;
+    use mlxcel_core::dtype;
+    use mlxcel_core::weights::WeightMap;
+    let mut config: super::NemotronHConfig = serde_json::from_value(serde_json::json!({
+        "model_type": "nemotron_h",
+        "vocab_size": 16,
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "mamba_num_heads": 2,
+        "mamba_head_dim": 4,
+        "ssm_state_size": 32,
+        "conv_kernel": 4,
+        "n_groups": 1,
+        "moe_intermediate_size": 16,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "norm_topk_prob": true,
+        "hybrid_override_pattern": "M*E",
+    }))
+    .unwrap();
+    config.post_init().unwrap();
+    let mut weights = WeightMap::new();
+    let mut rng = Rng::new(3260);
+    let ones = |n: i32| mlxcel_core::ones(&[n], dtype::FLOAT32);
+    rng.insert(&mut weights, "backbone.embeddings.weight", &[16, 8], 0.2);
+    rng.insert(&mut weights, "lm_head.weight", &[16, 8], 0.1);
+    weights.insert("backbone.norm_f.weight".into(), ones(8));
+    for layer in 0..3 {
+        weights.insert(format!("backbone.layers.{layer}.norm.weight"), ones(8));
+    }
+    let mamba = "backbone.layers.0.mixer";
+    weights.insert(format!("{mamba}.norm.weight"), ones(8));
+    rng.insert(
+        &mut weights,
+        &format!("{mamba}.in_proj.weight"),
+        &[82, 8],
+        0.1,
+    );
+    rng.insert(
+        &mut weights,
+        &format!("{mamba}.out_proj.weight"),
+        &[8, 8],
+        0.1,
+    );
+    rng.insert(
+        &mut weights,
+        &format!("{mamba}.conv1d.weight"),
+        &[72, 4, 1],
+        0.1,
+    );
+    for name in ["dt_bias", "A_log"] {
+        weights.insert(
+            format!("{mamba}.{name}"),
+            mlxcel_core::zeros(&[2], dtype::FLOAT32),
+        );
+    }
+    weights.insert(format!("{mamba}.D"), ones(2));
+    let attention = "backbone.layers.1.mixer";
+    for (proj, rows) in [("q_proj", 8), ("k_proj", 4), ("v_proj", 4), ("o_proj", 8)] {
+        rng.insert(
+            &mut weights,
+            &format!("{attention}.{proj}.weight"),
+            &[rows, 8],
+            0.1,
+        );
+    }
+    let moe = "backbone.layers.2.mixer";
+    rng.insert(&mut weights, &format!("{moe}.gate.weight"), &[4, 8], 0.3);
+    rng.insert(
+        &mut weights,
+        &format!("{moe}.switch_mlp.fc1.weight"),
+        &[4, 16, 8],
+        0.1,
+    );
+    rng.insert(
+        &mut weights,
+        &format!("{moe}.switch_mlp.fc2.weight"),
+        &[4, 8, 16],
+        0.1,
+    );
+    super::NemotronHModel::from_weights(
+        config,
+        weights,
+        vec![
+            super::BlockType::Mamba,
+            super::BlockType::Attention,
+            super::BlockType::MoE,
+        ],
+    )
+    .unwrap()
+}
+
+fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
+    assert_eq!(mlxcel_core::array_shape(a), mlxcel_core::array_shape(b));
+    mlxcel_core::item_f32(&mlxcel_core::max_all(&mlxcel_core::abs(
+        &mlxcel_core::subtract(a, b),
+    )))
+}
+
+fn raw_bytes(a: &MlxArray) -> Vec<u8> {
+    mlxcel_core::eval(a);
+    mlxcel_core::array_to_raw_bytes(a)
+}
+
+/// Issue #3260: after a 4-token verify forward, rolling back to `n` kept
+/// positions (`0..=4`) leaves every Mamba conv window, SSM state and KV
+/// offset where a plain forward over the first `n` tokens leaves them, and
+/// the next decode step emits the single-token chain's logits byte for byte.
+/// Run on the fallback slot (offline CLI) and on pool-owned layer state
+/// (server).
+#[test]
+fn mamba_rollback_matches_shorter_forward() {
+    use mlxcel_core::cache::LayerState;
+    use mlxcel_core::generate::LanguageModel;
+    use mlxcel_core::prefill_plan::PrefillChunk;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = hybrid_mtp_model();
+    let prompt = [1, 2, 3];
+    let block = [4, 5, 6, 7];
+    let next = [9];
+    let ids = |tokens: &[i32]| mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+
+    for pooled in [false, true] {
+        for keep in 0..=block.len() {
+            // Speculative arm: prefill, verify the whole block, roll back.
+            model.reset_runtime_state();
+            let mut pool: Option<Vec<LayerState>> =
+                pooled.then(|| model.make_layer_state().expect("layer state"));
+            let (_, prompt_hidden) = model
+                .forward_prefill_with_hidden_for_sequence(
+                    &prompt,
+                    pool.as_deref_mut(),
+                    PrefillChunk::process_default(),
+                )
+                .unwrap();
+            assert_eq!(mlxcel_core::array_shape(&prompt_hidden), vec![1, 3, 8]);
+            let out = model
+                .forward_speculative_for_sequence(&block, pool.as_deref_mut())
+                .unwrap();
+            assert_eq!(mlxcel_core::array_shape(&out.logits), vec![1, 4, 16]);
+            assert_eq!(mlxcel_core::array_shape(&out.hidden), vec![1, 4, 8]);
+            assert_eq!(
+                model.speculative_cache_offset_for_sequence(pool.as_deref_mut()),
+                7
+            );
+            model
+                .rollback_speculative_cache_for_sequence(pool.as_deref_mut(), &out.capture, keep)
+                .unwrap();
+            assert_eq!(
+                model.speculative_cache_offset_for_sequence(pool.as_deref_mut()),
+                (prompt.len() + keep) as i32,
+                "KV offset after keeping {keep}"
+            );
+
+            // Reference: a plain forward over the first `keep` tokens.
+            let mut plain = super::NemotronHModel::make_caches(&model);
+            let _ = model.last_logits_with_caches(&ids(&prompt), &mut plain, prompt.len() - 1);
+            if keep > 0 {
+                let _ = model.forward_with_caches(&ids(&block[..keep]), &mut plain);
+            }
+            // Chain reference: the same tokens one decode step at a time.
+            let mut chain = super::NemotronHModel::make_caches(&model);
+            let _ = model.last_logits_with_caches(&ids(&prompt), &mut chain, prompt.len() - 1);
+            let mut chain_logits = Vec::new();
+            for token in &block[..keep] {
+                chain_logits.push(raw_bytes(
+                    &model.forward_with_caches(&ids(&[*token]), &mut chain),
+                ));
+            }
+            for (index, expected) in chain_logits.iter().enumerate() {
+                let row = mlxcel_core::slice(
+                    &out.logits,
+                    &[0, index as i32, 0],
+                    &[1, index as i32 + 1, 16],
+                );
+                assert_eq!(
+                    &raw_bytes(&row),
+                    expected,
+                    "verify row {index} is the chain's"
+                );
+            }
+
+            let (next_logits, compared) = model
+                .with_speculative_caches(pool.as_deref_mut(), |caches| {
+                    let mut compared = 0;
+                    for (index, (got, want)) in caches.iter().zip(plain.iter()).enumerate() {
+                        match (got, want) {
+                            (
+                                super::NemotronLayerCache::Mamba(got),
+                                super::NemotronLayerCache::Mamba(want),
+                            ) => {
+                                for (label, got, want) in [
+                                    ("conv", &got.conv_state, &want.conv_state),
+                                    ("ssm", &got.ssm_state, &want.ssm_state),
+                                ] {
+                                    let (got, want) = (
+                                        got.as_ref().expect("restored state"),
+                                        want.as_ref().expect("reference state"),
+                                    );
+                                    let delta = max_abs_diff(got, want);
+                                    assert!(
+                                        delta <= 1e-5,
+                                        "layer {index} {label} state after keeping {keep}: {delta}"
+                                    );
+                                    compared += 1;
+                                }
+                            }
+                            (
+                                super::NemotronLayerCache::Attention(got),
+                                super::NemotronLayerCache::Attention(want),
+                            ) => assert_eq!(got.offset, want.offset, "layer {index} KV offset"),
+                            _ => panic!("layer {index}: cache kinds differ"),
+                        }
+                    }
+                    (
+                        raw_bytes(&model.forward_with_caches(&ids(&next), caches)),
+                        compared,
+                    )
+                })
+                .unwrap();
+            assert_eq!(compared, 2, "one Mamba layer, two states");
+            let chain_next = raw_bytes(&model.forward_with_caches(&ids(&next), &mut chain));
+            assert_eq!(
+                next_logits, chain_next,
+                "decode after keeping {keep} (pooled: {pooled}) is the chain's"
+            );
+        }
+    }
+
+    // With no prefill, keeping nothing restores the empty state itself, not
+    // a zero-filled one: the mixer dispatches on whether a state exists.
+    model.reset_runtime_state();
+    let out = model
+        .forward_speculative_for_sequence(&block[..2], None)
+        .unwrap();
+    model
+        .rollback_speculative_cache_for_sequence(None, &out.capture, 0)
+        .unwrap();
+    for cache in model.fallback.borrow().iter() {
+        match cache {
+            super::NemotronLayerCache::Mamba(mamba) => {
+                assert!(mamba.conv_state.is_none() && mamba.ssm_state.is_none());
+            }
+            super::NemotronLayerCache::Attention(kv) => assert_eq!(kv.offset, 0),
+        }
+    }
+    assert!(
+        model
+            .rollback_speculative_cache_for_sequence(None, &out.capture, 3)
+            .is_err(),
+        "keeping more than the block is refused"
+    );
+    assert!(
+        model.probe_block_chain_exactness(3).is_equal(),
+        "the verify block is the decode chain"
+    );
+}
+
+/// Issue #3260: an MLX-layout NVFP4 plane's `weight_scale_2` moves under the
+/// name its loader reads (`global_scale` on a dense linear, the per-expert
+/// `inv_global_scale` on a stacked plane); a ModelOpt triplet and a plane
+/// without block scales are left for their own paths.
+#[test]
+fn mlx_layout_nvfp4_tensor_scales_move_to_the_loader_names() {
+    use crate::models::switch_layers::INV_GLOBAL_SCALE_LEAF;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = WeightMap::new();
+    let mut put = |key: &str, value: UniquePtr<MlxArray>| {
+        weights.insert(key.to_string(), value);
+    };
+    let scalar = |v: f32| mlxcel_core::reshape(&mlxcel_core::from_slice_f32(&[v], &[1]), &[]);
+    // A dense MLX nvfp4 plane with a scalar tensor scale.
+    put(
+        "a.up_proj.weight",
+        mlxcel_core::zeros(&[4, 2], dtype::UINT32),
+    );
+    put(
+        "a.up_proj.scales",
+        mlxcel_core::zeros(&[4, 1], dtype::UINT8),
+    );
+    put("a.up_proj.weight_scale_2", scalar(0.5));
+    // A stacked expert plane with one scale per expert.
+    put(
+        "a.switch_mlp.fc1.weight",
+        mlxcel_core::zeros(&[3, 4, 2], dtype::UINT32),
+    );
+    put(
+        "a.switch_mlp.fc1.scales",
+        mlxcel_core::zeros(&[3, 4, 1], dtype::UINT8),
+    );
+    put(
+        "a.switch_mlp.fc1.weight_scale_2",
+        mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0], &[3]),
+    );
+    // A ModelOpt triplet: the NVFP4 repack owns it.
+    put("b.weight", mlxcel_core::zeros(&[4, 2], dtype::UINT8));
+    put("b.scales", mlxcel_core::zeros(&[4, 1], dtype::UINT8));
+    put(
+        "b.weight_scale",
+        mlxcel_core::zeros(&[4, 1], dtype::FLOAT32),
+    );
+    put("b.weight_scale_2", scalar(0.25));
+    // No block scales: not a quantized plane.
+    put("c.weight", mlxcel_core::zeros(&[4, 2], dtype::FLOAT32));
+    put("c.weight_scale_2", scalar(0.125));
+
+    super::adopt_mlx_nvfp4_tensor_scales(&mut weights).unwrap();
+
+    assert!(!weights.contains_key("a.up_proj.weight_scale_2"));
+    let dense = &weights["a.up_proj.global_scale"];
+    assert_eq!(mlxcel_core::array_dtype(dense), dtype::FLOAT32);
+    assert_eq!(mlxcel_core::item_f32(dense), 0.5);
+    assert!(!weights.contains_key("a.switch_mlp.fc1.weight_scale_2"));
+    let stacked = &weights[&format!("a.switch_mlp.fc1.{INV_GLOBAL_SCALE_LEAF}")];
+    assert_eq!(mlxcel_core::array_shape(stacked), vec![3]);
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(stacked),
+        vec![1.0, 2.0, 3.0]
+    );
+    for untouched in ["b.weight_scale_2", "c.weight_scale_2"] {
+        assert!(weights.contains_key(untouched), "{untouched}");
+    }
+    assert!(!weights.contains_key("b.global_scale") && !weights.contains_key("c.global_scale"));
+
+    // A checkpoint that carries both names for one plane is refused.
+    weights.insert(
+        "d.weight".to_string(),
+        mlxcel_core::zeros(&[4, 2], dtype::UINT32),
+    );
+    weights.insert(
+        "d.scales".to_string(),
+        mlxcel_core::zeros(&[4, 1], dtype::UINT8),
+    );
+    weights.insert("d.weight_scale_2".to_string(), scalar(1.0));
+    weights.insert("d.global_scale".to_string(), scalar(1.0));
+    assert!(super::adopt_mlx_nvfp4_tensor_scales(&mut weights).is_err());
+}
+
+/// A dense NVFP4 plane adopts `weight_scale_2` as a scalar `global_scale`, so a
+/// multi-element tensor is refused with the key named.
+#[test]
+fn dense_nvfp4_tensor_scale_must_hold_one_element() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = WeightMap::new();
+    weights.insert(
+        "a.up_proj.weight".to_string(),
+        mlxcel_core::zeros(&[4, 2], dtype::UINT32),
+    );
+    weights.insert(
+        "a.up_proj.scales".to_string(),
+        mlxcel_core::zeros(&[4, 1], dtype::UINT8),
+    );
+    weights.insert(
+        "a.up_proj.weight_scale_2".to_string(),
+        mlxcel_core::from_slice_f32(&[1.0, 2.0], &[2]),
+    );
+    let err = super::adopt_mlx_nvfp4_tensor_scales(&mut weights).unwrap_err();
+    assert!(err.contains("a.up_proj.weight_scale_2"), "{err}");
+}

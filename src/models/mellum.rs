@@ -54,6 +54,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+#[path = "mellum_mtp_hooks.rs"]
+mod mellum_mtp_hooks;
+
 const FULL_ATTENTION: &str = "full_attention";
 const SLIDING_ATTENTION: &str = "sliding_attention";
 
@@ -730,7 +733,24 @@ impl DecoderLayer {
         rope_mscale: f32,
     ) -> Result<Self, String> {
         let prefix = format!("model.layers.{}", layer_idx);
+        Self::from_weights_with_prefix(weights, args, &prefix, layer_idx, rope_freqs, rope_mscale)
+    }
 
+    /// [`Self::from_weights`] reading the layer's tensors under `prefix`
+    /// rather than `model.layers.{layer_idx}`. `layer_idx` still selects the
+    /// layer's attention type and MLP kind from `args`.
+    ///
+    /// Used by: [`Self::from_weights`], the Mellum MTP drafter
+    /// (`mellum_mtp_drafter`, issue #3263), whose one layer lives under
+    /// `layers.0` after the `mtp.` prefix is stripped.
+    pub(crate) fn from_weights_with_prefix(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        layer_idx: usize,
+        rope_freqs: Option<UniquePtr<MlxArray>>,
+        rope_mscale: f32,
+    ) -> Result<Self, String> {
         let self_attn = Attention::from_weights(
             weights,
             args,
@@ -892,6 +912,22 @@ impl MellumModel {
         mask_sliding: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        let h = self.forward_hidden(input_ids, caches, mask_full, mask_sliding);
+        self.project_rows(h, row)
+    }
+
+    /// The decoder stack over `input_ids`: the pre-final-norm hidden of
+    /// every position, `[B, L, hidden]`.
+    ///
+    /// Used by: [`Self::forward_rows`], the MTP target hooks
+    /// (`mellum_mtp_hooks`, issue #3263).
+    pub(crate) fn forward_hidden(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
+        mask_full: Option<&MlxArray>,
+        mask_sliding: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
 
         for (i, layer) in self.layers.iter().enumerate() {
@@ -902,13 +938,31 @@ impl MellumModel {
             };
             h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), mask);
         }
-        let h = mlxcel_core::generate::select_row(h, row);
+        h
+    }
 
+    /// Final norm and LM head over every position of a pre-norm hidden
+    /// block (`row == None`) or over position `row` alone.
+    ///
+    /// Used by: [`Self::forward_rows`], the MTP target hooks.
+    pub(crate) fn project_rows(
+        &self,
+        h: UniquePtr<MlxArray>,
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let h = mlxcel_core::generate::select_row(h, row);
         let h = self.norm.forward(&h);
+        self.project_normed(&h)
+    }
+
+    /// The LM head over an already normalized hidden block.
+    ///
+    /// Used by: [`Self::project_rows`], the MTP target hooks.
+    pub(crate) fn project_normed(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
         if let Some(head) = &self.lm_head {
-            head.forward(&h)
+            head.forward(h)
         } else {
-            self.embed_tokens.as_linear(&h)
+            self.embed_tokens.as_linear(h)
         }
     }
 
@@ -927,13 +981,27 @@ impl MellumModel {
         caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        let h = self.forward_hidden_with_caches(input_ids, caches);
+        self.project_rows(h, row)
+    }
+
+    /// [`Self::forward_hidden`] with the masks [`Self::forward_with_caches`]
+    /// builds: none for a single-token decode step, the full causal and the
+    /// windowed prefill masks otherwise.
+    ///
+    /// Used by: [`Self::forward_rows_with_caches`], the MTP target hooks.
+    pub(crate) fn forward_hidden_with_caches(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         let seq_len = shape[1];
 
         // Decode (seq_len == 1) needs no explicit mask; the fused SDPA handles
         // single-token causal/windowed attention via `window_size`.
         if seq_len == 1 {
-            return self.forward_rows(input_ids, caches, None, None, row);
+            return self.forward_hidden(input_ids, caches, None, None);
         }
 
         // Prefill: build a full causal mask and a windowed mask, keyed off the
@@ -974,12 +1042,11 @@ impl MellumModel {
             )
         });
 
-        self.forward_rows(
+        self.forward_hidden(
             input_ids,
             caches,
             mask_full.as_ref().map(|m| m.as_ref().unwrap()),
             mask_sliding.as_ref().map(|m| m.as_ref().unwrap()),
-            row,
         )
     }
 
@@ -1093,6 +1160,10 @@ impl MellumModel {
         if args.tie_word_embeddings {
             weights.remove("lm_head.weight");
         }
+        // The `-MTP` release bundles a next-token-prediction head under
+        // `mtp.*` (upstream `language.py` drops it in `sanitize`). The target
+        // never reads it; the MTP drafter loads it on its own (issue #3263).
+        weights.retain(|name, _| !mlxcel_core::drafter::is_native_mtp_tensor_name(name));
 
         let probe = "model.layers.0.mlp.experts.0.up_proj.weight";
         if !weights.contains_key(probe) {
@@ -1114,7 +1185,9 @@ impl MellumModel {
 
 /// Stack `{prefix}.mlp.experts.{e}.{proj}.{suffix}` across experts into
 /// `{prefix}.mlp.switch_mlp.{proj}.{suffix}` for weight/scales/biases.
-fn stack_experts(
+///
+/// Used by: [`MellumModel::sanitize`], the Mellum MTP drafter's sanitize.
+pub(crate) fn stack_experts(
     weights: &mut WeightMap,
     prefix: &str,
     proj: &str,
@@ -1152,7 +1225,10 @@ fn stack_experts(
     Ok(())
 }
 
-fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray>, String> {
+pub(crate) fn get_weight_copy(
+    weights: &WeightMap,
+    name: &str,
+) -> Result<UniquePtr<MlxArray>, String> {
     weights
         .get(name)
         .map(|w| mlxcel_core::copy(w))
@@ -1367,5 +1443,19 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
 
     fn eos_token_ids(&self) -> Vec<i32> {
         self.model.eos_token_ids.clone()
+    }
+
+    fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+        Some(self.model.embed_tokens.forward(input_ids))
+    }
+
+    /// The token table the bundled MTP head embeds through (issue #3263).
+    fn embed_tokens_module(&self) -> Option<UnifiedEmbedding> {
+        Some(self.model.embed_tokens.clone_shared())
+    }
+
+    /// The untied output head the bundled MTP head projects through.
+    fn lm_head_module(&self) -> Option<UnifiedLinear> {
+        self.model.lm_head.as_ref().map(UnifiedLinear::clone_shared)
     }
 }

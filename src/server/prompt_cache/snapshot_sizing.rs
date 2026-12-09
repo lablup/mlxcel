@@ -571,9 +571,7 @@ fn qwen3_next_checkpoint_bytes(config: &Value) -> usize {
     let interval = get_u64(text, &["full_attention_interval"])
         .filter(|v| *v > 0)
         .unwrap_or(1);
-    let linear_layers = (0..num_layers)
-        .filter(|layer| !(layer + 1).is_multiple_of(interval))
-        .count() as u64;
+    let linear_layers = linear_state_count(config, num_layers, interval);
     let key_head_dim = get_u64(text, &["linear_key_head_dim"])
         .or_else(|| get_u64(text, HEAD_DIM_KEYS))
         .unwrap_or(128);
@@ -694,6 +692,25 @@ fn qwen4_exp_state_bytes(config: &Value, representative_tokens: u64) -> usize {
     usize::try_from(fixed.saturating_add(index_bytes)).unwrap_or(usize::MAX)
 }
 
+/// GatedDeltaNet states one sequence holds: one per linear layer, or, for
+/// SenseNova-Loop, one per linear visit of its execution plan (42 over 24
+/// linear layers on the 9B release, #3217).
+fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
+    let loop_plan = crate::models::sensenova_loop::is_sensenova_loop_config(config)
+        .then(|| crate::models::sensenova_loop::parse_loop_plan(config).ok())
+        .flatten();
+    match loop_plan {
+        Some(plan) => plan
+            .visit_is_linear
+            .iter()
+            .filter(|linear| **linear)
+            .count() as u64,
+        // Layers i in 0..n with (i + 1) % interval != 0, in closed form so a
+        // hostile layer count cannot turn sizing into a long loop.
+        None => num_layers - num_layers / interval.max(1),
+    }
+}
+
 fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
     let text = text_config(config);
     if !model_types(config)
@@ -708,9 +725,7 @@ fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
     let Some(interval) = get_u64(text, &["full_attention_interval"]).filter(|v| *v > 0) else {
         return 0;
     };
-    let linear_layers = (0..num_layers)
-        .filter(|layer| !(layer + 1).is_multiple_of(interval))
-        .count() as u64;
+    let linear_layers = linear_state_count(config, num_layers, interval);
     if linear_layers == 0 {
         return 0;
     }

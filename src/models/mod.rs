@@ -294,6 +294,9 @@ pub mod longcat_flash_sparse;
 pub mod mamba;
 pub mod mamba2;
 pub mod mellum;
+pub mod mellum_mtp_config;
+pub mod mellum_mtp_drafter;
+pub mod mellum_mtp_target;
 pub mod mimo;
 pub mod mimo_v2;
 pub mod mimo_v2_flash;
@@ -323,6 +326,9 @@ pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
+pub mod nemotron_h_mtp_config;
+pub mod nemotron_h_mtp_drafter;
+pub mod nemotron_h_mtp_target;
 pub mod nemotron_labs_diffusion;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
@@ -354,6 +360,7 @@ pub mod qwen2_moe;
 pub mod qwen2_vl;
 pub mod qwen3;
 pub mod qwen3_5;
+pub(crate) mod qwen3_5_mhc;
 pub mod qwen3_5_mtp_target;
 pub mod qwen3_embedding;
 pub mod qwen3_moe;
@@ -379,6 +386,7 @@ pub mod recurrent_gemma;
 pub mod ricursive;
 pub mod rwkv7;
 pub mod seed_oss;
+pub mod sensenova_loop;
 pub mod siglip_text;
 pub mod smollm3;
 pub mod solar_open;
@@ -643,6 +651,7 @@ pub enum ModelType {
     Qwen35Moe,         // Qwen 3.5 MoE Hybrid
     Qwen35MoeVLM,      // Qwen 3.5 MoE VLM
     Qwen4ExpVLM,       // Qwen3.8-Flash-Next (qwen4_exp): QSA + hyper-connections + n-gram PLE + MoE
+    SenseNovaLoopVLM,  // SenseNova-Loop (sensenova_loop): looped Qwen 3.5 decoder + mHC
     Gemma,             // Gemma 1
     Gemma2,            // Gemma 2
     Gemma3,            // Gemma 3 (text-only)
@@ -1035,6 +1044,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen35Moe,
     ModelType::Qwen35MoeVLM,
     ModelType::Qwen4ExpVLM,
+    ModelType::SenseNovaLoopVLM,
     ModelType::Gemma,
     ModelType::Gemma2,
     ModelType::Gemma3,
@@ -1344,6 +1354,10 @@ impl ModelType {
             ModelType::Qwen35MoeVLM => ("Qwen 3.5 / 3.6 MoE VLM", "Qwen VLM"),
             ModelType::Qwen4ExpVLM => (
                 "Qwen3.8-Flash-Next VLM (QSA + GatedDeltaNet + n-gram PLE + MoE)",
+                "Qwen VLM",
+            ),
+            ModelType::SenseNovaLoopVLM => (
+                "SenseNova-Loop VLM (looped Qwen 3.5 decoder + mHC routing)",
                 "Qwen VLM",
             ),
 
@@ -1866,6 +1880,7 @@ mod metadata_tests {
             Qwen35Moe,
             Qwen35MoeVLM,
             Qwen4ExpVLM,
+            SenseNovaLoopVLM,
             Gemma,
             Gemma2,
             Gemma3,

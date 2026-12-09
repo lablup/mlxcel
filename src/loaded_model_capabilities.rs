@@ -281,6 +281,7 @@ impl LoadedModel {
             Self::Glm4vMoe(model) => Some(VlmRuntimeRef::Qwen(model)),
             Self::GlmOcr(model) => Some(VlmRuntimeRef::Qwen(model)),
             Self::Qwen35VLM(model) | Self::Qwen35MoeVLM(model) => Some(VlmRuntimeRef::Qwen(model)),
+            Self::SenseNovaLoopVLM(model) => Some(VlmRuntimeRef::Qwen(model)),
             Self::Qwen4ExpVLM(model) => Some(VlmRuntimeRef::Qwen(model)),
             // MiMo-V2 speaks the Qwen2.5-VL image/video protocol.
             Self::MiMoV2VLM(model) => Some(VlmRuntimeRef::Qwen(model)),

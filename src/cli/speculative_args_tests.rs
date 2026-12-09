@@ -486,3 +486,27 @@ fn resolve_draft_block_size_runs_the_raon_dflash2_drafter_at_its_measured_width(
     assert_eq!(resolve(None), 3);
     assert_eq!(resolve(Some(7)), 7, "an explicit --draft-block-size wins");
 }
+
+/// Issue #3263: the Mellum checkpoint passed again as its own drafter runs at
+/// its head's width (`num_nextn_predict_layers + 1` = 2), not the flat MTP
+/// default, because its verify replays each row as a decode step.
+#[test]
+fn resolve_draft_block_size_runs_the_mellum_head_at_its_configured_width() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+    )
+    .expect("write config.json");
+    let resolve = |override_value| {
+        resolve_draft_block_size(
+            override_value,
+            DrafterKind::Mtp,
+            dir.path(),
+            None,
+            TargetQuantization::Unknown,
+        )
+    };
+    assert_eq!(resolve(None), 2);
+    assert_eq!(resolve(Some(4)), 4);
+}

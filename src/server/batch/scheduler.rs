@@ -59,11 +59,17 @@ impl BatchScheduler {
             // Qwen3.8-Flash-Next (#2880): the wrapper exposes the text
             // backbone's embed_tokens and lm_head the drafter borrows.
             LoadedModel::Qwen4ExpVLM(vlm) => compat_and_bind(drafter, vlm),
+            // Nemotron-H (#3260): the drafter borrows the text model's
+            // embedding table and LM head.
+            LoadedModel::NemotronH(nemotron) => compat_and_bind(drafter, nemotron),
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => compat_and_bind(drafter, vlm),
             LoadedModel::Inkling(inkling) => compat_and_bind(drafter, inkling),
             LoadedModel::InklingVLM(vlm) => compat_and_bind(drafter, &vlm.text),
             // GLM-4.7-Flash (#1326): the drafter borrows nothing, bind only
             // re-checks the hidden width and vocabulary.
             LoadedModel::Glm4MoeLite(glm) => compat_and_bind(drafter, glm),
+            // Mellum (#3263): the bundled head borrows embed_tokens and lm_head.
+            LoadedModel::Mellum(mellum) => compat_and_bind(drafter, mellum),
             // Unreachable per the callers' variant gates; produce a clean
             // per-request error rather than panicking.
             _ => Err(
@@ -117,7 +123,25 @@ impl BatchScheduler {
             static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             let first = !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
-            let reason = if crate::server::batch::speculative_burst::mtp_target_family_supported(
+            let mellum_reason = match self.engine.model() {
+                LoadedModel::Mellum(mellum) => {
+                    Some(mellum.mtp_decline_reason().unwrap_or_else(|| {
+                        format!(
+                            "block_size={block_size} is outside the Mellum MTP range \
+                             (2..={})",
+                            crate::models::mellum_mtp_config::MAX_BLOCK_SIZE
+                        )
+                    }))
+                }
+                _ => None,
+            };
+            let reason = if let Some(reason) = mellum_reason {
+                // The Mellum verify replays decode steps, so the exactness
+                // probe never applies and `MLXCEL_MTP_ALLOW_INEXACT` does not
+                // help; only the rollback's FP16 requirement or the block
+                // range can decline.
+                format!("Mellum: {reason}")
+            } else if crate::server::batch::speculative_burst::mtp_target_family_supported(
                 self.engine.model(),
             ) {
                 // A supported family only lands here when the block-vs-chain
@@ -266,8 +290,11 @@ impl BatchScheduler {
             | LoadedModel::Qwen35VLM(_)
             | LoadedModel::Qwen35MoeVLM(_)
             | LoadedModel::Qwen4ExpVLM(_)
+            | LoadedModel::NemotronH(_)
+            | LoadedModel::NemotronHNanoOmniVLM(_)
             | LoadedModel::Inkling(_)
             | LoadedModel::InklingVLM(_)
+            | LoadedModel::Mellum(_)
                 if pool.layer_state(seq.seq_id).is_none() =>
             {
                 Err((seq, drafter))
@@ -421,6 +448,56 @@ impl BatchScheduler {
                     ),
                 )
             }
+            // Nemotron-H (#3260): the same slice-0 shape on the sequence's
+            // pool-owned layer state, text model or the Omni wrapper's.
+            LoadedModel::NemotronH(nemotron) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
+                        nemotron,
+                        seq.seq_id,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk);
+                Ok(
+                    crate::server::batch::speculative_slice::begin_slice_session(
+                        adapter,
+                        drafter,
+                        seq,
+                        &self.tokenizer,
+                        model_eos,
+                        block_size,
+                        probe_rounds,
+                        prefill_start_offset,
+                        &token_history,
+                        context_bound,
+                    ),
+                )
+            }
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
+                        vlm,
+                        seq.seq_id,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk);
+                Ok(
+                    crate::server::batch::speculative_slice::begin_slice_session(
+                        adapter,
+                        drafter,
+                        seq,
+                        &self.tokenizer,
+                        model_eos,
+                        block_size,
+                        probe_rounds,
+                        prefill_start_offset,
+                        &token_history,
+                        context_bound,
+                    ),
+                )
+            }
             // GLM-4.7-Flash (#1326): stateless per-tick view over the model's
             // MTP-only sequence slot; the adopted-prefix decline above keeps
             // `prefill_start_offset` at 0 for this family.
@@ -431,6 +508,32 @@ impl BatchScheduler {
                         Some(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset);
+                Ok(
+                    crate::server::batch::speculative_slice::begin_slice_session(
+                        adapter,
+                        drafter,
+                        seq,
+                        &self.tokenizer,
+                        model_eos,
+                        block_size,
+                        probe_rounds,
+                        prefill_start_offset,
+                        &token_history,
+                        context_bound,
+                    ),
+                )
+            }
+            // Mellum (#3263): the sequence's pool-owned layer state, with the
+            // classic prefill partition.
+            LoadedModel::Mellum(mellum) => {
+                let adapter =
+                    crate::models::mellum_mtp_target::MellumMtpTargetAdapter::for_sequence(
+                        mellum,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk)
+                    .with_prefill_boundary(prefill_boundary);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -592,8 +695,11 @@ impl BatchScheduler {
                 | LoadedModel::Qwen35VLM(_)
                 | LoadedModel::Qwen35MoeVLM(_)
                 | LoadedModel::Qwen4ExpVLM(_)
+                | LoadedModel::NemotronH(_)
+                | LoadedModel::NemotronHNanoOmniVLM(_)
                 | LoadedModel::Inkling(_)
                 | LoadedModel::InklingVLM(_)
+                | LoadedModel::Mellum(_)
         ) && self.engine.pool().layer_state(job.seq.seq_id).is_none()
         {
             self.fail_inflight_slice_job(
@@ -699,6 +805,36 @@ impl BatchScheduler {
                 );
                 true
             }
+            LoadedModel::NemotronH(nemotron) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
+                        nemotron,
+                        job.seq.seq_id,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset);
+                crate::server::batch::speculative_slice::step_slice_session(
+                    adapter,
+                    &mut job,
+                    &self.tokenizer,
+                );
+                true
+            }
+            LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+                let adapter =
+                    crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
+                        vlm,
+                        job.seq.seq_id,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset);
+                crate::server::batch::speculative_slice::step_slice_session(
+                    adapter,
+                    &mut job,
+                    &self.tokenizer,
+                );
+                true
+            }
             LoadedModel::Glm4MoeLite(glm) => {
                 let adapter =
                     crate::models::glm4_moe_lite_mtp_target::Glm4MoeLiteMtpTargetAdapter::new(
@@ -706,6 +842,21 @@ impl BatchScheduler {
                         Some(job.seq.seq_id),
                     )
                     .with_prefill_start_offset(job.prefill_start_offset);
+                crate::server::batch::speculative_slice::step_slice_session(
+                    adapter,
+                    &mut job,
+                    &self.tokenizer,
+                );
+                true
+            }
+            LoadedModel::Mellum(mellum) => {
+                let adapter =
+                    crate::models::mellum_mtp_target::MellumMtpTargetAdapter::for_sequence(
+                        mellum,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk);
                 crate::server::batch::speculative_slice::step_slice_session(
                     adapter,
                     &mut job,
@@ -804,6 +955,8 @@ impl BatchScheduler {
                 LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => Some(qwen),
                 LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => Some(vlm),
                 LoadedModel::Qwen4ExpVLM(vlm) => Some(vlm),
+                LoadedModel::NemotronH(nemotron) => Some(nemotron),
+                LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(vlm),
                 LoadedModel::Inkling(inkling) => Some(inkling),
                 LoadedModel::InklingVLM(vlm) => Some(&vlm.text),
                 // GLM-4.7-Flash (#1326): the slice path admits this family,
@@ -812,6 +965,7 @@ impl BatchScheduler {
                 // reload the split-out drafter from disk on every park and
                 // every finished request.
                 LoadedModel::Glm4MoeLite(glm) => Some(glm),
+                LoadedModel::Mellum(mellum) => Some(mellum),
                 _ => None,
             };
             match target_lm {
@@ -859,6 +1013,8 @@ impl BatchScheduler {
                 LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => Some(qwen),
                 LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => Some(vlm),
                 LoadedModel::Qwen4ExpVLM(vlm) => Some(vlm),
+                LoadedModel::NemotronH(nemotron) => Some(nemotron),
+                LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(vlm),
                 LoadedModel::Inkling(inkling) => Some(inkling),
                 LoadedModel::InklingVLM(vlm) => Some(&vlm.text),
                 // GLM-4.7-Flash (#1326): the slice path admits this family,
@@ -867,6 +1023,7 @@ impl BatchScheduler {
                 // reload the split-out drafter from disk on every park and
                 // every finished request.
                 LoadedModel::Glm4MoeLite(glm) => Some(glm),
+                LoadedModel::Mellum(mellum) => Some(mellum),
                 _ => None,
             };
             match target_lm {

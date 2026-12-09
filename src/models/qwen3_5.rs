@@ -35,6 +35,7 @@ use crate::models::gated_delta::{
 };
 use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::qwen_mrope_state::MRopeState;
+use crate::models::qwen3_5_mhc::MhcPair;
 use crate::models::qwen3_next::{
     MLP, Quantization, Qwen3NextAttention, Qwen3NextCache, Qwen3NextConfig, SparseMoeBlock,
 };
@@ -183,6 +184,13 @@ pub struct Qwen35Config {
 
     #[serde(default = "default_full_attention_interval")]
     pub full_attention_interval: usize,
+    /// Per-layer `full_attention` / `linear_attention` kinds. When present it
+    /// decides [`Qwen35Config::is_linear_layer`]; every published Qwen 3.5
+    /// checkpoint spells a list that agrees with `full_attention_interval`,
+    /// and a list that disagrees with a declared interval is refused
+    /// ([`validate_layer_types_declaration`]).
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f32,
     #[serde(default)]
@@ -264,6 +272,27 @@ pub enum Qwen35UnsupportedConfig {
          to opt out of."
     )]
     LanguageModelOnlyWrongType(String),
+
+    /// `text_config.layer_types` is malformed: a value other than
+    /// `full_attention` / `linear_attention`, a non-list, or a length other
+    /// than `num_hidden_layers`.
+    #[error(
+        "Qwen3.5-family config declares text_config.layer_types {0}; every entry must be \
+         \"full_attention\" or \"linear_attention\", one per hidden layer"
+    )]
+    LayerTypes(String),
+
+    /// `text_config.layer_types` and `full_attention_interval` are both
+    /// declared and name different full-attention layers.
+    #[error(
+        "Qwen3.5-family config declares full_attention_interval={interval} and layer_types={layer_types}, \
+         which name different full-attention layers; mlxcel refuses to guess which one the \
+         checkpoint was trained with"
+    )]
+    LayerTypesDisagree {
+        interval: usize,
+        layer_types: String,
+    },
 }
 
 /// Cap an untrusted config value's textual representation before it is
@@ -273,7 +302,10 @@ pub enum Qwen35UnsupportedConfig {
 /// oversized value turns a single failed load into an oversized error: a
 /// 1,002,990-byte `output_gate_type` string reproduced as 1,000,568 bytes of
 /// process output before this existed.
-fn truncate_for_error(text: &str, max_chars: usize) -> String {
+///
+/// Used by: the Qwen 3.5 config checks here and the SenseNova-Loop config
+/// errors in `models::sensenova_loop`.
+pub(crate) fn truncate_for_error(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
@@ -286,7 +318,7 @@ fn truncate_for_error(text: &str, max_chars: usize) -> String {
 /// [`Qwen35UnsupportedConfig`] error message. Long enough to show the
 /// offending value; short enough that a hostile or malformed config cannot
 /// inflate load-time error output.
-const MAX_ERROR_VALUE_CHARS: usize = 64;
+pub(crate) const MAX_ERROR_VALUE_CHARS: usize = 64;
 
 /// Reject VLM wrapper-config values that the Qwen3.5 VLM loader cannot honour.
 ///
@@ -313,6 +345,65 @@ pub fn validate_qwen35_wrapper_config(
                     truncate_for_error(&value.to_string(), MAX_ERROR_VALUE_CHARS),
                 ));
             }
+        }
+    }
+    if let Some(text) = full_config.get("text_config") {
+        validate_layer_types_declaration(text)?;
+    }
+    Ok(())
+}
+
+/// Refuse a malformed `layer_types` list, or one that disagrees with a
+/// `full_attention_interval` the same config declares.
+///
+/// Reads the raw JSON because the parsed [`Qwen35Config`] fills an absent
+/// interval with its default and so cannot tell "declared" from "defaulted".
+///
+/// Used by: [`validate_qwen35_wrapper_config`] (the Qwen 3.5 and SenseNova
+/// VLM loaders) and the text loader in `Qwen35Model::load_impl`.
+pub fn validate_layer_types_declaration(
+    text_config: &serde_json::Value,
+) -> Result<(), Qwen35UnsupportedConfig> {
+    let Some(layer_types) = text_config.get("layer_types") else {
+        return Ok(());
+    };
+    let shown = || truncate_for_error(&layer_types.to_string(), MAX_ERROR_VALUE_CHARS);
+    let Some(types) = layer_types.as_array() else {
+        return Err(Qwen35UnsupportedConfig::LayerTypes(shown()));
+    };
+    let mut is_full = Vec::with_capacity(types.len());
+    for kind in types {
+        match kind.as_str() {
+            Some("full_attention") => is_full.push(true),
+            Some("linear_attention") => is_full.push(false),
+            _ => return Err(Qwen35UnsupportedConfig::LayerTypes(shown())),
+        }
+    }
+    if let Some(layers) = text_config
+        .get("num_hidden_layers")
+        .and_then(serde_json::Value::as_u64)
+        && layers as usize != types.len()
+    {
+        return Err(Qwen35UnsupportedConfig::LayerTypes(format!(
+            "with {} entries for num_hidden_layers={layers}",
+            types.len()
+        )));
+    }
+    if let Some(interval) = text_config
+        .get("full_attention_interval")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|interval| *interval > 0)
+    {
+        let interval = interval as usize;
+        let agrees = is_full
+            .iter()
+            .enumerate()
+            .all(|(i, full)| *full == (i + 1).is_multiple_of(interval));
+        if !agrees {
+            return Err(Qwen35UnsupportedConfig::LayerTypesDisagree {
+                interval,
+                layer_types: shown(),
+            });
         }
     }
     Ok(())
@@ -676,11 +767,35 @@ impl Qwen35Config {
         if self.mrope_interleaved_checked()? == Some(false) {
             return Err(Qwen35UnsupportedConfig::MropeInterleavedDisabled);
         }
+        if let Some(types) = &self.layer_types {
+            let known = types
+                .iter()
+                .all(|kind| kind == "full_attention" || kind == "linear_attention");
+            if !known || types.len() != self.num_hidden_layers {
+                return Err(Qwen35UnsupportedConfig::LayerTypes(truncate_for_error(
+                    &format!("{types:?}"),
+                    MAX_ERROR_VALUE_CHARS,
+                )));
+            }
+        }
         Ok(())
     }
 
+    /// Whether physical layer `layer_idx` is gated-delta (linear) attention:
+    /// `layer_types` when the config lists it, `full_attention_interval`
+    /// otherwise.
+    ///
+    /// Used by: every Qwen 3.5 layer builder (`Qwen35DecoderLayer`, the stage
+    /// model, the tensor-parallel runtime) and the load-time log.
     pub fn is_linear_layer(&self, layer_idx: usize) -> bool {
-        !(layer_idx + 1).is_multiple_of(self.full_attention_interval)
+        match self
+            .layer_types
+            .as_ref()
+            .and_then(|types| types.get(layer_idx))
+        {
+            Some(kind) => kind == "linear_attention",
+            None => !(layer_idx + 1).is_multiple_of(self.full_attention_interval),
+        }
     }
 
     pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
@@ -1384,6 +1499,10 @@ pub(crate) struct Qwen35DecoderLayer {
     pub(crate) mlp: Qwen35MLPVariant,
     pub(crate) input_layernorm: RMSNorm,
     pub(crate) post_attention_layernorm: RMSNorm,
+    /// The SenseNova-Loop residual routers of a layer inside the `mhc`
+    /// range; `None` on every other Qwen 3.5 checkpoint, which keeps the
+    /// plain residual block.
+    pub(crate) mhc: Option<MhcPair>,
 }
 
 /// The full-attention geometry of `layers`, for the prefill mask choice
@@ -1403,29 +1522,56 @@ impl Qwen35DecoderLayer {
         cache: &mut C,
         position_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let normed = self.input_layernorm.forward(x);
-
-        let r = match &self.attention {
+        self.residual_block(x, |normed| match &self.attention {
             Qwen35AttentionVariant::Linear(attn) => cache
-                .with_gated_delta_mut(|c| attn.forward(&normed, mask, Some(c)))
-                .unwrap_or_else(|| attn.forward(&normed, mask, None)),
+                .with_gated_delta_mut(|c| attn.forward(normed, mask, Some(c)))
+                .unwrap_or_else(|| attn.forward(normed, mask, None)),
             Qwen35AttentionVariant::FullAttention(attn) => {
                 if let Some(c) = cache.as_attention_mut() {
-                    attn.forward_with_position_ids(&normed, c, mask, position_ids)
+                    attn.forward_with_position_ids(normed, c, mask, position_ids)
                 } else {
                     let mut temp_cache = KVCache::new();
-                    attn.forward_with_position_ids(&normed, &mut temp_cache, mask, position_ids)
+                    attn.forward_with_position_ids(normed, &mut temp_cache, mask, position_ids)
                 }
             }
-        };
+        })
+    }
 
+    /// The decoder block around one attention call: `attend` takes the
+    /// `input_layernorm` output and returns the attention output.
+    ///
+    /// The plain block is `h = x + attend(norm(x)); h + mlp(norm(h))`, the
+    /// exact op sequence every Qwen 3.5 checkpoint ran before the SenseNova
+    /// port. A layer with [`MhcPair`] routers runs the routed block instead
+    /// ([`MhcPair::forward_block`]).
+    ///
+    /// Used by: [`Self::forward`] and `Qwen35Model`'s batched decode, so the
+    /// router covers both.
+    fn residual_block(
+        &self,
+        x: &MlxArray,
+        attend: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(mhc) = &self.mhc {
+            return mhc.forward_block(
+                x,
+                |branch| self.input_layernorm.forward(branch),
+                attend,
+                |branch| self.mlp_forward(&self.post_attention_layernorm.forward(branch)),
+            );
+        }
+        let normed = self.input_layernorm.forward(x);
+        let r = attend(&normed);
         let h = mlxcel_core::add(x, &r);
-
-        let mlp_out = match &self.mlp {
-            Qwen35MLPVariant::Dense(mlp) => mlp.forward(&self.post_attention_layernorm.forward(&h)),
-            Qwen35MLPVariant::MoE(moe) => moe.forward(&self.post_attention_layernorm.forward(&h)),
-        };
+        let mlp_out = self.mlp_forward(&self.post_attention_layernorm.forward(&h));
         mlxcel_core::add(&h, &mlp_out)
+    }
+
+    fn mlp_forward(&self, normed: &MlxArray) -> UniquePtr<MlxArray> {
+        match &self.mlp {
+            Qwen35MLPVariant::Dense(mlp) => mlp.forward(normed),
+            Qwen35MLPVariant::MoE(moe) => moe.forward(normed),
+        }
     }
 
     /// Speculative-capture variant of [`Self::forward`]. When this layer is
@@ -1569,6 +1715,7 @@ impl Qwen35DecoderLayer {
             mlp,
             input_layernorm: RMSNorm::new(input_norm_weight, config.rms_norm_eps),
             post_attention_layernorm: RMSNorm::new(post_norm_weight, config.rms_norm_eps),
+            mhc: None,
         })
     }
 }
@@ -1632,6 +1779,17 @@ pub struct Qwen35Model {
     pub(crate) norm: RMSNorm,
     pub(crate) lm_head: Option<UnifiedLinear>,
     pub(crate) config: Qwen35Config,
+    /// Physical layer index of every visit, in execution order. The identity
+    /// `0..num_hidden_layers` for every Qwen 3.5 checkpoint; the looped plan
+    /// for SenseNova-Loop ([`Self::install_loop`]). Every per-sequence cache
+    /// vector, KV-mode table and state-kind list is indexed by visit.
+    execution_plan: Vec<usize>,
+    /// The first full-attention visit, whose KV offset sizes the prefill
+    /// mask; `None` when the model has no full-attention layer.
+    fa_visit: Option<usize>,
+    /// Whether the model runs anything but the identity plan of plain
+    /// layers; set once by [`Self::install_loop`].
+    looped: bool,
     /// Mixed layer state of the id-less single-sequence run (a bare
     /// `forward`, the CLI speculative targets and benchmarks). A scheduler
     /// sequence's state is the layer state its pool entry holds (issue
@@ -1695,13 +1853,8 @@ impl Qwen35Model {
         // Create masks. A single-row prefill leaves causality to MLX's causal
         // mode (`prefill_causal_mask`, #3051), which the full-attention layer
         // takes for a mask-less multi-token forward.
-        let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
-            let offset = if fa_idx < caches.len() {
-                caches[fa_idx].layer_offset()
-            } else {
-                0
-            };
+            let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
             full_attention_geometry(&self.layers).and_then(|attention| {
                 let dtype = mlxcel_core::array_dtype(&h);
                 prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
@@ -1717,7 +1870,7 @@ impl Qwen35Model {
         // The only case needing a non-None SSM mask is resuming prefill after
         // partial generation, which is rare and can be added later.
 
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer, cache) in self.visit_layers().zip(caches.iter_mut()) {
             let mask = if layer.is_linear {
                 None
             } else {
@@ -1751,14 +1904,14 @@ impl Qwen35Model {
     /// One row's layer state must hold a layer per decoder layer, of the
     /// kind the layer is, before anything is forwarded over it.
     fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
-        if row.len() != self.layers.len() {
+        if row.len() != self.execution_plan.len() {
             return Err(format!(
                 "Qwen 3.5 forward: row {row_idx} holds {} layers of state, the model has {}",
                 row.len(),
-                self.layers.len()
+                self.execution_plan.len()
             ));
         }
-        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+        for (layer_idx, (state, layer)) in row.iter().zip(self.visit_layers()).enumerate() {
             if !state.matches_kind(&self.layer_kind(layer.is_linear)) {
                 return Err(format!(
                     "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, layer {layer_idx}: \
@@ -1771,7 +1924,7 @@ impl Qwen35Model {
     }
 
     fn batch_states_uniform(&self, rows: &[&mut [LayerState]]) -> bool {
-        self.layers.iter().enumerate().all(|(layer_idx, layer)| {
+        self.visit_layers().enumerate().all(|(layer_idx, layer)| {
             if layer.is_linear {
                 let recurrent: Vec<_> = rows
                     .iter()
@@ -1887,9 +2040,8 @@ impl Qwen35Model {
         let has_mrope = position_ids.iter().any(Option::is_some);
 
         let mut h = self.embed_tokens.forward(input_ids);
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let normed = layer.input_layernorm.forward(&h);
-            let attention = match &layer.attention {
+        for (layer_idx, layer) in self.visit_layers().enumerate() {
+            h = layer.residual_block(&h, |normed| match &layer.attention {
                 Qwen35AttentionVariant::Linear(attn) => {
                     let states: Vec<_> = rows
                         .iter()
@@ -1902,7 +2054,7 @@ impl Qwen35Model {
                     let mut stacked =
                         super::recurrent_batch::stack_gated_delta_from_recurrent(&states)
                             .expect("preflighted Qwen3.5 gated-delta states");
-                    let output = attn.forward(&normed, None, Some(&mut stacked));
+                    let output = attn.forward(normed, None, Some(&mut stacked));
                     let mut rec_rows: Vec<_> = rows
                         .iter_mut()
                         .map(|row| {
@@ -1926,7 +2078,7 @@ impl Qwen35Model {
                                 .expect("preflighted attention layer state")
                         })
                         .collect();
-                    attn.forward_batched_decode(&normed, &mut caches, "Qwen3.5", layer_idx)
+                    attn.forward_batched_decode(normed, &mut caches, "Qwen3.5", layer_idx)
                 }
                 Qwen35AttentionVariant::FullAttention(attn) => {
                     let outputs: Vec<_> = rows
@@ -1934,7 +2086,7 @@ impl Qwen35Model {
                         .enumerate()
                         .map(|(row, caches)| {
                             let input = mlxcel_core::slice(
-                                &normed,
+                                normed,
                                 &[row as i32, 0, 0],
                                 &[row as i32 + 1, 1, i32::MAX],
                             );
@@ -1954,14 +2106,7 @@ impl Qwen35Model {
                         0,
                     )
                 }
-            };
-            h = mlxcel_core::add(&h, &attention);
-            let normed = layer.post_attention_layernorm.forward(&h);
-            let mlp = match &layer.mlp {
-                Qwen35MLPVariant::Dense(mlp) => mlp.forward(&normed),
-                Qwen35MLPVariant::MoE(moe) => moe.forward(&normed),
-            };
-            h = mlxcel_core::add(&h, &mlp);
+            });
         }
         let h = self.norm.forward(&h);
         match &self.lm_head {
@@ -1971,8 +2116,7 @@ impl Qwen35Model {
     }
 
     fn make_internal_caches(&self) -> Vec<Qwen3NextCache> {
-        self.layers
-            .iter()
+        self.visit_layers()
             .enumerate()
             .map(|(layer_idx, l)| {
                 if l.is_linear {
@@ -2360,8 +2504,7 @@ impl Qwen35Model {
     }
 
     fn make_layer_states(&self) -> Vec<LayerState> {
-        self.layers
-            .iter()
+        self.visit_layers()
             .enumerate()
             .map(|(layer_idx, layer)| {
                 if layer.is_linear {
@@ -2401,7 +2544,7 @@ impl Qwen35Model {
         let Some(modes) = self.kv_cache_layer_modes.clone_modes() else {
             return true;
         };
-        self.layers.iter().enumerate().all(|(layer_idx, layer)| {
+        self.visit_layers().enumerate().all(|(layer_idx, layer)| {
             layer.is_linear
                 || modes.get(layer_idx).copied().unwrap_or(KVCacheMode::Fp16) == KVCacheMode::Fp16
         })
@@ -2596,6 +2739,11 @@ impl Qwen35Model {
             v.clone()
         };
 
+        // `layer_types` must agree with `full_attention_interval` when both
+        // are declared (#3217); the parsed struct cannot tell a declared
+        // interval from its serde default.
+        validate_layer_types_declaration(&text_config_val).map_err(|e| e.to_string())?;
+
         // Merge quantization from top level if text_config doesn't have it
         if text_config_val.get("quantization").is_none() && v.get("quantization").is_some() {
             text_config_val
@@ -2765,6 +2913,8 @@ impl Qwen35Model {
         };
 
         let config_clone = config.clone();
+        let execution_plan: Vec<usize> = (0..layers.len()).collect();
+        let fa_visit = layers.iter().position(|layer| !layer.is_linear);
         let fallback: Vec<LayerState> = (0..config.num_hidden_layers)
             .map(|i| {
                 if config.is_linear_layer(i) {
@@ -2785,6 +2935,9 @@ impl Qwen35Model {
             norm: RMSNorm::new(norm_weight, config.rms_norm_eps),
             lm_head,
             config: config_clone,
+            execution_plan,
+            fa_visit,
+            looped: false,
             fallback: RefCell::new(fallback),
             mrope_state: MRopeState::new(),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
@@ -2895,9 +3048,11 @@ impl Qwen35Model {
         self.forward_with_sequence_caches(input_ids, input_embeddings, None)
     }
 
-    /// Number of layers
+    /// Number of layer visits: the physical layer count for every Qwen 3.5
+    /// checkpoint, the execution-plan length (56) for SenseNova-Loop. It is
+    /// the length of every per-sequence cache vector.
     pub fn num_layers(&self) -> usize {
-        self.layers.len()
+        self.execution_plan.len()
     }
 
     /// Set MRoPE on all full-attention layers.
@@ -2984,6 +3139,7 @@ impl Qwen35Model {
         capture_layer_ids: &[usize],
         row_valid_ends: Option<&[i32]>,
     ) -> VerifyOutput {
+        self.refuse_looped_execution("forward_speculative");
         let h0 = self.embed_tokens.forward(input_ids);
 
         let shape = mlxcel_core::array_shape(&h0);
@@ -2991,13 +3147,8 @@ impl Qwen35Model {
 
         // Build the full-attention causal mask using the first full-attention
         // layer's cache offset, matching `forward_internal`.
-        let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
-            let offset = if fa_idx < caches.len() {
-                caches[fa_idx].layer_offset()
-            } else {
-                0
-            };
+            let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
             Some(create_causal_mask(seq_len, offset))
         } else {
             None
@@ -3107,18 +3258,14 @@ impl Qwen35Model {
         caches: &mut [Qwen3NextCache],
         capture_layer_ids: &[usize],
     ) -> VerifyOutput {
+        self.refuse_looped_execution("forward_prefill_with_capture_layers");
         let mut h = self.embed_tokens.forward(input_ids);
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
 
-        let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
-            let offset = if fa_idx < caches.len() {
-                caches[fa_idx].offset()
-            } else {
-                0
-            };
+            let offset = self.fa_offset(caches, Qwen3NextCache::offset);
             full_attention_geometry(&self.layers).and_then(|attention| {
                 let dtype = mlxcel_core::array_dtype(&h);
                 prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
@@ -3231,6 +3378,7 @@ impl Qwen35Model {
         row_valid_ends_pre: Option<&[i32]>,
         block_size: i32,
     ) -> i32 {
+        self.refuse_looped_execution("rollback_speculative_cache");
         if accepted.is_empty() {
             return 0;
         }
@@ -3538,18 +3686,14 @@ impl Qwen35Model {
         input_ids: &MlxArray,
         caches: &mut [C],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        self.refuse_looped_execution("forward_prefill_with_last_hidden");
         let mut h = self.embed_tokens.forward(input_ids);
 
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
 
-        let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
-            let offset = if fa_idx < caches.len() {
-                caches[fa_idx].layer_offset()
-            } else {
-                0
-            };
+            let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
             full_attention_geometry(&self.layers).and_then(|attention| {
                 let dtype = mlxcel_core::array_dtype(&h);
                 prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
@@ -3717,13 +3861,8 @@ impl Qwen35Model {
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
-        let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
-            let offset = if fa_idx < caches.len() {
-                caches[fa_idx].offset()
-            } else {
-                0
-            };
+            let offset = self.fa_offset(caches, Qwen3NextCache::offset);
             full_attention_geometry(&self.layers).and_then(|attention| {
                 let dtype = mlxcel_core::array_dtype(&h);
                 prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
@@ -3731,7 +3870,7 @@ impl Qwen35Model {
         } else {
             None
         };
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer, cache) in self.visit_layers().zip(caches.iter_mut()) {
             let mask = if layer.is_linear {
                 None
             } else {
@@ -4722,16 +4861,15 @@ impl LanguageModel for Qwen35Model {
     }
 
     fn num_layers(&self) -> usize {
-        self.layers.len()
+        self.execution_plan.len()
     }
 
     /// Full attention on the attention layers, GatedDeltaNet recurrent state
-    /// on the linear ones (issue #3254). The default
+    /// on the linear ones (issue #3254), one entry per visit. The default
     /// `sequence_state_layout()` reads this and answers scheduler-owned.
     fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
         Some(
-            self.layers
-                .iter()
+            self.visit_layers()
                 .map(|layer| self.layer_kind(layer.is_linear))
                 .collect(),
         )
@@ -4784,7 +4922,7 @@ impl LanguageModel for Qwen35Model {
     /// same table the pool allocates from.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
-            .storage_modes(|layer_idx| match self.layers.get(layer_idx) {
+            .storage_modes(|layer_idx| match self.visit_layer(layer_idx) {
                 Some(layer) => self.layer_kind(layer.is_linear),
                 None => LayerStateKind::None,
             })
@@ -5535,3 +5673,6 @@ mod qwen3_5_rope_attribution_tests;
 #[cfg(test)]
 #[path = "qwen3_5_prefill_memory_tests.rs"]
 mod qwen3_5_prefill_memory_tests;
+
+#[path = "qwen3_5_visits.rs"]
+mod qwen3_5_visits;

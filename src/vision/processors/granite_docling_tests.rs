@@ -16,7 +16,7 @@ use super::*;
 
 #[test]
 fn granite_docling_reference_grids() {
-    // get_tile_grid in mlx-vlm bea7610f: (width, height, rows, cols).
+    // get_tile_grid in mlx-vlm bea7610f, rechecked at 4a59281a: (width, height, rows, cols).
     let p = GraniteDoclingProcessor::default();
     for (width, height, rows, cols) in [
         (612, 792, 4, 3),
@@ -25,6 +25,8 @@ fn granite_docling_reference_grids() {
         (512, 512, 1, 1),
         (300, 4000, 13, 1),
         (4000, 4000, 5, 5),
+        (5120, 2048, 2, 5),
+        (2048, 1000, 2, 4),
     ] {
         assert_eq!(p.tile_grid(width, height), PageGrid { rows, cols });
     }
@@ -40,6 +42,54 @@ fn granite_docling_checkpoint_dense_rule_and_seq_len() {
     assert_eq!(p.tile_grid(5120, 2048), PageGrid { rows: 4, cols: 10 });
     assert_eq!(p.image_seq_len, 256);
     assert!(GraniteDoclingProcessor::from_model_dir(dir.path(), 512, 64).is_err());
+}
+
+#[test]
+fn granite_docling_published_dense_rule_matches_upstream() {
+    // GraniteDoclingImageProcessor(**processor_config["image_processor"]).get_tile_grid
+    // in mlx-vlm 4a59281a, for each published processor_config.json:
+    // (width, height, rows, cols).
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/granite_docling");
+    for (config, seq_len, expected) in [
+        (
+            "ref",
+            256,
+            [
+                (612, 792, 4, 3),
+                (1700, 2200, 4, 3),
+                (2200, 1700, 3, 4),
+                (512, 512, 1, 1),
+                (300, 4000, 13, 1),
+                (4000, 4000, 7, 7),
+                (5120, 2048, 4, 10),
+                (2048, 1000, 2, 4),
+            ],
+        ),
+        (
+            "ref-500m",
+            64,
+            [
+                (612, 792, 4, 3),
+                (1700, 2200, 4, 3),
+                (2200, 1700, 3, 4),
+                (512, 512, 1, 1),
+                (300, 4000, 13, 1),
+                (4000, 4000, 5, 5),
+                (5120, 2048, 4, 10),
+                (2048, 1000, 2, 4),
+            ],
+        ),
+    ] {
+        let p =
+            GraniteDoclingProcessor::from_model_dir(&fixtures.join(config), 512, seq_len).unwrap();
+        for (width, height, rows, cols) in expected {
+            assert_eq!(
+                p.tile_grid(width, height),
+                PageGrid { rows, cols },
+                "{config} {width}x{height}"
+            );
+        }
+    }
 }
 
 #[test]

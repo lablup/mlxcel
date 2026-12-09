@@ -130,6 +130,7 @@ fn make_test_qwen35_args() -> Qwen35Config {
         norm_topk_prob: true,
         output_gate_type: None,
         eos_token_id: None,
+        layer_types: None,
     }
 }
 

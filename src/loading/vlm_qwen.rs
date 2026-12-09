@@ -947,6 +947,13 @@ pub(crate) fn load_qwen3_5_moe_vlm(model_path: &Path) -> Result<LoadedModel> {
     load_qwen3_5_vlm_with_variant(model_path, Qwen35VlmVariant::Moe)
 }
 
+/// Load SenseNova-Loop (`sensenova_loop`, #3217): the Qwen3.5 VLM steps, plus
+/// the validated execution plan and the mHC routers installed on the text
+/// model, wrapped as [`LoadedModel::SenseNovaLoopVLM`].
+pub(crate) fn load_sensenova_loop_vlm(model_path: &Path) -> Result<LoadedModel> {
+    load_qwen3_5_vlm_with_variant(model_path, Qwen35VlmVariant::SenseNovaLoop)
+}
+
 /// Split a Qwen3.5 VLM checkpoint into the text model's weights and the vision
 /// tower's, each under its own key names, and repack a ModelOpt NVFP4 export's
 /// text weights.
@@ -1003,6 +1010,15 @@ fn load_qwen3_5_vlm_with_variant(
 
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
     models::qwen3_5::validate_qwen35_wrapper_config(&full_config)?;
+    // SenseNova-Loop: refuse an invalid loop or router declaration before any
+    // weight is read.
+    let loop_plan = match variant {
+        Qwen35VlmVariant::SenseNovaLoop => Some(
+            models::sensenova_loop::parse_loop_plan(&full_config)
+                .map_err(|error| anyhow::anyhow!("{error}"))?,
+        ),
+        Qwen35VlmVariant::Dense | Qwen35VlmVariant::Moe => None,
+    };
 
     let mut vision_config: Qwen3VLVisionConfig =
         parse_required_vlm_subconfig(&full_config, "vision_config", "Qwen3.5 vision config")?;
@@ -1021,8 +1037,12 @@ fn load_qwen3_5_vlm_with_variant(
     let raw_weights = load_vlm_weights_common(model_path, None)?;
     let raw_weights = models::requantize_fp8_weights(raw_weights, fp8)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let (text_weights, mut vision_weights) =
+    let (mut text_weights, mut vision_weights) =
         split_qwen3_5_vlm_weights(raw_weights, &full_config, model_path)?;
+    if loop_plan.is_some() {
+        models::sensenova_loop::prepare_text_weights(&mut text_weights)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
 
     let mut text_config_val = full_config
         .get("text_config")
@@ -1083,6 +1103,21 @@ fn load_qwen3_5_vlm_with_variant(
         hadamard.as_ref(),
     )
     .map_err(|e| anyhow::anyhow!("Failed to load Qwen3.5 text model: {}", e))?;
+    if let Some(plan) = &loop_plan {
+        text_model
+            .install_loop(plan, &text_weights)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        tracing::info!(
+            "[SenseNova Loop] {} visits over {} layers ({} full-attention KV slots), mHC {}",
+            plan.plan.len(),
+            text_config.num_hidden_layers,
+            plan.full_attention_visits(),
+            plan.mhc.map_or("off".to_string(), |mhc| format!(
+                "layers {}..{} x{} streams",
+                mhc.start, mhc.end, mhc.streams
+            )),
+        );
+    }
 
     let mrope_section = text_config
         .rope_parameters
