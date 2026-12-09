@@ -82,6 +82,8 @@ mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 pub struct Quantization {
     pub group_size: i32,
     pub bits: i32,
+    #[serde(flatten)]
+    overrides: std::collections::HashMap<String, serde_json::Value>,
 }
 
 fn default_rope_theta() -> f32 {
@@ -108,6 +110,40 @@ impl ModelArgs {
     pub fn bits(&self) -> i32 {
         self.quantization.as_ref().map(|q| q.bits).unwrap_or(4)
     }
+
+    /// mlx-lm's quantization predicate can override individual modules. Look
+    /// up the full exported path; scalar metadata and boolean selection flags
+    /// don't change the group size or bit width. The loaders continue to
+    /// identify affine/block-float planes from the checkpoint tensors.
+    pub(super) fn quant_for(&self, module: &str) -> Result<(i32, i32), String> {
+        let defaults = (self.group_size(), self.bits());
+        let Some(entry) = self
+            .quantization
+            .as_ref()
+            .and_then(|q| q.overrides.get(module))
+        else {
+            return Ok(defaults);
+        };
+        if entry.is_boolean() {
+            return Ok(defaults);
+        }
+        let params: super::config::QuantizationArgs = serde_json::from_value(entry.clone())
+            .map_err(|e| format!("{module}: invalid quantization override: {e}"))?;
+        let group = params.group_size.unwrap_or(defaults.0);
+        let bits = params.bits.unwrap_or(defaults.1);
+        mlxcel_core::layers::validate_quantization_params(group, bits)
+            .map_err(|e| format!("{module}: {e}"))?;
+        Ok((group, bits))
+    }
+
+    pub(super) fn load_linear(
+        &self,
+        weights: &WeightMap,
+        module: &str,
+    ) -> Result<UnifiedLinear, String> {
+        let (group, bits) = self.quant_for(module)?;
+        UnifiedLinear::from_weights(weights, module, group, bits)
+    }
 }
 
 // Attention.
@@ -130,17 +166,10 @@ impl Attention {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let group_size = args.group_size();
-        let bits = args.bits();
-
-        let q_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.q_proj", prefix), group_size, bits)?;
-        let k_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.k_proj", prefix), group_size, bits)?;
-        let v_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.v_proj", prefix), group_size, bits)?;
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let q_proj = args.load_linear(weights, &format!("{prefix}.q_proj"))?;
+        let k_proj = args.load_linear(weights, &format!("{prefix}.k_proj"))?;
+        let v_proj = args.load_linear(weights, &format!("{prefix}.v_proj"))?;
+        let o_proj = args.load_linear(weights, &format!("{prefix}.o_proj"))?;
 
         let head_dim = args.head_dim() as i32;
 
@@ -242,23 +271,9 @@ impl MLP {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let group_size = args.group_size();
-        let bits = args.bits();
-
-        let gate_proj = UnifiedLinear::from_weights(
-            weights,
-            &format!("{}.gate_proj", prefix),
-            group_size,
-            bits,
-        )?;
-        let up_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.up_proj", prefix), group_size, bits)?;
-        let down_proj = UnifiedLinear::from_weights(
-            weights,
-            &format!("{}.down_proj", prefix),
-            group_size,
-            bits,
-        )?;
+        let gate_proj = args.load_linear(weights, &format!("{prefix}.gate_proj"))?;
+        let up_proj = args.load_linear(weights, &format!("{prefix}.up_proj"))?;
+        let down_proj = args.load_linear(weights, &format!("{prefix}.down_proj"))?;
 
         Ok(Self {
             gate_proj,
@@ -500,8 +515,7 @@ impl GraniteModel {
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
-        let group_size = args.group_size();
-        let bits = args.bits();
+        let (group_size, bits) = args.quant_for("model.embed_tokens")?;
 
         let embed_tokens =
             UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
@@ -515,9 +529,7 @@ impl GraniteModel {
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
         let lm_head = if !args.tie_word_embeddings {
-            Some(UnifiedLinear::from_weights(
-                weights, "lm_head", group_size, bits,
-            )?)
+            Some(args.load_linear(weights, "lm_head")?)
         } else {
             None
         };
