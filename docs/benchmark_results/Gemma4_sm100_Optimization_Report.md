@@ -1460,6 +1460,17 @@ The serving profile (512x128 c=8) has copy kernels down from 146.6 to 92.2 ms ov
 - 512x128 c=8: 815.9 and 811.1 tok/s against 800.8 and 805.5 (TPOT 8.70 and 8.72 against 8.82 and 8.76 ms; TTFT 143.2 and 147.8 against 152.6 and 151.5 ms).
 - 512x2 c=8: 30.52 and 29.90 req/s against 28.54 and 30.15.
 
+## Step 79: large prefill cohorts after Steps 77 and 78, and the activation quantization (negative results)
+
+Step 74 found SGLang's prefill limits (64 rows, 16384 tokens, `MLXCEL_GEMMA4_COHORT_PREFILL=1`) slower than the default 4 rows. After the norm and copy cuts of Steps 77 and 78, the same comparison, five interleaved rounds on the Step 78 binary:
+
+- 512x128 c=8: default 813.9, 809.4, 818.0, 806.4 and 809.3 tok/s (mean 811.4, TPOT 8.69 to 8.79 ms, TTFT 142 to 148 ms); large cohorts 803.2, 839.4, 781.8, 810.3 and 791.5 (mean 805.2, TPOT 8.13 to 8.36 ms, TTFT 183 to 251 ms).
+- 512x2 c=8: default 30.73, 30.58, 29.16, 28.87 and 29.33 req/s (mean 29.73); large cohorts 36.98, 29.06, 29.28, 28.60 and 36.51 (mean 32.09).
+
+Large cohorts now win decode (TPOT about 0.4 ms lower, because fewer prefill passes interrupt the decode batch) and lose TTFT. On 512x2 they are bimodal: two runs near 37 req/s and three near 29, which looks like whether the first wave of requests forms one cohort or several, and is worth tracing. Rounds 3 to 5 overlapped a build and, in round 5, a logit trace on the same GPU, so their absolute values carry that noise. The default stays at 4 rows.
+
+The static NVFP4 activation quantization of the W4A4 MLP (`mlxcel_nvfp4_quant_static`, GeGLU form) takes 52 to 54 us at 1001 rows (21504 wide, 86 MB read), about 1.7 TB/s, against 2.5 TB/s for MLX's `rms_norm` at a similar size. Two attempts left it unchanged: an exp-based tanh (so it is not bound by the tanh), and four groups per thread with every load issued first, which was bit-identical (all three logit traces) at a quarter of the grid (so it is not bound by loads in flight either). ncu could not profile it (the process exits under replay), so the limit is still unexplained; candidates are the one-byte scattered block-scale stores. Neither change is kept.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1549,4 +1560,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill sandwich norms, lane layout with lazy weights and exact grid (Step 77) | done: 525-row norms 18.7 to 13.4 us; 512x2 TTFT about 6 ms lower |
 | SDPA prefill output view and in-place padded q (Step 78) | done: copies 146.6 to 92.2 ms per profile; 512x128 813.5 against 803.2 tok/s |
 | Bucket-padded k and v with a zero-tail producer contract | open |
+| Large prefill cohorts after Steps 77/78 (Step 79) | mixed: TPOT 0.4 ms lower, TTFT higher; 512x2 bimodal (37 or 29 req/s); default kept |
+| Static NVFP4 activation quantization at prefill (Step 79) | open: 1.7 TB/s; exp tanh and four groups per thread both unchanged |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
