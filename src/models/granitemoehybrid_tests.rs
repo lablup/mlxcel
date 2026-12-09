@@ -801,3 +801,66 @@ fn granitemoehybrid_ssm_a_is_float32_and_finite_for_an_f16_a_log() {
     };
     assert_f16_a_log_prefill_matches_its_f32_copy(build, &[2], "granitemoehybrid");
 }
+
+/// The unquantized `block_sparse_moe.input_linear` split stores each half in
+/// its own packed buffer (lablup/mlxcel#3760). A plain slice would be a view
+/// whose expert stride is `2F * H`, which the CUDA grouped `gather_mm` arms
+/// repack on every prefill and batched-decode call.
+#[test]
+fn granite_hybrid_sanitize_stores_gate_and_up_batch_packed() {
+    use super::granitemoehybrid::sanitize_weights;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    const E: usize = 4;
+    const F: usize = 8;
+    const H: usize = 16;
+    let moe_cfg = GRANITE_4_350M_CONFIG
+        .replace("\"num_experts_per_tok\": 0,", "\"num_experts_per_tok\": 2,")
+        .replace(
+            "\"num_local_experts\": 0,",
+            &format!("\"num_local_experts\": {E},"),
+        );
+    let args: ModelArgs = serde_json::from_str(&moe_cfg).expect("parse moe config");
+    let p = "model.layers.0.block_sparse_moe";
+    let mut weights = WeightMap::new();
+    let host = values(E * 2 * F * H, -1.0, 0.001);
+    let shape = [E as i32, (2 * F) as i32, H as i32];
+    insert_tensor(
+        &mut weights,
+        &format!("{p}.input_linear.weight"),
+        host.clone(),
+        &shape,
+    );
+    // The control: the split itself is the view the grouped GEMM repacks.
+    let fused = mlxcel_core::from_slice_f32(&host, &shape);
+    let split_gate = mlxcel_core::utils::slice_axis(&fused, 1, 0, F as i32);
+    mlxcel_core::eval(&split_gate);
+    assert_eq!(
+        mlxcel_core::array_strides(&split_gate),
+        vec![(2 * F * H) as i64, H as i64, 1]
+    );
+
+    let weights = sanitize_weights(weights, &args);
+
+    let packed = vec![(F * H) as i64, H as i64, 1];
+    for (half, name) in ["gate_proj", "up_proj"].into_iter().enumerate() {
+        let want: Vec<f32> = (0..E)
+            .flat_map(|e| {
+                let start = e * 2 * F * H + half * F * H;
+                host[start..start + F * H].to_vec()
+            })
+            .collect();
+        let stored = weights
+            .get(&format!("{p}.switch_mlp.{name}.weight"))
+            .unwrap_or_else(|| panic!("{p}.switch_mlp.{name}.weight is stored"));
+        // Already materialized by the sanitizer; this eval only makes the
+        // check independent of that.
+        mlxcel_core::eval(stored);
+        assert_eq!(
+            mlxcel_core::array_strides(stored),
+            packed,
+            "{p}.switch_mlp.{name}.weight must be batch-packed"
+        );
+        assert_eq!(to_f32_vec(stored), want, "{name} values");
+    }
+    assert!(!weights.contains_key(&format!("{p}.input_linear.weight")));
+}

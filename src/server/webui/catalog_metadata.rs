@@ -45,8 +45,11 @@ use super::catalog_types::{
 mod provider_capabilities;
 use provider_capabilities::apply_provider_confirmed_capabilities;
 
-pub(super) fn catalog_entry(model: RouterCatalogModel) -> CatalogEntry {
-    let metadata = metadata_for(&model.path);
+/// Projects one catalog row. `backend` is the GPU backend whose registry
+/// column decides `runnable_on_backend`; production passes the runtime-resolved
+/// `gpu_backend_kind()` and tests pin one so assertions do not depend on the host.
+pub(super) fn catalog_entry(model: RouterCatalogModel, backend: GpuBackendKind) -> CatalogEntry {
+    let metadata = metadata_for(&model.path, backend);
     let complete = metadata.support.complete;
     let supported = metadata.support.architecturally_supported
         && metadata.support.runnable_on_backend
@@ -113,6 +116,7 @@ pub fn single_model_entry_from_state(state: &AppState) -> CatalogEntry {
         state.display_model_id().to_string(),
         single_model_lifecycle_from_state(state),
         Some(single_model_provider_capabilities_from_state(state)),
+        gpu_backend_kind(),
     )
 }
 
@@ -152,7 +156,13 @@ pub fn single_model_entry(
     inference_id: String,
     lifecycle: LifecycleSnapshot,
 ) -> CatalogEntry {
-    single_model_entry_with_provider(model_path, inference_id, lifecycle, None)
+    single_model_entry_with_provider(
+        model_path,
+        inference_id,
+        lifecycle,
+        None,
+        gpu_backend_kind(),
+    )
 }
 
 pub(super) fn single_model_entry_with_provider(
@@ -160,6 +170,7 @@ pub(super) fn single_model_entry_with_provider(
     inference_id: String,
     lifecycle: LifecycleSnapshot,
     provider_capabilities: Option<RouterCatalogProviderCapabilities>,
+    backend: GpuBackendKind,
 ) -> CatalogEntry {
     let (id, source_key_hash) = crate::server::router_lifecycle::stable_model_identity(
         "single_model",
@@ -167,7 +178,7 @@ pub(super) fn single_model_entry_with_provider(
         "single_model:redacted-path",
         &inference_id,
     );
-    let metadata = metadata_for(&model_path);
+    let metadata = metadata_for(&model_path, backend);
     let complete = metadata.support.complete;
     let supported = metadata.support.architecturally_supported
         && metadata.support.runnable_on_backend
@@ -202,7 +213,7 @@ pub(super) fn single_model_entry_with_provider(
     entry
 }
 
-fn metadata_for(path: &Path) -> CatalogMetadata {
+fn metadata_for(path: &Path, backend: GpuBackendKind) -> CatalogMetadata {
     let mut reasons = CatalogMetadataUnknownReasons::default();
     let (config, config_error) = read_json_bounded(&path.join("config.json"), MAX_CONFIG_BYTES);
     let declared_model_type =
@@ -255,7 +266,9 @@ fn metadata_for(path: &Path) -> CatalogMetadata {
         Some("parameter count is not measured during metadata-only catalog scans".to_string());
     reasons.memory_estimate_bytes =
         Some("memory estimate requires backend/provider measurement after load".to_string());
-    let runnable = family.as_ref().is_some_and(runnable_on_backend);
+    let runnable = family
+        .as_ref()
+        .is_some_and(|family| runnable_on_backend(family, backend));
     let support = SupportStatus {
         architecturally_supported: family.is_some(),
         runnable_on_backend: runnable,
@@ -322,9 +335,9 @@ fn family_for_registry_id(registry_id: &str) -> Option<ArchitectureFamily> {
         .find(|family| family.id == registry_id)
 }
 
-fn runnable_on_backend(family: &ArchitectureFamily) -> bool {
+fn runnable_on_backend(family: &ArchitectureFamily, backend: GpuBackendKind) -> bool {
     matches!(
-        backend_status_for(gpu_backend_kind(), &family.backends),
+        backend_status_for(backend, &family.backends),
         BackendStatus::Supported | BackendStatus::Partial
     )
 }

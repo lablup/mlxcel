@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use super::config::{Config, ExpertAct, MoeScoring, QuantConfig, SsmKind, WeightScheme};
 use crate::shard_path::index_shard_path;
+use mlxcel_core::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
 
 /// Largest safetensors header this check reads (the format caps it at 100 MB).
 const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
@@ -252,7 +253,14 @@ fn validate_affine_metadata(
 impl Config {
     /// Check every SSM dim against the checkpoint in `model_dir` (a no-op for
     /// a config without recurrent state). Called by [`Config::from_json`].
-    pub(crate) fn validate_recurrent_checkpoint(&self, model_dir: &Path) -> Result<(), String> {
+    ///
+    /// Returns the Falcon-H1 checkpoint layout read from the `conv1d.weight`
+    /// shapes (#3806), which decides which muP factors are already folded,
+    /// and `None` for every other family.
+    pub(crate) fn validate_recurrent_checkpoint(
+        &self,
+        model_dir: &Path,
+    ) -> Result<Option<FalconH1Layout>, String> {
         // RWKV7 has no `SsmConfig`; its own reader checks every tensor it takes
         // (issue #3355).
         if self.rwkv7.is_some() {
@@ -266,17 +274,18 @@ impl Config {
             for file in checkpoint_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
-            return super::rwkv7_config::validate_checkpoint(self, &shapes);
+            return super::rwkv7_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
         if self.rglru.is_some() {
             if !self.has_recurrent_state() {
-                return Ok(());
+                return Ok(None);
             }
             let mut shapes = HashMap::new();
             for file in checkpoint_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
-            return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes);
+            return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes)
+                .map(|()| None);
         }
         // Kimi-Linear has its own KDA + MLA + MoE tensor list (issue #3354).
         // Check it before the generic delta-rule branch below, whose
@@ -287,15 +296,15 @@ impl Config {
             for file in checkpoint_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
-            return super::kimi_linear_config::validate_checkpoint(self, &shapes);
+            return super::kimi_linear_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
         // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
         // contract (issue #3353).
         if self.delta.is_some() && self.has_recurrent_state() {
-            return self.validate_delta_checkpoint(model_dir);
+            return self.validate_delta_checkpoint(model_dir).map(|()| None);
         }
         let Some(ssm) = self.ssm.as_ref().filter(|_| self.has_recurrent_state()) else {
-            return Ok(());
+            return Ok(None);
         };
         let scheme_matches_kind = match ssm.kind {
             SsmKind::Mamba2 => matches!(
@@ -319,7 +328,7 @@ impl Config {
             shapes.extend(header_shapes(&file)?);
         }
         if self.weight_scheme == WeightScheme::Plamo2 {
-            return super::plamo2_config::validate_checkpoint(self, &shapes);
+            return super::plamo2_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
         let quant = self.quantization;
         let (h, di, cd) = (self.hidden, ssm.d_inner(), ssm.conv_dim);
@@ -387,6 +396,7 @@ impl Config {
         let names = crate::weight_names::scheme_names(self.weight_scheme);
         let jamba = self.weight_scheme == WeightScheme::Jamba;
         let named_blocks = self.falcon_h1.is_some() || jamba;
+        let mut falcon_convs: Vec<(String, Vec<usize>)> = Vec::new();
         proj(names.embed, self.vocab, h)?;
         vector(names.final_norm, h)?;
         if !self.tie_word_embeddings {
@@ -537,6 +547,12 @@ impl Config {
             let conv_shape = shape(&conv)?.as_slice();
             let ok = conv_shape == [cd, 1, k] || conv_shape == [cd, k, 1];
             expect(&conv, ok, format!("[{cd}, 1, {k}]"))?;
+            // The bytes agree, but the muP contract does not: Falcon-H1 reads
+            // the orientation below to tell which factors are folded (#3806).
+            if self.falcon_h1.is_some() {
+                let dims = conv_shape.to_vec();
+                falcon_convs.push((conv, dims));
+            }
             if ssm.use_conv_bias {
                 vector(&format!("{m}conv1d.bias"), cd)?;
             }
@@ -575,7 +591,23 @@ impl Config {
                 }
             }
         }
-        Ok(())
+        let Some(falcon) = self.falcon_h1.as_ref() else {
+            return Ok(None);
+        };
+        let dims = FalconH1ConvDims {
+            d_ssm: di,
+            n_groups: ssm.n_groups,
+            d_state: ssm.state_size,
+            d_conv: k,
+        };
+        falcon_h1_layout(
+            falcon_convs
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.as_slice())),
+            dims,
+            super::falcon_h1_config::raw_fold_is_identity(self, falcon),
+        )
+        .map(Some)
     }
 
     /// Check a GatedDeltaNet hybrid's dims against its checkpoint (issue #3353).

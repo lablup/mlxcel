@@ -285,14 +285,24 @@ impl ThinkingTokenIds {
 /// `tokenizer.json`). The returned `ThinkingTokenIds` is opaque to the rest
 /// of the scheduler — callers never need to know which family produced it.
 ///
-/// Non-HF tokenizers are not supported for thinking-budget enforcement;
-/// models without either pair return `None` and the budget parameter is
-/// silently ignored.
+/// Non-HF tokenizers are not supported for thinking-budget enforcement,
+/// except a Qwen4 tiktoken vocabulary; models without either pair return
+/// `None` and the budget parameter is silently ignored.
 ///
 /// Used by: `server::model_worker` at startup to cache per-model IDs.
 pub fn resolve_thinking_token_ids(
     tokenizer: &crate::tokenizer::MlxcelTokenizer,
 ) -> Option<ThinkingTokenIds> {
+    // Qwen4's tiktoken vocabulary (issue #3770): the pair are control
+    // tokens of the 276-slot block, not HF added tokens.
+    if let Some(tiktoken) = tokenizer
+        .tiktoken()
+        .filter(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)
+    {
+        let open = tiktoken.control_id("<think>")?;
+        let close = tiktoken.control_id("</think>")?;
+        return Some(ThinkingTokenIds::new(open as i32, close as i32));
+    }
     let hf = tokenizer.hf_tokenizer()?;
     if let (Some(open), Some(close)) = (hf.token_to_id("<think>"), hf.token_to_id("</think>")) {
         return Some(ThinkingTokenIds::new(open as i32, close as i32));

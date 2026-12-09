@@ -16,15 +16,15 @@
 //! masked self-attention and cross-attention to the encoder output, a final
 //! LayerNorm, and tied output logits.
 
-use mlxcel_core::layers::{Embedding, LayerNorm};
+use mlxcel_core::layers::{LayerNorm, UnifiedEmbedding};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::WhisperDims;
 use super::layers::{KvCache, ResidualAttentionBlock, additive_causal_mask};
+use super::{WhisperDims, WhisperQuantization};
 
 pub(crate) struct TextDecoder {
-    token_embedding: Embedding,
+    token_embedding: UnifiedEmbedding,
     positional_embedding: UniquePtr<MlxArray>,
     blocks: Vec<ResidualAttentionBlock>,
     ln: LayerNorm,
@@ -37,8 +37,19 @@ impl TextDecoder {
         weights: &WeightMap,
         dims: &WhisperDims,
         dtype: i32,
+        quant: WhisperQuantization,
     ) -> Result<Self, String> {
-        let token_embedding = Embedding::from_weights(weights, "decoder.token_embedding")?;
+        // Packed when the checkpoint ships `decoder.token_embedding.scales`
+        // (the reference quantizes it as an `nn.Embedding`); its `as_linear`
+        // then runs the tied output head as a quantized matmul, as
+        // `QuantizedEmbedding.as_linear` does upstream.
+        let token_embedding = UnifiedEmbedding::from_weights(
+            weights,
+            "decoder.token_embedding",
+            quant.group_size,
+            quant.bits,
+        )
+        .map_err(|e| format!("Whisper decoder.token_embedding: {e}"))?;
         let positional_embedding = weights
             .get("decoder.positional_embedding")
             .map(|w| mlxcel_core::copy(w))
@@ -51,6 +62,7 @@ impl TextDecoder {
                 &format!("decoder.blocks.{i}"),
                 dims.n_text_head,
                 true,
+                quant,
             )?);
         }
 

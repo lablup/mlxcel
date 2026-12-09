@@ -31,8 +31,8 @@ use super::generation_bounds::GenerationBounds;
 use super::output_thread::RoutedOutput;
 use super::sequence::{FinishReason, SequenceInfo, SequenceState, emit_decoded_piece};
 use super::stop_matcher::StopMatcher;
-use crate::server::model_provider::GenerateEvent;
 use crate::server::model_provider::model_worker::StreamingDecodeState;
+use crate::server::model_provider::{GenerateEvent, TokenMeta};
 use crate::tokenizer::MlxcelTokenizer;
 
 /// The scheduler's KV bound and context-shift setting, which decide the
@@ -145,7 +145,26 @@ impl FinishHooks for SequenceFinishHooks<'_> {
                 self.logprobs.take(),
             )
             .is_some(),
-            None => false,
+            // The detokenizer held the token back because its bytes do not
+            // complete a UTF-8 character yet. It was still sampled, so when it
+            // carries logprobs they leave on an empty piece, exactly as the
+            // output thread sends them (#3801); the stop matcher and the
+            // generation bounds see no text, as before.
+            None => {
+                if let Some(lp) = self.logprobs.take() {
+                    let meta = TokenMeta {
+                        token_id: Some(token),
+                        decoded: Some(generated_len),
+                        ..TokenMeta::default()
+                    };
+                    let _ = self.response_tx.send(GenerateEvent::TokenWithLogprobs(
+                        String::new(),
+                        meta,
+                        lp,
+                    ));
+                }
+                false
+            }
         }
     }
 

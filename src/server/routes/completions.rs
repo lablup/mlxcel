@@ -18,6 +18,7 @@
 //! this module only translates the HTTP request/response shape.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use axum::{
     Json,
@@ -42,49 +43,104 @@ use crate::tokenizer::MlxcelTokenizer;
 
 use super::chat::{
     build_generate_options_with_live, build_raw_prompt_cache_context, decode_token,
-    parse_priority_header, structured_error_to_response, validate_top_n_sigma, validate_typical_p,
-    validate_xtc_params,
+    logprob_token_bytes, parse_priority_header, structured_error_to_response, validate_top_n_sigma,
+    validate_typical_p, validate_xtc_params,
 };
 
 #[cfg(test)]
 #[path = "completion_prompt_tests.rs"]
 mod completion_prompt_tests;
 
+#[cfg(test)]
+#[path = "completion_logprobs_tests.rs"]
+mod completion_logprobs_tests;
+
 fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
     super::generation_error_to_response(err)
 }
 
+/// The string a token is reported under in the legacy `tokens` and
+/// `top_logprobs` fields, given its decoded text and its raw bytes.
+///
+/// A token holding part of a multi-byte character decodes to U+FFFD on its
+/// own, so every such candidate would share the `top_logprobs` key `"\u{FFFD}"`
+/// and overwrite the others (#3836). Such a token is reported under its raw
+/// bytes in OpenAI's legacy form instead (`bytes:\xf0\x9f`, lowercase hex);
+/// every other token keeps its decoded text. `text` and `text_offset` are not
+/// affected.
+fn completion_token_key(text: String, raw_bytes: &[u8]) -> String {
+    if !text.contains('\u{FFFD}') {
+        return text;
+    }
+    let mut key = String::with_capacity("bytes:".len() + raw_bytes.len() * 4);
+    key.push_str("bytes:");
+    for byte in raw_bytes {
+        // Writing into a `String` cannot fail.
+        let _ = write!(key, "\\x{byte:02x}");
+    }
+    key
+}
+
+/// [`completion_token_key`] for a token id.
+fn decoded_completion_token_key(tokenizer: &MlxcelTokenizer, token_id: i32) -> String {
+    let text = decode_token(tokenizer, token_id);
+    let raw_bytes = logprob_token_bytes(tokenizer, token_id, &text);
+    completion_token_key(text, &raw_bytes)
+}
+
+/// The `top_logprobs` map of one position: up to `top_k` alternatives keyed by
+/// [`completion_token_key`], or `None` when none were requested or recorded.
+///
+/// Alternatives arrive in descending probability, so a key two candidates
+/// still share (distinct tokens with the same text) keeps the first, highest
+/// logprob.
+fn completion_top_logprobs(
+    tokenizer: &MlxcelTokenizer,
+    lp: &TokenLogprobData,
+    top_k: usize,
+) -> Option<HashMap<String, f32>> {
+    if top_k == 0 || lp.top_alternatives.is_empty() {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(top_k.min(lp.top_alternatives.len()));
+    for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
+        map.entry(decoded_completion_token_key(tokenizer, alt_id))
+            .or_insert(alt_lp);
+    }
+    Some(map)
+}
+
 /// Build a `CompletionLogprobs` from a list of `TokenLogprobData` (legacy format).
+///
+/// `text` is the completion the entries produced. Each `text_offset` is where
+/// the token's text starts in it, as the streamed chunks report it: a token
+/// holding part of a character sits at that character's start, and no offset
+/// runs past the text (#3801).
 fn build_completion_logprobs(
     tokenizer: &MlxcelTokenizer,
     lp_data: &[TokenLogprobData],
     top_k: usize,
+    text: &str,
 ) -> CompletionLogprobs {
     let mut tokens = Vec::with_capacity(lp_data.len());
     let mut token_logprobs = Vec::with_capacity(lp_data.len());
     let mut text_offset = Vec::with_capacity(lp_data.len());
     let mut top_logprobs_list = Vec::with_capacity(lp_data.len());
 
-    let mut char_offset: usize = 0;
+    let mut byte_offset: usize = 0;
 
     for lp in lp_data {
         let token_text = decode_token(tokenizer, lp.token_id);
-        text_offset.push(char_offset);
-        char_offset += token_text.len();
-        tokens.push(token_text);
+        let mut offset = byte_offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        text_offset.push(offset);
+        let token_bytes = logprob_token_bytes(tokenizer, lp.token_id, &token_text);
+        byte_offset += token_bytes.len();
+        tokens.push(completion_token_key(token_text, &token_bytes));
         token_logprobs.push(lp.logprob);
-
-        let top_map = if top_k > 0 && !lp.top_alternatives.is_empty() {
-            let mut map = HashMap::new();
-            for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
-                let alt_text = decode_token(tokenizer, alt_id);
-                map.insert(alt_text, alt_lp);
-            }
-            Some(map)
-        } else {
-            None
-        };
-        top_logprobs_list.push(top_map);
+        top_logprobs_list.push(completion_top_logprobs(tokenizer, lp, top_k));
     }
 
     CompletionLogprobs {
@@ -102,22 +158,11 @@ fn build_single_token_completion_logprobs(
     top_k: usize,
     char_offset: usize,
 ) -> CompletionLogprobs {
-    let token_text = decode_token(tokenizer, lp.token_id);
-    let top_map = if top_k > 0 && !lp.top_alternatives.is_empty() {
-        let mut map = HashMap::new();
-        for &(alt_id, alt_lp) in lp.top_alternatives.iter().take(top_k) {
-            let alt_text = decode_token(tokenizer, alt_id);
-            map.insert(alt_text, alt_lp);
-        }
-        Some(map)
-    } else {
-        None
-    };
     CompletionLogprobs {
-        tokens: vec![token_text],
+        tokens: vec![decoded_completion_token_key(tokenizer, lp.token_id)],
         token_logprobs: vec![lp.logprob],
         text_offset: vec![char_offset],
-        top_logprobs: vec![top_map],
+        top_logprobs: vec![completion_top_logprobs(tokenizer, lp, top_k)],
     }
 }
 
@@ -323,7 +368,12 @@ async fn non_stream_completion(
         if lp_data.is_empty() || !logprobs_enabled {
             None
         } else {
-            Some(build_completion_logprobs(&state.tokenizer, lp_data, top_k))
+            Some(build_completion_logprobs(
+                &state.tokenizer,
+                lp_data,
+                top_k,
+                &result.text,
+            ))
         }
     });
 
@@ -491,10 +541,16 @@ async fn stream_completion(
                         let _ = token_events.json(&chunk);
                         return;
                     }
-                    if token.is_empty() {
+                    // A held-back partial-UTF-8 token arrives with empty text
+                    // and keeps its logprobs (#3801): it still needs a chunk so
+                    // `logprobs.tokens` has one entry per sampled token. Without
+                    // logprobs an empty piece carries nothing, so skip it.
+                    if token.is_empty() && !(logprobs_enabled && lp_data.is_some()) {
                         return;
                     }
-                    slot.on_token(&token);
+                    if !token.is_empty() {
+                        slot.on_token(&token);
+                    }
                     let logprobs = if logprobs_enabled {
                         lp_data.as_ref().map(|lp| {
                             let chunk_lp = build_single_token_completion_logprobs(
@@ -583,6 +639,28 @@ async fn stream_completion(
 mod tests {
     use super::*;
     use crate::server::types::CompletionPrompt;
+
+    /// Issue #3801: a split character gets one entry per token, and the
+    /// non-streaming `text_offset`s match the streamed ones (each token of the
+    /// character at its start) instead of running past the text by the width
+    /// of a U+FFFD per byte token.
+    #[test]
+    fn completion_logprob_offsets_stay_inside_the_text_for_a_split_character() {
+        let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+        let ids = [0x61, 0xED, 0x95, 0x9C, 0x62];
+        let lp_data: Vec<TokenLogprobData> = ids
+            .iter()
+            .map(|&id| TokenLogprobData {
+                token_id: id,
+                logprob: -0.5,
+                top_alternatives: Vec::new(),
+            })
+            .collect();
+        let text = "a\u{D55C}b";
+        let lp = build_completion_logprobs(&tokenizer, &lp_data, 0, text);
+        assert_eq!(lp.tokens.len(), ids.len());
+        assert_eq!(lp.text_offset, vec![0, 1, 1, 1, 4]);
+    }
 
     #[test]
     fn openai_completions_resolve_ignore_eos_over_server_default() {

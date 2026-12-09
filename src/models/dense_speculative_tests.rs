@@ -375,7 +375,7 @@ fn drafted<T: DenseSpeculativeTarget>(
     assert!(target.dflash_drafter_pairing_error(&drafter).is_none());
     let taps = drafter.dflash_target_layer_ids().unwrap().to_vec();
     let mut caches = LanguageModel::make_caches(target);
-    let out = target.dflash_prefill_planned(&input(prompt), &mut caches, &taps, chunk);
+    let out = target.dflash_prefill_planned(&input(prompt), &mut caches, &taps, chunk.into());
     let first = *argmax_rows(&out.logits).last().expect("prompt logits");
     let first_hidden = target.concat_hidden_for_drafter(&out);
     assert_eq!(
@@ -859,7 +859,8 @@ fn a_reduced_vocabulary_drafter_proposes_target_ids() {
     drafter.bind(&target).expect("bind");
     let taps = drafter.dflash_target_layer_ids().unwrap().to_vec();
     let mut caches = LanguageModel::make_caches(&target);
-    let out = target.dflash_prefill_planned(&input(&[3, 17, 42, 8]), &mut caches, &taps, 2048);
+    let out =
+        target.dflash_prefill_planned(&input(&[3, 17, 42, 8]), &mut caches, &taps, 2048.into());
     let hidden = target.concat_hidden_for_drafter(&out);
     let proposals = drafter
         .draft_block(5, Some(&hidden), 4, &SamplingConfig::greedy())
@@ -906,7 +907,7 @@ fn a_sampling_request_is_refused_by_the_drafter() {
     assert!(drafter.greedy_only());
     let taps = drafter.dflash_target_layer_ids().unwrap().to_vec();
     let mut caches: Vec<KVCache> = LanguageModel::make_caches(&target);
-    let out = target.dflash_prefill_planned(&input(&[3, 17]), &mut caches, &taps, 2048);
+    let out = target.dflash_prefill_planned(&input(&[3, 17]), &mut caches, &taps, 2048.into());
     let hidden = target.concat_hidden_for_drafter(&out);
     // Greedy means temperature 0 or top_k 1, so a sampling request moves
     // both off it.

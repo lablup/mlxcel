@@ -2193,11 +2193,18 @@ impl Config {
     }
 
     /// Read and parse a model's `config.json` from its directory.
+    ///
+    /// A Falcon-H1 config then adopts the muP contract of its checkpoint
+    /// (raw Hugging Face or mlx-lm conversion), read from the `conv1d.weight`
+    /// shapes the recurrent cross-check already loads (#3806).
     pub fn from_json(model_dir: &std::path::Path) -> Result<Self, String> {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        let config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
-        config.validate_recurrent_checkpoint(model_dir)?;
+        let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        if let Some(layout) = config.validate_recurrent_checkpoint(model_dir)? {
+            super::falcon_h1_config::adopt_checkpoint_layout(&mut config, layout)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
         Ok(config)
     }
 

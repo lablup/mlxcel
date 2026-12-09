@@ -21,6 +21,11 @@
 //! and usually no top-level `config.json` `model_type`, so they cannot be
 //! classified the way text checkpoints are. The probe reads, in order:
 //!
+//! 0. the root `config.json` of a FLUX.3 package (BFL's layout, no
+//!    `model_type`), recognized by
+//!    [`is_flux3_config`](super::flux3::config::is_flux3_config) before any
+//!    other rule: its `vae/config.json` names `AutoencoderKLFlux2`, which the
+//!    class-name rule would otherwise read as `flux2`;
 //! 1. `manifest.json`, which identifies Bonsai before any class name does,
 //!    because Bonsai ships a `Flux2KleinPipeline` `model_index.json`;
 //! 2. `model_index.json` and `config.json` (`model_type`, `_class_name` and
@@ -42,6 +47,7 @@ use serde_json::Value;
 pub const IMAGE_FAMILIES: &[&str] = &[
     "bonsai",
     "flux2",
+    "flux3",
     "z_image",
     "ming_image",
     "ernie_image",
@@ -87,6 +93,11 @@ const BONSAI_MANIFEST_PATHS: &[&str] = &[
 pub fn detect_image_family(path: &Path) -> Result<Option<&'static str>> {
     if !path.is_dir() {
         return Ok(None);
+    }
+    if load_json_object(&path.join("config.json"))
+        .is_some_and(|config| super::flux3::config::is_flux3_config(&config))
+    {
+        return Ok(Some(super::flux3::FAMILY));
     }
     let mut candidates: Vec<String> = Vec::new();
 

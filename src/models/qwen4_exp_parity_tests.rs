@@ -1024,12 +1024,11 @@ fn tiny_vlm_matches_upstream_on_an_image_prompt() {
     let token = |name: &str| fixture["token_ids"][name].as_i64().unwrap() as i32;
     let vlm = crate::vision::Qwen4ExpVLModel {
         text_model: Qwen4ExpModel::from_weights(&sanitized.text, &config).unwrap(),
-        vision_encoder: Qwen3VLVisionEncoder::from_weights(
-            &sanitized.vision,
-            &vision_config,
-            "vision_tower",
-        )
-        .unwrap(),
+        vision_encoder: Some(
+            Qwen3VLVisionEncoder::from_weights(&sanitized.vision, &vision_config, "vision_tower")
+                .unwrap(),
+        ),
+        text_only_path: None,
         processor: Qwen2VLProcessor::new_with_norm(
             vision_config.patch_size,
             vision_config.temporal_patch_size,

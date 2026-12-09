@@ -122,6 +122,14 @@ pub async fn create_response(
         Ok(threshold) => threshold,
         Err(err) => return err.into_response(),
     };
+    // Codex `compaction_trigger` (issue #2523): a terminal trigger answers
+    // with one compaction item and no generation, on either arm. It is
+    // checked before the background and MCP setup, which a trigger never
+    // uses (`prepare_mcp` may contact MCP servers), so the trigger never
+    // reaches the translator either.
+    if request.input.contains_compaction_trigger() {
+        return super::responses_compact::compaction_trigger_response(state, request).await;
+    }
     // Background mode (issue #2898): the create call answers `queued` and the
     // generation runs as a detached job. Everything validated below still
     // returns a synchronous 400; the slow steps move into the job.
@@ -505,14 +513,23 @@ async fn non_stream_create_response(
         result.generation_time_ms,
     );
 
+    // Qwen4 (#3796): only control-produced thinking markers are structural;
+    // the shaping below reads a masked reply and its outputs are unmasked.
+    let shaping = crate::server::qwen4_output_markers::ShapingText::new(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        &state.tokenizer,
+        &result.generated_token_ids,
+        &result.text,
+        0,
+    );
     // Parse tool calls (reuse chat-path helpers).
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
     let complete_prefix = parse_tools
-        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
-    let parse_text = complete_prefix.unwrap_or(&result.text);
+    let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
-    let parsed_tools = if parse_tools {
+    let mut parsed_tools = if parse_tools {
         Some(tool_calls::parse_tool_calls_with_context(
             parse_text,
             translated.chat_request.tools.as_deref(),
@@ -521,8 +538,15 @@ async fn non_stream_create_response(
     } else {
         None
     };
-    let (visible_text, reasoning_text) =
+    let (mut visible_text, mut reasoning_text) =
         split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking);
+    shaping.unmask_in_place(&mut visible_text);
+    if let Some(reasoning) = reasoning_text.as_mut() {
+        shaping.unmask_in_place(reasoning);
+    }
+    if let Some(parsed) = parsed_tools.as_mut() {
+        shaping.unmask_parsed(parsed);
+    }
     let reasoning_tokens =
         count_reasoning_tokens_off_executor(&state.tokenizer, reasoning_text.as_deref()).await;
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer

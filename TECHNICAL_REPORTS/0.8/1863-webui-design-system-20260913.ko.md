@@ -37,7 +37,7 @@ provider/mock HTTP 테스트는 submit 전 초기 요청 없음, Bearer가 붙�
 
 ## Linux screenshot 교정
 
-Hosted Chromium CDP로 Latin 문자에 DejaVu Sans regular/bold, 한국어 fallback에 WenQuanYi Zen Hei가 쓰임을 확인했습니다. stock amd64 container에서도 불일치가 발생하므로 CPU architecture만으로 설명할 수 없습니다. WebUI CI job은 이제 Ubuntu 24.04와 `fonts-dejavu-core=2.37-8`, `fonts-dejavu-extra=2.37-8`, `fonts-wqy-zenhei=0.9.45-8`을 고정하며 canonical Node·pnpm 버전은 유지합니다. hosted actual image 12개를 각각 시각적으로 리뷰한 뒤 채택했습니다. [Screenshot provenance](../../webui/tests/screenshots/README.md)에 원본 run과 hash를 기록했습니다. production font, 승인된 source/asset, screenshot threshold, geometry, rendering flag는 바꾸지 않았습니다.
+Hosted Chromium CDP로 Latin 문자에 DejaVu Sans regular/bold, 한국어 fallback에 WenQuanYi Zen Hei가 쓰임을 확인했습니다. stock amd64 container에서도 불일치가 발생하므로 CPU architecture만으로 설명할 수 없습니다. WebUI CI job은 이제 Ubuntu 24.04와 `fonts-dejavu-core=2.37-8`, `fonts-dejavu-extra=2.37-8`, `fonts-wqy-zenhei=0.9.45-8`을 고정하며 canonical Node·pnpm 버전은 유지합니다. hosted actual image 12개를 각각 시각적으로 리뷰한 뒤 채택했습니다. [Screenshot provenance](https://github.com/lablup/mlxcel/blob/b8d10fb187228926d0aa634bf6fee3986ebae7dd/webui/tests/screenshots/README.md)(`b8d10fb1` 시점, #1904가 커밋된 바이너리 asset을 제거하며 이 README도 함께 사라지기 전)에 원본 run과 hash를 기록했습니다. production font, 승인된 source/asset, screenshot threshold, geometry, rendering flag는 바꾸지 않았습니다.
 
 고정 font를 사용한 native arm64 재현은 Chromium CDP의 hosted font와 일치했고 20개 테스트를 모두 통과했습니다. QEMU 기반 로컬 amd64 시도는 렌더링 전에 Chromium GPU process가 충돌했으므로 통과가 아닙니다. 이전 stock-image 결과로 이 교정된 renderer 증거를 대체해서는 안 됩니다.
 

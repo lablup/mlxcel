@@ -24,13 +24,15 @@
 set -euo pipefail
 
 # --- pinned IREE version (keep in sync with the runtime/compiler the vmfbs are
-# authored against; see CLAUDE.md "MLX upstream commit upgrade" sibling note) ---
-IREE_VERSION="3.12.0rc20260721"
-IREE_TAG="iree-$IREE_VERSION"
+# authored against; see CLAUDE.md "MLX upstream commit upgrade" sibling note).
+# Stable releases are tagged v$IREE_VERSION; the runtime clone below checks out
+# that same tag. ---
+IREE_VERSION="3.14.0"
+IREE_TAG="v$IREE_VERSION"
 # macOS universal2, cp312-abi3 (works on CPython >= 3.12). sha256 from the
 # iree-org GitHub release assets for ${IREE_TAG}.
 WHEEL="iree_base_compiler-${IREE_VERSION}-cp312-abi3-macosx_13_0_universal2.whl"
-WHEEL_SHA256="973730ffc0f3bc538f43fefdc90ad65e920bb5604c8142241d230123996e0736"
+WHEEL_SHA256="26ff03072de5150bb2ef027af4d2d7e379ee438b78a374a6971404551c5c5248"
 
 # Version the default cache directory so a pin bump cannot silently reuse an
 # older compiler/runtime build. Explicit MLXCEL_IREE_MACOS_DIR overrides remain
@@ -86,13 +88,36 @@ mkdir -p "$IREE_DIR"
 # --- 1. iree-compile from the pinned macOS wheel, into a private venv ---
 if [ ! -x "$IREE_COMPILE" ]; then
   log "creating venv and installing $WHEEL"
-  python3 -m venv "$VENV"
-  curl -sSL -o "$IREE_DIR/$WHEEL" \
+  # `python3 -m venv` bootstraps pip through ensurepip, which is broken on some
+  # Python installs. Fall back to uv in that case; pin its interpreter to 3.12
+  # because the macOS wheel is cp312-abi3.
+  rm -rf "$VENV"
+  if python3 -m venv "$VENV" >/dev/null 2>&1; then
+    VENV_INSTALL_MODE="pip"
+  elif command -v uv >/dev/null 2>&1; then
+    log "python3 -m venv failed (ensurepip?); creating the venv with uv"
+    rm -rf "$VENV"
+    uv venv --clear --quiet --python 3.12 "$VENV"
+    VENV_INSTALL_MODE="uv"
+  else
+    rm -rf "$VENV"
+    echo "python3 -m venv failed (ensurepip is likely broken) and uv is not on PATH." >&2
+    echo "Fix the Python install so 'python3 -m venv' works, or install uv (https://docs.astral.sh/uv/) and re-run." >&2
+    exit 1
+  fi
+  curl -fsSL -o "$IREE_DIR/$WHEEL" \
     "https://github.com/iree-org/iree/releases/download/${IREE_TAG}/${WHEEL}"
   GOT=$(shasum -a 256 "$IREE_DIR/$WHEEL" | awk '{print $1}')
   [ "$GOT" = "$WHEEL_SHA256" ] || { echo "sha256 mismatch for $WHEEL: got $GOT" >&2; exit 1; }
-  "$VENV/bin/python" -m pip install -q --upgrade pip
-  "$VENV/bin/python" -m pip install -q --no-deps "$IREE_DIR/$WHEEL"
+  case "$VENV_INSTALL_MODE" in
+    pip)
+      "$VENV/bin/python" -m pip install -q --upgrade pip
+      "$VENV/bin/python" -m pip install -q --no-deps "$IREE_DIR/$WHEEL"
+      ;;
+    uv)
+      uv pip install --quiet --python "$VENV/bin/python" --no-index --no-deps "$IREE_DIR/$WHEEL"
+      ;;
+  esac
   [ -x "$IREE_COMPILE" ] || { echo "iree-compile not found after install" >&2; exit 1; }
 else
   log "reusing iree-compile at $IREE_COMPILE"

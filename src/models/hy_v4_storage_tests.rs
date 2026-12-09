@@ -78,6 +78,12 @@ fn quantized_latent_caches_are_read_by_prefill_and_decode() {
 /// sparse prefill, a dense prefill and a decode step of each.
 #[test]
 fn bf16_activations_stay_bf16_beside_the_float32_tensors() {
+    // The tiny model stacks bf16 expert planes, and the unquantized MoE path
+    // runs them through MLX's `gather_mm`, whose CPU backend implements float32
+    // only, so the load is refused there.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let bf16 = mlxcel_core::dtype::BFLOAT16;
     for index_topk in [2, 2048] {

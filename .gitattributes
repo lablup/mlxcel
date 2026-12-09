@@ -7,3 +7,5 @@ spike/cuda-oxide-fused-norm/artifacts/** -text
 spike/cuda-oxide-fused-norm/abi/** -text
 # The WebUI placeholder manifest pins these files by SHA-256 (issue #3683); a CRLF checkout would change their bytes.
 src/webui/placeholder/** -text
+# The Qwen4 chat template ships with CRLF line endings and is pinned by SHA-256 (issue #3767); normalizing it would change its bytes.
+tests/fixtures/qwen4_moe/chat_template.jinja -text

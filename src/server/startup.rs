@@ -706,8 +706,13 @@ pub struct ServerStartupConfig {
     pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3).
     pub diffusion_sampler: String,
-    /// `--diffusion-threshold` (issue #217 phase 3).
-    pub diffusion_threshold: f32,
+    /// `--diffusion-threshold` (issue #217 phase 3), `None` when not given.
+    pub diffusion_threshold: Option<f32>,
+    /// `--generation-mode` (#3792): the decode mode of a
+    /// Nemotron-Labs-Diffusion checkpoint, `None` for the checkpoint default.
+    pub nld_generation_mode: Option<String>,
+    /// The block-diffusion sampler flags of Nemotron-Labs-Diffusion (#3792).
+    pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
 
     /// Resolved llama-server b10621 RoPE override (`--rope-scaling`,
     /// `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`), or `None` when
@@ -946,7 +951,9 @@ impl Default for ServerStartupConfig {
             max_denoising_steps: None,
             diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
+            nld_generation_mode: None,
+            nld_diffusion: crate::server::nld_serve::NldServeOptions::default(),
             rope_override: None,
         }
     }
@@ -1551,6 +1558,27 @@ fn muse_glimmer_distributed_requested(startup: &ServerStartupConfig) -> bool {
         || !startup.prefill_peers.is_empty()
         || !startup.decode_peers.is_empty()
         || startup.serving_bind.is_some()
+}
+
+/// Refuse `--generation-mode` and the Nemotron-Labs-Diffusion sampler flags
+/// before loading when the server cannot honor them (#3792): a non-`ar` mode
+/// on another model family, with tensor or pipeline parallelism, with a
+/// draft model or on a non-hybrid serving role, a sampler flag outside
+/// `diffusion` mode, and either kind of flag with `--no-batch`.
+pub(super) fn validate_nld_generation_mode_startup(startup: &ServerStartupConfig) -> Result<()> {
+    crate::server::nld_serve::validate_startup(&crate::server::nld_serve::NldServeStartup {
+        model_path: &startup.model_path,
+        generation_mode: startup.nld_generation_mode.as_deref(),
+        options: &startup.nld_diffusion,
+        parallel: startup.tp_size > 1
+            || startup.pp_layers.is_some()
+            || startup.pp_auto.is_some()
+            || startup.pp_peer
+            || startup.distributed_config.is_some(),
+        draft_model: startup.draft_model_path.is_some(),
+        no_batch: startup.no_batch,
+        serving_mode: resolve_serving_mode(startup),
+    })
 }
 
 // Used by: server startup, WebUI next-load profile admission.
@@ -2180,6 +2208,8 @@ pub(super) fn build_server_config(
         diffusing_interval: startup.diffusing_interval,
         diffusion_sampler: startup.diffusion_sampler.clone(),
         diffusion_threshold: startup.diffusion_threshold,
+        nld_generation_mode: startup.nld_generation_mode.clone(),
+        nld_diffusion: startup.nld_diffusion.clone(),
         // Global loop-detection override (issue #432) from `MLXCEL_LOOP_DETECTION`.
         // `None` means the per-family auto-enable policy applies.
         loop_detection: resolve_loop_detection_env(),
@@ -2486,6 +2516,20 @@ fn resolve_tensor_parallel_runtime_support(
         summary.shard_config.clone(),
         startup.adapter_path.as_deref(),
     )
+}
+
+/// Folds what the resolved tensor-parallel runtime needs into the server
+/// config: the legacy worker when the runtime cannot batch, and the MoE shard
+/// mode the runtime actually uses, so the settings endpoint reports the
+/// effective mode rather than the requested default (#3781).
+fn apply_tensor_parallel_runtime_support(
+    config: &mut ServerConfig,
+    support: &crate::distributed::TensorParallelRuntimeSupport,
+) {
+    config.no_batch |= support.force_no_batch;
+    if config.tensor_parallel.tp_size > 1 {
+        config.tensor_parallel.moe_mode = support.effective_moe_mode();
+    }
 }
 
 fn validate_pipeline_parallel_startup(startup: &ServerStartupConfig) -> Result<()> {
@@ -4008,6 +4052,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     if !image_only {
         crate::loading::maybe_disable_cuda_graphs_for_model_for_path(&startup.model_path);
         validate_muse_glimmer_unsupported_startup(&startup)?;
+        validate_nld_generation_mode_startup(&startup)?;
     }
 
     super::media::configure_image_input_limits(super::media::ImageInputLimits {
@@ -4291,8 +4336,8 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     config.pipeline_parallel_runtime = distributed
         .pipeline_runtime
         .or(config.pipeline_parallel_runtime.take());
-    if let Some(tp_support) = tp_support {
-        config.no_batch |= tp_support.force_no_batch;
+    if let Some(tp_support) = tp_support.as_ref() {
+        apply_tensor_parallel_runtime_support(&mut config, tp_support);
     }
     if config.tensor_parallel.tp_size > 1 {
         if config.no_batch {

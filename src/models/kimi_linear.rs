@@ -313,7 +313,8 @@ impl MultiLinear {
 /// Used for preprocessing Q, K, V in delta attention layers.
 ///
 /// Used by: KimiLinear (Delta attention, one per projection), KimiK3 (Delta
-/// attention, one fused instance over the concatenated q/k/v channels)
+/// attention, one fused instance over the concatenated q/k/v channels),
+/// BailingMoeV3 (KDA, one per projection)
 pub(crate) struct ShortConv1d {
     /// `[channels, kernel, 1]`, the MLX depthwise layout.
     pub(crate) conv_weight: UniquePtr<MlxArray>,
@@ -324,7 +325,7 @@ pub(crate) struct ShortConv1d {
 impl ShortConv1d {
     /// Wrap an already-sanitized `[channels, kernel, 1]` weight.
     ///
-    /// Used by: KimiK3
+    /// Used by: KimiK3, BailingMoeV3
     pub(crate) fn new(
         conv_weight: UniquePtr<MlxArray>,
         kernel_size: usize,
@@ -418,6 +419,8 @@ impl ShortConv1d {
 
 // Cache Types.
 /// Cache for KimiDeltaAttention layers (4 elements).
+///
+/// Used by: KimiLinear, BailingMoeV3 (KDA layers)
 pub struct KimiDeltaCache {
     pub q_conv_state: Option<UniquePtr<MlxArray>>,
     pub k_conv_state: Option<UniquePtr<MlxArray>>,
@@ -1384,7 +1387,7 @@ impl KimiDecoderLayer {
 /// cross-checked against the four config dimensions that index it, because
 /// the reshape below aborts the process rather than returning on a mismatch.
 ///
-/// Used by: KimiLinear, KimiK3, Raon1Mini, Raon1Nano
+/// Used by: KimiLinear, KimiK3, Raon1Mini, Raon1Nano, BailingMoeV3
 pub(crate) fn decompose_kv_b_proj(
     weights: &mut WeightMap,
     attn_prefix: &str,

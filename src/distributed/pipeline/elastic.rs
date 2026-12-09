@@ -615,6 +615,9 @@ impl RepartitionCoordinator {
         for warn in warnings {
             tracing::warn!(target: "elastic-pp", "{warn}");
         }
+        // Never hand a plan to the driver that would cut an adjacency group;
+        // the same check `assemble_auto_partition` runs for the static path.
+        super::partition::validate_adjacency(&ranges, &self.profile.adjacency)?;
         Ok(ranges)
     }
 

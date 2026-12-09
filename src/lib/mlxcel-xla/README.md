@@ -72,7 +72,9 @@ Validated on a GB10 (Grace-Blackwell, sm_121): token-exact 48/48, ~5 tok/s
 
 Like the CUDA path, the ROCm/HIP path uses a **source-built HIP-enabled IREE
 runtime** (`IREE_ROCM_HOME`) paired with a **ROCm-capable `iree-compile`**
-(`MLXCEL_XLA_IREE_COMPILE`) at the same pinned version (`3.12.0rc20260721`).
+(`MLXCEL_XLA_IREE_COMPILE`) at the same pinned version (the stable release
+`v3.14.0`, iree-org commit `5332c682`; its `iree-compile --version` reports
+`3.14.0rc20261115`).
 `make iree-rocm` (wrapping `scripts/iree/setup-rocm.sh`) installs the pinned
 compiler wheel into `<IREE_ROCM_HOME>/venv`, source-builds the runtime with the
 `local-task`, `local-sync`, and `hip` HAL drivers, and auto-detects the single
@@ -150,6 +152,8 @@ The step streamed 695 MB of packed weights (gate/up 302, down 151, head 148, q/k
 The default f16-resident path was measured on `gfx1151` with the protocol the other breakdowns use: `rocprofv3 1.3.5 --kernel-trace -f csv`, Llama-3.2-1B-Instruct-4bit, greedy, capacity 256, `MLXCEL_XLA_QUANT` unset, and two runs, `n=1` and `n=128`, differenced per kernel and divided by 127 so the shared prefill cancels. Before the change below (main at `b21825cf`) the untraced step was 24.06 ms (41.6 tok/s), 279 dispatches per step, and 24.44 ms of trace kernel time.
 
 The compiler's default tile for a rank-1 vecmat is `thread = [8, 0]`, `workgroup = [256, 0]` for every output width at or above 2048, so the launch has N/256 workgroups of one warp each: 8 for the 2048-wide q, o and down projections and 32 for gate/up. That is under one wave on a 20-WGP device and the serial K reduction (the default chunk is 4) cannot hide memory latency. The same run put the 128256-wide LM head, which launches 501 workgroups, at 153 GB/s against 42 GB/s for q/o, so the gap tracks the grid size, not the tile choice; the 512-wide k and v, where the compiler already picks one output per thread, sat at 44 GB/s with the same 16-warp launch and the 4-wide reduction chunk. The tuning spec now gives every single-row vecmat whose output width is between 128 and 8192 one output per thread with `reduction = [0, 32]`, whatever K is: 64 warps for q, o and down, 256 for gate/up, 16 for k and v with an eight times larger reduction chunk. The tile does not depend on the reduction length (each output still walks K serially), so the same match covers the projections of larger hidden sizes; the LM head and wider long-K shapes keep the previous config because their activation re-read grows with N. Nothing else changes: no dispatch is added, the weights are not rearranged, and the reduction order is untouched.
+
+The same spec also carries a gfx11-only match for the batched prefill projection (an `[M, K]` f16 activation by an `[N, K]` f16 weight into f32, M a multiple of 128 in [128, 512]), added for issue #3763. IREE 3.14's default tile for that shape needs more than 256 VGPRs per wave and spills inside the main loop; the replacement 256-thread `128 x 64` tile needs no scratch and is bit-identical. It names the RDNA3 WMMA intrinsic, so it is attached only when `MLXCEL_XLA_ROCM_TARGET` starts with `gfx11` (the gfx11 variant is cached under its own `rocm-bigk-vecmat-gfx11-` name); gfx12 and CDNA targets keep the base spec. Measurements are in [the IREE 3.14 requalification](../../../docs/benchmark_results/xla-iree-3.14-requalification-gfx1151-2026-12-03.md).
 
 | kernel | calls/step | before ms | after ms | before GB/s | after GB/s |
 |---|---|---|---|---|---|

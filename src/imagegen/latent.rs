@@ -25,7 +25,7 @@
 //! [`prepare_packed_latents`] and [`prepare_grid_ids`] port the noise and
 //! position-id helpers of the same file (`#L38-L71`).
 //!
-//! Used by: ErnieImage, LLaDAImage, Flux2, Bonsai.
+//! Used by: ErnieImage, LLaDAImage, Flux2, Bonsai, Flux3.
 
 use anyhow::{Result, bail};
 use mlxcel_core::{MlxArray, UniquePtr};

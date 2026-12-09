@@ -122,6 +122,10 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).inkling2_dspark_binding()
     }
 
+    fn deepseek_v41_dspark_binding(&self) -> Option<crate::drafter::DeepseekV41DsparkBinding> {
+        (**self).deepseek_v41_dspark_binding()
+    }
+
     fn after_prefill(&self) {
         (**self).after_prefill()
     }

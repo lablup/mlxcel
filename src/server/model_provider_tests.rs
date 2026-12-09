@@ -25,7 +25,8 @@ use super::{
     AdmissionWaiter, ChatWorkerGoneError, DECODE_HANG_TIMEOUT, GenerateEvent, GenerationResult,
     ModelProvider, ModelRequest, PrefillStats, QueueReservationMode, RequestRuntimeDefaults,
     SingleStreamQueueReservation, StopKind, TokenMeta, await_request_admission,
-    drain_generation_events, drain_generation_events_with_logprobs_observing_prefill,
+    drain_generation_events, drain_generation_events_with_logprobs,
+    drain_generation_events_with_logprobs_observing_prefill,
     legacy_request_memory_admission_enabled, observe_worker_exit,
     request_memory_provider_wait_enabled, request_memory_worker_path_supported,
     send_shutdown_signal, tokenize_prompt_for_generation,
@@ -126,6 +127,91 @@ fn drain_generation_events_reports_closed_channel() {
     drop(tx);
     let err = drain_generation_events(rx, DECODE_HANG_TIMEOUT, |_| {}).unwrap_err();
     assert!(err.downcast_ref::<ChatWorkerGoneError>().is_some());
+}
+
+#[test]
+fn logprobs_drain_forwards_a_held_back_partial_utf8_token() {
+    // Issue #3801: the detokenizer withholds a token whose bytes do not complete
+    // a UTF-8 character and hands the output thread `None` as its text. The
+    // token was still sampled, so its logprobs must reach the streaming
+    // callback on an empty-text entry; dropping them makes `logprobs.tokens`
+    // shorter than `usage.completion_tokens` for CJK/emoji output.
+    let (tx, rx) = mpsc::channel();
+    let leading = TokenLogprobData {
+        token_id: 235,
+        logprob: -0.25,
+        top_alternatives: vec![(236, -2.0)],
+    };
+    let completing = TokenLogprobData {
+        token_id: 4711,
+        logprob: -0.75,
+        top_alternatives: Vec::new(),
+    };
+    // Two sampled tokens: the first is held back (empty text), the second
+    // supplies the character that completes it.
+    tx.send(GenerateEvent::TokenWithLogprobs(
+        String::new(),
+        TokenMeta::default(),
+        leading,
+    ))
+    .unwrap();
+    tx.send(GenerateEvent::TokenWithLogprobs(
+        "\u{d55c}".to_string(),
+        TokenMeta::default(),
+        completing,
+    ))
+    .unwrap();
+    tx.send(GenerateEvent::Done(sample_result())).unwrap();
+
+    let mut pieces: Vec<String> = Vec::new();
+    let mut ids: Vec<i32> = Vec::new();
+    drain_generation_events_with_logprobs(rx, DECODE_HANG_TIMEOUT, |token, lp| {
+        pieces.push(token);
+        if let Some(lp) = lp {
+            ids.push(lp.token_id);
+        }
+    })
+    .unwrap();
+
+    assert_eq!(pieces, vec![String::new(), "\u{d55c}".to_string()]);
+    assert_eq!(ids, vec![235, 4711], "one logprob entry per sampled token");
+}
+
+#[test]
+fn accumulated_logprobs_keep_a_held_back_partial_utf8_token() {
+    // The non-streaming routes read `result.logprobs`, which
+    // `drain_generation_events` accumulates. A held-back token must still be
+    // one entry there (#3801), or `build_completion_logprobs` yields arrays
+    // shorter than `usage.completion_tokens`.
+    let (tx, rx) = mpsc::channel();
+    for (text, token_id) in [("", 235), ("\u{d55c}", 4711)] {
+        tx.send(GenerateEvent::TokenWithLogprobs(
+            text.to_string(),
+            TokenMeta::default(),
+            TokenLogprobData {
+                token_id,
+                logprob: -0.5,
+                top_alternatives: Vec::new(),
+            },
+        ))
+        .unwrap();
+    }
+    tx.send(GenerateEvent::Done(sample_result())).unwrap();
+
+    let mut streamed = Vec::new();
+    let result =
+        drain_generation_events(rx, DECODE_HANG_TIMEOUT, |token| streamed.push(token)).unwrap();
+
+    // The held-back token contributes no text, and the text-only callback is
+    // what the non-streaming route ignores for logprobs.
+    assert_eq!(streamed, vec!["\u{d55c}".to_string()]);
+    let ids: Vec<i32> = result
+        .logprobs
+        .expect("logprobs should be Some")
+        .iter()
+        .map(|lp| lp.token_id)
+        .collect();
+    assert_eq!(ids, vec![235, 4711], "one logprob entry per sampled token");
 }
 
 #[test]
@@ -264,7 +350,7 @@ fn generate_with_live_enqueues_the_captured_runtime_defaults() {
     live.max_denoising_steps = Some(29);
     live.diffusing_interval = 3;
     live.diffusion_sampler = "confidence-threshold".to_string();
-    live.diffusion_threshold = 0.42;
+    live.diffusion_threshold = Some(0.42);
 
     let result = provider
         .generate_with_live("hello".to_string(), sample_options(), &live)

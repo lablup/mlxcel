@@ -91,6 +91,7 @@ The resolved family is keyed on `model_type`:
 | `embedding_gemma2`, `embedding_gemma2_text` | `EmbeddingGemma2` |
 | `qwen3` | `Qwen3Embedding` |
 | `mistral_contrastive` | `MistralContrastive` |
+| `modernvbertr2_granite_naflex_qformer` | `GraniteEmbeddingVision` |
 | `qwen3_vl` | `Qwen3VLEmbedding` |
 | `lfm2` | `Lfm2Embedding` |
 | `ministral3` | `Ministral3Embedding` |
@@ -114,7 +115,7 @@ Given hidden states `[B, L, D]` (cast to f32) and the attention mask `[B, L]` (i
 | `max` | `max(where(mask == 0, -inf, hidden), axis=1)`. |
 | `lasttoken` | `hidden[b, last_real_index[b], :]`; an all-padding row uses `L - 1`. Correct for left and right padding. |
 
-Unsupported modes (`weightedmean`, `mean_sqrt_len_tokens`, `include_prompt: false`, more than one legacy flag set) are a load error naming the mode, not a silent fallback.
+Unsupported modes (`weightedmean`, `mean_sqrt_len_tokens`, `include_prompt: false` with any mode but `cls`, more than one legacy flag set) are a load error naming the mode, not a silent fallback. `include_prompt: false` is accepted with `cls`, because CLS pooling reads the first token whatever the prompt mask says.
 
 Resolution order:
 
@@ -441,7 +442,7 @@ A mask is never built as `(1 - m) * C` with a finite `C` in the activation dtype
 
 - Token-id inputs are used verbatim (no special tokens added) and every id must be `< vocab_size`.
 - `encoding_format: base64` encodes each vector as little-endian f32 bytes, standard base64 with padding. For multi-vector (late-interaction) models `embedding` is a list of vectors, `[num_real_tokens][D]`, in float mode; in base64 mode it is the row-major bytes plus a sibling `"shape": [num_real_tokens, D]`.
-- `usage.prompt_tokens` counts the real (non-padding) tokens across all inputs, special tokens included; `total_tokens` equals it. Mistral Multimodal Embed images count one token per merged visual patch before max pooling, with no text tokens.
+- `usage.prompt_tokens` counts the real (non-padding) tokens across all inputs, special tokens included; `total_tokens` equals it. Mistral Multimodal Embed images count one token per merged visual patch before max pooling, with no text tokens. Granite Embedding Vision R2 images count the leading `<bos>` plus one token per connector row: `nh * (nw + 1)` for an `h x w` patch grid compressed to `nh x nw` (`h / 2`, `w / 2`), the extra column being the newline row after each grid row.
 - `image_url` items accept a `data:image/...;base64,` URI, a `file://` path, an `http(s)://` URL or a local path, bounded by the shared image limits. A picture is turned upright by its EXIF orientation tag before it is embedded. Images are embedded one at a time; text items are sorted by token length, cut into micro-batches of `--embedding-batch-size`, and written back in request order.
 
 ### Errors
@@ -458,7 +459,7 @@ A mask is never built as `(1 - m) * C` with a finite `C` in the activation dtype
 
 | Flag | Env | Default | Meaning |
 |------|-----|---------|---------|
-| `-m <embedding checkpoint>` | `LLAMA_ARG_MODEL` | | Serves the checkpoint on `/v1/embeddings`; chat stays unloaded. |
+| `-m <embedding checkpoint>` | `LLAMA_ARG_MODEL` | | Serves the checkpoint on `/v1/embeddings`; chat stays unloaded. `/health` reports `200 {"status": "ok"}` once the embedding worker is up (#3799). |
 | `--embedding-model <path or repo-id>` | `LLAMA_ARG_EMBEDDING_MODEL`, `MLXCEL_EMBEDDING_MODEL` | unset | A second checkpoint served on `/v1/embeddings` next to the chat model in `-m`. Resolved and auto-downloaded like `-m`. Combining it with an embedding checkpoint in `-m` is a startup error ("two embedding models"). A load failure of an explicit `--embedding-model` is a startup error; a load failure of an `-m` embedding checkpoint is logged and the route answers `501`. |
 | `--embedding-batch-size N` | `MLXCEL_EMBEDDING_BATCH_SIZE` | `16` | Texts per forward pass. |
 | `--embedding-max-length N` | `MLXCEL_EMBEDDING_MAX_LENGTH` | derived | Lowers the derived `max_length`. |
@@ -597,7 +598,7 @@ An item is either a bare string or an object with `text`, `image` and/or `image_
 
 | Flag | Env | Default | Meaning |
 |------|-----|---------|---------|
-| `-m <cross-encoder checkpoint>` | `LLAMA_ARG_MODEL` | | Serves a one-label `ForSequenceClassification` checkpoint on `/v1/rerank`; chat stays unloaded. |
+| `-m <cross-encoder checkpoint>` | `LLAMA_ARG_MODEL` | | Serves a one-label `ForSequenceClassification` checkpoint on `/v1/rerank`; chat stays unloaded. `/health` reports `200 {"status": "ok"}` once that worker is up (#3799). |
 | `--reranker-model <path or repo-id>` | `LLAMA_ARG_RERANKER_MODEL`, `MLXCEL_RERANKER_MODEL` | unset | A checkpoint served on `/v1/rerank` next to the chat model in `-m`. Resolved and auto-downloaded like `-m`. This is the only way to reach the generative rerankers. |
 | `--rerank-batch-size N` | `MLXCEL_RERANK_BATCH_SIZE` | `0` (the kind's own default: 8 for text, 2 for multimodal) | Query/document pairs per forward pass. |
 

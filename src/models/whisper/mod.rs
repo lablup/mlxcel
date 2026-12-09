@@ -18,10 +18,17 @@
 //! autoregressive text decoder whose blocks cross-attend to the encoder output.
 //! The decoder is steered by multilingual transcribe/translate task tokens.
 //!
-//! This first port targets non-quantized (fp16/f32) MLX checkpoints and greedy
-//! decoding. The weight loader also accepts the HuggingFace key layout so either
-//! export of a checkpoint loads. Quantized checkpoints, beam search, and
-//! word-level timestamps are tracked as follow-ups.
+//! This first port targets fp16/f32 MLX checkpoints and greedy decoding. The
+//! weight loader also accepts the HuggingFace key layout so either export of a
+//! checkpoint loads. Quantized MLX exports (the `mlx-community/whisper-*-4bit`
+//! and `-8bit` conversions) load too: every projection and the tied token
+//! embedding that carries a `.scales` sibling runs through the unified
+//! quantized layers, the same way the reference `nn.quantize` class predicate
+//! picks them, and the convolutions and positional tables stay dense. Those
+//! exports ship the openai/whisper `multilingual.tiktoken` or `gpt2.tiktoken`
+//! rank file instead of a `tokenizer.json`; the tokenizer module builds the
+//! byte-level BPE from it. Beam search and word-level timestamps are tracked as
+//! follow-ups.
 
 mod decoder;
 mod decoding;
@@ -37,6 +44,7 @@ use serde_json::Value;
 use mlxcel_core::weights::WeightMap;
 
 use crate::audio::whisper_mel;
+use crate::models::config::QuantizationArgs;
 
 use decoder::TextDecoder;
 use encoder::AudioEncoder;
@@ -62,6 +70,96 @@ fn config_i32(config: &Value, keys: &[&str]) -> Option<i32> {
     keys.iter()
         .find_map(|k| config.get(*k).and_then(Value::as_i64))
         .map(|v| v as i32)
+}
+
+/// Affine quantization parameters of an MLX Whisper export, read from the
+/// `quantization` object of `config.json`.
+///
+/// mlx-whisper and the mlx-audio converters write `{"group_size": 64, "bits":
+/// 4}` (or `8`) there and quantize every `nn.Linear` / `nn.Embedding` whose
+/// shapes allow it. The values only matter for modules that actually ship a
+/// `.scales` tensor: [`mlxcel_core::layers::UnifiedLinear`] and
+/// [`mlxcel_core::layers::UnifiedEmbedding`] fall back to the dense layer for
+/// every other prefix, so a dense checkpoint (no `quantization` object) gets
+/// MLX's `nn.quantize` defaults and loads exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WhisperQuantization {
+    pub group_size: i32,
+    pub bits: i32,
+}
+
+impl WhisperQuantization {
+    /// What a checkpoint without a `quantization` object gets: MLX's own
+    /// `nn.quantize` defaults. Inert for a dense checkpoint, which has no
+    /// `.scales` tensor for the unified layers to pick up.
+    pub(crate) const DENSE: Self = Self {
+        group_size: 64,
+        bits: 4,
+    };
+
+    /// The `quantization` object of `config.json`, if it declares one: absent
+    /// and `null` both mean a dense checkpoint. [`Self::from_config`] reads
+    /// this block, and [`WhisperModel::load`] keys the bf16 -> f16 policy on
+    /// it, so the two never disagree about whether a checkpoint is quantized.
+    fn declared_block(config: &Value) -> Option<&Value> {
+        config.get("quantization").filter(|q| !q.is_null())
+    }
+
+    /// Read the `quantization` object of a (sanitized) `config.json` through
+    /// the shared [`QuantizationArgs`] spelling of the MLX block.
+    ///
+    /// An absent object, or an absent field, falls back to [`Self::DENSE`].
+    /// A field that is not an integer that fits in `i32`, or that is out of
+    /// the range MLX can pack, is an error: the unified layers take the
+    /// declared group size on trust, so silently substituting a default would
+    /// dequantize the whole model on the wrong stride instead of failing the
+    /// load. A declared `mode` must be affine, the only scheme the MLX Whisper
+    /// converters write; the unified layers would otherwise infer a
+    /// block-float layout the reference loader never builds for this family.
+    pub(crate) fn from_config(config: &Value) -> Result<Self> {
+        let Some(quant) = Self::declared_block(config) else {
+            return Ok(Self::DENSE);
+        };
+        let args: QuantizationArgs = serde_json::from_value(quant.clone()).map_err(|e| {
+            anyhow!("Whisper config.json `quantization` block {quant} is malformed: {e}")
+        })?;
+        let (group_size, bits) = (args.get_group_size(), args.get_bits());
+        mlxcel_core::layers::validate_quantization_params(group_size, bits)
+            .map_err(|e| anyhow!("Whisper {e}"))?;
+        let mode = args.get_mode().map_err(|e| anyhow!("Whisper {e}"))?;
+        if mode != "affine" {
+            return Err(anyhow!(
+                "Whisper quantization.mode {mode:?} is not supported; MLX Whisper exports are \
+                 affine (group_size/bits with .scales and .biases)"
+            ));
+        }
+        Ok(Self { group_size, bits })
+    }
+}
+
+/// Compute dtype of a loaded Whisper checkpoint: the dtype of the token
+/// embedding table, or of its `.scales` plane when the table is packed.
+///
+/// The encoder casts the mel spectrogram to this dtype and the decoder builds
+/// its causal mask in it. A quantized export stores the table as packed
+/// `uint32` words, which would make every activation an integer tensor, so the
+/// scales (written in the checkpoint's float dtype, `float16` for every
+/// mlx-community conversion) stand in for it. Falls back to `float16`, the
+/// dtype the reference transcribes in, when neither tensor is present.
+fn checkpoint_dtype(weights: &WeightMap) -> i32 {
+    let is_float = |dtype: i32| {
+        dtype == mlxcel_core::dtype::FLOAT16
+            || dtype == mlxcel_core::dtype::BFLOAT16
+            || dtype == mlxcel_core::dtype::FLOAT32
+    };
+    [
+        "decoder.token_embedding.weight",
+        "decoder.token_embedding.scales",
+    ]
+    .into_iter()
+    .filter_map(|key| weights.get(key).map(|w| mlxcel_core::array_dtype(w)))
+    .find(|&dtype| is_float(dtype))
+    .unwrap_or(mlxcel_core::dtype::FLOAT16)
 }
 
 impl WhisperDims {
@@ -127,32 +225,33 @@ pub struct WhisperModel {
 
 impl WhisperModel {
     /// Load a Whisper checkpoint directory (config.json + safetensors +
-    /// tokenizer.json).
+    /// tokenizer.json, or the openai/whisper `multilingual.tiktoken` /
+    /// `gpt2.tiktoken` rank file the MLX exports ship instead).
     pub fn load(model_path: &Path) -> Result<Self> {
-        let config_path = model_path.join("config.json");
-        let config_str = std::fs::read_to_string(&config_path)
-            .map_err(|e| anyhow!("Failed to read {config_path:?}: {e}"))?;
-        let config_str = super::sanitize_config_json(&config_str);
-        let config: Value = serde_json::from_str(&config_str)
-            .map_err(|e| anyhow!("Failed to parse Whisper config: {e}"))?;
+        let config = read_config(model_path)?;
         let dims = WhisperDims::from_config(&config)?;
+        let quant = WhisperQuantization::from_config(&config)?;
 
         let mut weights = mlxcel_core::weights::load_weights_from_dir(model_path)
             .map_err(|e| anyhow!("Failed to load Whisper weights: {e}"))?;
         sanitize_whisper_weights(&mut weights);
         // Apple Silicon precision policy: bf16 -> f16 for non-quantized weights.
-        let _ = super::convert_bf16_weights(&mut weights);
+        // A quantized export keeps its tensors as written, like the reference
+        // loader, so its scales and dense tensors stay in one dtype. Only a
+        // declared MLX `quantization` block counts: `"quantization": null` (or
+        // a Hugging Face `quantization_config`, which this loader does not
+        // read) leaves a dense checkpoint on the dense policy, as before.
+        if WhisperQuantization::declared_block(&config).is_none() {
+            let _ = super::convert_bf16_weights(&mut weights);
+        }
 
-        let dtype = weights
-            .get("decoder.token_embedding.weight")
-            .map(|w| mlxcel_core::array_dtype(w))
-            .unwrap_or(mlxcel_core::dtype::FLOAT16);
+        let dtype = checkpoint_dtype(&weights);
 
-        let encoder = AudioEncoder::from_weights(&weights, &dims, dtype)
+        let encoder = AudioEncoder::from_weights(&weights, &dims, dtype, quant)
             .map_err(|e| anyhow!("Failed to build Whisper encoder: {e}"))?;
-        let decoder = TextDecoder::from_weights(&weights, &dims, dtype)
+        let decoder = TextDecoder::from_weights(&weights, &dims, dtype, quant)
             .map_err(|e| anyhow!("Failed to build Whisper decoder: {e}"))?;
-        let tokenizer = WhisperTokenizer::from_dir(model_path)?;
+        let tokenizer = WhisperTokenizer::from_dir(model_path, dims.n_vocab)?;
 
         Ok(Self {
             dims,
@@ -232,6 +331,32 @@ impl WhisperModel {
             segments,
         })
     }
+}
+
+/// Read and parse a Whisper checkpoint's (sanitized) `config.json`.
+fn read_config(model_path: &Path) -> Result<Value> {
+    let config_path = model_path.join("config.json");
+    let config_str = std::fs::read_to_string(&config_path)
+        .map_err(|e| anyhow!("Failed to read {config_path:?}: {e}"))?;
+    let config_str = super::sanitize_config_json(&config_str);
+    serde_json::from_str(&config_str).map_err(|e| anyhow!("Failed to parse Whisper config: {e}"))
+}
+
+/// The byte-level BPE of a Whisper checkpoint directory that ships the
+/// openai/whisper rank file instead of a `tokenizer.json`, sized by the
+/// `n_vocab` its `config.json` declares.
+///
+/// The server loads a tokenizer from the checkpoint directory before it wires
+/// the speech-to-text slot (`/tokenize`, `/detokenize` and the startup
+/// missing-tokenizer check read it). The generic `.tiktoken` loader there reads
+/// the HunYuan / Kimi K3 rank-file families, refuses the `=` placeholder line
+/// of `multilingual.tiktoken`, and would number the Whisper special tokens
+/// wrongly even if it did not, so a Whisper directory takes this path instead.
+///
+/// Used by: `crate::tokenizer::load_tokenizer`
+pub(crate) fn rank_file_tokenizer_for_dir(model_path: &Path) -> Result<tokenizers::Tokenizer> {
+    let dims = WhisperDims::from_config(&read_config(model_path)?)?;
+    tokenizer::rank_file_tokenizer(model_path, dims.n_vocab)
 }
 
 /// Pad the waveform with trailing silence (zeros) up to a whole number of 30 s
@@ -344,8 +469,12 @@ fn sanitize_whisper_weights(weights: &mut WeightMap) {
 }
 
 #[cfg(test)]
+mod real_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use mlxcel_core::UniquePtr;
     use serde_json::json;
 
     #[test]
@@ -478,5 +607,374 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, vec![0.0, 30.0, 60.0]);
+    }
+
+    #[test]
+    fn quantization_defaults_and_reads_the_mlx_block() {
+        let dense = json!({ "n_vocab": 51865 });
+        assert_eq!(
+            WhisperQuantization::from_config(&dense).unwrap(),
+            WhisperQuantization::DENSE
+        );
+        assert_eq!(
+            WhisperQuantization::from_config(&json!({ "quantization": null })).unwrap(),
+            WhisperQuantization::DENSE
+        );
+        let q4 = json!({ "quantization": { "group_size": 64, "bits": 4 } });
+        assert_eq!(
+            WhisperQuantization::from_config(&q4).unwrap(),
+            WhisperQuantization {
+                group_size: 64,
+                bits: 4
+            }
+        );
+        let q8 = json!({ "quantization": { "group_size": 32, "bits": 8, "mode": "affine" } });
+        assert_eq!(
+            WhisperQuantization::from_config(&q8).unwrap(),
+            WhisperQuantization {
+                group_size: 32,
+                bits: 8
+            }
+        );
+        // A partial block keeps the default for the missing field.
+        let bits_only = json!({ "quantization": { "bits": 8 } });
+        assert_eq!(
+            WhisperQuantization::from_config(&bits_only).unwrap(),
+            WhisperQuantization {
+                group_size: 64,
+                bits: 8
+            }
+        );
+        // The extremes MLX can still pack are accepted.
+        let edge = json!({ "quantization": { "group_size": 1, "bits": 32 } });
+        assert!(WhisperQuantization::from_config(&edge).is_ok());
+
+        // Only a declared block marks a quantized export (and so skips the
+        // bf16 -> f16 conversion): absent, `null` and a Hugging Face
+        // `quantization_config` keep the dense policy.
+        assert!(WhisperQuantization::declared_block(&dense).is_none());
+        assert!(WhisperQuantization::declared_block(&json!({ "quantization": null })).is_none());
+        let hf = json!({ "quantization_config": { "quant_method": "bitsandbytes" } });
+        assert!(WhisperQuantization::declared_block(&hf).is_none());
+        assert_eq!(
+            WhisperQuantization::declared_block(&q4),
+            q4.get("quantization")
+        );
+        assert!(WhisperQuantization::declared_block(&json!({ "quantization": {} })).is_some());
+    }
+
+    #[test]
+    fn quantization_refuses_values_that_would_mis_stride_the_model() {
+        for (block, want) in [
+            (json!({ "group_size": 0, "bits": 4 }), "group_size"),
+            (json!({ "group_size": 64, "bits": 0 }), "bits"),
+            (json!({ "group_size": 64, "bits": 33 }), "bits"),
+            (json!({ "group_size": "64", "bits": 4 }), "malformed"),
+            (json!({ "group_size": 64, "bits": 4.5 }), "malformed"),
+            (
+                json!({ "group_size": 4294967360i64, "bits": 4 }),
+                "malformed",
+            ),
+            (
+                json!({ "group_size": 32, "bits": 4, "mode": "mxfp4" }),
+                "not supported",
+            ),
+            (
+                json!({ "group_size": 64, "bits": 4, "mode": "Affine" }),
+                "mode",
+            ),
+            (json!(4), "malformed"),
+        ] {
+            let err = WhisperQuantization::from_config(&json!({ "quantization": block }))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{block}: {err}");
+        }
+    }
+
+    fn tensor(values: &[f32], shape: &[i32], dtype: i32) -> UniquePtr<mlxcel_core::MlxArray> {
+        mlxcel_core::astype(&mlxcel_core::from_slice_f32(values, shape), dtype)
+    }
+
+    #[test]
+    fn checkpoint_dtype_reads_the_scales_of_a_packed_embedding() {
+        use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32, UINT32};
+        let mut weights = WeightMap::new();
+        assert_eq!(checkpoint_dtype(&weights), FLOAT16);
+
+        weights.insert(
+            "decoder.token_embedding.weight".into(),
+            tensor(&[1.0; 4], &[2, 2], FLOAT32),
+        );
+        assert_eq!(checkpoint_dtype(&weights), FLOAT32);
+
+        // Packed table: the uint32 words are not a compute dtype.
+        weights.insert(
+            "decoder.token_embedding.weight".into(),
+            tensor(&[1.0; 4], &[2, 2], UINT32),
+        );
+        assert_eq!(checkpoint_dtype(&weights), FLOAT16);
+        weights.insert(
+            "decoder.token_embedding.scales".into(),
+            tensor(&[1.0; 2], &[2, 1], BFLOAT16),
+        );
+        assert_eq!(checkpoint_dtype(&weights), BFLOAT16);
+    }
+
+    /// Deterministic values in `[-scale, scale)` from a 64-bit LCG.
+    fn lcg(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// An evaluated MLX array as a safetensors view.
+    struct RawTensor {
+        dtype: safetensors::Dtype,
+        shape: Vec<usize>,
+        data: Vec<u8>,
+    }
+
+    impl RawTensor {
+        fn of(arr: &mlxcel_core::MlxArray) -> Self {
+            mlxcel_core::eval(arr);
+            let dtype = match mlxcel_core::array_dtype(arr) {
+                mlxcel_core::dtype::FLOAT16 => safetensors::Dtype::F16,
+                mlxcel_core::dtype::FLOAT32 => safetensors::Dtype::F32,
+                mlxcel_core::dtype::UINT32 => safetensors::Dtype::U32,
+                other => panic!("unexpected dtype {other}"),
+            };
+            Self {
+                dtype,
+                shape: mlxcel_core::array_shape(arr)
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                data: mlxcel_core::array_to_raw_bytes(arr),
+            }
+        }
+    }
+
+    impl safetensors::View for &RawTensor {
+        fn dtype(&self) -> safetensors::Dtype {
+            self.dtype
+        }
+        fn shape(&self) -> &[usize] {
+            &self.shape
+        }
+        fn data(&self) -> std::borrow::Cow<'_, [u8]> {
+            self.data.as_slice().into()
+        }
+        fn data_len(&self) -> usize {
+            self.data.len()
+        }
+    }
+
+    const TINY_STATE: i32 = 64;
+    const TINY_N_VOCAB: i32 = 51865;
+
+    /// A one-layer Whisper with random f16 weights, written twice: as an MLX
+    /// 4-bit export (every projection and the token embedding packed, as
+    /// `nn.quantize` packs them) and as the dense twin holding exactly the
+    /// dequantized values. Both directories carry a synthetic
+    /// `multilingual.tiktoken` and no `tokenizer.json`, like the mlx-community
+    /// exports.
+    fn write_tiny_pair(quant_dir: &Path, dense_dir: &Path) {
+        use mlxcel_core::dtype::FLOAT16;
+        let s = TINY_STATE;
+        let mut dense: Vec<(String, UniquePtr<mlxcel_core::MlxArray>)> = Vec::new();
+        let mut seed = 1u64;
+        let mut rand = |shape: &[i32], scale: f32| {
+            seed += 1;
+            let n = shape.iter().product::<i32>() as usize;
+            tensor(&lcg(n, seed, scale), shape, FLOAT16)
+        };
+        let mut linears: Vec<String> = Vec::new();
+        let mut push_block = |dense: &mut Vec<(String, UniquePtr<mlxcel_core::MlxArray>)>,
+                              prefix: &str,
+                              cross: bool| {
+            let mut attns = vec!["attn"];
+            if cross {
+                attns.push("cross_attn");
+            }
+            for attn in attns {
+                for proj in ["query", "key", "value", "out"] {
+                    let name = format!("{prefix}.{attn}.{proj}");
+                    dense.push((format!("{name}.weight"), rand(&[s, s], 0.2)));
+                    if proj != "key" {
+                        dense.push((format!("{name}.bias"), rand(&[s], 0.05)));
+                    }
+                    linears.push(name);
+                }
+                dense.push((format!("{prefix}.{attn}_ln.weight"), rand(&[s], 1.0)));
+                dense.push((format!("{prefix}.{attn}_ln.bias"), rand(&[s], 0.1)));
+            }
+            for (name, shape) in [("mlp1", [4 * s, s]), ("mlp2", [s, 4 * s])] {
+                dense.push((format!("{prefix}.{name}.weight"), rand(&shape, 0.2)));
+                dense.push((format!("{prefix}.{name}.bias"), rand(&[shape[0]], 0.05)));
+                linears.push(format!("{prefix}.{name}"));
+            }
+            dense.push((format!("{prefix}.mlp_ln.weight"), rand(&[s], 1.0)));
+            dense.push((format!("{prefix}.mlp_ln.bias"), rand(&[s], 0.1)));
+        };
+        push_block(&mut dense, "encoder.blocks.0", false);
+        push_block(&mut dense, "decoder.blocks.0", true);
+        dense.push(("encoder.conv1.weight".into(), rand(&[s, 3, 80], 0.1)));
+        dense.push(("encoder.conv1.bias".into(), rand(&[s], 0.05)));
+        dense.push(("encoder.conv2.weight".into(), rand(&[s, 3, s], 0.1)));
+        dense.push(("encoder.conv2.bias".into(), rand(&[s], 0.05)));
+        dense.push(("encoder.ln_post.weight".into(), rand(&[s], 1.0)));
+        dense.push(("encoder.ln_post.bias".into(), rand(&[s], 0.1)));
+        dense.push((
+            "decoder.token_embedding.weight".into(),
+            rand(&[TINY_N_VOCAB, s], 0.5),
+        ));
+        dense.push(("decoder.positional_embedding".into(), rand(&[16, s], 0.1)));
+        dense.push(("decoder.ln.weight".into(), rand(&[s], 1.0)));
+        dense.push(("decoder.ln.bias".into(), rand(&[s], 0.1)));
+        linears.push("decoder.token_embedding".into());
+
+        let (group_size, bits) = (64, 4);
+        let mut quant: Vec<(String, UniquePtr<mlxcel_core::MlxArray>)> = Vec::new();
+        let mut twin: Vec<(String, UniquePtr<mlxcel_core::MlxArray>)> = Vec::new();
+        for (key, value) in dense {
+            let Some(prefix) = key
+                .strip_suffix(".weight")
+                .filter(|p| linears.iter().any(|l| l == p))
+            else {
+                twin.push((key.clone(), mlxcel_core::copy(&value)));
+                quant.push((key, value));
+                continue;
+            };
+            let q = mlxcel_core::quantize_weights(&value, group_size, bits);
+            let (w, scales, biases) = (
+                mlxcel_core::quantized_weights_w(&q),
+                mlxcel_core::quantized_weights_scales(&q),
+                mlxcel_core::quantized_weights_biases(&q),
+            );
+            // SAFETY: `biases` outlives the call.
+            let deq = unsafe {
+                mlxcel_core::dequantize(
+                    &w,
+                    &scales,
+                    biases.as_ref().unwrap() as *const _,
+                    group_size,
+                    bits,
+                    "affine",
+                )
+            };
+            twin.push((key.clone(), mlxcel_core::astype(&deq, FLOAT16)));
+            quant.push((format!("{prefix}.scales"), scales));
+            quant.push((format!("{prefix}.biases"), biases));
+            quant.push((key, w));
+        }
+
+        let dims = json!({
+            "n_mels": 80, "n_audio_ctx": 8, "n_audio_state": s, "n_audio_head": 2,
+            "n_audio_layer": 1, "n_vocab": TINY_N_VOCAB, "n_text_ctx": 16, "n_text_state": s,
+            "n_text_head": 2, "n_text_layer": 1, "model_type": "whisper"
+        });
+        for (dir, tensors, quantized) in [(quant_dir, &quant, true), (dense_dir, &twin, false)] {
+            let mut config = dims.clone();
+            if quantized {
+                config["quantization"] = json!({ "group_size": group_size, "bits": bits });
+            }
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            let raw: Vec<(String, RawTensor)> = tensors
+                .iter()
+                .map(|(k, v)| (k.clone(), RawTensor::of(v)))
+                .collect();
+            let views: Vec<(&str, &RawTensor)> = raw.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+            tokenizer::tests::write_rank_file(dir, "multilingual.tiktoken", 50257);
+        }
+    }
+
+    /// Logits `[seq, n_vocab]` (f32) of the decoder over `tokens` for one mel.
+    fn tiny_logits(model: &WhisperModel, mel: &mlxcel_core::MlxArray, tokens: &[i32]) -> Vec<f32> {
+        let features = model.encoder.forward(mel);
+        let toks = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let n = model.decoder.num_layers();
+        let mut self_caches: Vec<Option<layers::KvCache>> = (0..n).map(|_| None).collect();
+        let mut cross_caches: Vec<Option<layers::KvCache>> = (0..n).map(|_| None).collect();
+        let logits =
+            model
+                .decoder
+                .forward(&toks, &features, 0, &mut self_caches, &mut cross_caches);
+        let logits = mlxcel_core::astype(&logits, mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&logits);
+        mlxcel_core::array_to_raw_bytes(&logits)
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn quantized_mlx_export_loads_and_matches_its_dequantized_twin() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let quant_dir = tempfile::tempdir().unwrap();
+        let dense_dir = tempfile::tempdir().unwrap();
+        write_tiny_pair(quant_dir.path(), dense_dir.path());
+
+        // No tokenizer.json in either directory: the rank file is the tokenizer.
+        let quant = WhisperModel::load(quant_dir.path()).expect("load the 4-bit export");
+        let dense = WhisperModel::load(dense_dir.path()).expect("load the dense twin");
+        assert_eq!(quant.dtype, mlxcel_core::dtype::FLOAT16);
+        assert_eq!(dense.dtype, mlxcel_core::dtype::FLOAT16);
+        assert_eq!(quant.tokenizer.sot, 50258);
+        assert!(quant.tokenizer.multilingual);
+
+        let mel = tensor(
+            &lcg(16 * 80, 99, 1.0),
+            &[1, 16, 80],
+            mlxcel_core::dtype::FLOAT16,
+        );
+        let tokens = quant.tokenizer.initial_tokens(Some("en"), false);
+        assert_eq!(tokens, vec![50258, 50259, 50359, 50363]);
+        let q = tiny_logits(&quant, &mel, &tokens);
+        let d = tiny_logits(&dense, &mel, &tokens);
+        assert_eq!(q.len(), tokens.len() * TINY_N_VOCAB as usize);
+        assert!(q.iter().all(|v| v.is_finite()));
+
+        // The packed matmuls and the dense ones over the same dequantized
+        // values differ only in f16 accumulation order.
+        let scale = d.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let max_diff = q
+            .iter()
+            .zip(&d)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(scale > 1.0, "degenerate logits: max |logit| {scale}");
+        assert!(
+            max_diff <= 0.02 * scale,
+            "4-bit logits drift from the dequantized twin: max diff {max_diff} vs max |logit| {scale}"
+        );
+        for (pos, (qr, dr)) in q
+            .chunks_exact(TINY_N_VOCAB as usize)
+            .zip(d.chunks_exact(TINY_N_VOCAB as usize))
+            .enumerate()
+        {
+            let argmax = |row: &[f32]| {
+                row.iter()
+                    .enumerate()
+                    .fold(
+                        (0, f32::NEG_INFINITY),
+                        |b, (i, &v)| if v > b.1 { (i, v) } else { b },
+                    )
+                    .0
+            };
+            assert_eq!(
+                argmax(qr),
+                argmax(dr),
+                "position {pos}: greedy pick differs"
+            );
+        }
     }
 }

@@ -1,9 +1,9 @@
 // Copyright 2025-2026 Lablup Inc.
 // SPDX-License-Identifier: Apache-2.0
 //! SAM 3D Body's body-only monocular human mesh predictor.
-mod backbone;
+pub(in crate::vision::dense) mod backbone;
 mod camera;
-mod config;
+pub(in crate::vision::dense) mod config;
 mod decoder;
 mod layers;
 mod mhr_body;

@@ -1195,6 +1195,7 @@ mod admission_join;
 mod admission_watermark;
 mod block_reclaim;
 mod budgeted_step;
+mod burst_donation;
 mod config;
 mod decode_graphs;
 mod decode_tick;
@@ -1308,6 +1309,10 @@ mod scheduler_qwen35_slice_guard_tests;
 #[cfg(test)]
 #[path = "../scheduler_completion_snapshot_tests.rs"]
 mod scheduler_completion_snapshot_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_burst_snapshot_tests.rs"]
+mod scheduler_burst_snapshot_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_quantized_snapshot_tests.rs"]

@@ -21,7 +21,7 @@
 //! attribution carried forward.
 
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, RgbImage, RgbaImage};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::interpolate::resize_bilinear_nhwc;
@@ -40,6 +40,8 @@ pub enum PillowResizeFilter {
     Bilinear,
     /// Pillow `Resampling.BICUBIC`.
     Bicubic,
+    /// Pillow `Resampling.LANCZOS` (truncated sinc, support 3).
+    Lanczos,
 }
 
 impl PillowResizeFilter {
@@ -47,17 +49,35 @@ impl PillowResizeFilter {
         match self {
             Self::Bilinear => 1.0,
             Self::Bicubic => 2.0,
+            Self::Lanczos => 3.0,
         }
     }
 
-    fn evaluate(self, mut value: f64) -> f64 {
-        value = value.abs();
+    fn evaluate(self, value: f64) -> f64 {
+        if let Self::Lanczos = self {
+            // Pillow's `lanczos_filter` keeps the half-open `[-3, 3)` window
+            // rather than folding the sign first.
+            let sinc = |x: f64| {
+                if x == 0.0 {
+                    1.0
+                } else {
+                    let x = x * std::f64::consts::PI;
+                    x.sin() / x
+                }
+            };
+            return if (-3.0..3.0).contains(&value) {
+                sinc(value) * sinc(value / 3.0)
+            } else {
+                0.0
+            };
+        }
+        let value = value.abs();
         match self {
             Self::Bilinear if value < 1.0 => 1.0 - value,
             Self::Bilinear => 0.0,
             Self::Bicubic if value < 1.0 => ((1.5 * value - 2.5) * value * value) + 1.0,
             Self::Bicubic if value < 2.0 => (((value - 5.0) * value + 8.0) * value - 4.0) * -0.5,
-            Self::Bicubic => 0.0,
+            Self::Bicubic | Self::Lanczos => 0.0,
         }
     }
 }
@@ -121,93 +141,162 @@ fn pillow_clip(value: i64) -> u8 {
     (value >> PILLOW_PRECISION_BITS).clamp(0, 255) as u8
 }
 
-fn resize_pillow_horizontal(
-    input: &RgbImage,
-    output_width: u32,
+/// One horizontal pass over interleaved `CHANNELS`-band 8-bit rows.
+fn resize_pillow_horizontal<const CHANNELS: usize>(
+    input: &[u8],
+    (input_width, height): (usize, usize),
+    output_width: usize,
     filter: PillowResizeFilter,
-) -> Result<RgbImage> {
-    let (input_width, height) = input.dimensions();
-    let table = pillow_coefficients(input_width as usize, output_width as usize, filter)?;
-    let mut output = RgbImage::new(output_width, height);
-    let output_data: &mut [u8] = output.as_mut();
-    for row in 0..height as usize {
-        for column in 0..output_width as usize {
+) -> Result<Vec<u8>> {
+    let table = pillow_coefficients(input_width, output_width, filter)?;
+    let mut output = vec![0; output_width * height * CHANNELS];
+    for row in 0..height {
+        for column in 0..output_width {
             let (start, used) = table.bounds[column];
             let weights = &table.values[column * table.taps..][..used];
-            for channel in 0..3 {
+            for channel in 0..CHANNELS {
                 let mut sum = PILLOW_ROUNDING;
                 for (tap, weight) in weights.iter().enumerate() {
-                    let value =
-                        input.as_raw()[((row * input_width as usize + start + tap) * 3) + channel];
+                    let value = input[((row * input_width + start + tap) * CHANNELS) + channel];
                     sum += i64::from(value) * i64::from(*weight);
                 }
-                output_data[((row * output_width as usize + column) * 3) + channel] =
-                    pillow_clip(sum);
+                output[((row * output_width + column) * CHANNELS) + channel] = pillow_clip(sum);
             }
         }
     }
     Ok(output)
 }
 
-fn resize_pillow_vertical(
-    input: &RgbImage,
-    output_height: u32,
+/// One vertical pass over interleaved `CHANNELS`-band 8-bit rows.
+fn resize_pillow_vertical<const CHANNELS: usize>(
+    input: &[u8],
+    (width, input_height): (usize, usize),
+    output_height: usize,
     filter: PillowResizeFilter,
-) -> Result<RgbImage> {
-    let (width, input_height) = input.dimensions();
-    let table = pillow_coefficients(input_height as usize, output_height as usize, filter)?;
-    let mut output = RgbImage::new(width, output_height);
-    let output_data: &mut [u8] = output.as_mut();
-    for row in 0..output_height as usize {
+) -> Result<Vec<u8>> {
+    let table = pillow_coefficients(input_height, output_height, filter)?;
+    let mut output = vec![0; width * output_height * CHANNELS];
+    for row in 0..output_height {
         let (start, used) = table.bounds[row];
         let weights = &table.values[row * table.taps..][..used];
-        for column in 0..width as usize {
-            for channel in 0..3 {
+        for column in 0..width {
+            for channel in 0..CHANNELS {
                 let mut sum = PILLOW_ROUNDING;
                 for (tap, weight) in weights.iter().enumerate() {
-                    let value =
-                        input.as_raw()[(((start + tap) * width as usize + column) * 3) + channel];
+                    let value = input[(((start + tap) * width + column) * CHANNELS) + channel];
                     sum += i64::from(value) * i64::from(*weight);
                 }
-                output_data[((row * width as usize + column) * 3) + channel] = pillow_clip(sum);
+                output[((row * width + column) * CHANNELS) + channel] = pillow_clip(sum);
             }
         }
     }
     Ok(output)
 }
 
-/// Resize RGB8 pixels with Pillow's fixed-point coefficient and pass ordering.
-pub fn resize_pillow_rgb8(
-    image: &RgbImage,
-    width: u32,
-    height: u32,
+/// Pillow's two-pass 8-bit resample of interleaved `CHANNELS`-band pixels.
+fn resize_pillow_u8<const CHANNELS: usize>(
+    input: &[u8],
+    (input_width, input_height): (u32, u32),
+    (width, height): (u32, u32),
     filter: PillowResizeFilter,
-) -> Result<RgbImage> {
+) -> Result<Vec<u8>> {
     ensure!(
         width > 0 && height > 0,
         "Pillow resize dimensions must be positive"
     );
-    let (input_width, input_height) = image.dimensions();
+    let (iw, ih, w, h) = (
+        input_width as usize,
+        input_height as usize,
+        width as usize,
+        height as usize,
+    );
     let horizontal = width != input_width;
     let vertical = height != input_height;
     let height_reduction = i64::from(input_height) - i64::from(height);
     let width_reduction = i64::from(input_width) - i64::from(width);
     let horizontal_first = !(height_reduction > 0 && height_reduction > width_reduction * 2);
     match (horizontal, vertical, horizontal_first) {
-        (false, false, _) => Ok(image.clone()),
-        (true, false, _) => resize_pillow_horizontal(image, width, filter),
-        (false, true, _) => resize_pillow_vertical(image, height, filter),
-        (true, true, true) => resize_pillow_vertical(
-            &resize_pillow_horizontal(image, width, filter)?,
-            height,
+        (false, false, _) => Ok(input.to_vec()),
+        (true, false, _) => resize_pillow_horizontal::<CHANNELS>(input, (iw, ih), w, filter),
+        (false, true, _) => resize_pillow_vertical::<CHANNELS>(input, (iw, ih), h, filter),
+        (true, true, true) => resize_pillow_vertical::<CHANNELS>(
+            &resize_pillow_horizontal::<CHANNELS>(input, (iw, ih), w, filter)?,
+            (w, ih),
+            h,
             filter,
         ),
-        (true, true, false) => resize_pillow_horizontal(
-            &resize_pillow_vertical(image, height, filter)?,
-            width,
+        (true, true, false) => resize_pillow_horizontal::<CHANNELS>(
+            &resize_pillow_vertical::<CHANNELS>(input, (iw, ih), h, filter)?,
+            (iw, h),
+            w,
             filter,
         ),
     }
+}
+
+/// Resize RGB8 pixels with Pillow's fixed-point coefficient and pass ordering.
+///
+/// Used by: `resize_rgb8_bilinear_nhwc_f32` in this module, the DINOv2
+/// resize (`dinov2_resize.rs`), the MAGE-Flow conditioner and pipeline, the
+/// Nemotron Parse processor, the DeepSeek-OCR, Falcon OCR, Granite Docling,
+/// MiniCPM-OCR and OXR processors, and the SAM 3 real-checkpoint tests.
+/// Regenerate the list with
+/// `git grep -ln 'resize_pillow_rgb8(' -- src`.
+pub fn resize_pillow_rgb8(
+    image: &RgbImage,
+    width: u32,
+    height: u32,
+    filter: PillowResizeFilter,
+) -> Result<RgbImage> {
+    let data = resize_pillow_u8::<3>(image.as_raw(), image.dimensions(), (width, height), filter)?;
+    RgbImage::from_raw(width, height, data).context("Pillow RGB resize produced a short buffer")
+}
+
+/// Pillow `MULDIV255`: `a * b / 255` with its integer rounding.
+fn pillow_muldiv255(a: u8, b: u8) -> u8 {
+    let tmp = u32::from(a) * u32::from(b) + 128;
+    (((tmp >> 8) + tmp) >> 8) as u8
+}
+
+/// Pillow's resize of an `RGBA` image: convert to premultiplied `RGBa`,
+/// resample all four bands, and convert back (integer division by alpha,
+/// with fully transparent and opaque pixels copied unchanged).
+///
+/// Used by: IDOL preprocessing (`src/vision/dense/idol/preprocess.rs`).
+pub fn resize_pillow_rgba8(
+    image: &RgbaImage,
+    width: u32,
+    height: u32,
+    filter: PillowResizeFilter,
+) -> Result<RgbaImage> {
+    ensure!(
+        width > 0 && height > 0,
+        "Pillow resize dimensions must be positive"
+    );
+    // `Image.resize` returns `self.copy()` before converting to `RGBa` when
+    // the size is unchanged, so a translucent pixel keeps its exact value
+    // instead of taking the lossy premultiply round trip.
+    if image.dimensions() == (width, height) {
+        return Ok(image.clone());
+    }
+    let mut premultiplied = image.as_raw().clone();
+    for pixel in premultiplied.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        for value in &mut pixel[..3] {
+            *value = pillow_muldiv255(*value, alpha);
+        }
+    }
+    let mut data =
+        resize_pillow_u8::<4>(&premultiplied, image.dimensions(), (width, height), filter)?;
+    for pixel in data.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for value in &mut pixel[..3] {
+                *value = (255 * u32::from(*value) / alpha).min(255) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, data).context("Pillow RGBA resize produced a short buffer")
 }
 
 /// Source pixel contributions to each output coordinate for INTER_AREA.

@@ -40,6 +40,44 @@ fn reference_shuffle_and_positions() {
     }
 }
 
+#[test]
+fn shuffle_and_positions_match_upstream_fixture() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // tests/fixtures/granite_docling/connector_reference.json, generated from
+    // mlx-vlm 4a59281a granite_docling/vision.py (pixel_shuffle, sincos_position_embedding).
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/granite_docling/connector_reference.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let input: Vec<_> = (0..128).map(|i| i as f32).collect();
+    let x = mx::from_slice_f32(&input, &[1, 64, 2]);
+    for key in ["pixel_shuffle", "pixel_shuffle_s2"] {
+        let case = &fixture[key];
+        let scale = case["scale_factor"].as_i64().unwrap() as i32;
+        let shuffled = pixel_shuffle(&x, 8, scale);
+        let shape: Vec<i32> = serde_json::from_value(case["shape"].clone()).unwrap();
+        assert_eq!(mx::array_shape(&shuffled), shape);
+        let expected: Vec<f32> = case["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(array_to_vec_f32(&shuffled), expected, "{key}");
+    }
+    let sincos_case = &fixture["sincos"];
+    let table = sincos(
+        sincos_case["embed_dim"].as_i64().unwrap() as i32,
+        sincos_case["grid_size"].as_i64().unwrap() as i32,
+    );
+    let expected = sincos_case["values"].as_array().unwrap();
+    let actual = array_to_vec_f32(&table);
+    assert_eq!(actual.len(), expected.len());
+    for (a, e) in actual.iter().zip(expected) {
+        assert_eq!(*a, e.as_f64().unwrap() as f32);
+    }
+}
+
 fn config() -> GraniteDoclingVisionConfig {
     GraniteDoclingVisionConfig {
         hidden_size: 64,

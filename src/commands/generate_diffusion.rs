@@ -76,13 +76,13 @@ fn parse_sampler_kind(name: &str) -> Result<DiffusionSamplerKind> {
     }
 }
 
-fn diffusion_options_from_args(args: &GenerateArgs) -> Result<DiffusionGenerateOptions> {
+pub(crate) fn diffusion_options_from_args(args: &GenerateArgs) -> Result<DiffusionGenerateOptions> {
     let diffusion = &args.generation.diffusion;
     Ok(DiffusionGenerateOptions {
         max_new_tokens: args.generation.max_tokens,
         temperature: args.sampling.temp,
         sampler: parse_sampler_kind(&diffusion.diffusion_sampler)?,
-        confidence_threshold: diffusion.diffusion_threshold,
+        confidence_threshold: diffusion.diffusion_threshold.unwrap_or(0.9),
         max_denoising_steps: diffusion.max_denoising_steps,
         min_canvas_length: diffusion.diffusion_min_canvas_length,
         max_canvas_length: diffusion.diffusion_max_canvas_length,

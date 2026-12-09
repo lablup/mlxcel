@@ -197,7 +197,7 @@ pub struct Gemma4MtpTargetAdapter<'a> {
     /// full-prompt prefill byte-for-byte.
     prefill_start_offset: usize,
     /// Serving prefill geometry; zero keeps a single prompt forward.
-    prefill_chunk_size: usize,
+    prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk,
     /// Snapshot boundaries the classic scheduler splits its prefill at (the
     /// history boundary of issue #1143, plus the system-prompt root of #2885
     /// when enabled); see [`mtp_prefill_ranges`].
@@ -217,7 +217,7 @@ pub struct Gemma4MtpTargetAdapter<'a> {
 pub(crate) fn mtp_prefill_ranges(
     start: usize,
     len: usize,
-    chunk_size: usize,
+    chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     boundary: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
 ) -> Vec<std::ops::Range<usize>> {
     // The classic partition itself (#2170): token input, chunkable, no tile
@@ -380,7 +380,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
             state: StateSource::Fallback,
             rotating_buffer_size: mtp_rotating_buffer_size(block_size),
             prefill_start_offset: 0,
-            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
             prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         }
     }
@@ -405,7 +405,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
             },
             rotating_buffer_size: mtp_rotating_buffer_size(block_size),
             prefill_start_offset: 0,
-            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
             prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         }
     }
@@ -437,8 +437,11 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
     /// Match the scheduler's classic prefill geometry on corrected 31B/12B
     /// target. Other Gemma variants retain their existing prefill path.
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
-        self.prefill_chunk_size = chunk_size;
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
+        self.prefill_chunk_size = chunk_size.into();
         self
     }
 
@@ -1165,7 +1168,10 @@ impl<'a> Gemma4VLMtpTargetAdapter<'a> {
 
     /// Forward the scheduler's classic prefill chunk size to the text target.
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
         self.inner = self.inner.with_prefill_chunk_size(chunk_size);
         self
     }
@@ -1320,7 +1326,10 @@ impl<'a> Gemma4UnifiedMtpTargetAdapter<'a> {
 
     /// Forward the scheduler's classic prefill chunk size to the text target.
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
         self.inner = self.inner.with_prefill_chunk_size(chunk_size);
         self
     }
@@ -1507,7 +1516,7 @@ pub struct Gemma4MtpBatchedTargetAdapter<'a> {
     /// Classic serving prefill chunk size, used by the per-row prefill on the
     /// row-wise geometries (issue #2190); zero keeps one forward per segment.
     /// Mirrors [`Gemma4MtpTargetAdapter`]'s field of the same name.
-    prefill_chunk_size: usize,
+    prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk,
     /// Per-row chat history boundary (issue #1143) for that prefill; `None`
     /// rows, and rows past the end of this vector, have no boundary.
     prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
@@ -1543,7 +1552,7 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
             rotating_buffer_size,
             positions: RefCell::new(vec![0; batch_size]),
             left_padding: RefCell::new(vec![0; batch_size]),
-            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
             prefill_boundaries: Vec::new(),
         }
     }
@@ -1551,8 +1560,11 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
     /// Use the serving prefill chunk size for the per-row prefill the
     /// row-wise geometries take (issue #2190). Zero means one forward.
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
-        self.prefill_chunk_size = chunk_size;
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
+        self.prefill_chunk_size = chunk_size.into();
         self
     }
 
@@ -2577,7 +2589,10 @@ impl<'a> Gemma4VLMtpBatchedTargetAdapter<'a> {
 
     /// See [`Gemma4MtpBatchedTargetAdapter::with_prefill_chunk_size`].
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
         self.inner = self.inner.with_prefill_chunk_size(chunk_size);
         self
     }
@@ -2715,7 +2730,10 @@ impl<'a> Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
 
     /// See [`Gemma4MtpBatchedTargetAdapter::with_prefill_chunk_size`].
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
         self.inner = self.inner.with_prefill_chunk_size(chunk_size);
         self
     }

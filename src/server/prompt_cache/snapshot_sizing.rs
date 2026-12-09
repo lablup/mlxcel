@@ -356,6 +356,14 @@ fn model_types(config: &Value) -> Vec<String> {
     types
 }
 
+/// Whether the config belongs to the `qwen4_exp` family (Qwen3.8-Flash-Next
+/// and the `qwen4_moe` aliases), through the one shared alias list.
+fn is_qwen4_exp_family(config: &Value) -> bool {
+    model_types(config)
+        .iter()
+        .any(|mt| mlxcel_core::drafter::is_qwen4_exp_family_model_type(mt))
+}
+
 fn snapshot_family_is_model_aware(
     config: &Value,
     kind: KvArchKind,
@@ -623,7 +631,7 @@ fn qwen4_exp_state_bytes(config: &Value, representative_tokens: u64) -> usize {
     const FLOAT32: u64 = 4;
     const STREAM: u64 = 2;
     let text = text_config(config);
-    if !model_types(config).iter().any(|mt| mt == "qwen4_exp") {
+    if !is_qwen4_exp_family(config) {
         return 0;
     }
     let Some(num_layers) = get_u64(text, LAYER_COUNT_KEYS) else {

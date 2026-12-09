@@ -349,6 +349,11 @@ fn fixture_ids() -> Vec<i32> {
 
 #[test]
 fn caption_streams_have_the_query_and_text_shapes_for_the_fixture_prompt() {
+    // The fixture backbone stacks f16 MoE planes, and MLX's `gather_mm` CPU
+    // backend implements float32 only, so the load is refused there.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let config = tiny_config();
     let encoder = TextEncoder::build(None, &config, tiny_weights(&config)).unwrap();
     let ids = fixture_ids();
@@ -380,6 +385,10 @@ fn caption_streams_have_the_query_and_text_shapes_for_the_fixture_prompt() {
 
 #[test]
 fn the_query_span_reads_the_learned_tokens_not_the_patch_embedding() {
+    // Same f16 MoE fixture as the shape test above.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let config = tiny_config();
     let ids = fixture_ids();
     let encode = |w: TextEncoderWeights| {

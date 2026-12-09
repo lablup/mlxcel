@@ -109,7 +109,7 @@ pub(crate) struct Learnable2DInterpPosEmb {
     resample: PosEmbResample,
 }
 
-// Used by: encoders::lfm2_vl, encoders::kimi_vl
+// Used by: encoders::lfm2_vl, encoders::kimi_vl, connectors::granite_embedding_vision
 impl Learnable2DInterpPosEmb {
     pub(crate) fn from_weights(
         weights: &WeightMap,

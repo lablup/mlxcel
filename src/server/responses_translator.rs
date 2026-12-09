@@ -635,6 +635,11 @@ fn input_items_to_messages(items: &[ResponseInputItem]) -> Result<Vec<Message>, 
             | ResponseInputItem::McpApprovalResponse { .. } => {
                 return Err("MCP item was not lowered before rendering".to_string());
             }
+            ResponseInputItem::CompactionTrigger => {
+                // A trigger is answered before rendering: the route strips it
+                // and runs the compaction path instead of a generation.
+                return Err("compaction_trigger was not stripped before rendering".to_string());
+            }
             ResponseInputItem::Reasoning { content } => {
                 // Buffer the reasoning text and attach it to the following
                 // assistant turn (issue #362) so templates that render

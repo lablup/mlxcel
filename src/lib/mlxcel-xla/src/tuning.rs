@@ -18,10 +18,13 @@
 //! is applied first (issue #2873). The specs are plain MLIR assets so they can
 //! be inspected and reviewed like any other compiler input.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 /// ROCm lowering-tuning spec for the contraction shapes the compiler defaults
-/// lower poorly on gfx1151 (issues #2873, #2921, #2956).
+/// lower poorly on gfx1151 (issues #2873, #2921, #2956). The gfx11-only
+/// prefill projection match of issue #3763 is spliced in by
+/// [`rocm_tuning_spec_for`].
 ///
 /// The compiler's default tile for a rank-1 vecmat is `thread = [8, 0]`,
 /// `workgroup = [256, 0]` for every width at or above 2048, so the launch
@@ -67,27 +70,95 @@ use std::path::Path;
 pub(crate) const ROCM_BIGK_VECMAT_TUNING: &str =
     include_str!("../assets/rocm/bigk_vecmat_tuning.mlir");
 
-/// Write [`ROCM_BIGK_VECMAT_TUNING`] under a content-addressed name in `dir` and
-/// return the `--iree-codegen-tuning-spec-path` flag that selects it.
+/// gfx11-only fifth match: the batched prefill projection (an `[M, K]` f16
+/// activation by an `[N, K]` checkpoint-layout f16 weight into f32, M a
+/// multiple of 128 in [128, 512]). The compiler default for that range needs
+/// more than 256 VGPRs per wave and the LLVM AMDGPU backend of IREE 3.14
+/// spills it inside the main loop, which cost the hip batched engine 17% on
+/// llama-3.2-1b (issue #3763). The replacement 256-thread `128 x 64` tile
+/// needs no scratch and gives bit-identical results, but it names the RDNA3
+/// WMMA intrinsic (`WMMAR3_F32_16x16x16_F16`): gfx12 cannot select it and
+/// CDNA (gfx9) has no WMMA, so the compile fails there. It was measured only
+/// on gfx1151, so only gfx11 targets get it; see the asset for the numbers.
+pub(crate) const ROCM_GFX11_PREFILL_PROJECTION: &str =
+    include_str!("../assets/rocm/gfx11_prefill_projection_tuning.mlir");
+
+/// The `@__kernel_config` entrypoint, the splice point for the gfx11 match.
+const ENTRYPOINT_DEF: &str = "  transform.named_sequence @__kernel_config(";
+/// The base spec's last `foreach_match` arm, after which the gfx11 arm goes.
+const LAST_BASE_ARM: &str = "      @match_gqa_context -> @apply_op_config\n";
+
+/// Whether `rocm_target` (an `--iree-rocm-target` value such as `gfx1151`)
+/// gets the gfx11 prefill projection match: the RDNA3 family whose WMMA
+/// intrinsic the match names.
+pub(crate) fn rocm_target_gets_prefill_projection(rocm_target: &str) -> bool {
+    rocm_target.starts_with("gfx11")
+}
+
+/// The ROCm tuning spec for `rocm_target`: [`ROCM_BIGK_VECMAT_TUNING`]
+/// unchanged, plus [`ROCM_GFX11_PREFILL_PROJECTION`] spliced in before the
+/// entrypoint and wired as its last arm on gfx11 targets.
+pub(crate) fn rocm_tuning_spec_for(rocm_target: &str) -> Result<Cow<'static, str>, String> {
+    if !rocm_target_gets_prefill_projection(rocm_target) {
+        return Ok(Cow::Borrowed(ROCM_BIGK_VECMAT_TUNING));
+    }
+    let base = ROCM_BIGK_VECMAT_TUNING;
+    let (Some(entry), Some(arm)) = (base.find(ENTRYPOINT_DEF), base.find(LAST_BASE_ARM)) else {
+        return Err("ROCm tuning spec: the gfx11 splice points are missing".to_string());
+    };
+    if arm < entry {
+        return Err("ROCm tuning spec: the last match arm precedes the entrypoint".to_string());
+    }
+    let arm_end = arm + LAST_BASE_ARM.len();
+    let mut spec = String::with_capacity(base.len() + ROCM_GFX11_PREFILL_PROJECTION.len() + 64);
+    spec.push_str(&base[..entry]);
+    spec.push_str(ROCM_GFX11_PREFILL_PROJECTION);
+    spec.push('\n');
+    spec.push_str(&base[entry..arm]);
+    spec.push_str("      @match_gqa_context -> @apply_op_config,\n");
+    spec.push_str("      @match_prefill_projection -> @apply_op_config\n");
+    spec.push_str(&base[arm_end..]);
+    Ok(Cow::Owned(spec))
+}
+
+/// Write the tuning spec for `rocm_target` ([`rocm_tuning_spec_for`]) under a
+/// content-addressed name in `dir` and return the
+/// `--iree-codegen-tuning-spec-path` flag that selects it.
 ///
 /// The content hash goes into both the file name and the flag, so changing the
 /// spec changes the vmfb cache key instead of silently reusing a stale build.
-pub(crate) fn rocm_tuning_spec_flag_in(dir: &Path) -> Result<String, String> {
+/// The gfx11 variant also carries a `gfx11` infix, so a cache directory
+/// shared across targets keeps the two variants apart by name as well as by
+/// hash.
+pub(crate) fn rocm_tuning_spec_flag_in(dir: &Path, rocm_target: &str) -> Result<String, String> {
     use std::hash::{Hash, Hasher};
+    let spec = rocm_tuning_spec_for(rocm_target)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ROCM_BIGK_VECMAT_TUNING.hash(&mut h);
+    spec.as_ref().hash(&mut h);
+    let variant = if rocm_target_gets_prefill_projection(rocm_target) {
+        "gfx11-"
+    } else {
+        ""
+    };
     // The compiler reads the spec back, so an existing file is used only when
     // it and `dir` are private to the current user (#3248).
-    let wanted = dir.join(format!("rocm-bigk-vecmat-{:016x}.mlir", h.finish()));
+    let wanted = dir.join(format!(
+        "rocm-bigk-vecmat-{variant}{:016x}.mlir",
+        h.finish()
+    ));
     let path = crate::cache_dir::artifact_slot(&wanted, &[])?;
     if !path.is_file() {
-        crate::cache_dir::write_private_atomic(&path, ROCM_BIGK_VECMAT_TUNING.as_bytes())?;
+        crate::cache_dir::write_private_atomic(&path, spec.as_bytes())?;
     }
     Ok(format!(
         "--iree-codegen-tuning-spec-path={}",
         path.display()
     ))
 }
+
+#[cfg(test)]
+#[path = "tuning_prefill_tests.rs"]
+mod prefill_tests;
 
 #[cfg(test)]
 mod tests {
@@ -120,7 +191,12 @@ mod tests {
             std::env::temp_dir().join(format!("mlxcel-rocm-tuning-apply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the scratch directory");
-        let spec = rocm_tuning_spec_flag_in(&dir).expect("write the spec");
+        // Cross-compiling is enough to observe the selected configs, so the
+        // matcher test pins the measured architecture unless the caller names
+        // another one.
+        let rocm_target =
+            std::env::var("MLXCEL_XLA_ROCM_TARGET").unwrap_or_else(|_| "gfx1151".to_string());
+        let spec = rocm_tuning_spec_flag_in(&dir, &rocm_target).expect("write the spec");
 
         // The graph the `hip` engine compiles for a single-sequence decode: the
         // `InOut` layout with f16-resident projections. The other layouts and
@@ -134,11 +210,6 @@ mod tests {
         let dumped = dir.join("configurations");
         std::fs::create_dir_all(&dumped).expect("create the dump directory");
 
-        // Cross-compiling is enough to observe the selected configs, so the
-        // matcher test pins the measured architecture unless the caller names
-        // another one.
-        let rocm_target =
-            std::env::var("MLXCEL_XLA_ROCM_TARGET").unwrap_or_else(|_| "gfx1151".to_string());
         let mut cmd = Command::new(&compiler);
         cmd.arg("--iree-input-type=stablehlo");
         for flag in
@@ -232,7 +303,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("mlxcel-rocm-tuning-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let flag = rocm_tuning_spec_flag_in(&dir).expect("write the spec");
+        let flag = rocm_tuning_spec_flag_in(&dir, "gfx1201").expect("write the spec");
         let path = std::path::PathBuf::from(
             flag.strip_prefix("--iree-codegen-tuning-spec-path=")
                 .expect("the flag names the spec path"),
@@ -249,7 +320,7 @@ mod tests {
         );
         assert_eq!(
             flag,
-            rocm_tuning_spec_flag_in(&dir).expect("reuse the spec"),
+            rocm_tuning_spec_flag_in(&dir, "gfx1201").expect("reuse the spec"),
             "the same contents keep the same cache name"
         );
         std::fs::remove_dir_all(&dir).ok();

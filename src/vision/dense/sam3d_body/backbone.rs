@@ -67,6 +67,11 @@ impl Attention {
         let patches = mx::array_shape(sin)[0];
         ensure!(dims[1] > patches, "Body attention requires CLS prefix");
         let (q, k) = apply_rope(&q, &k, sin, cos, (dims[1] - patches) as usize)?;
+        // The rotation runs in f32. Return q and k to the value dtype, as
+        // IDOL's DINOv3 does for its half-precision tower; an F32 Body tower
+        // is unchanged.
+        let dtype = mx::array_dtype(&v);
+        let (q, k) = (as_dtype(&q, dtype), as_dtype(&k, dtype));
         let scale = (self.head_dim as f64).powf(-0.5) as f32;
         // SAFETY: projections and RoPE produce compatible BHND arrays;
         // null denotes the upstream unmasked fast SDPA call.
@@ -213,6 +218,35 @@ impl Backbone {
         })
     }
     pub fn forward(&self, image: &MlxArray) -> Result<Array> {
+        ensure!(
+            mx::array_dtype(image) == mx::dtype::FLOAT32,
+            "Body backbone input must be F32"
+        );
+        let x = self.forward_tokens(image)?;
+        let dims = mx::array_shape(image);
+        let (batch, height, width) = (
+            dims[0],
+            dims[1] / self.patch_size,
+            dims[2] / self.patch_size,
+        );
+        let tokens = mx::array_shape(&x)[1];
+        let x = mx::slice(
+            &x,
+            &[0, 1 + self.storage_count, 0],
+            &[batch, tokens, self.channels],
+        );
+        Ok(mx::reshape(&x, &[batch, height, width, self.channels]))
+    }
+
+    /// Every normalized token, `[B, 1 + storage + patches, C]`: the CLS token,
+    /// the storage (register) tokens, then the patches in row-major order.
+    ///
+    /// SAM 3D Body passes an F32 image ([`Self::forward`]); IDOL passes its
+    /// DINOv3 input in the tower's half-precision dtype, as upstream does.
+    ///
+    /// Used by: SAM 3D Body (through [`Self::forward`]) and IDOL's DINOv3
+    /// conditioning (`src/vision/dense/idol/conditioning.rs`).
+    pub(in crate::vision::dense) fn forward_tokens(&self, image: &MlxArray) -> Result<Array> {
         let dims = mx::array_shape(image);
         ensure!(
             dims.len() == 4
@@ -223,8 +257,11 @@ impl Backbone {
             "Body backbone expects configured NHWC RGB image, got {dims:?}"
         );
         ensure!(
-            mx::array_dtype(image) == mx::dtype::FLOAT32,
-            "Body backbone input must be F32"
+            matches!(
+                mx::array_dtype(image),
+                mx::dtype::FLOAT32 | mx::dtype::BFLOAT16 | mx::dtype::FLOAT16
+            ),
+            "Body backbone input must be floating point"
         );
         let (batch, height, width) = (
             dims[0],
@@ -281,13 +318,7 @@ impl Backbone {
         for block in &self.blocks {
             x = block.forward(&x, &sin, &cos)?;
         }
-        let x = self.norm.forward(&x);
-        let x = mx::slice(
-            &x,
-            &[0, 1 + self.storage_count, 0],
-            &[batch, tokens, self.channels],
-        );
-        Ok(mx::reshape(&x, &[batch, height, width, self.channels]))
+        Ok(self.norm.forward(&x))
     }
 }
 

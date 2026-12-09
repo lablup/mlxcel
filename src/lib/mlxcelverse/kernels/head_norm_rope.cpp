@@ -207,16 +207,14 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
             const float sintheta = sin_t[p];
             const float x1 = (float)sx[p];
             const float x2 = (float)sx[p + half];
-            // Contracted as nvcc contracts MLX's own kernels, so the result
-            // matches them bit for bit (NVRTC left to itself picked a
-            // different fma for a few elements in 10^4). One row without a
-            // table runs MLX's `rope_single`, which contracts the second
-            // output the other way round from the batched `rope`.
+            // The FMA sequence of the RoPE overlay's `rope_rotate`, so the
+            // result matches `fast::rope` bit for bit (NVRTC left to itself
+            // picked a different fma for a few elements in 10^4). Every RoPE
+            // kernel there, `rope_single` included, rotates this way since
+            // lablup/mlxcel#3825.
             float rx;
             if (i < half) {
                 rx = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
-            } else if constexpr (SingleRow) {
-                rx = __fmaf_rn(x2, costheta, __fmul_rn(x1, sintheta));
             } else {
                 rx = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
             }
@@ -341,7 +339,6 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"Heads", heads},
             {"RopeHalf", rope_dims / 2},
             {"UseFreqs", use_freqs},
-            {"SingleRow", batch == 1 && tokens == 1 && !use_freqs},
             {"EpsBits", float_bits(eps)},
             {"EpsVBits", float_bits(eps_v)},
             {"Log2BaseBits", float_bits(std::log2(base))},

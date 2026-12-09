@@ -54,6 +54,7 @@ use mlxcel_core::mla::{LatentWindow, MlaGeometry};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::MLAAttention;
+use super::share::RowSelection;
 
 /// Environment variable naming a file the decode-step top-k selections are
 /// appended to, one line per layer per step: `layer<TAB>kv_len<TAB>` and the
@@ -127,29 +128,40 @@ impl MLAAttention {
     /// when it selects any. Nothing but the indexer columns is dequantized.
     ///
     /// `index_query` is the step's `(indexer query, indexer weights)`, absent
-    /// when the layer has no indexer. Returns the selected window and whether
-    /// a top-k was applied.
+    /// when the layer has no indexer. `selection` says whether this layer
+    /// selects with its own indexer or attends with its producer's selection
+    /// (a `shared` layer, whose window holds no indexer columns). Returns the
+    /// selected window, whether a top-k was applied, and the layer's own
+    /// selection (`None` on a `shared` layer).
     pub(super) fn select_quantized_window(
         &self,
         window: LatentWindow,
         index_query: Option<(&MlxArray, &MlxArray)>,
         mask: Option<&MlxArray>,
-    ) -> (LatentWindow, bool) {
+        selection: RowSelection<'_>,
+    ) -> (LatentWindow, bool, Option<UniquePtr<MlxArray>>) {
         let rank = self.kv_lora_rank;
-        let indices = match (&self.indexer, index_query) {
-            (Some(indexer), Some((query, weights))) => {
+        let own = match (selection, &self.indexer, index_query) {
+            (RowSelection::Own, Some(indexer), Some((query, weights))) => {
                 let keys = window.dense_key_columns(rank, window.key_width());
                 indexer.top_indices(query, &keys, weights, mask)
             }
             _ => None,
         };
         let latent = window.narrow_keys(0, rank);
+        let indices = match selection {
+            RowSelection::Own => own.as_deref(),
+            RowSelection::Shared(indices) => indices,
+        };
         match indices {
             Some(indices) => {
-                trace_topk(self.layer, || latent.seq_len(), &indices);
-                (latent.gather_rows(&indices), true)
+                if matches!(selection, RowSelection::Own) {
+                    trace_topk(self.layer, || latent.seq_len(), indices);
+                }
+                let gathered = latent.gather_rows(indices);
+                (gathered, true, own)
             }
-            None => (latent, false),
+            None => (latent, false, own),
         }
     }
 
@@ -159,6 +171,9 @@ impl MLAAttention {
     /// A step whose top-k was applied attends maskless, as the fp16 sparse
     /// decode does: every gathered position is causally valid and the caller's
     /// mask is indexed by the ungathered positions.
+    ///
+    /// Returns the output and the layer's own selection, as
+    /// [`Self::select_quantized_window`].
     pub(super) fn quantized_decode(
         &self,
         window: LatentWindow,
@@ -166,8 +181,10 @@ impl MLAAttention {
         q_pe: &MlxArray,
         index_query: Option<(&MlxArray, &MlxArray)>,
         mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        let (selected, sparse) = self.select_quantized_window(window, index_query, mask);
+        selection: RowSelection<'_>,
+    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
+        let (selected, sparse, own) =
+            self.select_quantized_window(window, index_query, mask, selection);
         let LatentWindow::Quantized {
             ckv_q,
             scales,
@@ -179,7 +196,7 @@ impl MLAAttention {
         else {
             unreachable!("selection keeps a quantized window quantized")
         };
-        mlxcel_core::mla::quantized_absorbed_attention(
+        let output = mlxcel_core::mla::quantized_absorbed_attention(
             q_projected,
             q_pe,
             &ckv_q,
@@ -190,6 +207,7 @@ impl MLAAttention {
             group_size,
             self.scale,
             if sparse { None } else { mask },
-        )
+        );
+        (output, own)
     }
 }

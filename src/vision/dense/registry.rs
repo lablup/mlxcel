@@ -48,6 +48,12 @@ pub static FAMILIES: &[DenseFamily] = &[
         load: super::sam3d_objects::load,
     },
     DenseFamily {
+        model_type: "idol",
+        supports_prompts: false,
+        supports_sidecars: false,
+        load: super::idol::load,
+    },
+    DenseFamily {
         model_type: "dinov2",
         supports_prompts: false,
         supports_sidecars: false,
@@ -114,6 +120,7 @@ pub const KNOWN_MODEL_TYPES: &[&str] = &[
     "depth_pro_2",
     "dinov2",
     "dinov2_with_registers",
+    "idol",
     "moge3",
     "sam3",
     "sam3_video",
@@ -156,6 +163,10 @@ pub(super) fn read_checkpoint_config<T: serde::de::DeserializeOwned>(path: &Path
 fn checkpoint_model_type(path: &Path) -> Result<String> {
     let config_path = path.join("config.json");
     let config: Value = read_checkpoint_config(path)?;
+    // `speridlabs/idol` publishes no `model_type`; its network layout names it.
+    if super::idol::is_idol_config(&config) {
+        return Ok("idol".into());
+    }
     config
         .get("model_type")
         .and_then(Value::as_str)

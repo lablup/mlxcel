@@ -495,7 +495,8 @@ pub fn attend_batched(
 /// not repeatedly copy growing intermediates as the batch gets wider.
 ///
 /// Used by: [`attend_batched`], `models::gemma3::Attention::forward_batched_decode`,
-/// `models::llama4::CxxAttention::forward_batched_decode_rows`.
+/// `models::llama4::CxxAttention::forward_batched_decode_rows`,
+/// `models::ricursive::RicursiveAttention::forward_batched_decode`.
 pub fn attend_batched_rows<C: KvAttention>(
     q_batched: &MlxArray,
     k_batched: &MlxArray,

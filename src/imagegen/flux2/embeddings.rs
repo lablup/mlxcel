@@ -22,7 +22,8 @@
 //! Every scalar constant is created in the dtype of the array it meets, so the
 //! MLX promotion here matches upstream's weakly typed Python scalars.
 //!
-//! Used by: Flux2, Bonsai.
+//! Used by: Flux2, Bonsai, and Flux3 (`timestep_embedding`, `pos_embed`,
+//! `layer_norm`, `modulate`, `split_last`).
 
 use anyhow::{Context, Result, anyhow};
 use mlxcel_core::layers::UnifiedLinear;

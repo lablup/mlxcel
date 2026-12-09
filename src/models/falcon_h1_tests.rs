@@ -13,12 +13,13 @@
 // limitations under the License.
 
 //! Unit tests for Falcon-H1 config parsing and the config-derived Mamba2
-//! geometry, the pre-folded-multiplier tied-head factor, and gate selection.
+//! geometry, the tied-head factor, and gate selection.
 //!
 //! These cover the checkpoint-free surface: that the `falcon_h1` `config.json`
 //! deserializes into `ModelArgs`, that the conv/projection geometry derives
 //! correctly, that the tied-head runtime factor is `lm_head / embedding`
-//! (the only multiplier applied at runtime), that `mamba_rms_norm` gate
+//! (applied at runtime with `key_multiplier`; the other multipliers are
+//! folded, see `falcon_h1_mup_tests.rs`), that `mamba_rms_norm` gate
 //! selection follows the config, and that the multiplier and EOS defaults are
 //! safe. The numeric correctness of the parallel SSM + attention hybrid is
 //! validated end-to-end against the real `mlx-community`
@@ -152,6 +153,24 @@ fn falcon_h1_multipliers_default_to_one_when_absent() {
     assert_eq!(args.embedding_multiplier, 1.0);
     assert_eq!(args.lm_head_multiplier, 1.0);
     assert_eq!(args.tied_head_factor(), 1.0);
+
+    // The same holds for every other multiplier, so a config that predates
+    // them neither folds nor scales anything.
+    let none = bare
+        .replace("\"attention_in_multiplier\": 1.0,", "")
+        .replace("\"attention_out_multiplier\": 1.0,", "")
+        .replace("\"key_multiplier\": 1.0,", "")
+        .replace("\"ssm_in_multiplier\": 1.0,", "")
+        .replace("\"ssm_out_multiplier\": 1.0,", "");
+    let args: ModelArgs = serde_json::from_str(&none).expect("parse config without multipliers");
+    assert_eq!(args.attention_in_multiplier, 1.0);
+    assert_eq!(args.attention_out_multiplier, 1.0);
+    assert_eq!(args.key_multiplier, 1.0);
+    assert_eq!(args.ssm_in_multiplier, 1.0);
+    assert_eq!(args.ssm_out_multiplier, 1.0);
+    assert_eq!(args.ssm_segment_multipliers(), [1.0; 5]);
+    assert_eq!(args.mlp_gate_down_multipliers(), [1.0; 2]);
+    args.validate_multipliers().expect("defaults are valid");
 }
 
 #[test]
@@ -284,12 +303,21 @@ fn falcon_h1_model_owned_batched_multistep() {
 
 #[test]
 fn falcon_h1_fresh_and_mixed_recurrent_states_match_solo_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_batched_rows_match_solo(batching_model);
+}
+
+/// Native batched decode of two rows, from fresh state and with one row
+/// already prefilled, equals each row's own single-row decode. The caller
+/// holds the MLX test guard.
+pub(crate) fn assert_batched_rows_match_solo(
+    build: impl Fn() -> crate::models::pooled_model::Pooled<super::falcon_h1::FalconH1Model>,
+) {
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mixed in [false, true] {
-        let batched = batching_model();
-        let solo = [batching_model(), batching_model()];
+        let batched = build();
+        let solo = [build(), build()];
         let ids = [SequenceId::from_raw(1001), SequenceId::from_raw(1002)];
         let mut caches: Vec<_> = ids
             .iter()

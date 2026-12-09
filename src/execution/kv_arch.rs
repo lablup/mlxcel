@@ -701,8 +701,16 @@ fn classify(
             // Hy4 caches the indexer key on its `full` indexer layers only;
             // a `shared` layer reuses the previous selection and caches the
             // latent alone (`src/models/hy_v4_attention.rs`, #2354).
-            if mt == "hy_v4" {
-                let full = hy_v4_full_indexer_layers(text, num_layers);
+            // GLM-5.2 does the same under its IndexShare schedule; a GLM-5
+            // config resolves to every layer `full` (#2964).
+            let full = match mt.as_str() {
+                "hy_v4" => Some(hy_v4_full_indexer_layers(text, num_layers)),
+                "glm_moe_dsa" => {
+                    crate::models::glm_moe_dsa::indexshare::full_indexer_layers(text, num_layers)
+                }
+                _ => None,
+            };
+            if let Some(full) = full {
                 let groups = [
                     latent_group(full, index_key),
                     latent_group(num_layers.saturating_sub(full), 0),

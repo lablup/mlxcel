@@ -85,7 +85,13 @@ mod block;
 #[path = "deepseek_v41_tests.rs"]
 mod deepseek_v41_tests;
 
+pub use block::V41LayerCache;
+pub(crate) use block::hc_collapse;
 pub(crate) use config::{ModelArgs, ScoringFunc};
+pub(crate) use fakequant::fake_quant_fp8_ue8m0;
+pub(crate) use moe::V41Moe;
+pub(crate) use rope::V41Rope;
+pub(crate) use sanitize::{repack as repack_source_weight, split_o_a_groups};
 
 use std::path::Path;
 
@@ -98,7 +104,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use crate::models::model_owned::ModelOwnedSequenceState;
 
 use attention::SharedState;
-use block::{V41Block, V41LayerCache, hc_collapse, window_indices};
+use block::V41Block;
 use engram::{NgramHashState, load_token_map};
 
 pub(crate) use engram::load_token_map as load_engram_token_map;
@@ -135,6 +141,11 @@ pub struct DeepSeekV41Model {
     /// id, so the router and the engram read the image mask straight from the
     /// input ids (decode steps carry no image ids, so the mask is empty there).
     image_token_id: Option<i32>,
+    /// Layers the bundled DSpark drafter taps (`dspark_target_layer_ids`,
+    /// issue #3262); empty when the checkpoint bundles no head.
+    dspark_target_layer_ids: Vec<usize>,
+    vocab_size: usize,
+    hidden_size: usize,
 }
 
 /// `MLXCEL_ENGRAM_OFFLOAD` selects the row-offloaded engram table path.
@@ -292,6 +303,9 @@ impl DeepSeekV41Model {
             engram_hash,
             sequence_state: ModelOwnedSequenceState::new(Vec::new()),
             image_token_id,
+            dspark_target_layer_ids: args.dspark_target_layer_ids.clone(),
+            vocab_size: args.vocab_size,
+            hidden_size: args.hidden_size,
         };
         model
             .sequence_state
@@ -305,6 +319,57 @@ impl DeepSeekV41Model {
             .collect()
     }
 
+    /// Fresh caches for one speculative burst (issue #3262). They are
+    /// independent of the scheduler-owned per-sequence slots, exactly like
+    /// every other DFlash target's `make_dflash_caches`.
+    pub fn make_speculative_caches(&self) -> Vec<V41LayerCache> {
+        self.make_internal_caches()
+    }
+
+    /// The layers this checkpoint's bundled DSpark drafter taps.
+    pub(crate) fn dspark_target_layer_ids(&self) -> &[usize] {
+        &self.dspark_target_layer_ids
+    }
+
+    /// The token table and LM head a DSpark drafter binds to (issue #3262).
+    pub(crate) fn dspark_binding(&self) -> mlxcel_core::drafter::DeepseekV41DsparkBinding {
+        mlxcel_core::drafter::DeepseekV41DsparkBinding {
+            embed_tokens: self.embed_tokens.clone_shared(),
+            lm_head: self.lm_head.as_ref().map(UnifiedLinear::clone_shared),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            num_layers: self.layers.len(),
+        }
+    }
+
+    /// Run a whole prompt (or a prefill chunk) through `caches`, returning
+    /// every row's logits and the requested hidden taps.
+    ///
+    /// Used by: `SpeculativeTarget::prefill_forward_with_capture_layers`,
+    /// the offline and server DFlash bursts (issue #3262).
+    pub(crate) fn forward_capture(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [V41LayerCache],
+        capture_layer_ids: &[usize],
+    ) -> (UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>) {
+        self.forward_with_caches_capture(input_ids, None, caches, None, Some(capture_layer_ids))
+    }
+
+    /// Run one verified token through `caches`, returning its logits
+    /// (`[1, 1, vocab]`) and the requested hidden taps (`[1, 1, hidden]`).
+    ///
+    /// The verify forward runs token by token (issue #3262), so each call is
+    /// exactly the classic decode step it is compared against.
+    pub(crate) fn forward_capture_token(
+        &self,
+        token: &MlxArray,
+        caches: &mut [V41LayerCache],
+        capture_layer_ids: &[usize],
+    ) -> (UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>) {
+        self.forward_with_caches_capture(token, None, caches, None, Some(capture_layer_ids))
+    }
+
     fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
@@ -312,10 +377,28 @@ impl DeepSeekV41Model {
         caches: &mut [V41LayerCache],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_caches_capture(input_ids, input_embeddings, caches, row, None)
+            .0
+    }
+
+    /// [`Self::forward_with_caches`] with an optional hidden tap.
+    ///
+    /// `capture_layer_ids` selects the layers whose HyperConnection-mean input
+    /// (`h.mean(axis=2)`, `[B, L, hidden]`) is returned, in ascending layer
+    /// order. The tap is the input the V4.1 DSpark drafter's `main_proj`
+    /// consumes (issue #3262); it is taken after the engram write, exactly as
+    /// upstream's `capture_layer_ids` branch does.
+    fn forward_with_caches_capture(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [V41LayerCache],
+        row: Option<usize>,
+        capture_layer_ids: Option<&[usize]>,
+    ) -> (UniquePtr<MlxArray>, Vec<UniquePtr<MlxArray>>) {
         let shape = mlxcel_core::array_shape(input_ids);
         let (b, l) = (shape[0], shape[1]);
         let start_pos = caches.first().map(|cache| cache.offset).unwrap_or(0);
-        let previous = caches.first().map(|cache| cache.window_len()).unwrap_or(0);
 
         // Image spans keep `image_token_id` at every position, so the mask is
         // read from the ids. It is all-false on decode (no image ids there) and
@@ -341,11 +424,6 @@ impl DeepSeekV41Model {
         let ones = mlxcel_core::full_f32(&[b, l, 1], 1.0, mlxcel_core::dtype::FLOAT32);
         let mut pre_mix = mlxcel_core::concatenate(&ones, &zeros_tail, -1);
 
-        let window_idx = window_indices(previous, l, self.sliding_window);
-        let width = mlxcel_core::array_shape(&window_idx)[1];
-        let window_idx = mlxcel_core::expand_dims(&window_idx, 0);
-        let window_idx = mlxcel_core::broadcast_to(&window_idx, &[b, l, width]);
-
         let engram_hashes = match (&self.engram_hash, caches.first_mut()) {
             (Some(hash), Some(cache)) => Some(hash.forward(
                 input_ids,
@@ -356,19 +434,22 @@ impl DeepSeekV41Model {
             _ => None,
         };
 
+        let mut captured = Vec::new();
         let mut shared = SharedState::default();
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (index, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
             if let (Some(engram), Some(hashes)) = (&layer.engram, &engram_hashes) {
                 let index = engram.layer_hash_index() as i32;
                 let slice = mlxcel_core::utils::slice_axis(hashes, 2, index, index + 1);
                 let slice = mlxcel_core::squeeze_axis(&slice, 2);
                 h = engram.forward(&h, &slice, engram_mask.as_deref());
             }
+            if capture_layer_ids.is_some_and(|ids| ids.contains(&index)) {
+                captured.push(mlxcel_core::mean_axis(&h, 2, false));
+            }
             let (next, next_pre) = layer.forward(
                 &h,
                 &pre_mix,
                 start_pos,
-                &window_idx,
                 cache,
                 &mut shared,
                 image_mask.as_deref(),
@@ -383,10 +464,11 @@ impl DeepSeekV41Model {
         let h = hc_collapse(&h, &pre_mix);
         let h = mlxcel_core::generate::select_row(h, row);
         let h = self.norm.forward(&h);
-        match &self.lm_head {
-            Some(head) => head.forward(&h),
+        let logits = match &self.lm_head {
+            Some(head) => head.forward(&mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32)),
             None => self.embed_tokens.as_linear(&h),
-        }
+        };
+        (logits, captured)
     }
 
     fn forward_for_sequence(
@@ -522,5 +604,151 @@ impl LanguageModel for DeepSeekV41Model {
 
     fn eos_token_ids(&self) -> Vec<i32> {
         self.eos_token_ids.clone()
+    }
+
+    fn deepseek_v41_dspark_binding(
+        &self,
+    ) -> Option<mlxcel_core::drafter::DeepseekV41DsparkBinding> {
+        Some(self.dspark_binding())
+    }
+}
+
+/// Verify output of the DeepSeek-V4.1 DFlash target (issue #3262): every verify
+/// row's logits plus one captured hidden slab per tapped layer.
+pub struct DeepSeekV41VerifyOutput {
+    pub(crate) logits: UniquePtr<MlxArray>,
+    pub(crate) hidden_states: Vec<UniquePtr<MlxArray>>,
+}
+
+/// Single-token verification over the V4.1 model-owned caches (issue #3262).
+///
+/// The block is replayed as `block_size` classic decode steps rather than one
+/// batched forward. V4.1's window/compressed/indexer caches evict rows and its
+/// engram history is positional, so a batched forward cannot be rewound to an
+/// accepted prefix without reconstructing state; per-token snapshots plus the
+/// cache's speculation transaction do that exactly. The trade is speed for the
+/// byte-identity the DSpark round loop's contract asks for.
+impl mlxcel_core::drafter::dflash::SpeculativeTarget for DeepSeekV41Model {
+    type Cache = V41LayerCache;
+    type VerifyOut = DeepSeekV41VerifyOutput;
+
+    fn capture_layer_ids(&self) -> &[usize] {
+        &self.dspark_target_layer_ids
+    }
+
+    fn verify_forward(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+    ) -> Self::VerifyOut {
+        self.verify_forward_with_capture_layers(verify_input, caches, &self.dspark_target_layer_ids)
+    }
+
+    fn verify_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        let shape = mlxcel_core::array_shape(verify_input);
+        let block = shape.get(1).copied().unwrap_or(0);
+        // A previous full-accept round leaves its transaction open (the round
+        // loop only commits on partial acceptance); close it, then open this
+        // round's.
+        for cache in caches.iter_mut() {
+            cache.finish_speculation();
+            cache
+                .start_speculation(block.max(0) as usize)
+                .expect("a finished speculation transaction cannot still be active");
+        }
+        let mut logits_rows: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(block.max(0) as usize);
+        let mut captured: Vec<Vec<UniquePtr<MlxArray>>> = (0..capture_layer_ids.len())
+            .map(|_| Vec::with_capacity(block.max(0) as usize))
+            .collect();
+        for position in 0..block {
+            let token = mlxcel_core::slice(verify_input, &[0, position], &[shape[0], position + 1]);
+            let (logits, hidden) = self.forward_capture_token(&token, caches, capture_layer_ids);
+            logits_rows.push(logits);
+            for (index, hidden) in hidden.into_iter().enumerate() {
+                if let Some(rows) = captured.get_mut(index) {
+                    rows.push(hidden);
+                }
+            }
+            for cache in caches.iter_mut() {
+                cache
+                    .record_speculation_step()
+                    .expect("the transaction was opened for exactly this block");
+            }
+        }
+        let logits_refs: Vec<&MlxArray> = logits_rows.iter().map(|row| &**row).collect();
+        let logits = if logits_refs.is_empty() {
+            mlxcel_core::zeros(&[1, 0, self.vocab_size as i32], mlxcel_core::dtype::FLOAT32)
+        } else {
+            mlxcel_core::concatenate_many(&logits_refs, 1)
+        };
+        let hidden_states = captured
+            .into_iter()
+            .map(|rows| {
+                let refs: Vec<&MlxArray> = rows.iter().map(|row| &**row).collect();
+                mlxcel_core::concatenate_many(&refs, 1)
+            })
+            .collect();
+        DeepSeekV41VerifyOutput {
+            logits,
+            hidden_states,
+        }
+    }
+
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        let (logits, hidden_states) = self.forward_capture(verify_input, caches, capture_layer_ids);
+        DeepSeekV41VerifyOutput {
+            logits,
+            hidden_states,
+        }
+    }
+
+    fn rollback_partial(
+        &self,
+        caches: &mut [Self::Cache],
+        _verify_out: &Self::VerifyOut,
+        accepted: i32,
+        _block_size: i32,
+    ) {
+        // `accepted` proposals plus the bonus: keep `accepted + 1` positions.
+        let keep = accepted.max(0) as usize + 1;
+        for cache in caches.iter_mut() {
+            if let Err(reason) = cache.commit_speculation(keep) {
+                tracing::warn!(
+                    accepted,
+                    reason,
+                    "DeepSeek-V4.1 speculation rollback could not commit the accepted prefix"
+                );
+            }
+        }
+    }
+
+    fn exact_at_every_verify_width(&self) -> bool {
+        // Every verify row is literally one classic decode step.
+        true
+    }
+
+    fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
+        let refs: Vec<&MlxArray> = verify_out.hidden_states.iter().map(|row| &**row).collect();
+        if refs.is_empty() {
+            return mlxcel_core::zeros(
+                &[1, 0, self.hidden_size as i32],
+                mlxcel_core::dtype::FLOAT32,
+            );
+        }
+        mlxcel_core::concatenate_many(&refs, -1)
+    }
+
+    fn verify_logits<'a>(&self, verify_out: &'a Self::VerifyOut) -> &'a MlxArray {
+        &verify_out.logits
     }
 }

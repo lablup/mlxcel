@@ -56,9 +56,17 @@ fn classic_greedy(
     use mlxcel_core::generate::LanguageModel;
     let seq = mlxcel_core::cache::SequenceId::from_raw(seq_raw);
     wrapper.prepare_sequence_state(seq);
-    let chunk = mlxcel_core::generate::prefill_chunk_len().max(1);
+    // Classic decode's pieces, short-tail merge included (#3052): the plan the
+    // batched adapter's row-wise prefill mirrors.
+    let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(wrapper, false);
+    let ranges = mlxcel_core::prefill_plan::PrefillPlan::new(
+        prompt.len(),
+        mlxcel_core::prefill_plan::PrefillChunk::process_default(),
+        caps,
+    )
+    .ranges();
     let mut logits = None;
-    for part in prompt.chunks(chunk) {
+    for part in ranges.into_iter().map(|range| &prompt[range]) {
         let input = mlxcel_core::from_slice_i32(part, &[1, part.len() as i32]);
         let out = wrapper.forward_last_logits_with_sequence_id(
             &input,

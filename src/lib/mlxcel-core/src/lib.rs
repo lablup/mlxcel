@@ -1706,7 +1706,7 @@ mod ffi {
 
         /// SAM Objects tanh GELU with the upstream Power(x, 3) primitive.
         /// Used by: SAM 3D Objects, LLaDA-Image (QueryFormer and text
-        /// projection `nn.gelu_approx`).
+        /// projection `nn.gelu_approx`), IDOL (every transformer MLP).
         fn compiled_objects_gelu_tanh(x: &MlxArray) -> Result<UniquePtr<MlxArray>>;
 
         /// Objects-only bundled MoGe focal solver, eager initialization plus 30
@@ -5281,6 +5281,10 @@ pub mod rope_parameters;
 // target config in the model crate and the MTP drafter config here (#3215).
 pub mod gemma4_per_layer;
 
+// Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
+// from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
+pub mod falcon_h1_layout;
+
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
 // that choice from inside a chunked prefill (Phi-3 / Phi-4 LongRoPE, #1358).
@@ -5430,6 +5434,14 @@ mod qmm_naive_tile_tests;
 #[path = "qmm_fold_batch_tests.rs"]
 mod qmm_fold_batch_tests;
 
+// One-row affine MoE gathers on CUDA keep the per-pair `gather_qmv` from eight
+// pairs on (#2784): every pair agrees bit for bit with the same pair gathered
+// alone, sorted or not, and every gather stays within a dequantized reference.
+// Needs a GPU default device; skips otherwise.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "gather_qmm_one_row_tests.rs"]
+mod gather_qmm_one_row_tests;
+
 // The pre-first-token phase breakdown (#1545) reported by
 // `MLXCEL_PROFILE_TTFT`. The phases are timed around GPU work, but whether
 // they account for the reported prefill is pure arithmetic, so it is pinned
@@ -5454,6 +5466,15 @@ mod grouped_gemm_arch_tests;
 #[cfg(test)]
 #[path = "grouped_gemm_numeric_tests.rs"]
 mod grouped_gemm_numeric_tests;
+
+// Where CUDA affine sorted GatherQMM leaves the per-pair kernels for the #629
+// dequantize + grouped GEMM path (`MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS`, default
+// 22 pairs per expert): below it a sorted gather has the unsorted gather's
+// bits, from it the float grouped GEMM's. Needs a CUDA default device; skips
+// otherwise.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "gather_qmm_grouped_threshold_tests.rs"]
+mod gather_qmm_grouped_threshold_tests;
 
 // [#1820] The bucketed cuDNN SDPA plan-cache path points the kernel at the
 // whole KV cache buffer instead of the live prefix, so these check that the

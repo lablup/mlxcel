@@ -38,7 +38,9 @@
 //! shipped) load. `post_layernorm` still runs on the last kept layer, since
 //! the reference reads SigLIP2's `last_hidden_state`.
 //!
-//! Used by: `vision::lfm2_vl::Lfm2VlModel`, `loading::load_lfm2_vl`.
+//! Used by: `vision::lfm2_vl::Lfm2VlModel`, `loading::load_lfm2_vl`, the d1-omni
+//! decision model (`decision/d1_omni/vision.rs`) and Granite Embedding Vision R2
+//! (`models/granite_embedding_vision.rs`).
 
 use mlxcel_core::layers::{LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;

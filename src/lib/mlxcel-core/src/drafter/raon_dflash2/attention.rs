@@ -13,14 +13,19 @@
 // limitations under the License.
 
 //! [`DFlash2Attention`]: Qwen3-style attention from the proposal block over
-//! `[context window | block]`, non-causal.
+//! `[context window | block]`.
 //!
 //! q, k and v come from the block rows with per-head `q_norm` / `k_norm`
 //! and RoPE at the block's absolute positions; the context keys were built
 //! the same way from `hn` when the context was appended
-//! ([`DFlash2Attention::context_kv`]). The scale is `head_dim ** -0.5` and
-//! there is no mask: every block row sees the whole window and the whole
-//! block.
+//! ([`DFlash2Attention::context_kv`]). The scale is `head_dim ** -0.5`.
+//!
+//! A non-causal drafter (Raon-1 mini) runs unmasked: every block row sees
+//! the newest `window - n` context positions and the whole block. A causal
+//! one (`is_causal`, the SpecForge Qwen4-35B-A3B drafter) runs as sglang's
+//! sliding-window decoder attention does: block row `i` at position `p + i`
+//! sees the block rows up to itself and the context positions `c` with
+//! `p + i - c < window`.
 
 use crate::ffi::{self, MlxArray};
 use crate::layers::{RMSNorm, UnifiedLinear};
@@ -43,6 +48,8 @@ pub struct DFlash2Attention {
     head_dim: i32,
     scale: f32,
     rope_theta: f32,
+    causal: bool,
+    window: i32,
 }
 
 impl DFlash2Attention {
@@ -74,6 +81,8 @@ impl DFlash2Attention {
             head_dim: config.head_dim as i32,
             scale: (config.head_dim as f32).powf(-0.5),
             rope_theta: config.rope_theta,
+            causal: config.causal,
+            window: i32::try_from(config.window).unwrap_or(i32::MAX),
         })
     }
 
@@ -118,19 +127,49 @@ impl DFlash2Attention {
         let v = self.heads(&self.v_proj.forward(x), self.n_kv_heads, None);
         let q = self.rope(&q, pos);
         let k = self.rope(&k, pos);
-        let (k, v) = match window.recent(n) {
+        // A causal row 0 reaches `window - 1` context positions back; the
+        // mask below narrows each later row to its own window.
+        let context = window.recent(if self.causal { 1 } else { n });
+        let ctx_len = context
+            .as_ref()
+            .map_or(0, |(ck, _)| ffi::array_shape(ck)[2]);
+        let (k, v) = match context {
             Some((ck, cv)) => (concatenate(&ck, &k, 2), concatenate(&cv, &v, 2)),
             None => (k, v),
         };
-        // SAFETY: a null mask pointer selects unmasked attention, and the
-        // three operands outlive the call. The fast kernel expands the
-        // grouped KV heads (the plain bridge SDPA broadcasts them, which only
-        // works for one KV head).
-        let o = unsafe {
-            ffi::fast_scaled_dot_product_attention(&q, &k, &v, self.scale, std::ptr::null())
-        };
+        let mask = self
+            .causal
+            .then(|| sliding_causal_mask(ctx_len, n, self.window, ffi::array_dtype(&q)));
+        let mask_ptr = mask
+            .as_ref()
+            .map_or(std::ptr::null(), |m| &**m as *const MlxArray);
+        // SAFETY: `mask_ptr` is null (unmasked attention) or points at
+        // `mask`, which outlives the call, as do the three operands. The fast
+        // kernel expands the grouped KV heads (the plain bridge SDPA
+        // broadcasts them, which only works for one KV head).
+        let o = unsafe { ffi::fast_scaled_dot_product_attention(&q, &k, &v, self.scale, mask_ptr) };
         let o = ffi::transpose_axes(&o, &[0, 2, 1, 3]);
         let o = ffi::reshape(&o, &[n, self.n_heads * self.head_dim]);
         self.o_proj.forward(&o)
     }
+}
+
+/// Additive `[n, ctx_len + n]` mask of a causal sliding-window block: row
+/// `i` (relative position `i`) sees key `j` (relative position
+/// `j - ctx_len`) when `j - ctx_len <= i` and `i - (j - ctx_len) < window`.
+pub(crate) fn sliding_causal_mask(
+    ctx_len: i32,
+    n: i32,
+    window: i32,
+    dtype: i32,
+) -> UniquePtr<MlxArray> {
+    let keys = ffi::reshape(&ffi::arange_i32(-ctx_len, n, 1), &[1, ctx_len + n]);
+    let rows = ffi::reshape(&ffi::arange_i32(0, n, 1), &[n, 1]);
+    let not_ahead = ffi::less_equal(&keys, &rows);
+    let distance = ffi::subtract(&rows, &keys);
+    let in_window = ffi::less(&distance, &ffi::from_slice_i32(&[window], &[1]));
+    let visible = ffi::logical_and(&not_ahead, &in_window);
+    let zero = ffi::full_f32(&[1], 0.0, dtype);
+    let blocked = ffi::full_f32(&[1], f32::NEG_INFINITY, dtype);
+    ffi::where_cond(&visible, &zero, &blocked)
 }

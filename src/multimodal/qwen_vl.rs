@@ -590,6 +590,10 @@ impl QwenVlRuntime for vision::Qwen4ExpVLModel {
         }
     }
 
+    fn text_only_source(&self) -> Option<&str> {
+        self.text_only_path.as_deref()
+    }
+
     fn input_embeddings(
         &self,
         input_ids: &MlxArray,

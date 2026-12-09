@@ -242,7 +242,7 @@ impl Raon1MiniModel {
         input_ids: &MlxArray,
         caches: &mut [Raon1MiniSpecCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Raon1MiniVerifyOutput {
         use mlxcel_core::prefill_plan::{PrefillCaps, PrefillPlan};

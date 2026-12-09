@@ -558,7 +558,7 @@ impl V4Attention {
 /// dtype exactly as the reference passes it (the `logaddexp` against the f32
 /// normalizer promotes it), and the output is cast back to `q`'s dtype.
 #[allow(clippy::too_many_arguments)]
-fn sparse_pooled_attention(
+pub(crate) fn sparse_pooled_attention(
     q: &MlxArray,
     local_kv: &MlxArray,
     pooled: &MlxArray,

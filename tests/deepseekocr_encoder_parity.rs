@@ -86,12 +86,14 @@ fn sam_and_clip_encoders_match_reference() {
     // mlx-vlm 0.8.1 with mlx-community/DeepSeek-OCR-4bit (4958b6b):
     // quick GELU in the reference's 24 CLIP layers gives 0.13067; erf GELU
     // on the same SAM output gives 0.14360 and must not pass this check.
+    // mlx-vlm c6a0d788 moved the CLIP layer-norm eps from 1e-6 to 1e-5
+    // (`ClipConfig::default()` follows), which gives 0.13060 (SAM 0.04305).
     assert!(
         (sam_am - 0.04304).abs() < 0.002,
         "SAM absmean {sam_am} off reference"
     );
     assert!(
-        (clip_am - 0.13067).abs() < 0.005,
+        (clip_am - 0.13060).abs() < 0.005,
         "CLIP absmean {clip_am} off reference"
     );
 }

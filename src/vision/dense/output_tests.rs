@@ -459,3 +459,134 @@ fn video_preview_replaces_a_directory_symlink_without_touching_its_target() {
         "external metadata"
     );
 }
+
+fn depth_info() -> DenseOutputInfo<'static> {
+    DenseOutputInfo {
+        family: "stub",
+        task: "depth",
+        input_size: (2, 1),
+        elapsed_ms: 0.0,
+        is_video: false,
+    }
+}
+
+fn depth_output() -> DenseOutput {
+    let mut output = DenseOutput::default();
+    output.tensors.insert(
+        "depth".into(),
+        mlxcel_core::from_slice_f32(&[0.0, 1.0], &[1, 2]),
+    );
+    output
+}
+
+#[test]
+fn a_run_without_attachments_leaves_input_png_and_camera_json_alone() {
+    // `input.png` and `camera.json` are common names for a user's own files
+    // (`--image out/input.png -o out`); only a family that writes them may
+    // replace them.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("input.png"), "user image").unwrap();
+    std::fs::write(dir.path().join("camera.json"), "user camera").unwrap();
+
+    let paths = write_dense_output(dir.path(), &depth_output(), &depth_info()).unwrap();
+
+    assert!(dir.path().join("depth.png").is_file());
+    assert!(
+        !paths
+            .iter()
+            .any(|path| path.ends_with("input.png") || path.ends_with("camera.json"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input.png")).unwrap(),
+        "user image"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("camera.json")).unwrap(),
+        "user camera"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn attachments_replace_their_own_names_without_following_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let external = tempfile::TempDir::new().unwrap();
+    std::fs::write(external.path().join("image"), "external image").unwrap();
+    std::fs::write(dir.path().join("camera.json"), "previous camera").unwrap();
+    symlink(external.path().join("image"), dir.path().join("input.png")).unwrap();
+
+    let mut output = depth_output();
+    output.images.push((
+        "input".into(),
+        image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap(),
+    ));
+    let camera = serde_json::json!({"yaw": 0.5, "fov": 40.0});
+    output.documents.push(("camera".into(), camera.clone()));
+    let paths = write_dense_output(dir.path(), &output, &depth_info()).unwrap();
+
+    for name in ["input.png", "camera.json"] {
+        let path = dir.path().join(name);
+        assert!(paths.contains(&path), "{name} not reported");
+        assert!(path.is_file() && !path.is_symlink(), "{name}");
+    }
+    let written = image::open(dir.path().join("input.png")).unwrap().to_rgb8();
+    assert_eq!(written.as_raw(), &[1, 2, 3, 4, 5, 6]);
+    let document: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("camera.json")).unwrap()).unwrap();
+    assert_eq!(document, camera);
+    assert_eq!(
+        std::fs::read_to_string(external.path().join("image")).unwrap(),
+        "external image"
+    );
+}
+
+#[test]
+fn attachments_reject_other_names_duplicates_and_empty_images() {
+    let pixel = || image::RgbImage::from_raw(1, 1, vec![9, 9, 9]).unwrap();
+    let cases: Vec<(&str, DenseOutput)> = vec![
+        ("unsupported or duplicate image output name meta", {
+            let mut output = depth_output();
+            output.images.push(("meta".into(), pixel()));
+            output
+        }),
+        ("unsupported or duplicate image output name input", {
+            let mut output = depth_output();
+            output.images.push(("input".into(), pixel()));
+            output.images.push(("input".into(), pixel()));
+            output
+        }),
+        ("image output input is empty", {
+            let mut output = depth_output();
+            output
+                .images
+                .push(("input".into(), image::RgbImage::new(0, 0)));
+            output
+        }),
+        ("unsupported or duplicate JSON output name input", {
+            let mut output = depth_output();
+            output.documents.push(("input".into(), Value::Null));
+            output
+        }),
+        ("unsupported or duplicate JSON output name camera", {
+            let mut output = depth_output();
+            output.documents.push(("camera".into(), Value::Null));
+            output.documents.push(("camera".into(), Value::Null));
+            output
+        }),
+    ];
+    for (expected, output) in cases {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("meta.json"), "previous").unwrap();
+        let error = write_dense_output(dir.path(), &output, &depth_info())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        // Rejected before any stale artifact is removed.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("meta.json")).unwrap(),
+            "previous"
+        );
+    }
+}

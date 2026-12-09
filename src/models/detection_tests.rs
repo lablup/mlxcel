@@ -665,6 +665,79 @@ fn gptj_model_type_is_detected() {
 }
 
 #[test]
+fn glm_model_type_is_detected_apart_from_glm4() {
+    // `GlmForCausalLM` (GLM-4-9B `-hf`, GLM-Edge) says `glm`; it is not the
+    // `glm4` block with the two extra post-norms.
+    assert_eq!(
+        detect_config(
+            "glm",
+            json!({
+                "model_type": "glm",
+                "architectures": ["GlmForCausalLM"],
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2
+            }),
+        ),
+        ModelType::Glm
+    );
+    assert_eq!(
+        detect_config(
+            "glm4-not-glm",
+            json!({ "model_type": "glm4", "architectures": ["Glm4ForCausalLM"] })
+        ),
+        ModelType::Glm4
+    );
+}
+
+#[test]
+fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
+    let detected = detect_config(
+        "granitemoe",
+        json!({
+            "model_type": "granitemoe",
+            "architectures": ["GraniteMoeForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8
+        }),
+    );
+    assert_eq!(detected, ModelType::GraniteMoe);
+    assert_eq!(
+        detect_config("granite", json!({ "model_type": "granite" })),
+        ModelType::Granite
+    );
+    assert_eq!(
+        detect_config(
+            "granitemoehybrid",
+            json!({ "model_type": "granitemoehybrid" })
+        ),
+        ModelType::GraniteMoeHybrid
+    );
+
+    // GraniteMoeShared adds a shared expert this port does not load, so it must
+    // stay unsupported rather than load as `granitemoe` without that expert.
+    let model_dir = temp_path("granitemoeshared");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        json!({
+            "model_type": "granitemoeshared",
+            "architectures": ["GraniteMoeSharedForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8,
+            "shared_intermediate_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = super::detection::get_model_type(&model_dir)
+        .unwrap_err()
+        .to_string();
+    fs::remove_dir_all(model_dir).unwrap();
+    assert!(err.contains("Unsupported model type"), "{err}");
+    assert!(err.contains("granitemoeshared"), "{err}");
+}
+
+#[test]
 fn gpt_neox_model_type_is_detected() {
     // GPT-NeoX shares the `GPT` prefix in `architectures` with GPT-2 and
     // GPT-BigCode but uses the modern `hidden_size` / `num_attention_heads`
@@ -1079,6 +1152,17 @@ fn mellum_model_type_is_detected() {
     assert_eq!(detected, ModelType::Mellum);
 
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn ricursive_model_type_is_detected() {
+    assert_eq!(
+        detect_config(
+            "ricursive",
+            json!({ "model_type": "ricursive", "architectures": ["RicursiveForCausalLM"] })
+        ),
+        ModelType::Ricursive
+    );
 }
 
 #[test]
@@ -1774,6 +1858,34 @@ fn mistral_contrastive_detects_from_model_type_alone() {
     )
     .unwrap();
     assert_eq!(family, ModelType::MistralContrastive);
+}
+
+/// `ibm-granite/granite-embedding-748m-vision-r2` ships a multi-vector
+/// Sentence Transformers pipeline (`modules.json` with a CLS `Pooling` and a
+/// `2_Dense` token projection); either signal, or the `model_type` alone,
+/// routes it to the Granite Embedding Vision family.
+#[test]
+fn granite_embedding_vision_detects_with_and_without_its_pipeline_files() {
+    let config = json!({
+        "model_type": "modernvbertr2_granite_naflex_qformer",
+        "architectures": ["ModernVBertGraniteNaflexQformerModel"],
+    });
+    let modules = r#"[
+        {"idx": 0, "name": "0", "path": "", "type": "query_preprocessing.GraniteVisionTransformer"},
+        {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+        {"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.base.modules.dense.Dense"}
+    ]"#;
+    let pooling = r#"{"embedding_dimension": 768, "pooling_mode": "cls"}"#;
+    for files in [
+        &[][..],
+        &[
+            ("modules.json", modules),
+            ("1_Pooling/config.json", pooling),
+        ][..],
+    ] {
+        let family = detect_layout("granite_embedding_vision", &config, files).unwrap();
+        assert_eq!(family, ModelType::GraniteEmbeddingVision);
+    }
 }
 
 #[test]
@@ -2756,6 +2868,34 @@ fn dense_checkpoint_redirects_generate_to_predict() {
 }
 
 #[test]
+fn idol_checkpoint_without_model_type_redirects_to_predict() {
+    // `speridlabs/idol` has no `model_type`; its network layout names it.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel","args":{}},"decoder_gs":{},"image_encoders":{}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "dense prediction checkpoint (idol): use `mlxcel predict`"
+    );
+    // Without the IDOL keys the missing `model_type` is still reported.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel"}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("model_type not found"), "{error}");
+}
+
+#[test]
 fn indic_ocr_ocr_stage_routes_to_the_qwen35_vlm_loader() {
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(
@@ -3055,4 +3195,51 @@ fn olmo_hybrid_model_type_is_detected() {
         ModelType::OlmoHybrid
     );
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+/// Issue #3767: the released `Qwen/Qwen4-35B-A3B` `config.json` (revision
+/// `c06f0c19d9411aba77f8d5948f69ae825c7161cb`) and the text-only mlx-lm
+/// conversion's (`mlx-community/Qwen4-35B-A3B-4bit-text`, revision
+/// `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`, which has no `vision_config`)
+/// both detect as the `qwen4_exp` model type.
+#[test]
+fn qwen4_moe_released_configs_detect_as_the_qwen4_exp_model_type() {
+    for (name, config) in [
+        (
+            "qwen4_moe_official",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B.config.json"),
+        ),
+        (
+            "qwen4_moe_4bit_text",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B-4bit-text.config.json"),
+        ),
+    ] {
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        assert_eq!(config["model_type"], "qwen4_moe", "{name}");
+        assert_eq!(
+            config["text_config"]["model_type"], "qwen4_moe_text",
+            "{name}"
+        );
+        assert_eq!(
+            detect_config(name, config),
+            ModelType::Qwen4ExpVLM,
+            "{name}"
+        );
+    }
+}
+
+/// Every spelling in the shared alias list detects, including a text-only
+/// export that declares `qwen4_moe_text` at the top level.
+#[test]
+fn every_qwen4_exp_family_model_type_detects() {
+    for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+        assert_eq!(
+            detect_config(
+                &format!("family_{model_type}"),
+                json!({"model_type": model_type, "text_config": {}})
+            ),
+            ModelType::Qwen4ExpVLM,
+            "{model_type}"
+        );
+    }
 }

@@ -435,6 +435,19 @@ fn finish_vlm_weights_common(
                     weights,
                     crate::models::qwen3_5::is_shifted_norm,
                 )
+            } else if vlm_config
+                .as_ref()
+                .is_some_and(crate::models::per_tensor_fp8_declared)
+            {
+                // A per-tensor FP8 scale is read from its BF16 value and never
+                // through f16 (issue #3239): the released checkpoint's scalars
+                // sit at 1.35e-4 to 4.8e-4, and anything below about 6.1e-5
+                // becomes an f16 subnormal whose value moves by more than the
+                // 1% the scale itself carries.
+                crate::models::convert_bf16_weights_with_keep(
+                    weights,
+                    crate::models::is_per_tensor_fp8_sidecar,
+                )
             } else {
                 crate::models::convert_bf16_weights(weights)
             };

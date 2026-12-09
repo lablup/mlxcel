@@ -817,6 +817,15 @@ pub fn is_dflash_drafter_dir(path: &Path) -> bool {
     if crate::drafter::inkling2_dspark::is_inkling2_dspark_dir(path) {
         return true;
     }
+    // A DeepSeek-V4.1 checkpoint passed as its own drafter bundles its DSpark
+    // head in `mtp.*`, and a split `deepseek_v41_dspark` directory carries the
+    // marker in its `model_type` (issue #3262). Neither declares any of the
+    // markers below, so without this check the structural fallback in
+    // `auto_detected_full_model_dir` would reclassify the directory as an
+    // ordinary full model.
+    if crate::drafter::is_deepseek_v41_dspark_dir(path) {
+        return true;
+    }
     let Ok(bytes) = std::fs::read(path.join("config.json")) else {
         return false;
     };

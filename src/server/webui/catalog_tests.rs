@@ -14,12 +14,55 @@
 
 use std::path::{Path, PathBuf};
 
+use mlxcel_core::hardware::GpuBackendKind;
+
 use crate::server::router_lifecycle::{
     DownloadState, LifecycleSnapshot, ModelLifecycleState, stable_model_identity,
 };
 use crate::server::router_models::{RouterCatalogModel, RouterModelSource};
 
 use super::*;
+
+/// GPU backend the catalog tests project support for. Pinned so a no-GPU build
+/// (where the host resolves `GpuBackendKind::None`) asserts the same rows as
+/// the CUDA and Metal builds (issue #3764).
+const TEST_BACKEND: GpuBackendKind = GpuBackendKind::Metal;
+
+fn test_cache() -> CatalogProjectionCache {
+    CatalogProjectionCache::with_backend(TEST_BACKEND)
+}
+
+fn catalog_entry_on(model: RouterCatalogModel, backend: GpuBackendKind) -> CatalogEntry {
+    super::catalog_entry(model, backend)
+}
+
+// These shadow the production helpers of the same name (glob imports yield to
+// local items) so every test projects support for `TEST_BACKEND`.
+fn catalog_entry(model: RouterCatalogModel) -> CatalogEntry {
+    catalog_entry_on(model, TEST_BACKEND)
+}
+
+fn list_catalog(
+    models: Vec<RouterCatalogModel>,
+    query: &CatalogQuery,
+    server_instance_id: String,
+    snapshot_sequence: u64,
+) -> Result<CatalogListResponse, CatalogError> {
+    list_catalog_with_cache(
+        &test_cache(),
+        models,
+        query,
+        server_instance_id,
+        snapshot_sequence,
+    )
+}
+
+fn get_catalog_entry(
+    models: Vec<RouterCatalogModel>,
+    model_id: &str,
+) -> Result<CatalogEntry, CatalogError> {
+    get_catalog_entry_with_cache(&test_cache(), models, model_id)
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

@@ -1462,6 +1462,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_minimax_m3_slashed_keys_keep_undeclared_and_malformed_handling() {
+        // Slashed parameter keys do not change how an undeclared invoke name is
+        // reported: the call is dropped and the rejection stays an error.
+        let undeclared = format!(
+            "{M3_NS}<tool_call>{M3_NS}<invoke name=\"unknown_fn\">{M3_NS}<a/b>1{M3_NS}</a/b>{M3_NS}</invoke>{M3_NS}</tool_call>"
+        );
+        let tools = vec![make_tool("get_weather"), make_tool("search")];
+        let result = parse_tool_calls(&undeclared, Some(&tools));
+        assert!(!result.has_tool_calls());
+        assert!(
+            result.errors.iter().any(|e| e.contains("unknown_fn")),
+            "{:?}",
+            result.errors
+        );
+
+        // A `<x/>` tag (no self-closing form) or an unclosed slashed key only
+        // absorbs the rest of its own invoke body: the enclosing `</invoke>` is
+        // still found, so the next invoke parses intact.
+        let malformed = format!(
+            "{M3_NS}<tool_call>\
+             {M3_NS}<invoke name=\"get_weather\">{M3_NS}<x/>{M3_NS}<location>Paris{M3_NS}</location>{M3_NS}</invoke>\
+             {M3_NS}<invoke name=\"search\">{M3_NS}<a/b>open{M3_NS}</invoke>\
+             {M3_NS}<invoke name=\"search\">{M3_NS}<query>rust{M3_NS}</query>{M3_NS}</invoke>\
+             {M3_NS}</tool_call>"
+        );
+        let result = parse_tool_calls(&malformed, Some(&tools));
+        assert_eq!(result.tool_calls.len(), 3, "{:?}", result.errors);
+        let args: Vec<serde_json::Value> = result
+            .tool_calls
+            .iter()
+            .map(|c| serde_json::from_str(&c.arguments).unwrap())
+            .collect();
+        assert_eq!(args[0], serde_json::json!({"x/": {"location": "Paris"}}));
+        assert_eq!(args[1], serde_json::json!({"a/b": "open"}));
+        assert_eq!(args[2], serde_json::json!({"query": "rust"}));
+    }
+
+    #[test]
     fn parse_minimax_m3_does_not_affect_hermes_or_generic_json() {
         // Regression: adding the M3 parser must not change how plain Hermes and
         // generic-JSON tool calls are detected.

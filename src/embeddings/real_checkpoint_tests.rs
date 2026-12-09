@@ -85,6 +85,27 @@ fn mistral_contrastive_image_usage_counts_merged_visual_tokens() {
 }
 
 #[test]
+fn granite_embedding_vision_image_usage_counts_bos_and_connector_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let Some(dir) = local_checkpoint("ibm-granite/granite-embedding-748m-vision-r2") else {
+        return;
+    };
+    let engine = super::engine::EmbeddingEngine::new(load_embedding_model(&dir).unwrap(), 1);
+    assert_eq!(engine.dim(), 768);
+    // 512x512 keeps its 32x32 patch grid (16x16 connector rows plus one
+    // newline per row); 640x480 maps to 36x48 (18x24 rows). The leading
+    // `<bos>` is the only text token.
+    for (width, height, tokens) in [(512, 512, 1 + 16 * 17), (640, 480, 1 + 18 * 25)] {
+        let input = super::model::ImageInput {
+            image: image::DynamicImage::new_rgb8(width, height),
+        };
+        let reply = engine.embed_image(input, &Default::default()).unwrap();
+        assert_eq!(reply.prompt_tokens, tokens, "{width}x{height}");
+        assert_eq!(reply.vectors.len(), 1);
+    }
+}
+
+#[test]
 fn minilm_is_detected_as_bert_embedding_with_mean_pooling() {
     let Some(dir) = local_checkpoint(MINILM) else {
         return;

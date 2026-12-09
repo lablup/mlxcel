@@ -50,12 +50,12 @@ impl RequestRuntimeDefaults {
                 });
         Self {
             decode_timeout: Duration::from_secs(live.timeout_seconds),
-            diffusion: crate::server::diffusion_worker::DiffusionServeDefaults {
+            diffusion: crate::server::diffusion_worker::DiffusionServeDefaults::from_flags(
                 sampler,
-                confidence_threshold: live.diffusion_threshold,
-                max_denoising_steps: live.max_denoising_steps,
-                diffusing_interval: live.diffusing_interval,
-            },
+                live.diffusion_threshold,
+                live.max_denoising_steps,
+                live.diffusing_interval,
+            ),
         }
     }
 }
@@ -164,16 +164,30 @@ impl Drop for SingleStreamQueueReservation {
     }
 }
 
-fn uses_single_stream_queue_admission(model_path: &std::path::Path) -> bool {
-    crate::models::get_model_type(model_path).is_ok_and(|model_type| {
-        matches!(
-            model_type,
-            crate::models::ModelType::DiffusionGemma
-                | crate::models::ModelType::Llada2Moe
-                | crate::models::ModelType::Florence2VLM
-                | crate::models::ModelType::NemotronParseVLM
-                | crate::models::ModelType::NemotronVoiceChat
-        )
+/// Whether the model at `model_path` is served one request at a time, so the
+/// provider admits requests against the single-stream queue.
+///
+/// Nemotron-Labs-Diffusion is single-stream only in a model-owned decode
+/// mode: `nld_generation_mode` is the server's `--generation-mode`, and
+/// without it the checkpoint's `default_generation_mode` decides. `ar` keeps
+/// the batched scheduler. The argument does not affect other families.
+pub(crate) fn uses_single_stream_queue_admission(
+    model_path: &std::path::Path,
+    nld_generation_mode: Option<&str>,
+) -> bool {
+    crate::models::get_model_type(model_path).is_ok_and(|model_type| match model_type {
+        crate::models::ModelType::DiffusionGemma
+        | crate::models::ModelType::Llada2Moe
+        | crate::models::ModelType::Florence2VLM
+        | crate::models::ModelType::NemotronParseVLM
+        | crate::models::ModelType::NemotronVoiceChat => true,
+        crate::models::ModelType::NemotronLabsDiffusion => {
+            crate::server::nld_serve::resolve_serve_mode(model_path, nld_generation_mode)
+                .is_some_and(|mode| {
+                    mode != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar
+                })
+        }
+        _ => false,
     })
 }
 
@@ -1134,6 +1148,9 @@ impl ModelProvider {
                 config.diffusing_interval,
                 config.diffusion_sampler.clone(),
                 config.diffusion_threshold,
+                // Nemotron-Labs-Diffusion decode mode and sampler flags (#3792).
+                config.nld_generation_mode.clone(),
+                config.nld_diffusion.clone(),
                 batch_metrics,
                 batch_observability,
             )?;
@@ -1273,7 +1290,7 @@ impl ModelProvider {
         let chat_unavailable = Arc::new(AtomicBool::new(false));
         let chat_unavailable_clone = chat_unavailable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
-            uses_single_stream_queue_admission(&model_path),
+            uses_single_stream_queue_admission(&model_path, None),
         ));
         // b10621 `--sleep-idle-seconds` (#1440): shared with the worker, which
         // sets it while the model is freed.
@@ -1685,7 +1702,11 @@ impl ModelProvider {
             max_denoising_steps,
             1,
             diffusion_sampler,
-            diffusion_threshold,
+            Some(diffusion_threshold),
+            // This entry point predates the Nemotron-Labs-Diffusion serve
+            // flags: the checkpoint's default mode and sampler apply.
+            None,
+            crate::server::nld_serve::NldServeOptions::default(),
             batch_metrics,
             batch_observability,
         )
@@ -1732,7 +1753,9 @@ impl ModelProvider {
         max_denoising_steps: Option<usize>,
         diffusing_interval: usize,
         diffusion_sampler: String,
-        diffusion_threshold: f32,
+        diffusion_threshold: Option<f32>,
+        nld_generation_mode: Option<String>,
+        nld_diffusion: crate::server::nld_serve::NldServeOptions,
         batch_metrics: Arc<BatchMetrics>,
         batch_observability: Arc<BatchObservability>,
     ) -> Result<Self> {
@@ -1750,7 +1773,7 @@ impl ModelProvider {
         let paged_sliding_capable = Arc::new(AtomicBool::new(false));
         let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
-            uses_single_stream_queue_admission(&model_path),
+            uses_single_stream_queue_admission(&model_path, nld_generation_mode.as_deref()),
         ));
         // b10621 `--sleep-idle-seconds` (#1440): shared with the worker, which
         // sets it while the model is freed.
@@ -1823,6 +1846,8 @@ impl ModelProvider {
             diffusing_interval,
             diffusion_sampler,
             diffusion_threshold,
+            nld_generation_mode,
+            nld_diffusion,
         };
 
         let request_memory_admission = uses_request_memory_admission(&model_path, &sched_config);
@@ -1891,7 +1916,7 @@ impl ModelProvider {
         let paged_sliding_capable = Arc::new(AtomicBool::new(false));
         let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
-            uses_single_stream_queue_admission(&model_path),
+            uses_single_stream_queue_admission(&model_path, None),
         ));
         // b10621 `--sleep-idle-seconds` (#1440): shared with the worker, which
         // sets it while the model is freed.
@@ -1953,7 +1978,9 @@ impl ModelProvider {
             max_denoising_steps: None,
             diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
+            nld_generation_mode: None,
+            nld_diffusion: crate::server::nld_serve::NldServeOptions::default(),
         };
 
         let request_memory_admission = uses_request_memory_admission(&model_path, &sched_config);
@@ -3320,10 +3347,11 @@ where
             }
             Ok(None)
         }
+        // A held-back partial-UTF-8 token arrives with empty text and keeps its
+        // logprobs (#3801): forward it so the caller can emit an empty-text
+        // entry and the arrays stay one-per-sampled-token.
         GenerateEvent::TokenWithLogprobs(token, _, lp) => {
-            if !token.is_empty() {
-                on_token(token, Some(lp));
-            }
+            on_token(token, Some(lp));
             Ok(None)
         }
         GenerateEvent::Prefill(_) => Ok(None),
@@ -3354,9 +3382,7 @@ where
             Ok(None)
         }
         GenerateEvent::TokenWithLogprobs(token, _, lp) => {
-            if !token.is_empty() {
-                on_token(token, Some(lp));
-            }
+            on_token(token, Some(lp));
             Ok(None)
         }
         GenerateEvent::Prefill(stats) => {

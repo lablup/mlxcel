@@ -25,6 +25,7 @@ last_row_case!(cohere_last_row_logits, dense::tiny_cohere_model);
 last_row_case!(ernie45_last_row_logits, dense::tiny_ernie45_model);
 last_row_case!(exaone_last_row_logits, dense::tiny_exaone_model);
 last_row_case!(gemma_last_row_logits, dense::tiny_gemma_model, embeddings);
+last_row_case!(glm_last_row_logits, dense::tiny_glm_model);
 last_row_case!(glm4_last_row_logits, dense::tiny_glm4_model);
 last_row_case!(
     granite_last_row_logits,

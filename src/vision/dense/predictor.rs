@@ -83,6 +83,10 @@ pub struct DenseOutput {
     pub instances: Vec<Instance>,
     pub meshes: Vec<(String, super::geometry_io::Mesh)>,
     pub gaussians: Vec<(String, super::geometry_io::Gaussians)>,
+    /// Named RGB images written as `<name>.png` (IDOL's prepared `input`).
+    pub images: Vec<(String, image::RgbImage)>,
+    /// Named JSON documents written as `<name>.json` (IDOL's `camera`).
+    pub documents: Vec<(String, Value)>,
     pub meta: Map<String, Value>,
 }
 

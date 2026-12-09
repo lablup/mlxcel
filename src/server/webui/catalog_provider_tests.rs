@@ -116,7 +116,7 @@ fn provider_presence_does_not_invent_generation_tasks_for_nontext_models() {
 #[test]
 #[cfg(any(all(target_os = "macos", feature = "metal"), feature = "cuda"))]
 fn cached_text_capabilities_follow_ready_unload_ready_without_epoch_rescan() {
-    let cache = CatalogProjectionCache::new();
+    let cache = test_cache();
     let root = temp_dir("text-provider-cache");
     let path = write_model(&root, "text", "qwen3");
     let mut snapshot = model("text", path.clone(), RouterModelSource::ModelsDir);

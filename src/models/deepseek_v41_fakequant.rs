@@ -15,23 +15,19 @@
 //! DeepSeek-V4.1 activation fake quantization.
 //!
 //! V4.1 was trained with quantized-activation simulation, and the reference
-//! runtime re-applies it at inference on four paths. Skipping it is more
+//! runtime re-applies it at inference. Skipping it is more
 //! precise but diverges from the reference the checkpoints were trained
 //! against, so every path is implemented exactly:
 //!
+//! * **native linear inputs**: FP8 e4m3 in blocks of 32;
 //! * **window KV**: FP8 e4m3, blocks of 32, ue8m0 (power-of-two) scales over
 //!   the whole head vector including the RoPE tail;
 //! * **compressed KV latents**: FP4 e2m1, blocks of 16, **e4m3** scales;
 //! * **indexer queries and keys**: FP4 e2m1, blocks of 32, ue8m0 scales;
 //! * **engram row embeddings**: FP8 e4m3, blocks of 32, ue8m0 scales.
 //!
-//! The reference supplies `mx.to_fp8` / `mx.from_fp8` (and a fused Metal
-//! kernel) for the e4m3 round trip. `mlxcel-core` exposes neither, so the
-//! e4m3 rounding is reproduced with plain ops: the reference kernel rounds to
-//! the nearest mantissa step `2**(max(exponent - 3, -9))` with
-//! round-to-nearest-even. The scale functions mirror the reference's IEEE bit
-//! manipulation (`_log2_ceil_bits` / `_pow2`) so a power-of-two boundary
-//! rounds the same way.
+//! MLX supplies the e4m3 round trip. The scale functions use IEEE bits so
+//! the power-of-two block scales agree at exponent boundaries.
 //!
 //! FP4 rounding is round-to-nearest-even on the e2m1 grid
 //! `{0, .5, 1, 1.5, 2, 3, 4, 6}`; the reference's threshold table encodes
@@ -106,54 +102,11 @@ pub(crate) fn e2m1_round(v: &MlxArray) -> UniquePtr<MlxArray> {
     mlxcel_core::multiply(&mlxcel_core::sign(v), &rounded)
 }
 
-/// Round to the nearest integer, ties to even, in f32.
-///
-/// `mlxcel-core` only exposes MLX's `round`, whose tie rule is not the IEEE
-/// round-to-nearest-even the e4m3 kernel uses, so this builds it from
-/// `floor` / `remainder` explicitly.
-fn round_half_even(x: &MlxArray) -> UniquePtr<MlxArray> {
-    let f32_dtype = mlxcel_core::dtype::FLOAT32;
-    let x = mlxcel_core::astype(x, f32_dtype);
-    let fl = mlxcel_core::floor(&x);
-    let frac = mlxcel_core::subtract(&x, &fl);
-    let half = scalar_f32(0.5, f32_dtype);
-    let above_half = mlxcel_core::greater(&frac, &half);
-    let at_half = mlxcel_core::equal(&frac, &half);
-    // `floor` is integral: odd means `floor / 2` is not exact.
-    let two = scalar_f32(2.0, f32_dtype);
-    let half_floor = mlxcel_core::divide(&fl, &two);
-    let twice = mlxcel_core::multiply(&mlxcel_core::floor(&half_floor), &two);
-    let is_odd = mlxcel_core::not_equal(&fl, &twice);
-    let ties_up = mlxcel_core::logical_and(&at_half, &is_odd);
-    let increment = mlxcel_core::logical_or(&above_half, &ties_up);
-    let one = scalar_f32(1.0, f32_dtype);
-    let zero = scalar_f32(0.0, f32_dtype);
-    let step = mlxcel_core::where_cond(&increment, &one, &zero);
-    mlxcel_core::add(&fl, &step)
-}
-
-/// Round a float32 value to the nearest e4m3 representable value.
-///
-/// Clause: e4m3 has a 3-bit mantissa, a minimum subnormal step of `2**-9`,
-/// and saturates at 448.
+/// Saturating E4M3 round trip, including subnormals and ties to even.
 pub(crate) fn round_to_e4m3(x: &MlxArray) -> UniquePtr<MlxArray> {
-    let f32_dtype = mlxcel_core::dtype::FLOAT32;
-    let x = mlxcel_core::astype(x, f32_dtype);
-    let max = scalar_f32(FP8_MAX, f32_dtype);
-    let neg_max = scalar_f32(-FP8_MAX, f32_dtype);
-    let x = mlxcel_core::clip(&x, &neg_max, &max);
-    let ax = mlxcel_core::abs(&x);
-    // floor(log2(ax)), with log2(0) = -inf handled by the max below.
-    let exponent = mlxcel_core::floor(&mlxcel_core::log2(&ax));
-    let three = scalar_f32(3.0, f32_dtype);
-    let subnormal = scalar_f32(-9.0, f32_dtype);
-    let step_exp = mlxcel_core::maximum(&mlxcel_core::subtract(&exponent, &three), &subnormal);
-    let two = scalar_f32(2.0, f32_dtype);
-    let step = mlxcel_core::power(&two, &step_exp);
-    let scaled = mlxcel_core::divide(&x, &step);
-    let rounded = round_half_even(&scaled);
-    let out = mlxcel_core::multiply(&rounded, &step);
-    mlxcel_core::clip(&out, &neg_max, &max)
+    let dtype = mlxcel_core::dtype::FLOAT32;
+    let clipped = mlxcel_core::clip(x, &scalar_f32(-FP8_MAX, dtype), &scalar_f32(FP8_MAX, dtype));
+    mlxcel_core::from_fp8(&mlxcel_core::to_fp8(&clipped), dtype)
 }
 
 /// `2 ** ceil(log2(x))` for positive normal f32, via IEEE bits (reference
@@ -200,6 +153,23 @@ fn finish(x: &MlxArray, shape: &[i32], dtype: i32) -> UniquePtr<MlxArray> {
     mlxcel_core::astype(&mlxcel_core::reshape(x, shape), dtype)
 }
 
+/// Round native linear inputs in independent 32-lane blocks. A partial
+/// block has the same maximum when extended with zeros (small model widths).
+pub(crate) fn linear_input_fp8(x: &MlxArray) -> UniquePtr<MlxArray> {
+    let mut shape = mlxcel_core::array_shape(x);
+    let last = shape.last_mut().expect("a linear input has a feature axis");
+    let width = *last;
+    let pad = (-width).rem_euclid(32);
+    if pad == 0 {
+        return fake_quant_fp8_ue8m0(x, 32).expect("aligned linear input");
+    }
+    *last = pad;
+    let zeros = mlxcel_core::zeros(&shape, mlxcel_core::array_dtype(x));
+    let padded = mlxcel_core::concatenate(x, &zeros, -1);
+    let rounded = fake_quant_fp8_ue8m0(&padded, 32).expect("padded linear input");
+    mlxcel_core::utils::slice_axis(&rounded, -1, 0, width)
+}
+
 /// FP8 e4m3 round trip with power-of-two (ue8m0) block scales.
 pub(crate) fn fake_quant_fp8_ue8m0(
     x: &MlxArray,
@@ -209,9 +179,7 @@ pub(crate) fn fake_quant_fp8_ue8m0(
     let shape = mlxcel_core::array_shape(x);
     let blocks = blockify(&mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32), block)?;
     let scale = ue8m0_scale(&max_abs(&blocks), 1e-4, FP8_MAX);
-    let max = scalar_f32(FP8_MAX, mlxcel_core::dtype::FLOAT32);
-    let neg_max = scalar_f32(-FP8_MAX, mlxcel_core::dtype::FLOAT32);
-    let scaled = mlxcel_core::clip(&mlxcel_core::divide(&blocks, &scale), &neg_max, &max);
+    let scaled = mlxcel_core::divide(&blocks, &scale);
     let q = mlxcel_core::multiply(&round_to_e4m3(&scaled), &scale);
     Ok(finish(&q, &shape, dtype))
 }

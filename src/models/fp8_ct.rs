@@ -400,9 +400,13 @@ pub fn reconstruct_tensor_fp8_tensor(
 /// Requantize an already reconstructed f32 FP8 tensor to MLX's native `mxfp8`,
 /// returning the packed weight and its E8M0 scale plane.
 ///
-/// Shared by every FP8 route that reconstructs on device (compressed-tensors,
-/// ModelOpt mixed precision) so the target layout, the no-biases guard and the
-/// per-tensor realization live in one place.
+/// Shared by every FP8 route that reconstructs on device so the target layout,
+/// the no-biases guard and the per-tensor realization live in one place.
+///
+/// Used by: [`requantize_compressed_tensors_fp8_weights`], ModelOpt mixed
+/// precision ([`crate::models::modelopt_mixed_precision`]), the vendor block
+/// route ([`crate::models::fp8_block::requantize_block_fp8_pair`]) and the
+/// Qwen4-Exp n-gram table pre-pass (`crate::models::qwen4_exp::fp8`).
 pub(crate) fn quantize_reconstructed_fp8_to_mxfp8(
     name: &str,
     restored: &MlxArray,

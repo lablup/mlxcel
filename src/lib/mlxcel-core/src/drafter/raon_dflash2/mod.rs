@@ -37,6 +37,22 @@
 //! NVFP4 copy bundled under `Raon-1-mini-mlx/dflash2/` uses a vendor key
 //! format (`w.*`, `q.*` with `fmt.*` metadata) and is refused by name.
 //!
+//! ## The mixed-hidden layout (issue #3771)
+//!
+//! `RadixArk/Qwen4-35B-A3B-Dflash2`, the SpecForge export for sglang of a
+//! drafter for Qwen4-35B-A3B (`qwen4_moe` on the `qwen4_exp` path), has the
+//! same tensors under a different `config.json` (resolved in `parse.rs`) and a different
+//! target contract: `fc` reads one row per tap layer, the target's
+//! hyper-connection mixer applied to that layer's output (`fc.weight` is
+//! `[2048, 5 * 2048]`), and `is_causal: true` makes the draft block causal
+//! with a per-row sliding window, as sglang's `DFlashAttention` runs it
+//! (https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/dflash.py,
+//! `_get_dflash_attention_type`). Everything else (context K/V, the grouped
+//! convolutions, the selector chain) is shared. The drafter reports itself as
+//! [`Drafter::is_mixed_hidden_dflash2`](crate::drafter::Drafter::is_mixed_hidden_dflash2)
+//! rather than `is_raon_dflash2`, so a Raon-1 mini target never admits it and
+//! a `qwen4_exp` target never admits the Raon one.
+//!
 //! The boxed [`Drafter`](crate::drafter::Drafter) is built by the `Dflash`
 //! arm of [`load_drafter`](crate::drafter::load_drafter) when the drafter's
 //! `config.json` declares the `DFlash2DraftModel` architecture.
@@ -48,12 +64,18 @@ pub mod conv;
 pub mod drafter;
 pub mod layer;
 pub mod model;
+mod parse;
 pub mod sanitize;
 pub mod selector;
 
-pub use config::{DEFAULT_VERIFY_WIDTH, RAON_DFLASH2_ARCHITECTURE, RaonDFlash2Config};
+pub use config::{
+    DEFAULT_VERIFY_WIDTH, DFlash2FeatureLayout, MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH,
+    RAON_DFLASH2_ARCHITECTURE, RaonDFlash2Config,
+};
 pub use drafter::RaonDFlash2Drafter;
 pub use model::RaonDFlash2DraftModel;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_mixed;

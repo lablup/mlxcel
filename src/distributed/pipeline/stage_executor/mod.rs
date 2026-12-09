@@ -28,6 +28,7 @@
 
 mod common;
 mod deepseek_v3;
+mod deepseek_v32;
 mod gemma3;
 mod gemma4;
 mod glm4;
@@ -39,8 +40,10 @@ mod llama4;
 mod mistral;
 mod mixtral;
 mod nemotron_h;
+mod qwen2;
 mod qwen3;
 mod qwen35;
+mod qwen3_moe;
 mod qwen3_next;
 
 #[cfg(test)]
@@ -49,6 +52,10 @@ mod last_row_test_support;
 #[cfg(test)]
 #[path = "family_registry_tests.rs"]
 mod family_registry_tests;
+
+#[cfg(test)]
+#[path = "family_parity_tests.rs"]
+mod family_parity_tests;
 
 use std::path::Path;
 
@@ -61,6 +68,7 @@ use crate::models::{ModelType, get_model_type, sanitize_config_json};
 use super::partial_loading::LayerFilter;
 use super::partition::StageAssignment;
 use deepseek_v3::DeepSeekV3StageExecutor;
+use deepseek_v32::DeepSeekV32StageExecutor;
 use gemma3::Gemma3StageExecutor;
 use gemma4::Gemma4StageExecutor;
 use glm_moe_dsa::GlmMoeDsaStageExecutor;
@@ -72,7 +80,9 @@ use llama4::Llama4StageExecutor;
 use mistral::MistralStageExecutor;
 use mixtral::MixtralStageExecutor;
 use nemotron_h::NemotronHStageExecutor;
+use qwen2::Qwen2StageExecutor;
 use qwen3::Qwen3StageExecutor;
+use qwen3_moe::Qwen3MoeStageExecutor;
 use qwen3_next::Qwen3NextStageExecutor;
 use qwen35::Qwen35StageExecutor;
 
@@ -334,6 +344,7 @@ pub enum StageFamily {
     Mistral,
     Mixtral,
     DeepSeekV3,
+    DeepSeekV32,
     Llama4,
     GptOss,
     Gemma3,
@@ -343,7 +354,9 @@ pub enum StageFamily {
     Glm4Moe,
     Glm4MoeLite,
     GlmMoeDsa,
+    Qwen2,
     Qwen3,
+    Qwen3Moe,
     Qwen3Next,
     Qwen35,
     Qwen35Vlm,
@@ -364,6 +377,7 @@ impl StageFamily {
             Self::Mistral => "mistral",
             Self::Mixtral => "mixtral",
             Self::DeepSeekV3 => "deepseek_v3",
+            Self::DeepSeekV32 => "deepseek_v32",
             Self::Llama4 => "llama4",
             Self::GptOss => "gpt_oss",
             Self::Gemma3 => "gemma3",
@@ -373,7 +387,9 @@ impl StageFamily {
             Self::Glm4Moe => "glm4_moe",
             Self::Glm4MoeLite => "glm4_moe_lite",
             Self::GlmMoeDsa => "glm_moe_dsa",
+            Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3_moe",
             Self::Qwen3Next => "qwen3_next",
             Self::Qwen35 => "qwen3_5",
             Self::Qwen35Vlm => "qwen3_5_vlm",
@@ -407,6 +423,7 @@ pub fn supported_families() -> &'static [StageFamily] {
     // `family_registry_tests.rs`.
     const FAMILIES: &[StageFamily] = &[
         StageFamily::DeepSeekV3,
+        StageFamily::DeepSeekV32,
         StageFamily::Gemma3,
         StageFamily::Gemma4,
         StageFamily::Gemma4Vlm,
@@ -421,11 +438,13 @@ pub fn supported_families() -> &'static [StageFamily] {
         StageFamily::Mistral,
         StageFamily::Mixtral,
         StageFamily::NemotronH,
+        StageFamily::Qwen2,
         StageFamily::Qwen3,
         StageFamily::Qwen35,
         StageFamily::Qwen35Moe,
         StageFamily::Qwen35MoeVlm,
         StageFamily::Qwen35Vlm,
+        StageFamily::Qwen3Moe,
         StageFamily::Qwen3Next,
     ];
     FAMILIES
@@ -452,6 +471,7 @@ fn resolve_stage_family(model_dir: &Path) -> Result<StageFamily> {
         ModelType::IQuestCoder => StageFamily::Llama,
         ModelType::Mixtral => StageFamily::Mixtral,
         ModelType::DeepSeekV3 => StageFamily::DeepSeekV3,
+        ModelType::DeepSeekV32 => StageFamily::DeepSeekV32,
         ModelType::Llama4 | ModelType::Llama4VLM => StageFamily::Llama4,
         ModelType::GptOss => StageFamily::GptOss,
         ModelType::Gemma3 => StageFamily::Gemma3,
@@ -461,7 +481,9 @@ fn resolve_stage_family(model_dir: &Path) -> Result<StageFamily> {
         ModelType::Glm4Moe => StageFamily::Glm4Moe,
         ModelType::Glm4MoeLite => StageFamily::Glm4MoeLite,
         ModelType::GlmMoeDsa => StageFamily::GlmMoeDsa,
+        ModelType::Qwen2 => StageFamily::Qwen2,
         ModelType::Qwen3 => StageFamily::Qwen3,
+        ModelType::Qwen3Moe => StageFamily::Qwen3Moe,
         ModelType::Qwen3Next => StageFamily::Qwen3Next,
         ModelType::Qwen35 => StageFamily::Qwen35,
         ModelType::Qwen35VLM => StageFamily::Qwen35Vlm,
@@ -524,6 +546,14 @@ fn load_family_backend(
         StageFamily::DeepSeekV3 => {
             ensure_no_adapter(adapter_path, family)?;
             Ok(Box::new(DeepSeekV3StageExecutor::load(
+                model_dir,
+                filter,
+                stage_index,
+            )?))
+        }
+        StageFamily::DeepSeekV32 => {
+            ensure_no_adapter(adapter_path, family)?;
+            Ok(Box::new(DeepSeekV32StageExecutor::load(
                 model_dir,
                 filter,
                 stage_index,
@@ -593,9 +623,25 @@ fn load_family_backend(
                 stage_index,
             )?))
         }
+        StageFamily::Qwen2 => {
+            ensure_no_adapter(adapter_path, family)?;
+            Ok(Box::new(Qwen2StageExecutor::load(
+                model_dir,
+                filter,
+                stage_index,
+            )?))
+        }
         StageFamily::Qwen3 => {
             ensure_no_adapter(adapter_path, family)?;
             Ok(Box::new(Qwen3StageExecutor::load(
+                model_dir,
+                filter,
+                stage_index,
+            )?))
+        }
+        StageFamily::Qwen3Moe => {
+            ensure_no_adapter(adapter_path, family)?;
+            Ok(Box::new(Qwen3MoeStageExecutor::load(
                 model_dir,
                 filter,
                 stage_index,

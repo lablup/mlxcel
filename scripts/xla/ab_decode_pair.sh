@@ -93,24 +93,29 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --model) MODEL="${2:-}"; shift 2 ;;
-    --device) DEVICE="${2:-}"; shift 2 ;;
-    --old) OLD_ARG="${2:-}"; shift 2 ;;
-    --new) NEW_ARG="${2:-}"; shift 2 ;;
-    --tokens) TOKENS="${2:-}"; shift 2 ;;
-    --rounds) ROUNDS="${2:-}"; shift 2 ;;
-    --capacity) CAPACITY="${2:-}"; shift 2 ;;
-    --quant) QUANT="${2:-}"; shift 2 ;;
-    --features) FEATURES="${2:-}"; shift 2 ;;
-    --prompt) PROMPT="${2:-}"; shift 2 ;;
-    --lock) LOCK="${2:-}"; shift 2 ;;
-    --skip-equality) SKIP_EQUALITY=1; shift ;;
-    --allow-identical) ALLOW_IDENTICAL=1; shift ;;
-    --allow-whole-run-accounting) ALLOW_WHOLE_RUN=1; shift ;;
-    --keep-worktrees) KEEP_WORKTREES=1; shift ;;
+    --model) MODEL="${2:-}" ;;
+    --device) DEVICE="${2:-}" ;;
+    --old) OLD_ARG="${2:-}" ;;
+    --new) NEW_ARG="${2:-}" ;;
+    --tokens) TOKENS="${2:-}" ;;
+    --rounds) ROUNDS="${2:-}" ;;
+    --capacity) CAPACITY="${2:-}" ;;
+    --quant) QUANT="${2:-}" ;;
+    --features) FEATURES="${2:-}" ;;
+    --prompt) PROMPT="${2:-}" ;;
+    --lock) LOCK="${2:-}" ;;
+    --skip-equality) SKIP_EQUALITY=1; shift; continue ;;
+    --allow-identical) ALLOW_IDENTICAL=1; shift; continue ;;
+    --allow-whole-run-accounting) ALLOW_WHOLE_RUN=1; shift; continue ;;
+    --keep-worktrees) KEEP_WORKTREES=1; shift; continue ;;
     -h|--help) usage 0 ;;
     *) echo "ab_decode_pair: unknown argument: $1" >&2; usage 1 ;;
   esac
+  if [[ $# -lt 2 ]]; then
+    printf 'ab_decode_pair: %s requires a value\n' "$1" >&2
+    exit 1
+  fi
+  shift 2
 done
 
 if [[ -z "$MODEL" ]]; then

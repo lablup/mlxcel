@@ -238,6 +238,11 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
         // The raw completion path carries no media, so a raw prompt with
         // images keeps `generate`'s raw-prompt image handling.
         || (generation.no_chat_template && !generation.image.is_empty())
+        // Nemotron-Labs-Diffusion's block-diffusion and self-speculative modes
+        // run in `generate`'s driver, which reads the mode and the sampler
+        // flags per run; the in-process server fixes its mode at startup.
+        // `generate` also refuses them for other families.
+        || requests_nld_model_owned_decode(&generation.diffusion)
     {
         return true;
     }
@@ -254,6 +259,16 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
     })
 }
 
+/// Whether the flags ask for one of Nemotron-Labs-Diffusion's model-owned
+/// decode loops: a non-`ar` `--generation-mode`, or a block-diffusion sampler
+/// flag (which `generate` refuses outside `diffusion` mode).
+fn requests_nld_model_owned_decode(diffusion: &crate::DiffusionCliOptions) -> bool {
+    matches!(
+        diffusion.generation_mode.as_deref(),
+        Some("diffusion" | "linear_speculative")
+    ) || diffusion.nld.first_set().is_some()
+}
+
 /// Handle `mlxcel run`.
 ///
 /// No prompt: the chat REPL (issue #96). With `-p`: one chat turn through the
@@ -261,6 +276,24 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
 /// [`one_shot_stays_on_generate`] lists.
 pub(crate) fn run_run(args: RunArgs) -> Result<()> {
     if args.generation.prompt.is_none() {
+        // The REPL chats through the server, which decodes autoregressively,
+        // so a block-diffusion request would be silently ignored there.
+        let diffusion = &args.generation.diffusion;
+        if requests_nld_model_owned_decode(diffusion) {
+            let asked = match diffusion.generation_mode.as_deref() {
+                Some(mode) if mode != "ar" => format!("--generation-mode {mode}"),
+                _ => diffusion
+                    .nld
+                    .first_set()
+                    .unwrap_or("--generation-mode diffusion")
+                    .to_string(),
+            };
+            anyhow::bail!(
+                "{asked} runs only as a one-shot prompt; interactive chat decodes \
+                 autoregressively. Use: mlxcel run <model> -p \"...\" --generation-mode \
+                 diffusion (or linear_speculative)"
+            );
+        }
         // `generate`'s no-prompt checks (VoiceChat, `--layout-detections`,
         // `--output-audio`) and the REPL dispatch.
         if args.generation.output_audio.is_some()

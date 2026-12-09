@@ -111,3 +111,91 @@ fn imbalance_warning_fires_on_forced_skew() {
     assert_eq!(ranges[0].end, 7);
     assert!(!warnings.is_empty(), "expected imbalance warning");
 }
+
+#[test]
+fn balance_errors_when_forbidden_boundaries_leave_no_legal_split() {
+    // Two layers, two stages, boundary 1 forbidden: there is no plan.
+    let err = balance_layers(
+        &[1u64, 1],
+        &[10, 10],
+        &[1],
+        &[],
+        &["d0".into(), "d1".into()],
+    )
+    .expect_err("a forbidden sole boundary must be an error, not a cut plan");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("cannot split 2 layers into 2 stages"),
+        "error should name the shape: {msg}"
+    );
+    assert!(
+        msg.contains("stage boundaries are legal"),
+        "error should name the legal boundary count: {msg}"
+    );
+}
+
+#[test]
+fn every_returned_boundary_is_legal() {
+    // A dense forbidden set forces the search off its natural cut points;
+    // whatever it returns must still respect the set.
+    let bytes = vec![10u64, 10, 10, 10, 90, 10, 10, 10, 10, 10];
+    let forbidden: Vec<usize> = vec![2, 3, 5, 6, 7, 8];
+    let budget = vec![1_000u64, 1_000, 1_000];
+    let (ranges, _) = balance_layers(
+        &bytes,
+        &budget,
+        &forbidden,
+        &[],
+        &["d0".into(), "d1".into(), "d2".into()],
+    )
+    .unwrap();
+    let boundaries: Vec<usize> = ranges.iter().skip(1).map(|r| r.start).collect();
+    for b in &boundaries {
+        assert!(
+            !forbidden.contains(b),
+            "boundary {b} is forbidden; plan was {ranges:?}"
+        );
+    }
+    assert_eq!(ranges.first().map(|r| r.start), Some(0));
+    assert_eq!(ranges.last().map(|r| r.end), Some(bytes.len()));
+}
+
+#[test]
+fn uniform_split_never_returns_a_forbidden_or_out_of_range_boundary() {
+    // Both 1 and 3 are one layer from the ideal cut at 2; the later wins, the
+    // same tie-break the greedy search uses.
+    assert_eq!(uniform_split(4, 2, &[2]), Some(vec![3]));
+    assert_eq!(uniform_split(4, 2, &[1, 2, 3]), None);
+    // The legal set is too small for the requested stage count.
+    assert_eq!(uniform_split(3, 3, &[1]), None);
+    // A split exists whenever there are enough legal boundaries: the GLM-5.2
+    // fixture's {3, 4, 5, 7} leaves exactly 1, 2 and 6 for four stages. A
+    // bound by layers left instead of legal boundaries left picked 2 and 6
+    // first and then found nothing in (6, 7].
+    assert_eq!(uniform_split(8, 4, &[3, 4, 5, 7]), Some(vec![1, 2, 6]));
+    for n in 2..=12usize {
+        for k in 2..=n {
+            for mask in 0u32..(1 << (n - 1)) {
+                let forbidden: Vec<usize> = (1..n).filter(|b| mask & (1 << (b - 1)) != 0).collect();
+                let legal = n - 1 - forbidden.len();
+                let split = uniform_split(n, k, &forbidden);
+                assert_eq!(
+                    split.is_some(),
+                    legal >= k - 1,
+                    "n {n} k {k} forbidden {forbidden:?}"
+                );
+                if let Some(splits) = split {
+                    assert!(splits.windows(2).all(|w| w[0] < w[1]), "{splits:?}");
+                }
+            }
+        }
+    }
+    for forbidden in [vec![], vec![2], vec![1, 3], vec![2, 4, 6]] {
+        if let Some(splits) = uniform_split(8, 3, &forbidden) {
+            for b in splits {
+                assert!(b > 0 && b < 8, "boundary {b} out of range");
+                assert!(!forbidden.contains(&b), "boundary {b} is forbidden");
+            }
+        }
+    }
+}

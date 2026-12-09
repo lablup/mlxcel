@@ -1090,10 +1090,13 @@ impl SwitchLinear {
                     num_experts,
                 }
             }
-            (None, None) => Self::Regular {
-                weight,
-                num_experts,
-            },
+            (None, None) => {
+                crate::models::switch_layers::refuse_cpu_half_expert_plane(prefix, &weight)?;
+                Self::Regular {
+                    weight,
+                    num_experts,
+                }
+            }
             // A packed plane with only one of the two affine tensors is not a
             // dense plane: loading it as `Regular` sends packed codes to
             // `gather_mm`, which aborts at the first routed forward pass. A

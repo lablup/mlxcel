@@ -295,6 +295,7 @@ impl BatchScheduler {
         if window.len() >= 2 {
             // ---- Batched B>1 burst ----
             let context_bound = self.context_bound();
+            let prefill_chunk_size = self.speculative_prefill_chunk();
             // Each row's classic history-boundary split, so the row-wise
             // Gemma 4 prefill builds the KV classic serving builds (#2190).
             let prefill_boundaries = window.iter().map(|row| self.snapshot_splits(row)).collect();
@@ -304,7 +305,7 @@ impl BatchScheduler {
                 tokenizer: &self.tokenizer,
                 drafter_slot: &mut self.speculative_drafter_slot,
                 dispatch: &self.speculative_dispatch,
-                prefill_chunk_size: self.prefill_chunk_policy.alone,
+                prefill_chunk_size,
                 // Classic-step probes are a B=1 profiling concern (#736).
                 profile_probe_rounds: 0,
                 prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
@@ -322,7 +323,7 @@ impl BatchScheduler {
                     // `BatchedBurstRow` now carries the
                     // per-row prompt/committed token vectors and the
                     // healthy-finish flag, so the batched arm calls
-                    // `donate_finished_sequence_cache` per row BEFORE
+                    // `donate_finished_burst_cache` per row BEFORE
                     // the `remove`/`release` — symmetric with the B=1
                     // arm and the classic `finalize_completed` path.
                     // The donate helper chooses the model's supported
@@ -343,7 +344,7 @@ impl BatchScheduler {
                         healthy_finish,
                     } in rows
                     {
-                        self.donate_finished_sequence_cache(
+                        self.donate_finished_burst_cache(
                             seq_id,
                             &prompt_tokens,
                             &generated_tokens,
@@ -414,6 +415,7 @@ impl BatchScheduler {
             // the row-wise Gemma 4 prefill mirrors that partition (#2160).
             let prefill_boundary = self.snapshot_splits(&seq);
             let context_bound = self.context_bound();
+            let prefill_chunk_size = self.speculative_prefill_chunk();
             let (model, pool) = self.engine.parts_mut();
             let ctx = crate::server::batch::speculative_burst::BurstContext {
                 model,
@@ -421,7 +423,7 @@ impl BatchScheduler {
                 tokenizer: &self.tokenizer,
                 drafter_slot: &mut self.speculative_drafter_slot,
                 dispatch: &self.speculative_dispatch,
-                prefill_chunk_size: self.prefill_chunk_policy.alone,
+                prefill_chunk_size,
                 // While the adaptive policy is profiling this pairing, ask
                 // the burst for a few classic-step probe rounds so the
                 // measured-cost estimator has a classic step time (#736);
@@ -469,7 +471,7 @@ impl BatchScheduler {
         //
         // donate the finished sequence's KV
         // cache back to the prompt-cache store BEFORE the
-        // `remove`/`release` below; `donate_finished_sequence_cache`
+        // `remove`/`release` below; `donate_finished_burst_cache`
         // both consumes the `prompt_cache_seq_ctx` entry and
         // needs the cache slot still attached. This mirrors
         // the classic path's `finalize_completed`, keeping
@@ -479,12 +481,7 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_sequence_cache(
-            seq_id,
-            &prompt_tokens,
-            &generated_tokens,
-            healthy_finish,
-        );
+        self.donate_finished_burst_cache(seq_id, &prompt_tokens, &generated_tokens, healthy_finish);
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus

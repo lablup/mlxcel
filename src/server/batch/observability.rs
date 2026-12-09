@@ -1061,6 +1061,9 @@ impl BatchObservability {
             prompt_cache_reject_sliding_window_evicted: self
                 .prompt_cache_reject_reasons
                 .count(PromptCacheRejectReason::SlidingWindowEvicted),
+            prompt_cache_reject_state_offset_mismatch: self
+                .prompt_cache_reject_reasons
+                .count(PromptCacheRejectReason::StateOffsetMismatch),
             mtp_policy: self.mtp_policy_snapshot(),
             prompt_cache_last_reject: self.prompt_cache_reject_reasons.last().map(|r| {
                 PromptCacheLastRejectSnapshot {
@@ -1217,6 +1220,10 @@ pub struct ObservabilitySnapshot {
     /// Paged sliding-window matches declined because the sliding blocks the
     /// adoption point needed were already evicted (issue #3256).
     pub prompt_cache_reject_sliding_window_evicted: u64,
+    /// Speculative burst donations declined because the state's offset did
+    /// not describe a prefix of the prompt plus its committed tail (issue
+    /// #3794).
+    pub prompt_cache_reject_state_offset_mismatch: u64,
     /// Most recent prompt-cache reject/decline event, if any has happened
     /// yet.
     pub prompt_cache_last_reject: Option<PromptCacheLastRejectSnapshot>,

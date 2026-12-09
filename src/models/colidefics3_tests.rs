@@ -257,7 +257,7 @@ fn write_tokenizer(dir: &Path) {
         "<fake_token_around_image><global-img>": 1,
         "<fake_token_around_image>": 2,
         "\n": 3,
-        "\n<fake_token_around_image><global-img>": 4,
+        "\n\n<fake_token_around_image><global-img>": 4,
         "hello": 5
     });
     let tokenizer = json!({

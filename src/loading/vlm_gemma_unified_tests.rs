@@ -547,6 +547,12 @@ fn nvfp4_fused_export(flagged: bool) -> (WeightMap, serde_json::Value) {
 /// under the fused name, and nothing resolved it.
 #[test]
 fn unified_nvfp4_fused_experts_keep_their_native_global_scale() {
+    // The per-expert NVFP4 global_scale plane is a GPU-backend feature:
+    // `validate_native_global_scale` refuses the load on the CPU because MLX's
+    // `gather_qmm` takes the tensor scale only on Metal, CUDA and ROCm.
+    if !mlxcel_core::default_device_is_gpu() {
+        return;
+    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(
         PER_EXPERT_NATIVE_SCALE,

@@ -174,7 +174,8 @@ impl KvCacheLayerModes {
 /// called with a scheduler sequence id (ADR 0010).
 ///
 /// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
-/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`,
+/// `ricursive`.
 pub(crate) fn refuse_scheduler_owned_sequence_id(family: &str, seq_id: SequenceId) -> ! {
     panic!(
         "{family} state is scheduler-owned: sequence {seq_id} must be forwarded through \
@@ -188,7 +189,7 @@ pub(crate) fn refuse_scheduler_owned_sequence_id(family: &str, seq_id: SequenceI
 /// batches panic (ADR 0010, #3325).
 ///
 /// Used by: `kolibri1`, `gpt_oss`, `ministral3`, `exaone4`, `mellum`,
-/// `laguna`, `step3p5`, `limite`.
+/// `laguna`, `step3p5`, `limite`, `ricursive`.
 pub(crate) fn forward_scheduler_owned_anonymous_batch<
     M: mlxcel_core::generate::LanguageModel + ?Sized,
 >(
@@ -213,7 +214,8 @@ pub(crate) fn forward_scheduler_owned_anonymous_batch<
 /// their pool `LayerState` directly (issue #1755, ADR 0010).
 ///
 /// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
-/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`,
+/// `ricursive`.
 pub(crate) fn trim_fallback_layer_state(
     family: &str,
     fallback: &RefCell<Vec<LayerState>>,
@@ -241,7 +243,8 @@ pub(crate) fn trim_fallback_layer_state(
 /// and return the input shape.
 ///
 /// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
-/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`,
+/// `ricursive`.
 pub(crate) fn validate_layer_state_forward(
     family: &str,
     n_layers: usize,

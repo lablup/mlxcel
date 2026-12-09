@@ -27,7 +27,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::parse_context_management;
+use super::{auto_retry_tokens, auto_summary_tokens, parse_context_management};
 use crate::server::conversation_store::{ConversationStore, ConversationStoreConfig};
 use crate::server::model_provider::ScriptedStreamHandle;
 use crate::server::responses_compaction::SUMMARY_INSTRUCTION;
@@ -484,3 +484,196 @@ async fn streamed_tool_requests_list_the_capsule_once_and_length_ends_incomplete
 
 #[path = "responses_auto_compact_chain_tests.rs"]
 mod chain;
+
+// -- Multi-pass folding (issue #2523) --------------------------------------------
+
+/// A window where one summary pass holds the instructions, a handoff and one
+/// `turns_over_window` turn, but not two.
+const FOLD_CONTEXT: usize = 2048;
+
+/// Four whole turns of about 640 bytes each, then the latest question: over
+/// [`FOLD_CONTEXT`].
+fn turns_over_window() -> Value {
+    let filler = "x".repeat(300);
+    let mut input = vec![json!({"type": "message", "role": "system", "content": "SYS"})];
+    for turn in 0..4 {
+        input.push(json!({"type": "message", "role": "user", "content": format!("{OLD} q{turn} {filler}")}));
+        input.push(json!({"type": "message", "role": "assistant", "content": format!("{OLD} a{turn} {filler}")}));
+    }
+    input.push(json!({"type": "message", "role": "user", "content": "latest question"}));
+    Value::Array(input)
+}
+
+#[tokio::test]
+async fn a_history_over_the_window_is_folded_in_bounded_passes() {
+    for stream in [false, true] {
+        let h = harness(FOLD_CONTEXT);
+        let mut request = body(turns_over_window(), Some(1_000));
+        request["stream"] = json!(stream);
+        let (status, text) = h
+            .post_raw(
+                &request,
+                &[
+                    Script(&["H1"], false),
+                    Script(&["H2"], false),
+                    Script(&["H3"], false),
+                    Script(&["H4"], false),
+                    Script(&["answer"], false),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "stream={stream}: {text}");
+
+        let prompts = h.drain_prompts();
+        assert_eq!(prompts.len(), 5, "four passes, then the answer");
+        // Every pass leaves room for the retry budget, 1/4 of this window.
+        let summary_tokens = FOLD_CONTEXT / 4;
+        for (pass, prompt) in prompts[..4].iter().enumerate() {
+            assert!(prompt.contains(&SUMMARY_INSTRUCTION[..40]), "{prompt}");
+            assert!(
+                prompt.len() + summary_tokens <= FOLD_CONTEXT,
+                "pass {pass} needs {} + {summary_tokens} tokens",
+                prompt.len()
+            );
+            assert!(prompt.contains(&format!("{OLD} q{pass} ")), "{prompt}");
+            if pass > 0 {
+                assert!(prompt.contains(&format!("H{pass}")), "{prompt}");
+                assert!(
+                    !prompt.contains(&format!("{OLD} q{} ", pass - 1)),
+                    "{prompt}"
+                );
+            }
+        }
+        let answer = &prompts[4];
+        for kept in ["SYS", "H4", "latest question"] {
+            assert!(answer.contains(kept), "{kept} missing: {answer}");
+        }
+        assert!(!answer.contains(OLD), "{answer}");
+
+        let output = if stream {
+            let events = sse_events(&text);
+            let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(
+                &names[2..4],
+                ["mlx.compaction.started", "mlx.compaction.completed"],
+                "{names:?}"
+            );
+            let completed = &events[3].1;
+            let before = completed["input_tokens_before"].as_u64().expect("before");
+            let after = completed["input_tokens_after"].as_u64().expect("after");
+            assert!(before as usize > FOLD_CONTEXT && (after as usize) < FOLD_CONTEXT);
+            events.last().expect("final event").1["response"]["output"].clone()
+        } else {
+            let response: Value = serde_json::from_str(&text).expect("json body");
+            assert_eq!(response["output_text"], "answer");
+            response["output"].clone()
+        };
+        assert_eq!(output[0]["type"], "compaction", "{output}");
+        assert_eq!(output[1]["type"], "message", "{output}");
+    }
+}
+
+#[tokio::test]
+async fn a_newest_turn_that_fills_the_window_is_still_context_length_exceeded() {
+    let h = harness(FOLD_CONTEXT);
+    let mut input = turns_over_window();
+    let items = input.as_array_mut().expect("array");
+    let latest = items.len() - 1;
+    items[latest]["content"] = json!("n".repeat(FOLD_CONTEXT));
+    for stream in [false, true] {
+        let mut request = body(input.clone(), Some(1_000));
+        request["stream"] = json!(stream);
+        let (status, response) = h.post(&request, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "context_length_exceeded");
+        assert_eq!(response["error"]["type"], "exceed_context_size_error");
+    }
+    assert!(h.drain_prompts().is_empty(), "no summary pass ran");
+}
+
+// -- Summary budget and retry ----------------------------------------------------
+
+#[test]
+fn the_automatic_summary_budget_is_an_eighth_with_one_retry_at_twice_that() {
+    // (context, budget, retry): 1/8 clamped to 256..=1024; the retry doubles
+    // it up to 1/4 of the context and never drops below the budget.
+    for (context, budget, retry) in [
+        (0, 256, 256),
+        (1, 256, 256),
+        (512, 256, 256),
+        (1024, 256, 256),
+        (2048, 256, 512),
+        (4096, 512, 1024),
+        (8192, 1024, 2048),
+        (16_384, 1024, 2048),
+        (1 << 20, 1024, 2048),
+    ] {
+        assert_eq!(auto_summary_tokens(context), budget, "{context}");
+        assert_eq!(auto_retry_tokens(context, budget), retry, "{context}");
+    }
+}
+
+/// `max_tokens` of every generation dispatched so far.
+fn drain_max_tokens(h: &Harness) -> Vec<usize> {
+    h.options
+        .try_iter()
+        .map(|options| options.max_tokens)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_summary_cut_at_its_budget_is_retried_once_at_twice_the_budget() {
+    for stream in [false, true] {
+        let h = harness(CONTEXT);
+        let mut request = body(history(), Some(200));
+        request["stream"] = json!(stream);
+        let (status, text) = h
+            .post_raw(
+                &request,
+                &[
+                    Script(&["cut"], true),
+                    Script(&[SUMMARY], false),
+                    Script(&["answer"], false),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "stream={stream}: {text}");
+        let prompts = h.drain_prompts();
+        assert_eq!(prompts.len(), 3, "summary, its retry, then the answer");
+        assert_eq!(prompts[0], prompts[1], "the retry reads the same prompt");
+        assert!(prompts[1].contains(&SUMMARY_INSTRUCTION[..40]));
+        assert!(prompts[2].contains(SUMMARY), "{}", prompts[2]);
+        assert!(!prompts[2].contains("cut"), "{}", prompts[2]);
+        assert!(!prompts[2].contains(OLD), "{}", prompts[2]);
+        let max_tokens = drain_max_tokens(&h);
+        assert_eq!(
+            &max_tokens[..2],
+            [CONTEXT / 8, CONTEXT / 4],
+            "{max_tokens:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_summary_still_cut_after_the_retry_is_a_bad_gateway() {
+    for stream in [false, true] {
+        let h = harness(CONTEXT);
+        let mut request = body(history(), Some(200));
+        request["stream"] = json!(stream);
+        let (status, response) = h
+            .post(
+                &request,
+                &[Script(&["cut"], true), Script(&["still cut"], true)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+        assert_eq!(response["error"]["type"], "server_error", "{response}");
+        let message = response["error"]["message"].as_str().expect("message");
+        assert!(message.contains("512-token budget"), "{message}");
+        assert!(message.contains("1024-token retry"), "{message}");
+        // The automatic budget is not the client's to raise.
+        assert!(!message.contains("max_output_tokens"), "{message}");
+        assert_eq!(h.drain_prompts().len(), 2, "no answer is generated");
+        assert_eq!(drain_max_tokens(&h), [CONTEXT / 8, CONTEXT / 4]);
+    }
+}

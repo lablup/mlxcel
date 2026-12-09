@@ -385,3 +385,58 @@ fn noop_sink_does_not_panic() {
     };
     sink.record_event(&event);
 }
+
+/// A profile carrying the tiny `glm_moe_dsa` fixture's IndexShare groups
+/// (shared layers 3, 4, 5 and 7), so the repartition path is exercised against
+/// real adjacency and not an empty set.
+fn glm_moe_dsa_profile(num_layers: usize, layer_bytes: u64) -> ModelProfile {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/glm_moe_dsa_indexshare/config.json");
+    let text = std::fs::read_to_string(&path).expect("read glm_moe_dsa fixture");
+    let config: serde_json::Value = serde_json::from_str(&text).expect("parse fixture");
+    let mut profile = ModelProfile::uniform(num_layers, layer_bytes, 1_000_000, 1_000_000);
+    profile.adjacency = crate::distributed::pipeline::partition_profile::build_profile_from_json(
+        &config, num_layers,
+    )
+    .adjacency;
+    assert_eq!(
+        profile.forbidden_boundaries(),
+        vec![3, 4, 5, 7],
+        "fixture profile must carry the shared-indexer constraints"
+    );
+    profile
+}
+
+#[test]
+fn repartition_never_returns_a_range_starting_on_a_shared_indexer_layer() {
+    let profile = glm_moe_dsa_profile(8, 1_000_000);
+    let driver = Arc::new(FakeDriver::new(
+        vec![0..4, 4..8],
+        vec![10_000_000, 10_000_000],
+        vec!["a".into(), "b".into()],
+    ));
+    let sink = Arc::new(RecordingEventSink::new());
+    let coord = RepartitionCoordinator::new(
+        ElasticPpConfig::enabled().with_drain_timeout(Duration::from_secs(2)),
+        Arc::clone(&driver) as Arc<dyn ElasticRuntimeDriver>,
+        profile,
+        Arc::clone(&sink) as Arc<dyn RepartitionEventSink>,
+    )
+    .expect("elastic coord");
+
+    let outcome = coord
+        .run(RepartitionTrigger::Explicit)
+        .expect("repartition must find a legal plan, not cut a group");
+    assert_eq!(outcome, RepartitionOutcome::Completed);
+
+    let applied = driver.apply_calls();
+    assert_eq!(applied.len(), 1);
+    for range in &applied[0] {
+        assert!(
+            !matches!(range.start, 3 | 4 | 5 | 7),
+            "applied plan starts a stage on shared indexer layer {}: {:?}",
+            range.start,
+            applied[0]
+        );
+    }
+}

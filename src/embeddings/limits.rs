@@ -154,17 +154,31 @@ pub fn resolve_pad_token_id(model_dir: &Path, tokenizer: &MlxcelTokenizer) -> u3
 
 /// Vocabulary size the request validator checks token-id inputs against:
 /// `config.json` `vocab_size` (top level, then `text_config`, then
-/// `text_vocab_size`), falling back to the tokenizer's own vocabulary.
+/// `text_vocab_size`), falling back to the tokenizer's own vocabulary. A
+/// top-level `additional_vocab_size` (Granite Embedding Vision) extends the
+/// embedding table past the text vocabulary and is added when the size came
+/// from the config.
 pub fn resolve_vocab_size(config: &Value, tokenizer: &MlxcelTokenizer) -> usize {
-    config
+    let declared = config
         .get("vocab_size")
         .or_else(|| config.get("text_config")?.get("vocab_size"))
         .or_else(|| config.get("text_vocab_size"))
         .and_then(Value::as_u64)
         .filter(|&v| v > 0)
-        .map(|v| v as usize)
-        .or_else(|| tokenizer.hf_tokenizer().map(|t| t.get_vocab_size(true)))
-        .unwrap_or(0)
+        .map(|v| v as usize);
+    match declared {
+        Some(v) => {
+            let extra = config
+                .get("additional_vocab_size")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| v as usize);
+            v.saturating_add(extra)
+        }
+        None => tokenizer
+            .hf_tokenizer()
+            .map(|t| t.get_vocab_size(true))
+            .unwrap_or(0),
+    }
 }
 
 /// `config.json` `normalize` flag (default `true`), for families that let

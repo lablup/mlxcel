@@ -237,6 +237,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Minimal temp-dir helper: avoids pulling `tempfile` into the main
@@ -296,5 +297,81 @@ mod tests {
         );
         let layers = resolve_in_process_pipeline_num_layers(&dir.path).unwrap();
         assert_eq!(layers, 61);
+    }
+
+    /// Copy the tiny `glm_moe_dsa` fixture into a scratch dir so the planner
+    /// entry point can read a real 8-layer IndexShare config (F F F S S S F S).
+    fn glm_moe_dsa_dir(tag: &str) -> ScratchDir {
+        let dir = ScratchDir::new(tag);
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/glm_moe_dsa_indexshare/config.json");
+        fs::copy(&src, dir.path.join("config.json")).expect("copy fixture config");
+        dir
+    }
+
+    fn assert_no_stage_starts_on_shared_layer(assignments: &[StageAssignment]) {
+        for assignment in assignments {
+            let start = assignment.layer_range.start;
+            assert!(
+                !matches!(start, 3 | 4 | 5 | 7),
+                "stage {} starts on shared indexer layer {start}: {assignments:?}",
+                assignment.stage_index
+            );
+        }
+    }
+
+    #[test]
+    fn auto_partition_keeps_stage_starts_off_shared_indexer_layers() {
+        let dir = glm_moe_dsa_dir("glm_moe_dsa-auto");
+        for num_stages in 2..=4 {
+            let (assignments, _report) = resolve_in_process_stage_assignments_for_model(
+                &dir.path,
+                8,
+                Some(num_stages),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("num_stages={num_stages} should plan: {e:#}"));
+            assert_eq!(assignments.len(), num_stages);
+            assert_no_stage_starts_on_shared_layer(&assignments);
+        }
+    }
+
+    #[test]
+    fn auto_partition_reports_when_the_shared_schedule_needs_more_stages_than_fit() {
+        // Four forbidden boundaries (3, 4, 5, 7) leave only 1, 2 and 6 legal,
+        // so five stages have nowhere to cut and the planner must say so
+        // instead of cutting a group.
+        let dir = glm_moe_dsa_dir("glm_moe_dsa-too-many");
+        let err = resolve_in_process_stage_assignments_for_model(&dir.path, 8, Some(5), None)
+            .expect_err("five stages cannot be planned around four forbidden boundaries");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot split 8 layers into 5 stages"),
+            "error should name the shape: {msg}"
+        );
+    }
+
+    #[test]
+    fn manual_partition_rejects_a_cut_through_a_shared_indexer_layer() {
+        let dir = glm_moe_dsa_dir("glm_moe_dsa-manual");
+        // Layer 4 is shared and its producer is layer 2.
+        let err =
+            resolve_in_process_stage_assignments_for_model(&dir.path, 8, Some(2), Some("0-3,4-7"))
+                .expect_err("a manual cut between producer 2 and consumer 4 must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("layer 4"),
+            "error should name the consumer: {msg}"
+        );
+        assert!(
+            msg.contains("producer layer 2"),
+            "error should name the producer: {msg}"
+        );
+
+        // Cutting after the last shared layer is fine.
+        let (assignments, _report) =
+            resolve_in_process_stage_assignments_for_model(&dir.path, 8, Some(2), Some("0-5,6-7"))
+                .expect("0-5,6-7 does not split an adjacency group");
+        assert_no_stage_starts_on_shared_layer(&assignments);
     }
 }

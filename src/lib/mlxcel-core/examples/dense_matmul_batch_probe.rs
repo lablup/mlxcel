@@ -23,6 +23,9 @@
 //! # Upstream route, for comparison:
 //! MLXCEL_DENSE_GEMV_ROWS=0 cargo run --release -p mlxcel-core --example dense_matmul_batch_probe --features metal,accelerate
 //! ```
+//!
+//! `scripts/bench_dense_gemv_rows.py` runs this probe and a serving ladder in
+//! both arms and tabulates them (issue #3774).
 
 use std::time::Instant;
 
@@ -37,7 +40,7 @@ const SHAPES: &[(&str, i32, i32)] = &[
     ("lm_large", 126464, 2048),
 ];
 
-const BATCHES: &[i32] = &[1, 2, 3, 4, 5, 6, 8];
+const BATCHES: &[i32] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
 fn time_ms(wt: &MlxArray, x: &MlxArray) -> f64 {
     for _ in 0..5 {

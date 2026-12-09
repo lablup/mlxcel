@@ -341,6 +341,23 @@ impl EmbeddingEngine {
                 message: format!("has no EOS token (id {eos})"),
             });
         }
+        if images.is_none() {
+            let reserved = self.loaded.model.reserved_text_tokens();
+            if let Some((index, id)) = rows.iter().enumerate().find_map(|(index, row)| {
+                row.ids
+                    .iter()
+                    .find(|id| reserved.contains(id))
+                    .map(|&id| (index, id))
+            }) {
+                return Err(EmbeddingEngineError::InvalidRow {
+                    index,
+                    message: format!(
+                        "contains token id {id}, an image placeholder this model only accepts \
+                         through an image input"
+                    ),
+                });
+            }
+        }
         let prompt_tokens: usize = rows.iter().map(|r| r.ids.len()).sum();
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].ids.len());

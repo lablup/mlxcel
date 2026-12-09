@@ -382,3 +382,61 @@ fn moss_image_from_the_pipeline_class_name() {
     );
     assert_eq!(probe(&dir), Some("moss_image"));
 }
+
+/// The published `black-forest-labs/flux-3-image-klein` layout: BFL's root
+/// `config.json` (no `model_type`), a FLUX.2 VAE copy under `vae/` and a
+/// Qwen3-VL text encoder. Without the explicit root check the VAE's
+/// `AutoencoderKLFlux2` class name reads as `flux2`.
+fn write_flux3_package(dir: &std::path::Path, model: &str) {
+    write(
+        dir,
+        "config.json",
+        json!({
+            "format_version": 1,
+            "model": model,
+            "dit": {"in_channels": {"image": 128, "image_cond": 128, "text": 20480}}
+        }),
+    );
+    write(
+        dir,
+        "manifest.json",
+        json!({"kind": "f3_dit_export", "tensors": 359}),
+    );
+    write(
+        dir,
+        "vae/config.json",
+        json!({"_class_name": "AutoencoderKLFlux2"}),
+    );
+    write(
+        dir,
+        "text_encoder/config.json",
+        json!({"model_type": "qwen3_vl", "architectures": ["Qwen3VLForConditionalGeneration"]}),
+    );
+}
+
+#[test]
+fn flux3_from_the_root_config_before_any_component() {
+    let dir = TempDir::new().unwrap();
+    write_flux3_package(dir.path(), "flux-3-image-klein");
+    assert_eq!(probe(&dir), Some("flux3"));
+    let base = TempDir::new().unwrap();
+    write_flux3_package(base.path(), "flux-3-image-klein-base");
+    assert_eq!(probe(&base), Some("flux3"));
+}
+
+#[test]
+fn a_flux2_tree_is_not_flux3() {
+    let dir = TempDir::new().unwrap();
+    // FLUX.2's root config is a transformers config, not BFL's package.
+    write(
+        dir.path(),
+        "config.json",
+        json!({"model": "flux-2-klein", "dit": {}}),
+    );
+    write(
+        dir.path(),
+        "vae/config.json",
+        json!({"_class_name": "AutoencoderKLFlux2"}),
+    );
+    assert_eq!(probe(&dir), Some("flux2"));
+}

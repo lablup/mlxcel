@@ -176,8 +176,32 @@ fn unsupported_pooling_mode_is_an_error() {
     let no_prompt = json!({ "pooling_mode_mean_tokens": true, "include_prompt": false });
     let err = PoolingConfig::parse(&no_prompt).unwrap_err().to_string();
     assert!(err.contains("include_prompt"), "{err}");
+    for mode in ["mean", "max", "lasttoken"] {
+        let value = json!({ "pooling_mode": mode, "include_prompt": false });
+        let err = PoolingConfig::parse(&value).unwrap_err().to_string();
+        assert!(
+            err.contains("include_prompt") && err.contains(mode),
+            "{mode}: {err}"
+        );
+    }
 
     let unknown = json!({ "pooling_mode": "weightedmean" });
+    let err = PoolingConfig::parse(&unknown).unwrap_err().to_string();
+    assert!(err.contains("weightedmean"), "{err}");
+}
+
+/// CLS pooling reads token 0 whatever the prompt mask says, so
+/// `include_prompt: false` is a no-op there and loads (Granite Embedding
+/// Vision R2's `1_Pooling/config.json`), in both config styles.
+#[test]
+fn include_prompt_false_is_accepted_for_cls_pooling_only() {
+    let granite =
+        json!({ "embedding_dimension": 768, "pooling_mode": "cls", "include_prompt": false });
+    assert_eq!(PoolingConfig::parse(&granite).unwrap(), PoolingMode::Cls);
+    let legacy = json!({ "pooling_mode_cls_token": true, "include_prompt": false });
+    assert_eq!(PoolingConfig::parse(&legacy).unwrap(), PoolingMode::Cls);
+    // An unsupported mode still reports the mode, not the prompt flag.
+    let unknown = json!({ "pooling_mode": "weightedmean", "include_prompt": false });
     let err = PoolingConfig::parse(&unknown).unwrap_err().to_string();
     assert!(err.contains("weightedmean"), "{err}");
 }

@@ -48,7 +48,11 @@ impl Default for ClipConfig {
             hidden_size: 1024,
             num_heads: 16,
             num_layers: 24,
-            layer_norm_eps: 1e-6,
+            // The released encoder (`deepencoder.py`, `vit_model_cfg`) builds
+            // its CLIP-L layers with `layernorm_epsilon = 1e-5`, and mlx-vlm's
+            // `deepseekocr/config.py` defaults to it since c6a0d788. The
+            // checkpoints declare no eps, so the value is hardcoded.
+            layer_norm_eps: 1e-5,
             pos_grid: 16,
         }
     }
@@ -245,8 +249,9 @@ impl ClipEncoder {
             class_embedding,
             position_embedding,
             // `pre_layrnorm` is `nn.LayerNorm(hidden)` in the reference: MLX
-            // default eps 1e-5, whatever `layer_norm_eps` the encoder layers
-            // use (1e-6 for DeepSeek-OCR, 1e-5 for Unlimited-OCR).
+            // default eps 1e-5. It is a separate norm that does not read
+            // `layer_norm_eps`. The encoder layers use the same 1e-5 for both
+            // DeepSeek-OCR and Unlimited-OCR.
             pre_layrnorm: ln(&format!("{prefix}.pre_layrnorm"), 1e-5)?,
             config,
             layers,

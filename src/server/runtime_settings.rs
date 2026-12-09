@@ -162,6 +162,8 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "diffusing_interval",
     "diffusion_sampler",
     "diffusion_threshold",
+    "nld_generation_mode",
+    "nld_diffusion",
     "loop_detection",
     "model_is_gemma4_family",
 ];
@@ -354,7 +356,11 @@ pub fn mutable_values(live: &LiveSettings) -> Map<String, Value> {
     );
     out.insert(
         "diffusion_threshold".to_string(),
-        json!(live.diffusion_threshold),
+        // Unset reads as the DiffusionGemma default the flag used to carry.
+        json!(
+            live.diffusion_threshold
+                .unwrap_or(crate::server::diffusion_worker::DEFAULT_CONFIDENCE_THRESHOLD)
+        ),
     );
     out
 }
@@ -540,8 +546,12 @@ fn read_only_reason(field: &str) -> &'static str {
         | "draft_block_size"
         | "prompt_lookup_max_batch"
         | "sleep_idle_seconds"
-        // The diffusion worker takes its progress-update interval at spawn.
-        | "diffusing_interval" => WORKER_REASON,
+        // The diffusion worker takes its progress-update interval at spawn,
+        // and the Nemotron-Labs-Diffusion worker its decode mode and sampler
+        // flags (#3792): the mode also picks the worker itself.
+        | "diffusing_interval"
+        | "nld_generation_mode"
+        | "nld_diffusion" => WORKER_REASON,
         _ => MODEL_REASON,
     }
 }
@@ -711,6 +721,15 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         // enter the settings response.
         "cluster_auth" => json!({"configured": config.cluster_auth.is_some()}),
         "diffusing_interval" => json!(config.diffusing_interval),
+        "nld_generation_mode" => json!(config.nld_generation_mode),
+        "nld_diffusion" => json!({
+            "sampler": config.nld_diffusion.sampler,
+            "min_threshold": config.nld_diffusion.min_threshold,
+            "scaling_factor": config.nld_diffusion.scaling_factor,
+            "num_to_transfer": config.nld_diffusion.num_to_transfer,
+            "max_transfer_per_step": config.nld_diffusion.max_transfer_per_step,
+            "ar_weight": config.nld_diffusion.ar_weight,
+        }),
         "model_is_gemma4_family" => json!(config.model_is_gemma4_family),
         _ => unreachable!("read-only ServerConfig field missing from schema: {field}"),
     }
@@ -786,13 +805,14 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "default_adaptive_decay"
         | "kv_admission_watermark" => KnobKind::Float,
         "api_keys" | "lora_adapters" | "lora_runtime" | "tensor_parallel" | "prompt_cache"
-        | "batch_kv_quant" | "cors_policy" => KnobKind::Object,
+        | "batch_kv_quant" | "cors_policy" | "nld_diffusion" => KnobKind::Object,
         "gcp" | "pipeline_parallel_runtime" | "remote_pipeline_stage" => KnobKind::ObjectOrNull,
         "reasoning_budget_message"
         | "model_alias"
         | "slot_save_path"
         | "draft_model_path"
         | "draft_kind"
+        | "nld_generation_mode"
         | "embedding_model_path"
         | "reranker_model_path"
         | "serving_bind"
@@ -1090,7 +1110,7 @@ fn apply_one(
             if !(0.0..=1.0).contains(&parsed) {
                 return Err("diffusion_threshold must be in [0, 1]".to_string());
             }
-            next.diffusion_threshold = parsed;
+            next.diffusion_threshold = Some(parsed);
         }
         _ => return Err(format!("unknown setting: {name}")),
     }

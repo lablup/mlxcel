@@ -39,6 +39,7 @@ import glob
 import os
 import statistics
 import sys
+from datetime import datetime
 
 CATALOG = "docs/model-catalog.tsv"
 
@@ -219,7 +220,9 @@ def main():
             continue
         if args.reference:
             if b["date"] and a["date"] and b["date"] != a["date"]:
-                gap = abs(int(a["date"].replace("-", "")) - int(b["date"].replace("-", "")))
+                before_date = datetime.strptime(b["date"].strip().replace("-", ""), "%Y%m%d")
+                after_date = datetime.strptime(a["date"].strip().replace("-", ""), "%Y%m%d")
+                gap = abs((after_date - before_date).days)
                 if gap > args.max_date_gap_days:
                     dropped["date"].append((name, b["date"], a["date"]))
                     continue

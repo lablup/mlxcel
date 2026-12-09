@@ -693,7 +693,10 @@ pub struct LiveSettings {
     /// Number of denoising steps between streamed diffusion progress updates.
     pub diffusing_interval: usize,
     pub diffusion_sampler: String,
-    pub diffusion_threshold: f32,
+    /// `None` until `--diffusion-threshold` or the settings API sets it:
+    /// DiffusionGemma then uses 0.9 and Nemotron-Labs-Diffusion its
+    /// checkpoint's `default_diffusion_threshold`.
+    pub diffusion_threshold: Option<f32>,
 }
 
 /// Server configuration derived from CLI-compatible startup arguments.
@@ -1223,8 +1226,17 @@ pub struct ServerConfig {
     /// or `"confidence-threshold"`. Only diffusion models read it.
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3). Confidence threshold for
-    /// the confidence-threshold sampler. Only diffusion models read it.
-    pub diffusion_threshold: f32,
+    /// the confidence-threshold sampler, `None` when the flag was not given
+    /// (DiffusionGemma then uses 0.9, Nemotron-Labs-Diffusion its
+    /// checkpoint's `default_diffusion_threshold`). Only diffusion models
+    /// read it.
+    pub diffusion_threshold: Option<f32>,
+    /// `--generation-mode` (#3792). The decode mode a Nemotron-Labs-Diffusion
+    /// checkpoint is served in for every request: `None` takes the
+    /// checkpoint's `default_generation_mode`.
+    pub nld_generation_mode: Option<String>,
+    /// The block-diffusion sampler flags of Nemotron-Labs-Diffusion (#3792).
+    pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
 
     /// Global N-gram loop-detection override (issue #432), resolved from the
     /// `MLXCEL_LOOP_DETECTION` env var at startup. `None` means "operator did
@@ -1384,7 +1396,9 @@ impl Default for ServerConfig {
             max_denoising_steps: None,
             diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
+            nld_generation_mode: None,
+            nld_diffusion: crate::server::nld_serve::NldServeOptions::default(),
             loop_detection: None,
             model_is_gemma4_family: false,
         }

@@ -195,6 +195,52 @@ fn image_input_is_rejected_by_text_only_models() {
 }
 
 #[test]
+fn text_rows_carrying_a_reserved_image_token_are_invalid_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use super::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput};
+    use super::pooling::PoolingMode;
+
+    struct ReservedWrapper {
+        inner: Box<dyn EmbeddingModel>,
+        reserved: [u32; 1],
+    }
+
+    impl EmbeddingModel for ReservedWrapper {
+        fn embed(&self, batch: &EmbeddingBatch) -> anyhow::Result<EmbeddingOutput> {
+            self.inner.embed(batch)
+        }
+        fn embedding_dim(&self) -> usize {
+            self.inner.embedding_dim()
+        }
+        fn default_pooling(&self) -> PoolingMode {
+            self.inner.default_pooling()
+        }
+        fn reserved_text_tokens(&self) -> &[u32] {
+            &self.reserved
+        }
+    }
+
+    let mut loaded = stub_loaded_model(false);
+    loaded.model = Box::new(ReservedWrapper {
+        inner: loaded.model,
+        reserved: [5],
+    });
+    let e = EmbeddingEngine::new(loaded, 8);
+    assert!(
+        e.embed_tokens(&[vec![3, 2], vec![4]], &EmbedOptions::default())
+            .is_ok()
+    );
+    // The first offending row is reported, wherever the token sits in it.
+    let err = e
+        .embed_tokens(&[vec![3, 2], vec![2, 5], vec![5]], &EmbedOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, EmbeddingEngineError::InvalidRow { index: 1, ref message } if message.contains("token id 5")),
+        "expected InvalidRow for index 1, got {err:?}"
+    );
+}
+
+#[test]
 fn embed_tokens_rejects_rows_missing_required_eos() {
     use super::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput};
     use super::pooling::PoolingMode;

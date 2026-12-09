@@ -1,0 +1,208 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Startup refusals for the Nemotron-Labs-Diffusion serve flags (#3792).
+
+use std::path::Path;
+
+use super::*;
+use crate::server::diffusion_worker::tests::nld_config_dir;
+
+fn other_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+    dir
+}
+
+fn startup<'a>(
+    model_path: &'a Path,
+    generation_mode: Option<&'a str>,
+    options: &'a NldServeOptions,
+) -> NldServeStartup<'a> {
+    NldServeStartup {
+        model_path,
+        generation_mode,
+        options,
+        parallel: false,
+        draft_model: false,
+        no_batch: false,
+        serving_mode: ServingMode::Hybrid,
+    }
+}
+
+fn refusal(startup: &NldServeStartup<'_>) -> String {
+    validate_startup(startup).expect_err("refused").to_string()
+}
+
+#[test]
+fn a_non_ar_mode_is_refused_for_other_families_before_loading() {
+    let none = NldServeOptions::default();
+    let other = other_dir();
+    for mode in ["diffusion", "linear_speculative"] {
+        let err = refusal(&startup(other.path(), Some(mode), &none));
+        assert!(
+            err.contains(&format!("--generation-mode {mode} is only supported")),
+            "{err}"
+        );
+    }
+    validate_startup(&startup(other.path(), Some("ar"), &none)).unwrap();
+    validate_startup(&startup(other.path(), None, &none)).unwrap();
+    // A sampler flag is refused there too.
+    let weighted = NldServeOptions {
+        ar_weight: Some(0.5),
+        ..NldServeOptions::default()
+    };
+    let err = refusal(&startup(other.path(), None, &weighted));
+    assert!(err.contains("--ar-weight is only supported"), "{err}");
+}
+
+#[test]
+fn a_non_ar_mode_is_refused_with_a_draft_model_parallelism_or_a_split_role() {
+    let none = NldServeOptions::default();
+    let nld = nld_config_dir("");
+    for mode in ["diffusion", "linear_speculative"] {
+        validate_startup(&startup(nld.path(), Some(mode), &none)).unwrap();
+        let mut with_draft = startup(nld.path(), Some(mode), &none);
+        with_draft.draft_model = true;
+        assert!(refusal(&with_draft).contains("--draft-model"));
+        let mut parallel = startup(nld.path(), Some(mode), &none);
+        parallel.parallel = true;
+        assert!(refusal(&parallel).contains("tensor or pipeline parallelism"));
+        for role in [
+            ServingMode::PrefillOnly,
+            ServingMode::DecodeOnly,
+            ServingMode::Router,
+        ] {
+            let mut split = startup(nld.path(), Some(mode), &none);
+            split.serving_mode = role;
+            assert!(refusal(&split).contains("hybrid serving role"), "{role:?}");
+        }
+    }
+    // `ar` keeps all three.
+    let mut ar = startup(nld.path(), Some("ar"), &none);
+    ar.draft_model = true;
+    ar.parallel = true;
+    ar.serving_mode = ServingMode::DecodeOnly;
+    validate_startup(&ar).unwrap();
+    // The checkpoint's default mode counts.
+    let diffusion = nld_config_dir(r#", "default_generation_mode": "diffusion""#);
+    let mut with_draft = startup(diffusion.path(), None, &none);
+    with_draft.draft_model = true;
+    assert!(refusal(&with_draft).contains("--generation-mode diffusion"));
+    with_draft.generation_mode = Some("ar");
+    validate_startup(&with_draft).unwrap();
+}
+
+#[test]
+fn the_sampler_flags_need_diffusion_mode() {
+    let nld = nld_config_dir("");
+    let flags = [
+        NldServeOptions {
+            sampler: Some("fixed".to_string()),
+            ..NldServeOptions::default()
+        },
+        NldServeOptions {
+            min_threshold: Some(0.3),
+            ..NldServeOptions::default()
+        },
+        NldServeOptions {
+            scaling_factor: Some(1.5),
+            ..NldServeOptions::default()
+        },
+        NldServeOptions {
+            num_to_transfer: Some(4),
+            ..NldServeOptions::default()
+        },
+        NldServeOptions {
+            max_transfer_per_step: Some(8),
+            ..NldServeOptions::default()
+        },
+        NldServeOptions {
+            ar_weight: Some(0.5),
+            ..NldServeOptions::default()
+        },
+    ];
+    for options in &flags {
+        let flag = options.first_set().expect("one flag set");
+        let want = format!("{flag} only applies with --generation-mode diffusion");
+        for mode in [None, Some("ar"), Some("linear_speculative")] {
+            assert!(refusal(&startup(nld.path(), mode, options)).contains(&want));
+        }
+        validate_startup(&startup(nld.path(), Some("diffusion"), options)).unwrap();
+    }
+    assert_eq!(NldServeOptions::default().first_set(), None);
+}
+
+#[test]
+fn the_legacy_worker_refuses_flags_it_would_drop() {
+    let none = NldServeOptions::default();
+    let nld = nld_config_dir("");
+    // `--no-batch` alone is fine: the legacy worker serves the checkpoint's
+    // default mode.
+    let mut legacy = startup(nld.path(), None, &none);
+    legacy.no_batch = true;
+    validate_startup(&legacy).unwrap();
+    for mode in ["ar", "diffusion", "linear_speculative"] {
+        let mut legacy = startup(nld.path(), Some(mode), &none);
+        legacy.no_batch = true;
+        let err = refusal(&legacy);
+        assert!(
+            err.contains("--generation-mode") && err.contains("--no-batch"),
+            "{err}"
+        );
+    }
+    let diffusion = nld_config_dir(r#", "default_generation_mode": "diffusion""#);
+    let weighted = NldServeOptions {
+        ar_weight: Some(0.5),
+        ..NldServeOptions::default()
+    };
+    let mut legacy = startup(diffusion.path(), None, &weighted);
+    legacy.no_batch = true;
+    let err = refusal(&legacy);
+    assert!(
+        err.contains("--ar-weight") && err.contains("--no-batch"),
+        "{err}"
+    );
+    // Other families keep `--generation-mode ar --no-batch`.
+    let other = other_dir();
+    let mut legacy = startup(other.path(), Some("ar"), &none);
+    legacy.no_batch = true;
+    validate_startup(&legacy).unwrap();
+}
+
+#[test]
+fn the_serve_mode_is_the_flag_then_the_checkpoint_default() {
+    let ar = nld_config_dir("");
+    let diffusion = nld_config_dir(r#", "default_generation_mode": "diffusion""#);
+    assert_eq!(
+        resolve_serve_mode(ar.path(), None),
+        Some(NldGenerationMode::Ar)
+    );
+    assert_eq!(
+        resolve_serve_mode(ar.path(), Some("linear_speculative")),
+        Some(NldGenerationMode::LinearSpeculative)
+    );
+    assert_eq!(
+        resolve_serve_mode(diffusion.path(), None),
+        Some(NldGenerationMode::Diffusion)
+    );
+    assert_eq!(
+        resolve_serve_mode(diffusion.path(), Some("ar")),
+        Some(NldGenerationMode::Ar)
+    );
+    assert_eq!(
+        resolve_serve_mode(other_dir().path(), Some("diffusion")),
+        None
+    );
+}

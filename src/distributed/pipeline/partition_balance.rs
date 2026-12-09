@@ -139,6 +139,23 @@ pub fn balance_layers(
         );
     }
 
+    // Every stage needs its own boundary. If the adjacency groups forbid so
+    // many boundaries that fewer than `k_stages - 1` remain legal, no plan
+    // exists at any `T`, so say so instead of letting the greedy search fall
+    // through to a split that cuts a group.
+    let legal_boundaries = (1..n_layers)
+        .filter(|b| !is_forbidden(*b, forbidden_boundaries))
+        .count();
+    if legal_boundaries < k_stages - 1 {
+        bail!(
+            "cannot split {} layers into {} stages: only {} stage boundaries are legal \
+             (the rest are forbidden by adjacency groups)",
+            n_layers,
+            k_stages,
+            legal_boundaries
+        );
+    }
+
     // Binary search the smallest feasible max-stage byte load T.
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -185,13 +202,50 @@ pub fn balance_layers(
     let splits = match splits {
         Some(v) => v,
         None => {
-            // Ultimate fallback — uniform contiguous split ignoring
-            // budgets. This keeps backward compatibility with tests that
-            // feed impossibly tight budgets; the caller re-validates
-            // capacity after the fact.
-            uniform_split(n_layers, k_stages, forbidden_boundaries)
+            // The greedy takes the largest end that fits, which can paint
+            // itself into a corner when forbidden boundaries cluster: an
+            // 8-layer model bounded at {3,4,5,7} is plannable at 4 stages only
+            // as 1,2,6. Fall back to an exact search over the legal
+            // boundaries before giving up on the byte target.
+            match best_legal_split(
+                &prefix,
+                per_stage_budget,
+                forbidden_boundaries,
+                n_layers,
+                k_stages,
+            ) {
+                Some((v, _)) => v,
+                // Ultimate fallback: a uniform contiguous split that ignores
+                // the budgets. This keeps backward compatibility with tests
+                // that feed impossibly tight budgets; the caller re-validates
+                // capacity after the fact. It returns `None` only when fewer
+                // legal boundaries exist than cuts are needed.
+                None => match uniform_split(n_layers, k_stages, forbidden_boundaries) {
+                    Some(v) => v,
+                    None => bail!(
+                        "cannot split {} layers into {} stages: the adjacency groups forbid \
+                         too many stage boundaries",
+                        n_layers,
+                        k_stages
+                    ),
+                },
+            }
         }
     };
+
+    // Final guard: never hand back a plan that cuts an adjacency group,
+    // whatever the search did. `auto_partition` and the elastic coordinator
+    // also re-validate, so a regression here surfaces as a planner error.
+    if let Some(bad) = splits
+        .iter()
+        .copied()
+        .find(|b| *b == 0 || *b >= n_layers || is_forbidden(*b, forbidden_boundaries))
+    {
+        bail!(
+            "balancer produced boundary {bad}, which is forbidden or out of range for \
+             {n_layers} layers and {k_stages} stages"
+        );
+    }
 
     let ranges = splits_to_ranges(&splits, n_layers);
     let warnings = check_imbalance(
@@ -260,7 +314,7 @@ fn feasible(
         while end > cursor + 1 && is_forbidden(end, forbidden_boundaries) {
             end -= 1;
         }
-        if end <= cursor {
+        if end <= cursor || is_forbidden(end, forbidden_boundaries) {
             return false;
         }
         cursor = end;
@@ -307,7 +361,7 @@ fn build_splits(
         while end > cursor + 1 && is_forbidden(end, forbidden_boundaries) {
             end -= 1;
         }
-        if end <= cursor {
+        if end <= cursor || is_forbidden(end, forbidden_boundaries) {
             return None;
         }
         boundaries.push(end);
@@ -319,35 +373,107 @@ fn build_splits(
     Some(boundaries)
 }
 
+/// Exact search over the legal boundaries for the split that minimises the
+/// heaviest stage, honouring each stage's budget. Used when the greedy search
+/// cannot place `k_stages - 1` boundaries (it always takes the largest end
+/// that fits, so clustered forbidden boundaries can strand it).
+///
+/// Returns the boundary list and its max stage load, or `None` when no legal
+/// split fits the budgets.
+fn best_legal_split(
+    prefix: &[u64],
+    per_stage_budget: &[u64],
+    forbidden: &[usize],
+    n_layers: usize,
+    k_stages: usize,
+) -> Option<(Vec<usize>, u64)> {
+    // dp[s][i]: minimal achievable max-stage load for the first `s` stages
+    // covering layers 0..i. Only legal end positions are ever written.
+    let mut dp = vec![vec![u64::MAX; n_layers + 1]; k_stages + 1];
+    let mut back = vec![vec![usize::MAX; n_layers + 1]; k_stages + 1];
+    dp[0][0] = 0;
+    for s in 1..=k_stages {
+        let budget = per_stage_budget[s - 1];
+        for end in s..=n_layers {
+            if end < n_layers && is_forbidden(end, forbidden) {
+                continue;
+            }
+            // Every stage needs at least one layer, so `start` is bounded by
+            // the stages that still have to follow.
+            let min_start = s - 1;
+            for start in min_start..end {
+                let prev = dp[s - 1][start];
+                if prev == u64::MAX {
+                    continue;
+                }
+                let bytes = prefix[end].saturating_sub(prefix[start]);
+                if bytes > budget {
+                    continue;
+                }
+                let cost = prev.max(bytes);
+                if cost < dp[s][end] {
+                    dp[s][end] = cost;
+                    back[s][end] = start;
+                }
+            }
+        }
+    }
+    let cost = dp[k_stages][n_layers];
+    if cost == u64::MAX {
+        return None;
+    }
+    let mut boundaries = Vec::with_capacity(k_stages - 1);
+    let mut end = n_layers;
+    for s in (1..=k_stages).rev() {
+        let start = back[s][end];
+        if s > 1 {
+            boundaries.push(start);
+        }
+        end = start;
+    }
+    boundaries.reverse();
+    Some((boundaries, cost))
+}
+
 /// Last-resort uniform split that respects forbidden boundaries but may
 /// overflow byte budgets. The caller re-validates capacity afterwards and
 /// surfaces the overflow to the operator.
-fn uniform_split(n_layers: usize, k_stages: usize, forbidden: &[usize]) -> Vec<usize> {
+///
+/// Returns `None` when the legal boundaries cannot host `k_stages - 1` stages.
+/// Sliding is not enough on its own: a boundary can slide past a forbidden
+/// index and land out of range, or past a stage that still needs a layer.
+fn uniform_split(n_layers: usize, k_stages: usize, forbidden: &[usize]) -> Option<Vec<usize>> {
+    let legal: Vec<usize> = (1..n_layers)
+        .filter(|b| !is_forbidden(*b, forbidden))
+        .collect();
+    if legal.len() < k_stages - 1 {
+        return None;
+    }
     let per = n_layers / k_stages;
     let rem = n_layers % k_stages;
     let mut boundaries = Vec::with_capacity(k_stages - 1);
     let mut cursor = 0usize;
     for stage in 0..(k_stages - 1) {
         let count = per + if stage < rem { 1 } else { 0 };
-        let mut b = cursor + count;
-        if b <= cursor {
-            b = cursor + 1;
-        }
-        // Slide away from any forbidden boundary; prefer sliding earlier
-        // so the following stage keeps room.
-        let mut tries = 0;
-        while is_forbidden(b, forbidden) && tries < n_layers {
-            if b > cursor + 1 {
-                b -= 1;
-            } else {
-                b += 1;
-            }
-            tries += 1;
-        }
+        let want = (cursor + count).clamp(cursor + 1, n_layers);
+        // The legal boundary closest to the ideal one, among those that
+        // leave enough legal boundaries after it for the stages still to be
+        // cut. Bounding by layers left instead (`n_layers - stages left`)
+        // could pick a cut with no legal boundary behind it, refusing a
+        // split that exists.
+        let still_needed = k_stages - 2 - stage;
+        let last_usable = legal.len() - 1 - still_needed;
+        // Prefer the later candidate on a tie, matching the greedy in
+        // `feasible`/`build_splits`, which take the largest end that fits.
+        let b = legal[..=last_usable]
+            .iter()
+            .copied()
+            .filter(|b| *b > cursor)
+            .min_by_key(|b| (b.abs_diff(want), usize::MAX - *b))?;
         boundaries.push(b);
         cursor = b;
     }
-    boundaries
+    Some(boundaries)
 }
 
 fn splits_to_ranges(splits: &[usize], n_layers: usize) -> Vec<Range<usize>> {

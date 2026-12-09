@@ -227,6 +227,52 @@ pub(crate) fn fused_moe_max_dff_from(env: Option<&str>, metal_available: bool) -
         })
 }
 
+/// Refuse an f16/bf16 unquantized expert plane on a CPU process.
+///
+/// Unquantized MoE planes reach MLX through `gather_mm`, whose CPU backend
+/// implements float32 only (`[GatherMM::eval] Currently only supports
+/// float32.`). That throw happens at eval time and crosses the cxx bridge as
+/// an uncatchable abort at the first routed forward pass, so a CPU process
+/// asked for a half-precision plane fails the load here instead, the same
+/// rule `validate_native_global_scale` applies (issue #2351).
+///
+/// Every family that builds its own `Regular` expert variant calls this, so
+/// the refusal does not depend on which `SwitchLinear` type a family uses.
+///
+/// Used by: `SwitchLinear::from_stacked_parts`, DeepSeek, DeepSeekV2,
+///          DeepSeekV32, GLM4MoE, GLM4MoELite, Ernie45MoE, ExaoneMoE,
+///          HunyuanMoE, Llama4, Qwen3Next, GptOss
+pub(crate) fn refuse_cpu_half_expert_plane(prefix: &str, weight: &MlxArray) -> Result<(), String> {
+    match cpu_half_expert_plane_refusal(
+        prefix,
+        mlxcel_core::array_dtype(weight),
+        mlxcel_core::default_device_is_gpu(),
+    ) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
+/// The decision behind [`refuse_cpu_half_expert_plane`], with the device
+/// passed in so a GPU host can test the CPU arm.
+fn cpu_half_expert_plane_refusal(prefix: &str, dtype: i32, on_gpu: bool) -> Option<String> {
+    if on_gpu
+        || !matches!(
+            dtype,
+            mlxcel_core::dtype::FLOAT16 | mlxcel_core::dtype::BFLOAT16
+        )
+    {
+        return None;
+    }
+    Some(format!(
+        "{prefix}: an f16/bf16 expert plane runs on MLX's `gather_mm`, whose CPU backend \
+         implements float32 only and throws on every other dtype; this process runs on the {} \
+         backend, so the load is refused rather than aborting the first routed forward pass. \
+         Cast the expert stack to f32, or run on a GPU backend",
+        mlxcel_core::hardware::gpu_backend_kind().display_name()
+    ))
+}
+
 /// Bound a declared `group_size` / `bits` pair before a family-local expert
 /// loader stores it on a quantized expert plane (issue #958).
 ///
@@ -1001,6 +1047,7 @@ impl SwitchLinear {
                          quantized `.scales`; the stacked weight carries none"
                     ));
                 }
+                refuse_cpu_half_expert_plane(prefix, &weight)?;
                 Ok(Self::Regular { weight })
             }
         }
@@ -1768,7 +1815,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Flint, Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, GraniteMoe, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -1835,9 +1882,9 @@ impl SwitchGLU {
     /// MLX's default lhs is that same arange, so leaving it to MLX costs three
     /// small index nodes per projection on the prefill graph and nothing else.
     ///
-    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, Cohere2Moe, Dbrx,
+    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, BailingMoeV3, Cohere2Moe, Dbrx,
     ///          DeepSeekV2, DeepSeekV3, DeepSeekV32, Dots1, Ernie4_5MoeVL,
-    ///          GLM4Moe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
+    ///          GLM4Moe, GraniteMoe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
     ///          Kolibri1, Laguna, Lfm2, LongcatFlashNgram, Mellum, MiniMax, Mistral4,
     ///          Mixtral, OLMoE, PhiMoE, Qwen2Moe, Qwen3_5, Qwen3Moe,
     ///          Qwen3VLMoe, SolarOpen, Step3p5, and Inkling through
@@ -2155,7 +2202,7 @@ impl SwitchGLU {
     /// else, so Kimi K3's SiTU experts stay on the gather path). Gated by the
     /// caller (`MLXCEL_FUSED_MOE`).
     ///
-    /// Used by: AfMoE, BailingMoe, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
+    /// Used by: AfMoE, BailingMoe, BailingMoeV3, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
     ///          Inkling, Klear, Kolibri1, Laguna, Lfm2, Mellum, MiniMax, Mixtral,
     ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, and Qwen3VLMoE
     pub fn forward_fused_kernel(
@@ -2294,7 +2341,7 @@ impl SwitchGLU {
     }
 
     /// Load each stack using its own quantization override where supplied.
-    /// Used by: Flint, `SwitchGLU::from_weights_with_mode`.
+    /// Used by: Flint, GraniteMoe, `SwitchGLU::from_weights_with_mode`.
     pub(crate) fn from_projections(
         mut load: impl FnMut(&str) -> Result<SwitchLinear, String>,
     ) -> Result<Self, String> {
@@ -2659,7 +2706,7 @@ pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> Un
 /// `topk_group == n_group` and the unmasked fallback for an out-of-range pair.
 ///
 /// Used by: [`group_mask_scores`], BailingMoe and BailingMoeLinear (`Zero`),
-///          Bailing Hybrid and Omoikane (`NegInf`).
+///          Bailing Hybrid, BailingMoeV3 and Omoikane (`NegInf`).
 pub fn group_mask_scores_with_fill(
     scores: &MlxArray,
     n_group: i32,
@@ -4108,5 +4155,30 @@ mod tests {
                 "n_group = {n_group} must mask nothing"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cpu_half_expert_plane_tests {
+    use super::cpu_half_expert_plane_refusal;
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+
+    /// A CPU process refuses both half dtypes by name; f32 and any GPU
+    /// process load.
+    #[test]
+    fn only_half_planes_on_the_cpu_are_refused() {
+        for dtype in [FLOAT16, BFLOAT16] {
+            let message =
+                cpu_half_expert_plane_refusal("m.layers.0.mlp.experts.gate_proj", dtype, false)
+                    .expect("a half plane on the CPU is refused");
+            assert!(
+                message.contains("m.layers.0.mlp.experts.gate_proj")
+                    && message.contains("gather_mm")
+                    && message.contains("Cast the expert stack to f32"),
+                "{message}"
+            );
+            assert_eq!(cpu_half_expert_plane_refusal("p", dtype, true), None);
+        }
+        assert_eq!(cpu_half_expert_plane_refusal("p", FLOAT32, false), None);
     }
 }

@@ -784,6 +784,16 @@ pub struct StreamFilter {
     /// A tool-call block opened inside a reasoning block, still undecided
     /// (#3209); see [`ReasoningToolHold`].
     reasoning_tool: Option<ReasoningToolHold>,
+    /// Bytes ever appended to `buffer`. The buffer only grows at the back and
+    /// drains from the front, so `fed_bytes - buffer.len()` is the absolute
+    /// offset of `buffer[0]`, which [`Self::literal_spans`] is keyed by.
+    fed_bytes: usize,
+    /// Absolute byte ranges fed through [`Self::feed_literal`] (#3796): text
+    /// pieces that spell a thinking marker without being the marker's control
+    /// token. A thinking delimiter that starts inside one is text, not a
+    /// channel switch. Empty for every caller that never feeds literally, so
+    /// those keep the plain `find` path.
+    literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -924,6 +934,8 @@ impl StreamFilter {
             muse_in_tool_message: false,
             answer_wrapper: false,
             reasoning_tool: None,
+            fed_bytes: 0,
+            literal_spans: std::collections::VecDeque::new(),
         }
     }
 
@@ -979,13 +991,101 @@ impl StreamFilter {
             };
         }
 
+        self.push_fragment(fragment, 0)
+    }
+
+    /// Feed a decoded fragment whose text came from ordinary vocabulary
+    /// pieces, not from a thinking-marker control token (#3796).
+    ///
+    /// Behaves exactly like [`feed`](Self::feed) (one token position, the same
+    /// channel routing and tool-call matching), except that a `<think>` /
+    /// `</think>` this text spells, alone or together with neighbouring
+    /// literal fragments, does not switch channel: it is delivered as text in
+    /// the current channel. Only a fragment fed through `feed` can open or
+    /// close a thinking block. Used for Qwen4, whose reference tokenizer
+    /// splits a reply on control-token ids rather than on marker text.
+    pub fn feed_literal(&mut self, fragment: &str) -> FilterOutput {
+        self.feed_with_literal_prefix(fragment, fragment.len())
+    }
+
+    /// [`feed`](Self::feed) for a fragment whose first `literal_len` bytes are
+    /// literal text (see [`feed_literal`](Self::feed_literal)) and whose rest
+    /// came from a control token. A detokenizer that held back earlier text
+    /// releases it together with the next token, so a control token's piece
+    /// can carry literal text in front of its marker.
+    pub fn feed_with_literal_prefix(&mut self, fragment: &str, literal_len: usize) -> FilterOutput {
+        if fragment.is_empty() {
+            return FilterOutput {
+                consumed_positions: 1,
+                ..FilterOutput::default()
+            };
+        }
+        self.push_fragment(fragment, literal_len.min(fragment.len()))
+    }
+
+    /// Append one token's fragment, recording its first `literal_len` bytes as
+    /// literal, and drain.
+    fn push_fragment(&mut self, fragment: &str, literal_len: usize) -> FilterOutput {
         // Record the number of bytes this token contributes to the buffer.
         self.fragment_lengths.push_back(FragmentSpan {
             remaining_bytes: fragment.len(),
             count_on_drain: true,
         });
+        let start = self.fed_bytes;
+        self.forget_drained_literal_spans();
+        if literal_len > 0 {
+            let span = start..start + literal_len;
+            // Adjacent literal fragments form one span, so a marker spelled
+            // across several pieces is recognized as literal as a whole.
+            match self.literal_spans.back_mut() {
+                Some(last) if last.end == span.start => last.end = span.end,
+                _ => self.literal_spans.push_back(span),
+            }
+        }
+        self.fed_bytes += fragment.len();
         self.buffer.push_str(fragment);
         self.drain_buffer()
+    }
+
+    /// Drop literal spans that lie wholly before the buffer.
+    fn forget_drained_literal_spans(&mut self) {
+        let buffer_start = self.fed_bytes - self.buffer.len();
+        while self
+            .literal_spans
+            .front()
+            .is_some_and(|span| span.end <= buffer_start)
+        {
+            self.literal_spans.pop_front();
+        }
+    }
+
+    /// Whether the buffered byte at `pos` was fed as literal text.
+    fn is_literal_at(&self, pos: usize) -> bool {
+        let absolute = self.fed_bytes - self.buffer.len() + pos;
+        self.literal_spans
+            .iter()
+            .any(|span| span.contains(&absolute))
+    }
+
+    /// The first buffered occurrence of `delim` that can act. A thinking
+    /// delimiter starting inside a literal span is text (#3796) and the search
+    /// moves past it.
+    fn find_delimiter(&self, delim: &str, action: DelimiterAction) -> Option<usize> {
+        // Only the Qwen-style markers a literal feed can describe: a control
+        // token produces `<think>` / `</think>`, and no other family's
+        // delimiter (`<|channel>`, `◁think▷`, ...) has a control id the
+        // caller tracks, so the non-streamed mask leaves those matching too.
+        let thinking = matches!(
+            action,
+            DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
+        ) && matches!(delim, "<think>" | "</think>");
+        if !thinking || self.literal_spans.is_empty() {
+            return self.buffer.find(delim);
+        }
+        self.buffer
+            .match_indices(delim)
+            .map(|(pos, _)| pos)
+            .find(|&pos| !self.is_literal_at(pos))
     }
 
     /// Flush any remaining buffered content at the end of generation.
@@ -1581,7 +1681,7 @@ impl StreamFilter {
         };
 
         for &(delim, action) in chat_delimiters {
-            if let Some(pos) = self.buffer.find(delim) {
+            if let Some(pos) = self.find_delimiter(delim, action) {
                 if !end_of_stream && self.complete_prefix_is_still_ambiguous(pos, delim) {
                     continue;
                 }

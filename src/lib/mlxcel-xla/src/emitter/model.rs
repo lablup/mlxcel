@@ -1695,6 +1695,15 @@ fn emit_mlp_body(
         let down = layout.linear(b, &act, LayerW::dense(&lw.down));
         return layout.add_bias(b, down, lw.down_bias.as_ref());
     }
+    // An mlx-lm Falcon-H1 conversion's gate and down biases lack
+    // `mlp_multipliers` (#3806).
+    let (gate_bias, down_bias) = match &c.falcon_h1 {
+        Some(f) => (
+            super::falcon_h1_config::owed_bias(b, lw.gate_bias.as_ref(), f.mlx_gaps.mlp_bias[0]),
+            super::falcon_h1_config::owed_bias(b, lw.down_bias.as_ref(), f.mlx_gaps.mlp_bias[1]),
+        ),
+        None => (lw.gate_bias.clone(), lw.down_bias.clone()),
+    };
     let (gate, up) = match layout {
         // issue #2895: single decode fuses gate and up into one native dispatch
         // when both weights are packed. The seq kinds keep the original op order
@@ -1708,7 +1717,7 @@ fn emit_mlp_body(
             );
             let delta = gate_up_lora(b, layout, lw, hn);
             let gate = up_down_delta_gate(b, gate, &delta, c.inter);
-            let gate = layout.add_bias(b, gate, lw.gate_bias.as_ref());
+            let gate = layout.add_bias(b, gate, gate_bias.as_ref());
             let up = up_down_delta_up(b, up, &delta, c.inter);
             let up = layout.add_bias(b, up, lw.up_bias.as_ref());
             (gate, up)
@@ -1723,7 +1732,7 @@ fn emit_mlp_body(
                 let (gate, up) = b.gate_up_proj(hn, gate_w, up_w);
                 let delta = gate_up_lora(b, layout, lw, hn);
                 let gate = up_down_delta_gate(b, gate, &delta, c.inter);
-                let gate = layout.add_bias(b, gate, lw.gate_bias.as_ref());
+                let gate = layout.add_bias(b, gate, gate_bias.as_ref());
                 let up = up_down_delta_up(b, up, &delta, c.inter);
                 let up = layout.add_bias(b, up, lw.up_bias.as_ref());
                 (gate, up)
@@ -1731,7 +1740,7 @@ fn emit_mlp_body(
                 let gate = b.linear_seq_proj(hn, gate_w);
                 let delta = gate_up_lora(b, layout, lw, hn);
                 let gate = up_down_delta_gate(b, gate, &delta, c.inter);
-                let gate = layout.add_bias(b, gate, lw.gate_bias.as_ref());
+                let gate = layout.add_bias(b, gate, gate_bias.as_ref());
                 let up = b.linear_seq_proj(hn, up_w);
                 let up = up_down_delta_up(b, up, &delta, c.inter);
                 let up = layout.add_bias(b, up, lw.up_bias.as_ref());
@@ -1757,7 +1766,7 @@ fn emit_mlp_body(
         }
         None => down,
     };
-    let down = layout.add_bias(b, down, lw.down_bias.as_ref());
+    let down = layout.add_bias(b, down, down_bias.as_ref());
     let down = c
         .falcon_h1
         .as_ref()
@@ -2133,12 +2142,17 @@ impl AttnLayout {
     /// gate]` per head, and the caller multiplies the attention output by
     /// `sigmoid(gate)` before `o_proj` (issue #3353). `None` for every other
     /// family, so their graphs are unchanged.
+    ///
+    /// `bv` is the `v_proj` bias added here: `lw.bv`, or `None` when the caller
+    /// scales `W_v x` before adding the bias itself (an mlx-lm Falcon-H1
+    /// conversion, #3806).
     fn project_qkv(
         &self,
         b: &mut Builder,
         c: &Config,
         hn: &Val,
         lw: &LayerW,
+        bv: &Option<Val>,
     ) -> (Val, Val, Val, Option<Val>) {
         let d = c.head_dim;
         let (nq, nkv) = (c.n_q, c.n_kv);
@@ -2155,7 +2169,7 @@ impl AttnLayout {
                     let kk = b.linear_proj(hn, lw.wk.as_ref().expect("ordinary k projection"));
                     let kk = qkv_post(b, kk, &None, (0, 0), &lw.bk, nkv, d);
                     let vv = b.linear_proj(hn, lw.wv.as_ref().expect("ordinary v projection"));
-                    let vv = qkv_post(b, vv, &None, (0, 0), &lw.bv, nkv, d);
+                    let vv = qkv_post(b, vv, &None, (0, 0), bv, nkv, d);
                     return (q, kk, vv, Some(gate));
                 }
                 let lora = lw
@@ -2176,7 +2190,7 @@ impl AttnLayout {
                     (
                         qkv_post(b, outs[0].clone(), &lora, q_range, &lw.bq, nq, d),
                         qkv_post(b, outs[1].clone(), &lora, k_range, &lw.bk, nkv, d),
-                        qkv_post(b, outs[2].clone(), &lora, v_range, &lw.bv, nkv, d),
+                        qkv_post(b, outs[2].clone(), &lora, v_range, bv, nkv, d),
                         None,
                     )
                 } else {
@@ -2185,12 +2199,12 @@ impl AttnLayout {
                     let kk = b.linear_proj(hn, wk);
                     let kk = qkv_post(b, kk, &lora, k_range, &lw.bk, nkv, d);
                     let vv = b.linear_proj(hn, wv);
-                    let vv = qkv_post(b, vv, &lora, v_range, &lw.bv, nkv, d);
+                    let vv = qkv_post(b, vv, &lora, v_range, bv, nkv, d);
                     (q, kk, vv, None)
                 }
             }
-            AttnLayout::Ragged { bsz, .. } => self.project_qkv_seq(b, c, hn, lw, *bsz),
-            AttnLayout::Prefill { lp, .. } => self.project_qkv_seq(b, c, hn, lw, *lp),
+            AttnLayout::Ragged { bsz, .. } => self.project_qkv_seq(b, c, hn, lw, bv, *bsz),
+            AttnLayout::Prefill { lp, .. } => self.project_qkv_seq(b, c, hn, lw, bv, *lp),
         }
     }
 
@@ -2201,6 +2215,7 @@ impl AttnLayout {
         c: &Config,
         hn: &Val,
         lw: &LayerW,
+        bv: &Option<Val>,
         n: usize,
     ) -> (Val, Val, Val, Option<Val>) {
         let d = c.head_dim;
@@ -2217,7 +2232,7 @@ impl AttnLayout {
             let kk = add_proj_bias_seq(b, kk, &lw.bk, n, nkv * d);
             let kk = b.reshape(&kk, vec![n, nkv, d]);
             let vv = b.linear_seq_proj(hn, lw.wv.as_ref().expect("ordinary v projection"));
-            let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
+            let vv = add_proj_bias_seq(b, vv, bv, n, nkv * d);
             let vv = b.reshape(&vv, vec![n, nkv, d]);
             return (q, kk, vv, Some(gate));
         }
@@ -2263,7 +2278,7 @@ impl AttnLayout {
                 }
                 None => vv,
             };
-            let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
+            let vv = add_proj_bias_seq(b, vv, bv, n, nkv * d);
             let vv = b.reshape(&vv, vec![n, nkv, d]);
             return (q, kk, vv, None);
         }
@@ -2295,7 +2310,7 @@ impl AttnLayout {
             }
             None => vv,
         };
-        let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
+        let vv = add_proj_bias_seq(b, vv, bv, n, nkv * d);
         let vv = b.reshape(&vv, vec![n, nkv, d]);
         (q, kk, vv, None)
     }
@@ -2566,8 +2581,9 @@ impl AttnLayout {
 
     /// The output projection at this kind's activation rank, plus the optional
     /// `o_proj` bias (StarCoder2 `use_bias`, issue #498; a no-op for the Llama
-    /// family, byte-identical).
-    fn o_proj(&self, b: &mut Builder, o: &Val, lw: &LayerW) -> Val {
+    /// family, byte-identical). `bias` is `lw.wo_bias`, scaled for an mlx-lm
+    /// Falcon-H1 conversion (#3806).
+    fn o_proj(&self, b: &mut Builder, o: &Val, lw: &LayerW, bias: Option<&Val>) -> Val {
         let out = match self {
             AttnLayout::Single { .. } => {
                 b.linear_proj(o, lw.wo.as_ref().expect("ordinary output projection"))
@@ -2581,7 +2597,7 @@ impl AttnLayout {
             }
             None => out,
         };
-        self.add_bias(b, out, lw.wo_bias.as_ref())
+        self.add_bias(b, out, bias)
     }
 }
 
@@ -3213,11 +3229,16 @@ fn emit_attention(
         .falcon_h1
         .as_ref()
         .map_or_else(|| hn.clone(), |f| super::ssm::scale(b, &hn, f.attention_in));
-    let (q, kk, vv, q_gate) = layout.project_qkv(b, c, &attn_in, lw);
+    // An mlx-lm Falcon-H1 conversion's `v_proj` lacks `attention_in` (#3806):
+    // project `W_v x` without its bias, scale it, then add `b_v`.
+    let value_in = c.falcon_h1.as_ref().map_or(1.0, |f| f.mlx_gaps.value_in);
+    let v_bias = if value_in == 1.0 { lw.bv.clone() } else { None };
+    let (q, kk, vv, q_gate) = layout.project_qkv(b, c, &attn_in, lw, &v_bias);
     let kk = c
         .falcon_h1
         .as_ref()
         .map_or_else(|| kk.clone(), |f| super::ssm::scale(b, &kk, f.key));
+    let vv = super::falcon_h1_config::apply_owed_value_in(b, vv, lw.bv.as_ref(), value_in);
     // q/k-norm hook (issue #494): Qwen3 / Gemma3 norm each head over head_dim,
     // OLMo2/3 norm the whole flat projection; both before RoPE, applied once here so
     // they reach the single / ragged / prefill paths together. A config without
@@ -3248,7 +3269,16 @@ fn emit_attention(
         }
         None => o,
     };
-    let attn_out = layout.o_proj(b, &o, lw);
+    // An mlx-lm Falcon-H1 conversion's `o_proj` bias lacks `attention_out` (#3806).
+    let o_bias = match &c.falcon_h1 {
+        Some(f) => super::falcon_h1_config::owed_bias(
+            b,
+            lw.wo_bias.as_ref(),
+            f.mlx_gaps.attention_out_bias,
+        ),
+        None => lw.wo_bias.clone(),
+    };
+    let attn_out = layout.o_proj(b, &o, lw, o_bias.as_ref());
     let attn_out = post_attn_norm(b, c, k, layout, attn_out, lw);
     let attn_out = c.falcon_h1.as_ref().map_or_else(
         || attn_out.clone(),

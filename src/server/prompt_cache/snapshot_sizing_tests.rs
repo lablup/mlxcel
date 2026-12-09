@@ -822,3 +822,64 @@ fn deepseek_v2_kv_store_entry_follows_the_kv_cache_mode() {
         assert_eq!(int8.entry_bytes, decompressed / 2);
     }
 }
+
+/// Issue #3767: a `qwen4_moe` config (Qwen4-35B-A3B) is sized exactly like
+/// the `qwen4_exp` config with the same geometry. A literal `"qwen4_exp"`
+/// compare in the state sizing returned zero fixed state for it, i.e. a
+/// budget that ignored the GatedDeltaNet state and the QSA index.
+#[test]
+fn every_qwen4_exp_family_model_type_is_sized_as_qwen4_exp() {
+    let text = json!({
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hidden_size": 2048,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "ple_layer_ids": [2],
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4
+    });
+    let recommend = |model_type: &str, text_type: Option<&str>| {
+        let mut text = text.clone();
+        if let Some(text_type) = text_type {
+            text["model_type"] = json!(text_type);
+        }
+        recommend_model_snapshot_capacity_from_config(
+            &json!({"model_type": model_type, "text_config": text}),
+            8192,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            Some(256 * 1024 * 1024 * 1024),
+            KVCacheMode::Fp16,
+        )
+        .unwrap_or_else(|| panic!("{model_type} gets a model-aware default"))
+    };
+    let reference = recommend("qwen4_exp", Some("qwen4_exp_text"));
+    assert!(reference.fixed_state_bytes > 0);
+    for (model_type, text_type) in [
+        ("qwen4_moe", Some("qwen4_moe_text")),
+        ("qwen4_moe", None),
+        ("qwen4_moe_text", None),
+    ] {
+        let rec = recommend(model_type, text_type);
+        assert_eq!(
+            rec.fixed_state_bytes, reference.fixed_state_bytes,
+            "{model_type}"
+        );
+        assert_eq!(rec.entry_bytes, reference.entry_bytes, "{model_type}");
+    }
+    for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+        assert_eq!(
+            recommend(model_type, None).fixed_state_bytes,
+            reference.fixed_state_bytes,
+            "{model_type}"
+        );
+    }
+}

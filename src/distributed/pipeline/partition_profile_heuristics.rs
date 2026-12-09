@@ -25,6 +25,8 @@
 
 use serde_json::Value;
 
+use crate::models::deepseek_v32::IndexerType;
+
 use super::partition::LayerAdjacencyGroup;
 
 /// Populate the per-layer byte vector, accounting for MoE expert layers
@@ -59,7 +61,7 @@ pub(super) fn build_per_layer_bytes(
                 *slot = moe_layer_bytes;
             }
         }
-        "deepseek_v3" | "deepseek_v2" | "deepseek" | "nemotron_h" => {
+        "deepseek_v3" | "deepseek_v32" | "deepseek_v2" | "deepseek" | "nemotron_h" => {
             let experts = expert_count(text, root);
             let first_dense = text
                 .and_then(|t| t.get("first_k_dense_replace"))
@@ -85,6 +87,44 @@ pub(super) fn build_per_layer_bytes(
                 if is_moe {
                     *slot = dense_layer_bytes
                         .saturating_sub(mlp_only)
+                        .saturating_add(expert_block);
+                }
+            }
+        }
+        "qwen3_moe" => {
+            // A layer is MoE unless `mlp_only_layers` lists it or it falls
+            // off the `decoder_sparse_step` cadence, the rule
+            // `models::qwen3_moe::DecoderLayer` applies; the others keep the
+            // `intermediate_size` dense MLP the base cost already prices.
+            let experts = expert_count(text, root);
+            let step = text
+                .and_then(|t| t.get("decoder_sparse_step"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| root.get("decoder_sparse_step").and_then(|v| v.as_u64()))
+                .unwrap_or(1) as usize;
+            let mlp_only: Vec<u64> = text
+                .and_then(|t| t.get("mlp_only_layers"))
+                .or_else(|| root.get("mlp_only_layers"))
+                .and_then(|v| v.as_array())
+                .map(|layers| layers.iter().filter_map(|v| v.as_u64()).collect())
+                .unwrap_or_default();
+            let dense_intermediate = text
+                .and_then(|t| t.get("intermediate_size"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| root.get("intermediate_size").and_then(|v| v.as_u64()))
+                .unwrap_or(hidden_size * 4);
+            let moe_intermediate = moe_intermediate_size(text, root).unwrap_or(dense_intermediate);
+            let expert_block =
+                moe_expert_block_bytes(hidden_size, moe_intermediate, experts, bits_per_weight);
+            let dense_mlp = dense_mlp_bytes(hidden_size, dense_intermediate, bits_per_weight);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let is_moe = experts > 0
+                    && step > 0
+                    && !mlp_only.contains(&(i as u64))
+                    && (i + 1).is_multiple_of(step);
+                if is_moe {
+                    *slot = dense_layer_bytes
+                        .saturating_sub(dense_mlp)
                         .saturating_add(expert_block);
                 }
             }
@@ -327,16 +367,25 @@ fn kimi_k3_per_layer_bytes(
 
 /// Build the adjacency constraints implied by the model type.
 ///
-/// Currently Gemma 4 is the only supported model with a mandatory adjacency
-/// invariant: each of its `num_kv_shared_layers` consumers reads its keys
-/// and values from the most recent earlier layer with the same
-/// `layer_types[i]` value.
+/// Two supported families have a mandatory adjacency invariant:
+///
+/// - Gemma 4: each of its `num_kv_shared_layers` consumers reads its keys
+///   and values from the most recent earlier layer with the same
+///   `layer_types[i]` value.
+/// - `glm_moe_dsa`: each `shared` DSA indexer layer (`#2964`) reuses the
+///   top-k selection of the nearest earlier `full` layer, so a stage
+///   boundary between the producer and its consumer would leave the consumer
+///   without the selection it reads.
+///
 pub(super) fn build_adjacency(
     root: &Value,
     text: Option<&Value>,
     model_type: &str,
     num_layers: usize,
 ) -> Vec<LayerAdjacencyGroup> {
+    if model_type == "glm_moe_dsa" {
+        return glm_moe_dsa_adjacency(text.unwrap_or(root), num_layers);
+    }
     let mut out = Vec::new();
     if !(model_type == "gemma4" || model_type == "gemma4_vlm") {
         return out;
@@ -373,6 +422,41 @@ pub(super) fn build_adjacency(
                     consumer, source
                 ),
             });
+        }
+    }
+    out
+}
+
+/// The adjacency groups of a `glm_moe_dsa` config's IndexShare schedule.
+///
+/// A `shared` layer reuses the top-k selection of the nearest earlier `full`
+/// layer, so every stage boundary between the two would break the consumer.
+/// Groups are pushed in ascending consumer order, so `forbidden_boundaries`
+/// and `validate_adjacency` report the lowest offending consumer first. A
+/// schedule that does not resolve emits nothing: the model refuses such a
+/// config at load, and a partitioner must not invent constraints for it.
+fn glm_moe_dsa_adjacency(text: &Value, num_layers: usize) -> Vec<LayerAdjacencyGroup> {
+    let Some(schedule) = crate::models::glm_moe_dsa::indexshare::indexer_schedule(text, num_layers)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut producer = None;
+    for (layer, kind) in schedule.iter().enumerate() {
+        match kind {
+            IndexerType::Full => producer = Some(layer),
+            IndexerType::Shared => {
+                // `resolve` rejects a `shared` layer 0, so a producer always
+                // exists by here; skip defensively rather than panic.
+                let Some(p) = producer else { continue };
+                out.push(LayerAdjacencyGroup {
+                    layers: p..(layer + 1),
+                    reason: format!(
+                        "glm_moe_dsa shared DSA indexer layer {layer} reuses the top-k \
+                         selection of its producer layer {p}"
+                    ),
+                });
+            }
         }
     }
     out

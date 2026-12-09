@@ -15,10 +15,11 @@
 # replace: an overlay that silently drops part of an upstream change shows up
 # here as a new hunk, even if it was wrong before the bump.
 #
-# pin: 5a48f9cc2631804ea985c4289e34f0b1e4f66c60
+# pin: 6371f1ce724c2b48928fe5e2c32d5d16266d8c45
 # fork: 75915908dfe5028335d318b10340313744fd3a8d
 # fork_upstream_merge_base: 39886de461d4f014cd60a3a68ad42fd8d776754a
 # overlay-sha256: f32d69735efc14fe8abc85a54011a6f5f1676e2a5787b975e557cd932ab53e4b CMakeLists.txt
+# note CMakeLists.txt: LOCAL_FIXES.md item 83 -- upstream ml-explore/mlx#5002/ml-explore/mlx#5003 Windows GGUF and DLL-install changes; no local fix, recorded because the residual is compared byte-for-byte.
 # overlay-sha256: 3f87ea16c6cdb9609ed02660308980c5ebd2c50a9bb7ef2e3c2ef17617776cc6 mlx/CMakeLists.txt
 # overlay-sha256: 22a4c27f02fa0d7ab986c4f60e3afb259e28717adb9a7d55586a25d5fb1f04f3 mlx/allocator.h
 # overlay-sha256: c255fb0f18fb597cd7ba1708dcc5799ea26ee8541820dedb8997a279d9257496 mlx/backend/common/buffer_cache.h
@@ -45,6 +46,34 @@
 # note mlx/io/safetensors.cpp: LOCAL_FIXES.md items 1 and 49: resolves the pin/fork conflict (empty-tensor guard + ROCm staged_write) and schedules load_safetensors on the GPU stream when rocm::is_available().
 # note mlx/ops.cpp: LOCAL_FIXES.md item 70: fp_dequantize builds fast::Quantize for NVFP4 without a global scale on a GPU stream (MLX_ROCM_NVFP4_GPU_DEQUANTIZE=0 restores the CPU route).
 
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -291,8 +291,10 @@
+ endif()
+ 
+ if(WIN32)
+-  # GGUF does not build on Windows, as gguflib includes sys/mman.h.
+-  set(MLX_BUILD_GGUF OFF)
++  if(MSVC)
++    # GGUF does not build with MSVC.
++    set(MLX_BUILD_GGUF OFF)
++  endif()
+   # Generate DLL and EXE in the same dir, otherwise EXE will not be able to run.
+   # This is only done when MLX is built as the top project.
+   if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+@@ -468,10 +470,8 @@
+ include(GNUInstallDirs)
+ 
+ if(WIN32)
+-  if(MLX_BUILD_PYTHON_BINDINGS)
+-    # Install DLLs to the same dir with extension file (core.pyd) on Windows.
+-    set(CMAKE_INSTALL_BINDIR ".")
+-  endif()
++  # Install DLLs to the same dir with extension file (core.pyd) on Windows.
++  set(CMAKE_INSTALL_BINDIR ".")
+   if(MLX_BUILD_CPU)
+     # Install OpenBLAS.
+     install(FILES ${OPENBLAS_DLL_FILE} TYPE BIN)
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -22,6 +22,11 @@

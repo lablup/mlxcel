@@ -321,6 +321,17 @@ pub fn resolve_draft_block_size_detailed(
     {
         return from_checkpoint(n, "the Raon DFlash2 drafter's measured verify width");
     }
+    // The DSpark drafter bundled with a DeepSeek-V4.1 checkpoint (issue
+    // #3262) runs at `runtime_block_size`, else `min(2, block_size)`: a single
+    // proposal by default, because exact verification replays each row as a
+    // classic decode step.
+    if kind == DrafterKind::Dflash
+        && let Some(configured) =
+            mlxcel_core::drafter::peek_deepseek_v41_dspark_configured_block_size(model_path)
+        && let Ok(n) = u32::try_from(configured)
+    {
+        return from_checkpoint(n, "the DeepSeek-V4.1 DSpark drafter's runtime verify width");
+    }
     // An LFM2 DSpark drafter (issue #1339) counts proposals in `block_size`
     // and runs at `min(block_size + 1, runtime_block_size)` rows by default
     // (8 on the published checkpoints); the flat DFlash default of 16 would

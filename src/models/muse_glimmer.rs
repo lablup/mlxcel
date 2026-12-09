@@ -537,6 +537,15 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         true
     }
 
+    /// Every layer builds its own causal mask, windowed on the sliding layers,
+    /// when no mask is passed; the padding sits after the real tokens and is
+    /// trimmed. The explicit padded-prefill mask is sized for the full key axis,
+    /// which a sliding layer's rotating cache does not return once a resumed
+    /// prefill trims it to the window (#3797).
+    fn supports_maskless_padded_prefill(&self) -> bool {
+        true
+    }
+
     fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
         trim_fallback_layer_state("Muse Glimmer", &self.fallback, seq, excess)
     }

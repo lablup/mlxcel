@@ -1563,10 +1563,22 @@ pub(crate) fn target_flags(device: &str) -> Result<Vec<String>, String> {
 
 /// The active `gfx` architecture, from the same validated flag the compiler uses.
 fn rocm_arch() -> Result<String, String> {
-    target_flags("hip")?
-        .into_iter()
-        .find_map(|flag| flag.strip_prefix("--iree-rocm-target=").map(str::to_string))
+    rocm_target_of(&target_flags("hip")?).map(str::to_string)
+}
+
+/// The `--iree-rocm-target` value carried by already-built hip target flags.
+fn rocm_target_of(flags: &[String]) -> Result<&str, String> {
+    flags
+        .iter()
+        .find_map(|flag| flag.strip_prefix("--iree-rocm-target="))
         .ok_or_else(|| "hip target flags carry no --iree-rocm-target".to_string())
+}
+
+/// The tuning spec flag for the target the hip `flags` compile for, so the
+/// spec variant always follows the same `--iree-rocm-target` the compile uses
+/// (gfx11 gets the prefill projection match, other targets the base spec).
+fn hip_tuning_spec_flag(flags: &[String], cache: &Path) -> Result<String, String> {
+    crate::tuning::rocm_tuning_spec_flag_in(cache, rocm_target_of(flags)?)
 }
 
 fn compiled_graph_paths<S: AsRef<str>>(
@@ -1705,9 +1717,12 @@ fn bundle_compile_flags(
     // K >= 4096) and, since issues #2921 and #2956, the grouped-query decode
     // score and context contractions. Gemma3n has its own emitters (some with
     // native qmv) and was not measured with it, so it stays on the compiler
-    // defaults.
+    // defaults. Issue #3763 adds the batched prefill projection match on
+    // gfx11 only (it names the RDNA3 WMMA intrinsic), so the spec is chosen
+    // from the same `--iree-rocm-target` the compile uses.
     if device == "hip" && matches!(cfg, RuntimeConfig::Dense(_)) {
-        flags.push(crate::tuning::rocm_tuning_spec_flag_in(cache)?);
+        let spec = hip_tuning_spec_flag(&flags, cache)?;
+        flags.push(spec);
     }
     Ok(flags)
 }
@@ -3065,10 +3080,16 @@ where
 /// The shape a whole-tensor weight is declared with in the graph. MLX
 /// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph
 /// declares torch's `[C, 1, K]` (issue #3338); both are the same row-major
-/// bytes, so only the dims change.
+/// bytes, so only the dims change. Falcon-H1 and Jamba name the same conv
+/// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806); their
+/// checkpoint checks accept both layouts too. Kimi Linear's short convs are
+/// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
 fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
+    let depthwise_conv = name.ends_with("mixer.conv1d.weight")
+        || name.ends_with("mamba.conv1d.weight")
+        || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
-        [channels, kernel, 1] if name.ends_with("mixer.conv1d.weight") && *kernel > 1 => {
+        [channels, kernel, 1] if depthwise_conv && *kernel > 1 => {
             vec![*channels, 1, *kernel]
         }
         // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
@@ -5249,6 +5270,42 @@ impl Drop for IreeRaggedLlama {
             // Safety: ctx was produced by create_ctx and not freed yet.
             unsafe { xla_llama_free(self.ctx) };
             self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_graph_shape_tests {
+    use super::whole_graph_shape;
+
+    /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
+    /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
+    /// accepts it: Mamba2 / Nemotron-H `mixer.conv1d`, Falcon-H1 / Jamba
+    /// `mamba.conv1d` and RecurrentGemma `temporal_block.conv_1d` (#3806;
+    /// before, a Falcon-H1 mlx-lm conversion failed the prefill's `1792x1x4`
+    /// input assertion, and the RecurrentGemma name was not remapped either).
+    #[test]
+    fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
+        for name in [
+            "backbone.layers.0.mixer.conv1d.weight",
+            "model.layers.3.mamba.conv1d.weight",
+            "model.layers.1.temporal_block.conv_1d.weight",
+        ] {
+            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
+            assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
+            // K = 1 is already both layouts.
+            assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
+        }
+        // Other tensors keep their checkpoint dims: Qwen3-Next's delta conv,
+        // a projection, and Kimi Linear's short conv, whose graph declares the
+        // MLX `[C, K, 1]` itself.
+        for name in [
+            "model.layers.0.linear_attn.conv1d.weight",
+            "model.layers.0.mamba.in_proj.weight",
+            "model.layers.0.self_attn.q_conv.conv.weight",
+            "model.layers.1.temporal_block.conv_1d.bias",
+        ] {
+            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 4, 1], "{name}");
         }
     }
 }

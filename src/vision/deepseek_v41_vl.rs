@@ -304,6 +304,94 @@ impl LanguageModel for DeepSeekV41VlModel {
         // The image span marker must never be sampled during decode.
         vec![self.image_token_id]
     }
+
+    fn deepseek_v41_dspark_binding(
+        &self,
+    ) -> Option<mlxcel_core::drafter::DeepseekV41DsparkBinding> {
+        Some(self.text_model.dspark_binding())
+    }
+}
+
+/// Text-only DFlash bursts against a V4.1 VLM checkpoint delegate to its text
+/// decoder; the image path keeps classic decode (issue #3262).
+impl mlxcel_core::drafter::dflash::SpeculativeTarget for DeepSeekV41VlModel {
+    type Cache = crate::models::deepseek_v41::V41LayerCache;
+    type VerifyOut = crate::models::deepseek_v41::DeepSeekV41VerifyOutput;
+
+    fn capture_layer_ids(&self) -> &[usize] {
+        self.text_model.dspark_target_layer_ids()
+    }
+
+    fn verify_forward(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+    ) -> Self::VerifyOut {
+        mlxcel_core::drafter::dflash::SpeculativeTarget::verify_forward(
+            &self.text_model,
+            verify_input,
+            caches,
+        )
+    }
+
+    fn verify_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        mlxcel_core::drafter::dflash::SpeculativeTarget::verify_forward_with_capture_layers(
+            &self.text_model,
+            verify_input,
+            caches,
+            capture_layer_ids,
+        )
+    }
+
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        mlxcel_core::drafter::dflash::SpeculativeTarget::prefill_forward_with_capture_layers(
+            &self.text_model,
+            verify_input,
+            caches,
+            capture_layer_ids,
+        )
+    }
+
+    fn rollback_partial(
+        &self,
+        caches: &mut [Self::Cache],
+        verify_out: &Self::VerifyOut,
+        accepted: i32,
+        block_size: i32,
+    ) {
+        mlxcel_core::drafter::dflash::SpeculativeTarget::rollback_partial(
+            &self.text_model,
+            caches,
+            verify_out,
+            accepted,
+            block_size,
+        );
+    }
+
+    fn exact_at_every_verify_width(&self) -> bool {
+        true
+    }
+
+    fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
+        mlxcel_core::drafter::dflash::SpeculativeTarget::concat_hidden_for_drafter(
+            &self.text_model,
+            verify_out,
+        )
+    }
+
+    fn verify_logits<'a>(&self, verify_out: &'a Self::VerifyOut) -> &'a MlxArray {
+        &verify_out.logits
+    }
 }
 
 #[cfg(test)]

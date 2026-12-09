@@ -142,9 +142,11 @@ impl AppleSiliconGen {
     /// This is the generation half of the matmul overlay's few-row GEMV
     /// route (`get_architecture_gen() < 15` in
     /// `src/lib/mlxcelverse/overlays/metal/mlx/backend/metal/matmul.cpp`,
-    /// #2587): Apple GPU generations 13 and 14, which are M1 and M2. A verify
-    /// block that must match the single-token chain splits such products by
-    /// position where this is true (issue #3468).
+    /// #2587): Apple GPU generations 13 and 14, which are M1 and M2. It is
+    /// one of the two Metal routes behind
+    /// [`HardwareCapabilities::dense_kernel_follows_row_count`], the predicate
+    /// a verify block asks before splitting such products by position (issues
+    /// #3468 and #3797).
     ///
     /// It reads the brand-string generation, not MLX's
     /// `get_architecture_gen()`, and the two can differ (`MLX_METAL_GPU_ARCH`,
@@ -502,6 +504,26 @@ impl HardwareCapabilities {
     pub fn few_row_dense_gemv(&self) -> bool {
         self.vendor == GpuVendor::Apple && self.silicon_gen.few_row_dense_gemv()
     }
+
+    /// Whether MLX may pick a different kernel for a dense product here by
+    /// its row count alone, so `M` rows folded into one product do not sum
+    /// like `M` one-row products.
+    ///
+    /// True on every Apple GPU, through one of two Metal routes. Generations
+    /// 13 and 14 take the overlay's few-row GEMV ([`Self::few_row_dense_gemv`])
+    /// up to the row cap and the steel GEMM tile past it. Generation 15 and
+    /// later send a product of a few rows (up to 12 float32 or 15 half-type
+    /// rows) to upstream `gemv_wide`, whose per-lane K share depends on how
+    /// many passes the rows need: half types since before #2587, float32 since
+    /// the MLX pin reached ml-explore/mlx#4977 in #3685 (issue #3797). CUDA
+    /// and ROCm have neither route.
+    ///
+    /// A verify block that must match the single-token chain runs such a
+    /// product once per position where this is true.
+    #[must_use]
+    pub fn dense_kernel_follows_row_count(&self) -> bool {
+        self.vendor == GpuVendor::Apple
+    }
 }
 
 // ── Process-level singleton ───────────────────────────────────────────────────
@@ -759,7 +781,9 @@ pub const PREFILL_DENSE_GEMM_ENV: &str = "MLXCEL_PREFILL_DEQUANT_MIN_M";
 /// Measured on M1 Ultra (the gain above) and M5 Max, where the dense path is
 /// slower at every size tried: Llama 3.1 8B -12.1% / -3.7% / -0.9% at 512 /
 /// 1024 / 2048 rows, Qwen2.5 7B -14.4% / -2.8% / +0.3%, Phi-3 mini -13.8% /
-/// -2.5% / -0.2%, with +0.5 to 0.8 GB of peak memory, so M5 stays off. M2
+/// -2.5% / -0.2%, with +0.5 to 0.8 GB of peak memory, so M5 stays off. On M5
+/// and later the dense path also does not return `quantized_matmul`'s bytes
+/// (#3797), so a measured speed gain is the only reason to add them. M2
 /// through M4 differ in GPU microarchitecture and were not measured, and later
 /// or non-Apple devices report `Unknown`; they keep `quantized_matmul` until a
 /// measurement adds them here. On ROCm there is nothing to add: the dense path
@@ -1660,6 +1684,35 @@ mod tests {
         assert!(apple(AppleSiliconGen::M2).few_row_dense_gemv());
         assert!(!apple(AppleSiliconGen::M3).few_row_dense_gemv());
         assert!(!apple(AppleSiliconGen::M5).few_row_dense_gemv());
+    }
+
+    #[test]
+    fn dense_kernel_follows_row_count_on_every_apple_generation_only() {
+        // Generation 15 and later reach `gemv_wide` where 13 and 14 reach the
+        // few-row GEMV, so every Apple part splits; nothing else does.
+        for silicon_gen in [
+            AppleSiliconGen::M1,
+            AppleSiliconGen::M2,
+            AppleSiliconGen::M3,
+            AppleSiliconGen::M4,
+            AppleSiliconGen::M5,
+            AppleSiliconGen::M6,
+            AppleSiliconGen::Unknown,
+        ] {
+            let hw = HardwareCapabilities {
+                vendor: GpuVendor::Apple,
+                silicon_gen,
+                ..Default::default()
+            };
+            assert!(hw.dense_kernel_follows_row_count(), "{silicon_gen:?}");
+        }
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Unknown] {
+            let hw = HardwareCapabilities {
+                vendor,
+                ..Default::default()
+            };
+            assert!(!hw.dense_kernel_follows_row_count(), "{vendor:?}");
+        }
     }
 
     #[test]

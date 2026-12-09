@@ -19,6 +19,9 @@
 //! - Fused gate_up_proj: single projection split into gate and up
 //! - 4 RMSNorm layers per block (input, post_self_attn, post_attention, post_mlp)
 //! - RoPE with traditional=true
+//!
+//! [`Attention`] and [`MLP`] are also the GLM (`glm`, `GlmForCausalLM`)
+//! block's, in `glm.rs`, which drops the two post-norms.
 
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};

@@ -759,6 +759,75 @@ fn deepseek_v32_switch_linear_loads_the_pre_stacked_switch_mlp_plane() {
     }
 }
 
+/// `sanitize_weights` stacks per-expert checkpoints under the key
+/// `load_switch_linear` actually reads (`{mlp}.switch_mlp.{proj}`); it used to
+/// write `{mlp}.experts.{proj}`, so the load failed with `Weight not found:
+/// ...mlp.experts.0.gate_proj.weight`.
+#[test]
+fn sanitize_stacks_per_expert_weights_where_the_loader_reads_them() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let values = |a: &MlxArray| mlxcel_core::utils::array_to_vec_f32(a);
+    let mut args = tiny_mla_config(2048);
+    args.num_hidden_layers = 1;
+    args.n_routed_experts = Some(QUANT_EXPERTS);
+    let load = |weights: &WeightMap| {
+        load_switch_linear(
+            weights,
+            QUANT_EXPERTS,
+            QUANT_PREFIX,
+            QUANT_WEIGHT_NAME,
+            QUANT_GROUP_SIZE,
+            QUANT_BITS,
+        )
+    };
+    for quantized in [true, false] {
+        let per_expert = deepseek_v32_expert_weights(quantized);
+        let want = load(&per_expert).unwrap_or_else(|e| panic!("per-expert: {e}"));
+        let sanitized = super::DeepSeekV32Model::sanitize_weights(per_expert, &args)
+            .expect("sanitize must succeed");
+        assert!(
+            !sanitized.contains_key(&format!("{QUANT_PREFIX}.0.{QUANT_WEIGHT_NAME}.weight")),
+            "per-expert keys must be consumed"
+        );
+        let got = load(&sanitized).unwrap_or_else(|e| panic!("sanitized: {e}"));
+        match (got, want) {
+            (
+                super::SwitchLinear::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                    ..
+                },
+                super::SwitchLinear::Quantized {
+                    weight: w,
+                    scales: s,
+                    biases: b,
+                    ..
+                },
+            ) => {
+                assert!(quantized);
+                assert!(
+                    values(&weight)
+                        .iter()
+                        .zip(values(&w))
+                        .all(|(a, b)| (a - b).abs() <= 1e-5)
+                );
+                assert_eq!(values(&scales), values(&s));
+                assert_eq!(values(&biases), values(&b));
+            }
+            (
+                super::SwitchLinear::Regular { weight },
+                super::SwitchLinear::Regular { weight: w },
+            ) => {
+                assert!(!quantized);
+                assert_eq!(values(&weight), values(&w));
+            }
+            _ => panic!("the sanitized plane loaded as a different kind"),
+        }
+    }
+}
+
 /// A routed MoE block on a `[B, L, hidden]` input, the shape every forward
 /// hands it (issue #3163; before it, DeepSeek-V3.2-4bit aborted in the first
 /// MoE layer). Two things are pinned:

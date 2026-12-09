@@ -42,7 +42,8 @@
 //!
 //! For a dense checkpoint (`granite-4.0-h-350m`, `num_local_experts == 0`) the
 //! per-layer feed-forward is a standard SwiGLU `GraniteMoeHybridMLP`. For an MoE
-//! checkpoint the feed-forward is `block_sparse_moe(x) + shared_mlp(x)`, where
+//! checkpoint (`granite-4.0-h-tiny`, `tests/granitemoehybrid_moe_parity.rs`) the
+//! feed-forward is `block_sparse_moe(x) + shared_mlp(x)`, where
 //! `block_sparse_moe` routes through [`SwitchGLU`] with a softmax-over-top-k
 //! gate and `shared_mlp` is an always-on fused gate/up SwiGLU.
 //!
@@ -1607,7 +1608,7 @@ pub(crate) fn build_feed_forward(
 //    and `shared_mlp.output_linear` -> `mlp.down_proj`. The mlx-community dense
 //    checkpoint already ships `mlp.*` (the converter ran this), so it is a no-op;
 //    it only fires for a raw, non-quantized HF export.
-fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> WeightMap {
+pub(super) fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> WeightMap {
     // 1. Conv weight orientation.
     let conv_keys: Vec<String> = weights
         .keys()
@@ -1642,8 +1643,22 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> WeightMap {
                 // input_linear is [E, 2*expert_hidden, hidden]; split dim 1 in half.
                 let shape = mlxcel_core::array_shape(&input_weight);
                 let half = shape[1] / 2;
-                let gate = slice_axis(&input_weight, 1, 0, half);
-                let up = slice_axis(&input_weight, 1, half, shape[1]);
+                // Each half is packed into its own buffer here, once. As a
+                // slice it would be a view whose expert stride is
+                // `2F * H` rather than `F * H`; the CUDA grouped `gather_mm`
+                // arms then repack it on every prefill and batched-decode
+                // call (lablup/mlxcel#3760). Materialized per layer so the
+                // fused buffer is released as we go.
+                let gate = mlxcel_core::contiguous(&slice_axis(&input_weight, 1, 0, half), false);
+                let up =
+                    mlxcel_core::contiguous(&slice_axis(&input_weight, 1, half, shape[1]), false);
+                let ptrs: Vec<*const MlxArray> = [&gate, &up]
+                    .into_iter()
+                    .map(|a| a.as_ref().unwrap() as *const MlxArray)
+                    .collect();
+                // SAFETY: both pointers borrow arrays that live until the
+                // inserts below.
+                unsafe { mlxcel_core::eval_all(&ptrs) };
                 weights.insert(format!("{moe_prefix}.switch_mlp.gate_proj.weight"), gate);
                 weights.insert(format!("{moe_prefix}.switch_mlp.up_proj.weight"), up);
             }

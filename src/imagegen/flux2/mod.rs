@@ -25,7 +25,7 @@
 //! so every image reports `seed`, and image `i` is not what `seed + i` gives
 //! alone. Edits run once per image with seed `seed + i`.
 
-mod attention;
+pub(crate) mod attention;
 mod blocks;
 pub mod config;
 mod edit;
@@ -130,7 +130,7 @@ impl Flux2Model {
 
     /// Image `index` of a `[B, H, W, 3]` u8 batch as `(pixels, width, height)`.
     ///
-    /// Used by: Flux2, Bonsai.
+    /// Used by: Flux2, Bonsai, Flux3.
     pub(crate) fn pixels(array: &mlxcel_core::MlxArray, index: i32) -> Result<(Vec<u8>, u32, u32)> {
         let s = mlxcel_core::array_shape(array);
         if s.len() != 4 || s[3] != 3 {

@@ -34,7 +34,8 @@
 //! executor, Xing4.0 and Youtu), DeepSeek V3.2 / GLM-5 MLA and DSA indexer
 //! (`deepseek_v32_rope::DsaRope`), LongCat-Flash ngram MLA
 //! (`longcat_flash_ngram::LongcatFlashMLA`), and LongCat-Flash-Lite-Sparse
-//! MLA and LSA indexer (`longcat_flash_sparse`).
+//! MLA and LSA indexer (`longcat_flash_sparse`), and the Bailing hybrid and
+//! Bailing V3 MLA (`bailing_hybrid`, `bailing_moe_v3`).
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/layers/rope.py (YarnRoPE)
 

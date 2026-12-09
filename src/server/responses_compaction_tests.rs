@@ -22,9 +22,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 
 use crate::server::responses_compaction::{
-    CompactionBackend, CompactionError, CompactionLimits, SummaryPass, compact_history,
-    decode_capsule, default_keep_tokens, encode_capsule, input_item_to_json, resolve_compaction,
-    safe_boundaries,
+    CompactionBackend, CompactionError, CompactionLimits, MAX_SUMMARY_PASSES, SummaryPass,
+    compact_history, decode_capsule, default_keep_tokens, encode_capsule, input_item_to_json,
+    resolve_compaction, safe_boundaries, summary_message,
 };
 use crate::server::types::responses_request::{
     ResponseInputContent, ResponseInputItem, ResponseInputRole, ResponseToolOutput,
@@ -226,6 +226,10 @@ fn an_unfinished_tool_group_stays_whole() {
 /// One token per JSON byte; the summary pass returns a scripted text.
 struct FakeBackend {
     summary: String,
+    /// Append the pass number to `summary`, so each pass's handoff differs.
+    numbered: bool,
+    /// Largest head, in tokens, one summary pass accepts.
+    pass_room: usize,
     heads: Mutex<Vec<Vec<String>>>,
 }
 
@@ -233,24 +237,53 @@ impl FakeBackend {
     fn new(summary: &str) -> Self {
         Self {
             summary: summary.to_string(),
+            numbered: false,
+            pass_room: usize::MAX,
             heads: Mutex::new(Vec::new()),
         }
     }
+
+    /// Passes accept at most `pass_room` tokens; each handoff is numbered.
+    fn with_pass_room(summary: &str, pass_room: usize) -> Self {
+        Self {
+            numbered: true,
+            pass_room,
+            ..Self::new(summary)
+        }
+    }
+
+    fn heads(&self) -> Vec<Vec<String>> {
+        self.heads.lock().expect("heads lock").clone()
+    }
+}
+
+fn tokens(items: &[ResponseInputItem]) -> usize {
+    texts(items).iter().map(String::len).sum()
 }
 
 impl CompactionBackend for FakeBackend {
     async fn count(&self, items: &[ResponseInputItem]) -> Result<usize, CompactionError> {
-        Ok(texts(items).iter().map(String::len).sum())
+        Ok(tokens(items))
     }
 
     async fn summarize(&self, head: &[ResponseInputItem]) -> Result<SummaryPass, CompactionError> {
-        self.heads.lock().expect("heads lock").push(texts(head));
+        let mut heads = self.heads.lock().expect("heads lock");
+        heads.push(texts(head));
+        let text = if self.numbered {
+            format!("{}{}", self.summary, heads.len())
+        } else {
+            self.summary.clone()
+        };
         Ok(SummaryPass {
-            text: self.summary.clone(),
+            text,
             prompt_tokens: 10,
             completion_tokens: 3,
-            cached_tokens: 0,
+            cached_tokens: 1,
         })
+    }
+
+    async fn summary_fits(&self, head: &[ResponseInputItem]) -> Result<bool, CompactionError> {
+        Ok(tokens(head) <= self.pass_room)
     }
 }
 
@@ -277,6 +310,7 @@ async fn compaction_keeps_instructions_and_the_latest_user_message() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 64,
+            multi_pass: false,
         },
     )
     .await
@@ -315,6 +349,7 @@ async fn latest_user_message_is_retained_even_when_it_precedes_the_cut() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 1,
+            multi_pass: false,
         },
     )
     .await
@@ -336,6 +371,7 @@ async fn larger_keep_tokens_retains_more_whole_turns() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 900,
+            multi_pass: false,
         },
     )
     .await
@@ -355,6 +391,7 @@ async fn a_summary_that_does_not_shorten_the_conversation_fails() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 64,
+            multi_pass: false,
         },
     )
     .await
@@ -368,7 +405,7 @@ async fn a_summary_that_does_not_shorten_the_conversation_fails() {
 }
 
 #[tokio::test]
-async fn history_over_one_window_fails_before_summarizing() {
+async fn history_over_one_window_fails_before_summarizing_without_multi_pass() {
     let backend = FakeBackend::new("S");
     let err = compact_history(
         &backend,
@@ -376,6 +413,7 @@ async fn history_over_one_window_fails_before_summarizing() {
         CompactionLimits {
             context_tokens: 100,
             keep_tokens: 64,
+            multi_pass: false,
         },
     )
     .await
@@ -393,6 +431,7 @@ async fn nothing_to_compact_and_empty_summary_are_refused() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 64,
+            multi_pass: false,
         },
     )
     .await
@@ -406,6 +445,7 @@ async fn nothing_to_compact_and_empty_summary_are_refused() {
         CompactionLimits {
             context_tokens: 100_000,
             keep_tokens: 64,
+            multi_pass: false,
         },
     )
     .await
@@ -445,4 +485,342 @@ fn replay_deduplicates_resent_instructions_without_merging_roles() {
         ])
     );
     assert_eq!(replayed.len(), 5);
+}
+
+// -- Multi-pass folding (issue #2523) --------------------------------------------
+
+/// `turns` whole user/assistant turns of `size`-byte fillers, then the
+/// latest user message.
+fn turns_history(turns: usize, size: usize) -> Vec<ResponseInputItem> {
+    let filler = "t".repeat(size);
+    let mut items = vec![system("be brief")];
+    for turn in 0..turns {
+        items.push(user(&format!("question {turn} {filler}")));
+        items.push(assistant(&format!("answer {turn} {filler}")));
+    }
+    items.push(user("latest question"));
+    items
+}
+
+/// Room for exactly one filler turn per pass: the instructions, a carried
+/// one-digit-numbered `summary` handoff and one turn fit, two turns do not.
+fn one_turn_per_pass_room(size: usize, summary: &str) -> usize {
+    let turn = turns_history(1, size);
+    let handoff = summary_message(&format!("{summary}9")).expect("handoff");
+    let one = tokens(&[turn[0].clone(), handoff, turn[1].clone(), turn[2].clone()]);
+    let two = tokens(&turns_history(2, size)[..5]);
+    assert!(
+        one < two,
+        "one turn and a handoff must be smaller than two turns"
+    );
+    one
+}
+
+fn multi_pass_limits(context_tokens: usize) -> CompactionLimits {
+    CompactionLimits {
+        context_tokens,
+        keep_tokens: 1,
+        multi_pass: true,
+    }
+}
+
+#[tokio::test]
+async fn history_over_one_window_folds_in_bounded_passes() {
+    let size = 600;
+    let room = one_turn_per_pass_room(size, "HANDOFF-");
+    let items = turns_history(5, size);
+    let context = room * 2;
+    assert!(tokens(&items) > context, "the history is over one window");
+    let backend = FakeBackend::with_pass_room("HANDOFF-", room);
+    let outcome = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect("multi-pass compaction succeeds");
+
+    let heads = backend.heads();
+    assert_eq!(heads.len(), 5, "one turn per pass");
+    for (pass, head) in heads.iter().enumerate() {
+        let length: usize = head.iter().map(String::len).sum();
+        assert!(length <= room, "pass {pass} head is {length} > {room}");
+        assert!(
+            head[0].contains("\"system\""),
+            "instructions lead every pass"
+        );
+        assert!(
+            head.iter()
+                .any(|item| item.contains(&format!("question {pass} "))),
+            "pass {pass} reads turn {pass}: {head:?}"
+        );
+        if pass > 0 {
+            // The previous handoff is carried, as an assistant message.
+            assert!(head[1].contains("\"assistant\""), "{head:?}");
+            assert!(head[1].contains(&format!("HANDOFF-{pass}")), "{head:?}");
+        }
+    }
+    // The last handoff is the summary; usage covers every pass.
+    assert_eq!(outcome.summary.text, "HANDOFF-5");
+    assert_eq!(outcome.summary.prompt_tokens, 50);
+    assert_eq!(outcome.summary.completion_tokens, 15);
+    assert_eq!(outcome.summary.cached_tokens, 5);
+    let retained = texts(&outcome.retained);
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    assert!(retained[0].contains("latest question"));
+    assert!(outcome.tokens_after < context, "the result fits the window");
+}
+
+#[tokio::test]
+async fn a_head_that_fits_one_pass_is_summarized_once_with_multi_pass_on() {
+    // Under the window: the one-pass path, the same as without multi-pass.
+    let backend = FakeBackend::with_pass_room("S", usize::MAX);
+    let outcome = compact_history(&backend, long_history(), multi_pass_limits(100_000))
+        .await
+        .expect("compaction succeeds");
+    assert_eq!(backend.heads().len(), 1);
+    assert_eq!(outcome.summary.text, "S1");
+    assert_eq!(outcome.summary.prompt_tokens, 10);
+}
+
+#[tokio::test]
+async fn exactly_the_pass_limit_succeeds_and_one_more_turn_fails() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let context = room * 2;
+
+    let backend = FakeBackend::with_pass_room("H", room);
+    let items = turns_history(MAX_SUMMARY_PASSES, size);
+    assert!(tokens(&items) > context);
+    compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect("eight passes are allowed");
+    assert_eq!(backend.heads().len(), MAX_SUMMARY_PASSES);
+
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(
+        &backend,
+        turns_history(MAX_SUMMARY_PASSES + 1, size),
+        multi_pass_limits(context),
+    )
+    .await
+    .expect_err("a ninth pass is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message) if message.contains("more than 8")),
+        "{err:?}"
+    );
+    assert_eq!(
+        backend.heads().len(),
+        MAX_SUMMARY_PASSES,
+        "stops at the bound"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_too_long_for_any_pass_fails_without_summarizing() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let mut items = turns_history(3, size);
+    // The oldest question alone is longer than a pass accepts.
+    items[1] = user(&"q".repeat(room));
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(&backend, items, multi_pass_limits(room * 2))
+        .await
+        .expect_err("an oversized older turn is refused");
+    let response = err.into_error_response();
+    assert_eq!(
+        response.error.code.as_deref(),
+        Some("context_length_exceeded")
+    );
+    assert!(backend.heads().is_empty(), "no pass ran");
+}
+
+#[tokio::test]
+async fn a_history_beyond_what_the_pass_bound_can_fold_fails_before_any_work() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let context = room * 2;
+    // Each turn is about half a window, so this is well over nine windows.
+    let items = turns_history(4 * (MAX_SUMMARY_PASSES + 1), size);
+    assert!(tokens(&items) > context * (MAX_SUMMARY_PASSES + 1));
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect_err("a history no pass budget can fold is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message) if message.contains("can fold")),
+        "{err:?}"
+    );
+    assert!(backend.heads().is_empty(), "no pass ran");
+}
+
+#[tokio::test]
+async fn a_newest_turn_that_fills_the_window_fails_before_any_pass() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let context = room * 2;
+    let mut items = turns_history(4, size);
+    let latest = items.len() - 1;
+    items[latest] = user(&"n".repeat(context));
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect_err("an oversized newest turn is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message) if message.contains("newest turn")),
+        "{err:?}"
+    );
+    assert!(backend.heads().is_empty(), "no pass ran");
+}
+
+#[tokio::test]
+async fn a_pass_that_does_not_shorten_its_input_fails() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    // A handoff longer than the turn it replaces.
+    let backend = FakeBackend::with_pass_room(&"z".repeat(4 * size), room);
+    let err = compact_history(
+        &backend,
+        turns_history(4, size),
+        multi_pass_limits(room * 2),
+    )
+    .await
+    .expect_err("a growing pass is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message) if message.contains("pass 1 did not shorten")),
+        "{err:?}"
+    );
+    assert_eq!(backend.heads().len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_pass_summary_is_a_summary_failure() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let backend = FakeBackend {
+        numbered: false,
+        ..FakeBackend::with_pass_room("  ", room)
+    };
+    let err = compact_history(
+        &backend,
+        turns_history(3, size),
+        multi_pass_limits(room * 2),
+    )
+    .await
+    .expect_err("an empty pass summary is refused");
+    assert_eq!(
+        err.into_error_response().status,
+        axum::http::StatusCode::BAD_GATEWAY
+    );
+}
+
+#[tokio::test]
+async fn tool_groups_are_never_split_across_passes() {
+    let size = 300;
+    // Two parallel calls whose group fits a pass only whole: a pass either
+    // reads the call and both outputs, or none of them.
+    let filler = "g".repeat(size / 3);
+    let mut items = turns_history(2, size);
+    let latest = items.pop().expect("latest");
+    items.push(user("run tools"));
+    items.push(call("a"));
+    items.push(call("b"));
+    for id in ["a", "b"] {
+        items.push(ResponseInputItem::FunctionCallOutput {
+            call_id: id.to_string(),
+            output: ResponseToolOutput::Text(format!("{id} {filler}")),
+        });
+    }
+    items.push(latest);
+    let room = one_turn_per_pass_room(size, "H");
+    let backend = FakeBackend::with_pass_room("H", room);
+    compact_history(&backend, items, multi_pass_limits(room * 2))
+        .await
+        .expect("multi-pass compaction succeeds");
+    let heads = backend.heads();
+    assert_eq!(heads.len(), 3, "two turns, then the tool group");
+    for head in &heads {
+        let calls = head
+            .iter()
+            .filter(|item| item.contains("\"type\":\"function_call\""))
+            .count();
+        let outputs = head
+            .iter()
+            .filter(|item| item.contains("\"type\":\"function_call_output\""))
+            .count();
+        assert_eq!(calls, outputs, "a pass split a tool group: {head:?}");
+    }
+    let last = &heads[2];
+    assert!(
+        last.iter().any(|item| item.contains("run tools")),
+        "{last:?}"
+    );
+    assert_eq!(
+        last.iter()
+            .filter(|item| item.contains("\"type\":\"function_call_output\""))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_history_under_the_window_too_long_for_one_pass_is_folded_too() {
+    // Under the window, but the summary pass (prompt plus budget) does not
+    // fit: folded in passes rather than refused by the pass's headroom test.
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let items = turns_history(3, size);
+    let context = tokens(&items) + 1;
+    let backend = FakeBackend::with_pass_room("H", room);
+    let outcome = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect("an under-window history folds");
+    assert_eq!(backend.heads().len(), 3, "one turn per pass");
+    assert_eq!(outcome.summary.text, "H3");
+}
+
+#[tokio::test]
+async fn a_compacted_result_that_still_fills_the_window_fails() {
+    // Every pass fits and shortens its input, and the instructions plus the
+    // newest turn fit on their own, but adding the summary fills the window.
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "HANDOFF-");
+    let context = room * 2;
+    let mut items = turns_history(3, size);
+    let latest = items.len() - 1;
+    let base = tokens(&[items[0].clone(), user("")]);
+    items[latest] = user(&"n".repeat(context - 8 - base));
+    let backend = FakeBackend::with_pass_room("HANDOFF-", room);
+    let err = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect_err("a result with no room for output is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message)
+            if message.contains("compacted conversation")),
+        "{err:?}"
+    );
+    assert_eq!(backend.heads().len(), 3, "every pass ran first");
+}
+
+#[tokio::test]
+async fn a_later_pass_whose_handoff_and_turn_do_not_fit_names_the_handoff() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let mut items = turns_history(3, size);
+    // Turn 1 fits a pass on its own, but not beside the first handoff.
+    let handoff = tokens(&[summary_message("H1").expect("handoff")]);
+    items[3] = user(&format!(
+        "question 1 {}{}",
+        "t".repeat(size),
+        "e".repeat(handoff / 2)
+    ));
+    let mut alone = vec![items[0].clone()];
+    alone.extend_from_slice(&items[3..5]);
+    assert!(tokens(&alone) <= room, "turn 1 alone fits a pass");
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(&backend, items, multi_pass_limits(room * 2))
+        .await
+        .expect_err("pass 2 cannot fit");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message)
+            if message.contains("previous pass's handoff plus the next turn")),
+        "{err:?}"
+    );
+    assert_eq!(backend.heads().len(), 1, "only the first pass ran");
 }

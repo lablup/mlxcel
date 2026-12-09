@@ -17,8 +17,8 @@
 //! This module provides the core gated delta net primitives used by models
 //! that employ hybrid transformer + linear attention architectures.
 //!
-//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Raon1Mini, Raon1Nano,
-//! OlmoHybrid
+//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3, Raon1Mini,
+//! Raon1Nano, OlmoHybrid
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gated_delta.py
 
@@ -268,7 +268,7 @@ fn compute_g_float32(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> Uniq
 /// path behind [`gated_delta_ops`] is unchanged: the gate is a plain
 /// `[B, T, H, Dk]` (or `[B, T, H]`) float32 input either way.
 ///
-/// Used by: KimiK3, Raon1Mini, Raon1Nano, OlmoHybrid (through
+/// Used by: KimiK3, BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid (through
 /// [`gated_delta_update_with_options`] with `lower_bound = None`)
 pub fn compute_g_lower_bounded(
     a_log: &MlxArray,
@@ -302,7 +302,7 @@ pub fn compute_g_lower_bounded(
 ///
 /// Returns: (y: [B, H, Dv] in q dtype, new_state: [B, H, Dv, Dk] in float32)
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3
 pub fn gated_delta_step(
     q: &MlxArray,
     k: &MlxArray,
@@ -393,7 +393,7 @@ pub fn gated_delta_step(
 ///
 /// Returns: (y: [B, T, Hv, Dv] in q dtype, state: [B, Hv, Dv, Dk] in float32)
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3
 pub fn gated_delta_ops(
     q: &MlxArray,
     k: &MlxArray,
@@ -779,7 +779,7 @@ fn cast_output(
 /// `Ainv = (I + T)^{-1}` is formed by the finite Neumann series (T is nilpotent).
 /// All decay ratios are kept in the log domain and clamped so no entry overflows.
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3
 #[allow(clippy::too_many_arguments)]
 fn gated_delta_chunked(
     q_ref: &MlxArray,
@@ -979,7 +979,8 @@ fn gated_delta_chunked(
 /// lane, so `Dk` must cover at least one full SIMD group and be exactly
 /// divisible by 32. Its GQA mapping also requires an integral `Hv / Hk`.
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, `speculative_burst::mtp_capable_target`
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3,
+/// `speculative_burst::mtp_capable_target`
 /// (the Qwen 3.5 MTP capability gate, issue #1165 hardening)
 pub(crate) fn supports_metal_gated_delta_kernel(hk: i32, hv: i32, dk: i32, dv: i32) -> bool {
     hk > 0 && hv > 0 && dv > 0 && dk >= 32 && dk % 32 == 0 && hv >= hk && hv % hk == 0
@@ -1129,7 +1130,8 @@ pub fn gated_delta_update_precise(
 /// the Metal kernel path (`supports_metal_gated_delta_kernel`) and the ops
 /// fallback are shared with every other caller unchanged.
 ///
-/// Used by: KimiK3 (`gate_lower_bound`), [`gated_delta_update`]
+/// Used by: KimiK3 (`gate_lower_bound`), BailingMoeV3 (`kda_lower_bound`),
+/// [`gated_delta_update`]
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_with_lower_bound(
     q: &MlxArray,
@@ -1288,7 +1290,7 @@ pub(crate) fn scaled_fast_rms_norm_no_weight(
 /// `l2norm(x) = x / sqrt(sum(x^2) + 1e-6)`. Passed as `eps` to
 /// [`normalize_qk`].
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, OlmoHybrid
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid
 pub const QK_L2NORM_EPS: f32 = 1e-6;
 
 /// The `rms_norm` eps that makes `inv_scale * rms_norm(x)` equal the
@@ -1312,7 +1314,7 @@ pub(crate) fn normalize_qk_rms_eps(inv_scale: f32, eps: f32) -> f32 {
 /// `rms_norm` makes it `head_k_dim` times too large, which shows on rows whose
 /// `sum(x^2)` is near the eps.
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, OlmoHybrid
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid
 pub fn normalize_qk(
     q: &MlxArray,
     k: &MlxArray,

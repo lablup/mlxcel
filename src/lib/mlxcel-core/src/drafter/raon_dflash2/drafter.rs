@@ -30,7 +30,7 @@ use crate::weights::WeightMap;
 use cxx::UniquePtr;
 use std::path::Path;
 
-use super::config::RaonDFlash2Config;
+use super::config::{DFlash2FeatureLayout, RaonDFlash2Config};
 use super::model::{DFlash2State, RaonDFlash2DraftModel};
 use super::sanitize::sanitize_weights;
 
@@ -153,14 +153,20 @@ impl Drafter for RaonDFlash2Drafter {
                          table"
                     .to_string(),
             })?;
-        let shape = ffi::array_shape(embed.weight());
+        // Rows of the table are the vocabulary whether or not it is
+        // quantized; the width is read off an embedded row, because a
+        // quantized table packs several values per stored element (a 4-bit
+        // 2048-wide table stores 256 columns).
+        let vocab = ffi::array_shape(embed.weight())[0] as usize;
+        let row = embed.forward(&ffi::from_slice_i32(&[0], &[1, 1]));
+        let hidden = ffi::array_shape(&row).last().copied().unwrap_or(0) as usize;
         self.model
             .config
             .validate_target(
                 target.num_layers(),
                 target.residual_stream_count(),
-                shape[1] as usize,
-                shape[0] as usize,
+                hidden,
+                vocab,
             )
             .map_err(DrafterError::Config)
     }
@@ -195,7 +201,11 @@ impl Drafter for RaonDFlash2Drafter {
     }
 
     fn is_raon_dflash2(&self) -> bool {
-        true
+        self.model.config.layout == DFlash2FeatureLayout::PreMixerStreams
+    }
+
+    fn is_mixed_hidden_dflash2(&self) -> bool {
+        self.model.config.layout == DFlash2FeatureLayout::MixedHidden
     }
 
     /// The context window (`swa_window_size`): older prompt rows never

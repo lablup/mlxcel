@@ -33,6 +33,64 @@ use crate::tokenizer::MlxcelTokenizer;
 
 struct SideEmbeddingProvider;
 
+/// Reports the id it is constructed with, so a test can make a side worker look
+/// like the primary served model (#3799) without a real checkpoint.
+struct IdEmbeddingProvider(&'static str);
+
+impl EmbeddingModelProvider for IdEmbeddingProvider {
+    fn embed_texts(
+        &self,
+        _texts: Vec<String>,
+        _opts: EmbedOptions,
+    ) -> Result<EmbedReply, EmbeddingError> {
+        unreachable!("availability preflight must prevent embedding dispatch")
+    }
+
+    fn embed_tokens(
+        &self,
+        _token_rows: Vec<Vec<u32>>,
+        _opts: EmbedOptions,
+    ) -> Result<EmbedReply, EmbeddingError> {
+        unreachable!("availability preflight must prevent embedding dispatch")
+    }
+
+    fn embed_image(
+        &self,
+        _image: ImageInput,
+        _opts: EmbedOptions,
+    ) -> Result<EmbedReply, EmbeddingError> {
+        unreachable!("availability preflight must prevent embedding dispatch")
+    }
+
+    fn model_id(&self) -> &str {
+        self.0
+    }
+
+    fn created_at(&self) -> i64 {
+        0
+    }
+
+    fn dim(&self) -> usize {
+        1
+    }
+
+    fn multi_vector(&self) -> bool {
+        false
+    }
+
+    fn vocab_size(&self) -> usize {
+        1
+    }
+
+    fn max_length(&self) -> usize {
+        1
+    }
+
+    fn shutdown_and_wait(&self, _timeout: std::time::Duration) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 impl EmbeddingModelProvider for SideEmbeddingProvider {
     fn embed_texts(
         &self,
@@ -88,6 +146,40 @@ impl EmbeddingModelProvider for SideEmbeddingProvider {
 }
 
 struct SideRerankProvider;
+
+/// Reranker counterpart of `IdEmbeddingProvider` (#3799).
+struct IdRerankProvider(&'static str);
+
+impl RerankModelProvider for IdRerankProvider {
+    fn rerank(
+        &self,
+        _query: RerankItem,
+        _documents: Vec<RerankItem>,
+        _instruction: Option<String>,
+    ) -> Result<RerankScores, RerankError> {
+        unreachable!("availability preflight must prevent rerank dispatch")
+    }
+
+    fn model_id(&self) -> &str {
+        self.0
+    }
+
+    fn created_at(&self) -> i64 {
+        0
+    }
+
+    fn kind(&self) -> RerankerKind {
+        RerankerKind::GenerativeText
+    }
+
+    fn max_length(&self) -> usize {
+        1
+    }
+
+    fn shutdown_and_wait(&self, _timeout: std::time::Duration) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 impl RerankModelProvider for SideRerankProvider {
     fn rerank(
@@ -330,6 +422,72 @@ async fn audio_only_server_reports_healthy_after_its_worker_is_ready() {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "status": "ok" }));
+}
+
+/// Issue #3799: `mlxcel serve -m <embedding checkpoint>` without `--embeddings`
+/// loads the embedding worker as the primary served model and leaves the chat
+/// worker terminally unavailable. `/health` must report that server ready, the
+/// same way the audio-only arm above does, or every container probe restarts a
+/// working server.
+#[tokio::test]
+async fn embedding_only_primary_server_reports_healthy() {
+    let state = state_with(ModelProvider::chat_unavailable_for_route_tests())
+        .with_embedding_model(Some(Arc::new(IdEmbeddingProvider("route-test-model"))));
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "status": "ok" }));
+}
+
+/// While the chat worker is still loading (it has not yet refused the
+/// embedding checkpoint), a primary embedding server is not ready: only the
+/// terminal chat state plus a primary side worker opens the #3799 arm.
+#[tokio::test]
+async fn embedding_only_primary_server_stays_loading_until_chat_worker_settles() {
+    let state = state_with(ModelProvider::loading_chat_worker_for_route_tests())
+        .with_embedding_model(Some(Arc::new(IdEmbeddingProvider("route-test-model"))));
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["message"], "Loading model", "{body}");
+}
+
+/// The reranker half of #3799. No `--reranking` flag, so the mode is `Any` and
+/// readiness has to come from the served id, not from `side_model_ready`.
+#[tokio::test]
+async fn rerank_only_primary_server_reports_healthy() {
+    let state = state_with(ModelProvider::chat_unavailable_for_route_tests())
+        .with_rerank_model(Some(Arc::new(IdRerankProvider("route-test-model"))));
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "status": "ok" }));
+}
+
+/// Acceptance criterion 3 of #3799: a side embedding checkpoint next to a chat
+/// model must never mask a chat failure. `SideEmbeddingProvider` reports id
+/// `side-embedding`, which is not the served id, so the chat terminal state
+/// still decides readiness.
+#[tokio::test]
+async fn side_embedding_checkpoint_does_not_mask_a_chat_failure() {
+    let state = state_with(ModelProvider::chat_unavailable_for_route_tests())
+        .with_embedding_model(Some(Arc::new(SideEmbeddingProvider)));
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["message"], "Loading model", "{body}");
+}
+
+/// Acceptance criterion 2 of #3799: a primary embedding checkpoint whose worker
+/// never came up keeps the loading envelope. Same provider shape as the passing
+/// test above, minus the worker.
+#[tokio::test]
+async fn embedding_only_primary_server_without_its_worker_stays_loading() {
+    let state = state_with(ModelProvider::chat_unavailable_for_route_tests());
+    let (status, body) = get(create_app(state), "/health").await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["message"], "Loading model", "{body}");
 }
 
 #[tokio::test]

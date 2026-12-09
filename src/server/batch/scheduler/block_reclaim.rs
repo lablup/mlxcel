@@ -27,7 +27,7 @@
 //! forward runs.
 
 use super::*;
-use mlxcel_core::prefill_plan::{PrefillCaps, PrefillInput, PrefillPlan};
+use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillInput, PrefillPlan};
 
 /// The scheduler operations the block reclaim loop drives.
 pub(super) trait PagedBlockReclaimer {
@@ -382,19 +382,14 @@ impl BatchScheduler {
             let caps = PrefillCaps::for_model(self.engine.model(), should_align_prefill())
                 .with_input(input);
             let splits = self.snapshot_splits(seq);
+            let chunk = self.chunked_prefill_reservation_chunk();
             let next_piece = |cursor: usize| {
                 PrefillPlan::next_piece_at(
                     total,
                     seq.prefill_start_offset,
                     splits,
                     cursor,
-                    // Under a token budget a piece can be as long as the
-                    // planner's ceiling, not the contended chunk (#3670).
-                    if self.budget_engaged() {
-                        self.prefill_chunk_policy.alone
-                    } else {
-                        self.prefill_chunk_for_tick()
-                    },
+                    chunk,
                     caps,
                 )
             };
@@ -413,6 +408,23 @@ impl BatchScheduler {
                 .pool()
                 .paged_blocks_to_append(seq.seq_id, remaining + pad)
         })
+    }
+
+    /// The chunk [`Self::chunked_prefill_reserved_blocks`] sizes the next
+    /// piece with.
+    ///
+    /// Under a token budget a piece can be as long as the planner's ceiling,
+    /// not the contended chunk (#3670), and is never grown by a folded tail.
+    /// Otherwise this is the tick's chunk with its short-tail merge decision,
+    /// so the padding counted is that of the piece the tick forwards: on
+    /// Metal the merged piece, whose tile padding differs from the plain
+    /// chunk's (#3052).
+    pub(super) fn chunked_prefill_reservation_chunk(&self) -> PrefillChunk {
+        if self.budget_engaged() {
+            PrefillChunk::fixed(self.prefill_chunk_policy.alone)
+        } else {
+            self.prefill_chunk_for_tick()
+        }
     }
 
     /// Free `need` blocks for the parked chunked prefill's next piece without

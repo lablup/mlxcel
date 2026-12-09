@@ -123,6 +123,29 @@ fn history_boundary_render_attempted() {
 #[cfg(not(test))]
 fn history_boundary_render_attempted() {}
 
+#[cfg(test)]
+thread_local! {
+    static RAW_MESSAGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_raw_message_builds_for_test() {
+    RAW_MESSAGE_BUILDS.with(|builds| builds.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn raw_message_builds_for_test() -> usize {
+    RAW_MESSAGE_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn raw_messages_built() {
+    RAW_MESSAGE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
+#[cfg(not(test))]
+fn raw_messages_built() {}
+
 pub(crate) struct PreparedChatRequest {
     pub(crate) prompt: String,
     /// Token ids a native (non-Jinja) chat renderer produced for this prompt
@@ -926,6 +949,16 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
              re-tokenize as control ids"
         );
     }
+    // Same shape for Qwen4 (issue #3770): the checkpoint's reference
+    // tokenizer keeps message text as data, and without the segment encoder
+    // the flat encode would turn a typed `<think>` into the control token.
+    if processor.qwen4_segments_unavailable() {
+        anyhow::bail!(
+            "Qwen4 chat: the loaded tokenizer cannot encode message text as data (no \
+             data-segment encoder could be attached); refusing to tokenize the rendered prompt \
+             flat, which would let message text re-tokenize as control tokens"
+        );
+    }
 
     let declared_images = request.image_urls().len();
     let declared_audio = request.audio_inputs().len();
@@ -1095,6 +1128,13 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         && (anchors_only || super::prompt_cache::system_root_min_prompt_tokens().is_some());
 
     let mut native_tokens = None;
+    // A Qwen4 request that spells no control token: the raw messages
+    // `qwen4_segmented_prompt` already built, prefill turn popped.
+    let mut qwen4_flat_messages: Option<serde_json::Value> = None;
+    // A Qwen4 prompt encoded by data segment with its prefill already
+    // appended (#3785): the continued text, used in place of the ordinary
+    // append below so the ids and the text stay one encoding.
+    let mut qwen4_continued: Option<String> = None;
     let (prompt, history_render, root_render) = if processor.deepseek_v4().is_some() {
         // DeepSeek-V4 renders through the native port of its official
         // encoder (#3205) instead of the checkpoint template, which ignores
@@ -1141,6 +1181,34 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             native_tokens = Some(super::deepseek_vl2_chat::encode_turns(tokenizer, &turns)?);
         }
         (turns.concat(), None, None)
+    } else if let Some(segmented) = match qwen4_segmented_prompt(
+        processor,
+        request,
+        preserve_thinking,
+        effective_tools,
+        &merged_kwargs,
+        prefill.as_ref(),
+        declared_images + declared_audio + declared_videos > 0,
+        thinking_markers,
+    )? {
+        Some(Qwen4Prompt::Segmented(segmented)) => Some(segmented),
+        Some(Qwen4Prompt::Flat(raw)) => {
+            // Already built and scanned: the raw-render branch reuses it
+            // rather than building the same messages again (#3796).
+            qwen4_flat_messages = Some(raw);
+            None
+        }
+        None => None,
+    } {
+        // Qwen4 (issues #3767, #3785): some message text or the prefill
+        // spells a control token, so the prompt is encoded by data segment
+        // and its ids are final. No boundary render is kept: a history string
+        // tokenized as a flat string would not prefix these ids.
+        native_tokens = Some(segmented.ids);
+        if prefill.is_some() {
+            qwen4_continued = Some(segmented.continued);
+        }
+        (segmented.prompt, None, None)
     } else if has_tool_fields(request)
         || has_reasoning_fields(request)
         || media_parts_need_raw_render
@@ -1151,20 +1219,23 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         // shape. The typed `ChatMessage` path only carries role + flattened
         // text, which would otherwise drop image/audio/video positions before
         // processor-aware templates can render their placeholder tokens.
-        let mut raw_messages = build_raw_json_messages_with_thinking(
-            request,
-            preserve_thinking,
-            processor.numbered_image_tags(),
-            processor.keeps_typed_media_content(),
-        );
+        let mut raw_messages = qwen4_flat_messages.take().unwrap_or_else(|| {
+            let mut raw_messages = build_raw_json_messages_with_thinking(
+                request,
+                preserve_thinking,
+                processor.numbered_image_tags(),
+                processor.keeps_typed_media_content(),
+            );
+            // Under a prefill the continuation message is not rendered by the
+            // template: it is appended after the generation prompt below.
+            if prefill.is_some()
+                && let Some(array) = raw_messages.as_array_mut()
+            {
+                array.pop();
+            }
+            raw_messages
+        });
         drop_unsupported_media_items(&mut raw_messages, processor);
-        // Under a prefill the continuation message is not rendered by the
-        // template: it is appended after the generation prompt below.
-        if prefill.is_some()
-            && let Some(array) = raw_messages.as_array_mut()
-        {
-            array.pop();
-        }
         // Build the stripped ChatMessages in parallel so the fallback path can
         // use them without re-running strip_rolling_checkpoint.
         let stripped = build_chat_messages_with_thinking(
@@ -1322,9 +1393,14 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     // Append the continuation text after the template's own generation prompt.
     // A reasoning-only continuation is representable only when that prompt
     // primed an open thinking block, because the open marker is the template's.
-    let (prompt, assistant_prefill) = match prefill.as_ref() {
-        None => (prompt, None),
-        Some(prefill) => {
+    let (prompt, assistant_prefill) = match (prefill.as_ref(), qwen4_continued) {
+        (None, _) => (prompt, None),
+        (Some(prefill), Some(continued)) => {
+            // Already appended and encoded by data segment.
+            let echoed = (!prefill.is_reasoning).then(|| prefill.text.clone());
+            (continued, echoed)
+        }
+        (Some(prefill), None) => {
             let primed =
                 super::routes::chat::primed_open_thinking_close_marker(thinking_markers, &prompt);
             let continued =
@@ -1480,6 +1556,186 @@ fn prepare_kimi_k3_chat_request(
         audio_data: Vec::new(),
         videos: Vec::new(),
     })
+}
+
+/// Render and encode a Qwen4 (`qwen4_moe`) prompt by data segment when the
+/// request needs it (issues #3767, #3785, [`super::qwen4_chat_segments`]).
+///
+/// `Ok(None)` hands the request back to the ordinary render: the loaded model
+/// is not a Qwen4 one. [`Qwen4Prompt::Flat`] does too, when neither the
+/// message text nor the prefill spells a control token, so the flat encoding
+/// already is the reference's; it carries the raw messages built for the
+/// scan so the raw render does not build them again.
+///
+/// A prefill is handled here rather than handed back: the trailing assistant
+/// message is left out of the render, and its text is appended after the
+/// generation prompt inside a data span, so neither earlier messages nor the
+/// continuation can turn a control spelling into a protocol token.
+///
+/// Refused rather than encoded flat: a request that declares media and spells
+/// a control token ([`MediaWithControlSpelling`]), a tool call that spells one
+/// outside a string argument value ([`ToolCallSpellsControlToken`]), and a
+/// request whose text leaves no free sentinel pair
+/// ([`DataMarkersExhausted`]). A deliberate template refusal fails the request
+/// exactly as on the ordinary path, and any other failure is a request error
+/// too ([`qwen4_segment_failure`]).
+///
+/// [`MediaWithControlSpelling`]: super::qwen4_chat_segments::MediaWithControlSpelling
+/// [`ToolCallSpellsControlToken`]: super::qwen4_chat_segments::ToolCallSpellsControlToken
+/// [`DataMarkersExhausted`]: super::qwen4_chat_segments::DataMarkersExhausted
+#[allow(clippy::too_many_arguments)]
+fn qwen4_segmented_prompt(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    preserve_thinking: bool,
+    effective_tools: Option<&[Tool]>,
+    merged_kwargs: &ChatTemplateKwargs,
+    prefill: Option<&super::assistant_prefill::AssistantPrefill>,
+    declares_media: bool,
+    thinking_markers: &crate::tokenizer::ThinkingMarkers,
+) -> Result<Option<Qwen4Prompt>> {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return Ok(None);
+    };
+    let mut raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        preserve_thinking,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    // The continuation message is not rendered by the template: it is
+    // appended after the generation prompt, as on the ordinary path.
+    if prefill.is_some()
+        && let Some(array) = raw_messages.as_array_mut()
+    {
+        array.pop();
+    }
+    encoder
+        .check_tool_call_scaffold(&raw_messages)
+        .map_err(anyhow::Error::new)?;
+    let spelled = encoder.messages_spell_control_token(&raw_messages)
+        || prefill.is_some_and(|prefill| encoder.spells_control_token(&prefill.text));
+    if !spelled {
+        return Ok(Some(Qwen4Prompt::Flat(raw_messages)));
+    }
+    if declares_media {
+        return Err(anyhow::Error::new(
+            super::qwen4_chat_segments::MediaWithControlSpelling,
+        ));
+    }
+    // The sentinel pair must not occur in anything else the template renders
+    // either, or the split would misplace the data boundary.
+    let tools_json = effective_tools
+        .map(|tools| serde_json::to_string(tools).unwrap_or_default())
+        .unwrap_or_default();
+    let kwargs_json = serde_json::to_string(merged_kwargs.as_map()).unwrap_or_default();
+    super::qwen4_chat_segments::render_and_encode_continued(
+        encoder,
+        &raw_messages,
+        &[&tools_json, &kwargs_json],
+        prefill.map(|prefill| prefill.text.as_str()),
+        |marked| processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs),
+        |prompt, marked_render, marked_text| {
+            let primed =
+                super::routes::chat::primed_open_thinking_close_marker(thinking_markers, prompt);
+            let Some(prefill) = prefill else {
+                return Ok(marked_render.to_string());
+            };
+            let wrapped = super::assistant_prefill::AssistantPrefill {
+                text: marked_text.to_string(),
+                is_reasoning: prefill.is_reasoning,
+            };
+            super::assistant_prefill::append_to_prompt(marked_render, &wrapped, primed.as_deref())
+                .map_err(|msg| anyhow::Error::new(Qwen4PrefillRefused(msg)))
+        },
+    )
+    .map(|segmented| Some(Qwen4Prompt::Segmented(segmented)))
+    .map_err(qwen4_segment_failure)
+}
+
+/// What [`qwen4_segmented_prompt`] decided for a Qwen4 request.
+enum Qwen4Prompt {
+    /// Some text spells a control token: the prompt is encoded by data
+    /// segment and its ids are final.
+    Segmented(super::qwen4_chat_segments::SegmentedPrompt),
+    /// Nothing spells one: the raw JSON messages already built for the scan,
+    /// with the prefill turn popped, for the ordinary raw render to reuse.
+    Flat(serde_json::Value),
+}
+
+/// The ordinary path's prefill refusal (for example
+/// [`REASONING_ONLY_UNSUPPORTED`](super::assistant_prefill::REASONING_ONLY_UNSUPPORTED)),
+/// raised from the Qwen4 segment path and passed through with its own wording.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Qwen4PrefillRefused(String);
+
+/// Whether the next-turn warm-up for `request` can never be matched by a
+/// Qwen4 follow-up: the request, or the reply the follow-up will carry as
+/// history, spells a control token in message text.
+///
+/// Such a follow-up is encoded by data segment (final ids, no boundary
+/// render), while the warm-up probes are tokenized as flat strings, so the
+/// warmed vector would turn the spelling into protocol tokens and no real
+/// request could share its prefix. The caller skips the warm-up instead of
+/// paying a background prefill for an entry that cannot hit.
+pub(crate) fn qwen4_warmup_never_matches(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    reply: &str,
+    reply_reasoning: Option<&str>,
+) -> bool {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return false;
+    };
+    if encoder.spells_control_token(reply)
+        || reply_reasoning.is_some_and(|reasoning| encoder.spells_control_token(reasoning))
+    {
+        return true;
+    }
+    let raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        true,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    encoder.messages_spell_control_token(&raw_messages)
+}
+
+/// Test seam for [`qwen4_segment_failure`].
+#[cfg(test)]
+pub(crate) fn qwen4_segment_failure_for_test(err: anyhow::Error) -> anyhow::Error {
+    qwen4_segment_failure(err)
+}
+
+/// The request error for a failed Qwen4 data-segment encoding.
+///
+/// The segment path only runs once a message text spells a control token, so
+/// every error out of it belongs to such a request, and the flat encoding
+/// would turn those spellings into protocol tokens. None of them is a
+/// fallback: a template refusal keeps its own wording, and any other failure
+/// is reported as a request error naming the segment path.
+fn qwen4_segment_failure(err: anyhow::Error) -> anyhow::Error {
+    if err
+        .downcast_ref::<super::qwen4_chat_segments::DataMarkersExhausted>()
+        .is_some()
+        || err
+            .downcast_ref::<super::qwen4_chat_segments::ToolCallSpellsControlToken>()
+            .is_some()
+        || err.downcast_ref::<Qwen4PrefillRefused>().is_some()
+    {
+        return err;
+    }
+    match reject_or_return_render_error(err) {
+        Err(rejected) => rejected,
+        Ok(err) => {
+            tracing::warn!("Qwen4 data-segment encoding failed: {err:#}");
+            err.context(
+                "Qwen4 chat: message text spells a control token and could not be encoded as \
+                 data, so the request is refused rather than tokenized as protocol tokens",
+            )
+        }
+    }
 }
 
 /// The DeepSeek-V4 encoder options for one request (#3205).
@@ -2276,6 +2532,7 @@ fn build_raw_json_messages_with_thinking(
     image_tags: Option<NumberedImageTags>,
     keeps_typed_media_content: bool,
 ) -> serde_json::Value {
+    raw_messages_built();
     let mut ordered_media =
         OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     // Decide which assistant messages (by index) need their think blocks

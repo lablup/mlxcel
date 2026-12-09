@@ -125,8 +125,8 @@ pub use inference::{
 pub use llama_runtime::{
     TensorParallelErnie45Model, TensorParallelGemma3Model, TensorParallelGemma4Model,
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
-    TensorParallelQwen35Model, TensorParallelRuntimeKind, TensorParallelRuntimeSupport,
-    validate_supported_runtime,
+    TensorParallelQwen3MoeModel, TensorParallelQwen35Model, TensorParallelRuntimeKind,
+    TensorParallelRuntimeSupport, validate_supported_runtime,
 };
 pub use parallel_attention::{
     AttentionType, KVAssignment, TPAttentionConfig, TPAttentionMetadata, compute_all_rank_metadata,

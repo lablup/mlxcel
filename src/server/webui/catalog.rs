@@ -36,6 +36,8 @@ pub use catalog_types::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -56,16 +58,45 @@ use catalog_types::{DEFAULT_LIMIT, MAX_INVENTORY, MAX_LIMIT};
 /// Runtime lifecycle and provider readiness are projected from the current
 /// router snapshot for each response so one RouterPool cannot evict or stale
 /// another pool's catalog view.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CatalogProjectionCache {
     entries: Mutex<BTreeMap<String, (String, CatalogEntry)>>,
+    /// GPU backend whose registry column decides `runnable_on_backend`;
+    /// `None` resolves `gpu_backend_kind()` lazily at projection time.
+    backend: Option<GpuBackendKind>,
     #[cfg(test)]
     heavy_metadata_probes: AtomicUsize,
 }
 
+impl Default for CatalogProjectionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CatalogProjectionCache {
+    /// Cache that projects support for the GPU backend MLX resolves at runtime.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            backend: None,
+            #[cfg(test)]
+            heavy_metadata_probes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Cache that projects support for `backend`, so tests can pin a GPU (or
+    /// no-GPU) build instead of inheriting whatever the host resolved.
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: GpuBackendKind) -> Self {
+        Self {
+            backend: Some(backend),
+            ..Self::new()
+        }
+    }
+
+    fn backend(&self) -> GpuBackendKind {
+        self.backend.unwrap_or_else(gpu_backend_kind)
     }
 
     pub fn clear(&self) {
@@ -144,6 +175,7 @@ impl CatalogProjectionCache {
             inference_id,
             lifecycle.clone(),
             None,
+            self.backend(),
         );
         if let Ok(mut entries) = self.entries.lock() {
             if !entries.contains_key(&id)
@@ -180,7 +212,7 @@ impl CatalogProjectionCache {
         self.record_heavy_metadata_probe();
         let mut cache_model = model.clone();
         cache_model.provider_capabilities = None;
-        let static_entry = catalog_entry(cache_model);
+        let static_entry = catalog_entry(cache_model, self.backend());
         if let Ok(mut entries) = self.entries.lock() {
             if !entries.contains_key(&id)
                 && entries.len() >= MAX_INVENTORY

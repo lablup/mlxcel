@@ -982,6 +982,23 @@ async fn route_chat(
         );
     }
 
+    // A Qwen4 tiktoken vocabulary with no data-segment encoder (issue #3770)
+    // is refused by request preparation below; checked here too so the
+    // router never renders such a prompt at all.
+    // Keyed on the vocabulary family, like the K3 guard above, so it does
+    // not depend on a flag only the startup path sets.
+    if state
+        .tokenizer
+        .tiktoken()
+        .is_some_and(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)
+        && state.chat_template.qwen4_segments().is_none()
+    {
+        anyhow::bail!(
+            "Qwen4 chat: the loaded tokenizer cannot encode message text as data; the \
+             disaggregated router refuses rather than forwarding a flat prompt"
+        );
+    }
+
     // Render the chat template.
     let thinking_markers = state
         .tokenizer
@@ -1025,12 +1042,15 @@ async fn route_chat(
     // bodies, so the request is refused instead of served with a prompt whose
     // structure the caller could influence. DeepSeek-VL2 also lands here: it
     // encodes each turn separately, and the joined string would re-tokenize
-    // differently at the turn boundaries.
+    // differently at the turn boundaries. A Qwen4 request whose message text
+    // spells a control token lands here for the same reason (issue #3767):
+    // its ids come from the data-segment encoder, and the flat string would
+    // re-tokenize that text as the control token.
     if prepared.prompt_token_ids.is_some() {
         anyhow::bail!(
             "the disaggregated router does not support native chat formats (Kimi K3, \
-             DeepSeek-VL2): their pre-rendered prompt token ids cannot be carried to a remote \
-             worker"
+             DeepSeek-VL2) or a Qwen4 request whose message text spells a control token: their \
+             pre-rendered prompt token ids cannot be carried to a remote worker"
         );
     }
 

@@ -18,7 +18,7 @@ use super::*;
 
 #[test]
 fn catalog_cache_uses_epoch_and_projects_fresh_provider_lifecycle() {
-    let cache = CatalogProjectionCache::new();
+    let cache = test_cache();
     let root = temp_dir("epoch-cache");
     let path = write_model(&root, "vision", "qwen2_vl");
     let id = stable_model_identity("models_dir", 1, "test-root", "vision").0;
@@ -93,4 +93,34 @@ fn catalog_cache_uses_epoch_and_projects_fresh_provider_lifecycle() {
             .unwrap()
             .contains("no non-empty SafeTensors")
     );
+}
+
+/// A build with no GPU backend projects every architecture as not runnable,
+/// both through a direct projection and through the projection cache.
+#[test]
+fn no_gpu_backend_projects_not_runnable_reason() {
+    let root = temp_dir("no-gpu-backend");
+    let path = write_model(&root, "qwen", "qwen3");
+    let id = stable_model_identity("models_dir", 1, "test-root", "qwen").0;
+    let direct = catalog_entry_on(
+        model("qwen", path.clone(), RouterModelSource::ModelsDir),
+        GpuBackendKind::None,
+    );
+    let cache = CatalogProjectionCache::with_backend(GpuBackendKind::None);
+    let cached = get_catalog_entry_with_cache(
+        &cache,
+        vec![model("qwen", path, RouterModelSource::ModelsDir)],
+        &id,
+    )
+    .unwrap();
+    for entry in [direct, cached] {
+        assert!(entry.complete);
+        assert!(entry.metadata.support.architecturally_supported);
+        assert!(!entry.metadata.support.runnable_on_backend);
+        assert!(!entry.supported);
+        assert_eq!(
+            entry.metadata.support.reason.as_deref(),
+            Some("architecture is not runnable on the current backend")
+        );
+    }
 }

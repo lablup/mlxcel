@@ -574,3 +574,79 @@ fn serve_preflight_kv_mode_disables_batch_table_for_latent_families() {
         );
     }
 }
+
+fn parse_serve(flags: &[&str]) -> Result<crate::ServeArgs, String> {
+    let mut argv: Vec<String> = ["mlxcel", "serve", "-m", "models/foo"]
+        .map(String::from)
+        .to_vec();
+    argv.extend(flags.iter().map(|flag| flag.to_string()));
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            use clap::Parser;
+            match crate::Cli::try_parse_from(argv) {
+                Ok(cli) => match cli.command {
+                    crate::Commands::Serve(args) => Ok(args),
+                    _ => panic!("expected the serve command"),
+                },
+                Err(err) => Err(err.to_string()),
+            }
+        })
+        .expect("spawn CLI parser thread")
+        .join()
+        .expect("CLI parser thread panicked")
+}
+
+#[test]
+fn serve_takes_the_nemotron_labs_diffusion_mode_and_sampler_flags() {
+    // #3792: `--generation-mode` and the six sampler flags parse on `serve`
+    // and reach the startup input.
+    for mode in ["ar", "diffusion", "linear_speculative"] {
+        let args = parse_serve(&["--generation-mode", mode]).expect("parses");
+        let input = build_startup_input(args).expect("resolve");
+        assert_eq!(input.nld_generation_mode.as_deref(), Some(mode));
+    }
+    assert!(parse_serve(&["--generation-mode", "speculative"]).is_err());
+
+    let args = parse_serve(&[
+        "--generation-mode",
+        "diffusion",
+        "--diffusion-transfer-sampler",
+        "cumulative_error",
+        "--diffusion-min-threshold",
+        "0.3",
+        "--diffusion-scaling-factor",
+        "1.5",
+        "--diffusion-num-to-transfer",
+        "4",
+        "--diffusion-max-transfer-per-step",
+        "8",
+        "--ar-weight",
+        "0.5",
+        "--diffusion-threshold",
+        "0.8",
+    ])
+    .expect("parses");
+    let input = build_startup_input(args).expect("resolve");
+    assert_eq!(input.diffusion_threshold, Some(0.8));
+    assert_eq!(
+        input.nld_diffusion,
+        mlxcel::server::nld_serve::NldServeOptions {
+            sampler: Some("cumulative_error".to_string()),
+            min_threshold: Some(0.3),
+            scaling_factor: Some(1.5),
+            num_to_transfer: Some(4),
+            max_transfer_per_step: Some(8),
+            ar_weight: Some(0.5),
+        }
+    );
+    assert!(parse_serve(&["--diffusion-transfer-sampler", "entropy-bound"]).is_err());
+    assert!(parse_serve(&["--ar-weight", "2"]).is_err());
+
+    // Unset: no mode, no flags, and no threshold (DiffusionGemma then uses
+    // 0.9, Nemotron-Labs-Diffusion its checkpoint's default).
+    let input = build_startup_input(parse_serve(&[]).expect("parses")).expect("resolve");
+    assert_eq!(input.nld_generation_mode, None);
+    assert_eq!(input.diffusion_threshold, None);
+    assert_eq!(input.nld_diffusion.first_set(), None);
+}

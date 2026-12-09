@@ -107,6 +107,78 @@ fn build_profile_separates_dense_and_moe_in_deepseek() {
 }
 
 #[test]
+fn build_profile_prices_deepseek_v32_like_deepseek_v3() {
+    // DeepSeek-V3.2 shares V3's dense/MoE layout keys (#2404).
+    let config = |model_type: &str| {
+        json!({
+            "model_type": model_type,
+            "num_hidden_layers": 6,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "moe_intermediate_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "vocab_size": 2048,
+            "first_k_dense_replace": 2,
+            "moe_layer_freq": 1,
+            "n_routed_experts": 8,
+        })
+    };
+    let v32 = build_profile_from_json(&config("deepseek_v32"), 6)
+        .layer_bytes
+        .unwrap();
+    let v3 = build_profile_from_json(&config("deepseek_v3"), 6)
+        .layer_bytes
+        .unwrap();
+    assert_eq!(v32, v3);
+    assert!(v32[2] > v32[1]);
+}
+
+#[test]
+fn build_profile_follows_qwen3_moe_sparse_step_and_mlp_only_layers() {
+    // Qwen3 MoE (#2404): with `decoder_sparse_step` 2 the MoE layers are the
+    // odd indices, and `mlp_only_layers` turns layer 3 back to dense, so only
+    // layer 1 carries the experts.
+    let config = json!({
+        "model_type": "qwen3_moe",
+        "num_hidden_layers": 4,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "moe_intermediate_size": 256,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 64,
+        "vocab_size": 2048,
+        "num_experts": 16,
+        "num_experts_per_tok": 4,
+        "decoder_sparse_step": 2,
+        "mlp_only_layers": [3],
+    });
+    let layers = build_profile_from_json(&config, 4).layer_bytes.unwrap();
+    assert!(layers[1] > layers[0] * 2, "{layers:?}");
+    assert_eq!(layers[0], layers[2]);
+    assert_eq!(layers[0], layers[3]);
+
+    // No experts (or the default step with no exclusions) prices every
+    // layer the same.
+    let mut dense = config.clone();
+    dense["num_experts"] = json!(0);
+    let dense = build_profile_from_json(&dense, 4).layer_bytes.unwrap();
+    assert!(dense.iter().all(|&b| b == layers[0]), "{dense:?}");
+    // Step 0 makes no layer MoE in the model, so none is priced as one.
+    let mut no_step = config.clone();
+    no_step["decoder_sparse_step"] = json!(0);
+    let no_step = build_profile_from_json(&no_step, 4).layer_bytes.unwrap();
+    assert!(no_step.iter().all(|&b| b == layers[0]), "{no_step:?}");
+    let mut all_moe = config;
+    all_moe["decoder_sparse_step"] = json!(1);
+    all_moe["mlp_only_layers"] = json!([]);
+    let all_moe = build_profile_from_json(&all_moe, 4).layer_bytes.unwrap();
+    assert!(all_moe.iter().all(|&b| b == layers[1]), "{all_moe:?}");
+}
+
+#[test]
 fn build_profile_kimi_k3_distinguishes_kda_mla_and_moe_layers() {
     // Kimi K3: layer 0 dense KDA, layers 1..3 MoE, layer 3 (1-based 4) MLA.
     // The text geometry sits under `text_config`; the routed experts are
@@ -261,4 +333,104 @@ fn quantized_profile_reports_smaller_bytes_than_full_precision() {
         q_layers[0],
         f_layers[0]
     );
+}
+
+fn glm_moe_dsa_fixture(name: &str) -> serde_json::Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/glm_moe_dsa_indexshare")
+        .join(name);
+    let text = std::fs::read_to_string(&path).expect("read glm_moe_dsa fixture");
+    serde_json::from_str(&text).expect("parse glm_moe_dsa fixture")
+}
+
+/// The tiny fixture's schedule is F F F S S S F S, so layers 3, 4, 5 reuse
+/// layer 2's top-k selection and layer 7 reuses layer 6's.
+fn glm_moe_dsa_fixture_config() -> serde_json::Value {
+    glm_moe_dsa_fixture("config.json")
+}
+
+#[test]
+fn build_profile_emits_glm_moe_dsa_shared_indexer_adjacency() {
+    let profile = build_profile_from_json(&glm_moe_dsa_fixture_config(), 8);
+    let ranges: Vec<_> = profile.adjacency.iter().map(|g| g.layers.clone()).collect();
+    assert_eq!(
+        ranges,
+        vec![2..4, 2..5, 2..6, 6..8],
+        "shared layers 3, 4, 5 must each pair with producer layer 2, and layer 7 with layer 6"
+    );
+    assert_eq!(
+        profile.forbidden_boundaries(),
+        vec![3, 4, 5, 7],
+        "forbidden boundaries are exactly the shared layer indices"
+    );
+    assert!(
+        profile
+            .adjacency
+            .iter()
+            .all(|g| g.reason.contains("glm_moe_dsa shared DSA indexer layer")),
+        "reasons name the invariant: {:?}",
+        profile.adjacency
+    );
+}
+
+#[test]
+fn glm_moe_dsa_explicit_indexer_types_win_over_the_derived_schedule() {
+    // The fixture's derived schedule is F F F S S S F S; this explicit list
+    // disagrees on purpose so the test proves the list is what is read.
+    let mut config = glm_moe_dsa_fixture_config();
+    config["indexer_types"] = json!([
+        "full", "full", "shared", "full", "shared", "shared", "full", "full"
+    ]);
+    let profile = build_profile_from_json(&config, 8);
+    let ranges: Vec<_> = profile.adjacency.iter().map(|g| g.layers.clone()).collect();
+    assert_eq!(ranges, vec![1..3, 3..5, 3..6]);
+    assert_eq!(profile.forbidden_boundaries(), vec![2, 4, 5]);
+}
+
+#[test]
+fn glm_moe_dsa_released_config_forbids_every_shared_layer() {
+    let config = glm_moe_dsa_fixture("glm52_4bit_config.json");
+    let num_layers = 78usize;
+    let schedule = crate::models::glm_moe_dsa::indexshare::indexer_schedule(&config, num_layers)
+        .expect("the released config resolves");
+    let shared: Vec<usize> = schedule
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k == crate::models::deepseek_v32::IndexerType::Shared)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        shared.len(),
+        57,
+        "the released config shares 57 of its 78 layers"
+    );
+    let profile = build_profile_from_json(&config, num_layers);
+    assert_eq!(profile.forbidden_boundaries(), shared);
+}
+
+#[test]
+fn glm_moe_dsa_without_indexshare_keys_emits_no_adjacency() {
+    // GLM-5 keeps the same model type but has no IndexShare keys: every layer
+    // owns its indexer, so nothing constrains the partitioner.
+    let glm5 = json!({
+        "model_type": "glm_moe_dsa",
+        "num_hidden_layers": 4,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "vocab_size": 2048,
+    });
+    assert!(build_profile_from_json(&glm5, 4).adjacency.is_empty());
+
+    // Another model type never reads the keys, even when they are present.
+    let mut deepseek = glm5.clone();
+    deepseek["model_type"] = json!("deepseek_v32");
+    assert!(build_profile_from_json(&deepseek, 4).adjacency.is_empty());
+
+    // A list of the wrong length does not resolve, so the model refuses the
+    // config; the partitioner must not invent constraints for it.
+    let mut bad = glm_moe_dsa_fixture_config();
+    bad["indexer_types"] = json!(["full", "shared"]);
+    assert!(build_profile_from_json(&bad, 8).adjacency.is_empty());
 }

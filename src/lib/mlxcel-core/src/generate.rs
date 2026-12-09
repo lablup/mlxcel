@@ -636,6 +636,17 @@ pub trait LanguageModel {
         None
     }
 
+    /// The token table, LM head and shape a DeepSeek-V4.1 DSpark drafter binds
+    /// to (issue #3262). `None` for every other family, which the drafter's
+    /// `bind` refuses by name.
+    ///
+    /// Used by: `mlxcel::models::deepseek_v41_dspark::DeepseekV41DsparkDrafter`
+    /// (bind and `validate_target_compat`); implemented by DeepSeek-V4.1 and
+    /// its VL wrapper.
+    fn deepseek_v41_dspark_binding(&self) -> Option<crate::drafter::DeepseekV41DsparkBinding> {
+        None
+    }
+
     /// Called once after prefill completes and before decode starts.
     /// Used by models that need to adjust internal state between phases.
     ///

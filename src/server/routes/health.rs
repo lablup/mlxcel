@@ -44,6 +44,25 @@ fn loading_model_response() -> Response {
     )
 }
 
+/// Whether a side worker serves the checkpoint named by `-m` itself.
+///
+/// This is the test `GET /v1/models` already uses to mark the primary entry
+/// (`routes/models.rs`), so readiness and the model list cannot disagree. It
+/// deliberately does not fire for an `--embedding-model` or `--reranker-model`
+/// side checkpoint next to a chat model: that worker carries its own id, so a
+/// chat failure still reports 503 rather than being masked by a side model
+/// (#3799).
+fn serves_primary_side_model(state: &AppState) -> bool {
+    state
+        .embedding_model
+        .as_ref()
+        .is_some_and(|embedding| embedding.model_id() == state.display_model_id())
+        || state
+            .rerank_model
+            .as_ref()
+            .is_some_and(|rerank| rerank.model_id() == state.display_model_id())
+}
+
 /// Readiness of a server restricted to its side-model routes (#1452).
 ///
 /// Ready once the worker the mode selected exists. It cannot be absent in
@@ -80,7 +99,8 @@ pub async fn health_check(State(state): State<AppState>) -> Response {
             || state
                 .realtime_engine
                 .as_ref()
-                .is_some_and(|engine| engine.is_alive()))
+                .is_some_and(|engine| engine.is_alive())
+            || serves_primary_side_model(&state))
     {
         // Whisper and Kokoro checkpoints are primary audio-only models: their
         // dedicated worker has already loaded before the provider is installed,
@@ -89,6 +109,13 @@ pub async fn health_check(State(state): State<AppState>) -> Response {
         // audio server can pass container health checks. The realtime
         // VoiceChat engine (#1376) likewise finishes loading before startup
         // installs it.
+        //
+        // An embedding or reranker checkpoint passed to `-m` without its flag
+        // is the same shape (#3799): `resolve_embedding_source` returns
+        // `EmbeddingSource::Primary`, the embedding worker loads, and the chat
+        // worker is terminally refused by the generation loader. Without this
+        // arm a correctly configured server answered 503 on `/health` forever
+        // and every container probe restarted it.
         true
     } else {
         state.model_provider.is_loaded()

@@ -638,9 +638,43 @@ impl ModernBertEncoder {
             ));
         }
 
-        let mut hidden = self
-            .embed_norm
-            .forward(&self.tok_embeddings.forward(input_ids));
+        self.encode_embeddings(&self.embed_tokens(input_ids), attention_mask)
+    }
+
+    /// The raw `tok_embeddings` rows for `input_ids` (`[B, L]` -> `[B, L, D]`),
+    /// before the embedding LayerNorm.
+    ///
+    /// Used by: [`Self::encode`] and Granite Embedding Vision R2
+    /// (`models/granite_embedding_vision.rs`), which writes its extra-vocabulary
+    /// and image rows over these before the stack runs.
+    pub fn embed_tokens(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        self.tok_embeddings.forward(input_ids)
+    }
+
+    /// Run the embedding LayerNorm, every block and the final LayerNorm over
+    /// precomputed `[B, L, D]` input embeddings.
+    ///
+    /// Used by: [`Self::encode`] and Granite Embedding Vision R2
+    /// (`models/granite_embedding_vision.rs`).
+    pub fn encode_embeddings(
+        &self,
+        embeddings: &MlxArray,
+        attention_mask: &MlxArray,
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let embed_shape = mlxcel_core::array_shape(embeddings);
+        let mask_shape = mlxcel_core::array_shape(attention_mask);
+        if embed_shape.len() != 3
+            || embed_shape[..2] != mask_shape[..]
+            || embed_shape[2] as usize != self.hidden_size
+        {
+            return Err(format!(
+                "ModernBERT expects [B, L, {}] input embeddings and a matching [B, L] \
+                 attention_mask, got {embed_shape:?} and {mask_shape:?}",
+                self.hidden_size
+            ));
+        }
+
+        let mut hidden = self.embed_norm.forward(embeddings);
         // Both masks are additive f32 `0 / -inf` and broadcast against
         // `[B, heads, L, L]` scores: the global one is `[B, 1, 1, L]`, the
         // sliding one `[B, 1, L, L]`.

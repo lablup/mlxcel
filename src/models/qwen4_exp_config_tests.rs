@@ -318,3 +318,207 @@ fn hostile_quantization_pairs_are_refused_as_default_and_as_override() {
         }
     }
 }
+
+fn qwen4_moe_config(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/qwen4_moe/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
+        .expect("config.json parses")
+}
+
+/// Issue #3767: the released `Qwen/Qwen4-35B-A3B` text config, and the
+/// mlx-lm conversion's copy of it, resolve to the published geometry.
+#[test]
+fn qwen4_moe_released_text_config_resolves_to_the_published_geometry() {
+    for name in [
+        "Qwen4-35B-A3B.config.json",
+        "Qwen4-35B-A3B-4bit-text.config.json",
+    ] {
+        let full = qwen4_moe_config(name);
+        let config = text_config_from_full(&full).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let raw = &config.raw;
+        assert_eq!(raw.model_type, "qwen4_moe_text");
+
+        // 40 layers, every fourth one Qwen Sparse Attention: the checkpoint
+        // spells them `full_attention`, and each carries an indexer.
+        assert_eq!(raw.num_hidden_layers, 40);
+        let kinds = config
+            .layer_types
+            .as_ref()
+            .expect("layer_types are explicit");
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == QWEN_SPARSE_ATTENTION)
+                .count(),
+            10,
+            "{name}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == LINEAR_ATTENTION)
+                .count(),
+            30
+        );
+        assert!((0..40).all(|layer| config.is_linear_layer(layer) == ((layer + 1) % 4 != 0)));
+
+        assert_eq!((raw.num_experts, raw.num_experts_per_tok), (256, 8));
+        assert_eq!(
+            (
+                raw.moe_intermediate_size,
+                raw.shared_expert_intermediate_size
+            ),
+            (512, 512)
+        );
+        assert_eq!((raw.hc_count, raw.hc_lowrank), (4, 256));
+        assert_eq!(raw.split_ngram_parts, 128);
+        assert_eq!((raw.ngram_size, raw.heads_per_ngram), (3, 8));
+        assert_eq!(config.ngram_heads(), 16);
+        assert_eq!(raw.ngram_vocab_size_base, 10_000_000);
+        assert_eq!(config.ple_layer_ids, [2]);
+        assert_eq!(config.ple_embed_dim, 2048);
+        assert_eq!(
+            (
+                raw.indexer_n_heads,
+                raw.indexer_kv_heads,
+                raw.indexer_head_dim
+            ),
+            (4, 1, 128)
+        );
+        assert_eq!((raw.indexer_budget, raw.indexer_compress_ratio), (2048, 4));
+
+        // Interleaved MRoPE over [11, 11, 10] on a quarter of each head,
+        // read from `rope_parameters` (which spells its type `rope_type`).
+        assert_eq!(config.rope.mrope_section, [11, 11, 10]);
+        assert_eq!(config.rope.partial_rotary_factor, 0.25);
+        assert_eq!(config.rope.rope_theta, 10_000_000.0);
+        assert_eq!(config.head_dim, 256);
+        assert_eq!(config.rope_dims(), 64);
+        assert_eq!(
+            full["text_config"]["rope_parameters"]["mrope_interleaved"],
+            true
+        );
+
+        // The config has no `norm_topk_prob`; transformers defaults it to
+        // true (`configuration_qwen4_moe.py`), and so does the routing here.
+        assert!(full["text_config"].get("norm_topk_prob").is_none());
+        assert!(raw.norm_topk_prob);
+
+        assert_eq!(config.output_gate, OutputGate::Sigmoid);
+        // The n-gram context resets at the text config's EOS, not at the
+        // generation stop list.
+        assert_eq!(config.eos_token_id, Some(248_044));
+        assert_eq!(raw.max_position_embeddings, 1_048_576);
+        assert!(!raw.tie_word_embeddings);
+    }
+}
+
+fn qwen4_moe_text(patch: Value) -> Result<ResolvedQwen4ExpConfig, String> {
+    let mut full = qwen4_moe_config("Qwen4-35B-A3B.config.json");
+    for (key, value) in patch.as_object().expect("patch is an object") {
+        if value.is_null() {
+            full["text_config"].as_object_mut().unwrap().remove(key);
+        } else {
+            full["text_config"][key] = value.clone();
+        }
+    }
+    text_config_from_full(&full)
+}
+
+/// An explicit `norm_topk_prob: false` is carried to the routing, where the
+/// MoE block skips the top-k renormalization.
+#[test]
+fn qwen4_moe_explicit_norm_topk_prob_false_is_honored() {
+    assert!(
+        !qwen4_moe_text(json!({"norm_topk_prob": false}))
+            .unwrap()
+            .raw
+            .norm_topk_prob
+    );
+    assert!(
+        qwen4_moe_text(json!({"norm_topk_prob": true}))
+            .unwrap()
+            .raw
+            .norm_topk_prob
+    );
+}
+
+/// `qwen4_moe`'s config class defaults `output_gate_type` from `hidden_act`
+/// (mlx-vlm `mlx_vlm/models/qwen4_moe/config.py`); `qwen4_exp` does not.
+#[test]
+fn qwen4_moe_output_gate_defaults_from_hidden_act() {
+    // The released config names it; that wins.
+    assert_eq!(
+        qwen4_moe_text(json!({})).unwrap().output_gate,
+        OutputGate::Sigmoid
+    );
+    // Absent or null: `hidden_act` (silu on the release) decides.
+    let absent = qwen4_moe_text(json!({"output_gate_type": null})).unwrap();
+    assert_eq!(absent.output_gate, OutputGate::Silu);
+    let mut full = qwen4_moe_config("Qwen4-35B-A3B.config.json");
+    full["text_config"]["output_gate_type"] = Value::Null;
+    assert_eq!(
+        text_config_from_full(&full).unwrap().output_gate,
+        OutputGate::Silu
+    );
+    full["text_config"]["hidden_act"] = json!("sigmoid");
+    assert_eq!(
+        text_config_from_full(&full).unwrap().output_gate,
+        OutputGate::Sigmoid
+    );
+    // An activation that is not a gate is still refused by name.
+    full["text_config"]["hidden_act"] = json!("gelu");
+    let error = text_config_from_full(&full).unwrap_err();
+    assert!(error.contains("output_gate_type"), "{error}");
+
+    // `qwen4_exp` keeps its own contract: absent means sigmoid, null is refused.
+    assert_eq!(resolve(json!({})).unwrap().output_gate, OutputGate::Sigmoid);
+    assert!(resolve(json!({"output_gate_type": null})).is_err());
+}
+
+/// `qwen4_moe` normalizes `rope_parameters` (mlx-vlm
+/// `normalize_rope_parameters`): absent keys take the Qwen4 defaults, where
+/// `qwen4_exp` requires all four.
+#[test]
+fn qwen4_moe_rope_parameters_take_the_qwen4_defaults_when_absent() {
+    let config = qwen4_moe_text(json!({"rope_parameters": {"rope_theta": 5000000}})).unwrap();
+    assert_eq!(config.rope.rope_theta, 5_000_000.0);
+    assert_eq!(config.rope.partial_rotary_factor, 1.0);
+    assert_eq!(config.rope.mrope_section, [11, 11, 10]);
+    assert_eq!(config.rope_dims(), 256);
+
+    let config = qwen4_moe_text(json!({"rope_parameters": null})).unwrap();
+    assert_eq!(config.rope.rope_theta, 10_000.0);
+    assert_eq!(config.rope.partial_rotary_factor, 1.0);
+
+    // Not a `qwen4_moe` text config: the strict contract is unchanged.
+    assert!(matches!(
+        resolve(json!({"rope_parameters": {"rope_theta": 10000000}})),
+        Err(Qwen4ExpConfigError::RopeParameters(_))
+    ));
+}
+
+/// A top-level boolean `tie_word_embeddings` overrides the text config's,
+/// as upstream's `Model.__init__` does.
+#[test]
+fn top_level_tie_word_embeddings_overrides_the_text_config() {
+    let mut full = qwen4_moe_config("Qwen4-35B-A3B.config.json");
+    full["text_config"]["tie_word_embeddings"] = json!(false);
+    full["tie_word_embeddings"] = json!(true);
+    assert!(
+        text_config_from_full(&full)
+            .unwrap()
+            .raw
+            .tie_word_embeddings
+    );
+    full.as_object_mut().unwrap().remove("tie_word_embeddings");
+    assert!(
+        !text_config_from_full(&full)
+            .unwrap()
+            .raw
+            .tie_word_embeddings
+    );
+}
