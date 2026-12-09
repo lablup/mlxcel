@@ -162,6 +162,7 @@ impl BatchScheduler {
             thinking_token_ids: None,
             prompt_cache: None,
             prompt_cache_seq_ctx: std::collections::HashMap::new(),
+            external_prefix: None,
             prompt_cache_prompt_end_stored: std::collections::HashSet::new(),
             snapshot_growth_gate: super::prompt_cache::default_snapshot_growth_gate(),
             prompt_cache_adopted_lineage: std::collections::HashMap::new(),

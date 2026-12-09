@@ -723,6 +723,11 @@ pub struct BatchScheduler {
     /// removed from the map on finish / error.
     prompt_cache_seq_ctx: std::collections::HashMap<SequenceId, PromptCacheRequestContext>,
 
+    /// External prefix tier (issue #3699): the shared runtime and the
+    /// requests parked on a restore. `None` (the default) leaves every hook
+    /// a single untaken branch.
+    external_prefix: Option<external_prefix::ExternalPrefixState>,
+
     /// Sequences whose completion snapshot was taken at the prompt boundary
     /// when their prefill finished (issue #3040), so the finish stores no
     /// decode-written tail for them. Cleared at donate and at release.
@@ -1199,6 +1204,9 @@ mod burst_donation;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+pub(crate) mod external_prefix;
+mod external_prefix_publish;
+mod external_prefix_restore;
 mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]

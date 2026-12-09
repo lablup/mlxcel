@@ -15,10 +15,17 @@
 //! Portable, immutable full-attention prefix shards for matching logical layouts.
 //!
 //! These host-side operations neither allocate KV-pool blocks nor modify live
-//! sequences. Adoption by a serving scheduler is a separate operation.
+//! sequences. Adoption by a serving scheduler is a separate operation
+//! (`server::batch::scheduler::external_prefix`, issue #3699), which reaches
+//! a store only through [`worker::PrefixWorker`].
 
 pub mod adapter;
 pub mod codec;
+pub mod config;
+pub mod fs_adapter;
+pub mod identity;
+pub mod metrics;
+pub mod worker;
 
 use crate::server::prompt_cache::{BlockHashChain, PromptCacheKey};
 use anyhow::{Result, ensure};

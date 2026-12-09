@@ -699,13 +699,13 @@ impl BatchScheduler {
             structured: options.structured.clone(),
         };
 
-        if let Err(rejected) = self.prefill_queue.enqueue(seq) {
-            self.prompt_cache_seq_ctx.remove(&rejected.seq_id);
-            self.release_sequence_caches(rejected.seq_id);
-            let _ = rejected.response_tx.send(GenerateEvent::Error(
-                "Server busy: prefill queue full".to_string(),
-            ));
-        }
+        // External prefix tier (issue #3699): a request the store might
+        // extend past its local hit waits for the restore off the queue. With
+        // the tier off this returns the sequence untouched.
+        let Some(seq) = self.park_for_external_prefix(seq) else {
+            return;
+        };
+        self.enqueue_built_sequence(seq);
     }
 
     // ------------------------------------------------------------------

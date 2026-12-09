@@ -236,6 +236,8 @@ fn sample_input() -> ServerStartupInput {
         gpu_memory_utilization: None,
         // experimental VLM prefix-cache toggle off in tests (#124 step c).
         enable_vlm_prefix_cache: false,
+        // external prefix tier off in tests (#3699).
+        external_prefix: Default::default(),
         // CORS allow-list unset in tests (#244): permissive default.
         allowed_origins: Vec::new(),
         // Responses API store defaults.

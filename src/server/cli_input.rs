@@ -607,6 +607,11 @@ pub struct ServerStartupInput {
     /// conversations; forwarded verbatim to the scheduler.
     pub enable_vlm_prefix_cache: bool,
 
+    /// `--external-prefix-*` (issue #3699). All unset leaves the external
+    /// prefix KV tier off; resolved into
+    /// [`crate::server::prompt_cache::PromptCacheConfig::external_prefix`].
+    pub external_prefix: crate::distributed::external_prefix::config::ExternalPrefixArgs,
+
     /// `--allowed-origins` / `MLXCEL_ALLOWED_ORIGINS` (#244). Raw, comma-split
     /// origin strings captured at the CLI edge. Empty == unset == permissive.
     /// Validated into header values in [`Self::into_startup_config`], the
@@ -1013,6 +1018,8 @@ impl ServerStartupInput {
         .map_err(|e| anyhow::anyhow!("--apc-hash: {e}"))?;
         let mut prompt_cache = prompt_cache;
         prompt_cache.ctx_checkpoint_flags = ctx_checkpoint_flags;
+        prompt_cache.external_prefix =
+            resolve_external_prefix(&self.external_prefix, prompt_cache_enabled)?;
 
         // Resolve the effective KV cache mode from split flags,
         // legacy shorthand, or the default (FP16).
@@ -2652,6 +2659,30 @@ pub(super) fn build_prompt_cache_config(
     }
 
     Ok(cfg)
+}
+
+/// Resolve the `--external-prefix-*` flags (issue #3699) and refuse the
+/// configurations that are wrong whatever model loads: the tier extends the
+/// prompt cache, and a chunk must be a whole number of paged KV blocks. The
+/// model-dependent requirements are checked by the worker once it has loaded.
+fn resolve_external_prefix(
+    args: &crate::distributed::external_prefix::config::ExternalPrefixArgs,
+    prompt_cache_enabled: bool,
+) -> anyhow::Result<Option<crate::distributed::external_prefix::config::ExternalPrefixConfig>> {
+    let Some(config) = args.resolve().map_err(|e| anyhow::anyhow!(e))? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        prompt_cache_enabled,
+        "--external-prefix-dir requires the prompt cache to be enabled"
+    );
+    let block = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
+    anyhow::ensure!(
+        config.chunk_tokens.is_multiple_of(block),
+        "--external-prefix-chunk-tokens {} is not a multiple of the paged KV block size {block}",
+        config.chunk_tokens
+    );
+    Ok(Some(config))
 }
 
 /// Return true when the current process argv explicitly contains a long flag.

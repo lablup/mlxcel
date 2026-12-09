@@ -2250,6 +2250,10 @@ pub(crate) struct ServeArgs {
     )]
     enable_vlm_prefix_cache: bool,
 
+    /// External prefix KV tier flags (`--external-prefix-*`, issue #3699).
+    #[command(flatten)]
+    external_prefix: mlxcel::distributed::external_prefix::config::ExternalPrefixArgs,
+
     /// Comma-separated list of allowed CORS origins (e.g.
     /// `https://app.example.com,https://admin.example.com`). When set,
     /// the server restricts cross-origin requests to exactly these origins

@@ -275,6 +275,10 @@ impl BatchScheduler {
                 break;
             }
 
+            // Attach finished external prefix restores and expire parked
+            // ones (issue #3699); one untaken branch when the tier is off.
+            self.poll_external_prefix();
+
             self.publish_metrics();
 
             // 2. Decide what to do this tick
@@ -397,6 +401,14 @@ impl BatchScheduler {
                 // model) and park on the same channel. Reaching `Idle` already
                 // means no decode batch and no queued prefill, so nothing is
                 // in flight to lose.
+                // A parked external prefix restore is work in flight: poll
+                // for its completion and deadline instead of blocking on the
+                // request channel (issue #3699).
+                BatchSchedulerAction::Idle if self.external_prefix_parked() > 0 => {
+                    if self.external_prefix_idle_wait() {
+                        break;
+                    }
+                }
                 BatchSchedulerAction::Idle => {
                     self.batch_observability.scheduler_idle();
                     let received = match self.sleep_idle {
@@ -432,12 +444,15 @@ impl BatchScheduler {
             // 4. Clean up completed sequences
             self.finalize_completed();
         }
+        // Shutdown: stop reads in flight; nothing waits on the store.
+        self.abandon_external_restores();
         self.batch_observability.scheduler_idle();
     }
 
     pub(super) fn publish_metrics(&self) {
         let active = self.active_batch.len();
-        let queued = self.prefill_queue.len();
+        // A request parked on an external prefix restore is still queued.
+        let queued = self.prefill_queue.len() + self.external_prefix_parked();
         let paged_stats = self.engine.pool().paged_stats();
         let paged_block_size = self.engine.pool().paged_block_size().unwrap_or(0);
         self.batch_metrics.set_active_count(active);

@@ -369,19 +369,31 @@ pub struct CacheResetResponse {
 }
 
 /// `GET /v1/cache/stats` — return a snapshot of cache statistics.
-pub async fn cache_stats(State(state): State<AppState>) -> Json<CacheStatsResponse> {
+///
+/// The body is a [`CacheStatsResponse`]. A server with the external prefix
+/// tier configured (issue #3699) adds one `external_prefix` object; without
+/// the tier the body is exactly the struct.
+pub async fn cache_stats(State(state): State<AppState>) -> Json<serde_json::Value> {
     let obs_snapshot = state.batch_observability.snapshot();
     let paged = PagedBlockStats::from_observability(&obs_snapshot);
     let reject = RejectReasonStats::from_observability(&obs_snapshot);
     let warmups = WarmupStats::from_observability(&obs_snapshot);
-    Json(build_stats_response(
+    let response = build_stats_response(
         state.prompt_cache.as_deref(),
         &state.config.prompt_cache,
         paged,
         reject,
         warmups,
         cache_stats_effective_kv_mode(&state.config),
-    ))
+    );
+    let mut body = serde_json::to_value(response).unwrap_or_default();
+    if let (Some(external), Some(object)) = (
+        state.batch_metrics.external_prefix.to_json(),
+        body.as_object_mut(),
+    ) {
+        object.insert("external_prefix".to_string(), external);
+    }
+    Json(body)
 }
 
 pub(crate) fn cache_stats_effective_kv_mode(config: &crate::server::ServerConfig) -> String {
