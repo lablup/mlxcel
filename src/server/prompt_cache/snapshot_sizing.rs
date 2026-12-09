@@ -705,9 +705,9 @@ fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
             .iter()
             .filter(|linear| **linear)
             .count() as u64,
-        None => (0..num_layers)
-            .filter(|layer| !(layer + 1).is_multiple_of(interval))
-            .count() as u64,
+        // Layers i in 0..n with (i + 1) % interval != 0, in closed form so a
+        // hostile layer count cannot turn sizing into a long loop.
+        None => num_layers - num_layers / interval.max(1),
     }
 }
 

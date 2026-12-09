@@ -59,8 +59,14 @@ impl Qwen35Model {
     }
 
     /// Whether the model runs anything but the identity plan of plain
-    /// layers: a loop, or an mHC-routed layer.
+    /// layers: a loop, or an mHC-routed layer. Cached by
+    /// [`Self::install_loop`], the only writer of the plan and the routers,
+    /// so the per-call speculative guards cost a field read.
     pub(crate) fn is_looped(&self) -> bool {
+        self.looped
+    }
+
+    fn compute_looped(&self) -> bool {
         self.execution_plan.iter().copied().ne(0..self.layers.len())
             || self.layers.iter().any(|layer| layer.mhc.is_some())
     }
@@ -123,11 +129,18 @@ impl Qwen35Model {
         if let Some(settings) = &plan.mhc {
             let hidden = self.config.hidden_size;
             for layer in settings.start..settings.end {
-                self.layers[layer].mhc =
-                    Some(MhcPair::from_weights(weights, layer, settings, hidden)?);
+                match MhcPair::from_weights(weights, layer, settings, hidden) {
+                    Ok(pair) => self.layers[layer].mhc = Some(pair),
+                    Err(error) => {
+                        // Routers attached before the failure still count.
+                        self.looped = self.compute_looped();
+                        return Err(error);
+                    }
+                }
             }
         }
         self.execution_plan = plan.plan.clone();
+        self.looped = self.compute_looped();
         let fa_visit = self.visit_layers().position(|layer| !layer.is_linear);
         self.fa_visit = fa_visit;
         *self.fallback.borrow_mut() = self.make_layer_states();

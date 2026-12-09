@@ -32,8 +32,30 @@
 //! (Copyright SenseNova, Apache License 2.0) and from mlx-vlm's
 //! `mlx_vlm/models/sensenova_loop/config.py` (Blaizzy/mlx-vlm#2752, MIT
 //! License). See `NOTICE`.
+//!
+//! [`MAX_LOOP_LAYERS`], [`MAX_EXECUTION_VISITS`] and [`MAX_MHC_ITERATIONS`]
+//! are mlxcel-only resource limits on top of the reference rules: the config
+//! is untrusted input read on load and on startup sizing, and an unbounded
+//! layer count, loop count or Sinkhorn count would allocate or spin until the
+//! process dies. They are generous against the 9B release (32 layers, 56
+//! visits, 20 iterations). Every echoed config value is capped with
+//! [`truncate_for_error`].
 
 use serde_json::Value;
+
+use crate::models::qwen3_5::{MAX_ERROR_VALUE_CHARS, truncate_for_error};
+
+/// Most physical layers (`text_config.num_hidden_layers`) a config may
+/// declare. mlxcel-only limit; the 9B release has 32.
+pub const MAX_LOOP_LAYERS: usize = 1024;
+
+/// Most visits an execution plan may hold. mlxcel-only limit; the 9B release
+/// runs 56. Every visit owns a cache slot and a forward pass per token.
+pub const MAX_EXECUTION_VISITS: usize = 4096;
+
+/// Most Sinkhorn iterations (`mhc.iterations`). mlxcel-only limit; the 9B
+/// release uses 20, and each iteration adds ops to every router call.
+pub const MAX_MHC_ITERATIONS: usize = 1000;
 
 /// The checkpoint's `model_type`.
 pub const SENSENOVA_LOOP_MODEL_TYPE: &str = "sensenova_loop";
@@ -123,6 +145,11 @@ fn err(field: &str, detail: impl std::fmt::Display) -> String {
     format!("SenseNova Loop config: {field} {detail}")
 }
 
+/// An untrusted config value as an error message shows it, capped.
+fn shown(value: &impl std::fmt::Display) -> String {
+    truncate_for_error(&value.to_string(), MAX_ERROR_VALUE_CHARS)
+}
+
 /// A non-negative JSON integer. Floats (`2.0`), booleans and negative numbers
 /// are refused, as the reference's `type(v) is not int` check refuses them.
 fn int_field(object: &Value, field: &str, label: &str) -> Result<usize, String> {
@@ -134,7 +161,7 @@ fn int_field(object: &Value, field: &str, label: &str) -> Result<usize, String> 
             .ok_or_else(|| {
                 err(
                     label,
-                    format!("must be a non-negative integer, found {value}"),
+                    format!("must be a non-negative integer, found {}", shown(value)),
                 )
             }),
         None => Err(err(label, "is missing")),
@@ -164,14 +191,17 @@ fn physical_layer_is_linear(text: &Value, num_layers: usize) -> Result<Vec<bool>
                     Some("full_attention") => Ok(false),
                     _ => Err(err(
                         &format!("text_config.layer_types[{i}]"),
-                        format!("must be \"full_attention\" or \"linear_attention\", found {kind}"),
+                        format!(
+                            "must be \"full_attention\" or \"linear_attention\", found {}",
+                            shown(kind)
+                        ),
                     )),
                 })
                 .collect()
         }
         Some(other) => Err(err(
             "text_config.layer_types",
-            format!("must be a list, found {other}"),
+            format!("must be a list, found {}", shown(other)),
         )),
         None => {
             let interval = text
@@ -194,7 +224,7 @@ fn parse_mhc(
 ) -> Result<MhcSettings, String> {
     let object = mhc
         .as_object()
-        .ok_or_else(|| err("mhc", format!("must be an object, found {mhc}")))?;
+        .ok_or_else(|| err("mhc", format!("must be an object, found {}", shown(mhc))))?;
     const ALLOWED: [&str; 6] = [
         "start",
         "end",
@@ -219,10 +249,10 @@ fn parse_mhc(
             format!("must be 2 or 4, found {streams}"),
         ));
     }
-    if iterations < 1 {
+    if !(1..=MAX_MHC_ITERATIONS).contains(&iterations) {
         return Err(err(
             "mhc.iterations",
-            format!("must be at least 1, found {iterations}"),
+            format!("must be in 1..={MAX_MHC_ITERATIONS}, found {iterations}"),
         ));
     }
     let fixed_identity = match mhc.get("fixed_identity") {
@@ -232,7 +262,7 @@ fn parse_mhc(
                 "mhc.fixed_identity",
                 format!(
                     "must be a boolean, found {}",
-                    other.map_or("nothing".to_string(), Value::to_string)
+                    other.map_or("nothing".to_string(), shown)
                 ),
             ));
         }
@@ -240,17 +270,33 @@ fn parse_mhc(
     let pre_scale = match mhc.get("pre_scale") {
         None => 1.0,
         Some(value) => match value.as_f64() {
-            Some(scale) if value.is_number() && scale.is_finite() && scale > 0.0 => scale,
+            // Checked again after the f32 narrowing: a finite f64 above
+            // f32::MAX becomes inf and a tiny positive one becomes 0.
+            Some(scale)
+                if value.is_number()
+                    && scale.is_finite()
+                    && scale > 0.0
+                    && (scale as f32).is_finite()
+                    && scale as f32 > 0.0 =>
+            {
+                scale as f32
+            }
             _ => {
                 return Err(err(
                     "mhc.pre_scale",
-                    format!("must be a finite positive number, found {value}"),
+                    format!(
+                        "must be a finite positive number representable as f32, found {}",
+                        shown(value)
+                    ),
                 ));
             }
         },
     };
     if let Some(unknown) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
-        return Err(err("mhc", format!("has an unknown field {unknown:?}")));
+        return Err(err(
+            "mhc",
+            format!("has an unknown field {}", shown(&format!("{unknown:?}"))),
+        ));
     }
     let phases = [0, loop_start, loop_end, num_layers];
     if !phases
@@ -271,7 +317,7 @@ fn parse_mhc(
         streams,
         iterations,
         fixed_identity,
-        pre_scale: pre_scale as f32,
+        pre_scale,
     })
 }
 
@@ -288,12 +334,18 @@ pub fn parse_loop_plan(full_config: &Value) -> Result<SenseNovaLoopPlan, String>
         .filter(|text| text.is_object())
         .ok_or_else(|| err("text_config", "is missing or not an object"))?;
     let num_layers = int_field(text, "num_hidden_layers", "text_config.num_hidden_layers")?;
+    if num_layers > MAX_LOOP_LAYERS {
+        return Err(err(
+            "text_config.num_hidden_layers",
+            format!("must be at most {MAX_LOOP_LAYERS}, found {num_layers}"),
+        ));
+    }
     let loop_settings = match full_config.get("loop_settings") {
         Some(value) if value.is_object() => value,
         Some(value) => {
             return Err(err(
                 "loop_settings",
-                format!("must be an object, found {value}"),
+                format!("must be an object, found {}", shown(value)),
             ));
         }
         None => return Err(err("loop_settings", "is missing")),
@@ -323,10 +375,24 @@ pub fn parse_loop_plan(full_config: &Value) -> Result<SenseNovaLoopPlan, String>
             format!(
                 "must be [eval_count] = [{eval_count}] (variable-count loops are unsupported), \
                  found {}",
-                counts.map_or("nothing".to_string(), Value::to_string)
+                counts.map_or("nothing".to_string(), shown)
             ),
         ));
     }
+    // start < end <= num_layers holds, so the subtractions cannot underflow.
+    let visits = (end - start)
+        .checked_mul(eval_count)
+        .and_then(|looped| looped.checked_add(start + (num_layers - end)))
+        .filter(|visits| *visits <= MAX_EXECUTION_VISITS)
+        .ok_or_else(|| {
+            err(
+                "loop_settings.eval_count",
+                format!(
+                    "{eval_count} over [{start}, {end}) exceeds the limit of \
+                     {MAX_EXECUTION_VISITS} execution visits"
+                ),
+            )
+        })?;
     let layer_is_linear = physical_layer_is_linear(text, num_layers)?;
     if layer_is_linear.iter().all(|linear| *linear) {
         return Err(err(
@@ -339,7 +405,8 @@ pub fn parse_loop_plan(full_config: &Value) -> Result<SenseNovaLoopPlan, String>
         Some(mhc) => Some(parse_mhc(mhc, num_layers, start, end)?),
     };
 
-    let mut plan: Vec<usize> = (0..start).collect();
+    let mut plan: Vec<usize> = Vec::with_capacity(visits);
+    plan.extend(0..start);
     for _ in 0..eval_count {
         plan.extend(start..end);
     }

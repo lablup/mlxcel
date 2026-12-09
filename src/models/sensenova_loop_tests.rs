@@ -202,6 +202,83 @@ fn a_config_with_no_full_attention_layer_is_refused() {
     assert!(error.contains("no full_attention layer"), "{error}");
 }
 
+/// A hostile `num_hidden_layers` is refused before anything is sized by it:
+/// without `layer_types` the interval fallback would otherwise collect one
+/// entry per declared layer.
+#[test]
+fn a_huge_layer_count_is_refused_before_allocating() {
+    let mut config = released_config();
+    let text = config["text_config"].as_object_mut().expect("text_config");
+    text.remove("layer_types");
+    text.insert("num_hidden_layers".into(), json!(1u64 << 40));
+    let error = parse_loop_plan(&config).expect_err("huge layer count");
+    assert!(error.contains("text_config.num_hidden_layers"), "{error}");
+    assert!(error.contains(&MAX_LOOP_LAYERS.to_string()), "{error}");
+}
+
+/// A matching `eval_count` / `counts` pair that would build an enormous plan
+/// is refused from the visit arithmetic, overflowing or not.
+#[test]
+fn a_huge_eval_count_is_refused_before_building_the_plan() {
+    for count in [1u64 << 62, u64::MAX, (MAX_EXECUTION_VISITS as u64) / 24 + 1] {
+        let mut config = released_config();
+        config["loop_settings"] =
+            json!({"start": 4, "end": 28, "eval_count": count, "counts": [count]});
+        let error = parse_loop_plan(&config).expect_err("huge eval_count");
+        assert!(
+            error.contains("loop_settings.eval_count"),
+            "{count}: {error}"
+        );
+        assert!(error.contains("execution visits"), "{count}: {error}");
+    }
+    // The largest count under the cap still builds: 8 + 24 * 170 = 4088.
+    let mut config = released_config();
+    config["loop_settings"] = json!({"start": 4, "end": 28, "eval_count": 170, "counts": [170]});
+    assert_eq!(
+        parse_loop_plan(&config).expect("under the cap").plan.len(),
+        4088
+    );
+}
+
+#[test]
+fn a_huge_sinkhorn_count_is_refused() {
+    let mut config = released_config();
+    config["mhc"]["iterations"] = json!(1u64 << 40);
+    let error = parse_loop_plan(&config).expect_err("huge iterations");
+    assert!(error.contains("mhc.iterations"), "{error}");
+    config["mhc"]["iterations"] = json!(MAX_MHC_ITERATIONS);
+    parse_loop_plan(&config).expect("iterations at the cap");
+}
+
+/// `pre_scale` is validated as f64 and stored as f32; a value that narrows to
+/// inf or to 0 is refused.
+#[test]
+fn a_pre_scale_that_does_not_fit_f32_is_refused() {
+    for scale in [1e300, 1e-300] {
+        let mut config = released_config();
+        config["mhc"]["pre_scale"] = json!(scale);
+        let error = parse_loop_plan(&config).expect_err("pre_scale out of f32 range");
+        assert!(error.contains("mhc.pre_scale"), "{scale}: {error}");
+    }
+}
+
+/// Echoed config values are capped: a 100k-entry `counts` list and a 100k
+/// character unknown `mhc` key do not inflate the error.
+#[test]
+fn echoed_config_values_are_capped_in_errors() {
+    let mut config = released_config();
+    config["loop_settings"]["counts"] = json!(vec![2u64; 100_000]);
+    let error = parse_loop_plan(&config).expect_err("long counts");
+    assert!(error.contains("loop_settings.counts"), "{error}");
+    assert!(error.len() < 512, "{} bytes", error.len());
+
+    let mut config = released_config();
+    config["mhc"]["x".repeat(100_000)] = json!(1);
+    let error = parse_loop_plan(&config).expect_err("long unknown key");
+    assert!(error.contains("unknown field"), "{error}");
+    assert!(error.len() < 512, "{} bytes", error.len());
+}
+
 /// The released `config.json` loop and router blocks with the 9B layer list.
 fn released_config() -> Value {
     let layer_types: Vec<&str> = (0..32)

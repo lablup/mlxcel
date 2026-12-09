@@ -302,7 +302,10 @@ pub enum Qwen35UnsupportedConfig {
 /// oversized value turns a single failed load into an oversized error: a
 /// 1,002,990-byte `output_gate_type` string reproduced as 1,000,568 bytes of
 /// process output before this existed.
-fn truncate_for_error(text: &str, max_chars: usize) -> String {
+///
+/// Used by: the Qwen 3.5 config checks here and the SenseNova-Loop config
+/// errors in `models::sensenova_loop`.
+pub(crate) fn truncate_for_error(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
@@ -315,7 +318,7 @@ fn truncate_for_error(text: &str, max_chars: usize) -> String {
 /// [`Qwen35UnsupportedConfig`] error message. Long enough to show the
 /// offending value; short enough that a hostile or malformed config cannot
 /// inflate load-time error output.
-const MAX_ERROR_VALUE_CHARS: usize = 64;
+pub(crate) const MAX_ERROR_VALUE_CHARS: usize = 64;
 
 /// Reject VLM wrapper-config values that the Qwen3.5 VLM loader cannot honour.
 ///
@@ -1784,6 +1787,9 @@ pub struct Qwen35Model {
     /// The first full-attention visit, whose KV offset sizes the prefill
     /// mask; `None` when the model has no full-attention layer.
     fa_visit: Option<usize>,
+    /// Whether the model runs anything but the identity plan of plain
+    /// layers; set once by [`Self::install_loop`].
+    looped: bool,
     /// Mixed layer state of the id-less single-sequence run (a bare
     /// `forward`, the CLI speculative targets and benchmarks). A scheduler
     /// sequence's state is the layer state its pool entry holds (issue
@@ -2931,6 +2937,7 @@ impl Qwen35Model {
             config: config_clone,
             execution_plan,
             fa_visit,
+            looped: false,
             fallback: RefCell::new(fallback),
             mrope_state: MRopeState::new(),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
