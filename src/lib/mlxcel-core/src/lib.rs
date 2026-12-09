@@ -5043,6 +5043,9 @@ fn batch_fold_disabled() -> bool {
 #[cfg(test)]
 #[path = "causal_attention_batch_fold_tests.rs"]
 mod causal_attention_batch_fold_tests;
+#[cfg(test)]
+#[path = "strided_copy_tests.rs"]
+mod strided_copy_tests;
 
 /// Causal SDPA wrapper with transparent M5 Neural Accelerator routing.
 ///

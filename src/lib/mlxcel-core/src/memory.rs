@@ -538,6 +538,10 @@ mod tests {
             eprintln!("skipping: the unified buffer counters are CUDA only");
             return;
         };
+        // Empty the buffer cache first: a device buffer of the same size left
+        // there by an earlier test would serve `z` ahead of the moved one, and
+        // the check below would then pass or fail on the suite's order.
+        clear_cache();
         let data: Vec<f32> = (0..16 * 1024).map(|i| i as f32).collect();
         let x = from_slice_f32(&data, &[data.len() as i32]);
         let y = ffi::add(&x, &x);
