@@ -93,7 +93,19 @@ fn norm(seed: u64, dim: i32, dt: i32, eps: f32) -> RMSNorm {
 fn gemma_norm_add_norm_matches_the_unfused_ops() {
     let Some(_lock) = cuda_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
-        for &(rows, dim) in &[(1, 5376), (3, 5376), (1, 2560), (2, 1024), (1, 8192)] {
+        for &(rows, dim) in &[
+            (1, 5376),
+            (3, 5376),
+            (1, 2560),
+            (2, 1024),
+            (1, 8192),
+            (64, 5376),
+            (525, 5376),
+            (2100, 5376),
+            (300, 2560),
+            (200, 1024),
+            (100, 8192),
+        ] {
             let h = random(11, &[1, rows, dim], dt, 0.0, 3.0);
             let x = random(12, &[1, rows, dim], dt, 0.0, 1.0);
             let n1 = norm(13, dim, dt, 1e-6);
@@ -113,7 +125,16 @@ fn gemma_norm_add_norm_matches_the_unfused_ops() {
 fn gemma_norm_add_scale_matches_the_unfused_ops() {
     let Some(_lock) = cuda_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
-        for &(rows, dim) in &[(1, 5376), (20, 5376), (512, 5376), (1, 2560), (1, 8192)] {
+        for &(rows, dim) in &[
+            (1, 5376),
+            (20, 5376),
+            (512, 5376),
+            (2100, 5376),
+            (1, 2560),
+            (300, 2560),
+            (1, 8192),
+            (100, 8192),
+        ] {
             let h = random(21, &[1, rows, dim], dt, 0.0, 3.0);
             let x = random(22, &[1, rows, dim], dt, 0.0, 1.0);
             let n = norm(23, dim, dt, 1e-6);
@@ -129,7 +150,16 @@ fn gemma_norm_add_scale_matches_the_unfused_ops() {
 fn gemma_norm_add_scale_norm_matches_the_unfused_ops() {
     let Some(_lock) = cuda_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
-        for &(rows, dim) in &[(1, 5376), (20, 5376), (512, 5376), (1, 2560), (1, 8192)] {
+        for &(rows, dim) in &[
+            (1, 5376),
+            (20, 5376),
+            (512, 5376),
+            (2100, 5376),
+            (1, 2560),
+            (300, 2560),
+            (1, 8192),
+            (100, 8192),
+        ] {
             let h = random(31, &[1, rows, dim], dt, 0.0, 3.0);
             let x = random(32, &[1, rows, dim], dt, 0.0, 1.0);
             let n = norm(33, dim, dt, 1e-6);

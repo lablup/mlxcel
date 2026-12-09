@@ -619,3 +619,7 @@ s74-01,2026-12-09,74-sglang-caps,serving,cohort on rows 4 tokens 4096 2 runs,tes
 s74-02,2026-12-09,74-sglang-caps,serving,cohort on rows 64 tokens 16384 2 runs,test-fast,on,512x2 c=8,throughput,26.38,req/s,"28.36, 24.40; TTFT 230.6, 268.5; cohorts of 7 rows"
 s74-03,2026-12-09,74-sglang-caps,serving,cohort on rows 4 tokens 4096 2 runs,test-fast,on,512x128 c=8,throughput,797.4,tok/s,"789.7, 805.1; TPOT 8.63, 8.49"
 s74-04,2026-12-09,74-sglang-caps,serving,cohort on rows 64 tokens 16384 2 runs,test-fast,on,512x128 c=8,throughput,774.0,tok/s,"747.6, 800.3; TPOT 8.41, 8.09"
+s75-01,2026-12-09,75-norm-lane,serving,lane layout off 2 runs,test-fast,on,512x128 c=8,throughput,801.4,tok/s,"797.0, 805.8; add_scale_norm 525 rows median 19.8 us"
+s75-02,2026-12-09,75-norm-lane,serving,lane layout on 2 runs,test-fast,on,512x128 c=8,throughput,792.5,tok/s,"795.1, 789.8; add_scale_norm 525 rows median 23.6 us; parked"
+s75-03,2026-12-09,75-norm-lane,serving,lane layout off 2 runs,test-fast,on,512x2 c=8,throughput,28.23,req/s,"28.55, 27.91"
+s75-04,2026-12-09,75-norm-lane,serving,lane layout on 2 runs,test-fast,on,512x2 c=8,throughput,28.02,req/s,"28.71, 27.33"

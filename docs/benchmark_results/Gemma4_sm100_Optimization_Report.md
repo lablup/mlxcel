@@ -1419,6 +1419,10 @@ Per-prompt prefill kernel time in the 512x128 c=8 profile, by category over 38 s
 
 SGLang puts no row cap on a prefill batch (`prefill_max_requests` defaults to unset) and bounds it by tokens only: `max_prefill_tokens` 16384, and on a GPU with more than 160 GB `chunked_prefill_size` 16384 (`memory_hook.py`; Gemma 4 has no override). mlxcel's defaults are `--max-batch-prefill 4` and a derived 4096-token budget. Matching SGLang (`--max-batch-prefill 64 --max-batch-prefill-tokens 16384`, cohort prefill on in both arms) is reached: the debug log of a 512x2 c=8 run shows cohorts of 7 rows padded to 526 and 527 tokens, after a first request that prefills alone. It is slower on both loads (two runs each, interleaved): 512x2 serves 28.36 and 24.40 req/s at a mean TTFT of 231 and 269 ms against 32.09 and 27.16 req/s at 158 and 189 ms; 512x128 gives 747.6 and 800.3 tok/s (TPOT 8.41, 8.09 ms; TTFT 293, 246 ms) against 789.7 and 805.1 (TPOT 8.63, 8.49; TTFT 194, 186). The lower TPOT does not make up for every row of a 7-row cohort waiting for the whole forward. SGLang's lower prefill cost per prompt therefore does not come from its larger prefill batches; at our kernel costs a 4-row cohort is the better setting. Defaults unchanged.
 
+## Step 75: prefill sandwich norms with one thread per lane (negative result)
+
+The fused sandwich norms take about 19 us at 525 rows in serving (medians: add_scale_norm 19.8 us, add_norm 18.7 us), about 1.1 TB/s for the four 5.6 MB rows they move. They run one 768-thread block per row, a thread per 16-byte vector, and stage the row in shared memory so 128 threads can sum it in MLX's lane order. A second layout for 64 rows and above gave each of 128 threads its six vectors in registers, summed in the same order, without the staging or its barrier. It is bit-identical (the parity tests, now extended to 64, 525 and 2100 rows and to 1024, 2560 and 8192 widths, pass; reversing the lane order fails them at every multi-row size), and the batched and 1024-token prefill logit traces stay byte-identical. It is slower: add_scale_norm 23.6 us and add_norm 23.0 us at 525 rows, c=8 throughput 795.1 and 789.8 tok/s against 797.0 and 805.8 (512x2: 28.71 and 27.33 against 28.55 and 27.91 req/s). Parked as `gemma-norm-lane-per-thread.patch`; the extended tests stay.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1503,4 +1507,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Cohort prefill on prefill-heavy load (Step 72) | opt-in: +10 to 15% req/s at 512x2, neutral at 512x128 |
 | Prefill head norm and RoPE kernel, fused QKV (Step 73) | negative: no serving change; warp-per-row parked |
 | SGLang prefill batch limits, 64 rows and 16384 tokens (Step 74) | negative: slower than 4 rows on 512x2 and 512x128 |
+| Prefill sandwich norms, one thread per lane (Step 75) | negative: slower at 525 rows; parked |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
