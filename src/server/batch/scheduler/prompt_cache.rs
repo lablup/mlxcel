@@ -1408,9 +1408,10 @@ impl BatchScheduler {
     /// `generated_tokens` must be the generated tokens the model state holds,
     /// which for the classic decode and prefill finishes is
     /// [`SequenceInfo::generated_in_state`] (#1754). The speculative burst
-    /// arms still pass their whole committed tail: whether a burst's final
-    /// committed token is in the state depends on the drafter's verify
-    /// rollback, which #1754 did not measure.
+    /// arms reach this through [`Self::donate_finished_burst_cache`], which
+    /// passes the committed tail cut at the state's own offset (#3794),
+    /// because whether a burst's final committed token was forwarded depends
+    /// on the verify rollback and the finish reason.
     pub(super) fn donate_finished_sequence_cache(
         &mut self,
         seq_id: SequenceId,
