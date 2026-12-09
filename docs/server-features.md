@@ -155,8 +155,10 @@ is asked only when it could cover more block-aligned tokens than the local
 hit, and only the chunks past the local boundary are read. Storage I/O runs on
 its own thread; the scheduler never waits on it. A request waits for its
 restore for at most `--external-prefix-restore-timeout-ms` while other
-requests keep decoding, then prefills from its local boundary. An exact prompt
-hit still recomputes the final token, as a local hit does.
+requests keep decoding, then prefills from its local boundary. A waiting
+request counts against the prefill queue limit, so it is never rejected as
+"queue full" when it returns to the queue. An exact prompt hit still
+recomputes the final token, as a local hit does.
 
 Scope: text-only requests on full-attention dense-KV families (Qwen, Llama) with
 the paged FP16 KV backend, which a batching server selects by default.

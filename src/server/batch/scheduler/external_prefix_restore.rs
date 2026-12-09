@@ -66,7 +66,11 @@ impl BatchScheduler {
             return Some(seq);
         };
         let fallback = |reason| runtime.metrics.record_fallback(reason);
-        if parked >= runtime.config.max_pending_reads || self.prefill_queue.is_full() {
+        // A parked request keeps a queue slot for its way back, so the queue
+        // must have one for it now.
+        if parked >= runtime.config.max_pending_reads
+            || self.prefill_queue.len() + parked >= self.prefill_queue.max_size()
+        {
             fallback(FallbackReason::ReadBackpressure);
             return Some(seq);
         }
@@ -250,7 +254,7 @@ impl BatchScheduler {
             .and_then(|state| state.parked.pop_front())
         {
             parked.cancel.store(true, Ordering::Relaxed);
-            self.enqueue_built_sequence(*parked.seq);
+            self.requeue_unparked_sequence(*parked.seq);
         }
         self.publish_external_prefix_gauges();
     }
@@ -271,7 +275,7 @@ impl BatchScheduler {
             local_tokens = parked.local_len,
             "external prefix restore abandoned; prefilling from the local boundary"
         );
-        self.enqueue_built_sequence(*parked.seq);
+        self.requeue_unparked_sequence(*parked.seq);
     }
 
     fn finish_external_restore(
@@ -383,7 +387,7 @@ impl BatchScheduler {
         // The staged bytes were copied into the pool (or abandoned); staging
         // is returned here, when the completion drops.
         drop(completion);
-        self.enqueue_built_sequence(seq);
+        self.requeue_unparked_sequence(seq);
     }
 
     /// Release `seq`'s cache slot and give it a fresh one with nothing

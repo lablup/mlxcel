@@ -327,16 +327,33 @@ impl BatchScheduler {
         }
     }
 
-    /// Push a built sequence onto the prefill queue, answering it with the
-    /// queue-full error when the queue cannot take it.
+    /// Push a newly admitted sequence onto the prefill queue, answering it
+    /// with the queue-full error when the queue cannot take it. A request
+    /// parked on an external prefix restore holds a queue slot, so it is
+    /// counted against the capacity here; with the tier off nothing is
+    /// parked and this is the plain enqueue.
     pub(super) fn enqueue_built_sequence(&mut self, seq: SequenceInfo) {
-        if let Err(rejected) = self.prefill_queue.enqueue(seq) {
+        let parked = self.external_prefix_parked();
+        let result =
+            if parked > 0 && self.prefill_queue.len() + parked >= self.prefill_queue.max_size() {
+                Err(Box::new(seq))
+            } else {
+                self.prefill_queue.enqueue(seq)
+            };
+        if let Err(rejected) = result {
             self.prompt_cache_seq_ctx.remove(&rejected.seq_id);
             self.release_sequence_caches(rejected.seq_id);
             let _ = rejected.response_tx.send(GenerateEvent::Error(
                 "Server busy: prefill queue full".to_string(),
             ));
         }
+    }
+
+    /// Return a request that was parked on a restore to the prefill queue.
+    /// It was admitted when it parked and kept its slot, so it is never
+    /// answered "queue full" here (issue #3699).
+    pub(super) fn requeue_unparked_sequence(&mut self, seq: SequenceInfo) {
+        self.prefill_queue.enqueue_readmitted(seq);
     }
 
     /// While a restore is parked and nothing else is runnable, wait briefly

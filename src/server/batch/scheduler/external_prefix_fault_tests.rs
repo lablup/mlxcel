@@ -306,3 +306,40 @@ fn a_restore_the_pool_cannot_hold_is_not_started() {
     assert_eq!(loaded(&metrics.lookups_total), 0);
     assert_eq!(b.external_prefix_reserved_blocks(), 0);
 }
+
+#[test]
+fn a_parked_request_keeps_its_queue_slot_and_is_never_rejected_on_return() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, reader_prompt) = publish_two_chunks(dir.path());
+    let (mut b, gate) = gated_process(dir.path(), tier_config(dir.path()));
+    let metrics = runtime(&b).metrics.clone();
+    // One queue slot: the parked request holds it.
+    b.prefill_queue = crate::server::batch::PrefillQueue::with_capacity(1);
+
+    gate.hold();
+    let (rx, _) = submit(&mut b, &reader_prompt, 8);
+    assert_eq!(b.external_prefix_parked(), 1);
+    gate.wait_blocked();
+    // A new request finds the queue full: the parked one counts as queued.
+    let (late, _) = submit(&mut b, &tokens(20, 9), 2);
+    match late.try_recv() {
+        Ok(GenerateEvent::Error(err)) => assert!(err.contains("queue full"), "{err}"),
+        _ => panic!("expected a queue-full rejection"),
+    }
+    assert!(b.prefill_queue.is_empty());
+
+    // Giving the reservation up returns the request to the queue it was
+    // admitted to; it is served from its local boundary, never rejected.
+    assert!(PagedBlockReclaimer::cancel_pending_restore(&mut b));
+    assert_eq!(b.prefill_queue.len(), 1);
+    gate.release();
+    let result = finish(&mut b, &rx).expect("the parked request is served");
+    assert_eq!(result.cached_tokens, 0);
+    assert_eq!(metrics.fallbacks(FallbackReason::CapacityLost), 1);
+    assert!(runtime(&b).worker.drain(WAIT));
+    tick_until(&mut b, "the late completion is dropped", |b| {
+        runtime(b).worker.pending_reads() == 0 && idle(b)
+    });
+    assert_baseline(&mut b);
+}
