@@ -230,7 +230,7 @@ print(llm.chat(messages, max_tokens=128, temperature=0.3))
 
 ## 샘플링 파라미터
 
-`generate`와 `chat`은 OpenAI 샘플링 필드(`max_tokens`, `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `response_format`)를 그대로 받습니다. OpenAI 스키마에 없는 서버 전용 노브(`top_k`, `min_p`, `top_n_sigma`, `typical_p`, `repetition_penalty`, DRY 설정, `xtc_probability` / `xtc_threshold`, vLLM 호환 루프 감지 필드 `max_pattern_size` / `min_pattern_size` / `min_count`)도 **`extra_body=`로 감쌀 필요 없이** 이름 그대로 넘기면 클라이언트가 요청 본문으로 전달합니다. `top_k`가 모델 어휘 크기 이상이면 llama-server와 동일하게 모든 토큰을 유지합니다(`0`과 같은 비활성 처리).
+`generate`와 `chat`은 OpenAI 샘플링 필드(`max_tokens`, `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `response_format`)를 그대로 받습니다. 어떤 키워드를 OpenAI 최상위 필드로 보낼지는 설치된 `openai` SDK의 해당 엔드포인트 `create` 시그니처에서 읽으므로, SDK가 chat에서만 받는 필드(`response_format`, `top_logprobs`)는 `generate` / `stream`에서 `TypeError` 없이 요청 본문으로 전달됩니다. 이 completions 호출에서는 chat 형식의 `logprobs=True, top_logprobs=k` 조합을 `/v1/completions`가 받는 정수 `logprobs=k`로 바꿉니다. `model`, `prompt`, `messages`, `stream`은 클라이언트가 직접 정하므로 넘기면 `TypeError`가 납니다. OpenAI 스키마에 없는 서버 전용 노브(`top_k`, `min_p`, `top_n_sigma`, `typical_p`, `repetition_penalty`, DRY 설정, `xtc_probability` / `xtc_threshold`, vLLM 호환 루프 감지 필드 `max_pattern_size` / `min_pattern_size` / `min_count`)도 **`extra_body=`로 감쌀 필요 없이** 이름 그대로 넘기면 클라이언트가 요청 본문으로 전달합니다. `top_k`가 모델 어휘 크기 이상이면 llama-server와 동일하게 모든 토큰을 유지합니다(`0`과 같은 비활성 처리).
 
 ```python
 llm.generate("Once upon a time", max_tokens=200, top_p=0.9, top_k=40, min_p=0.05)

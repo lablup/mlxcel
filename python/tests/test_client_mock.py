@@ -224,6 +224,38 @@ def test_response_format_on_generate_uses_extra_body(llm: Any) -> None:
     assert body["response_format"] == schema
 
 
+def test_top_logprobs_on_generate_folds_into_integer_logprobs(llm: Any) -> None:
+    # Regression: completions.create has no top_logprobs parameter, so passing
+    # it raised TypeError in the SDK. /v1/completions takes the top-k count as
+    # the integer logprobs field instead.
+    assert llm.generate("hi", top_logprobs=5) == "generated text"
+    body = _LAST_BODY["/v1/completions"]
+    assert body["logprobs"] == 5
+    assert "top_logprobs" not in body
+
+
+def test_chat_style_logprobs_on_stream_is_sent_as_integer(llm: Any) -> None:
+    # A JSON boolean would fail the server's integer logprobs field.
+    assert "".join(llm.stream("hi", logprobs=True, top_logprobs=3)) == "gen text"
+    body = _LAST_BODY["/v1/completions"]
+    assert body["logprobs"] == 3
+    assert "top_logprobs" not in body
+
+
+def test_top_logprobs_on_chat_stays_top_level(llm: Any) -> None:
+    llm.chat([{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=5)
+    body = _LAST_BODY["/v1/chat/completions"]
+    assert body["logprobs"] is True
+    assert body["top_logprobs"] == 5
+
+
+def test_reserved_kwarg_is_rejected(llm: Any) -> None:
+    with pytest.raises(TypeError, match="stream"):
+        llm.generate("hi", stream=True)
+    with pytest.raises(TypeError, match="model"):
+        llm.chat([{"role": "user", "content": "hi"}], model="other")
+
+
 # -- native-route authorization (regression: missing Bearer on /tokenize) ----
 
 
@@ -354,6 +386,77 @@ def test_build_params_response_format_routing() -> None:
     cmpl_params = build_params({"response_format": schema}, chat=False)
     assert "response_format" not in cmpl_params
     assert cmpl_params["extra_body"]["response_format"] == schema
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"top_logprobs": 4}, 4),
+        ({"logprobs": True}, 0),
+        ({"logprobs": True, "top_logprobs": 2}, 2),
+        ({"logprobs": 3, "top_logprobs": 5}, 3),
+        ({"logprobs": 0}, 0),
+        ({"logprobs": False, "top_logprobs": 2}, None),
+    ],
+)
+def test_build_params_completions_logprobs_shape(kwargs: Dict[str, Any], expected: Any) -> None:
+    params = build_params(kwargs, chat=False)
+    assert params.get("logprobs") == expected
+    assert "top_logprobs" not in params
+    assert "extra_body" not in params
+
+
+def test_build_params_chat_keeps_logprobs_pair() -> None:
+    params = build_params({"logprobs": True, "top_logprobs": 5}, chat=True)
+    assert params == {"logprobs": True, "top_logprobs": 5}
+
+
+def test_build_params_does_not_mutate_input_kwargs() -> None:
+    raw: Dict[str, Any] = {"top_k": 5, "top_logprobs": 2, "extra_body": {"min_p": 0.05}}
+    snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in raw.items()}
+    build_params(raw, chat=False)
+    assert raw == snapshot
+
+
+def test_build_params_routes_by_sdk_signature() -> None:
+    # The split follows the installed SDK, so every top-level key is one the
+    # target create() accepts and the SDK cannot raise TypeError on it.
+    import inspect
+
+    from openai.resources.chat.completions import Completions as ChatCompletions
+    from openai.resources.completions import Completions
+
+    kwargs = {
+        "max_tokens": 8,
+        "logit_bias": {"1": 1},
+        "user": "u",
+        "response_format": {"type": "json_object"},
+        "top_k": 5,
+    }
+    for chat, create in ((False, Completions.create), (True, ChatCompletions.create)):
+        params = build_params(kwargs, chat=chat)
+        accepted = set(inspect.signature(create).parameters)
+        assert set(params) - {"extra_body"} <= accepted
+        assert set(params.get("extra_body", {})).isdisjoint(accepted)
+        assert params["extra_body"]["top_k"] == 5
+    assert "response_format" in build_params(kwargs, chat=True)
+    assert "response_format" in build_params(kwargs, chat=False)["extra_body"]
+
+
+def test_build_params_rejects_non_mapping_extra_body() -> None:
+    with pytest.raises(TypeError, match="extra_body"):
+        build_params({"extra_body": [1]})
+
+
+def test_async_generate_top_logprobs() -> None:
+    _LAST_BODY.clear()
+
+    async def go() -> str:
+        async with mlxcel.AsyncLLM(transport=httpx.MockTransport(_handler)) as client:
+            return await client.generate("hi", top_logprobs=2)
+
+    assert _run(go()) == "generated text"
+    assert _LAST_BODY["/v1/completions"]["logprobs"] == 2
 
 
 # -- async ------------------------------------------------------------------
