@@ -62,29 +62,65 @@ impl BatchScheduler {
         }
     }
 
-    /// After an idle scheduler wakes on a request, keep receiving for as long
-    /// as further requests arrive within [`admission_coalesce_gap`] of each
-    /// other, up to four gaps in all, so that requests sent together are
+    /// After an idle scheduler wakes on a request, keep receiving the rest of
+    /// the burst it probably belongs to, so that requests sent together are
     /// admitted together. Returns `true` when a shutdown arrived.
     ///
     /// A blocking `recv` returns on the first request of a burst, and the
-    /// next tick prefilled it alone while the rest of the burst was still in
-    /// flight. A closed-loop client whose requests all finish on one decode
-    /// step resubmits them together, so one solo prefill split every later
-    /// wave: on Gemma 4 31B NVFP4 (B200), eight 512-token requests at c=8 ran
-    /// as 1 + 7 and kept the prefills interleaved with decode (Gemma 4
-    /// sm_100 report, Step 80). A busy scheduler needs no window, since its
-    /// next drain comes a whole step after the first arrival.
+    /// next tick prefilled it alone while the rest was still in flight. A
+    /// closed-loop client whose requests all finish on one decode step
+    /// resubmits them together, so one solo prefill kept every later wave
+    /// split, with prefills interleaved into decode: on Gemma 4 31B NVFP4
+    /// (B200), eight 512-token requests at c=8 (Gemma 4 sm_100 report,
+    /// Step 80).
+    ///
+    /// The window runs while each request arrives within
+    /// [`admission_coalesce_gap`] of the one before. When rows left the batch
+    /// within [`BURST_COLD_AFTER`] of the wake, it also stops once it holds as
+    /// many requests as rows that left within [`BURST_FINISH_SPAN`] of the
+    /// last one, so a lone client, whose last batch was one row, never
+    /// waits. A cold wake (nothing left recently: the first burst of a run,
+    /// or after a pause) runs on the gap alone; it is the one that matters,
+    /// since a first wave split there stays split. A busy scheduler needs no
+    /// window, since its next drain comes a whole step after the first
+    /// arrival.
     ///
     /// Used by: the `Idle` arm of [`Self::run`].
     pub(super) fn coalesce_after_idle_wake(&mut self) -> bool {
         let Some(gap) = admission_coalesce_gap() else {
             return false;
         };
+        let expected = expected_burst_at(&self.recent_finishes, std::time::Instant::now());
+        self.recent_finishes.clear();
+        if expected == Some(1) {
+            return false;
+        }
         let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
-        let shutdown = receive_burst(&rx, gap, |req| self.handle_incoming(req));
+        // A cold wake has no count to wait for and runs on the gap alone.
+        let mut more = expected.map_or(usize::MAX, |n| n - 1);
+        let mut shutdown = false;
+        let ended = receive_burst(&rx, gap, |req| {
+            shutdown = self.handle_incoming(req);
+            more -= 1;
+            shutdown || more == 0
+        });
         self.request_rx = rx;
-        shutdown
+        // `ended` without a shutdown or a full burst is a closed channel.
+        shutdown || (ended && more > 0)
+    }
+
+    /// Record `rows` sequences that left the batch this tick.
+    pub(super) fn note_finished_rows(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        for _ in 0..rows {
+            if self.recent_finishes.len() == MAX_RECENT_FINISHES {
+                self.recent_finishes.pop_front();
+            }
+            self.recent_finishes.push_back(now);
+        }
     }
 
     pub(super) fn handle_incoming(&mut self, req: ModelRequest) -> bool {
@@ -953,9 +989,48 @@ impl BatchScheduler {
     }
 }
 
+/// How close to the last departure a row must leave to count toward the
+/// burst [`BatchScheduler::coalesce_after_idle_wake`] expects: a wave of
+/// equal-length requests finishes on one decode step, or on a few adjacent
+/// ones when admission split it.
+pub(super) const BURST_FINISH_SPAN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long after the last departure a wake still expects that burst; later
+/// wakes are cold.
+pub(super) const BURST_COLD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The burst a wake at `now` expects: [`expected_burst`] while the last
+/// departure is within [`BURST_COLD_AFTER`], else `None` (cold).
+pub(super) fn expected_burst_at(
+    finishes: &std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<usize> {
+    let last = *finishes.back()?;
+    (now.saturating_duration_since(last) <= BURST_COLD_AFTER).then(|| expected_burst(finishes))
+}
+
+/// Departures kept for [`expected_burst`]; a burst larger than this is
+/// awaited as this many.
+pub(super) const MAX_RECENT_FINISHES: usize = 256;
+
+/// The rows in `finishes` (oldest first) that left within
+/// [`BURST_FINISH_SPAN`] of the last one.
+pub(super) fn expected_burst(finishes: &std::collections::VecDeque<std::time::Instant>) -> usize {
+    let Some(&last) = finishes.back() else {
+        return 0;
+    };
+    finishes
+        .iter()
+        .rev()
+        .take_while(|&&t| last.duration_since(t) <= BURST_FINISH_SPAN)
+        .count()
+}
+
 /// The longest silence [`BatchScheduler::coalesce_after_idle_wake`] waits for
 /// the next request of a burst; `None` turns the window off.
-/// `MLXCEL_ADMISSION_COALESCE_US` sets it in microseconds (`0` is off).
+/// `MLXCEL_ADMISSION_COALESCE_US` sets it in microseconds (`0` is off); the
+/// default, 5 ms, kept the c=8 waves whole in every run where 2 ms lost
+/// half of them (Step 80).
 pub(super) fn admission_coalesce_gap() -> Option<std::time::Duration> {
     static GAP: std::sync::LazyLock<Option<std::time::Duration>> = std::sync::LazyLock::new(|| {
         parse_admission_coalesce_us(
@@ -970,7 +1045,7 @@ pub(super) fn admission_coalesce_gap() -> Option<std::time::Duration> {
 /// [`admission_coalesce_gap`]'s rule: unset takes the default, `0` turns the
 /// window off, and anything unparsable keeps the default.
 pub(super) fn parse_admission_coalesce_us(value: Option<&str>) -> Option<std::time::Duration> {
-    const DEFAULT_US: u64 = 0;
+    const DEFAULT_US: u64 = 5_000;
     let us = value
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_US);

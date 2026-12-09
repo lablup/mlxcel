@@ -430,7 +430,9 @@ impl BatchScheduler {
             }
 
             // 4. Clean up completed sequences
+            let rows_before = self.active_batch.len();
             self.finalize_completed();
+            self.note_finished_rows(rows_before.saturating_sub(self.active_batch.len()));
         }
         self.batch_observability.scheduler_idle();
     }

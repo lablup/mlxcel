@@ -29,6 +29,10 @@ fn the_window_setting_parses_microseconds_and_zero_turns_it_off() {
         Some(Duration::from_micros(500))
     );
     assert_eq!(parse_admission_coalesce_us(Some("0")), None);
+    assert_eq!(
+        parse_admission_coalesce_us(None),
+        Some(Duration::from_millis(5))
+    );
 }
 
 #[test]
@@ -112,4 +116,59 @@ fn a_stop_from_the_handler_or_a_closed_channel_ends_the_window() {
     let (tx2, rx2) = mpsc::channel::<i32>();
     drop(tx2);
     assert!(receive_burst(&rx2, Duration::from_millis(20), |_| false));
+}
+
+#[test]
+fn the_expected_burst_counts_departures_close_to_the_last_one() {
+    use super::{BURST_FINISH_SPAN, expected_burst};
+    use std::collections::VecDeque;
+    let t0 = Instant::now();
+    assert_eq!(expected_burst(&VecDeque::new()), 0);
+    // A lone row: nothing to wait for.
+    assert_eq!(expected_burst(&VecDeque::from([t0])), 1);
+    // Eight rows on one step, after an older departure.
+    let old = t0;
+    let wave = t0 + BURST_FINISH_SPAN * 3;
+    let mut finishes = VecDeque::from([old]);
+    finishes.extend(std::iter::repeat_n(wave, 8));
+    assert_eq!(expected_burst(&finishes), 8);
+    // Seven on one step and one a step later stay one wave.
+    let mut split = VecDeque::from_iter(std::iter::repeat_n(wave, 7));
+    split.push_back(wave + Duration::from_millis(9));
+    assert_eq!(expected_burst(&split), 8);
+}
+
+#[test]
+fn a_burst_cut_at_the_expected_count_leaves_later_messages_queued() {
+    let (tx, rx) = mpsc::channel();
+    for i in 0..5 {
+        tx.send(i).unwrap();
+    }
+    let mut more = 3;
+    let mut got = Vec::new();
+    let ended = receive_burst(&rx, Duration::from_millis(20), |m| {
+        got.push(m);
+        more -= 1;
+        more == 0
+    });
+    assert!(ended);
+    assert_eq!(got, vec![0, 1, 2]);
+    assert_eq!(rx.try_recv(), Ok(3));
+}
+
+#[test]
+fn a_wake_long_after_the_last_departure_is_cold() {
+    use super::{BURST_COLD_AFTER, expected_burst_at};
+    use std::collections::VecDeque;
+    let t0 = Instant::now();
+    let finishes = VecDeque::from([t0, t0, t0]);
+    assert_eq!(expected_burst_at(&VecDeque::new(), t0), None);
+    assert_eq!(
+        expected_burst_at(&finishes, t0 + Duration::from_millis(20)),
+        Some(3)
+    );
+    assert_eq!(
+        expected_burst_at(&finishes, t0 + BURST_COLD_AFTER * 2),
+        None
+    );
 }

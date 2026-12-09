@@ -1471,6 +1471,22 @@ Large cohorts now win decode (TPOT about 0.4 ms lower, because fewer prefill pas
 
 The static NVFP4 activation quantization of the W4A4 MLP (`mlxcel_nvfp4_quant_static`, GeGLU form) takes 52 to 54 us at 1001 rows (21504 wide, 86 MB read), about 1.7 TB/s, against 2.5 TB/s for MLX's `rms_norm` at a similar size. Two attempts left it unchanged: an exp-based tanh (so it is not bound by the tanh), and four groups per thread with every load issued first, which was bit-identical (all three logit traces) at a quarter of the grid (so it is not bound by loads in flight either). ncu could not profile it (the process exits under replay), so the limit is still unexplained; candidates are the one-byte scattered block-scale stores. Neither change is kept.
 
+## Step 80: admit a burst together after an idle wake (shared scheduler)
+
+SGLang's c=8 512x128 row has a p99 TTFT (176 ms) within 5% of its mean (168 ms) and a TPOT of 7.60 ms. All eight requests of a wave are prefilled together, and decode then runs 128 steps uninterrupted. mlxcel's TPOT of 8.7 ms includes prefills cut into decode, because its waves come apart. Once the scheduler is idle, it blocks in `recv`, which returns on the first request of a burst, and the next tick prefilled that request alone while the other seven were still arriving. A closed-loop client whose requests all finish on one decode step resubmits them together, so one solo prefill split every later wave too. That is also why Step 79's large cohorts were bimodal on 512x2.
+
+The shared scheduler (`src/server/batch/scheduler/admission.rs`, every model) now keeps receiving after an idle wake, while requests arrive within `MLXCEL_ADMISSION_COALESCE_US` (default 5000) of each other, for at most four gaps. When rows left the batch within the last second, the window also stops once it holds as many requests as rows that left within 50 ms of the last one. So a lone client, whose last batch was one row, never waits. A cold wake (the first burst of a run, or after a pause) runs on the gap alone. That wake is the one that matters: a version that waited only on the count never opened a window for the first wave, split it, and served 751.4 and 808.4 tok/s. A busy scheduler is unchanged, because its next drain comes a whole step after the first arrival.
+
+Measurements (two or three interleaved runs each):
+
+- 4-row prefill batches (default) with a 2 ms window: 816.2 and 811.5 tok/s against 815.3 and 814.3. Eight requests still split into two batches of four, so the window alone changes nothing.
+- 2 ms window with large cohorts (64 rows, 16384 tokens, `MLXCEL_GEMMA4_COHORT_PREFILL=1`), 512x128: 847.3, 851.9, 800.7 and 843.0 tok/s (TPOT 7.91 to 7.98 ms). On 512x2 it lost the wave in two of four runs (24.50 and 30.03 req/s against 37.81 and 38.20).
+- With large cohorts, the gap sweep on 512x2 gave 37.47 and 36.35 req/s at 5 ms, and 36.48 and 36.50 at 10 ms; 512x128 gave 841.9 and 842.4 at 5 ms, and 843.0 and 841.4 at 10 ms.
+- Final rule (5 ms default, count after a recent wave, gap alone when cold) with large cohorts: 512x128 844.5, 844.5 and 844.7 tok/s (TPOT 7.92 to 7.94 ms, TTFT 199.5 ms, p99 211 to 215 ms); 512x2 36.00, 30.52 and 37.56 req/s.
+- c=1 512x128 against the merged binary without the window: TTFT 44.7, 45.4 and 45.4 ms against 45.3, 44.8 and 47.3; throughput 134.9, 134.6 and 134.9 against 135.6, 135.3 and 135.0 tok/s.
+
+With large cohorts, mlxcel is now at 844.5 tok/s against SGLang's 900 to 903, from about 811 before. TPOT is 7.93 against 7.60 ms, and TTFT 199.5 against 168 to 171 ms; the remaining gap is the eight-row prefill itself. Large cohorts stay opt-in for now. On 512x2, one run in three still loses the wave, and the decision belongs with a c=1 and mixed-length check.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1562,4 +1578,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Bucket-padded k and v with a zero-tail producer contract | open |
 | Large prefill cohorts after Steps 77/78 (Step 79) | mixed: TPOT 0.4 ms lower, TTFT higher; 512x2 bimodal (37 or 29 req/s); default kept |
 | Static NVFP4 activation quantization at prefill (Step 79) | open: 1.7 TB/s; exp tanh and four groups per thread both unchanged |
+| Idle-wake admission window (Step 80) | done, default 5 ms: with large cohorts 512x128 844.5 tok/s, TPOT 7.93 ms; c=1 unchanged |
+| Large prefill cohorts by default | open: needs c=1 and mixed-length checks; 512x2 loses the wave in one run of three |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

@@ -136,6 +136,7 @@ impl BatchScheduler {
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,
             decode_ticks_since_prefill_grant: 0,
             shutdown_requested: false,
+            recent_finishes: std::collections::VecDeque::new(),
             consecutive_decode_eval_failures: 0,
             max_batch_prefill: max_batch_prefill.max(1),
             // #715: resolve the batched-prefill token budget from the env
