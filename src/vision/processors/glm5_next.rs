@@ -96,6 +96,27 @@ fn align(value: usize, factor: usize) -> usize {
     value.div_ceil(factor) * factor
 }
 
+/// `np.linspace(start, end, count, dtype=int)`: evenly spaced, truncated
+/// toward zero, the last entry exactly `end`.
+fn linspace_indices(start: usize, end: usize, count: usize) -> Vec<usize> {
+    match count {
+        0 => Vec::new(),
+        1 => vec![start],
+        _ => {
+            let step = (end as f64 - start as f64) / (count - 1) as f64;
+            (0..count)
+                .map(|i| {
+                    if i == count - 1 {
+                        end
+                    } else {
+                        (i as f64 * step + start as f64) as usize
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
 /// Python `round` (banker's rounding) of a non-negative ratio.
 fn round_half_even(x: f64) -> usize {
     let r = x.round();
@@ -416,6 +437,79 @@ impl Glm5NextProcessor {
     /// Merged tokens of one grid (per temporal group for a video).
     pub fn tokens_per_group(&self, grid: (i32, i32, i32)) -> usize {
         (grid.1 as usize * grid.2 as usize) / (self.merge_size * self.merge_size)
+    }
+
+    /// Source frame indices of one clip, as the reference video processor's
+    /// `sample_frames` picks them (it samples in the loader, so the frames and
+    /// the timestamps the prompt prints both come from these indices).
+    ///
+    /// `count = int(duration * target_fps)` capped at `max_video_frames`,
+    /// with `duration = total / source_fps`. Walking the source timeline, a
+    /// frame is taken at the first timestamp at or past each
+    /// `1 / target_fps` step until the step reaches `int(duration)`; a short
+    /// walk is respread with `linspace(first, last, count)` and an overlong
+    /// one replaced by `linspace(0, total - 1, count)`. Duplicates are
+    /// dropped. The reference then repeats the last index to an even count;
+    /// that is left to [`Self::preprocess_videos`], which pads with the last
+    /// frame and so yields the same pixels and group timestamps.
+    ///
+    /// `min_frames` floors `count`. The reference has no floor and fails on a
+    /// clip shorter than half a second at 2 fps (`count == 0`); the floor
+    /// (at least `temporal_patch_size`) keeps such a clip usable instead.
+    pub fn sample_video_frame_indices(
+        &self,
+        total_frames: usize,
+        source_fps: f64,
+        target_fps: f64,
+        min_frames: usize,
+    ) -> Result<Vec<usize>, String> {
+        if total_frames == 0 {
+            return Err("glm5_next video sampling: the clip has no frames".to_string());
+        }
+        if !(source_fps.is_finite() && source_fps > 0.0) {
+            return Err(format!(
+                "glm5_next video sampling: source fps must be positive and finite, got \
+                 {source_fps}"
+            ));
+        }
+        if !(target_fps.is_finite() && target_fps > 0.0) {
+            return Err(format!(
+                "glm5_next video sampling: target fps must be positive and finite, got \
+                 {target_fps}"
+            ));
+        }
+        let duration = total_frames as f64 / source_fps;
+        let count = ((duration * target_fps) as usize)
+            .min(self.max_video_frames)
+            .max(min_frames.max(self.temporal_patch_size))
+            .max(1);
+        let mut indices = if total_frames < count {
+            linspace_indices(0, total_frames - 1, count)
+        } else {
+            let mut picked = Vec::new();
+            let mut current = 0.0f64;
+            let interval = 1.0 / target_fps;
+            let stop = duration.trunc();
+            for index in 0..total_frames {
+                if index as f64 / source_fps >= current {
+                    current += interval;
+                    picked.push(index);
+                    if current >= stop {
+                        break;
+                    }
+                }
+            }
+            picked
+        };
+        if indices.len() < count {
+            let start = indices.first().copied().unwrap_or(0);
+            let end = indices.last().copied().unwrap_or(total_frames - 1);
+            indices = linspace_indices(start, end, count);
+        } else if indices.len() > count {
+            indices = linspace_indices(0, total_frames - 1, count);
+        }
+        indices.dedup();
+        Ok(indices)
     }
 
     /// The frame sampling the reference video processor applies.

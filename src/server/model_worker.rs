@@ -4088,19 +4088,9 @@ pub(crate) fn prepare_inkling_video_embeddings(
     Ok(Some(embeddings))
 }
 
-/// Resolve `videos` into Kimi-VL / Kimi-VL 2.5 (`kimi_k25`) MoonViT video
-/// embeddings (issue #551).
-///
-/// Mirrors [`prepare_request_video_embeddings`]'s decode/ffmpeg handling: probes
-/// for ffmpeg, decodes each video through its fd-backed [`VideoSource`] (no
-/// canonicalize -> ffmpeg-open TOCTOU window), decodes any companion images,
-/// then routes both through the shared
-/// [`crate::vlm_runtime::compute_kimi_vl_media_embeddings`] helper. That helper
-/// patchifies per frame, builds the mixed `(t, h, w)` / `(h, w)` media-grid
-/// list, expands `<|media_pad|>` placeholders in media order, and runs the
-/// MoonViT tower with the temporal position embedding + temporal pooling.
-/// Decode `videos` at the GLM-5 Next processor's sampling policy and build
-/// the merged image + video embeddings (issue #2403).
+/// Decode `videos` with the GLM-5 Next reference frame picker
+/// ([`crate::vision::processors::glm5_next::Glm5NextProcessor::sample_video_frame_indices`])
+/// and build the merged image + video embeddings (issue #2403).
 fn prepare_glm5_next_video_embeddings(
     glm: &crate::vision::Glm5NextVLModel,
     tokenizer: &MlxcelTokenizer,
@@ -4123,13 +4113,33 @@ fn prepare_glm5_next_video_embeddings(
     let mut clips = Vec::with_capacity(videos.len());
     for resolved in videos {
         let fps = resolved.fps.unwrap_or(glm.processor.video_fps);
-        let sampled = video::load_video_source_sampled_with_policy(
-            &resolved.source,
-            Some(fps),
-            video_knobs.num_frames,
-            policy,
-            &limits,
-        )
+        // The reference samples in the loader with its own per-interval
+        // picker; `--video-num-frames` keeps the shared exact-count sampler.
+        let sampled = match video_knobs.num_frames {
+            Some(count) => video::load_video_source_sampled_with_policy(
+                &resolved.source,
+                Some(fps),
+                Some(count),
+                policy,
+                &limits,
+            ),
+            None => {
+                let canonical = resolved.source.canonical_path().to_path_buf();
+                video::load_video_source_frames_at_with_fps(
+                    &resolved.source,
+                    &limits,
+                    None,
+                    |total, source_fps| {
+                        glm.processor
+                            .sample_video_frame_indices(total, source_fps, fps, policy.min_frames)
+                            .map_err(|message| video::VideoError::Extract {
+                                path: canonical.clone(),
+                                message,
+                            })
+                    },
+                )
+            }
+        }
         .map_err(|err| {
             anyhow!(
                 "Failed to load GLM-5 Next video {:?}: {}",
@@ -4177,6 +4187,17 @@ fn prepare_glm5_next_video_embeddings(
     Ok(Some(embeddings))
 }
 
+/// Resolve `videos` into Kimi-VL / Kimi-VL 2.5 (`kimi_k25`) MoonViT video
+/// embeddings (issue #551).
+///
+/// Mirrors [`prepare_request_video_embeddings`]'s decode/ffmpeg handling: probes
+/// for ffmpeg, decodes each video through its fd-backed [`VideoSource`] (no
+/// canonicalize -> ffmpeg-open TOCTOU window), decodes any companion images,
+/// then routes both through the shared
+/// [`crate::vlm_runtime::compute_kimi_vl_media_embeddings`] helper. That helper
+/// patchifies per frame, builds the mixed `(t, h, w)` / `(h, w)` media-grid
+/// list, expands `<|media_pad|>` placeholders in media order, and runs the
+/// MoonViT tower with the temporal position embedding + temporal pooling.
 fn prepare_kimi_vl_video_embeddings(
     kimi: &crate::vision::KimiVLModel,
     prompt_tokens: &mut Vec<i32>,

@@ -129,3 +129,57 @@ fn patch_rows_follow_the_reference_flatten_order() {
     assert_eq!(out.grid_thw, vec![(1, 8, 8)]);
     assert_eq!(flat[4 * row], 28.0);
 }
+
+/// The reference `Glm5NextVideoProcessor.sample_frames` outputs (mlx-vlm
+/// 466069f5, `fps = 2`), minus its trailing duplicate on an odd count, which
+/// `preprocess_videos` reproduces by padding with the last frame.
+#[test]
+fn video_sampling_matches_the_reference_picker() {
+    let p = Glm5NextProcessor::default();
+    let cases: [(usize, f64, f64, &[usize]); 7] = [
+        // 4 s at 25 fps: one frame per half second, groups at 0/1/2/3 s.
+        (100, 25.0, 2.0, &[0, 13, 25, 38, 50, 63, 75, 88]),
+        (120, 30.0, 2.0, &[0, 15, 30, 45, 60, 75, 90, 105]),
+        (30, 30.0, 2.0, &[0, 15]),
+        // A short walk is respread over its own span.
+        (75, 29.97, 2.0, &[0, 11, 22, 33, 45]),
+        // Fewer source frames than the count: linspace over the clip.
+        (5, 2.0, 2.0, &[0, 1, 2, 3]),
+        (
+            250,
+            25.0,
+            1.0,
+            &[0, 25, 50, 75, 100, 125, 150, 175, 200, 225],
+        ),
+        (10, 1.0, 2.0, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ];
+    for (total, source_fps, target_fps, want) in cases {
+        let got = p
+            .sample_video_frame_indices(total, source_fps, target_fps, 0)
+            .expect("sample");
+        assert_eq!(
+            got, want,
+            "total {total} at {source_fps} fps, target {target_fps}"
+        );
+    }
+}
+
+#[test]
+fn video_sampling_floors_short_clips_and_refuses_bad_rates() {
+    let p = Glm5NextProcessor::default();
+    // The reference picks nothing for 0.1 s at 2 fps; the floor keeps frame 0.
+    assert_eq!(
+        p.sample_video_frame_indices(3, 30.0, 2.0, 0).unwrap(),
+        vec![0]
+    );
+    // `--video-min-frames` raises the count.
+    assert_eq!(
+        p.sample_video_frame_indices(100, 25.0, 2.0, 10)
+            .unwrap()
+            .len(),
+        10
+    );
+    assert!(p.sample_video_frame_indices(0, 25.0, 2.0, 0).is_err());
+    assert!(p.sample_video_frame_indices(10, 0.0, 2.0, 0).is_err());
+    assert!(p.sample_video_frame_indices(10, 25.0, f64::NAN, 0).is_err());
+}

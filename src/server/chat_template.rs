@@ -2607,6 +2607,13 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
     "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}"
 );
 
+/// The release GLM-5 Next template, bundled for checkpoints whose own
+/// template cannot render media (issue #2403).
+pub(crate) const GLM5_NEXT_CHAT_TEMPLATE: &str = include_str!("glm5_next_chat_template.jinja");
+
+/// The marker a GLM-5 Next template must emit for an image part.
+const GLM5_NEXT_IMAGE_MARKER: &str = "<|begin_of_image|>";
+
 /// A chat template for a checkpoint that ships none of its own.
 ///
 /// Reached only when `tokenizer_config.json`, `chat_template.jinja` and
@@ -2628,13 +2635,6 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// the normalized path (mixed casing, tolerated JSON) silently fall back to
 /// the generic `User:`/`Assistant:` template, which for Florence-2 rejects
 /// every request at the task-marker parse.
-/// The release GLM-5 Next template, bundled for checkpoints whose own
-/// template cannot render media (issue #2403).
-pub(crate) const GLM5_NEXT_CHAT_TEMPLATE: &str = include_str!("glm5_next_chat_template.jinja");
-
-/// The marker a GLM-5 Next template must emit for an image part.
-const GLM5_NEXT_IMAGE_MARKER: &str = "<|begin_of_image|>";
-
 fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
     match family? {
         crate::models::ModelType::DeepSeekV41 | crate::models::ModelType::DeepSeekV41VLM => {

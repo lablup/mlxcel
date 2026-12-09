@@ -47,6 +47,10 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use super::get_weight_copy;
 
 /// Per-sublayer hyper connection (`attn_hc` / `ffn_hc`).
+///
+/// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_block.rs`,
+/// `deepseek_v41_dspark.rs`), Glm5Next (`glm5_next.rs`, which collapses the
+/// final streams with a mean instead of [`HyperHead`])
 pub(crate) struct HyperConnection {
     /// `[(2 + hc) * hc, hc * hidden]` float32.
     fn_weight: UniquePtr<MlxArray>,
@@ -197,6 +201,9 @@ impl HyperConnection {
 /// Fold a sublayer output back into the widened residual:
 /// `post[..., None] * x[:, :, None, :] + comb.T @ residual`, computed in f32
 /// and cast back to `x`'s dtype.
+///
+/// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_dspark.rs`), Glm5Next
+/// (`glm5_next.rs`)
 pub(crate) fn hc_expand(
     x: &MlxArray,
     residual: &MlxArray,
