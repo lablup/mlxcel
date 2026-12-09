@@ -34,12 +34,12 @@
 use super::*;
 use crate::distributed::disaggregated::handoff_impl::probe_block_geometry;
 use crate::distributed::external_prefix::adapter::PrefixAdapter;
+use crate::distributed::external_prefix::chunk_chain;
 use crate::distributed::external_prefix::codec::{ChunkSpec, Layout};
 use crate::distributed::external_prefix::config::ExternalPrefixConfig;
 use crate::distributed::external_prefix::fs_adapter::{FsAdapter, FsLimits};
 use crate::distributed::external_prefix::identity::{ModelIdentity, PoolGeometry, runtime_layout};
 use crate::distributed::external_prefix::metrics::ExternalPrefixMetrics;
-use crate::distributed::external_prefix::next_chunk;
 use crate::distributed::external_prefix::worker::{PrefixWorker, WorkerLimits};
 use crate::server::prompt_cache::{ApcHashAlgo, BlockHashChain, MultimodalDigest};
 use std::collections::VecDeque;
@@ -159,18 +159,7 @@ impl ExternalPrefixRuntime {
         let apc =
             BlockHashChain::compute_with_mm(tokens, self.block_tokens(), ApcHashAlgo::Sha256, &mm);
         let key = PromptCacheKey::new_full("", None, ctx.template_sig.as_str(), None, mm, tokens);
-        let mut chain: Vec<ChunkSpec> = Vec::with_capacity(chunks);
-        for _ in 0..chunks {
-            let spec = next_chunk(
-                self.identity.as_identity(),
-                self.layout,
-                chain.last(),
-                key,
-                &apc,
-            )?;
-            chain.push(spec);
-        }
-        Ok(chain)
+        chunk_chain(self.identity.as_identity(), self.layout, key, &apc, chunks)
     }
 }
 

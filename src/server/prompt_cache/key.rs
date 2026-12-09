@@ -389,9 +389,7 @@ impl<'a> PromptCacheKey<'a> {
 
         let prefix_len = self.effective_prefix_len();
         hasher.update(&(prefix_len as u64).to_le_bytes());
-        for tok in &self.tokens[..prefix_len] {
-            hasher.update(&tok.to_le_bytes());
-        }
+        hash_tokens(&mut hasher, &self.tokens[..prefix_len]);
 
         let mut out = [0u8; 32];
         hasher.finalize_xof().fill(&mut out);
@@ -416,6 +414,31 @@ impl PromptCacheKey<'_> {
 fn write_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+}
+
+/// Feed `tokens` to `hasher` as consecutive little-endian `i32`s.
+///
+/// One `update` over the whole slice: BLAKE3 hashes a long input several
+/// 1 KiB chunks at a time, while one 4-byte `update` per token pays the
+/// per-call overhead for every token. The external prefix tier digests every
+/// chunk-aligned prefix of a prompt (issue #3699), so this is on the
+/// scheduler thread. The byte stream, and so the digest, is unchanged.
+fn hash_tokens(hasher: &mut blake3::Hasher, tokens: &[i32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i32` has no padding or invalid bit patterns, `u8` has
+        // alignment 1, and the byte slice covers exactly the memory of
+        // `tokens`, borrowed for the same lifetime. On a little-endian
+        // target those bytes are each token's `to_le_bytes()` in order.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        hasher.update(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for tok in tokens {
+        hasher.update(&tok.to_le_bytes());
+    }
 }
 
 // ---------------------------------------------------------------------------
