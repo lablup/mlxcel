@@ -777,6 +777,10 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
         // over `KVCache`, no Metal-only kernel prerequisite: the whole
         // condition is the measured block-vs-chain probe.
         LoadedModel::Glm4MoeLite(m) => m.mtp_exactness_allows(block_size),
+        // Mellum (issue #3263) paired with its bundled `mtp.*` head. The
+        // verify replays decode steps, so the gate only checks that the
+        // rotating caches can be rolled back (FP16 sliding storage).
+        LoadedModel::Mellum(m) => m.mtp_exactness_allows(block_size),
         _ => false,
     }
 }
@@ -803,6 +807,7 @@ pub(crate) fn mtp_target_family_supported(model: &LoadedModel) -> bool {
             | LoadedModel::Inkling(_)
             | LoadedModel::InklingVLM(_)
             | LoadedModel::Glm4MoeLite(_)
+            | LoadedModel::Mellum(_)
     )
 }
 
@@ -1266,6 +1271,8 @@ fn run_mtp_burst(
         // GLM-4.7-Flash (#1326): the drafter borrows nothing; bind only
         // re-checks the hidden width and vocabulary against the target.
         LoadedModel::Glm4MoeLite(glm) => glm as &dyn LanguageModel,
+        // Mellum (#3263): the head borrows the target's embed_tokens and lm_head.
+        LoadedModel::Mellum(mellum) => mellum as &dyn LanguageModel,
         _ => {
             tracing::warn!(
                 "MTP speculative dispatch declined: target is {:?}, expected \
@@ -1629,6 +1636,34 @@ fn run_mtp_burst(
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset);
+            drive_mtp_generator(
+                adapter,
+                owned_drafter,
+                &prompt,
+                max_tokens,
+                &sampling,
+                &token_history,
+                block_size,
+                cancel,
+                &logprobs_config,
+                profile_probe_rounds,
+            )
+        }
+        // Mellum (#3263): the sequence's pool-owned layer state, as Qwen 3.5.
+        LoadedModel::Mellum(mellum) => {
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = crate::models::mellum_mtp_target::MellumMtpTargetAdapter::for_sequence(
+                mellum,
+                Some(layer_state),
+            )
+            .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
+            .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,

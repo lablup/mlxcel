@@ -370,6 +370,9 @@ pub fn drafter_kind_by_model_type() -> &'static HashMap<&'static str, DrafterKin
         // drafter (it reuses the `qwen4_exp` QSA layer, MoE block and
         // hyper-connection mixer), refused by name in [`load_drafter`].
         m.insert(QWEN4_EXP_MTP_MODEL_TYPE, DrafterKind::Mtp);
+        // A split Mellum MTP head (issue #3263), built in the binary crate
+        // because it reuses the `mellum` decoder layer.
+        m.insert(MELLUM_MTP_MODEL_TYPE, DrafterKind::Mtp);
         // The Muse Glimmer assistant (issue #1343) is a DFlash-family block
         // drafter with its own `model_type`. It would resolve to the DFlash
         // default anyway; the explicit entry is what lets an explicit
@@ -601,6 +604,18 @@ pub const GLM4_MOE_LITE_MTP_MODEL_TYPE: &str = "glm4_moe_lite_mtp";
 /// Public for the same reason as [`GLM4_MOE_LITE_MTP_MODEL_TYPE`]: the drafter
 /// is built by the binary crate's `mlxcel::models::drafter_loader`.
 pub const QWEN4_EXP_MTP_MODEL_TYPE: &str = "qwen4_exp_mtp";
+
+/// `model_type` of a split Mellum MTP head (upstream `MellumMTPSplitter`,
+/// issue #3263). The drafter reuses the `mellum` decoder layer, so the binary
+/// crate's `mlxcel::models::drafter_loader` builds it and core refuses it by
+/// name.
+pub const MELLUM_MTP_MODEL_TYPE: &str = "mellum_mtp";
+
+/// `model_type` of a Mellum target checkpoint. Passed as its own drafter, a
+/// checkpoint that bundles the `mtp.*` head resolves to [`DrafterKind::Mtp`]
+/// through the generic bundled-MTP detection and is built by the binary crate
+/// (issue #3263).
+pub const MELLUM_MODEL_TYPE: &str = "mellum";
 
 /// `model_type` of a Qwen3.8-Flash-Next (`qwen4_exp`) target checkpoint.
 /// Passed as its own drafter, a checkpoint that keeps its `mtp.*` head
@@ -2072,6 +2087,14 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                         model_type: mt.to_string(),
                     })
                 }
+                // The Mellum MTP head, split or bundled in the target
+                // checkpoint (issue #3263): it runs the binary crate's
+                // `mellum` decoder layer.
+                Some(mt @ (MELLUM_MTP_MODEL_TYPE | MELLUM_MODEL_TYPE)) => {
+                    Err(DrafterError::BinaryCrateDrafter {
+                        model_type: mt.to_string(),
+                    })
+                }
                 _ => {
                     // A base checkpoint with a declared bundled head but no
                     // built-in runtime (`deepseek_v3`, `glm4_moe_lite`, …,
@@ -2266,7 +2289,9 @@ mod tests {
             map.get(DEEPSEEK_V41_DSPARK_MODEL_TYPE),
             Some(&DrafterKind::Dflash)
         );
-        assert_eq!(map.len(), 7);
+        // The split Mellum MTP head (issue #3263).
+        assert_eq!(map.get(MELLUM_MTP_MODEL_TYPE), Some(&DrafterKind::Mtp));
+        assert_eq!(map.len(), 8);
     }
 
     #[test]
@@ -2282,6 +2307,33 @@ mod tests {
             matches!(err, DrafterError::BinaryCrateDrafter { ref model_type } if model_type == "qwen4_exp_mtp"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn mellum_heads_resolve_to_mtp_and_are_refused_by_name_here() {
+        // Issue #3263: a split `mellum_mtp` head, and a `mellum` target that
+        // bundles its `mtp.*` head passed again as its own drafter, both
+        // resolve to MTP and are built by the binary crate.
+        let split = tempdir().unwrap();
+        write_drafter_config(&split, Some(MELLUM_MTP_MODEL_TYPE));
+        let bundled = tempdir().unwrap();
+        fs::write(
+            bundled.path().join("config.json"),
+            r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        write_one_tensor(&bundled.path().join("model.safetensors"), "mtp.fc.weight");
+        for (dir, model_type) in [
+            (&split, MELLUM_MTP_MODEL_TYPE),
+            (&bundled, MELLUM_MODEL_TYPE),
+        ] {
+            assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+            let err = load(dir.path(), None).expect_err("must refuse");
+            assert!(
+                matches!(err, DrafterError::BinaryCrateDrafter { model_type: ref mt } if mt == model_type),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     /// A one-tensor safetensors file whose header names `name`.

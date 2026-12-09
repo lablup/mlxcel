@@ -446,7 +446,7 @@ fn run_baseline(target_dir: &Path, prompt: &str, max_tokens: usize) -> Result<(f
 /// the target directory to identify the checkpoint.
 const MTP_SUPPORTED_FAMILIES: &str = "Gemma 4 (Gemma4, Gemma4VLM, Gemma4Unified), \
      Qwen 3.5 (Qwen35, Qwen35Moe, Qwen35VLM, Qwen35MoeVLM), Qwen3.8-Flash-Next (Qwen4ExpVLM) \
-     and GLM-4.7-Flash (Glm4MoeLite)";
+     GLM-4.7-Flash (Glm4MoeLite) and Mellum (Mellum)";
 
 /// Whether [`run_mtp`] can build an `MtpTarget` adapter for this variant.
 ///
@@ -469,6 +469,7 @@ fn mtp_target_supported(model: &LoadedModel) -> bool {
             | LoadedModel::Qwen35MoeVLM(_)
             | LoadedModel::Qwen4ExpVLM(_)
             | LoadedModel::Glm4MoeLite(_)
+            | LoadedModel::Mellum(_)
     )
 }
 
@@ -503,6 +504,7 @@ fn run_mtp(
         Gemma4MtpTargetAdapter, Gemma4UnifiedMtpTargetAdapter, Gemma4VLMtpTargetAdapter,
     };
     use mlxcel::models::glm4_moe_lite_mtp_target::Glm4MoeLiteMtpTargetAdapter;
+    use mlxcel::models::mellum_mtp_target::MellumMtpTargetAdapter;
     use mlxcel::models::qwen3_5_mtp_target::{Qwen35MtpTargetAdapter, Qwen35VLMtpTargetAdapter};
     use mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter;
     use mlxcel_core::drafter::DrafterKind;
@@ -665,6 +667,20 @@ fn run_mtp(
         // GLM-4.7-Flash (#1326) paired with the `glm4_moe_lite_mtp` drafter.
         LoadedModel::Glm4MoeLite(glm) => run_mtp_timed(
             |seq| Glm4MoeLiteMtpTargetAdapter::new(glm, Some(seq)),
+            drafter,
+            target_lm,
+            draft_dir,
+            &prompt_tokens,
+            max_tokens,
+            block_size,
+        ),
+        // Mellum (#3263) paired with its bundled `mtp.*` head; each run
+        // starts from a reset fallback slot (the state is scheduler-owned).
+        LoadedModel::Mellum(mellum) => run_mtp_timed(
+            |_seq| {
+                mlxcel_core::generate::LanguageModel::reset_runtime_state(mellum);
+                MellumMtpTargetAdapter::fallback(mellum)
+            },
             drafter,
             target_lm,
             draft_dir,

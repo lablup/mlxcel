@@ -2264,6 +2264,17 @@ fn mtp_capable_target_names_the_qwen35_family() {
 }
 
 #[test]
+fn mtp_capable_target_names_mellum() {
+    // Issue #3263: `mtp_capable_target` ends in `_ => false`, so a family the
+    // gate does not name declines to classic decode without a word.
+    let variants = mtp_capable_variants();
+    assert!(
+        variants.iter().any(|variant| variant == "Mellum"),
+        "mtp_capable_target must accept LoadedModel::Mellum; found {variants:?}"
+    );
+}
+
+#[test]
 fn mtp_capable_target_names_both_inkling_variants() {
     let variants = mtp_capable_variants();
     for expected in ["Inkling", "InklingVLM"] {
