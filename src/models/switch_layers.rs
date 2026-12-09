@@ -2294,7 +2294,7 @@ impl SwitchGLU {
     }
 
     /// Load each stack using its own quantization override where supplied.
-    /// Used by: Flint, `SwitchGLU::from_weights_with_mode`.
+    /// Used by: Flint, GraniteMoe, `SwitchGLU::from_weights_with_mode`.
     pub(crate) fn from_projections(
         mut load: impl FnMut(&str) -> Result<SwitchLinear, String>,
     ) -> Result<Self, String> {

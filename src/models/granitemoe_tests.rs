@@ -834,3 +834,104 @@ fn one_layer_forward_applies_all_four_granite_multipliers() {
         );
     }
 }
+
+/// Each packed plane is valid only at its own module's group size. The
+/// surrounding dense weights avoid requiring a checkpoint or an MXFP kernel.
+#[test]
+fn load_resolves_mixed_groups_for_dense_and_stacked_expert_projections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut config = tiny_config(2, false);
+    config["hidden_size"] = 64.into();
+    config["intermediate_size"] = 64.into();
+    config["num_hidden_layers"] = 1.into();
+    config["quantization"] = serde_json::json!({"group_size": 32, "bits": 8});
+    let mut weights = WeightMap::new();
+    for name in [
+        "model.norm",
+        "model.layers.0.input_layernorm",
+        "model.layers.0.post_attention_layernorm",
+    ] {
+        weights.insert(format!("{name}.weight"), tensor(2, &[64], 0.2));
+    }
+    let root = "model.layers.0.block_sparse_moe";
+    for (key, shape, group) in [
+        ("model.embed_tokens".to_owned(), vec![VOCAB, 64], 64),
+        ("lm_head".to_owned(), vec![VOCAB, 64], 64),
+        (
+            "model.layers.0.self_attn.q_proj".to_owned(),
+            vec![64, 64],
+            32,
+        ),
+        (
+            "model.layers.0.self_attn.k_proj".to_owned(),
+            vec![32, 64],
+            32,
+        ),
+        (
+            "model.layers.0.self_attn.v_proj".to_owned(),
+            vec![32, 64],
+            32,
+        ),
+        (
+            "model.layers.0.self_attn.o_proj".to_owned(),
+            vec![64, 64],
+            64,
+        ),
+        (format!("{root}.router.layer"), vec![EXPERTS, 64], 64),
+        (
+            format!("{root}.switch_mlp.gate_proj"),
+            vec![EXPERTS, 64, 64],
+            32,
+        ),
+        (
+            format!("{root}.switch_mlp.up_proj"),
+            vec![EXPERTS, 64, 64],
+            32,
+        ),
+        (
+            format!("{root}.switch_mlp.down_proj"),
+            vec![EXPERTS, 64, 64],
+            64,
+        ),
+    ] {
+        let plane = mlxcel_core::quantize_weights(&tensor(1, &shape, 0.5), group, 8);
+        for (suffix, data) in [
+            ("weight", mlxcel_core::quantized_weights_w(&plane)),
+            ("scales", mlxcel_core::quantized_weights_scales(&plane)),
+            ("biases", mlxcel_core::quantized_weights_biases(&plane)),
+        ] {
+            weights.insert(format!("{key}.{suffix}"), data);
+        }
+        if group != 32 {
+            config["quantization"][key] = serde_json::json!({"group_size": group, "bits": 8});
+        }
+    }
+    let args: ModelArgs = serde_json::from_value(config).unwrap();
+    GraniteMoeModel::from_weights(&mut weights, &args).expect("load per-projection group sizes");
+}
+
+#[test]
+fn only_exact_module_overrides_replace_global_quantization_fields() {
+    let mut config = tiny_config(2, true);
+    config["quantization"] = serde_json::json!({
+        "group_size": 32, "bits": 8, "mode": "mxfp8",
+        "model.layers.0.self_attn.o_proj": {"group_size": 64},
+        "model.layers.1.self_attn.o_proj": {"bits": 4},
+        "model.embed_tokens": false,
+        "lm_head": {"group_size": 0}
+    });
+    let args: ModelArgs = serde_json::from_value(config).unwrap();
+    for (key, expected) in [
+        ("model.layers.0.self_attn.o_proj", (64, 8)),
+        ("model.layers.1.self_attn.o_proj", (32, 4)),
+        ("model.layers.0.self_attn.q_proj", (32, 8)),
+        ("model.embed_tokens", (32, 8)),
+    ] {
+        assert_eq!(args.base.quant_for(key).unwrap(), expected, "{key}");
+    }
+    let err = args.base.quant_for("lm_head").unwrap_err();
+    assert!(
+        err.contains("lm_head") && err.contains("group_size"),
+        "{err}"
+    );
+}
