@@ -348,6 +348,126 @@ struct SessionKey {
     conversation_id: String,
 }
 
+#[derive(Debug, Default)]
+struct Sessions {
+    installed: HashMap<SessionKey, Arc<StreamSession>>,
+    pending: HashMap<SessionKey, PendingSession>,
+}
+
+#[derive(Debug)]
+struct PendingSession {
+    ticket: Arc<tokio_util::sync::CancellationToken>,
+    attempt: Option<Arc<StreamSession>>,
+}
+
+impl PendingSession {
+    fn cancel(self) {
+        if let Some(session) = self.attempt {
+            session.cancel();
+            session.finalize();
+        }
+        self.ticket.cancel();
+    }
+}
+
+/// Reserves the request's place before preflight. The ticket stays live across
+/// retries, each of which owns its own SSE buffer and worker cancellation flag.
+/// Only the current reservation can publish.
+pub(crate) struct PendingStream<'a> {
+    manager: &'a StreamSessionManager,
+    key: SessionKey,
+    ticket: Arc<tokio_util::sync::CancellationToken>,
+}
+
+impl PendingStream<'_> {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.ticket.is_cancelled()
+    }
+
+    /// Keep waiting for the HTTP result only while this reservation is current.
+    /// Dropping the work future activates its worker cancellation guards.
+    pub(crate) async fn run<T>(
+        pending: Option<&Self>,
+        work: impl std::future::Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        let Some(pending) = pending else {
+            return Ok(work.await);
+        };
+        tokio::select! {
+            biased;
+            () = pending.ticket.cancelled() => {}
+            result = work => {
+                // Invalidation can race with the last poll of the work.
+                if !pending.is_cancelled() {
+                    return Ok(result);
+                }
+            }
+        }
+        anyhow::bail!("stream request was superseded or cancelled")
+    }
+
+    pub(crate) fn begin_attempt(&self) -> Option<Arc<StreamSession>> {
+        let mut sessions = self.manager.sessions.lock().ok()?;
+        let pending = sessions.pending.get_mut(&self.key)?;
+        if !Arc::ptr_eq(&self.ticket, &pending.ticket) {
+            return None;
+        }
+        let fresh = self.manager.new_session(&self.key.conversation_id);
+        pending.attempt = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    pub(crate) fn discard_attempt(&self) {
+        if let Ok(mut sessions) = self.manager.sessions.lock()
+            && let Some(pending) = sessions.pending.get_mut(&self.key)
+            && Arc::ptr_eq(&self.ticket, &pending.ticket)
+            && let Some(attempt) = pending.attempt.take()
+        {
+            attempt.cancel();
+            attempt.finalize();
+        }
+    }
+
+    pub(crate) fn install(&self) -> bool {
+        self.manager.sweep(now_seconds());
+        let Ok(mut sessions) = self.manager.sessions.lock() else {
+            return false;
+        };
+        let Some(pending) = sessions.pending.get(&self.key) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.ticket, &pending.ticket) {
+            return false;
+        }
+        let Some(fresh) = sessions
+            .pending
+            .remove(&self.key)
+            .and_then(|pending| pending.attempt)
+        else {
+            return false;
+        };
+        if let Some(previous) = sessions.installed.insert(self.key.clone(), fresh) {
+            previous.cancel();
+            previous.finalize();
+        }
+        true
+    }
+}
+
+impl Drop for PendingStream<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.manager.sessions.lock()
+            && sessions
+                .pending
+                .get(&self.key)
+                .is_some_and(|pending| Arc::ptr_eq(&self.ticket, &pending.ticket))
+            && let Some(pending) = sessions.pending.remove(&self.key)
+        {
+            pending.cancel();
+        }
+    }
+}
+
 /// Owns every live session, keyed by `(owner, conversation_id)`.
 ///
 /// One instance per [`crate::server::AppState`]. A periodic GC task (spawned
@@ -357,7 +477,7 @@ struct SessionKey {
 /// task stay bounded.
 #[derive(Debug, Default)]
 pub(crate) struct StreamSessionManager {
-    sessions: Mutex<HashMap<SessionKey, Arc<StreamSession>>>,
+    sessions: Mutex<Sessions>,
     gc_spawned: AtomicBool,
     /// Per-session buffer cap; [`STREAM_SESSION_MAX_BYTES`] outside tests.
     cap_bytes: Option<usize>,
@@ -383,40 +503,68 @@ impl StreamSessionManager {
         owner: StreamOwner,
     ) -> Arc<StreamSession> {
         self.sweep(now_seconds());
-        let fresh = Arc::new(StreamSession::new(conversation_id.to_string(), self.cap()));
-        let previous = {
-            let Ok(mut map) = self.sessions.lock() else {
-                return fresh;
+        let fresh = self.new_session(conversation_id);
+        if let Ok(mut sessions) = self.sessions.lock() {
+            let key = SessionKey {
+                owner,
+                conversation_id: conversation_id.to_string(),
             };
-            map.insert(
-                SessionKey {
-                    owner,
-                    conversation_id: conversation_id.to_string(),
-                },
-                fresh.clone(),
-            )
-        };
-        if let Some(previous) = previous {
-            // Cancel first so the producer stops, then finalize to wake any
-            // reader still replaying the replaced stream.
-            previous.cancel();
-            previous.finalize();
+            if let Some(pending) = sessions.pending.remove(&key) {
+                pending.cancel();
+            }
+            if let Some(previous) = sessions.installed.insert(key, fresh.clone()) {
+                previous.cancel();
+                previous.finalize();
+            }
         }
         fresh
     }
 
-    /// The session for `(owner, conversation_id)`, if the caller owns one.
+    fn new_session(&self, conversation_id: &str) -> Arc<StreamSession> {
+        Arc::new(StreamSession::new(conversation_id.to_string(), self.cap()))
+    }
+
+    pub(crate) fn reserve(&self, conversation_id: &str, owner: StreamOwner) -> PendingStream<'_> {
+        let key = SessionKey {
+            owner,
+            conversation_id: conversation_id.to_string(),
+        };
+        let ticket = Arc::new(tokio_util::sync::CancellationToken::new());
+        if let Ok(mut sessions) = self.sessions.lock() {
+            let pending = PendingSession {
+                ticket: ticket.clone(),
+                attempt: None,
+            };
+            if let Some(previous) = sessions.pending.insert(key.clone(), pending) {
+                previous.cancel();
+            }
+        } else {
+            ticket.cancel();
+        }
+        PendingStream {
+            manager: self,
+            key,
+            ticket,
+        }
+    }
+
+    /// Prefer the published stream while its replacement is being admitted.
+    /// With no published stream, clients can follow the pending attempt.
     pub(crate) fn get(
         &self,
         conversation_id: &str,
         owner: &StreamOwner,
     ) -> Option<Arc<StreamSession>> {
-        let map = self.sessions.lock().ok()?;
-        map.get(&SessionKey {
+        let sessions = self.sessions.lock().ok()?;
+        let key = SessionKey {
             owner: owner.clone(),
             conversation_id: conversation_id.to_string(),
-        })
-        .cloned()
+        };
+        sessions
+            .installed
+            .get(&key)
+            .or_else(|| sessions.pending.get(&key)?.attempt.as_ref())
+            .cloned()
     }
 
     /// Sessions matching the requested ids for this owner. Each id matches
@@ -430,20 +578,25 @@ impl StreamSessionManager {
         owner: &StreamOwner,
     ) -> Vec<Arc<StreamSession>> {
         self.sweep(now_seconds());
-        let Ok(map) = self.sessions.lock() else {
+        let Ok(sessions) = self.sessions.lock() else {
             return Vec::new();
         };
+        let pending = sessions.pending.iter().filter_map(|(key, pending)| {
+            if sessions.installed.contains_key(key) {
+                return None;
+            }
+            Some((key, pending.attempt.as_ref()?))
+        });
         let mut out = Vec::new();
         for rid in requested {
             if rid.is_empty() {
                 continue;
             }
             let with_sep = format!("{rid}::");
-            for (key, session) in map.iter() {
-                if key.owner != *owner {
-                    continue;
-                }
-                if key.conversation_id == *rid || key.conversation_id.starts_with(&with_sep) {
+            for (key, session) in sessions.installed.iter().chain(pending.clone()) {
+                if key.owner == *owner
+                    && (key.conversation_id == *rid || key.conversation_id.starts_with(&with_sep))
+                {
                     out.push(session.clone());
                 }
             }
@@ -454,16 +607,17 @@ impl StreamSessionManager {
     /// Cancel and evict the owner's session for `conversation_id`.
     /// Idempotent: unknown ids, and ids owned by someone else, are no-ops.
     pub(crate) fn evict_and_cancel(&self, conversation_id: &str, owner: &StreamOwner) {
-        let removed = {
-            let Ok(mut map) = self.sessions.lock() else {
-                return;
-            };
-            map.remove(&SessionKey {
-                owner: owner.clone(),
-                conversation_id: conversation_id.to_string(),
-            })
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return;
         };
-        if let Some(session) = removed {
+        let key = SessionKey {
+            owner: owner.clone(),
+            conversation_id: conversation_id.to_string(),
+        };
+        if let Some(pending) = sessions.pending.remove(&key) {
+            pending.cancel();
+        }
+        if let Some(session) = sessions.installed.remove(&key) {
             session.cancel();
             session.finalize();
         }
@@ -475,9 +629,10 @@ impl StreamSessionManager {
     pub(crate) fn sweep(&self, now: i64) {
         let mut to_finalize: Vec<Arc<StreamSession>> = Vec::new();
         {
-            let Ok(mut map) = self.sessions.lock() else {
+            let Ok(mut sessions) = self.sessions.lock() else {
                 return;
             };
+            let map = &mut sessions.installed;
             let cutoff = now - STREAM_SESSION_TTL_SECONDS;
             map.retain(|_, s| {
                 let completed = s.completed_at();

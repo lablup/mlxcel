@@ -1252,3 +1252,198 @@ fn observe_worker_exit_releases_the_workers_mlx_cache() {
          clear the cache after the join returns"
     );
 }
+
+fn media_admission_options() -> crate::server::ServerGenerateOptions {
+    let mut options = sample_options();
+    super::AdmissionNotification::install_expanded_check(
+        &mut options,
+        Some(super::ExpandedPromptCheck::new(128, 128)),
+    );
+    options
+}
+
+fn send_test_media(
+    provider: &ModelProvider,
+    options: crate::server::ServerGenerateOptions,
+    cancelled: Arc<AtomicBool>,
+) -> anyhow::Result<mpsc::Receiver<GenerateEvent>> {
+    provider.send_generate_request_with_cancellation_and_metadata(
+        "image prompt".into(),
+        options,
+        vec![vec![0]],
+        Vec::new(),
+        Vec::new(),
+        crate::server::media::MediaRequestMetadata::from_resolved(1, 0, 0),
+        cancelled,
+        None,
+        QueueReservationMode::Auto,
+    )
+}
+
+#[tokio::test]
+async fn failed_media_dispatch_reaches_the_http_waiter() {
+    let (request_tx, request_rx) = mpsc::channel();
+    drop(request_rx);
+    let provider = provider_with_worker(request_tx, std::thread::spawn(|| {}));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut options = media_admission_options();
+    let waiter = AdmissionWaiter::arm(&mut options, cancelled.clone());
+
+    let err = send_test_media(&provider, options, cancelled).unwrap_err();
+    assert!(err.is::<ChatWorkerGoneError>());
+    let err = waiter.wait().await.unwrap_err();
+    assert!(err.is::<ChatWorkerGoneError>());
+}
+
+#[tokio::test]
+async fn stalled_media_admission_times_out_and_cancels_the_worker_request() {
+    let (request_tx, request_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let request = request_rx.recv().unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        drop(request);
+    });
+    let mut provider = provider_with_worker(request_tx, worker);
+    provider.decode_hang_timeout = Duration::from_millis(10);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut options = media_admission_options();
+    let waiter = AdmissionWaiter::arm(&mut options, cancelled.clone());
+
+    let err = send_test_media(&provider, options, cancelled.clone()).unwrap_err();
+    assert!(err.to_string().contains("did not complete media admission"));
+    assert!(cancelled.load(Ordering::Acquire));
+    let err = waiter.wait().await.unwrap_err();
+    assert!(err.to_string().contains("did not complete media admission"));
+    let _ = release_tx.send(());
+}
+
+#[tokio::test]
+async fn worker_media_preparation_error_stays_on_the_generation_channel() {
+    let (request_tx, request_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let ModelRequest::Generate {
+            mut options,
+            response_tx,
+            ..
+        } = request_rx.recv().unwrap()
+        else {
+            panic!("expected generation");
+        };
+        let admission = super::AdmissionNotification::take_expanded_check(&mut options).unwrap();
+        response_tx
+            .send(GenerateEvent::Error("invalid image".into()))
+            .unwrap();
+        drop(admission);
+    });
+    let provider = provider_with_worker(request_tx, worker);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut options = media_admission_options();
+    let waiter = AdmissionWaiter::arm(&mut options, cancelled.clone());
+
+    let response = send_test_media(&provider, options, cancelled).unwrap();
+    waiter.wait().await.unwrap();
+    let err = drain_generation_events(response, DECODE_HANG_TIMEOUT, |_| {}).unwrap_err();
+    assert_eq!(err.to_string(), "invalid image");
+}
+
+#[test]
+fn count_only_media_job_stops_when_its_owner_drops() {
+    let (request_tx, request_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let ModelRequest::Generate {
+            options,
+            cancelled,
+            response_tx,
+            ..
+        } = request_rx.recv().unwrap()
+        else {
+            panic!("expected generation");
+        };
+        assert!(options.count_prompt_only);
+        started_tx.send(cancelled).unwrap();
+        // Keep the response lane open while the provider observes cancellation.
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        drop(response_tx);
+    });
+    let provider = provider_with_worker(request_tx, worker);
+    provider.batch_metrics.publish_prompt_admission_bound(None);
+    let owner = super::CancelOnDrop::default();
+    let cancelled = owner.token();
+    let count = std::thread::spawn(move || {
+        provider.count_prompt_tokens_with_media(
+            "image prompt".into(),
+            sample_options(),
+            vec![vec![0]],
+            Vec::new(),
+            Vec::new(),
+            crate::server::media::MediaRequestMetadata::from_resolved(1, 0, 0),
+            &crate::server::ServerConfig::default().live_settings(),
+            cancelled,
+        )
+    });
+    let worker_token = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(owner);
+    assert!(worker_token.load(Ordering::Acquire));
+    let err = count.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn dedicated_worker_does_not_receive_a_count_as_generation() {
+    let (options_tx, options_rx) = mpsc::channel();
+    let provider = ModelProvider::recording_for_route_tests(options_tx);
+    let err = provider
+        .count_prompt_tokens_with_media(
+            "image prompt".into(),
+            sample_options(),
+            vec![vec![0]],
+            Vec::new(),
+            Vec::new(),
+            crate::server::media::MediaRequestMetadata::from_resolved(1, 0, 0),
+            &crate::server::ServerConfig::default().live_settings(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not support media prompt counting")
+    );
+    assert!(options_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn worker_abandoning_queued_media_does_not_acknowledge_admission() {
+    let (request_tx, request_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || drop(request_rx.recv().unwrap()));
+    let provider = provider_with_worker(request_tx, worker);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut options = media_admission_options();
+    let waiter = AdmissionWaiter::arm(&mut options, cancelled.clone());
+    let err = send_test_media(&provider, options, cancelled).unwrap_err();
+    assert!(err.is::<ChatWorkerGoneError>());
+    assert!(waiter.wait().await.unwrap_err().is::<ChatWorkerGoneError>());
+}
+
+#[test]
+fn summary_cancellation_interrupts_the_request_memory_wait() {
+    let (response_tx, response_rx) = mpsc::channel();
+    let owner = super::CancelOnDrop::default();
+    let cancelled = owner.token();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        await_request_admission(&response_rx, &cancelled)
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(owner);
+    let err = waiter.join().unwrap().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cancelled before memory admission")
+    );
+    drop(response_tx);
+}

@@ -268,3 +268,84 @@ async fn wait_for_change_wakes_on_append_and_finalize() {
         .expect("reader task");
     assert_eq!(collected, b"data: 1\n\ndata: 2\n\n");
 }
+
+#[test]
+fn late_admission_cannot_replace_a_newer_stream() {
+    let manager = manager();
+    let older = manager.reserve("conv", None);
+    let old_attempt = older.begin_attempt().unwrap();
+    assert!(Arc::ptr_eq(
+        &manager.get("conv", &None).unwrap(),
+        &old_attempt
+    ));
+
+    let newer = manager.reserve("conv", None);
+    let new_attempt = newer.begin_attempt().unwrap();
+    assert!(newer.install());
+    assert!(!older.install());
+    assert!(old_attempt.is_cancelled());
+    assert!(!new_attempt.is_cancelled());
+    assert!(Arc::ptr_eq(
+        &manager.get("conv", &None).unwrap(),
+        &new_attempt
+    ));
+}
+
+#[test]
+fn failed_retry_preserves_the_installed_stream_and_delete_aborts_pending_admission() {
+    let manager = manager();
+    let installed = manager.create_or_replace("conv", None);
+    let replacement = manager.reserve("conv", None);
+    let preflight = replacement.begin_attempt().unwrap();
+    replacement.discard_attempt();
+    let retry = replacement.begin_attempt().unwrap();
+    assert!(preflight.is_done());
+    assert!(Arc::ptr_eq(
+        &manager.get("conv", &None).unwrap(),
+        &installed
+    ));
+    replacement.discard_attempt();
+    drop(replacement);
+    assert!(retry.is_cancelled());
+    assert!(!installed.is_cancelled());
+
+    let detached = manager.reserve("conv", None);
+    let attempt = detached.begin_attempt().unwrap();
+    manager.evict_and_cancel("conv", &None);
+    assert!(installed.is_cancelled());
+    assert!(attempt.is_cancelled());
+    assert!(!detached.install());
+    assert!(manager.get("conv", &None).is_none());
+}
+
+#[tokio::test]
+async fn invalidation_wins_when_pending_work_becomes_ready_in_the_same_poll() {
+    let manager = manager();
+    let old = manager.reserve("conv", None);
+    let result = PendingStream::run(Some(&old), async {
+        let replacement = manager.reserve("conv", None);
+        let attempt = replacement.begin_attempt().unwrap();
+        assert!(replacement.install());
+        assert!(!old.install());
+        attempt
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(!manager.get("conv", &None).unwrap().is_cancelled());
+}
+
+#[tokio::test]
+async fn delete_after_install_cancels_the_published_attempt() {
+    let manager = manager();
+    let pending = manager.reserve("conv", None);
+    let attempt = PendingStream::run(Some(&pending), async {
+        let attempt = pending.begin_attempt().unwrap();
+        assert!(pending.install());
+        manager.evict_and_cancel("conv", &None);
+        attempt
+    })
+    .await
+    .unwrap();
+    assert!(attempt.is_cancelled());
+    assert!(manager.get("conv", &None).is_none());
+}

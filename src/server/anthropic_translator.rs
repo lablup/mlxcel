@@ -95,7 +95,19 @@ fn pinned_system_text(text: String, enabled: bool) -> String {
 /// The route layer applies `state.config.default_max_tokens` when the request
 /// omits `max_tokens`; this function performs only the structural translation.
 pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTranslated {
+    anthropic_request_to_chat_with_groups(request).0
+}
+
+/// Translate and return the sizes of the non-system groups in message order.
+pub(crate) fn anthropic_request_to_chat_with_groups(
+    request: &AnthropicRequest,
+) -> (AnthropicTranslated, Vec<usize>) {
     let mut messages: Vec<Message> = Vec::new();
+    let mut extra_body_fields =
+        crate::server::types::request::image_geometry_fields(&request.extra);
+    if let Some(control) = request.extra.get("context_management") {
+        extra_body_fields.insert("context_management".to_string(), control.clone());
+    }
 
     // 1. System prompt (string or text-block array) → leading system turn.
     if let Some(system) = request.system.as_ref()
@@ -113,8 +125,17 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
     }
 
     // 2. Walk conversation turns.
+    let mut conversation_groups = Vec::new();
     for message in &request.messages {
+        let start = messages.len();
         append_message(&mut messages, message);
+        let count = messages[start..]
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .count();
+        if count > 0 {
+            conversation_groups.push(count);
+        }
     }
 
     // 2b. Relocate any `system`-role turn that landed mid-conversation so its
@@ -197,8 +218,7 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
             .as_ref()
             .and_then(|config| config.effort.as_deref())
             .and_then(|effort| parse_reasoning_effort(effort).ok()),
-        // Carried so the shared image-geometry refusal sees them (#3265).
-        extra_body_fields: crate::server::types::request::image_geometry_fields(&request.extra),
+        extra_body_fields,
         response_format: None,
         params,
     };
@@ -211,10 +231,13 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
         )
     });
 
-    AnthropicTranslated {
-        chat_request,
-        has_audio_block,
-    }
+    (
+        AnthropicTranslated {
+            chat_request,
+            has_audio_block,
+        },
+        conversation_groups,
+    )
 }
 
 /// Append a single Anthropic message (and any tool-result turns it implies)

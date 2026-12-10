@@ -401,7 +401,7 @@ pub struct ServerGenerateOptions {
     /// `None` on every request that rendered through a chat template, which is
     /// every request that predates #1338.
     pub pre_rendered_prompt_tokens: Option<Vec<i32>>,
-    /// HTTP-only admission handshake, removed before dispatch to the scheduler.
+    /// Request-local HTTP admission and expanded media context checks.
     pub admission_notification: Option<crate::server::model_provider::AdmissionNotification>,
     /// Count the prompt instead of generating from it (issue #1788).
     ///

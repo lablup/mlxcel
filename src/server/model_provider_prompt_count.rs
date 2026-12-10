@@ -57,10 +57,8 @@ impl ModelProvider {
     /// marks it count-only. The batch scheduler then tokenizes the prompt and
     /// prepares the media exactly as it would for a generation, which also
     /// fills the vision feature cache a following generation of the same body
-    /// reads, and answers before any prefill. A worker that does not honor the
-    /// flag generates the single token `max_tokens = 1` allows and reports the
-    /// same `prompt_tokens`. No prompt-cache context is attached, so the count
-    /// neither adopts nor donates a cached prefix.
+    /// reads, and answers before any prefill. No prompt-cache context is attached,
+    /// so the count neither adopts nor donates a cached prefix.
     ///
     /// Blocking: call it from a blocking-pool thread.
     #[allow(clippy::too_many_arguments)]
@@ -73,12 +71,25 @@ impl ModelProvider {
         videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         live: &crate::server::LiveSettings,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<usize> {
+        anyhow::ensure!(
+            self.can_check_expanded_prompt(),
+            "the model worker does not support media prompt counting"
+        );
         options.count_prompt_only = true;
         options.max_tokens = 1;
         options.prompt_cache_ctx = None;
-        self.generate_with_media_and_videos_declared_live(
-            prompt, options, images, audio, videos, media, live,
+        self.generate_with_media_and_videos_declared_live_cancellable(
+            prompt,
+            options,
+            images,
+            audio,
+            videos,
+            media,
+            live,
+            cancelled,
+            |_| {},
         )
         .map(|result| result.prompt_tokens)
     }

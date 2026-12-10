@@ -146,8 +146,12 @@ fn raw_messages_built() {
 #[cfg(not(test))]
 fn raw_messages_built() {}
 
+#[derive(Clone)]
 pub(crate) struct PreparedChatRequest {
     pub(crate) prompt: String,
+    /// Request used to render this prompt after compaction or reasoning-echo fill.
+    pub(crate) render_request: Option<Box<ChatCompletionRequest>>,
+    pub(crate) expanded_prompt_check: Option<super::model_provider::ExpandedPromptCheck>,
     /// Token ids a native (non-Jinja) chat renderer produced for this prompt
     /// (#1338).
     ///
@@ -1425,6 +1429,8 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     };
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt,
         prompt_token_ids: native_tokens,
         model_reasoning_effort,
@@ -1544,6 +1550,8 @@ fn prepare_kimi_k3_chat_request(
     let rendered = renderer.render(&request.messages, effective_tools, &options)?;
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt: rendered.text,
         prompt_token_ids: Some(rendered.ids),
         model_reasoning_effort: None,

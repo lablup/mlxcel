@@ -85,15 +85,16 @@ struct MediaAcquisitionCancelled {
 /// recommended; 65536 is typical for production deployments.
 ///
 /// `pub(crate)` because every consumer lives inside the `mlxcel` crate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedVideo {
     /// The video handle the worker thread feeds to ffmpeg/ffprobe. For
     /// `file://` and bare-local-path resolutions on Unix this is the
     /// fd-backed [`VideoSource::Fd`] variant; for data-URI / HTTP fetches
     /// the resolver materialises the bytes to a temp file and then opens
     /// that temp file as an fd. On non-Unix targets every variant collapses
-    /// to [`VideoSource::Path`].
-    pub(crate) source: VideoSource,
+    /// to [`VideoSource::Path`]. Counting and generation can share the
+    /// opened source without reopening the path.
+    pub(crate) source: std::sync::Arc<VideoSource>,
     /// Per-video FPS override from
     /// [`crate::server::types::request::VideoUrl::fps`].
     pub(crate) fps: Option<f64>,
@@ -728,7 +729,7 @@ pub(crate) async fn resolve_video_url(
         let (path, guard) = decode_video_data_uri(url).await?;
         let source = open_video_source(&path, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: Some(guard),
         });
@@ -737,7 +738,7 @@ pub(crate) async fn resolve_video_url(
         let canonical = resolve_local_video_path(path, allowlist).await?;
         let source = open_video_source(&canonical, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: None,
         });
@@ -746,7 +747,7 @@ pub(crate) async fn resolve_video_url(
         let (path, guard) = fetch_remote_video(url).await?;
         let source = open_video_source(&path, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: Some(guard),
         });
@@ -754,7 +755,7 @@ pub(crate) async fn resolve_video_url(
     if let Some(canonical) = resolve_local_video_path(url, allowlist).await {
         let source = open_video_source(&canonical, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: None,
         });

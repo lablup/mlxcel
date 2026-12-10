@@ -768,9 +768,6 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         "Model does not support batched decode; restored the per-request KV cap from the original context budget after clamping max_batch_size to 1"
                     );
                 }
-                // The dispatch thread refuses an over-long text prompt before
-                // SSE headers against the bound this scheduler enforces (#2877).
-                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
                 if effective_max_batch_size == 1
                     && sched_config.max_batch_size > 1
                     && !sched_config.kv_unified
@@ -790,6 +787,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         "resolved post-load context and batch geometry after the model clamped decode width"
                     );
                 }
+
+                // The dispatch thread refuses an over-long text prompt before
+                // SSE headers against the bound this scheduler enforces (#2877).
+                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
 
                 tracing::info!(
                     "Starting BatchScheduler (max_batch_size={}, \
@@ -1723,7 +1724,6 @@ pub(crate) fn spawn_legacy_model_worker(
                         .store(model.supports_snapshot_reuse(), Ordering::Release);
                     paged_sliding_capable
                         .store(model.supports_paged_sliding_state(), Ordering::Release);
-                    loaded.store(true, Ordering::Release);
                     (model, tokenizer)
                 }
                 Err(err) => {
@@ -1746,6 +1746,7 @@ pub(crate) fn spawn_legacy_model_worker(
             let model = match model {
                 LoadedModel::DiffusionGemma(diffusion) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::diffusion_worker::run_diffusion_worker_loop(
                         &diffusion,
                         &tokenizer,
@@ -1761,6 +1762,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 // the engine step default applies (steps_override = None).
                 LoadedModel::Llada2Moe(llada2) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::diffusion_worker::run_llada2_worker_loop(
                         &llada2,
                         &tokenizer,
@@ -1779,6 +1781,7 @@ pub(crate) fn spawn_legacy_model_worker(
                         != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
                 {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     if let Err(err) = crate::server::diffusion_worker::validate_nld_worker_startup(
                         &nld,
                         nld_serve_mode(&nld, None),
@@ -1805,6 +1808,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 // seq2seq path has no serve-level flags to wire.
                 LoadedModel::Florence2VLM(florence2) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::florence2_worker::run_florence2_worker_loop(
                         &florence2, request_rx,
                     );
@@ -1812,6 +1816,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 }
                 LoadedModel::NemotronParseVLM(parse_model) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::nemotron_parse_worker::run_nemotron_parse_worker_loop(
                         &parse_model,
                         request_rx,
@@ -1883,6 +1888,8 @@ pub(crate) fn spawn_legacy_model_worker(
                     false,
                 ),
             );
+            scheduler.publish_prompt_admission();
+            loaded.store(true, Ordering::Release);
             scheduler.serve();
         })
     })

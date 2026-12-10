@@ -173,6 +173,7 @@ async fn chat_image_count_equals_the_usage_of_the_same_body() {
         .expect("usage.prompt_tokens");
     let generation = dispatched(&options_rx);
     assert!(!generation.count_prompt_only, "a generation is not a count");
+    assert!(options_rx.try_recv().is_err());
     assert!(
         usage > TOKENS_PER_MEDIA as u64,
         "the fake worker expanded the image: {usage}"
@@ -207,7 +208,11 @@ async fn responses_image_count_equals_the_usage_of_the_same_body() {
     let usage = post(&app, "/v1/responses", &body).await["usage"]["input_tokens"]
         .as_u64()
         .expect("usage.input_tokens");
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
     assert!(usage > TOKENS_PER_MEDIA as u64, "{usage}");
 
     for path in ["/responses/input_tokens", "/v1/responses/input_tokens"] {
@@ -232,7 +237,11 @@ async fn anthropic_image_count_equals_the_usage_of_the_same_body() {
     let usage = post(&app, "/v1/messages", &body).await["usage"]["input_tokens"]
         .as_u64()
         .expect("usage.input_tokens");
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
     assert!(usage > TOKENS_PER_MEDIA as u64, "{usage}");
 
     for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
@@ -337,7 +346,11 @@ async fn video_fallback_count_equals_the_usage_of_the_same_body() {
     let usage = post(&app, "/v1/chat/completions", &body).await["usage"]["prompt_tokens"]
         .as_u64()
         .expect("usage.prompt_tokens");
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
     let counted = count(&post(&app, "/v1/chat/completions/input_tokens", &body).await);
     assert!(dispatched(&options_rx).count_prompt_only);
     std::fs::remove_dir_all(&dir).expect("clip dir removed");
@@ -401,7 +414,11 @@ async fn anthropic_streaming_image_input_tokens_equal_count_and_usage() {
     let usage = post(&app, "/v1/messages", &body).await["usage"]["input_tokens"]
         .as_u64()
         .expect("usage.input_tokens");
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
     assert!(usage > TOKENS_PER_MEDIA as u64, "{usage}");
 
     let counted = count(&post(&app, "/v1/messages/count_tokens", &body).await);
@@ -409,6 +426,7 @@ async fn anthropic_streaming_image_input_tokens_equal_count_and_usage() {
 
     let streamed = streamed_input_tokens(&app, &body).await;
     assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(options_rx.try_recv().is_err());
 
     assert_eq!(counted, usage, "count_tokens equals usage");
     assert_eq!(streamed, usage, "message_start equals usage");
@@ -429,14 +447,22 @@ async fn anthropic_streaming_text_input_tokens_equal_count_and_usage() {
     let usage = post(&app, "/v1/messages", &body).await["usage"]["input_tokens"]
         .as_u64()
         .expect("usage.input_tokens");
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
     let counted = count(&post(&app, "/v1/messages/count_tokens", &body).await);
     assert!(
         options_rx.try_recv().is_err(),
         "a text-only count stays local"
     );
     let streamed = streamed_input_tokens(&app, &body).await;
-    let _ = dispatched(&options_rx);
+    assert!(!dispatched(&options_rx).count_prompt_only);
+    assert!(
+        options_rx.try_recv().is_err(),
+        "only one generation was submitted"
+    );
 
     assert!(usage > 0, "{usage}");
     assert_eq!(counted, usage);
@@ -640,4 +666,118 @@ async fn anthropic_streaming_media_without_a_prefill_report_still_opens_with_mes
     handle.finish();
     let streamed = streamed_input_tokens(&app, &anthropic_image_body()).await;
     assert!(streamed > 0, "the local count stands in: {streamed}");
+}
+
+#[tokio::test]
+async fn media_compaction_checks_the_first_generation_and_retries_before_stream_start() {
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for stream in [false, true] {
+            let (app, options) = app_with(
+                ModelMediaSupport {
+                    image: true,
+                    ..Default::default()
+                },
+                ServerConfig {
+                    context_size: 2048,
+                    ..Default::default()
+                },
+                Vec::new(),
+            );
+            let mut body = if path.ends_with("/messages") {
+                anthropic_image_body()
+            } else {
+                chat_image_body()
+            };
+            let mut latest = body["messages"].as_array_mut().unwrap().pop().unwrap();
+            latest["content"][0]["text"] = serde_json::json!("r".repeat(650));
+            body["messages"] = serde_json::json!([
+                {"role": "user", "content": "u".repeat(300)},
+                {"role": "assistant", "content": "a".repeat(300)},
+                latest
+            ]);
+            body["stream"] = serde_json::json!(stream);
+            if stream {
+                let request = Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let wire = std::str::from_utf8(&bytes).unwrap();
+                assert!(!wire.contains("exceeds the available context"), "{wire}");
+                assert!(
+                    wire.contains(if path.ends_with("/messages") {
+                        "event: message_stop"
+                    } else {
+                        "data: [DONE]"
+                    }),
+                    "{wire}"
+                );
+            } else {
+                let reply = post(&app, path, &body).await;
+                assert!(reply.get("usage").is_some(), "{reply}");
+            }
+            let dispatched: Vec<_> = options.try_iter().collect();
+            assert!(
+                !dispatched[0].count_prompt_only,
+                "the initial worker job was generation admission"
+            );
+            assert!(!dispatched.last().unwrap().count_prompt_only);
+            assert_eq!(
+                dispatched
+                    .iter()
+                    .filter(|options| !options.count_prompt_only)
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_media_urls_are_fetched_once_for_both_routes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _private = crate::server::media_net::allow_private_media_urls_in_tests();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/one.png", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let png =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG_BASE64).unwrap();
+    let server = tokio::spawn({
+        let hits = hits.clone();
+        async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0; 2048];
+                let _ = socket.read(&mut request).await.unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&png).await.unwrap();
+            }
+        }
+    });
+    let (app, options) = image_app();
+    let mut chat = chat_image_body();
+    chat["messages"][0]["content"][1]["image_url"]["url"] = serde_json::json!(url);
+    let mut anthropic = anthropic_image_body();
+    anthropic["messages"][0]["content"][1]["source"] =
+        serde_json::json!({"type": "url", "url": url});
+    for (index, (path, body)) in [("/v1/chat/completions", chat), ("/v1/messages", anthropic)]
+        .into_iter()
+        .enumerate()
+    {
+        post(&app, path, &body).await;
+        assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+        assert!(!dispatched(&options).count_prompt_only);
+        assert!(options.try_recv().is_err());
+    }
+    server.abort();
 }
