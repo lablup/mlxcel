@@ -1487,6 +1487,34 @@ Measurements (two or three interleaved runs each):
 
 With large cohorts, mlxcel is now at 844.5 tok/s against SGLang's 900 to 903, from about 811 before. TPOT is 7.93 against 7.60 ms, and TTFT 199.5 against 168 to 171 ms; the remaining gap is the eight-row prefill itself. Large cohorts stay opt-in for now. On 512x2, one run in three still loses the wave, and the decision belongs with a c=1 and mixed-length check.
 
+## Step 81: cohort prefill and SGLang-sized prefill caps by default
+
+With Step 80's window keeping waves whole, large cohorts were checked against the defaults on more shapes (Step 80 binary, two runs each):
+
+| Shape, concurrency | Default (4 rows, 4096 tokens) | Cohorts (64 rows, 16384 tokens) |
+|---|---|---|
+| 512x128 c=1 | 134.8 and 134.8 tok/s, TTFT 45.4 and 44.9 ms | 134.6 and 134.8 tok/s, TTFT 44.8 and 45.2 ms |
+| 512x128 c=16 | 1136.6 and 1152.0 tok/s, TPOT 11.92 and 11.83 ms, TTFT 278 and 266 ms | 1128.9 and 1158.0 tok/s, TPOT 10.87 and 10.71 ms, TTFT 425 and 397 ms |
+| 2048x128 c=8 | 211.6 and 211.7 tok/s, TTFT 2926 ms | 388.5 and 388.4 tok/s, TTFT 1005 and 1003 ms |
+
+The 2048-token case is the striking one. Under the default caps, eight 2048-token prompts do not fit one batched prefill, so they are prefilled one by one in contended 512-token chunks between decode steps. The last prompt of a wave waits almost 4 s.
+
+Both changes are now defaults:
+
+- Gemma 4 prefills cohorts by default (`MLXCEL_GEMMA4_COHORT_PREFILL=0` turns it off; text and VL).
+- The shared model worker gives any model that supports both batched prefill and padded cohorts SGLang's per-forward limits: 64 rows and 16384 tokens (`prefill_cohort::resolve_prefill_caps`). It does so only when `--max-batch-prefill` is at its default and neither `--max-batch-prefill-tokens` nor `MLXCEL_MAX_BATCH_PREFILL_TOKENS` is set. `MLXCEL_PREFILL_COHORT_CAPS=0` keeps the old defaults. Gemma 4 is the only such model today.
+
+Greedy output with the new defaults matches cohort prefill off plus the old caps: 8 concurrent requests of 96 tokens, two rounds each of ragged and equal-length prompts, 32 of 32 identical.
+
+Default-settings serving, the merged binary before Step 80 against this step, two interleaved runs:
+
+- 512x128 c=8: 846.3 and 845.1 tok/s against 796.2 and 806.3 (TPOT 7.90 and 7.93 against 8.81 and 8.76 ms; TTFT 199 against 160 and 152 ms; p99 TTFT 212 against 334 and 270 ms).
+- 2048x128 c=8: 389.7 and 391.3 tok/s against 214.6 and 213.3 (TTFT 1001 and 1000 against 2886 and 2901 ms).
+- 512x2 c=8: 37.42 and 37.38 req/s against 29.01 and 29.34.
+- 512x128 c=1: 135.1 and 134.9 tok/s, TTFT 44.9 and 45.1 ms.
+
+Against SGLang (903.5 and 900.1 tok/s, TPOT 7.60 ms, TTFT 168 to 171 ms at 512x128 c=8), the default server is now at 94%. The remaining gap is the eight-row prefill (TTFT 199 against 170 ms) and 0.3 ms of decode step.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1579,5 +1607,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Large prefill cohorts after Steps 77/78 (Step 79) | mixed: TPOT 0.4 ms lower, TTFT higher; 512x2 bimodal (37 or 29 req/s); default kept |
 | Static NVFP4 activation quantization at prefill (Step 79) | open: 1.7 TB/s; exp tanh and four groups per thread both unchanged |
 | Idle-wake admission window (Step 80) | done, default 5 ms: with large cohorts 512x128 844.5 tok/s, TPOT 7.93 ms; c=1 unchanged |
-| Large prefill cohorts by default | open: needs c=1 and mixed-length checks; 512x2 loses the wave in one run of three |
+| Cohort prefill and SGLang-sized caps by default (Step 81) | done: 512x128 c=8 845.7 tok/s, 2048x128 c=8 390.5 tok/s, 512x2 37.4 req/s; c=1 unchanged |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

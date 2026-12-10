@@ -298,9 +298,75 @@ pub(crate) fn default_batched_prefill_token_budget(
         .saturating_mul(2)
 }
 
+/// The prefill caps an unconfigured server applies to a model that prefills
+/// padded cohorts (`supports_batched_prefill` and
+/// `supports_padded_cohort_prefill`): SGLang's per-forward limits on a large
+/// GPU, no row cap below 64 and 16384 tokens (`max_prefill_tokens` and
+/// `chunked_prefill_size`). A wave of concurrent prompts then prefills as one
+/// forward and decode is not interrupted again until the next wave. On Gemma 4
+/// 31B NVFP4 (B200) with the idle-wake admission window, c=8 512x128 went
+/// from about 811 to 844.5 tok/s and 2048x128 from 211.6 to 388.5 tok/s;
+/// c=1 was unchanged, and c=16 kept its throughput at a higher TTFT (Gemma 4
+/// sm_100 report, Steps 80 and 81).
+pub(crate) const COHORT_PREFILL_MAX_ROWS: usize = 64;
+/// See [`COHORT_PREFILL_MAX_ROWS`].
+pub(crate) const COHORT_PREFILL_MAX_TOKENS: usize = 16384;
+
+/// `(max_batch_prefill, max_batch_prefill_tokens)` for the scheduler. The
+/// operator's values are kept unless they are the defaults (`default_rows`
+/// rows, no token cap, `MLXCEL_MAX_BATCH_PREFILL_TOKENS` unset) and the model
+/// prefills padded cohorts, in which case the cohort caps apply.
+/// `cohort_caps_env` is `MLXCEL_PREFILL_COHORT_CAPS`; `0` keeps the defaults.
+/// An explicit `--max-batch-prefill` equal to the default is read as the
+/// default; pass `--max-batch-prefill-tokens` to pin it.
+///
+/// Used by: the model worker's scheduler construction.
+pub(crate) fn resolve_prefill_caps(
+    max_batch_prefill: usize,
+    max_batch_prefill_tokens: Option<usize>,
+    default_rows: usize,
+    tokens_env_set: bool,
+    cohort_caps_env: Option<&str>,
+    padded_cohorts: bool,
+) -> (usize, Option<usize>) {
+    let off = cohort_caps_env.is_some_and(|v| v.trim() == "0");
+    if padded_cohorts
+        && !off
+        && max_batch_prefill == default_rows
+        && max_batch_prefill_tokens.is_none()
+        && !tokens_env_set
+    {
+        (COHORT_PREFILL_MAX_ROWS, Some(COHORT_PREFILL_MAX_TOKENS))
+    } else {
+        (max_batch_prefill, max_batch_prefill_tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohort_capable_models_get_the_cohort_caps_only_at_the_defaults() {
+        let r = |rows, tokens, env_set, caps_env, padded| {
+            resolve_prefill_caps(rows, tokens, 4, env_set, caps_env, padded)
+        };
+        assert_eq!(
+            r(4, None, false, None, true),
+            (COHORT_PREFILL_MAX_ROWS, Some(COHORT_PREFILL_MAX_TOKENS))
+        );
+        // A model without padded cohorts keeps the defaults.
+        assert_eq!(r(4, None, false, None, false), (4, None));
+        // Any operator setting wins.
+        assert_eq!(r(8, None, false, None, true), (8, None));
+        assert_eq!(r(4, Some(2048), false, None, true), (4, Some(2048)));
+        assert_eq!(r(4, None, true, None, true), (4, None));
+        assert_eq!(r(4, None, false, Some("0"), true), (4, None));
+        assert_eq!(
+            r(4, None, false, Some("1"), true),
+            (COHORT_PREFILL_MAX_ROWS, Some(COHORT_PREFILL_MAX_TOKENS))
+        );
+    }
 
     /// Build a window from `(is_cold, prompt_len)` tuples.
     fn rows(spec: &[(bool, usize)]) -> Vec<PrefillRow> {

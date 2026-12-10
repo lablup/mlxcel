@@ -1118,7 +1118,10 @@ struct ServerArgs {
     /// Neural Accelerator utilization and lower time-to-first-token under
     /// concurrent arrivals. Only engages for model families that opt into
     /// batched prefill (`supports_batched_prefill()`); other families fall back
-    /// to sequential prefill automatically. Set to 1 to disable.
+    /// to sequential prefill automatically. Set to 1 to disable. A model
+    /// that prefills padded cohorts (Gemma 4) raises this to 64 rows and the
+    /// token cap to 16384 when both are left at their defaults
+    /// (`MLXCEL_PREFILL_COHORT_CAPS=0` keeps them).
     #[arg(long = "max-batch-prefill", default_value_t = 4)]
     max_batch_prefill: usize,
 

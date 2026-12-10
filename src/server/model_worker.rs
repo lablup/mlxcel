@@ -1016,6 +1016,33 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
+                // A model that prefills padded cohorts gets SGLang-sized prefill
+                // caps unless the operator set them (Gemma 4 sm_100 report,
+                // Step 81).
+                let (max_batch_prefill, max_batch_prefill_tokens) = {
+                    use mlxcel_core::generate::LanguageModel as _;
+                    crate::server::batch::prefill_cohort::resolve_prefill_caps(
+                        sched_config.max_batch_prefill,
+                        sched_config.max_batch_prefill_tokens,
+                        crate::server::config::DEFAULT_MAX_BATCH_PREFILL,
+                        std::env::var_os("MLXCEL_MAX_BATCH_PREFILL_TOKENS").is_some(),
+                        std::env::var("MLXCEL_PREFILL_COHORT_CAPS").ok().as_deref(),
+                        model.supports_batched_prefill() && model.supports_padded_cohort_prefill(),
+                    )
+                };
+                if (max_batch_prefill, max_batch_prefill_tokens)
+                    != (
+                        sched_config.max_batch_prefill,
+                        sched_config.max_batch_prefill_tokens,
+                    )
+                {
+                    tracing::info!(
+                        max_batch_prefill,
+                        max_batch_prefill_tokens,
+                        "Model prefills padded cohorts: using cohort prefill caps \
+                         (MLXCEL_PREFILL_COHORT_CAPS=0 keeps the defaults)"
+                    );
+                }
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
                     model,
                     tokenizer,
@@ -1028,7 +1055,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     sched_config.prefill_chunk_policy.alone,
                     sched_config.enable_preemption,
                     sched_config.preemption_policy,
-                    sched_config.max_batch_prefill,
+                    max_batch_prefill,
                     sched_config.decode_storage_backend,
                 )
                 .with_prefill_chunk_policy(sched_config.prefill_chunk_policy)
@@ -1036,7 +1063,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // per-batch runtime-LoRA scale application (#1439).
                 .with_lora_runtime(sched_config.lora_runtime.clone())
                 // cap the batched-prefill transient to --max-batch-prefill-tokens (#715).
-                .with_max_batch_prefill_tokens(sched_config.max_batch_prefill_tokens)
+                .with_max_batch_prefill_tokens(max_batch_prefill_tokens)
                 // bound a parked chunked prefill's wait behind a live decode batch
                 // with --prefill-grant-interval (#1011).
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)

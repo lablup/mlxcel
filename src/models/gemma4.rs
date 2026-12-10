@@ -5358,14 +5358,16 @@ fn text_prefill_masks<C: Gemma4LayerCache>(
 /// `MLXCEL_GEMMA4_NO_KV_SHARED_TAIL_TRIM=1` disables the issue #2410 trim,
 /// matching the `MLXCEL_*` kill switches the rest of the Gemma 4 runtime keeps
 /// for A/B traces of a branch that should be numerically neutral.
-/// `MLXCEL_GEMMA4_COHORT_PREFILL=1` lets the server prefill a cohort of
-/// concurrent prompts as one `[B, L]` forward. Off by default: on the B200
-/// serving benchmark it lowered c=8 throughput by about 5% against one
-/// prefill per request, and planning cohorts at all raised c=8 TTFT (Report
-/// Step 59).
+/// The server prefills a cohort of concurrent prompts as one `[B, L]`
+/// forward; `MLXCEL_GEMMA4_COHORT_PREFILL=0` turns that off. Off by default
+/// until Step 81 of the Gemma 4 sm_100 report: on its own it lowered c=8
+/// throughput by about 5% (Step 59), because a wave's first request was
+/// prefilled alone and every later wave stayed split. With the idle-wake
+/// admission window (Step 80) and the cohort prefill caps, c=8 512x128 went
+/// from about 811 to 844.5 tok/s and 2048x128 from 211.6 to 388.5 tok/s.
 pub(crate) fn cohort_prefill_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("MLXCEL_GEMMA4_COHORT_PREFILL").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("MLXCEL_GEMMA4_COHORT_PREFILL").as_deref() != Ok("0"))
 }
 
 fn kv_shared_tail_trim_disabled() -> bool {

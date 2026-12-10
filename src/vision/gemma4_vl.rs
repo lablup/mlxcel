@@ -490,7 +490,8 @@ impl Gemma4VLModel {
 impl LanguageModel for Gemma4VLModel {
     /// Text-only cold cohorts share the text model's batched prefill; a row
     /// carrying image or audio embeddings is never cold, so it prefills alone.
-    /// Opt-in like the text model (`MLXCEL_GEMMA4_COHORT_PREFILL=1`).
+    /// On by default like the text model (`MLXCEL_GEMMA4_COHORT_PREFILL=0`
+    /// turns it off).
     fn supports_batched_prefill(&self) -> bool {
         crate::models::gemma4::cohort_prefill_enabled()
     }
