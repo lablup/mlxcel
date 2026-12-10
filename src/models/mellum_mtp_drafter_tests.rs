@@ -224,6 +224,7 @@ fn loads_only_mtp_tensors_and_stacks_experts() {
 
 #[test]
 fn norms_are_not_shifted() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().unwrap();
     write_target_checkpoint(dir.path(), 1);
     let (config, mut weights) = mellum_mtp_config::load_target_dir(dir.path()).expect("load");
