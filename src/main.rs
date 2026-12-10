@@ -2064,9 +2064,11 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     no_batch: bool,
 
-    /// Maximum number of requests waiting in the prefill queue (default: 32)
-    #[arg(long, default_value_t = 32)]
-    max_queue_depth: usize,
+    /// Maximum number of requests waiting in the prefill queue (default: the
+    /// larger of 32 and the slot count, so one burst of `--parallel` requests
+    /// is admitted)
+    #[arg(long)]
+    max_queue_depth: Option<usize>,
 
     /// Bound on the audio worker command queue; a full queue returns 503 (default: 8)
     ///

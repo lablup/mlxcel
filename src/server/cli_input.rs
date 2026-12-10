@@ -152,7 +152,8 @@ pub struct ServerStartupInput {
     /// `--prompt-lookup-max-batch` (#2255).
     pub prompt_lookup_max_batch: usize,
     pub max_batch_size: Option<usize>,
-    pub max_queue_depth: usize,
+    /// `--max-queue-depth`; `None` resolves to [`default_max_queue_depth`].
+    pub max_queue_depth: Option<usize>,
     /// Bound on the audio worker command queue (admission control), forwarded to
     /// the audio providers via [`super::config::ServerConfig`].
     pub audio_queue_depth: usize,
@@ -1294,7 +1295,9 @@ impl ServerStartupInput {
             draft_block_size: self.draft_block_size,
             prompt_lookup_max_batch: self.prompt_lookup_max_batch,
             max_batch_size,
-            max_queue_depth: self.max_queue_depth,
+            max_queue_depth: self.max_queue_depth.unwrap_or_else(|| {
+                default_max_queue_depth(max_batch_size.unwrap_or(self.n_parallel))
+            }),
             audio_queue_depth: self.audio_queue_depth,
             audio_request_timeout_secs: self.audio_request_timeout_secs,
             embedding_model_path: self.embedding_model_path,
@@ -1517,6 +1520,15 @@ pub fn resolve_max_num_batched_tokens(
 /// raw auto bit and the slot compatibility flags during startup (#1815).
 /// Zero and values below `-1` are refused: upstream would fail to allocate a
 /// zero-slot context, and refusing at the flag names the domain.
+/// Prefill-queue bound when `--max-queue-depth` is not given: 32, or the slot
+/// count when that is larger. A closed-loop client at concurrency `--parallel`
+/// resubmits a whole wave at once, and with a bound below the slot count the
+/// overflow was refused with 503 while slots stood free (`--parallel 64` at
+/// c=64 lost 222 of 256 requests).
+pub fn default_max_queue_depth(slots: usize) -> usize {
+    32usize.max(slots)
+}
+
 pub fn resolve_n_parallel(raw: i64) -> Result<usize, String> {
     match raw {
         -1 => Ok(4),

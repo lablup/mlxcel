@@ -789,9 +789,11 @@ struct ServerArgs {
     #[arg(long = "no-batch")]
     no_batch: bool,
 
-    /// Maximum number of requests waiting in the prefill queue (default: 32)
-    #[arg(long = "max-queue-depth", default_value_t = 32)]
-    max_queue_depth: usize,
+    /// Maximum number of requests waiting in the prefill queue (default: the
+    /// larger of 32 and the slot count, so one burst of `--parallel` requests
+    /// is admitted)
+    #[arg(long = "max-queue-depth")]
+    max_queue_depth: Option<usize>,
 
     /// Bound on the audio worker command queue; a full queue returns 503 (default: 8)
     ///

@@ -81,7 +81,7 @@ fn sample_input() -> ServerStartupInput {
         prompt_lookup_max_batch:
             crate::server::speculative_dispatch::DEFAULT_PROMPT_LOOKUP_MAX_BATCH,
         max_batch_size: Some(4),
-        max_queue_depth: 32,
+        max_queue_depth: Some(32),
         audio_queue_depth: 8,
         audio_request_timeout_secs: 120,
         embedding_model_path: None,
@@ -3428,4 +3428,37 @@ fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
         resolve_max_num_batched_tokens(Some(1 << 20), 0, 4),
         Ok(Some(1 << 20))
     );
+}
+
+/// Without `--max-queue-depth` the prefill queue holds at least one wave of
+/// `--parallel` requests; an explicit value is kept as given, smaller or not.
+#[test]
+fn max_queue_depth_defaults_to_the_slot_count_when_that_is_larger() {
+    let mut wide = sample_input();
+    wide.max_batch_size = None;
+    wide.n_parallel = 64;
+    wide.max_queue_depth = None;
+    let startup = wide.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 64);
+
+    let mut narrow = sample_input();
+    narrow.max_batch_size = None;
+    narrow.n_parallel = 8;
+    narrow.max_queue_depth = None;
+    let startup = narrow.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 32);
+
+    let mut batch = sample_input();
+    batch.max_batch_size = Some(48);
+    batch.n_parallel = 4;
+    batch.max_queue_depth = None;
+    let startup = batch.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 48);
+
+    let mut explicit = sample_input();
+    explicit.max_batch_size = None;
+    explicit.n_parallel = 64;
+    explicit.max_queue_depth = Some(16);
+    let startup = explicit.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 16);
 }
