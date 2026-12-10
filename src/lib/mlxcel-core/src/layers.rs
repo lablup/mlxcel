@@ -4700,6 +4700,59 @@ impl FusedQKVLinear {
         (q, k, v)
     }
 
+    /// [`Self::forward`], except that below `min_rows` rows of `x` a dense
+    /// fused plane runs three GEMMs on row views of its weight instead of one
+    /// GEMM and three slices of the output. The views share the fused buffer
+    /// (rows of a row-major weight), so nothing is copied or stored twice.
+    ///
+    /// On Gemma 4 31B (bf16 attention, B200) one fused GEMM wins from 16
+    /// decode rows (+3 to 5% serving at c=16 to 64), but at 8 rows the three
+    /// projections, as independent graph nodes, overlap each other, and the
+    /// strided q/k/v slices of the fused output cost a copy: 868 against 883
+    /// tok/s at c=8 (Report Step 88). Quantized and split planes, a plane
+    /// with a bias and any runtime-LoRA term take [`Self::forward`] at every
+    /// size.
+    ///
+    /// Used by: Gemma4
+    pub fn forward_rows(
+        &self,
+        x: &MlxArray,
+        min_rows: i64,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let shape = ffi::array_shape(x);
+        let rows: i64 = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .map(|&d| d as i64)
+            .product();
+        if rows < min_rows
+            && let QkvProjection::Fused(UnifiedLinear::Regular(lin)) = &self.qkv_proj
+            && lin.bias.is_none()
+            && lin.loras.is_empty()
+            && lin.runtime_loras.is_empty()
+            && self.lora_q.is_empty()
+            && self.lora_k.is_empty()
+            && self.lora_v.is_empty()
+        {
+            let q_size = self.n_heads * self.head_dim;
+            let kv_size = self.n_kv_heads * self.head_dim;
+            let hidden = ffi::array_shape(&lin.weight)[1];
+            let plane = |start: i32, stop: i32| {
+                let w = ffi::slice(&lin.weight, &[start, 0], &[stop, hidden]);
+                ffi::matmul(x, &ffi::transpose(&w))
+            };
+            return (
+                plane(0, q_size),
+                plane(q_size, q_size + kv_size),
+                plane(q_size + kv_size, q_size + 2 * kv_size),
+            );
+        }
+        self.forward(x)
+    }
+
     /// Whether any fused-representation runtime-LoRA term is active
     /// (issue #1439). The fused-kernel launchers below fall back to the
     /// composable graph while this is true, the only place the low-rank
@@ -11756,3 +11809,7 @@ mod metal_chunk_tests;
 #[cfg(test)]
 #[path = "layers_scales_axes_tests.rs"]
 mod scales_axes_tests;
+
+#[cfg(test)]
+#[path = "layers_fused_qkv_rows_tests.rs"]
+mod fused_qkv_rows_tests;

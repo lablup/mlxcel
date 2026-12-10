@@ -1650,6 +1650,39 @@ The slice now finds its K-th value directly. Each thread takes eight consecutive
 
 `topk_merge_path_draws_what_the_full_sort_draws` compares the draws under one seed against the full sort, on rows that tie at many values. Reversing the index tie-break in the K-entry sort fails it. Stopping the radix select after two passes passed the test as it was, because its values, 0.25 apart, separate in the top 16 bits; the test now also runs rows of 64 consecutive floats above 1.0, which differ only in the low byte, and the two-pass variant fails on them.
 
+## Step 88: one q/k/v GEMM from 16 decode rows
+
+The NVFP4 checkpoint leaves attention unquantized, so each sliding layer projects q, k and v with three bf16 GEMMs (N = 8192, 4096, 4096), where SGLang runs one N = 16384 GEMM. Gemma 4's concatenated projection (`MLXCEL_GEMMA4_ENABLE_FUSED_QKV`) lost at eight rows in Step 50: the three projections, as separate graph nodes, overlap each other, and slicing q, k and v out of the fused output costs a copy. At more rows the single GEMM wins:
+
+| 512x128, fused against separate | fused | separate |
+|---|---|---|
+| c=8, two rounds | 868.4, 869.1 tok/s | 882.8, 883.9 tok/s |
+| c=16 | 1405.4 | 1337.3 |
+| c=32 | 1992.7 | 1931.9 |
+| c=64, three rounds | 2722.7, 2748.0, 2705.6 | 2632.9, 2619.0, 2626.3 |
+| 8192x64 c=4, TTFT | 3438.5 ms | 3470.9 ms |
+
+The fused plane is now the default for dense attention planes on CUDA (`MLXCEL_GEMMA4_FUSED_QKV=0` or `=1` forces either way), and `FusedQKVLinear::forward_rows` keeps batches under 16 rows (`MLXCEL_GEMMA4_FUSED_QKV_MIN_ROWS`) on three GEMMs over row views of the fused weight. The views are rows of the row-major weight, so nothing is copied or stored twice. `forward_canvas` called the fused projection twice (once for q, once for k and v); it now calls it once. Quantized planes and Apple Silicon keep the separate projections.
+
+| 512x128, this step against Step 87 | Step 88 | Step 87 |
+|---|---|---|
+| c=8 | 879.8 tok/s | 882.7 tok/s |
+| c=16 | 1359.1 | 1298.9 |
+| c=64, two rounds | 2757.8, 2772.9 | 2680.6, 2680.7 |
+
+`forward_rows_views_match_the_separate_projections` checks that below the threshold each output equals the separate projection byte for byte (1, 8 and 9 rows) and that above it the call is the fused forward; the Gemma 4 unit tests pass.
+
+Attention is the larger remaining gap at c=64: the sliding layer takes 67.6 us against 52.5 us for SGLang's trtllm-gen kernel (same grid, 16 KV heads by 64 rows), and the global layer 47.2 against 29.8 us. Three explanations were ruled out:
+
+| Experiment (c=64 profile) | sliding | global |
+|---|---|---|
+| Ring as shipped | 67.6 us | 47.2 us |
+| Global split 2, 3, 4 ways (plus combine 9.5 to 10.5 us) | 67.5 | 51.5, 57.9, 64.4 |
+| Sliding split 2, 3 ways (plus combine 6.0 us) | 68.0, 74.5 | 47.1 |
+| FP8 to f16 conversion replaced by a bit copy (wrong output) | 70.2 | 50.1 |
+
+Wave quantization (1024 CTAs at three a SM is 2.3 waves) is not it: more, smaller CTAs ran no faster. The FP8 conversion is not it either. A standalone read of the same bytes with the same grid reaches 5.8 to 5.9 TB/s in both the token-major layout the pool uses and a head-major page layout (57 us for 640 tokens a row, about 52 us at this workload's lengths), so SGLang's kernel runs at the read roofline and the layout is not the difference. What remains is inside the ring kernel's pipeline.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1750,4 +1783,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Narrow ring for multi-wave paged attention (Step 84) | done: c=16 +4.4%, c=32 +4.2%, c=64 +2.2%; c=8 unchanged |
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
+| One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
+| Attention ring kernel at 64 rows | open: 67.6 vs 52.5 us sliding; not waves, conversion or layout |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

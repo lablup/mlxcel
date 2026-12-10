@@ -1461,6 +1461,40 @@ impl Experts {
     }
 }
 
+/// Whether a layer's q/k/v load as one concatenated plane. On by default on
+/// CUDA when the attention planes are dense (bf16 or f16, as in the ModelOpt
+/// NVFP4 checkpoints, which leave attention unquantized): one GEMM from
+/// 16 decode rows was 3 to 5% faster serving on Gemma 4 31B (B200, Report
+/// Step 88), and [`fused_qkv_min_rows`] keeps smaller batches on three GEMMs.
+/// Elsewhere, and for quantized planes, the separate projections stay the
+/// default: on Apple Silicon a concatenated projection measured slower on
+/// 26B/31B decode. `MLXCEL_GEMMA4_FUSED_QKV=1` or `=0` forces either way;
+/// the older `MLXCEL_GEMMA4_ENABLE_FUSED_QKV` (presence) still forces it on.
+fn fused_qkv_enabled(weights: &WeightMap, prefix: &str) -> bool {
+    if let Ok(v) = std::env::var("MLXCEL_GEMMA4_FUSED_QKV") {
+        return v == "1";
+    }
+    if std::env::var_os("MLXCEL_GEMMA4_ENABLE_FUSED_QKV").is_some() {
+        return true;
+    }
+    mlxcel_core::cuda_arch::cuda_compute_capability().is_some()
+        && weights.contains_key(&format!("{prefix}.q_proj.weight"))
+        && !weights.contains_key(&format!("{prefix}.q_proj.scales"))
+}
+
+/// Rows (batch x tokens) from which a fused q/k/v plane runs as one GEMM;
+/// fewer take three GEMMs on views of it ([`FusedQKVLinear::forward_rows`]).
+/// `MLXCEL_GEMMA4_FUSED_QKV_MIN_ROWS` overrides the default of 16.
+pub(crate) fn fused_qkv_min_rows() -> i64 {
+    static MIN_ROWS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *MIN_ROWS.get_or_init(|| {
+        std::env::var("MLXCEL_GEMMA4_FUSED_QKV_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+    })
+}
+
 enum AttentionProjection {
     Fused(FusedQKVLinear),
     Separate {
@@ -2491,7 +2525,7 @@ impl Attention {
         let mut fused_kv = None;
         let q_proj_out = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, k, v) = proj.forward(x);
+                let (q, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
                 fused_kv = Some((k, v));
                 q
             }
@@ -2795,7 +2829,7 @@ impl Attention {
         let (raw_keys, raw_values) = match &self.projection {
             AttentionProjection::Fused(proj) => {
                 let (k, v) = fused_kv.unwrap_or_else(|| {
-                    let (_, k, v) = proj.forward(x);
+                    let (_, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
                     (k, v)
                 });
                 (k, Some(v))
@@ -2943,9 +2977,13 @@ impl Attention {
         let b = shape[0];
         let l = shape[1];
 
+        // One projection call for q, k and v (MLX does not merge two
+        // identical matmul nodes, so a second call would run it again).
+        let mut fused_kv = None;
         let q_proj_out = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, _, _) = proj.forward(x);
+                let (q, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
+                fused_kv = Some((k, v));
                 q
             }
             AttentionProjection::Separate { q_proj, .. }
@@ -2975,8 +3013,8 @@ impl Attention {
         };
 
         let (raw_keys, raw_values) = match &self.projection {
-            AttentionProjection::Fused(proj) => {
-                let (_, k, v) = proj.forward(x);
+            AttentionProjection::Fused(_) => {
+                let (k, v) = fused_kv.take().expect("the q projection kept k and v");
                 (k, Some(v))
             }
             AttentionProjection::Separate { k_proj, v_proj, .. } => {
@@ -3133,16 +3171,15 @@ impl Attention {
             false
         };
 
-        // Gemma 4 matches mlx-lm's separate Q/K/V projection path by default.
-        // A concatenated QKV projection reduces QuantizedMatmul count, but on
-        // 26B/31B decode it adds slice-heavy graphs and measures slower.
+        // Separate Q/K/V projections by default, as in mlx-lm, except for
+        // dense planes on CUDA; see `fused_qkv_enabled`.
         //
         // KV-shared layers never compute their own K/V — they reuse the
         // full-length cache entries from an earlier non-shared layer (passed
         // in via the `shared_kv` argument to `forward`).  Constructing
         // k_proj/v_proj/k_norm for these layers wastes VRAM and mirrors what
         // upstream mlx-lm fixed in PR #1158 (commit 4f5cbd2).
-        let enable_fused_qkv = std::env::var_os("MLXCEL_GEMMA4_ENABLE_FUSED_QKV").is_some();
+        let enable_fused_qkv = fused_qkv_enabled(weights, prefix);
         let projection = if is_kv_shared_layer {
             // Only q_proj is needed; K/V come from the shared KV cache.
             AttentionProjection::KvShared {
