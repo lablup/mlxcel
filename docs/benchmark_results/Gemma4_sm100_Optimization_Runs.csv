@@ -712,3 +712,5 @@ s88-06,2026-12-11,88-attn-negatives,profile,fp8 conversion removed,test-fast,on,
 s89-01,2026-12-11,89-ring-chain,profile,load-only ring (wrong output),test-fast,on,512x128 c=64,sliding attention,53.5,us,"67.6 shipped; global 38.4 vs 47.2; score MMA removed 64.0; PV removed 67.0"
 s89-02,2026-12-11,89-ring-chain,profile,two score accumulators + skip identity rescale,test-fast,on,512x128 c=64,sliding attention,64.1,us,"67.6 before; global 46.3 vs 47.2"
 s89-03,2026-12-11,89-ring-chain,serving,two score accumulators + skip identity rescale,test-fast,on,512x128 c=64,throughput,2795.1,tok/s,"before 2792.4; round 2 2759.0 vs 2741.4; TPOT 15.28/15.43 vs 15.52/15.66; c=8 878.3 vs 880.0"
+s90-01,2026-12-11,90-ring-pair256,profile,warp pairs for d256 narrow ring,test-fast,on,512x128 c=64,sliding attention,69.2,us,"64.1 single warps; negative, reverted"
+s90-02,2026-12-11,90-ring-pair256,serving,warp pairs for d256 narrow ring,test-fast,on,512x128 c=64,throughput,2736.6,tok/s,"single 2806.6; round 2 2762.9 vs 2803.3; c=32 2033.5 vs 2049.9; c=16 1411.5 vs 1367.3"

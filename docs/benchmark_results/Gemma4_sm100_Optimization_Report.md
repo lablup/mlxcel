@@ -1706,6 +1706,20 @@ The loads alone run at SGLang's time; 14 us of compute is not hidden behind them
 
 The two accumulators change the order of the fp32 sum over head dims; the paged attention tests (309, including the ring kernels against the gathered window at 40 rows) pass. The global layer is slow even with loads only (38.4 against 29.8 us), which is a separate problem: 256 CTAs of two warp pairs at 64 rows.
 
+## Step 90: warp pairs for the head-dim-256 ring (negative)
+
+Step 89's reading was that twelve warps an SM cannot hide the ring's chain per tile. The head-dim-512 ring already lets two warps share a tile, both scoring it and each accumulating half the output dims; giving head dim 256 the same layout in the narrow ring holds eight warps a CTA in the same shared memory, 24 an SM. It was correct (the 40-row test against the gathered window passes at the same RMS, and indexing the pair's keys as a single warp's fails it) and slower:
+
+| 512x128 | pairs | single warps (Step 89) |
+|---|---|---|
+| sliding attention at c=64 | 69.2 us | 64.1 us |
+| c=64, two rounds | 2736.6, 2762.9 tok/s | 2806.6, 2803.3 tok/s |
+| c=32 | 2033.5 | 2049.9 |
+| c=16 | 1411.5 | 1367.3 |
+| c=8 | 881.1 | 880.9 |
+
+Each warp of a pair scores the whole tile, so the score MMAs, the K conversion and the softmax are done twice per tile, and doubling the warps did not repay it. The patch is kept out of the tree.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
