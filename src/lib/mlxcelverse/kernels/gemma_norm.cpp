@@ -95,10 +95,26 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
     constexpr int NR = 16 / (int)sizeof(T);
     constexpr uint32_t nvec = dim / (uint32_t)NR;
     static_assert(pt == 1u || pt == chunks, "PerThread is 1 or Chunks");
+    static_assert(dim % (uint32_t)NR == 0u, "rows are whole 16-byte vectors");
     __shared__ float red[32];
     __shared__ AlignedVector<T, NR> xs[pt == 1u ? lanes * chunks : 1u];
     auto cta = cooperative_groups::this_thread_block();
     auto warp = cooperative_groups::tiled_partition<32>(cta);
+    auto block_sum = [&](float acc) -> float {
+        float r = cooperative_groups::reduce(
+            warp, acc, cooperative_groups::plus<float>());
+        if constexpr (lanes > 32u) {
+            if (warp.thread_rank() == 0 && warp.meta_group_rank() < lanes / 32u) {
+                red[warp.meta_group_rank()] = r;
+            }
+            cta.sync();
+            r = warp.thread_rank() < lanes / 32u ? red[warp.thread_rank()] : 0.0f;
+            r = cooperative_groups::reduce(
+                warp, r, cooperative_groups::plus<float>());
+        }
+        cta.sync();
+        return r;
+    };
     auto sumsq = [&](const AlignedVector<T, NR>* x) -> float {
         float acc = 0.0f;
         if constexpr (pt == 1u) {
@@ -129,33 +145,54 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
                 }
             }
         }
-        float r = cooperative_groups::reduce(
-            warp, acc, cooperative_groups::plus<float>());
-        if constexpr (lanes > 32u) {
-            if (warp.thread_rank() == 0 && warp.meta_group_rank() < lanes / 32u) {
-                red[warp.meta_group_rank()] = r;
-            }
-            cta.sync();
-            r = warp.thread_rank() < lanes / 32u ? red[warp.thread_rank()] : 0.0f;
-            r = cooperative_groups::reduce(
-                warp, r, cooperative_groups::plus<float>());
+        return block_sum(acc);
+    };
+    // Unguarded 16-byte accesses for the fast path, taken when every buffer
+    // is 16-byte aligned (checked once per launch, see `vec_ok`). MLX's
+    // `load_vector(p, i, size, fallback)` tests alignment and bounds at every
+    // load and keeps an element-wise fallback beside each one, which held a
+    // lane-layout thread at 148 registers (three 128-thread blocks an SM) and
+    // ran 16K rows of 5376 at 2.3 TB/s on a B200 (Report Step 86).
+    auto ldv = [&](const T* p, uint32_t v) -> AlignedVector<T, NR> {
+        if (v < nvec) {
+            return *reinterpret_cast<const AlignedVector<T, NR>*>(p + (size_t)v * NR);
         }
+        AlignedVector<T, NR> z;
+        #pragma unroll
+        for (int j = 0; j < NR; j++) {
+            z[j] = T(0);
+        }
+        return z;
+    };
+    auto stv = [&](T* p, uint32_t v, const AlignedVector<T, NR>& x) {
+        if (v < nvec) {
+            *reinterpret_cast<AlignedVector<T, NR>*>(p + (size_t)v * NR) = x;
+        }
+    };
+    auto vec_ok = [](const void* p) {
+        return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+    };
+    // Slow path for unaligned buffers: element-wise, not unrolled, so it
+    // costs the fast path no registers. The sum of squares reads the row
+    // from global memory in the same lane and chunk order as `sumsq`, after
+    // a barrier, so a row this block has just written is visible to it.
+    auto sumsq_g = [&](const T* p) -> float {
         cta.sync();
-        return r;
-    };
-    auto load_row = [&](const T* p, AlignedVector<T, NR>* x) {
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            x[k] = load_vector<NR>(p, lid + k * threads, dim, T(0));
-        }
-    };
-    auto store_row = [&](T* p, const AlignedVector<T, NR>* x) {
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            if (lid + k * threads < nvec) {
-                store_vector<NR>(p, lid + k * threads, x[k], dim);
+        float acc = 0.0f;
+        if (lid < lanes) {
+            #pragma unroll 1
+            for (uint32_t i = 0; i < chunks; i++) {
+                const uint32_t v = lanes * i + lid;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const float t = (float)p[(size_t)v * NR + j];
+                        acc += t * t;
+                    }
+                }
             }
         }
+        return block_sum(acc);
     };
     // One block per row; eps comes from the template, because scalar arrays
     // built per call live in the CUDA scalar pool (managed memory), and on a
@@ -163,70 +200,138 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
     const uint64_t rows = gridDim.x;
 )";
 
+// The residual is read where it is added rather than with `h`, and each
+// output vector is stored as soon as it is formed, so a lane-layout thread
+// holds one row of vectors instead of two (148 to 80 registers in a
+// standalone build). A decode row (one vector a thread) still issues the
+// residual load with `h`, before the first reduction.
 constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
     const float e1 = __int_as_float(Eps1Bits);
     const float e2 = __int_as_float(Eps2Bits);
+    const bool fast = vec_ok(h) && vec_ok(residual) && vec_ok(w1) && vec_ok(w2) &&
+        vec_ok(new_residual) && vec_ok(normed);
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        AlignedVector<T, NR> hv[pt], rv[pt];
-        load_row(h + base, hv);
-        load_row(residual + base, rv);
-        AlignedVector<T, NR> g1p, g2p;
-        if constexpr (pt == 1u) {
-            g1p = load_vector<NR>(w1, lid, dim, T(0));
-            g2p = load_vector<NR>(w2, lid, dim, T(0));
-        }
-        const float n1 = rsqrtf(sumsq(hv) / (float)dim + e1);
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            const AlignedVector<T, NR> g1 = pt == 1u ? g1p : load_vector<NR>(w1, lid + k * threads, dim, T(0));
+        if (fast) {
+            AlignedVector<T, NR> hv[pt];
             #pragma unroll
-            for (int j = 0; j < NR; j++) {
-                const T y = (T)((float)hv[k][j] * n1);
-                const T nn = (T)((float)g1[j] * (float)y);
-                hv[k][j] = (T)((float)rv[k][j] + (float)nn);
+            for (uint32_t k = 0; k < pt; k++) {
+                hv[k] = ldv(h + base, lid + k * threads);
+            }
+            AlignedVector<T, NR> r1p, g1p, g2p;
+            if constexpr (pt == 1u) {
+                r1p = ldv(residual + base, lid);
+                g1p = ldv(w1, lid);
+                g2p = ldv(w2, lid);
+            }
+            const float n1 = rsqrtf(sumsq(hv) / (float)dim + e1);
+            #pragma unroll
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                const AlignedVector<T, NR> g1 = pt == 1u ? g1p : ldv(w1, v);
+                const AlignedVector<T, NR> rv = pt == 1u ? r1p : ldv(residual + base, v);
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    const T y = (T)((float)hv[k][j] * n1);
+                    const T nn = (T)((float)g1[j] * (float)y);
+                    hv[k][j] = (T)((float)rv[j] + (float)nn);
+                }
+                stv(new_residual + base, v, hv[k]);
+            }
+            const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
+            #pragma unroll
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                const AlignedVector<T, NR> g2 = pt == 1u ? g2p : ldv(w2, v);
+                AlignedVector<T, NR> o;
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    const T y = (T)((float)hv[k][j] * n2);
+                    o[j] = (T)((float)g2[j] * (float)y);
+                }
+                stv(normed + base, v, o);
+            }
+        } else {
+            const float n1 = rsqrtf(sumsq_g(h + base) / (float)dim + e1);
+            #pragma unroll 1
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const size_t i = base + (size_t)v * NR + j;
+                        const T y = (T)((float)h[i] * n1);
+                        const T nn = (T)((float)w1[(size_t)v * NR + j] * (float)y);
+                        new_residual[i] = (T)((float)residual[i] + (float)nn);
+                    }
+                }
+            }
+            const float n2 = rsqrtf(sumsq_g(new_residual + base) / (float)dim + e2);
+            #pragma unroll 1
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const size_t i = base + (size_t)v * NR + j;
+                        const T y = (T)((float)new_residual[i] * n2);
+                        normed[i] = (T)((float)w2[(size_t)v * NR + j] * (float)y);
+                    }
+                }
             }
         }
-        store_row(new_residual + base, hv);
-        const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            const AlignedVector<T, NR> g2 = pt == 1u ? g2p : load_vector<NR>(w2, lid + k * threads, dim, T(0));
-            #pragma unroll
-            for (int j = 0; j < NR; j++) {
-                const T y = (T)((float)hv[k][j] * n2);
-                rv[k][j] = (T)((float)g2[j] * (float)y);
-            }
-        }
-        store_row(normed + base, rv);
     }
 )";
 
 constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
     const float e = __int_as_float(EpsBits);
     const float sc = (float)scale[0];
+    const bool fast = vec_ok(h) && vec_ok(residual) && vec_ok(w) && vec_ok(out);
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        AlignedVector<T, NR> hv[pt], rv[pt];
-        load_row(h + base, hv);
-        load_row(residual + base, rv);
-        AlignedVector<T, NR> gp;
-        if constexpr (pt == 1u) {
-            gp = load_vector<NR>(w, lid, dim, T(0));
-        }
-        const float n = rsqrtf(sumsq(hv) / (float)dim + e);
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            const AlignedVector<T, NR> g = pt == 1u ? gp : load_vector<NR>(w, lid + k * threads, dim, T(0));
+        if (fast) {
+            AlignedVector<T, NR> hv[pt];
             #pragma unroll
-            for (int j = 0; j < NR; j++) {
-                const T y = (T)((float)hv[k][j] * n);
-                const T nn = (T)((float)g[j] * (float)y);
-                const T a = (T)((float)rv[k][j] + (float)nn);
-                hv[k][j] = (T)((float)a * sc);
+            for (uint32_t k = 0; k < pt; k++) {
+                hv[k] = ldv(h + base, lid + k * threads);
+            }
+            AlignedVector<T, NR> r1p, gp;
+            if constexpr (pt == 1u) {
+                r1p = ldv(residual + base, lid);
+                gp = ldv(w, lid);
+            }
+            const float n = rsqrtf(sumsq(hv) / (float)dim + e);
+            #pragma unroll
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                const AlignedVector<T, NR> g = pt == 1u ? gp : ldv(w, v);
+                const AlignedVector<T, NR> rv = pt == 1u ? r1p : ldv(residual + base, v);
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    const T y = (T)((float)hv[k][j] * n);
+                    const T nn = (T)((float)g[j] * (float)y);
+                    const T a = (T)((float)rv[j] + (float)nn);
+                    hv[k][j] = (T)((float)a * sc);
+                }
+                stv(out + base, v, hv[k]);
+            }
+        } else {
+            const float n = rsqrtf(sumsq_g(h + base) / (float)dim + e);
+            #pragma unroll 1
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const size_t i = base + (size_t)v * NR + j;
+                        const T y = (T)((float)h[i] * n);
+                        const T nn = (T)((float)w[(size_t)v * NR + j] * (float)y);
+                        const T a = (T)((float)residual[i] + (float)nn);
+                        out[i] = (T)((float)a * sc);
+                    }
+                }
             }
         }
-        store_row(out + base, hv);
     }
 )";
 
@@ -237,40 +342,80 @@ constexpr const char* GEMMA_NORM_ADD_SCALE_NORM_BODY = R"(
     const float e = __int_as_float(EpsBits);
     const float e2 = __int_as_float(Eps2Bits);
     const float sc = (float)scale[0];
+    const bool fast = vec_ok(h) && vec_ok(residual) && vec_ok(w) && vec_ok(w2) &&
+        vec_ok(out) && vec_ok(normed);
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
-        AlignedVector<T, NR> hv[pt], rv[pt];
-        load_row(h + base, hv);
-        load_row(residual + base, rv);
-        AlignedVector<T, NR> gp, g2p;
-        if constexpr (pt == 1u) {
-            gp = load_vector<NR>(w, lid, dim, T(0));
-            g2p = load_vector<NR>(w2, lid, dim, T(0));
-        }
-        const float n = rsqrtf(sumsq(hv) / (float)dim + e);
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            const AlignedVector<T, NR> g = pt == 1u ? gp : load_vector<NR>(w, lid + k * threads, dim, T(0));
+        if (fast) {
+            AlignedVector<T, NR> hv[pt];
             #pragma unroll
-            for (int j = 0; j < NR; j++) {
-                const T y = (T)((float)hv[k][j] * n);
-                const T nn = (T)((float)g[j] * (float)y);
-                const T a = (T)((float)rv[k][j] + (float)nn);
-                hv[k][j] = (T)((float)a * sc);
+            for (uint32_t k = 0; k < pt; k++) {
+                hv[k] = ldv(h + base, lid + k * threads);
+            }
+            AlignedVector<T, NR> r1p, gp, g2p;
+            if constexpr (pt == 1u) {
+                r1p = ldv(residual + base, lid);
+                gp = ldv(w, lid);
+                g2p = ldv(w2, lid);
+            }
+            const float n = rsqrtf(sumsq(hv) / (float)dim + e);
+            #pragma unroll
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                const AlignedVector<T, NR> g = pt == 1u ? gp : ldv(w, v);
+                const AlignedVector<T, NR> rv = pt == 1u ? r1p : ldv(residual + base, v);
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    const T y = (T)((float)hv[k][j] * n);
+                    const T nn = (T)((float)g[j] * (float)y);
+                    const T a = (T)((float)rv[j] + (float)nn);
+                    hv[k][j] = (T)((float)a * sc);
+                }
+                stv(out + base, v, hv[k]);
+            }
+            const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
+            #pragma unroll
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                const AlignedVector<T, NR> g2 = pt == 1u ? g2p : ldv(w2, v);
+                AlignedVector<T, NR> o;
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    const T y = (T)((float)hv[k][j] * n2);
+                    o[j] = (T)((float)g2[j] * (float)y);
+                }
+                stv(normed + base, v, o);
+            }
+        } else {
+            const float n = rsqrtf(sumsq_g(h + base) / (float)dim + e);
+            #pragma unroll 1
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const size_t i = base + (size_t)v * NR + j;
+                        const T y = (T)((float)h[i] * n);
+                        const T nn = (T)((float)w[(size_t)v * NR + j] * (float)y);
+                        const T a = (T)((float)residual[i] + (float)nn);
+                        out[i] = (T)((float)a * sc);
+                    }
+                }
+            }
+            const float n2 = rsqrtf(sumsq_g(out + base) / (float)dim + e2);
+            #pragma unroll 1
+            for (uint32_t k = 0; k < pt; k++) {
+                const uint32_t v = lid + k * threads;
+                if (v < nvec) {
+                    #pragma unroll 1
+                    for (int j = 0; j < NR; j++) {
+                        const size_t i = base + (size_t)v * NR + j;
+                        const T y = (T)((float)out[i] * n2);
+                        normed[i] = (T)((float)w2[(size_t)v * NR + j] * (float)y);
+                    }
+                }
             }
         }
-        store_row(out + base, hv);
-        const float n2 = rsqrtf(sumsq(hv) / (float)dim + e2);
-        #pragma unroll
-        for (uint32_t k = 0; k < pt; k++) {
-            const AlignedVector<T, NR> g2 = pt == 1u ? g2p : load_vector<NR>(w2, lid + k * threads, dim, T(0));
-            #pragma unroll
-            for (int j = 0; j < NR; j++) {
-                const T y = (T)((float)hv[k][j] * n2);
-                rv[k][j] = (T)((float)g2[j] * (float)y);
-            }
-        }
-        store_row(normed + base, rv);
     }
 )";
 
@@ -294,7 +439,7 @@ mlx::core::fast::CustomKernelFunction& add_norm_kernel() {
     static KernelHolder holder;
     std::call_once(holder.flag, [] {
         holder.kernel = mlx::core::fast::cuda_kernel(
-            "mlxcel_gemma_norm_add_norm",
+            "mlxcel_gemma_norm_add_norm_v2",
             {"h", "residual", "w1", "w2"},
             {"new_residual", "normed"},
             std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_NORM_BODY,
@@ -307,7 +452,7 @@ mlx::core::fast::CustomKernelFunction& add_scale_kernel() {
     static KernelHolder holder;
     std::call_once(holder.flag, [] {
         holder.kernel = mlx::core::fast::cuda_kernel(
-            "mlxcel_gemma_norm_add_scale",
+            "mlxcel_gemma_norm_add_scale_v2",
             {"h", "residual", "w", "scale"},
             {"out"},
             std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_SCALE_BODY,
@@ -320,7 +465,7 @@ mlx::core::fast::CustomKernelFunction& add_scale_norm_kernel() {
     static KernelHolder holder;
     std::call_once(holder.flag, [] {
         holder.kernel = mlx::core::fast::cuda_kernel(
-            "mlxcel_gemma_norm_add_scale_norm",
+            "mlxcel_gemma_norm_add_scale_norm_v2",
             {"h", "residual", "w", "scale", "w2"},
             {"out", "normed"},
             std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_SCALE_NORM_BODY,

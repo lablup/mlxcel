@@ -197,3 +197,53 @@ fn gemma_norm_fusion_declines_rows_wider_than_8192() {
     let n = norm(43, 16384, dtype::BFLOAT16, 1e-6);
     assert!(gemma_norm_add_norm(&h, &x, &n, &n).is_none());
 }
+
+/// A row-contiguous view one element into its buffer is 2 bytes off a
+/// 16-byte boundary, which sends the kernels down their element-wise path
+/// (`vec_ok` in `gemma_norm.cpp`). That path must give the same bytes as the
+/// unfused ops too, at a decode size (a thread per vector) and a prefill
+/// size (the lane layout).
+#[test]
+fn gemma_norms_on_unaligned_views_match_the_unfused_ops() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    let dt = dtype::BFLOAT16;
+    let dim = 5376;
+    for &rows in &[3, 300] {
+        let view = |seed: u64, center: f32, spread: f32| {
+            let flat = random(seed, &[rows * dim + 1], dt, center, spread);
+            let v = reshape(&slice(&flat, &[1], &[rows * dim + 1]), &[1, rows, dim]);
+            eval(&v);
+            v
+        };
+        let h = view(51, 0.0, 3.0);
+        let x = view(52, 0.0, 1.0);
+        let n1 = norm(53, dim, dt, 1e-6);
+        let n2 = norm(54, dim, dt, 1e-6);
+        let label = format!("unaligned rows {rows}");
+        let (after, normed) =
+            gemma_norm_add_norm(&h, &x, &n1, &n2).expect("eligible inputs run fused");
+        let want_after = add(&x, &n1.forward(&h));
+        assert_matches(
+            &format!("{label} add_norm new_residual"),
+            &after,
+            &want_after,
+        );
+        assert_matches(
+            &format!("{label} add_norm normed"),
+            &normed,
+            &n2.forward(&want_after),
+        );
+        let scale = random(55, &[1], dt, 0.7, 0.0);
+        let out = gemma_norm_add_scale(&h, &x, &n1, &scale).expect("eligible inputs run fused");
+        let want = multiply(&add(&x, &n1.forward(&h)), &scale);
+        assert_matches(&format!("{label} add_scale"), &out, &want);
+        let (out, normed) =
+            gemma_norm_add_scale_norm(&h, &x, &n1, &scale, &n2).expect("eligible inputs run fused");
+        assert_matches(&format!("{label} add_scale_norm out"), &out, &want);
+        assert_matches(
+            &format!("{label} add_scale_norm normed"),
+            &normed,
+            &n2.forward(&out),
+        );
+    }
+}

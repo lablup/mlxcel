@@ -1616,6 +1616,27 @@ Step 77 put the Gemma sandwich norms on the 128-thread lane layout from 64 rows,
 
 The layout does not change the arithmetic (the reduction follows `rms_norm_small` in both), and the norm unit tests, which check bit-identity with the unfused ops at 64 rows among others, pass.
 
+## Step 86: Gemma norm kernels without per-load guards
+
+The lane-layout Gemma norms ran a 16K-row prefill chunk at about 2 TB/s: 343 us for add_norm at 16306 rows of 5376 (bf16, B200), four passes over the row (h, residual, two outputs). A standalone build of the kernel showed why. MLX's `load_vector(p, i, size, fallback)` tests alignment and bounds at every load and keeps an element-wise fallback beside each one, and the kernel held the residual alongside `h` through the first reduction, so a thread used 148 registers and an SM fit three 128-thread blocks. Unguarded 16-byte loads with the residual read where it is added came to 80 registers and 4.3 TB/s at 16K rows (162 against 302 us for the guarded build).
+
+The kernels now check alignment once per launch. Aligned buffers take unguarded 16-byte accesses; the residual is read where it is added and each output vector is stored as it is formed, so a thread holds one row of vectors. Unaligned buffers take an element-wise path that is not unrolled, so it costs the fast path no registers, and that reads the row back from global memory after a barrier for the second sum of squares. A decode row (one vector a thread) still issues its residual and weight loads before the first reduction. The arithmetic and reduction order are unchanged.
+
+| add_norm (nsys, serving) | before | after |
+|---|---|---|
+| 64 rows | 5.1 us | 4.6 us |
+| 1052 rows | 24.5 us | 16.5 us |
+| 2048 rows | 55 us | 31.6 us |
+| 16306 rows | 343 us | 180 us |
+
+| Serving | after | before |
+|---|---|---|
+| 512x128 c=64, two rounds | 2631.8, 2618.8 tok/s | 2593.5, 2577.9 tok/s |
+| 512x128 c=8 | 876.3 tok/s, TPOT 7.87 ms | 868.9 tok/s, TPOT 7.92 ms |
+| 8192x64 c=4 | TTFT 3462 ms | TTFT 3529 ms |
+
+The norm tests pass, including a new one that feeds views one element into their buffers so the element-wise path runs (64 and 300 rows, byte-identical to the unfused ops). Scaling the first normalizer in the element-wise path by 1.001 fails that test, so the test reaches the path.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1715,5 +1736,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Default prefill queue below `--parallel` (Step 84) | done: at least the slot count |
 | Narrow ring for multi-wave paged attention (Step 84) | done: c=16 +4.4%, c=32 +4.2%, c=64 +2.2%; c=8 unchanged |
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
-| Gemma norm kernels in large prefills | open: about 2 TB/s at 16K rows, 148 registers a thread |
+| Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
