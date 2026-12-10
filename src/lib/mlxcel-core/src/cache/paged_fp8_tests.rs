@@ -398,6 +398,60 @@ fn paged_decode_split_matches_the_gathered_window() {
     }
 }
 
+/// Forty rows put more than one wave of CTAs on a B200 at both head dims
+/// (640 sliding, 160 global), which takes the narrow four-warp ring
+/// (Report Step 84) instead of the eight-warp one. It must still give the
+/// attention of the gathered visible window.
+#[test]
+fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let lens: Vec<usize> = (0..40).map(|i| 17 + (i * 97) % 1000).collect();
+    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
+        let mut p = pool(1, PagedKvDtype::Fp8E4m3);
+        p.set_slab_blocks(4096).unwrap();
+        let mut states = Vec::new();
+        for (i, &n) in lens.iter().enumerate() {
+            let k = random(140 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let v = random(260 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let mut s = PagedSequenceState::new(p.layout());
+            p.write_prefill(&mut s, 0, &k, &v).unwrap();
+            s.layer_mut(0).unwrap().logical_start = (i * 13) % 50;
+            states.push(s);
+        }
+        let q = random(9, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+        let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let refs: Vec<&PagedSequenceState> = states.iter().collect();
+        let (out, outcome) = p
+            .paged_decode_batched_with_floor(&q, &refs, 0, scale, 0)
+            .unwrap();
+        let out = out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}"));
+        let mut want = Vec::new();
+        for (b, state) in refs.iter().enumerate() {
+            let qb = ffi::slice(&q, &[b as i32, 0, 0, 0], &[b as i32 + 1, hq, 1, d]);
+            let (k, v) = p.gather_visible(state, 0).unwrap().unwrap();
+            let k = ffi::astype(&ffi::repeat(&k, hq / hkv, 1), dtype::FLOAT32);
+            let v = ffi::astype(&ffi::repeat(&v, hq / hkv, 1), dtype::FLOAT32);
+            let s = ffi::multiply(
+                &ffi::matmul(
+                    &ffi::astype(&qb, dtype::FLOAT32),
+                    &ffi::transpose_axes(&k, &[0, 1, 3, 2]),
+                ),
+                &ffi::full_f32(&[1], scale, dtype::FLOAT32),
+            );
+            want.extend(to_f32(&ffi::matmul(&ffi::softmax(&s, -1), &v)));
+        }
+        let e = rms(&to_f32(&out), &want);
+        eprintln!("split d {d} 40 rows: RMS against the gathered window {e:.3e}");
+        assert!(e < 4e-3, "split d {d} 40 rows RMS {e}");
+    }
+}
+
 /// The FP8 split kernel decodes E4M3 with the hardware pair conversion on
 /// sm_89 and later. Every E4M3 value is exact in bf16, so a native pool
 /// holding the decoded keys and values must give bit-identical attention at

@@ -824,12 +824,25 @@ constexpr const char* COMBINE_SOURCE = R"(
 constexpr int kRingWarps = 8;
 constexpr int kRingStages = 3;
 constexpr int kRingSmemBytes = kRingWarps * kRingStages * (16 * 320 + 16 * 272);
+// Narrow variant for launches of more than one wave (Report Step 84): four
+// warps of a two-deep ring, 76 KB, so three CTAs share an SM and one CTA's
+// start (query and page loads, the first copies' latency) and end (merge,
+// output) overlap the others' streaming. Every CTA of a one-wave launch
+// streams at once, so there the eight-warp ring stays. Gemma 4 31B at 64
+// rows on a B200: sliding layer 85.2 to 67.6 us, global 51.5 to 47.2 us;
+// four warps of three stages (two CTAs an SM) gave 78.5 and 47.0, two warps
+// of three 73.4 and 72.4, two of four 94.3 and 71.8.
+constexpr int kRingWarpsNarrow = 4;
+constexpr int kRingStagesNarrow = 2;
+constexpr int kRingSmemBytesNarrow = kRingWarpsNarrow * kRingStagesNarrow * (16 * 320 + 16 * 272);
 
 struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_float;
     std::optional<mlx::core::fast::CustomKernelFunction> split_fp8;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_n;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_n;
     std::optional<mlx::core::fast::CustomKernelFunction> combine;
     std::once_flag once;
 };
@@ -861,6 +874,13 @@ Kernels& kernels() {
             "mlxcel_paged_decode_split_tcr_direct", in, {"out"},
             std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
             true, kRingSmemBytes);
+        k.split_tcr_n = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_n", in, out, split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytesNarrow);
+        k.split_tcr_direct_n = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_direct_n", in, {"out"},
+            std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytesNarrow);
         k.combine = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"},
             std::string("    const int Splits = (int)part_ml_shape[2];\n") + COMBINE_SOURCE);
@@ -1053,26 +1073,35 @@ mlx::core::array paged_decode_split(
         }
         const int tblocks = hq / tg;
         const int tsplits = std::min(256, std::max(1, sm_count() / std::max(1, tblocks * b)));
+        // More CTAs than one wave: the narrow ring, three CTAs per SM.
+        // MLXCEL_PAGED_RING_NARROW=0 keeps eight warps, =1 forces the narrow ring.
+        static const int narrow_env = [] {
+            const char* v = std::getenv("MLXCEL_PAGED_RING_NARROW");
+            return v ? std::atoi(v) : -1;
+        }();
+        const bool narrow = narrow_env == 1 ||
+            (narrow_env != 0 && tblocks * tsplits * b > sm_count());
+        const int ring_warps = narrow ? kRingWarpsNarrow : kRingWarps;
         std::vector<std::pair<std::string, TemplateArg>> tcr_args = {
             {"Dim", d},
             {"G", tg},
             {"NRep", n_rep},
             {"PageSize", page_size},
-            {"W", kRingWarps},
-            {"Stages", kRingStages},
+            {"W", ring_warps},
+            {"Stages", narrow ? kRingStagesNarrow : kRingStages},
             {"ScaleBits", scale_bits},
             {"QType", q.dtype()},
             {"KVType", k_pool.dtype()},
             {"VType", v_pool.dtype()},
         };
-        const auto grid = std::make_tuple(32 * kRingWarps * tblocks, tsplits, b);
-        const auto block = std::make_tuple(32 * kRingWarps, 1, 1);
+        const auto grid = std::make_tuple(32 * ring_warps * tblocks, tsplits, b);
+        const auto block = std::make_tuple(32 * ring_warps, 1, 1);
         if (tsplits == 1) {
-            return (*ks.split_tcr_direct)(
+            return (*(narrow ? ks.split_tcr_direct_n : ks.split_tcr_direct))(
                 ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,
                 std::nullopt, false, {})[0];
         }
-        auto parts = (*ks.split_tcr)(
+        auto parts = (*(narrow ? ks.split_tcr_n : ks.split_tcr))(
             ins,
             {Shape{b, hq, tsplits, d}, Shape{b, hq, tsplits, 2}},
             {mlx::core::float32, mlx::core::float32},

@@ -1566,6 +1566,45 @@ Measurements on the final binary, interleaved with Step 81:
 
 TTFT at 512x128 c=8 now matches SGLang's 168 to 171 ms, and 512x2 no longer drops a wave in any run. Throughput is 868 against SGLang's 900 to 903 tok/s, and the remaining gap is decode: TPOT 7.90 against 7.60 ms. Greedy output and the unit tests are covered in the commit; `MLXCEL_PAGED_PREFILL_ROWS=0` keeps the per-row write as the A/B arm.
 
+## Step 84: decode beyond eight rows, and a narrow ring for multi-wave attention
+
+**c=8 decode step against SGLang.** Under nsys, the median eight-row step is 7.68 ms for mlxcel and 7.49 ms for SGLang, and both GPUs are busy for all but 0.14 and 0.04 ms of it. Attributing each kernel's start-to-start time per step gives a net +180 us: NVFP4 gate+up +146, attention +145, the Gemma norms +130, `o_proj` +111 and down +48, against -212 for the q/k/v projections with their norm, RoPE and KV write, and -102 for the activation quantization. SGLang's kernels overlap their neighbours through programmatic dependent launch (734 overlapping starts a step against 304, and 30 against 100 us of sub-microsecond gaps); that is the parked Step 22 patch, worth about 70 us a step here.
+
+Fewer pipeline stages for the 336-CTA gate+up GEMM (three CTAs an SM, so its 2.27 waves fit one) made it slower: 30.1, 26.3 and 24.6 us at three, four and five stages against 23.4 us at the automatic ten, and the step went from 7.68 to 8.12, 7.89 and 7.79 ms. The GEMM is limited per CTA by its pipeline depth, not by the partial last wave. Not kept.
+
+**Beyond eight rows.** 512x128 against SGLang (one run each):
+
+| c | mlxcel tok/s | SGLang tok/s | ratio | TPOT mlxcel / SGLang (ms) |
+|---|---|---|---|---|
+| 16 | 1256, 1296 | 1515 | 83 to 86% | 9.9 / 8.4 |
+| 32 | 1902 | 2398 | 79% | 11.8 / 9.6 |
+| 64 | 2402 | 3412 | 70% | 19.0 / 13.3 |
+
+At c=64 the first run lost 222 of 256 requests to 503 "prefill queue full": the queue bound defaulted to 32 whatever `--parallel` said, and a closed-loop client resubmits a whole wave at once. The default is now the larger of 32 and the slot count (commit abc51245).
+
+The decode step at 64 rows is 15.1 ms against SGLang's 11.0. The sliding-window attention took 85 us a layer (4.2 ms a step): 64 rows of about 580 FP8 tokens are 304 MB a layer, 43 us at 7 TB/s. The ring kernel's 227 KB of shared memory holds one CTA an SM, so 1024 CTAs ran in seven waves, each paying a CTA's fixed start (query and page loads, first copies) and end (merge, output). A launch of more than one wave now takes a narrow ring, four warps of two stages in 76 KB, three CTAs an SM:
+
+| Ring at 64 rows | sliding layer | global layer | c=64 tok/s |
+|---|---|---|---|
+| eight warps, three stages (before) | 85.2 us | 51.5 us | 2349 |
+| four warps, three stages | 78.5 us | 47.0 us | 2467 |
+| two warps, three stages | 73.4 us | 72.4 us | 2393 |
+| four warps, two stages (kept) | 67.6 us | 47.2 us | 2486 |
+| two warps, four stages | 94.3 us | 71.8 us | 2291 |
+
+Serving A/B on the final binary (`MLXCEL_PAGED_RING_NARROW=0` as the off arm, one run each):
+
+| c | on | off | TPOT on / off (ms) |
+|---|---|---|---|
+| 8 | 868.1 | 867.8 | 7.92 / 7.90 |
+| 16 | 1315.8 | 1260.6 | 9.67 / 9.88 |
+| 32 | 1953.4 | 1874.2 | 11.62 / 11.88 |
+| 64 | 2529.9 | 2475.6 | 17.64 / 18.54 |
+
+Eight rows fit one wave and keep the eight-warp ring. A new test runs 40 rows (640 sliding and 160 global CTAs): RMS against the gathered window 3.246e-4 at head dim 256 and 3.218e-4 at 512, against 3.245e-4 and 3.217e-4 with the narrow ring off; templating the narrow launch with eight warps fails it at RMS 0.61. The logit trace cannot judge this change: its row zero takes the SDPA decode path, so a broken narrow ring traced identical. Greedy serving output cannot either, since two runs of the same binary at 32 concurrent requests agreed on only 14 of 32 completions.
+
+Remaining at c=64 (step 14.3 ms against 11.0): the Gemma norm kernels +995 us (13 us each: at 64 rows and above they take the 128-thread prefill layout, and that layout also runs 16K-row prefills at about 1 TB/s), attention +940 us, q/k/v as three GEMMs where SGLang runs one +330 us, the MLP +317 us and sampling +457 us.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1661,4 +1700,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Cohort prefill and SGLang-sized caps by default (Step 81) | done: 512x128 c=8 845.7 tok/s, 2048x128 c=8 390.5 tok/s, 512x2 37.4 req/s; c=1 unchanged |
 | Batched cohort KV write into the pool (Step 82) | parked, then done in Step 83 |
 | Batched cohort KV write with reused pair arrays; warm-ups do not open the admission window (Step 83) | done: 512x128 c=8 868 tok/s, TTFT 170 ms (SGLang 168 to 171); 512x2 42 req/s; c=16 1256 tok/s; c=1 unchanged |
+| c=8 decode against SGLang; fewer W4A4 stages (Step 84) | measured: +180 us a step, spread; fewer stages slower |
+| Default prefill queue below `--parallel` (Step 84) | done: at least the slot count |
+| Narrow ring for multi-wave paged attention (Step 84) | done: c=16 +4.4%, c=32 +4.2%, c=64 +2.2%; c=8 unchanged |
+| Gemma norm kernels at 64 rows and in large prefills | open: 13 us at 64 rows, about 1 TB/s at 16K rows |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
