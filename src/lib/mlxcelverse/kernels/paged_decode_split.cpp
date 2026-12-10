@@ -551,7 +551,9 @@ constexpr const char* TCR_SOURCE = R"(
         const unsigned char* st = my_ring + (j % Stages) * STAGE;
         const int tb = t0 + (j * P + pr) * 16;
 
-        float s[4] = {0.f, 0.f, 0.f, 0.f};
+        // Two accumulators, so the score MMAs form two dependent chains of
+        // D / 32 instead of one of D / 16 (Report Step 89).
+        float sa[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
         for (int i = 0; i < D / 64; i++) {
             const uint4 k0 = *reinterpret_cast<const uint4*>(st + g * RK + (4 * i + t) * 16);
@@ -567,10 +569,11 @@ constexpr const char* TCR_SOURCE = R"(
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
+                    : "+f"(sa[w & 1][0]), "+f"(sa[w & 1][1]), "+f"(sa[w & 1][2]), "+f"(sa[w & 1][3])
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qf[4 * i + w][0]), "r"(qf[4 * i + w][1]));
             }
         }
+        float s[4] = {sa[0][0] + sa[1][0], sa[0][1] + sa[1][1], sa[0][2] + sa[1][2], sa[0][3] + sa[1][3]};
         if (tb + g >= t1) {
             s[0] = -INFINITY;
             s[1] = -INFINITY;
@@ -602,6 +605,18 @@ constexpr const char* TCR_SOURCE = R"(
         unsigned int b0, b1;
         asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b0) : "r"(hp01));
         asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b1) : "r"(hp23));
+        // Once the running max settles, f0 and f1 are exactly 1 and the
+        // rescale below is the identity; skip its 4 * MT multiplies then.
+        const bool rescale = __any_sync(0xffffffffu, f0 != 1.f || f1 != 1.f);
+        if (rescale) {
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                oacc[mt][0] *= f0;
+                oacc[mt][1] *= f1;
+                oacc[mt][2] *= f0;
+                oacc[mt][3] *= f1;
+            }
+        }
 
         // V: lane g of warp wi owns dims (8 (2 wi + i) + g) * 16 + {0..15},
         // i < 2, of keys 2t, 2t+1, 2t+8, 2t+9; m-tile 8i + q8 reads byte
@@ -629,10 +644,6 @@ constexpr const char* TCR_SOURCE = R"(
                 const unsigned int a1 = cvt2(x01 >> 16);
                 const unsigned int a2 = cvt2(x23 & 0xffffu);
                 const unsigned int a3 = cvt2(x23 >> 16);
-                oacc[mt][0] *= f0;
-                oacc[mt][1] *= f1;
-                oacc[mt][2] *= f0;
-                oacc[mt][3] *= f1;
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"

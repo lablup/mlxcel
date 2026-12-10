@@ -1683,6 +1683,29 @@ Attention is the larger remaining gap at c=64: the sliding layer takes 67.6 us a
 
 Wave quantization (1024 CTAs at three a SM is 2.3 waves) is not it: more, smaller CTAs ran no faster. The FP8 conversion is not it either. A standalone read of the same bytes with the same grid reaches 5.8 to 5.9 TB/s in both the token-major layout the pool uses and a head-major page layout (57 us for 640 tokens a row, about 52 us at this workload's lengths), so SGLang's kernel runs at the read roofline and the layout is not the difference. What remains is inside the ring kernel's pipeline.
 
+## Step 89: a shorter dependent chain per ring tile
+
+Step 88 left the sliding ring kernel at 67.6 us against SGLang's 52.5 at 64 rows. Builds that drop one part of the work locate the rest (c=64 nsys, average per call):
+
+| Ring kernel variant | sliding | global |
+|---|---|---|
+| as shipped | 67.6 us | 47.2 us |
+| loads and waits only, no compute (wrong output) | 53.5 | 38.4 |
+| score MMAs removed | 64.0 | 48.9 |
+| PV MMAs removed | 67.0 | 49.6 |
+| FP8 conversion removed | 70.2 | 50.1 |
+
+The loads alone run at SGLang's time; 14 us of compute is not hidden behind them, and no single piece of it accounts for that. Step 84's sweep agrees: two warps with four stages kept more bytes in flight than four warps with two and ran slower (94.3 against 67.6 us), so what limits the kernel is how long each warp's chain per tile is against how many warps an SM holds (twelve, at three CTAs of four). Two changes shorten the chain. The score MMAs accumulate into two sets of registers, two dependent chains of D / 32 instead of one of D / 16, added at the end. And the output rescale by the running-max factor, 4 x MT multiplies a tile, is skipped when no lane's max moved, since the factor is then exactly 1.
+
+| c=64 | Step 89 | Step 88 |
+|---|---|---|
+| sliding attention | 64.1 us | 67.6 us |
+| global attention | 46.3 us | 47.2 us |
+| 512x128 tok/s, two rounds | 2795.1, 2759.0 (TPOT 15.28, 15.43 ms) | 2792.4, 2741.4 (TPOT 15.52, 15.66 ms) |
+| c=8 tok/s | 878.3 | 880.0 |
+
+The two accumulators change the order of the fp32 sum over head dims; the paged attention tests (309, including the ring kernels against the gathered window at 40 rows) pass. The global layer is slow even with loads only (38.4 against 29.8 us), which is a separate problem: 256 CTAs of two warp pairs at 64 rows.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1784,5 +1807,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
-| Attention ring kernel at 64 rows | open: 67.6 vs 52.5 us sliding; not waves, conversion or layout |
+| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; open: compute chain not hidden (52.5 us SGLang), global loads 38.4 vs 29.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
