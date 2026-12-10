@@ -408,7 +408,13 @@ impl BatchScheduler {
                     };
                     match received {
                         Ok(req) => {
-                            if self.handle_incoming(req) || self.coalesce_after_idle_wake() {
+                            // Only a generation request opens the window: a
+                            // prompt-cache warm-up arrives as each request
+                            // completes, before the client's next burst.
+                            let opens_window = super::admission::opens_admission_window(&req);
+                            if self.handle_incoming(req)
+                                || (opens_window && self.coalesce_after_idle_wake())
+                            {
                                 break;
                             }
                             self.publish_metrics();

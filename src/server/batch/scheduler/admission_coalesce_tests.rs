@@ -172,3 +172,26 @@ fn a_wake_long_after_the_last_departure_is_cold() {
         None
     );
 }
+
+#[test]
+fn only_a_generation_request_opens_the_window() {
+    use crate::server::model_provider::ModelRequest;
+    let warmup = ModelRequest::PromptCacheWarmup {
+        tokens: vec![1, 2, 3],
+        ctx: crate::server::config::PromptCacheRequestContext {
+            model_id: "m".to_string(),
+            lora_id: None,
+            template_sig: "t".to_string(),
+            session_key: "s".to_string(),
+            mm_digest: crate::server::prompt_cache::key::MultimodalDigest::empty(),
+            history_prompt: None,
+            history_prefix_tokens: None,
+            root_prompt: None,
+            root_prefix_tokens: None,
+            snapshot_lineage: Default::default(),
+            model_reasoning_effort: None,
+        },
+    };
+    assert!(!super::opens_admission_window(&warmup));
+    assert!(!super::opens_admission_window(&ModelRequest::Shutdown));
+}

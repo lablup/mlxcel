@@ -100,8 +100,11 @@ impl BatchScheduler {
         let mut more = expected.map_or(usize::MAX, |n| n - 1);
         let mut shutdown = false;
         let ended = receive_burst(&rx, gap, |req| {
+            let counts = opens_admission_window(&req);
             shutdown = self.handle_incoming(req);
-            more -= 1;
+            if counts {
+                more -= 1;
+            }
             shutdown || more == 0
         });
         self.request_rx = rx;
@@ -1050,6 +1053,16 @@ pub(super) fn parse_admission_coalesce_us(value: Option<&str>) -> Option<std::ti
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_US);
     (us > 0).then(|| std::time::Duration::from_micros(us))
+}
+
+/// Whether `req` opens the idle-wake admission window and counts toward its
+/// burst. A prompt-cache warm-up does neither: the HTTP side sends one as each
+/// request completes, so a closed-loop client's warm-ups reach the idle
+/// scheduler a few milliseconds before its next requests. Counted, they used
+/// up the window and the finished-row count, and the real burst then woke
+/// cold and waited out the whole gap (Gemma 4 sm_100 report, Step 83).
+pub(super) fn opens_admission_window(req: &ModelRequest) -> bool {
+    matches!(req, ModelRequest::Generate { .. })
 }
 
 /// Receive from `rx` while each message arrives within `gap` of the one
