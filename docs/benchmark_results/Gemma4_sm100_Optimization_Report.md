@@ -1757,6 +1757,36 @@ The paged attention tests pass, including the gathered-window tests at 4 rows (o
 
 Against SGLang the 64-row decode step is now 0.95 ms longer. Attention is 0.6 ms of that: the sliding layer 61.9 against 52.5 us (50 layers) and the global layer 36.7 against 29.8 us (10 layers). The rest is the MLP GEMMs (44.0 against 40.2 us a layer), the global layers' head norm and RoPE (18.6 against 11.4 us) and the sampler.
 
+## Step 92: the ring kernel's copy issue, and two warps a tile again at head dim 512
+
+**Balancing the launch (negative).** Step 91's harness shows the sliding kernel's time rising in steps with the waves of CTAs (16 rows a step at three CTAs an SM on 148 SMs): 38.6 us at 1.01 waves (28 rows), 59.6 at 2.02 (56 rows), 61.1 at 2.3 (64 rows), 94.5 at 4.0 (111 rows). A stream-K launch (one CTA per resident slot, each taking an equal run of the launch's tiles across row boundaries, pieces cut by a run boundary merged by the CTA whose atomic count completes the item) was correct and slower, 67.7 against 61.3 us: CTAs with equal tile counts finished between 52 and 68 us, and the launch as a whole moved about 5 TB/s. The patch is kept out of the tree.
+
+**Where the instructions go.** A compute-only build (no copies) takes 26.6 us and a load-only build 53.2 us, so the full kernel's 61.1 us is not one or the other. The SASS of the main loop showed that each 16-byte copy cost about 40 instructions: the page lookup, a division, two 64-bit products and a branch for keys past the end, sixteen times a tile, as many instructions as the tile's math. A tile's 16 keys lie on at most two pages, so the copy now looks up the one or two pool rows once a tile and adds each key's offset to a page base, and keys past the end keep a valid address and copy zero bytes.
+
+| Harness, 64 rows, 580 tokens | sliding (d256) | global (d512) |
+|---|---|---|
+| Step 91 | 61.1 us | 38.7 us (four warps a tile) |
+| Per-tile page bases, two warps a tile at d512, two stages | 56.4 | 34.7 |
+| same, three stages at d512 (two CTAs an SM) | | 33.9 |
+| same, four warps a tile at d512 | | 36.7 |
+
+With the cheaper issue, two warps a tile beat four again at head dim 512 (33.9 against 36.7 us at 64 rows, 19.6 against 20.7 us at 32 rows with eight warps of three stages), so pairs are the default again and `MLXCEL_PAGED_RING512_QUAD=1` keeps the four-warp layout. Beyond one wave the head-dim-512 ring now runs four warps of three stages (108 KB, two CTAs an SM). At head dim 256 three warps a CTA beat four at 32 and 64 rows (32.1 and 54.2 against 36.2 and 56.2 us) and lost at 16, 24, 48 and 96 rows, so the four-warp ring stays.
+
+| c=64 serving profile | Step 92 | Step 91 |
+|---|---|---|
+| sliding attention | 56.6 us | 61.9 us |
+| global attention | 32.5 us | 36.7 us |
+| decode step at 64 rows (median) | 11.59 ms | 11.93 ms (SGLang 10.98) |
+
+| 512x128 | Step 92 | Step 91 |
+|---|---|---|
+| c=64, two rounds | 2897.0, 2856.3 tok/s (TPOT 14.78, 14.84 ms) | 2813.8, 2873.6 tok/s (TPOT 15.24, 15.11 ms) |
+| c=32, three rounds | 2047.5, 2075.1, 2098.1 (TPOT 10.70, 10.50, 10.41) | 2071.2, 2065.9, 2055.3 (TPOT 10.55, 10.76, 10.64) |
+| c=16 | 1437.0 (TPOT 8.68) | 1416.3 (TPOT 8.90) |
+| c=8 | 888.6 (TPOT 7.76) | 884.3 (TPOT 7.79) |
+
+The page-boundary arithmetic is new, and the existing tests could not see a mistake in it: each test row's pages were consecutive pool rows, so stepping from a page into the next pool row instead of the row's next page read the right keys. The 40-row test now writes every row's first half before any second half, so a row's pages break in the middle; taking the first key of the second page from the first page's base (`key <= brk`) fails it at RMS 2.9e-2, and the kernel as committed passes at the earlier RMS (3.246e-4 and 3.218e-4). The paged cache tests (179) pass.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1858,5 +1888,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
-| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: sliding 61.9 us, global 46.3 to 36.7 us (four warps a tile); open: sliding 61.9 against 52.5 us SGLang (load-only 53.2), global 36.7 against 29.8 |
+| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

@@ -502,27 +502,34 @@ constexpr const char* TCR_SOURCE = R"(
     constexpr int KS = 32 * WP / (D / 16);
     static_assert(KS >= 1 && 16 % KS == 0, "ring kernel: keys a copy step");
     const int lp = wi * 32 + lane;
+    // A tile's 16 keys lie on at most two pages: their pool rows are looked
+    // up once a tile and each key's address is a page base plus its offset
+    // (Report Step 92: the per-key lookup, division and 64-bit products were
+    // about 40 instructions a copy, as many as the tile's math).
+    const int kq = lp / (D / 16);
+    const int ck_off = (lp % (D / 16)) * 16;
+    const int tstride = hkv * D;
     auto issue = [&](int jt) {
         const int tb = t0 + (jt * P + pr) * 16;
         unsigned char* st = my_ring + (jt % Stages) * STAGE;
-        const int ck = lp % (D / 16);
+        const int a0 = fpo + tb;
+        const int pg0 = a0 / PageSize;
+        const int pg1 = (fpo + min(tb + 15, t1 - 1)) / PageSize;
+        const int r0 = rows_cached ? s_rows[pg0 - first_page] : indices[pb + pg0];
+        const int r1 = pg1 == pg0 ? r0 : (rows_cached ? s_rows[pg1 - first_page] : indices[pb + pg1]);
+        const size_t o0 = (size_t)r0 * PageSize * tstride + head_off + ck_off;
+        const size_t o1 = (size_t)r1 * PageSize * tstride + head_off + ck_off;
+        // Keys before `brk` sit on the first page.
+        const int brk = (pg0 + 1) * PageSize - a0;
+        const int e0 = a0 - pg0 * PageSize;
         #pragma unroll
         for (int kk = 0; kk < 16 / KS; kk++) {
-            const int key = KS * kk + lp / (D / 16);
-            const int tok = tb + key;
-            const bool ok = tok < t1;
-            size_t base = 0;
-            if (ok) {
-                const int a = fpo + tok;
-                const int pg = a / PageSize;
-                const int e = a - pg * PageSize;
-                const size_t row = rows_cached ? (size_t)s_rows[pg - first_page]
-                                               : (size_t)indices[pb + pg];
-                base = (row * PageSize + e) * token_stride + head_off + ck * 16;
-            }
-            const unsigned dk = (unsigned)__cvta_generic_to_shared(st + key * RK + ck * 16);
-            const unsigned dv = (unsigned)__cvta_generic_to_shared(st + SK + key * RV + ck * 16);
-            const int nb = ok ? 16 : 0;
+            const int key = KS * kk + kq;
+            const bool first = key < brk;
+            const size_t base = (first ? o0 : o1) + (size_t)((first ? e0 + key : key - brk) * tstride);
+            const unsigned dk = (unsigned)__cvta_generic_to_shared(st + key * RK + ck_off);
+            const unsigned dv = (unsigned)__cvta_generic_to_shared(st + SK + key * RV + ck_off);
+            const int nb = tb + key < t1 ? 16 : 0;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                          :: "r"(dk), "l"(k_pool + base), "r"(nb));
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
@@ -918,23 +925,25 @@ constexpr int kRingSmemBytesNarrow = kRingWarpsNarrow * kRingStagesNarrow * (16 
 constexpr int ring512_smem(int warps, int wpair, int stages) {
     return (warps / wpair) * stages * (16 * 576 + 16 * 528) + warps * 32 * 4 * 4;
 }
-// Four warps a tile at head dim 512 (Report Step 91): each scores and
-// accumulates 128 dims, so a warp's chain per tile is half the pair's and it
-// holds about 110 registers. One-wave launches take sixteen warps of three
-// stages (four tiles in flight, one CTA an SM); wider launches eight warps
-// of three stages in 108 KB, two CTAs an SM. Gemma 4 31B on a B200, 580
-// tokens: 64 rows 44.5 to 38.7 us, 32 rows 22.8 to 21.1 us.
-// `MLXCEL_PAGED_RING512_QUAD=0` keeps two warps a tile.
+// Head dim 512 (Report Steps 91 and 92): the warps sharing a tile split its
+// scoring. A launch of more than one wave runs four warps (two tiles) of
+// three stages in 108 KB, two CTAs an SM; one wave keeps eight warps of three
+// stages. Gemma 4 31B on a B200, 580 tokens: 64 rows 48.2 to 33.9 us, 32
+// rows 22.8 to 19.6 us. `MLXCEL_PAGED_RING512_QUAD=1` has four warps share a
+// tile instead (eight warps a CTA beyond one wave, sixteen within), which won
+// before the copy issue was rewritten (Step 92) and now loses 2.7 us at 64
+// rows.
 constexpr int kRing512Warps = 16;
 constexpr int kRing512WarpsNarrow = 8;
 constexpr int kRing512Stages = 3;
-constexpr int kRing512SmemNarrow = ring512_smem(kRing512WarpsNarrow, 4, kRing512Stages);
+constexpr int kRing512SmemNarrow =
+    ring512_smem(kRing512WarpsNarrow, 4, kRing512Stages) > ring512_smem(kRingWarpsNarrow, 2, kRing512Stages)
+        ? ring512_smem(kRing512WarpsNarrow, 4, kRing512Stages)
+        : ring512_smem(kRingWarpsNarrow, 2, kRing512Stages);
 static_assert(ring512_smem(kRing512Warps, 4, kRing512Stages) <= kRingSmemBytes,
               "ring smem at head dim 512");
 static_assert(ring512_smem(kRingWarps, 2, kRingStages) <= kRingSmemBytes,
               "pair ring smem at head dim 512");
-static_assert(ring512_smem(kRingWarpsNarrow, 2, kRingStagesNarrow) <= kRingSmemBytesNarrow,
-              "narrow pair ring smem at head dim 512");
 
 struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_float;
@@ -1193,13 +1202,13 @@ mlx::core::array paged_decode_split(
             (narrow_env != 0 && tblocks * tsplits * b > sm_count());
         static const bool quad512 = [] {
             const char* v = std::getenv("MLXCEL_PAGED_RING512_QUAD");
-            return !(v && std::string(v) == "0");
+            return v && std::string(v) == "1";
         }();
         const bool quad = d == 512 && quad512;
         const int wpair = quad ? 4 : d / 256;
         const int ring_warps = quad ? (narrow ? kRing512WarpsNarrow : kRing512Warps)
                                     : (narrow ? kRingWarpsNarrow : kRingWarps);
-        const int stages = quad ? kRing512Stages : (narrow ? kRingStagesNarrow : kRingStages);
+        const int stages = d == 512 ? kRing512Stages : (narrow ? kRingStagesNarrow : kRingStages);
         std::vector<std::pair<std::string, TemplateArg>> tcr_args = {
             {"Dim", d},
             {"G", tg},
@@ -1215,12 +1224,13 @@ mlx::core::array paged_decode_split(
         };
         const auto grid = std::make_tuple(32 * ring_warps * tblocks, tsplits, b);
         const auto block = std::make_tuple(32 * ring_warps, 1, 1);
-        // The narrow quad ring has its own shared memory size; the one-wave
-        // quad ring fits the eight-warp ring's.
-        auto& direct = quad && narrow ? ks.split_tcr_direct_q
-                       : narrow       ? ks.split_tcr_direct_n
-                                      : ks.split_tcr_direct;
-        auto& split_k = quad && narrow ? ks.split_tcr_q : narrow ? ks.split_tcr_n : ks.split_tcr;
+        // The narrow head-dim-512 ring (three stages) has its own shared
+        // memory size; the one-wave ring at either head dim fits 227 KB.
+        const bool n512 = d == 512 && narrow;
+        auto& direct = n512 ? ks.split_tcr_direct_q
+                       : narrow ? ks.split_tcr_direct_n
+                                : ks.split_tcr_direct;
+        auto& split_k = n512 ? ks.split_tcr_q : narrow ? ks.split_tcr_n : ks.split_tcr;
         if (tsplits == 1) {
             return (*direct)(
                 ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,

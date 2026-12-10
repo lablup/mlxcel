@@ -718,3 +718,7 @@ s91-01,2026-12-11,91-ring-fixed-cost,harness,merge factors once + 128-byte ring 
 s91-02,2026-12-11,91-ring-fixed-cost,harness,d512 four warps a tile (8 warps 3 stages),nvcc -O3,n/a,64 rows 580 tokens,global attention,38.7,us,"44.5 pairs; split-score pairs 42.2; load-only 29.6"
 s91-03,2026-12-11,91-ring-fixed-cost,profile,all Step 91 changes,test-fast,on,512x128 c=64,global attention,36.7,us,"46.3 before; sliding 61.9 vs 64.1; step 11.93 vs 12.12 ms"
 s91-04,2026-12-11,91-ring-fixed-cost,serving,all Step 91 changes,test-fast,on,512x128 c=64,throughput,2807.0,tok/s,"Step 89 2771.5; round 2 2805.3 vs 2792.4; c=32 2098.5 vs 1981.7; c=16 1328.0 vs 1331.2; c=8 885.9 vs 881.0"
+s92-01,2026-12-11,92-ring-issue,harness,stream-K launch (equal tile runs per resident CTA),nvcc -O3,n/a,64 rows 580 tokens,sliding attention,67.7,us,"61.3 per-item CTAs; negative, reverted"
+s92-02,2026-12-11,92-ring-issue,harness,per-tile page bases in the copy issue; d512 pairs 3 stages,nvcc -O3,n/a,64 rows 580 tokens,sliding attention,56.4,us,"61.1 before; global 33.9 vs 38.7 (quad) / 36.7 (quad with new issue)"
+s92-03,2026-12-11,92-ring-issue,profile,all Step 92 changes,test-fast,on,512x128 c=64,sliding attention,56.6,us,"61.9 before; global 32.5 vs 36.7; step 11.59 vs 11.93 ms"
+s92-04,2026-12-11,92-ring-issue,serving,all Step 92 changes,test-fast,on,512x128 c=64,TPOT,14.78,ms,"Step 91 15.24; round 2 14.84 vs 15.11; tok/s 2897.0/2856.3 vs 2813.8/2873.6; c=32 x3 2047.5/2075.1/2098.1 vs 2071.2/2065.9/2055.3; c=16 1437.0 vs 1416.3; c=8 888.6 vs 884.3"

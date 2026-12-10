@@ -401,7 +401,8 @@ fn paged_decode_split_matches_the_gathered_window() {
 /// Forty rows put more than one wave of CTAs on a B200 at both head dims
 /// (640 sliding, 160 global), which takes the narrow four-warp ring
 /// (Report Step 84) instead of the eight-warp one. It must still give the
-/// attention of the gathered visible window.
+/// attention of the gathered visible window, also where a row's pages are
+/// not consecutive in the pool (Report Step 92).
 #[test]
 fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
     if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
@@ -414,14 +415,38 @@ fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
     for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
         let mut p = pool(1, PagedKvDtype::Fp8E4m3);
         p.set_slab_blocks(4096).unwrap();
+        // Each row is written in two halves, every row's first half before
+        // any second half, so a row's pages are not consecutive pool rows
+        // past its midpoint: a kernel that steps from one page into the
+        // next pool row instead of the row's next page reads another row's
+        // keys there.
         let mut states = Vec::new();
+        let mut kv = Vec::new();
         for (i, &n) in lens.iter().enumerate() {
             let k = random(140 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
             let v = random(260 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let half = (n / 2) as i32;
             let mut s = PagedSequenceState::new(p.layout());
-            p.write_prefill(&mut s, 0, &k, &v).unwrap();
-            s.layer_mut(0).unwrap().logical_start = (i * 13) % 50;
+            p.write_prefill(
+                &mut s,
+                0,
+                &ffi::slice(&k, &[0, 0, 0, 0], &[1, hkv, half, d]),
+                &ffi::slice(&v, &[0, 0, 0, 0], &[1, hkv, half, d]),
+            )
+            .unwrap();
             states.push(s);
+            kv.push((k, v, half, n as i32));
+        }
+        for (i, (k, v, half, n)) in kv.iter().enumerate() {
+            let s = &mut states[i];
+            p.write_prefill(
+                s,
+                0,
+                &ffi::slice(k, &[0, 0, *half, 0], &[1, hkv, *n, d]),
+                &ffi::slice(v, &[0, 0, *half, 0], &[1, hkv, *n, d]),
+            )
+            .unwrap();
+            s.layer_mut(0).unwrap().logical_start = (i * 13) % 50;
         }
         let q = random(9, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
         let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
