@@ -805,6 +805,17 @@ impl LayerState {
         }
     }
 
+    /// The pool-backed [`KVCache`] this layer writes its K/V through, for the
+    /// batched cohort write ([`KVCache::update_and_fetch_paged_rows`]).
+    fn pool_kv_mut(&mut self) -> Option<&mut KVCache> {
+        let kv = match self {
+            Self::Kv(kv) | Self::KvWithAux { kv, .. } => kv,
+            Self::PagedSliding(cache) => cache.kv_mut(),
+            _ => return None,
+        };
+        kv.paged_backing.is_some().then_some(kv)
+    }
+
     /// Whether `rows` (one layer of several sequences) can take a batched
     /// prefill write through [`Self::update_and_fetch_rows`]: every row holds
     /// the same storage with no tokens yet, so each returns a window of the
@@ -833,6 +844,15 @@ impl LayerState {
         keys: &MlxArray,
         values: &MlxArray,
     ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        if rows.len() > 1
+            && let Some(mut caches) = rows
+                .iter_mut()
+                .map(|row| row.pool_kv_mut())
+                .collect::<Option<Vec<&mut KVCache>>>()
+            && let Some(fetched) = KVCache::update_and_fetch_paged_rows(&mut caches, keys, values)
+        {
+            return Some(fetched);
+        }
         let mut fetched_k = Vec::with_capacity(rows.len());
         let mut fetched_v = Vec::with_capacity(rows.len());
         for (r, row) in rows.iter_mut().enumerate() {

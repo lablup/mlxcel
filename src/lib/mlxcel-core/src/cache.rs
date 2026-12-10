@@ -3441,6 +3441,79 @@ impl KVCache {
         gathered
     }
 
+    /// [`Self::update_and_fetch`] for a cold cohort of pool-backed caches:
+    /// row `b` of `keys` / `values` (`[B, Hkv, L, D]`) goes to `caches[b]`
+    /// in one batched pool write per side and slab
+    /// ([`PagedBlockPool::write_prefill_rows`]), and the windows the rows
+    /// would fetch come back stacked. `None`, having changed nothing, unless
+    /// every cache is pool-backed on one pool and layer with its own sequence
+    /// state and no tokens yet, and the pool takes the batched write; the
+    /// caller then writes row by row.
+    ///
+    /// A cold row's window is its own fresh tokens: the last
+    /// `min(visible_len, L)` of them, at their computed precision on an FP8
+    /// pool ([`paged_fp8_fresh_tail`]) and bit-identical to the stored rows on
+    /// a float pool, so the window is a slice of `keys` and needs no gather.
+    ///
+    /// Used by: `LayerState::update_and_fetch_rows` (Gemma 4 cohort prefill).
+    pub(crate) fn update_and_fetch_paged_rows(
+        caches: &mut [&mut KVCache],
+        keys: &MlxArray,
+        values: &MlxArray,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        let first = caches.first()?.paged_backing.as_ref()?;
+        let (pool_rc, layer_idx) = (first.pool.clone(), first.layer_idx);
+        let mut states: Vec<Rc<RefCell<PagedSequenceState>>> = Vec::with_capacity(caches.len());
+        for cache in caches.iter() {
+            let backing = cache.paged_backing.as_ref()?;
+            if cache.offset != 0
+                || backing.layer_idx != layer_idx
+                || !Rc::ptr_eq(&backing.pool, &pool_rc)
+                || states.iter().any(|s| Rc::ptr_eq(s, &backing.state))
+            {
+                return None;
+            }
+            states.push(backing.state.clone());
+        }
+        let shape = ffi::array_shape(keys);
+        let n_new = *shape.get(2)?;
+        let mut guards: Vec<std::cell::RefMut<'_, PagedSequenceState>> =
+            states.iter().map(|s| s.borrow_mut()).collect();
+        let visible = {
+            let mut refs: Vec<&mut PagedSequenceState> =
+                guards.iter_mut().map(|g| &mut **g).collect();
+            let wrote = pool_rc
+                .borrow_mut()
+                .write_prefill_rows(&mut refs, layer_idx, keys, values)
+                .expect("PagedBlockPool::write_prefill_rows failed");
+            if !wrote {
+                return None;
+            }
+            let lens: Vec<i32> = refs
+                .iter()
+                .map(|s| s.layer(layer_idx).map_or(0, |l| l.visible_len() as i32))
+                .collect();
+            lens
+        };
+        drop(guards);
+        for cache in caches.iter_mut() {
+            cache.offset += n_new;
+        }
+        let keep = visible[0].min(n_new);
+        assert!(
+            keep > 0 && visible.iter().all(|&v| v.min(n_new) == keep),
+            "cohort prefill: rows kept windows of different lengths ({visible:?})"
+        );
+        let tail = |a: &MlxArray| {
+            ffi::slice(
+                a,
+                &[0, 0, n_new - keep, 0],
+                &[shape[0], shape[1], n_new, shape[3]],
+            )
+        };
+        Some((tail(keys), tail(values)))
+    }
+
     /// Pool-write half of the pool-backed cache path: append the new K/V
     /// tokens to this layer's tail inside the shared [`PagedBlockPool`]
     /// (`write_prefill` handles both bulk prefill and a single decode token)

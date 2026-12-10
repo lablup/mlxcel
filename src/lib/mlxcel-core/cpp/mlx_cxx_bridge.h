@@ -3244,6 +3244,12 @@ std::unique_ptr<MlxArray> inplace_scatter_rows(
     const MlxArray& dst,
     const MlxArray& src,
     const MlxArray& pairs);
+// The functional form, `mlxcel::turbo::scatter_rows`: shares `dst`'s buffer
+// only when MLX may donate it, copies `dst` otherwise.
+std::unique_ptr<MlxArray> scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

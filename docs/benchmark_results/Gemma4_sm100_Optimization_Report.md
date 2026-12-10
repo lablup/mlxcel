@@ -1534,9 +1534,37 @@ At 2048x128 c=8 the batched write gave 381.1 and 378.9 tok/s against 386.8 and 3
 
 The profile explains part of it. The seven rows now sample 17.6 ms after the prefill instead of 56.6, and the first decode starts 30 to 35 ms after it instead of 51 to 76. But the span from the last decode of the previous wave to the next prefill grew from 34 to 36 ms to 61 to 130 ms, with 8 to 15 ms host stalls carrying no NVTX range. That pattern fits a full-slab copy (a fresh multi-hundred-megabyte allocation) when a slab cannot be donated, but it was not confirmed.
 
-With the batched write off (the 16-byte kernels still on, used by decode), the binary matched Step 81: 844.0 and 843.1 tok/s, TPOT 7.93 and 7.95 ms. The patch is in `src/lib/mlxcelverse/parked/paged-cohort-prefill-rows.patch`.
+With the batched write off (the 16-byte kernels still on, used by decode), the binary matched Step 81: 844.0 and 843.1 tok/s, TPOT 7.93 and 7.95 ms. The patch was parked here; Step 83 found that the loss was host time staging the pair arrays, not slab copies, and landed it.
 
 A side finding for anyone editing these kernels: MLX's CUDA JIT caches compiled modules on disk by module name. A negative control that edited the scatter kernel source still passed until the module name changed. Bump the module name (`mlxcel_kv_scatter_rows_v2`) with any kernel source change.
+
+## Step 83: batched cohort KV write with reused pair arrays, and the admission window ignores warm-ups
+
+Step 82's batched write lost because of host time, not slab copies. Two checks ruled the copies out: an in-place form of the write (no copy possible) served 823.2 and 814.7 tok/s against 849.2 and 846.2 for Step 81, the same loss, and its profile still showed the gap before each prefill growing. A timing trace of the scheduler and the cohort prefill (start, graph built, logits evaluated, each row finished) then split the eight-row cohort's host time:
+
+| Phase | Step 81 (per-row write) | Step 82 (batched write) |
+|---|---|---|
+| prefill start to graph built | 12 ms | 127 ms |
+| graph built to logits evaluated | 142 ms | 148 ms |
+| logits to first row sampled | 37 ms | 5.6 ms |
+
+Section timers inside `write_prefill_rows` put 28 to 104 ms of each cohort's build in one call: staging the `[n, 2]` int32 pair array for each layer and slab. Outside a decode step `stage_i32` builds the array from host data, which takes a fresh unified (`cudaMallocManaged`) allocation that the host then faults in page by page, about 67 KB a call and 60 to 120 calls per cohort. The CUDA API time in that window was only a few ms, which fits page-fault cost on the CPU rather than driver calls.
+
+Every layer of a kind assigns its rows the same way, so the pairs repeat from layer to layer. `PagedBlockPool` now keeps the device arrays of the last four pair lists and reuses one when the next layer's pairs match exactly, so a cohort uploads a handful instead of one per layer and slab. The traced build fell to 6.7 ms (staging under 1.1 ms), and the first row samples 4 ms after the logits. Since the in-place form then matched the functional one (867.6 and 868.5 tok/s against 869.4 and 868.2), the functional `scatter_rows` stays and the in-place switch was dropped.
+
+The same trace showed a second, smaller loss. As each request completes, the HTTP side sends a prompt-cache warm-up. A closed-loop client's eight warm-ups woke the idle scheduler about 8 ms before its next eight requests, opened the Step 80 window, counted as the burst, and cleared the finished-row count. The real requests then woke a cold window and waited out the full 5 ms gap after the last one. Only generation requests now open the window or count toward the burst (shared scheduler, every model); in the trace the window closed 0.7 ms after the first request instead of 5 ms after the last. On its own it measured 842.8 and 843.2 tok/s at 512x128 c=8, within noise of Step 81.
+
+Measurements on the final binary, interleaved with Step 81:
+
+| Shape | Step 81 | Step 83 |
+|---|---|---|
+| 512x128 c=8 | 846.7, 839.1 tok/s; TTFT 197.9, 206.6 ms | 867.1, 868.5 tok/s; TTFT 170.7, 169.5 ms |
+| 2048x128 c=8 | 389.9, 391.6 tok/s | 394.5, 397.9 tok/s |
+| 512x2 c=8 | 37.44, 30.58, 37.41 req/s | 41.67, 42.02, 42.10 req/s |
+| 512x128 c=1 | 134.8 tok/s, TTFT 44.7 ms | 134.8 tok/s, TTFT 45.5 ms |
+| 512x128 c=16 | 1149.8 tok/s, TTFT 435 ms | 1256.3 tok/s, TTFT 361 ms |
+
+TTFT at 512x128 c=8 now matches SGLang's 168 to 171 ms, and 512x2 no longer drops a wave in any run. Throughput is 868 against SGLang's 900 to 903 tok/s, and the remaining gap is decode: TPOT 7.90 against 7.60 ms. Greedy output and the unit tests are covered in the commit; `MLXCEL_PAGED_PREFILL_ROWS=0` keeps the per-row write as the A/B arm.
 
 ## Build times on this host
 
@@ -1631,5 +1659,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Static NVFP4 activation quantization at prefill (Step 79) | open: 1.7 TB/s; exp tanh and four groups per thread both unchanged |
 | Idle-wake admission window (Step 80) | done, default 5 ms: with large cohorts 512x128 844.5 tok/s, TPOT 7.93 ms; c=1 unchanged |
 | Cohort prefill and SGLang-sized caps by default (Step 81) | done: 512x128 c=8 845.7 tok/s, 2048x128 c=8 390.5 tok/s, 512x2 37.4 req/s; c=1 unchanged |
-| Batched cohort KV write into the pool (Step 82) | parked: rows sample 39 ms sooner but the next prefill stalls; 512x128 c=8 816 against 843 tok/s |
+| Batched cohort KV write into the pool (Step 82) | parked, then done in Step 83 |
+| Batched cohort KV write with reused pair arrays; warm-ups do not open the admission window (Step 83) | done: 512x128 c=8 868 tok/s, TTFT 170 ms (SGLang 168 to 171); 512x2 42 req/s; c=16 1256 tok/s; c=1 unchanged |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

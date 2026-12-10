@@ -51,4 +51,14 @@ mlx::core::array inplace_scatter_rows(
     const mlx::core::array& src,
     const mlx::core::array& pairs);
 
+// `inplace_scatter_rows` as a functional op: the output shares dst's buffer
+// only when MLX may donate it (no other array holds dst), as `slice_update`
+// does, and is a copy of dst with the rows written otherwise. Rows that are
+// fresh or recycled can take it, unlike the in-place form (Gemma 4 sm_100
+// report, Step 82).
+mlx::core::array scatter_rows(
+    const mlx::core::array& dst,
+    const mlx::core::array& src,
+    const mlx::core::array& pairs);
+
 } // namespace mlxcel::turbo

@@ -320,6 +320,9 @@ pub use window::REWIND_RESERVE_BLOCKS;
 #[path = "paged_batch_write.rs"]
 mod batch_write;
 
+#[path = "paged_prefill_rows.rs"]
+mod prefill_rows;
+
 #[path = "paged_fp8.rs"]
 pub(super) mod paged_fp8;
 pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
@@ -543,6 +546,10 @@ pub struct PagedBlockPool {
     free_rows: Vec<Vec<usize>>,
     /// Per-layer monotonic next-row cursor for rows never yet handed out.
     next_row: Vec<usize>,
+    /// Device copies of the most recent cohort prefill write pairs, reused
+    /// while the next layer writes the same rows (see
+    /// `PagedBlockPool::write_prefill_rows`).
+    prefill_pairs_cache: Vec<(Vec<i32>, cxx::UniquePtr<MlxArray>)>,
     /// Optional cap on the total number of distinct physical blocks the pool
     /// may allocate (summed across all layers). `None` = unbounded (the pool
     /// lazily grows on demand, the historical behaviour). When `Some(max)`,
@@ -772,6 +779,7 @@ impl PagedBlockPool {
             pool_meta: vec![None; num_layers],
             block_rows: vec![HashMap::new(); num_layers],
             free_rows: vec![Vec::new(); num_layers],
+            prefill_pairs_cache: Vec::new(),
             next_row: vec![0; num_layers],
             block_budget: None,
             grow_events: 0,

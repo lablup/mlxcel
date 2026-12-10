@@ -2381,6 +2381,12 @@ mod ffi {
             pairs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        /// [`inplace_scatter_rows`] as a functional op: the result shares
+        /// `dst`'s buffer only when MLX may donate it (no other array holds
+        /// `dst`), as `slice_update` does, and is a copy of `dst` with the
+        /// rows written otherwise. Safe for fresh or recycled rows.
+        fn scatter_rows(dst: &MlxArray, src: &MlxArray, pairs: &MlxArray) -> UniquePtr<MlxArray>;
+
         fn sdpa_supports_fast_path(
             q: &MlxArray,
             k: &MlxArray,

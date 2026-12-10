@@ -712,6 +712,14 @@ std::unique_ptr<MlxArray> inplace_scatter_rows(
         mlxcel::turbo::inplace_scatter_rows(dst.inner, src.inner, pairs.inner));
 }
 
+std::unique_ptr<MlxArray> scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs) {
+    return std::make_unique<MlxArray>(
+        mlxcel::turbo::scatter_rows(dst.inner, src.inner, pairs.inner));
+}
+
 // Persistent decode step inputs (#3667).
 // Implementation in `src/lib/mlxcelverse/kernels/step_inputs.cpp`.
 bool step_inputs_available() {
