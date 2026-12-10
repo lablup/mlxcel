@@ -352,11 +352,15 @@ std::pair<int, int> launch_shape(int dim, int n_reads) {
 // Vectors per thread for `rows` rows: one (a thread per vector) for decode-
 // sized batches, `chunks` (a thread per MLX lane) once there are enough rows
 // to fill the GPU with blocks. `MLXCEL_GEMMA_NORM_LANE_ROWS` overrides the
-// threshold (0 keeps one vector per thread at every size).
+// threshold (0 keeps one vector per thread at every size). The threshold was
+// 64, which put a 64-row decode step on the lane layout: 12.4 and 13.2 us
+// for add_norm and add_scale_norm on Gemma 4 31B (B200) against 5.1 and 5.8
+// with a thread per vector (Report Step 85). Prefill chunks of 512 rows and
+// more keep the lane layout.
 int per_thread_vectors(std::int64_t rows, int chunks) {
     static const std::int64_t threshold = [] {
         const char* v = std::getenv("MLXCEL_GEMMA_NORM_LANE_ROWS");
-        return v != nullptr ? std::atoll(v) : std::int64_t{64};
+        return v != nullptr ? std::atoll(v) : std::int64_t{128};
     }();
     return threshold > 0 && rows >= threshold ? chunks : 1;
 }

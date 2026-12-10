@@ -694,3 +694,6 @@ s84-07,2026-12-10,84-decode-highc,serving,narrow ring on vs off,test-fast,on,512
 s84-08,2026-12-10,84-decode-highc,serving,narrow ring on vs off,test-fast,on,512x128 c=32,throughput,1953.4,tok/s,"off 1874.2"
 s84-09,2026-12-10,84-decode-highc,serving,narrow ring on vs off,test-fast,on,512x128 c=64,throughput,2529.9,tok/s,"off 2475.6"
 s84-10,2026-12-10,84-decode-highc,serving,narrow ring on vs off,test-fast,on,512x128 c=8,throughput,868.1,tok/s,"off 867.8"
+s85-01,2026-12-10,85-norm-lane-rows,profile,lane threshold 128 vs 64,test-fast,on,512x128 c=64,add_norm at 64 rows,5.1,us,"12.4 before; add_scale_norm 5.8 vs 13.2; step 13.4 vs 14.3 ms"
+s85-02,2026-12-10,85-norm-lane-rows,serving,lane threshold 128 vs 64,test-fast,on,512x128 c=64,throughput,2656.5,tok/s,"off 2531.4; round 2 2596.1 vs 2508.0"
+s85-03,2026-12-10,85-norm-lane-rows,serving,lane threshold 128 vs 64,test-fast,on,512x128 c=8,throughput,869.5,tok/s,"off 869.5"

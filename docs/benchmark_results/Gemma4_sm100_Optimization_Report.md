@@ -1605,6 +1605,17 @@ Eight rows fit one wave and keep the eight-warp ring. A new test runs 40 rows (6
 
 Remaining at c=64 (step 14.3 ms against 11.0): the Gemma norm kernels +995 us (13 us each: at 64 rows and above they take the 128-thread prefill layout, and that layout also runs 16K-row prefills at about 1 TB/s), attention +940 us, q/k/v as three GEMMs where SGLang runs one +330 us, the MLP +317 us and sampling +457 us.
 
+## Step 85: Gemma norms at 64 decode rows take the one-vector layout
+
+Step 77 put the Gemma sandwich norms on the 128-thread lane layout from 64 rows, for prefill. A 64-row decode step is exactly 64 rows, so it took that layout too: 12.4 and 13.2 us for add_norm and add_scale_norm against 5.1 and 5.8 us with a thread per vector (nsys, c=64 serving). The lane layout now starts at 128 rows (`MLXCEL_GEMMA_NORM_LANE_ROWS` still overrides it); prefill chunks of 512 rows and more are unchanged. The c=64 decode step went from 14.3 to 13.4 ms.
+
+| 512x128 | 128-row threshold | 64-row threshold |
+|---|---|---|
+| c=64, two rounds | 2656.5, 2596.1 tok/s; TPOT 16.59, 16.83 ms | 2531.4, 2508.0 tok/s; TPOT 17.58, 17.95 ms |
+| c=8 | 869.5 tok/s, TPOT 7.92 ms | 869.5 tok/s, TPOT 7.91 ms |
+
+The layout does not change the arithmetic (the reduction follows `rms_norm_small` in both), and the norm unit tests, which check bit-identity with the unfused ops at 64 rows among others, pass.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1703,5 +1714,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | c=8 decode against SGLang; fewer W4A4 stages (Step 84) | measured: +180 us a step, spread; fewer stages slower |
 | Default prefill queue below `--parallel` (Step 84) | done: at least the slot count |
 | Narrow ring for multi-wave paged attention (Step 84) | done: c=16 +4.4%, c=32 +4.2%, c=64 +2.2%; c=8 unchanged |
-| Gemma norm kernels at 64 rows and in large prefills | open: 13 us at 64 rows, about 1 TB/s at 16K rows |
+| Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
+| Gemma norm kernels in large prefills | open: about 2 TB/s at 16K rows, 148 registers a thread |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
