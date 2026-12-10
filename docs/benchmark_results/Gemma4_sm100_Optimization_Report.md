@@ -1515,6 +1515,29 @@ Default-settings serving, the merged binary before Step 80 against this step, tw
 
 Against SGLang (903.5 and 900.1 tok/s, TPOT 7.60 ms, TTFT 168 to 171 ms at 512x128 c=8), the default server is now at 94%. The remaining gap is the eight-row prefill (TTFT 199 against 170 ms) and 0.3 ms of decode step.
 
+## Step 82: batched cohort KV write into the pool (negative, parked)
+
+A profile of the Step 81 defaults showed what follows an eight-row cohort prefill: the first row samples at once, and the other seven sample 50 to 60 ms later, after the GPU sits mostly idle (about 2 ms busy per 10 ms). In that window the host evaluates the cohort's K/V writes into the FP8 block pool. They are lazy until after the logits, and per row, layer and side they are a slice, a transpose, an FP8 encode, two reshapes and a `slice_update`: 960 `ConvertFP8`, 960 `Transpose`, 1440 `SliceUpdate` and about 7900 `gpu::eval` per wave.
+
+The change wrote each layer's cohort in one functional `scatter_rows` per side and slab (the decode in-place scatter with copy-or-donate semantics, since fresh and recycled rows must not be written in place), keeping the per-row bookkeeping. Pool bytes and gathers matched the per-row write in unit tests, which failed when the pairs were corrupted. Greedy output was 32 of 32 identical on the checkpoint.
+
+It made things worse in three forms:
+
+| Form | 512x128 c=8 tok/s | TTFT ms | Note |
+|---|---|---|---|
+| Step 81 | 842.2, 844.4, 841.5, 844.6 | 200 to 204 | |
+| Batched write, one-byte scatter kernel | 817.9, 817.3 | 243 | scatter 77 us a side and layer (0.2 TB/s) |
+| Plus 16-byte vectorized scatter | 816.3, 815.1 | 242, 246 | kernel no longer visible; same TTFT |
+| Plus explicit donation (no slab input registered) | 819.5, 806.0 | 239, 250 | |
+
+At 2048x128 c=8 the batched write gave 381.1 and 378.9 tok/s against 386.8 and 390.6, and 512x2 gave 28.6 and 24.1 req/s against 30.6 and 37.2.
+
+The profile explains part of it. The seven rows now sample 17.6 ms after the prefill instead of 56.6, and the first decode starts 30 to 35 ms after it instead of 51 to 76. But the span from the last decode of the previous wave to the next prefill grew from 34 to 36 ms to 61 to 130 ms, with 8 to 15 ms host stalls carrying no NVTX range. That pattern fits a full-slab copy (a fresh multi-hundred-megabyte allocation) when a slab cannot be donated, but it was not confirmed.
+
+With the batched write off (the 16-byte kernels still on, used by decode), the binary matched Step 81: 844.0 and 843.1 tok/s, TPOT 7.93 and 7.95 ms. The patch is in `src/lib/mlxcelverse/parked/paged-cohort-prefill-rows.patch`.
+
+A side finding for anyone editing these kernels: MLX's CUDA JIT caches compiled modules on disk by module name. A negative control that edited the scatter kernel source still passed until the module name changed. Bump the module name (`mlxcel_kv_scatter_rows_v2`) with any kernel source change.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1608,4 +1631,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Static NVFP4 activation quantization at prefill (Step 79) | open: 1.7 TB/s; exp tanh and four groups per thread both unchanged |
 | Idle-wake admission window (Step 80) | done, default 5 ms: with large cohorts 512x128 844.5 tok/s, TPOT 7.93 ms; c=1 unchanged |
 | Cohort prefill and SGLang-sized caps by default (Step 81) | done: 512x128 c=8 845.7 tok/s, 2048x128 c=8 390.5 tok/s, 512x2 37.4 req/s; c=1 unchanged |
+| Batched cohort KV write into the pool (Step 82) | parked: rows sample 39 ms sooner but the next prefill stalls; 512x128 c=8 816 against 843 tok/s |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
