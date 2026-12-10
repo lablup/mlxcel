@@ -714,3 +714,7 @@ s89-02,2026-12-11,89-ring-chain,profile,two score accumulators + skip identity r
 s89-03,2026-12-11,89-ring-chain,serving,two score accumulators + skip identity rescale,test-fast,on,512x128 c=64,throughput,2795.1,tok/s,"before 2792.4; round 2 2759.0 vs 2741.4; TPOT 15.28/15.43 vs 15.52/15.66; c=8 878.3 vs 880.0"
 s90-01,2026-12-11,90-ring-pair256,profile,warp pairs for d256 narrow ring,test-fast,on,512x128 c=64,sliding attention,69.2,us,"64.1 single warps; negative, reverted"
 s90-02,2026-12-11,90-ring-pair256,serving,warp pairs for d256 narrow ring,test-fast,on,512x128 c=64,throughput,2736.6,tok/s,"single 2806.6; round 2 2762.9 vs 2803.3; c=32 2033.5 vs 2049.9; c=16 1411.5 vs 1367.3"
+s91-01,2026-12-11,91-ring-fixed-cost,harness,merge factors once + 128-byte ring + rows before query,nvcc -O3,n/a,64 rows 580 tokens,sliding attention,61.1,us,"63.2 before; global 48.2 to 44.5"
+s91-02,2026-12-11,91-ring-fixed-cost,harness,d512 four warps a tile (8 warps 3 stages),nvcc -O3,n/a,64 rows 580 tokens,global attention,38.7,us,"44.5 pairs; split-score pairs 42.2; load-only 29.6"
+s91-03,2026-12-11,91-ring-fixed-cost,profile,all Step 91 changes,test-fast,on,512x128 c=64,global attention,36.7,us,"46.3 before; sliding 61.9 vs 64.1; step 11.93 vs 12.12 ms"
+s91-04,2026-12-11,91-ring-fixed-cost,serving,all Step 91 changes,test-fast,on,512x128 c=64,throughput,2807.0,tok/s,"Step 89 2771.5; round 2 2805.3 vs 2792.4; c=32 2098.5 vs 1981.7; c=16 1328.0 vs 1331.2; c=8 885.9 vs 881.0"

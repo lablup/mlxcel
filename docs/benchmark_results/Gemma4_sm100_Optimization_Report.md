@@ -1720,6 +1720,43 @@ Step 89's reading was that twelve warps an SM cannot hide the ring's chain per t
 
 Each warp of a pair scores the whole tile, so the score MMAs, the K conversion and the softmax are done twice per tile, and doubling the warps did not repay it. The patch is kept out of the tree.
 
+## Step 91: the ring kernel's fixed costs, and four warps a tile at head dim 512
+
+**Where the time goes.** The ring kernel now has a standalone harness: the kernel source pasted into a CUDA file and timed back to back on a synthetic FP8 pool (64 rows, random page order), with a CPU reference for correctness. It reproduces the serving numbers, 63.2 us for the sliding layer and 48.2 us for the global layer at 580 tokens. Sweeping the length shows the problem is not throughput. From 580 to 1024 tokens the sliding kernel adds 35 us for 233 MB, 6.65 TB/s at the margin, but at one token it still takes 12.7 us against 2.2 us for an empty kernel of the same grid. Timestamps per CTA (`%globaltimer`) split that fixed cost: 2.2 us to load the query and the page rows, and at head dim 512 5.2 us in the final merge, where each of the eight heads' 512 outputs recomputed the per-warp max, the factors and the normalizer.
+
+Changes, measured on the harness at 64 rows and 580 tokens (the CPU reference agrees at a relative RMS of 1.1e-3 to 2.0e-3 throughout):
+
+| Change | sliding (d256) | global (d512) |
+|---|---|---|
+| Step 89 | 63.2 us | 48.2 us |
+| Merge: one thread a head computes the factors, then four dims a thread of multiply-adds | 65.9 | 44.6 |
+| Ring base aligned to 128 bytes | 61.7 | 44.6 |
+| Page rows loaded before the query, so the two loads overlap | 61.1 | 44.5 |
+| Head dim 512: the pair splits the scoring (half the head dims each, partial scores added through shared memory) | 61.1 | 42.2 |
+| Head dim 512: four warps a tile, eight warps of three stages, two CTAs an SM | 61.1 | 38.7 |
+| Load only, no compute (wrong output) | 53.2 | 29.6 at three stages |
+
+The merge change alone made the sliding kernel slower: its two small static arrays moved the dynamic shared memory base to 16 bytes past a 32-byte boundary, and the head-dim-256 loop then ran 4% slower. Offsetting the ring inside the dynamic buffer showed that only 16 mod 32 hurts and that a base at 64 mod 128 (Step 89's layout) is 2.5% slower than at 0 mod 128, so the ring is now declared `__align__(128)`.
+
+At head dim 512 the two warps of a pair both scored every tile. Each now scores half of the head dims and they add their partial scores through 512 bytes of shared memory per warp; addition commutes, so both warps hold the same softmax state. Generalized to four warps a tile, each warp scores and accumulates 128 dims, holds about 110 registers instead of 198, and two eight-warp CTAs fit an SM. Load-only builds showed that with three stages the loads alone reach SGLang's time (29.6 against 29.8 us), so the rest is compute that the loads do not hide; four warps a tile halves each warp's chain per tile. Twelve warps a CTA (registers allow one CTA an SM) gave 46.9 us. Sixteen warps of two stages gave 43.3 us at 64 rows. At one wave (32 rows) sixteen warps of three stages (220 KB, one CTA an SM) beat the pairs: 22.8 to 21.1 us at 580 tokens and 38.4 to 35.6 us at 1100, so one-wave launches take that and wider ones eight warps of three stages. Warp pairs at head dim 256 with split scoring are still slower (63.8 us and up against 61.1), so head dim 256 keeps one warp a tile. `MLXCEL_PAGED_RING512_QUAD=0` keeps the pairs.
+
+| c=64 serving profile | Step 91 | Step 89 |
+|---|---|---|
+| sliding attention | 61.9 us | 64.1 us |
+| global attention | 36.7 us | 46.3 us |
+| decode step at 64 rows (median) | 11.93 ms | 12.12 ms (SGLang 10.98) |
+
+| 512x128 tok/s | Step 91 | Step 89 |
+|---|---|---|
+| c=64, two rounds | 2807.0, 2805.3 (TPOT 15.33, 15.14 ms) | 2771.5, 2792.4 (TPOT 15.45, 15.44 ms) |
+| c=32 | 2098.5 | 1981.7 |
+| c=16 | 1328.0 | 1331.2 |
+| c=8 | 885.9 | 881.0 |
+
+The paged attention tests pass, including the gathered-window tests at 4 rows (one wave, split and combine) and 40 rows (the narrow launch) at both head dims, with the same RMS as before (3.218e-4 at head dim 512, 40 rows). Summing only two of the four partial scores fails them (RMS 0.19 against the gathered window).
+
+Against SGLang the 64-row decode step is now 0.95 ms longer. Attention is 0.6 ms of that: the sliding layer 61.9 against 52.5 us (50 layers) and the global layer 36.7 against 29.8 us (10 layers). The rest is the MLP GEMMs (44.0 against 40.2 us a layer), the global layers' head norm and RoPE (18.6 against 11.4 us) and the sampler.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1821,5 +1858,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
-| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; open: compute chain not hidden (52.5 us SGLang), global loads 38.4 vs 29.8 us |
+| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: sliding 61.9 us, global 46.3 to 36.7 us (four warps a tile); open: sliding 61.9 against 52.5 us SGLang (load-only 53.2), global 36.7 against 29.8 |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

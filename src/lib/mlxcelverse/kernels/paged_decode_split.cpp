@@ -373,16 +373,24 @@ constexpr const char* SPLIT_SOURCE = R"(
 // computed. Fragments come from shared memory; the dims a lane owns are
 // permuted so the 16-byte fragment loads of a quarter warp hit distinct
 // banks (K rows D + 64 bytes apart, V rows D + 16). At head dim 512 two
-// warps share a ring and a tile (Report Step 57), syncing on a named barrier.
+// (Report Step 57) or four (Step 91) warps share a ring and a tile, syncing
+// on a named barrier.
 constexpr const char* TCR_SOURCE = R"(
     constexpr int D = Dim;
     static_assert(D == 256 || D == 512, "ring kernel: head dim 256 or 512");
-    // At head dim 512 two warps share each tile: both score it (the query
-    // fragments stay in registers), each accumulates half of the output dims.
-    constexpr int WP = D / 256;
+    // WPair warps share each tile (one at head dim 256, two or four at 512):
+    // each scores D / WPair of the head dims, the partial scores are added
+    // through shared memory (Report Step 91), and each accumulates D / WPair
+    // of the output dims.
+    constexpr int WP = WPair;
+    static_assert(WP == 1 || WP == 2 || WP == 4, "ring kernel: 1, 2 or 4 warps a tile");
+    static_assert(D / WP >= 128 && W % WP == 0, "ring kernel: warps a tile");
     constexpr int P = W / WP;
-    constexpr int KC = D / 16;
-    constexpr int MT = 16;
+    constexpr int KC = D / 16 / WP;
+    constexpr int IH = D / 64 / WP;
+    // 128-dim chunks of the output a warp accumulates, eight m-tiles each.
+    constexpr int NI = D / WP / 128;
+    constexpr int MT = 8 * NI;
     constexpr int RK = D + 64;
     constexpr int RV = D + 16;
     constexpr int SK = 16 * RK;
@@ -391,7 +399,10 @@ constexpr const char* TCR_SOURCE = R"(
     struct alignas(16) q_vec_t {
         unsigned int w[4];
     };
-    extern __shared__ __align__(16) unsigned char ring_smem[];
+    // The ring's base follows the static shared arrays. At 16 bytes past a
+    // 32-byte boundary the head-dim-256 loop ran 6% slower (Report Step 91),
+    // so the base is aligned to 128 bytes whatever the static arrays add up to.
+    extern __shared__ __align__(128) unsigned char ring_smem[];
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -417,16 +428,26 @@ constexpr const char* TCR_SOURCE = R"(
     const int t0 = split * chunk;
     const int t1 = min(seq, t0 + chunk);
 
+    constexpr int kMaxRows = 64;
+    __shared__ int s_rows[kMaxRows];
+    const int first_page = (fpo + t0) / PageSize;
+    const int n_rows = t1 > t0 ? (fpo + t1 - 1) / PageSize - first_page + 1 : 0;
+    const bool rows_cached = n_rows <= kMaxRows;
+    if (rows_cached) {
+        for (int i = threadIdx.x; i < n_rows; i += W * 32) {
+            s_rows[i] = indices[pb + first_page + i];
+        }
+    }
     // Lane t owns K dims (4i + t) * 16 + 4w + {0..3} at mma step c = 4i + w.
     const float scale_log2 = __int_as_float(ScaleBits) * 1.44269504089f;
     unsigned int qf[KC][2];
     if (g < G) {
         const auto* qrow = q + ((size_t)b * hq + h0 + g) * D;
         #pragma unroll
-        for (int i = 0; i < D / 64; i++) {
+        for (int i = 0; i < IH; i++) {
             constexpr int QN = 16 * (int)sizeof(q[0]) / 16;
             q_vec_t qr[QN];
-            const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(qrow + (4 * i + t) * 16);
+            const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(qrow + (4 * (wi * IH + i) + t) * 16);
             #pragma unroll
             for (int n = 0; n < QN; n++) {
                 qr[n] = qp[n];
@@ -460,16 +481,6 @@ constexpr const char* TCR_SOURCE = R"(
     const size_t token_stride = (size_t)hkv * D;
     const size_t head_off = (size_t)kvh * D;
 
-    constexpr int kMaxRows = 64;
-    __shared__ int s_rows[kMaxRows];
-    const int first_page = (fpo + t0) / PageSize;
-    const int n_rows = t1 > t0 ? (fpo + t1 - 1) / PageSize - first_page + 1 : 0;
-    const bool rows_cached = n_rows <= kMaxRows;
-    if (rows_cached) {
-        for (int i = threadIdx.x; i < n_rows; i += W * 32) {
-            s_rows[i] = indices[pb + first_page + i];
-        }
-    }
     __syncthreads();
 
     unsigned char* my_ring = ring_smem + (size_t)pr * Stages * STAGE;
@@ -486,16 +497,18 @@ constexpr const char* TCR_SOURCE = R"(
     };
 
     // Lane lp of the tile's warps copies chunk lp % (D / 16) of keys
-    // 2kk + lp / (D / 16), kk < 8, of K and of V: sixteen 16-byte cp.async
-    // per lane per tile.
+    // KS kk + lp / (D / 16), kk < 16 / KS, of K and of V: 32 / KS 16-byte
+    // cp.async per lane per tile.
+    constexpr int KS = 32 * WP / (D / 16);
+    static_assert(KS >= 1 && 16 % KS == 0, "ring kernel: keys a copy step");
     const int lp = wi * 32 + lane;
     auto issue = [&](int jt) {
         const int tb = t0 + (jt * P + pr) * 16;
         unsigned char* st = my_ring + (jt % Stages) * STAGE;
         const int ck = lp % (D / 16);
         #pragma unroll
-        for (int kk = 0; kk < 8; kk++) {
-            const int key = 2 * kk + lp / (D / 16);
+        for (int kk = 0; kk < 16 / KS; kk++) {
+            const int key = KS * kk + lp / (D / 16);
             const int tok = tb + key;
             const bool ok = tok < t1;
             size_t base = 0;
@@ -555,9 +568,10 @@ constexpr const char* TCR_SOURCE = R"(
         // D / 32 instead of one of D / 16 (Report Step 89).
         float sa[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
         #pragma unroll
-        for (int i = 0; i < D / 64; i++) {
-            const uint4 k0 = *reinterpret_cast<const uint4*>(st + g * RK + (4 * i + t) * 16);
-            const uint4 k1 = *reinterpret_cast<const uint4*>(st + (g + 8) * RK + (4 * i + t) * 16);
+        for (int i = 0; i < IH; i++) {
+            const int ki = wi * IH + i;
+            const uint4 k0 = *reinterpret_cast<const uint4*>(st + g * RK + (4 * ki + t) * 16);
+            const uint4 k1 = *reinterpret_cast<const uint4*>(st + (g + 8) * RK + (4 * ki + t) * 16);
             const unsigned int w0[4] = {k0.x, k0.y, k0.z, k0.w};
             const unsigned int w1[4] = {k1.x, k1.y, k1.z, k1.w};
             #pragma unroll
@@ -574,6 +588,28 @@ constexpr const char* TCR_SOURCE = R"(
             }
         }
         float s[4] = {sa[0][0] + sa[1][0], sa[0][1] + sa[1][1], sa[0][2] + sa[1][2], sa[0][3] + sa[1][3]};
+        if constexpr (WP > 1) {
+            // Swap partial scores within the tile's warps. Every warp adds the
+            // same values in the same order, so their softmax states stay
+            // identical. A slot is rewritten only after the next tile_sync,
+            // which every warp reaches after reading this one.
+            float* xch = reinterpret_cast<float*>(ring_smem + (size_t)P * Stages * STAGE) + pr * WP * 128;
+            *reinterpret_cast<float4*>(xch + (wi * 32 + lane) * 4) = make_float4(s[0], s[1], s[2], s[3]);
+            tile_sync();
+            float4 o = *reinterpret_cast<const float4*>(xch + lane * 4);
+            #pragma unroll
+            for (int w = 1; w < WP; w++) {
+                const float4 x = *reinterpret_cast<const float4*>(xch + (w * 32 + lane) * 4);
+                o.x += x.x;
+                o.y += x.y;
+                o.z += x.z;
+                o.w += x.w;
+            }
+            s[0] = o.x;
+            s[1] = o.y;
+            s[2] = o.z;
+            s[3] = o.w;
+        }
         if (tb + g >= t1) {
             s[0] = -INFINITY;
             s[1] = -INFINITY;
@@ -618,16 +654,16 @@ constexpr const char* TCR_SOURCE = R"(
             }
         }
 
-        // V: lane g of warp wi owns dims (8 (2 wi + i) + g) * 16 + {0..15},
-        // i < 2, of keys 2t, 2t+1, 2t+8, 2t+9; m-tile 8i + q8 reads byte
+        // V: lane g of warp wi owns dims (8 (NI wi + i) + g) * 16 + {0..15},
+        // i < NI, of keys 2t, 2t+1, 2t+8, 2t+9; m-tile 8i + q8 reads byte
         // pair 2 q8 of those 32.
         #pragma unroll
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < NI; i++) {
             uint4 vv[4];
             #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int kk = 2 * t + (r & 1) + 8 * (r >> 1);
-                vv[r] = *reinterpret_cast<const uint4*>(st + SK + kk * RV + (8 * (2 * wi + i) + g) * 16);
+                vv[r] = *reinterpret_cast<const uint4*>(st + SK + kk * RV + (8 * (NI * wi + i) + g) * 16);
             }
             const unsigned int* vw0 = reinterpret_cast<const unsigned int*>(&vv[0]);
             const unsigned int* vw1 = reinterpret_cast<const unsigned int*>(&vv[1]);
@@ -678,38 +714,69 @@ constexpr const char* TCR_SOURCE = R"(
             }
             #pragma unroll
             for (int mt = 0; mt < MT; mt++) {
-                const int dim = (8 * (2 * wi + (mt >> 3)) + g) * 16 + 2 * (mt & 7);
+                const int dim = (8 * (NI * wi + (mt >> 3)) + g) * 16 + 2 * (mt & 7);
                 s_o[(pr * G + h) * D + dim] = oacc[mt][j];
                 s_o[(pr * G + h) * D + dim + 1] = oacc[mt][2 + j];
             }
         }
     }
     __syncthreads();
-    for (int x = threadIdx.x; x < G * D; x += W * 32) {
-        const int h = x / D;
-        const int d = x - h * D;
+    // One thread a head folds the P partial softmax states into per-warp
+    // factors, so the loop below is multiply-adds over four dims at a time
+    // (Report Step 91: at head dim 512 eight heads made this loop 5.2 us a
+    // CTA when every element recomputed the factors).
+    __shared__ float s_f[P][G];
+    __shared__ float s_bm[G];
+    __shared__ float s_bl[G];
+    if (threadIdx.x < G) {
+        const int h = threadIdx.x;
         float bm = s_m[0][h];
         #pragma unroll
         for (int w = 1; w < P; w++) {
             bm = fmaxf(bm, s_m[w][h]);
         }
-        float a = 0.f;
         float bl = 0.f;
         #pragma unroll
         for (int w = 0; w < P; w++) {
             const float f = exp2f(s_m[w][h] - bm);
-            a += s_o[(w * G + h) * D + d] * f;
+            s_f[w][h] = f;
             bl += s_l[w][h] * f;
         }
+        s_bm[h] = bm;
+        s_bl[h] = bl;
+    }
+    __syncthreads();
+    static_assert(D % 4 == 0, "four dims a step");
+    for (int x = 4 * threadIdx.x; x < G * D; x += 4 * W * 32) {
+        const int h = x / D;
+        const int d = x - h * D;
+        float a[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int w = 0; w < P; w++) {
+            const float f = s_f[w][h];
+            const float4 o4 = *reinterpret_cast<const float4*>(&s_o[(w * G + h) * D + d]);
+            a[0] += o4.x * f;
+            a[1] += o4.y * f;
+            a[2] += o4.z * f;
+            a[3] += o4.w * f;
+        }
+        const float bl = s_bl[h];
 #ifdef MLXCEL_TCR_DIRECT
         // One split: this CTA holds the whole softmax, so it normalizes and
         // writes the output itself and no combine kernel runs.
-        out[((size_t)b * hq + h0 + h) * D + d] = bl == 0.f ? 0.f : a * (1.f / bl);
+        const float inv = 1.f / bl;
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            out[((size_t)b * hq + h0 + h) * D + d + e] = bl == 0.f ? 0.f : a[e] * inv;
+        }
 #else
         const size_t p = ((size_t)b * hq + h0 + h) * Splits + split;
-        part_o[p * D + d] = a;
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            part_o[p * D + d + e] = a[e];
+        }
         if (d == 0) {
-            part_ml[p * 2] = bm;
+            part_ml[p * 2] = s_bm[h];
             part_ml[p * 2 + 1] = bl;
         }
 #endif
@@ -846,6 +913,28 @@ constexpr int kRingSmemBytes = kRingWarps * kRingStages * (16 * 320 + 16 * 272);
 constexpr int kRingWarpsNarrow = 4;
 constexpr int kRingStagesNarrow = 2;
 constexpr int kRingSmemBytesNarrow = kRingWarpsNarrow * kRingStagesNarrow * (16 * 320 + 16 * 272);
+// Head dim 512 runs W / WPair tiles at once; behind the ring each warp keeps
+// 512 bytes for swapping partial scores (Report Step 91).
+constexpr int ring512_smem(int warps, int wpair, int stages) {
+    return (warps / wpair) * stages * (16 * 576 + 16 * 528) + warps * 32 * 4 * 4;
+}
+// Four warps a tile at head dim 512 (Report Step 91): each scores and
+// accumulates 128 dims, so a warp's chain per tile is half the pair's and it
+// holds about 110 registers. One-wave launches take sixteen warps of three
+// stages (four tiles in flight, one CTA an SM); wider launches eight warps
+// of three stages in 108 KB, two CTAs an SM. Gemma 4 31B on a B200, 580
+// tokens: 64 rows 44.5 to 38.7 us, 32 rows 22.8 to 21.1 us.
+// `MLXCEL_PAGED_RING512_QUAD=0` keeps two warps a tile.
+constexpr int kRing512Warps = 16;
+constexpr int kRing512WarpsNarrow = 8;
+constexpr int kRing512Stages = 3;
+constexpr int kRing512SmemNarrow = ring512_smem(kRing512WarpsNarrow, 4, kRing512Stages);
+static_assert(ring512_smem(kRing512Warps, 4, kRing512Stages) <= kRingSmemBytes,
+              "ring smem at head dim 512");
+static_assert(ring512_smem(kRingWarps, 2, kRingStages) <= kRingSmemBytes,
+              "pair ring smem at head dim 512");
+static_assert(ring512_smem(kRingWarpsNarrow, 2, kRingStagesNarrow) <= kRingSmemBytesNarrow,
+              "narrow pair ring smem at head dim 512");
 
 struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_float;
@@ -854,6 +943,8 @@ struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_n;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_n;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_q;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_q;
     std::optional<mlx::core::fast::CustomKernelFunction> combine;
     std::once_flag once;
 };
@@ -892,6 +983,13 @@ Kernels& kernels() {
             "mlxcel_paged_decode_split_tcr_direct_n", in, {"out"},
             std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
             true, kRingSmemBytesNarrow);
+        k.split_tcr_q = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_q", in, out, split_count + TCR_SOURCE, TC_HEADER,
+            true, kRing512SmemNarrow);
+        k.split_tcr_direct_q = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_direct_q", in, {"out"},
+            std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
+            true, kRing512SmemNarrow);
         k.combine = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_combine", {"part_o", "part_ml"}, {"out"},
             std::string("    const int Splits = (int)part_ml_shape[2];\n") + COMBINE_SOURCE);
@@ -1066,7 +1164,8 @@ mlx::core::array paged_decode_split(
     // combine) to 10.8 us on a B200. Head dim 512 (the global layers) runs
     // two warps per tile (Step 57): four slices per row at eight rows, 10.4 +
     // 2.6 us (combine) against the CUDA-core kernel's 26.3 + 3.1; one slice
-    // was 22.5 us, two 13.8 + 2.5, eight 16.0 + 2.8. `MLXCEL_PAGED_SPLIT_RING=0`
+    // was 22.5 us, two 13.8 + 2.5, eight 16.0 + 2.8; it now runs four warps
+    // per tile (Step 91). `MLXCEL_PAGED_SPLIT_RING=0`
     // takes the CUDA-core kernel instead, `MLXCEL_PAGED_SPLIT_RING512=0` only
     // at head dim 512.
     static const bool ring_on = [] {
@@ -1092,14 +1191,23 @@ mlx::core::array paged_decode_split(
         }();
         const bool narrow = narrow_env == 1 ||
             (narrow_env != 0 && tblocks * tsplits * b > sm_count());
-        const int ring_warps = narrow ? kRingWarpsNarrow : kRingWarps;
+        static const bool quad512 = [] {
+            const char* v = std::getenv("MLXCEL_PAGED_RING512_QUAD");
+            return !(v && std::string(v) == "0");
+        }();
+        const bool quad = d == 512 && quad512;
+        const int wpair = quad ? 4 : d / 256;
+        const int ring_warps = quad ? (narrow ? kRing512WarpsNarrow : kRing512Warps)
+                                    : (narrow ? kRingWarpsNarrow : kRingWarps);
+        const int stages = quad ? kRing512Stages : (narrow ? kRingStagesNarrow : kRingStages);
         std::vector<std::pair<std::string, TemplateArg>> tcr_args = {
             {"Dim", d},
             {"G", tg},
             {"NRep", n_rep},
             {"PageSize", page_size},
             {"W", ring_warps},
-            {"Stages", narrow ? kRingStagesNarrow : kRingStages},
+            {"WPair", wpair},
+            {"Stages", stages},
             {"ScaleBits", scale_bits},
             {"QType", q.dtype()},
             {"KVType", k_pool.dtype()},
@@ -1107,12 +1215,18 @@ mlx::core::array paged_decode_split(
         };
         const auto grid = std::make_tuple(32 * ring_warps * tblocks, tsplits, b);
         const auto block = std::make_tuple(32 * ring_warps, 1, 1);
+        // The narrow quad ring has its own shared memory size; the one-wave
+        // quad ring fits the eight-warp ring's.
+        auto& direct = quad && narrow ? ks.split_tcr_direct_q
+                       : narrow       ? ks.split_tcr_direct_n
+                                      : ks.split_tcr_direct;
+        auto& split_k = quad && narrow ? ks.split_tcr_q : narrow ? ks.split_tcr_n : ks.split_tcr;
         if (tsplits == 1) {
-            return (*(narrow ? ks.split_tcr_direct_n : ks.split_tcr_direct))(
+            return (*direct)(
                 ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,
                 std::nullopt, false, {})[0];
         }
-        auto parts = (*(narrow ? ks.split_tcr_n : ks.split_tcr))(
+        auto parts = (*split_k)(
             ins,
             {Shape{b, hq, tsplits, d}, Shape{b, hq, tsplits, 2}},
             {mlx::core::float32, mlx::core::float32},
