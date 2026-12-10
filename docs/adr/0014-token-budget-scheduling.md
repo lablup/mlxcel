@@ -16,7 +16,7 @@ There was also no single option corresponding to vLLM's. An operator porting a v
 
 ### The flag
 
-`--max-num-batched-tokens N` (env `MLXCEL_MAX_NUM_BATCHED_TOKENS`, the flag wins). llama-server has no equivalent; its `-b/--batch-size` already maps to `--prefill-chunk-size`, so there is no alias. `0`, and a value above `--ctx-size` times `--parallel` when the context size is explicit, are startup errors. Setting it together with `--prefill-grant-interval` (or `MLXCEL_PREFILL_GRANT_INTERVAL`) logs a startup warning, because the grant has nothing left to space out.
+`--max-num-batched-tokens N` (env `MLXCEL_MAX_NUM_BATCHED_TOKENS`, the flag wins). llama-server has no equivalent; its `-b/--batch-size` already maps to `--prefill-chunk-size`, so there is no alias. `0`, and a value above `--ctx-size` times `--parallel` when the context size is explicit, are startup errors. With the model-default context, the worker warns once if the budget exceeds the model context window times `--parallel`. A budget below `--parallel` remains valid with a warning because steps with more decoding rows than the budget can run decode only until rows finish. Setting it together with `--prefill-grant-interval` (or `MLXCEL_PREFILL_GRANT_INTERVAL`) logs a startup warning, because the grant has nothing left to space out.
 
 Unset is the default on every backend and reproduces `decide_tick` byte for byte: the dispatcher `decide_scheduler_tick(state, None)` is `decide_tick(state)`, pinned over the full boolean `TickState` space and both sides of the grant threshold by `tick_budget_tests::budget_unset_reproduces_decide_tick_over_the_full_state_space`. Metal keeps it unset by design. The CUDA default is left unset until the B200 sweep below picks one.
 
@@ -42,12 +42,12 @@ The per-prompt ceiling is the idle `--prefill-chunk-size` (2048 by default), not
 A budgeted step runs in `src/server/batch/scheduler/budgeted_step.rs`, as one run-loop arm (`BatchSchedulerAction::BudgetedStep`):
 
 1. The decode step over every active row (the replayed CUDA graph for its bucket where #3668 applies).
-2. The parked prefill's continuation, with the piece pinned to the planned length. The plan is made before the decode takes its KV blocks, so a piece that does not fit the free paged blocks first reclaims blocks without preempting any row, then is halved until it fits, and when nothing fits a contended-size piece runs through the continuation's own reservation (whether or not rows are decoding), so the parked prefill never waits for the batch to drain.
+2. The parked prefill's continuation checks the planned piece's padded writes against the paged KV blocks left after decode. If it needs more blocks, the scheduler first reclaims spare decode pad rows and cold prompt-cache prefixes without preemption, then repeatedly halves the piece until it fits. If no candidate fits, it runs a piece capped at the contended chunk size through the continuation's own reservation, which can preempt rows.
 3. The planned admissions. Two or more consecutive prompts the plan finishes whole go through the existing cold-cohort batched prefill, capped at that count; a prompt the plan leaves partial starts its chunked prefill and parks. Each admission re-checks that the queue head is the planned sequence, that a slot and the parked slot are free, and that the head's LoRA snapshot matches the batch, and the step stops at the first mismatch or paged-KV deferral. The next tick re-plans from the real state.
 
 The admission core of `execute_prefill` moved into `admit_queue_head`, which reports what it did instead of running a decode step on a deferral; the classic path keeps that decode fallback in its wrapper, so the unset path is unchanged.
 
-`/metrics` reports `mlxcel_batch_budgeted_steps_total` (the dispatch proof: zero unless the budget is set), `mlxcel_batch_budgeted_mixed_steps_total` (steps that decoded and prefilled in the same tick) and `mlxcel_batch_budgeted_prefill_tokens_total` (prefill tokens that ran: a continuation counts the tokens its cursor advanced, an admission counts its planned length).
+`/metrics` reports `mlxcel_batch_budgeted_steps_total` (zero unless the budget is engaged) and `mlxcel_batch_budgeted_mixed_steps_total` (steps that decoded and prefilled in the same tick). The `mlxcel_batch_budgeted_prefill_tokens_total` counter credits prompt tokens from executed pieces and excludes tile padding. An admission contributes its planned length and a continuation that finishes contributes its fitted length. Any extra work at a snapshot boundary is outside those lengths. A continuation that stays parked contributes its actual cursor advance.
 
 ### The fused ragged forward: ADR 0005 revisited
 
@@ -63,7 +63,7 @@ where `D` is the decode step at the measured concurrency, `D_lin` its non-attent
 
 **Status of the measurement.** The B200 is not available on the development host, so the rule is evaluated in the B200 follow-up issue of epic #3671. GB10 values are not a substitute: the GB10 decode step is launch-bound and bimodal (ADR 0005's appendix and the #755 lessons), and the host is shared.
 
-**GB10 indicative values (not the decision input).** Measured on one GB10 (sm_121, shared host, load average 6 to 9) with `llama-3.2-1b-instruct-4bit`, `--parallel 32`, `scripts/bench/serving_compare.py` at 512x128, two interleaved rounds per arm. They come from serving metrics, not from nsys, so `D_lin` and therefore `saving` are not measured here:
+**GB10 indicative values (not the decision input).** Measured on one GB10 (sm_121, shared host, indicative load average about 6 to 9) with `llama-3.2-1b-instruct-4bit`, `--parallel 32`, `scripts/bench/serving_compare.py` at 512x128, two interleaved rounds per arm. They come from serving metrics, not from nsys, so `D_lin` and therefore `saving` are not measured here:
 
 | Term | GB10 value | Source |
 |---|---|---|

@@ -458,6 +458,7 @@ pub struct BatchScheduler {
     /// [`super::tick_policy::plan_budgeted_step`]. `None` (the default on
     /// every backend) keeps `decide_tick` unchanged.
     max_num_batched_tokens: Option<usize>,
+    budget_inactive_warned: Arc<AtomicBool>,
 
     /// The budgeted step [`Self::decide_action`] planned for this tick, taken
     /// by the run loop's `BudgetedStep` arm (issue #3670).

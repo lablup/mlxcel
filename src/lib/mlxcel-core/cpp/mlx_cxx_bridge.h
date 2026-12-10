@@ -3108,8 +3108,9 @@ std::unique_ptr<MlxStepGraph> step_graph_capture(
 rust::String step_graph_mismatch(const MlxStepGraph& graph, const MlxStepWalk& walk);
 void step_graph_launch(const MlxStepGraph& graph);
 void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out);
-std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph);
-void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out);
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(
+    const MlxStepGraph& graph, bool fail_record_for_test);
+void step_graph_read_wait(const MlxStepGraphRead& read, size_t bytes, rust::Slice<int32_t> out);
 std::unique_ptr<MlxArray> step_inputs_stage_i32_from_device(
     const MlxStepInputs& s,
     const MlxArray& src,

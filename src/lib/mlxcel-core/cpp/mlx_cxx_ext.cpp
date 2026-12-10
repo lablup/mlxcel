@@ -758,17 +758,23 @@ void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out) {
     mlxcel::step_graph::read_output(*graph.graph, 0, out.data(), out.size());
 }
 
-std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph) {
-    const auto read = mlxcel::step_graph::launch_async(*graph.graph);
-    return std::make_unique<MlxStepGraphRead>(graph.graph, read.slot, read.seq);
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(
+    const MlxStepGraph& graph, bool fail_record_for_test) {
+    auto pending = std::make_unique<MlxStepGraphRead>(graph.graph, 0, 0);
+    const auto read = mlxcel::step_graph::launch_async(*graph.graph, fail_record_for_test);
+    pending->slot = read.slot;
+    pending->seq = read.seq;
+    return pending;
 }
 
-void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out) {
+void step_graph_read_wait(
+    const MlxStepGraphRead& read, size_t bytes, rust::Slice<int32_t> out) {
     mlxcel::step_graph::wait_read(
         *read.graph,
         mlxcel::step_graph::AsyncRead{read.slot, read.seq},
         out.data(),
-        out.size());
+        bytes,
+        out.size() * sizeof(int32_t));
 }
 
 void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk) {

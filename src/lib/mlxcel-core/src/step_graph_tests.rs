@@ -493,6 +493,80 @@ fn token_step(input: &MlxArray) -> UniquePtr<MlxArray> {
     h
 }
 
+fn capture_token_step(buffers: &StepInputBuffers) -> StepGraph {
+    let _scope = buffers.begin_step().expect("begin step");
+    let x = step_inputs::stage_i32(&[10, 20, 30, 40], &[ROWS as i32, 1]);
+    let out = token_step(&x);
+    let walk = StepWalk::of(&out).expect("walk");
+    step_inputs::flush_active().expect("flush");
+    StepGraph::capture(&out, walk).expect("capture")
+}
+
+#[test]
+fn the_first_launch_after_capture_can_read_asynchronously() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let graph = capture_token_step(&buffers);
+    let pending = graph.launch_async().expect("first launch after capture");
+    assert_eq!(pending.wait(ROWS).expect("read"), [11, 21, 31, 41]);
+}
+
+#[test]
+fn a_pending_read_outlives_its_evicted_graph() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let graph = capture_token_step(&buffers);
+    let pending = graph.launch_async().expect("first launch after capture");
+    drop(graph);
+    assert_eq!(pending.wait(ROWS).expect("read"), [11, 21, 31, 41]);
+}
+
+#[test]
+fn a_failed_event_record_invalidates_the_reused_slot() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let graph = capture_token_step(&buffers);
+    let reused = graph.launch_async().expect("launch in slot 0");
+    let other = graph.launch_async().expect("launch in slot 1");
+    let err = graph
+        .launch_with_record_failure()
+        .expect_err("record fails");
+    assert!(err.contains("cudaEventRecord"), "{err}");
+    let err = reused.wait(ROWS).expect_err("old slot 0 read is invalid");
+    assert!(err.contains("overwritten"), "{err}");
+    assert_eq!(other.wait(ROWS).expect("slot 1 is valid"), [11, 21, 31, 41]);
+}
+
+#[test]
+fn a_read_of_more_rows_than_the_output_is_refused() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let graph = capture_token_step(&buffers);
+    let pending = graph.launch_async().expect("launch");
+    for rows in [ROWS + 1, usize::MAX / 4] {
+        let err = pending.wait(rows).expect_err("oversized read");
+        assert!(err.contains("readback larger than the output"), "{err}");
+    }
+    assert_eq!(pending.wait(ROWS).expect("valid read"), [11, 21, 31, 41]);
+}
+
+#[test]
+fn a_read_of_an_overflowing_row_count_is_refused() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let graph = capture_token_step(&buffers);
+    let pending = graph.launch_async().expect("launch");
+    assert_eq!(
+        pending.wait(usize::MAX / 2).expect_err("overflowing read"),
+        "readback row count overflows"
+    );
+}
+
 /// Issue #3669: a pipelined replay feeds the next step its tokens on the
 /// device and launches it before the previous step's tokens are read. Each
 /// step reads its own tokens from its pinned copy, although the next launch

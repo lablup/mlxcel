@@ -913,3 +913,76 @@ fn checkpoints_are_off_by_default() {
     let run = run_turn_with_ctx(&mut sched, &tokens, turn_ctx(Some(&tokens[..28])), 1);
     assert_eq!(run.plan.splits().as_slice(), &[28]);
 }
+
+#[test]
+fn budgeted_continuation_halves_when_only_unpadded_kv_fits() {
+    use super::pad_trim::set_alignment_override_for_test;
+
+    let block = DEFAULT_PAGED_BLOCK_SIZE;
+    let len = block + 1;
+    let mut args = tiny_gemma3_args();
+    args.sliding_window_pattern = 2;
+    args.sliding_window = 4 * block;
+    let model = Gemma3Wrapper::new(
+        Gemma3Model::from_weights(&tiny_gemma3_weights(), &args)
+            .expect("tiny Gemma with a pool-backed sliding layer"),
+    );
+    let mut sched = plan_scheduler_with_model(model, test_store(), block - 1)
+        .with_max_num_batched_tokens(Some(256));
+    sched.paged_block_size_override = Some(block);
+    let (seq, _rx) = queued_prompt(&mut sched, 2 * block);
+    let id = seq.seq_id;
+    // Leave one token free in the first KV block. The next piece fills
+    // exactly one more block unpadded, but needs two when aligned to 32.
+    set_alignment_override_for_test(Some(false));
+    start_recorded_prefill(&mut sched, seq);
+    set_alignment_override_for_test(None);
+    assert_eq!(
+        sched.chunked_prefill_seq.as_ref().unwrap().prefill_offset,
+        block - 1
+    );
+    let pool = sched.engine.pool();
+    let unpadded = pool.paged_blocks_to_append(id, len);
+    assert!(unpadded > 0);
+    assert!(pool.paged_blocks_to_append(id, 2 * block) > unpadded);
+    let live = pool.paged_pool_ref().unwrap().live_block_count();
+    sched
+        .engine
+        .pool_mut()
+        .set_paged_block_budget(Some(live + unpadded));
+    assert_eq!(
+        sched.engine.pool().free_paged_block_budget(),
+        Some(unpadded)
+    );
+
+    set_alignment_override_for_test(Some(false));
+    let unaligned_fit = sched.fit_continuation_to_kv(id, len);
+    set_alignment_override_for_test(Some(true));
+    let fitted = sched.fit_continuation_to_kv(id, len);
+    set_alignment_override_for_test(None);
+    assert_eq!(unaligned_fit, len);
+    assert_eq!(fitted, len / 2);
+}
+
+#[test]
+fn inactive_budget_warning_is_shared_only_within_a_worker() {
+    let scheduler = || {
+        let mut sched = plan_scheduler(test_store(), 32).with_max_num_batched_tokens(Some(64));
+        sched.active_batch = ActiveBatch::new(1);
+        sched
+    };
+    let shared = Arc::new(AtomicBool::new(false));
+    assert!(
+        scheduler()
+            .with_budget_inactive_warned(shared.clone())
+            .warn_budget_inactive_once()
+    );
+    assert!(
+        !scheduler()
+            .with_budget_inactive_warned(shared)
+            .warn_budget_inactive_once()
+    );
+
+    assert!(scheduler().warn_budget_inactive_once());
+    assert!(scheduler().warn_budget_inactive_once());
+}

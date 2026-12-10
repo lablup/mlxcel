@@ -3430,3 +3430,39 @@ fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
         Ok(Some(1 << 20))
     );
 }
+
+#[test]
+fn budget_with_no_batch_warns_only_when_both_are_set() {
+    for (budget, no_batch, expected) in [
+        (Some(16), true, true),
+        (Some(16), false, false),
+        (None, true, false),
+    ] {
+        let mut input = sample_input();
+        input.max_num_batched_tokens = budget;
+        input.no_batch = no_batch;
+        let startup = input.into_startup_config().expect("valid startup flags");
+        assert_eq!(
+            startup.startup_notices.iter().any(|notice| notice.message ==
+                "warning: --max-num-batched-tokens is ignored with --no-batch: there is no batch scheduler to budget"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn budget_below_parallel_is_accepted_with_a_warning() {
+    let mut input = sample_input();
+    input.max_batch_size = Some(4);
+    input.max_num_batched_tokens = Some(3);
+    let startup = input
+        .into_startup_config()
+        .expect("valid budget below parallel");
+    assert_eq!(startup.max_num_batched_tokens, Some(3));
+    assert!(startup.startup_notices.iter().any(|notice| {
+        notice
+            .message
+            .contains("--max-num-batched-tokens 3 is below --parallel 4")
+            && notice.message.contains("runs decode only")
+    }));
+}

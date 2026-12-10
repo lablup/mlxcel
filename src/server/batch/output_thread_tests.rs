@@ -425,6 +425,35 @@ fn a_detached_request_gets_its_client_back_after_its_queued_pieces() {
 }
 
 #[test]
+fn a_busy_output_thread_records_a_detach_timeout() {
+    let obs = Arc::new(BatchObservability::new());
+    let (_events_tx, events) = mpsc::channel();
+    let (tx, records) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let (release, busy) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // Hold the consumer before it can handle the queued detach.
+        busy.recv().unwrap();
+        assert!(matches!(
+            records.recv().unwrap(),
+            OutputRecord::Detach { .. }
+        ));
+    });
+    let routed = RoutedOutput {
+        key: 0,
+        events,
+        tx,
+        closed: false,
+        observability: Some(Arc::clone(&obs)),
+    };
+
+    let sender = routed.detach_with_timeout(Duration::from_millis(5));
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(sender.is_none());
+    assert_eq!(obs.snapshot().output_thread_detach_timeouts, 1);
+}
+
+#[test]
 fn requests_whose_text_decides_the_next_step_are_not_routed() {
     let Some(tokenizer) = tokenizer() else {
         return;

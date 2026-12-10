@@ -365,11 +365,11 @@ impl BatchScheduler {
             self.run_prompt_lookup_tick(seq_ids);
             return;
         }
-        if self.decode_graph_tick(seq_ids) {
+        if let Ok(tick) = self.decode_graph_tick(seq_ids) {
             // A decode-graph tick the lookahead pipeline can run is pipelined
             // (#3669): the same state machine with the engine armed, so step
             // n+1's graph is launched before step n's tokens are read.
-            if self.graph_pipeline_tick(seq_ids) {
+            if let Some(params) = self.graph_pipeline_tick(tick) {
                 // A lookahead primed outside a graph tick (the prime after a
                 // prefill) ran the eager step's structure, which does not
                 // round like the replayable one (#3714). Unwind it, as the
@@ -389,7 +389,12 @@ impl BatchScheduler {
                 };
                 if !live.is_empty() {
                     self.arm_decode_graphs(true);
-                    self.run_lookahead_tick(&live);
+                    let params = if live == seq_ids {
+                        Some(params)
+                    } else {
+                        self.lookahead_params(&live)
+                    };
+                    self.run_lookahead_tick(&live, params);
                     self.arm_decode_graphs(false);
                 }
                 self.publish_decode_graph_stats();
@@ -411,13 +416,12 @@ impl BatchScheduler {
             self.publish_decode_graph_stats();
             return;
         }
-        self.run_lookahead_tick(seq_ids);
+        let params = self.lookahead_params(seq_ids);
+        self.run_lookahead_tick(seq_ids, params);
     }
 
     /// The lookahead state machine for one tick (see [`Self::run_decode_tick`]).
-    fn run_lookahead_tick(&mut self, seq_ids: &[SequenceId]) {
-        let params = self.lookahead_params(seq_ids);
-
+    fn run_lookahead_tick(&mut self, seq_ids: &[SequenceId], params: Option<FusedSampleParams>) {
         // The raised command-buffer input budget (`DecodeCommandBufferBudget`)
         // is applied only around pipelined work, where step n+1 is encoded
         // while the GPU still runs step n. A synchronous step encodes and then
@@ -486,30 +490,37 @@ impl BatchScheduler {
         seq_ids: &[SequenceId],
         graph_tick: bool,
     ) -> Option<FusedSampleParams> {
-        if self.lookahead_force_sync {
-            return None;
-        }
         // MTP and DFlash drive their own decode loop. Prompt lookup is not
         // kind-specific: its rows are asked for proposals before any prime
         // (`prompt_lookup`), so proposal-free ticks stay pipelined.
         if self.should_dispatch_speculative() {
             return None;
         }
+        if !self.lookahead_rows_eligible(seq_ids, graph_tick) {
+            return None;
+        }
+        // The fused gate keeps device feedback bit-identical to the fast path.
+        self.batched_decode_fused_params(seq_ids)
+    }
+
+    /// Pipeline-specific eligibility after the speculative dispatch gate.
+    pub(super) fn lookahead_rows_eligible(&self, seq_ids: &[SequenceId], graph_tick: bool) -> bool {
+        if self.lookahead_force_sync {
+            return false;
+        }
         // --max-kv-size trims the live window mid-decode (trim_front); keep
         // those runs synchronous so the speculative +1 accounting stays simple.
         if self.max_kv_size.is_some() {
-            return None;
+            return false;
         }
-        // The batched fused gate rejects every per-row feature the device
-        // feedback path cannot honor; reusing it keeps pipeline sampling
-        // bit-identical to the fast path it accelerates.
-        let params = self.batched_decode_fused_params(seq_ids)?;
         for &seq_id in seq_ids {
-            let seq = self.active_batch.get(seq_id)?;
+            let Some(seq) = self.active_batch.get(seq_id) else {
+                return false;
+            };
             // Loop detection needs a post-commit host scan the steady path
             // skips (off by default, so no common-case cost).
             if seq.sampling.loop_detection.is_enabled() {
-                return None;
+                return false;
             }
             // A trimmable KV tail (dense, or pool-backed paged), or a
             // model-owned family that rewinds its own state (#2159), keyed on
@@ -518,10 +529,10 @@ impl BatchScheduler {
             if !self.engine.can_unwind_lookahead(seq_id)
                 && !(graph_tick && self.engine.pool_layer_state_unwinds(seq_id))
             {
-                return None;
+                return false;
             }
         }
-        Some(params)
+        true
     }
 
     /// Conditions under which priming the next forward is safe: the next tick
@@ -675,7 +686,9 @@ impl BatchScheduler {
         // An unarmed prime runs the eager structure, and when the next tick
         // is a pipelined graph tick that tick unwinds it (`run_decode_tick`),
         // so it would only cost a forward and a trim (#3669).
-        if self.pipelined_graphs() && !self.decode_graphs_armed() && self.decode_graph_tick(seq_ids)
+        if self.pipelined_graphs()
+            && !self.decode_graphs_armed()
+            && self.decode_graph_tick(seq_ids).is_ok()
         {
             return;
         }
@@ -714,22 +727,25 @@ impl BatchScheduler {
             }
         };
         let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
-        self.decode_lookahead = self.prime_lookahead_with_input(seq_ids, &input, &params);
+        match self.prime_lookahead_with_input(seq_ids, &input, &params) {
+            Ok(next) => self.decode_lookahead = next,
+            Err(msg) => self.fail_lookahead_rows(seq_ids, 1, &msg),
+        }
     }
 
     /// Submit one pipelined step for `seq_ids` on `input` (`[B, 1]`): the
     /// engine runs the speculative forward, fused-samples the next tokens
     /// on-device and schedules them with `async_eval`. The forward appends one
     /// speculative KV position per sequence (undone by
-    /// [`Self::apply_lookahead_trim`]). Returns `None` if a sequence's caches
-    /// vanished or the schedule threw; the caller decides whether to keep the
-    /// step (store it in `decode_lookahead`) or unwind it.
+    /// [`Self::apply_lookahead_trim`]). Returns `Err` when a graph failure
+    /// disables replay, leaving the caller to unwind all outstanding appends
+    /// before failing the affected rows.
     pub(super) fn prime_lookahead_with_input(
         &mut self,
         seq_ids: &[SequenceId],
         input: &mlxcel_core::MlxArray,
         params: &FusedSampleParams,
-    ) -> Option<DecodeLookahead> {
+    ) -> Result<Option<DecodeLookahead>, String> {
         // Pad rows that bring the step to its bucket size (#3667); none
         // outside the pooled CUDA path.
         let pad_rows = self.decode_pad_rows_for(seq_ids);
@@ -747,7 +763,14 @@ impl BatchScheduler {
             .collect();
         // A row left the batch between the gate and here: nothing was
         // appended yet, so the caller just decodes synchronously.
-        let biases = biases?;
+        let Some(biases) = biases else {
+            return Ok(None);
+        };
+        let replaying = self.decode_graphs_armed()
+            && self
+                .engine
+                .decode_graphs()
+                .is_some_and(|graphs| graphs.replaying());
         let batch = StepBatch { seq_ids, input };
         #[cfg(test)]
         {
@@ -775,7 +798,7 @@ impl BatchScheduler {
                         .iter()
                         .any(|&id| !self.engine.can_unwind_lookahead(id)) =>
             {
-                return None;
+                return Ok(None);
             }
             Ok(None) => self
                 .engine
@@ -788,11 +811,11 @@ impl BatchScheduler {
                 // The schedule itself succeeded; the collect half evaluates
                 // the tokens through its own guard.
                 self.note_eval_success();
-                Some(DecodeLookahead {
+                Ok(Some(DecodeLookahead {
                     ids: seq_ids.to_vec(),
                     tokens,
                     read,
-                })
+                }))
             }
             Err(EngineError::Forward(msg)) => {
                 // #2727: the model's forward failed before it appended
@@ -803,9 +826,17 @@ impl BatchScheduler {
                     error = %msg,
                     "lookahead prime forward failed; decoding this tick synchronously"
                 );
-                None
+                Ok(None)
             }
             Err(EngineError::Eval(msg)) => {
+                if replaying
+                    && self
+                        .engine
+                        .decode_graphs()
+                        .is_some_and(|graphs| !graphs.replaying())
+                {
+                    return Err(msg);
+                }
                 // #822: the forward already appended one speculative KV
                 // position per sequence before the async schedule threw.
                 // Record the throw and unwind that append before bailing;
@@ -817,13 +848,13 @@ impl BatchScheduler {
                 // once, there.
                 let _ = self.record_eval_outcome(Err(msg));
                 let _ = self.apply_lookahead_trim(seq_ids, lookahead_teardown_positions(false));
-                None
+                Ok(None)
             }
             Err(err) => {
                 // A row left the batch between the gate and here, or its
                 // caches vanished: nothing was appended.
                 tracing::debug!("lookahead prime skipped: {err}");
-                None
+                Ok(None)
             }
         }
     }
@@ -845,7 +876,7 @@ impl BatchScheduler {
     /// 4. Otherwise commit step n and keep the step n+1 prebuilt step.
     pub(super) fn pipelined_steady_decode(
         &mut self,
-        la: DecodeLookahead,
+        mut la: DecodeLookahead,
         seq_ids: &[SequenceId],
         params: &FusedSampleParams,
     ) {
@@ -869,7 +900,17 @@ impl BatchScheduler {
             match self.begin_step_inputs() {
                 Ok(_step_inputs) => {
                     let next_input = self.lookahead_feed_input(&la);
-                    self.prime_lookahead_with_input(seq_ids, &next_input, params)
+                    match self.prime_lookahead_with_input(seq_ids, &next_input, params) {
+                        Ok(next) => next,
+                        Err(msg) => {
+                            // The failed launch drained the stream. Quiesce the
+                            // previous read before rewinding both appends.
+                            let _ = self.quiesce_lookahead(&la);
+                            drop(la);
+                            self.fail_lookahead_rows(seq_ids, 2, &msg);
+                            return;
+                        }
+                    }
                 }
                 Err(msg) => {
                     self.fail_lookahead_readback(la, None, &msg);
@@ -879,7 +920,8 @@ impl BatchScheduler {
         };
 
         // Step 2: read step n's tokens to host (the sync point) and finish-check.
-        let toks = match self.read_lookahead(&la) {
+        let graph_read = matches!(la.read, graph_pipeline::LookaheadRead::Graph(_));
+        let toks = match self.read_lookahead(&mut la) {
             Ok(tokens) => tokens,
             Err(msg) => {
                 self.fail_lookahead_readback(la, next, &msg);
@@ -893,6 +935,7 @@ impl BatchScheduler {
         if pending_spends_budget && toks.len() == 1 {
             drop(la);
             self.apply_fused_decode_tokens(seq_ids, &toks);
+            self.recycle_lookahead_tokens(graph_read, toks);
             self.batch_observability.record_lookahead_step();
             return;
         }
@@ -918,6 +961,7 @@ impl BatchScheduler {
         }
 
         if finishing {
+            self.recycle_lookahead_tokens(graph_read, toks);
             // Step 3: tear down. Sync the in-flight step n+1 forward so its
             // kernels are not still writing KV when we rewind, then unwind both
             // speculative appends (step n from the previous prime plus step n+1
@@ -959,6 +1003,7 @@ impl BatchScheduler {
         // keep the already-primed step n+1.
         drop(la);
         self.apply_fused_decode_tokens(seq_ids, &toks);
+        self.recycle_lookahead_tokens(graph_read, toks);
         self.decode_lookahead = next;
         self.batch_observability.record_lookahead_step();
     }
@@ -978,23 +1023,35 @@ impl BatchScheduler {
         next: Option<DecodeLookahead>,
         mlx_msg: &str,
     ) {
-        if let Some(next) = &next
-            && let Err(err) = self.quiesce_lookahead(next)
+        // An invalid row count can fail before waiting for the current copy.
+        // When there is no later step to drain, wait on that copy directly.
+        let drain = next.as_ref().or_else(|| {
+            matches!(
+                la.read,
+                graph_pipeline::LookaheadRead::Graph(mlxcel_core::engine::StepTokens::Pending(_))
+            )
+            .then_some(&la)
+        });
+        if let Some(in_flight) = drain
+            && let Err(err) = self.quiesce_lookahead(in_flight)
         {
             tracing::debug!(
                 error = %err,
-                "lookahead read failure propagated into the in-flight next step"
+                "lookahead read failure while draining the in-flight step"
             );
         }
 
-        let affected = la.ids.clone();
-        let message = self.record_eval_failure(mlx_msg);
-        let failed =
-            self.apply_lookahead_trim(&affected, lookahead_teardown_positions(next.is_some()));
-        drop(next);
-        drop(la);
+        self.fail_lookahead_rows(
+            &la.ids,
+            lookahead_teardown_positions(next.is_some()),
+            mlx_msg,
+        );
+    }
 
-        for seq_id in affected {
+    fn fail_lookahead_rows(&mut self, affected: &[SequenceId], positions: usize, mlx_msg: &str) {
+        let message = self.record_eval_failure(mlx_msg);
+        let failed = self.apply_lookahead_trim(affected, positions);
+        for &seq_id in affected {
             let unfinished = self
                 .active_batch
                 .get(seq_id)

@@ -937,6 +937,12 @@ impl ServerStartupInput {
             ));
         }
         if let Some(n) = max_num_batched_tokens {
+            if self.no_batch {
+                startup_notices.push(StartupNotice::warn(
+                    "warning: --max-num-batched-tokens is ignored with --no-batch: there is no batch scheduler to budget"
+                        .to_string(),
+                ));
+            }
             let parallel = max_batch_size.unwrap_or(self.n_parallel).max(1);
             if n < parallel {
                 startup_notices.push(StartupNotice::warn(format!(

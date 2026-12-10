@@ -166,6 +166,9 @@ pub struct DecodeGraphs {
     /// an armed step, so a tick the scheduler leaves to the lookahead
     /// pipeline keeps the eager step whole.
     armed: bool,
+    read_tokens: Vec<i32>,
+    #[cfg(test)]
+    fail_adopt: bool,
 }
 
 impl std::fmt::Debug for DecodeGraphs {
@@ -202,6 +205,9 @@ impl DecodeGraphs {
             max_graph_bytes: MAX_GRAPH_BYTES,
             churn: None,
             armed: false,
+            read_tokens: Vec::new(),
+            #[cfg(test)]
+            fail_adopt: false,
         }
     }
 
@@ -295,7 +301,7 @@ impl DecodeGraphs {
     ) -> Result<Vec<i32>, String> {
         match self.run_step(tokens, bucket, notes, false)? {
             StepTokens::Host(host) => Ok(host),
-            StepTokens::Pending(pending) => self.wait(&pending, bucket),
+            StepTokens::Pending(pending) => self.wait(&pending, bucket).map(<[i32]>::to_vec),
         }
     }
 
@@ -320,10 +326,24 @@ impl DecodeGraphs {
     /// The first `rows` tokens of a step [`Self::submit`] left pending. A
     /// CUDA error disables replay for this engine, like a failed
     /// synchronous readback.
-    pub fn wait(&mut self, pending: &PendingTokens, rows: usize) -> Result<Vec<i32>, String> {
-        pending.wait(rows).inspect_err(|err| {
+    pub fn wait(&mut self, pending: &PendingTokens, rows: usize) -> Result<&[i32], String> {
+        if let Err(err) = pending.wait_into(rows, &mut self.read_tokens) {
             self.disable(&format!("a pipelined decode graph failed: {err}"));
-        })
+            return Err(err);
+        }
+        Ok(&self.read_tokens)
+    }
+
+    /// Lend the read buffer to the scheduler for committing the tokens.
+    pub fn take_read_tokens(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.read_tokens)
+    }
+
+    /// Keep the allocation for the next read once the tokens are committed.
+    pub fn recycle_read_tokens(&mut self, tokens: Vec<i32>) {
+        if tokens.capacity() >= self.read_tokens.capacity() {
+            self.read_tokens = tokens;
+        }
     }
 
     fn run_step(
@@ -349,7 +369,7 @@ impl DecodeGraphs {
 
         if let Some(index) = self.entries.iter().position(|e| e.key == key) {
             if pipelined {
-                return self.replay_pipelined(index, tokens, walk);
+                return self.replay_pipelined(index, tokens, walk, bucket);
             }
             return self.replay(index, tokens, walk).map(StepTokens::Host);
         }
@@ -377,6 +397,7 @@ impl DecodeGraphs {
         index: usize,
         tokens: &MlxArray,
         walk: StepWalk,
+        rows: usize,
     ) -> Result<StepTokens, String> {
         if let Err(primitive) = self.entries[index].graph.matches(&walk) {
             if self.stats.parameter_mismatches == 0 {
@@ -402,7 +423,19 @@ impl DecodeGraphs {
         };
         // Adopting before the kernels ran is sound for every consumer on the
         // stream; the host reads the tokens from `pending` only.
-        graph.adopt(&walk)?;
+        #[cfg(test)]
+        let adoption = if self.fail_adopt {
+            Err("injected graph adopt failure".to_owned())
+        } else {
+            graph.adopt(&walk)
+        };
+        #[cfg(not(test))]
+        let adoption = graph.adopt(&walk);
+        if let Err(err) = adoption {
+            let _ = pending.wait_into(rows, &mut self.read_tokens);
+            self.disable(&format!("a captured decode graph failed: {err}"));
+            return Err(err);
+        }
         step_inputs::mark_active_consumed();
         self.stats.replays += 1;
         self.stats.pipelined_replays += 1;
@@ -640,7 +673,7 @@ impl DecodeGraphs {
     fn disable(&mut self, reason: &str) {
         if !self.disabled {
             tracing::error!(
-                "decode graphs disabled for this process, steps are evaluated: {reason}"
+                "decode graphs disabled for this engine, steps are evaluated: {reason}"
             );
         }
         self.disabled = true;

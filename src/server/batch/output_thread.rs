@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mlxcel_core::hardware::GpuBackendKind;
 use mlxcel_core::sampling::TokenLogprobData;
@@ -176,6 +176,7 @@ pub(crate) struct OutputWorker {
     tx: Option<mpsc::SyncSender<OutputRecord>>,
     handle: Option<JoinHandle<()>>,
     next_key: u64,
+    observability: Option<Arc<BatchObservability>>,
     stats: Arc<OutputStats>,
 }
 
@@ -200,12 +201,13 @@ impl OutputWorker {
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
         let stats = Arc::new(OutputStats::default());
         let thread_stats = Arc::clone(&stats);
+        let thread_observability = observability.clone();
         let handle = std::thread::Builder::new()
             .name("mlxcel-output".to_string())
             .spawn(move || {
                 OutputThread {
                     tokenizer,
-                    observability,
+                    observability: thread_observability,
                     stats: thread_stats,
                     rows: HashMap::new(),
                     failed: HashSet::new(),
@@ -217,6 +219,7 @@ impl OutputWorker {
             tx: Some(tx),
             handle: Some(handle),
             next_key: 0,
+            observability,
             stats,
         })
     }
@@ -258,6 +261,7 @@ impl OutputWorker {
                     events: events_rx,
                     tx,
                     closed: false,
+                    observability: self.observability.clone(),
                 });
                 true
             }
@@ -301,6 +305,7 @@ pub(crate) struct RoutedOutput {
     tx: mpsc::SyncSender<OutputRecord>,
     /// A finish or detach has been queued; nothing more is sent.
     closed: bool,
+    observability: Option<Arc<BatchObservability>>,
 }
 
 impl RoutedOutput {
@@ -347,7 +352,12 @@ impl RoutedOutput {
     /// queued before (a preemption re-queues the request and re-prefills it
     /// on the scheduler). `None` when the thread failed the request or did
     /// not answer within [`DETACH_TIMEOUT`].
-    pub(crate) fn detach(mut self) -> Option<mpsc::Sender<GenerateEvent>> {
+    pub(crate) fn detach(self) -> Option<mpsc::Sender<GenerateEvent>> {
+        self.detach_with_timeout(DETACH_TIMEOUT)
+    }
+
+    fn detach_with_timeout(mut self, timeout: Duration) -> Option<mpsc::Sender<GenerateEvent>> {
+        let started = Instant::now();
         self.forward_events();
         let (reply, answer) = mpsc::channel();
         self.push(OutputRecord::Detach {
@@ -355,7 +365,18 @@ impl RoutedOutput {
             reply,
         });
         self.closed = true;
-        answer.recv_timeout(DETACH_TIMEOUT).ok().flatten()
+        let result = answer.recv_timeout(timeout);
+        let elapsed = started.elapsed();
+        if elapsed > Duration::from_millis(100) {
+            tracing::warn!(key = self.key, ?elapsed, "slow output thread detach");
+        }
+        if matches!(result, Err(mpsc::RecvTimeoutError::Timeout))
+            && let Some(obs) = &self.observability
+        {
+            obs.output_thread_detach_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result.ok().flatten()
     }
 }
 

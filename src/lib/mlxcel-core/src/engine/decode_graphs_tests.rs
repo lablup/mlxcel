@@ -95,6 +95,75 @@ fn expect(peaks: [usize; ROWS]) -> Vec<i32> {
     peaks.iter().map(|&p| p as i32).collect()
 }
 
+fn submit_step(
+    graphs: &mut DecodeGraphs,
+    buffers: &StepInputBuffers,
+    peaks: [usize; ROWS],
+) -> Result<StepTokens, String> {
+    let _inputs = buffers.begin_step().expect("begin step");
+    let _scope = StructureScope::enter();
+    let tokens = tokens_for(&peaks, 1.0);
+    graphs.submit(&tokens, ROWS, 0)
+}
+
+#[test]
+fn pipelined_adoption_failure_drains_the_launch_and_disables_graphs() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    let peaks = [2, 4, 8, 16];
+    for _ in 0..2 {
+        assert!(matches!(
+            submit_step(&mut graphs, &buffers, peaks).expect("warmup"),
+            StepTokens::Host(_)
+        ));
+    }
+    assert_eq!(graphs.stats().captures, 1);
+    graphs.fail_adopt = true;
+    let before = launches();
+    let Err(err) = submit_step(&mut graphs, &buffers, peaks) else {
+        panic!("adoption should fail after launch");
+    };
+    assert_eq!(err, "injected graph adopt failure");
+    assert!(launches() > before);
+    assert!(!graphs.replaying());
+    assert!(graphs.entries.is_empty());
+
+    let x = ffi::from_slice_i32(&[3, 4], &[2]);
+    let y = ffi::add(&x, &x);
+    assert_eq!(evaluate(&y).expect("unrelated evaluation"), [6, 8]);
+}
+
+#[test]
+fn pipelined_reads_reuse_the_engine_token_buffer() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    let peaks = [2, 4, 8, 16];
+    submit_step(&mut graphs, &buffers, peaks).expect("evaluate");
+    submit_step(&mut graphs, &buffers, peaks).expect("capture");
+    let read = |graphs: &mut DecodeGraphs, peaks| {
+        let StepTokens::Pending(pending) = submit_step(graphs, &buffers, peaks).expect("replay")
+        else {
+            panic!("a replay leaves the read pending");
+        };
+        assert_eq!(graphs.wait(&pending, ROWS).expect("read"), expect(peaks));
+        graphs.take_read_tokens()
+    };
+    let warm = read(&mut graphs, peaks);
+    let capacity = warm.capacity();
+    let address = warm.as_ptr();
+    graphs.recycle_read_tokens(warm);
+    for i in 0..10 {
+        let tokens = read(&mut graphs, [i, 4, 8, 16]);
+        assert_eq!(tokens.capacity(), capacity);
+        assert_eq!(tokens.as_ptr(), address);
+        graphs.recycle_read_tokens(tokens);
+    }
+}
+
 #[test]
 fn a_step_is_evaluated_then_captured_then_replayed() {
     let Some(buffers) = ready() else {
