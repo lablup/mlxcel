@@ -776,6 +776,10 @@ async fn generate_summary(
         &result.generated_token_ids,
         &result.text,
         0,
+        matches!(
+            result.stop_kind,
+            crate::server::model_provider::StopKind::Word(_)
+        ),
     );
     let (mut text, _reasoning) =
         super::responses::split_reasoning(&shaping.text, None, primed_open_thinking);

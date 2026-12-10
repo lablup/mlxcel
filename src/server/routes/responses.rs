@@ -521,6 +521,10 @@ async fn non_stream_create_response(
         &result.generated_token_ids,
         &result.text,
         0,
+        matches!(
+            result.stop_kind,
+            crate::server::model_provider::StopKind::Word(_)
+        ),
     );
     // Parse tool calls (reuse chat-path helpers).
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
@@ -530,11 +534,14 @@ async fn non_stream_create_response(
     let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
     let mut parsed_tools = if parse_tools {
-        Some(tool_calls::parse_tool_calls_with_context(
-            parse_text,
-            translated.chat_request.tools.as_deref(),
-            primed_open_thinking,
-        ))
+        Some({
+            let _scope = shaping.parse_scope();
+            tool_calls::parse_tool_calls_with_context(
+                parse_text,
+                translated.chat_request.tools.as_deref(),
+                primed_open_thinking,
+            )
+        })
     } else {
         None
     };

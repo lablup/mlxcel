@@ -148,6 +148,10 @@ pub struct ResultFrame {
     pub phase: ResultPhase,
     /// Detokenized text pieces, in generation order.
     pub tokens: Vec<String>,
+    /// Token ids parallel to `tokens`. A missing id is encoded as `-1`;
+    /// frames from older workers default to an empty list.
+    #[serde(default)]
+    pub token_ids: Vec<i32>,
     /// Stream sequence number of the FIRST token in this frame (issue #199).
     ///
     /// The decode role streams its continuation incrementally as multiple
