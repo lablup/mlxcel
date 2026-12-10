@@ -701,3 +701,5 @@ s86-01,2026-12-10,86-norm-unguarded,profile,unguarded aligned loads,test-fast,on
 s86-02,2026-12-10,86-norm-unguarded,serving,unguarded aligned loads,test-fast,on,512x128 c=64,throughput,2631.8,tok/s,"before 2593.5; round 2 2618.8 vs 2577.9"
 s86-03,2026-12-10,86-norm-unguarded,serving,unguarded aligned loads,test-fast,on,512x128 c=8,throughput,876.3,tok/s,"before 868.9"
 s86-04,2026-12-10,86-norm-unguarded,serving,unguarded aligned loads,test-fast,on,8192x64 c=4,mean TTFT,3462.1,ms,"before 3529.0"
+s87-01,2026-12-11,87-topk-radix,serving,radix select vs merge path,test-fast,on,512x128 c=64,throughput,2701.3,tok/s,"merge 2601.9; round 2 2712.3 vs 2657.3"
+s87-02,2026-12-11,87-topk-radix,serving,radix select vs merge path,test-fast,on,512x128 c=8,throughput,882.4,tok/s,"merge 876.0"

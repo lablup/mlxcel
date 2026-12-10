@@ -1637,6 +1637,19 @@ The kernels now check alignment once per launch. Aligned buffers take unguarded 
 
 The norm tests pass, including a new one that feeds views one element into their buffers so the element-wise path runs (64 and 300 rows, byte-identical to the unfused ops). Scaling the first normalizer in the element-wise path by 1.001 fails that test, so the test reaches the path.
 
+## Step 87: top-k sampler slices by radix select
+
+At c=64 the sampler's first launch took 540 us a step against about 78 us for SGLang's whole sampler. It runs one 512-thread block per 4096-entry slice of the vocabulary (64 slices a row, 4096 blocks for 64 rows) and each block took about 37 us: every warp bitonic-sorted its 256 entries and 16 sorted runs were merged pairwise, a long chain of barriers for a block that only needs its best 64.
+
+The slice now finds its K-th value directly. Each thread takes eight consecutive entries keyed so that unsigned order is float order; four 8-bit histogram passes in shared memory find the K-th key exactly; the entries above it and, lowest index first, the entries equal to it fill K places; one warp sorts those K. The comparator is unchanged (value descending, index ascending), so the slice hands the second launch the same K entries in the same order as before, and the per-slice max and sum keep their summation order. `MLXCEL_TOPK_FULL_SORT=1` still sorts every slice in full.
+
+| 512x128 | radix select | merge path |
+|---|---|---|
+| c=64, two rounds | 2701.3, 2712.3 tok/s; TPOT 16.19, 16.24 ms | 2601.9, 2657.3 tok/s; TPOT 17.01, 16.73 ms |
+| c=8 | 882.4 tok/s, TPOT 7.82 ms | 876.0 tok/s, TPOT 7.86 ms |
+
+`topk_merge_path_draws_what_the_full_sort_draws` compares the draws under one seed against the full sort, on rows that tie at many values. Reversing the index tie-break in the K-entry sort fails it. Stopping the radix select after two passes passed the test as it was, because its values, 0.25 apart, separate in the top 16 bits; the test now also runs rows of 64 consecutive floats above 1.0, which differ only in the low byte, and the two-pass variant fails on them.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

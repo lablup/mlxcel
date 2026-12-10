@@ -200,9 +200,9 @@ fn topk_kernel_repeats_under_a_seed() {
     );
 }
 
-/// The merge path (per-warp sorts, then pairwise merges keeping the best K)
-/// selects the same K candidates in the same order as sorting every slice in
-/// full, so under one seed both draw the same tokens. Rows tie at many
+/// The default path (a radix select of each slice's K-th value, then a sort
+/// of the K entries it keeps, and a merge of the slices' sorted runs) selects
+/// the same K candidates in the same order as sorting every slice in full, so under one seed both draw the same tokens. Rows tie at many
 /// values, so the index tie-break decides places inside and at the edge of
 /// the top K, and the vocab sizes cover one slice, a partial last slice and
 /// Gemma's 262144.
@@ -212,15 +212,28 @@ fn topk_merge_path_draws_what_the_full_sort_draws() {
         eprintln!("skipping topk_merge_path_draws_what_the_full_sort_draws: needs CUDA");
         return;
     }
-    for &(vocab, rows) in &[(3000usize, 64usize), (20_000, 64), (262_144, 16)] {
+    for &(vocab, rows, fine) in &[
+        (3000usize, 64usize, false),
+        (20_000, 64, false),
+        (262_144, 16, false),
+        (20_000, 64, true),
+    ] {
         let mut state = vocab as u64;
         let mut data = Vec::with_capacity(vocab * rows);
         for _ in 0..vocab * rows {
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
+            let level = ((state >> 40) % 64) as u32;
             // 64 distinct levels: every value repeats, so ties are common.
-            data.push(((state >> 40) % 64) as f32 * 0.25 - 4.0);
+            // The fine levels are 64 consecutive floats above 1.0, which differ
+            // only in the low byte, so the K-th value is found in the radix
+            // select's last pass.
+            data.push(if fine {
+                f32::from_bits(0x3f80_0000 + level)
+            } else {
+                level as f32 * 0.25 - 4.0
+            });
         }
         let logits = from_slice_f32(&data, &[rows as i32, vocab as i32]);
         for &(top_k, top_p, min_p) in &[(64, 1.0f32, 0.0f32), (40, 0.95, 0.0), (64, 0.9, 0.05)] {
@@ -242,7 +255,7 @@ fn topk_merge_path_draws_what_the_full_sort_draws() {
             unsafe { std::env::remove_var("MLXCEL_TOPK_FULL_SORT") };
             assert_eq!(
                 merged, sorted,
-                "vocab {vocab}, top_k {top_k}, top_p {top_p}, min_p {min_p}"
+                "vocab {vocab}, fine {fine}, top_k {top_k}, top_p {top_p}, min_p {min_p}"
             );
         }
     }

@@ -68,40 +68,161 @@ constexpr const char* TOPK_BITONIC = R"(
     }
 )";
 
-// Top-K selection without sorting whole slices. Every warp sorts its own
-// SortSize / warps entries in shared memory with warp barriers only, then
-// sorted runs are merged pairwise down to one, keeping the first K of each
-// (a run's best K against the other's reversed best K gives a bitonic
-// sequence that holds the K best of both; six half-cleaner stages order it).
-// Same comparator as TOPK_BITONIC, so the K entries and their order are the
-// full sort's first K. The full sort spent 78 block barriers on 4096 entries
-// per slice; this is warp barriers plus 7 block barriers per merge level.
-constexpr const char* TOPK_WARP_SORT = R"(
+// Top-K selection without sorting the slice. Each thread takes SortSize /
+// TgSize consecutive entries, keyed so that unsigned order is float order.
+// Four 8-bit histogram passes find the K-th largest key exactly; the entries
+// above it and, in index order, the first of those equal to it fill K
+// places, and one warp sorts those K. Same comparator as TOPK_BITONIC, so
+// the K entries and their order are the full sort's first K. The previous
+// path sorted every warp's 256 entries and merged 16 runs, a chain of
+// barriers that held a 4096-entry slice at about 37 us and a 64-row batch
+// at 540 us on a B200 (Report Step 87); this is ten block barriers.
+constexpr const char* TOPK_RADIX_SELECT = R"(
     {
+        constexpr uint32_t PT = (uint32_t)SortSize / (uint32_t)TgSize;
+        constexpr uint32_t NW = (uint32_t)TgSize / 32u;
+        static_assert((uint32_t)SortSize % (uint32_t)TgSize == 0u, "whole entries per thread");
+        static_assert((uint32_t)TgSize >= 256u, "one histogram bin per thread to clear");
+        __shared__ uint32_t hist[256];
+        __shared__ uint32_t sel[2];
+        __shared__ uint32_t wsum[NW];
         const uint32_t lane = t & 31u;
-        const uint32_t seg = (uint32_t)SortSize / ((uint32_t)TgSize / 32u);
-        float* wv = sv + (t >> 5) * seg;
-        uint32_t* wi = si + (t >> 5) * seg;
-        for (uint32_t k = 2u; k <= seg; k <<= 1) {
-            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-                for (uint32_t i = lane; i < seg; i += 32u) {
-                    uint32_t p = i ^ j;
-                    if (p > i) {
-                        float av = wv[i];
-                        float bv = wv[p];
-                        uint32_t ai = wi[i];
-                        uint32_t bi = wi[p];
-                        bool a_first = av > bv || (av == bv && ai < bi);
-                        bool descending = (i & k) == 0u;
-                        if (descending != a_first) {
-                            wv[i] = bv;
-                            wv[p] = av;
-                            wi[i] = bi;
-                            wi[p] = ai;
-                        }
+        const uint32_t wid = t >> 5;
+        float val[PT];
+        uint32_t idx[PT];
+        uint32_t key[PT];
+        #pragma unroll
+        for (uint32_t j = 0u; j < PT; j++) {
+            // Both zeros compare equal under the comparator; give them one key.
+            const float v = sv[t * PT + j] == 0.0f ? 0.0f : sv[t * PT + j];
+            const uint32_t u = __float_as_uint(v);
+            val[j] = v;
+            idx[j] = si[t * PT + j];
+            key[j] = (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+        }
+        if (t < 256u) {
+            hist[t] = 0u;
+        }
+        __syncthreads();
+        uint32_t prefix = 0u;
+        uint32_t mask = 0u;
+        uint32_t remaining = (uint32_t)K;
+        #pragma unroll
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < PT; j++) {
+                if ((key[j] & mask) == prefix) {
+                    atomicAdd(&hist[(key[j] >> shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            if (wid == 0u) {
+                // Lane l owns bins 255 - 8l down to 248 - 8l, so lane order
+                // is descending key order; it clears them for the next pass.
+                uint32_t c[8];
+                uint32_t s = 0u;
+                #pragma unroll
+                for (uint32_t q = 0u; q < 8u; q++) {
+                    const uint32_t b = 255u - 8u * lane - q;
+                    c[q] = hist[b];
+                    hist[b] = 0u;
+                    s += c[q];
+                }
+                uint32_t incl = s;
+                #pragma unroll
+                for (uint32_t off = 1u; off < 32u; off <<= 1) {
+                    const uint32_t y = __shfl_up_sync(0xffffffffu, incl, off);
+                    if (lane >= off) {
+                        incl += y;
                     }
                 }
-                __syncwarp();
+                const uint32_t excl = incl - s;
+                if (excl < remaining && incl >= remaining) {
+                    uint32_t acc = excl;
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < 8u; q++) {
+                        if (acc + c[q] >= remaining) {
+                            sel[0] = 255u - 8u * lane - q;
+                            sel[1] = remaining - acc;
+                            break;
+                        }
+                        acc += c[q];
+                    }
+                }
+            }
+            __syncthreads();
+            prefix |= sel[0] << shift;
+            mask |= 255u << shift;
+            remaining = sel[1];
+        }
+        // `prefix` is the K-th key; `remaining` of the entries equal to it
+        // make the cut, the lowest indices first.
+        const uint32_t n_gt = (uint32_t)K - remaining;
+        uint32_t gt = 0u;
+        uint32_t eq = 0u;
+        #pragma unroll
+        for (uint32_t j = 0u; j < PT; j++) {
+            gt += key[j] > prefix ? 1u : 0u;
+            eq += key[j] == prefix ? 1u : 0u;
+        }
+        const uint32_t packed = (gt << 16) | eq;
+        uint32_t incl = packed;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1) {
+            const uint32_t y = __shfl_up_sync(0xffffffffu, incl, off);
+            if (lane >= off) {
+                incl += y;
+            }
+        }
+        if (lane == 31u) {
+            wsum[wid] = incl;
+        }
+        __syncthreads();
+        uint32_t before = incl - packed;
+        for (uint32_t w = 0u; w < wid; w++) {
+            before += wsum[w];
+        }
+        uint32_t gpos = before >> 16;
+        uint32_t epos = before & 0xffffu;
+        // Every thread read its entries before the first barrier, so the
+        // first K places of sv/si are free to take the selection.
+        #pragma unroll
+        for (uint32_t j = 0u; j < PT; j++) {
+            if (key[j] > prefix) {
+                sv[gpos] = val[j];
+                si[gpos] = idx[j];
+                gpos++;
+            } else if (key[j] == prefix) {
+                if (epos < remaining) {
+                    sv[n_gt + epos] = val[j];
+                    si[n_gt + epos] = idx[j];
+                }
+                epos++;
+            }
+        }
+        __syncthreads();
+        if (wid == 0u) {
+            for (uint32_t k = 2u; k <= (uint32_t)K; k <<= 1) {
+                for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                    for (uint32_t i = lane; i < (uint32_t)K; i += 32u) {
+                        uint32_t p = i ^ j;
+                        if (p > i) {
+                            float av = sv[i];
+                            float bv = sv[p];
+                            uint32_t ai = si[i];
+                            uint32_t bi = si[p];
+                            bool a_first = av > bv || (av == bv && ai < bi);
+                            bool descending = (i & k) == 0u;
+                            if (descending != a_first) {
+                                sv[i] = bv;
+                                sv[p] = av;
+                                si[i] = bi;
+                                si[p] = ai;
+                            }
+                        }
+                    }
+                    __syncwarp();
+                }
             }
         }
         __syncthreads();
@@ -203,10 +324,7 @@ std::string partial_source(bool full_sort) {
     }
     __syncthreads();
 )") + (full_sort ? std::string(TOPK_BITONIC)
-                 : std::string(TOPK_WARP_SORT) +
-                       "    const uint32_t RunCount = (uint32_t)TgSize / 32u;\n"
-                       "    const uint32_t RunStride = (uint32_t)SortSize / RunCount;\n" +
-                       TOPK_MERGE_RUNS) + R"(
+                 : std::string(TOPK_RADIX_SELECT)) + R"(
     size_t out = ((size_t)row * splits + split) * (uint32_t)K;
     for (uint32_t i = t; i < (uint32_t)K; i += (uint32_t)TgSize) {
         cand_val[out + i] = sv[i];
@@ -323,7 +441,7 @@ struct TopkKernels {
             const std::vector<std::string> f_in = {
                 "cand_val", "cand_idx", "part", "rng_key", "params_i", "params_f"};
             partial = mlx::core::fast::cuda_kernel(
-                "mlxcel_topk_sample_partial_merge", p_in, p_out, partial_source(false));
+                "mlxcel_topk_sample_partial_radix", p_in, p_out, partial_source(false));
             finish = mlx::core::fast::cuda_kernel(
                 "mlxcel_topk_sample_finish_merge", f_in, {"token"}, finish_source(false));
             partial_sort = mlx::core::fast::cuda_kernel(
