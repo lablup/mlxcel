@@ -60,6 +60,8 @@ mod florence2;
 mod gemma;
 #[path = "vlm_gemma_unified.rs"]
 mod gemma_unified;
+#[path = "vlm_glm5_next.rs"]
+mod glm5_next_loader;
 #[path = "vlm_got_ocr.rs"]
 mod got_ocr;
 #[path = "vlm_granite4_vision.rs"]
@@ -165,6 +167,7 @@ pub(crate) use gemma::load_gemma3_iree_host_preprocessor;
 pub use gemma::run_gemma3_eager_mlx_iree_prepared_boundary;
 pub(crate) use gemma::{load_gemma3_vlm, load_gemma3n_vlm, load_gemma4_vlm};
 pub(crate) use gemma_unified::load_gemma4_unified;
+pub(crate) use glm5_next_loader::load_glm5_next_vlm;
 pub(crate) use got_ocr::load_got_ocr_vlm;
 pub(crate) use granite_docling::load_granite_docling_vlm;
 pub(crate) use granite_vision::load_granite_vision_vlm;

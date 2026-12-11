@@ -63,9 +63,10 @@ use super::{ModelArgs, ScoringFunc, get_weight_copy};
 /// `silu(min(gate, limit)) * clip(up, -limit, limit)` (`_limited_swiglu`).
 /// A non-positive limit disables clamping, as in the reference.
 ///
-/// Used by: DeepSeekV4 (`LimitedSwitchGlu` and `LimitedMlp` here) and
-/// DeepSeekV4.1 (`deepseek_v41_moe.rs`). Ricursive takes the same clamp
-/// through [`limited_swiglu_f32_silu`].
+/// Used by: DeepSeekV4 (`LimitedSwitchGlu` and `LimitedMlp` here),
+/// DeepSeekV4.1 (`deepseek_v41_moe.rs`) and Glm5Next (`glm5_next.rs` dense
+/// MLP and MoE, `vision/encoders/glm5_next.rs` block MLP and merger).
+/// Ricursive takes the same clamp through [`limited_swiglu_f32_silu`].
 pub(crate) fn limited_swiglu(gate: &MlxArray, up: &MlxArray, limit: f32) -> UniquePtr<MlxArray> {
     if let Some((gate, up)) = clamp_swiglu_inputs(gate, up, limit) {
         let gate = mlxcel_core::utils::silu(&gate);
@@ -271,6 +272,9 @@ impl MoEGate {
 }
 
 /// Routed experts: three `SwitchLinear`s with the limited SwiGLU between.
+///
+/// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_moe.rs`), Glm5Next
+/// (`glm5_next.rs`)
 pub(crate) struct LimitedSwitchGlu {
     pub(crate) gate_proj: SwitchLinear,
     pub(crate) up_proj: SwitchLinear,

@@ -17,8 +17,8 @@
 //! This module provides the core gated delta net primitives used by models
 //! that employ hybrid transformer + linear attention architectures.
 //!
-//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3, Raon1Mini,
-//! Raon1Nano, OlmoHybrid
+//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Glm5Next (through KimiK3's
+//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gated_delta.py
 
@@ -268,7 +268,8 @@ fn compute_g_float32(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> Uniq
 /// path behind [`gated_delta_ops`] is unchanged: the gate is a plain
 /// `[B, T, H, Dk]` (or `[B, T, H]`) float32 input either way.
 ///
-/// Used by: KimiK3, BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid (through
+/// Used by: KimiK3, Glm5Next (through `KimiK3DeltaAttention`), BailingMoeV3,
+/// Raon1Mini, Raon1Nano, OlmoHybrid (through
 /// [`gated_delta_update_with_options`] with `lower_bound = None`)
 pub fn compute_g_lower_bounded(
     a_log: &MlxArray,

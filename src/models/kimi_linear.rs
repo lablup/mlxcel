@@ -171,7 +171,8 @@ impl KimiLinearConfig {
 /// Per-head linear projection used in MLA.
 /// Weight shape: [num_heads, output_dims, input_dims]
 ///
-/// Used by: KimiLinear (MLA attention), KimiK3 (MLA attention)
+/// Used by: KimiLinear (MLA attention), KimiK3 (MLA attention), Glm5Next
+/// (sparse MLA `embed_q` / `unembed_out`, `glm5_next_attention.rs`)
 pub(crate) struct MultiLinear {
     weight: UniquePtr<MlxArray>,
     scales: Option<UniquePtr<MlxArray>>,
@@ -1387,7 +1388,8 @@ impl KimiDecoderLayer {
 /// cross-checked against the four config dimensions that index it, because
 /// the reshape below aborts the process rather than returning on a mismatch.
 ///
-/// Used by: KimiLinear, KimiK3, Raon1Mini, Raon1Nano, BailingMoeV3
+/// Used by: KimiLinear, KimiK3, Raon1Mini, Raon1Nano, BailingMoeV3, Glm5Next
+/// (`glm5_next_sanitize.rs`)
 pub(crate) fn decompose_kv_b_proj(
     weights: &mut WeightMap,
     attn_prefix: &str,
