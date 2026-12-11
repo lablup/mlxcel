@@ -116,7 +116,7 @@ use image::DynamicImage;
 #[path = "video_budget.rs"]
 mod budget;
 pub use budget::{
-    DECODED_BYTES_PER_PIXEL, DEFAULT_MAX_REQUEST_VIDEO_DECODE_BYTES, DecodeControl,
+    DECODED_BYTES_PER_PIXEL, DEFAULT_MAX_REQUEST_VIDEO_DECODE_BYTES, DecodeControl, FrameGeometry,
     FramePixelTarget, MAX_VIDEO_DECODE_BYTES_FLAG, VIDEO_DECODE_BUDGET_EXCEEDED, VideoDecodeBudget,
     decoded_frame_bytes, scaled_frame_dims,
 };
@@ -2286,9 +2286,21 @@ const FPS_MODE_ARG: &str = "-fps_mode";
 /// `scale`, when set, appends an ffmpeg `scale` filter after the frame
 /// selection so frames are downscaled while they decode (#3879): only the
 /// selected frames are scaled, and no full-size frame reaches the PNG pipe.
+///
+/// `scale` is in the probed (coded) orientation, but ffmpeg applies a
+/// container rotation tag before `-vf`, so a portrait phone clip coded as
+/// 1920x1080 reaches the filter as 1080x1920. The filter therefore puts the
+/// long edge on whichever axis is longer in the frame it receives, instead of
+/// squashing a rotated frame into the coded aspect ratio.
 fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<String> {
     let scale_filter = scale
-        .map(|(width, height)| format!(",scale={width}:{height}:flags=area"))
+        .map(|(width, height)| {
+            let (long, short) = (width.max(height), width.min(height));
+            format!(
+                ",scale=w='if(gte(iw\\,ih)\\,{long}\\,{short})':\
+                 h='if(gte(iw\\,ih)\\,{short}\\,{long})':flags=area"
+            )
+        })
         .unwrap_or_default();
     vec![
         "-vf".to_string(),

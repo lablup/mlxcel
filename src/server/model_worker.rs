@@ -4205,11 +4205,11 @@ fn prepare_kimi_vl_video_embeddings(
     // fd-backed source means ffmpeg reads the open file description the resolver
     // already validated. Frames larger than MoonViT's token budget downscale
     // while they decode (#3879).
-    let decoded_videos = crate::server::video_decode::decode_request_videos(
+    let decoded_videos = crate::server::video_decode::decode_kimi_vl_videos(
+        &kimi.processor,
         videos,
         video_knobs,
         &crate::server::media::request_video_decode_budget(),
-        crate::server::video_decode::kimi_vl_pixel_target(&kimi.processor),
     )?;
 
     // Optional companion images (e.g. user passes both image_url and video_url).

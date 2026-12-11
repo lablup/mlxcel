@@ -226,12 +226,34 @@ fn saturating_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// How one clip is decoded: the shared byte budget, when any, and the
-/// downscale target.
+/// The output layout a family's processor derives from a clip of `frames`
+/// frames of `width x height`: its canvas, grid, or content box, in whatever
+/// form the processor computes it. `None` means the processor rejects that
+/// size.
+///
+/// A downscale must not change what the processor would build from the
+/// full-size frame, and an area target alone cannot promise that: a processor
+/// that floors patch counts or rounds to a merge factor reads the aspect ratio
+/// of the integer frame size, which the downscale perturbs. With a geometry
+/// attached, [`DecodeControl`] only keeps a downscaled size whose layout
+/// equals the source's, in both orientations (ffmpeg applies a rotation tag
+/// before the scale filter), and otherwise decodes at source size.
+pub trait FrameGeometry: std::fmt::Debug + Sync {
+    /// The layout for `frames` frames of `width x height`.
+    fn layout(&self, frames: usize, width: u32, height: u32) -> Option<[usize; 4]>;
+}
+
+/// Pixel-target multipliers, in twentieths, tried when the first downscaled
+/// size changes the processor's layout: 1.0x up to 4.0x the target.
+const GEOMETRY_SEARCH_STEPS: u64 = 60;
+
+/// How one clip is decoded: the shared byte budget, when any, the downscale
+/// target, and the processor layout the downscale must preserve.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecodeControl<'a> {
     pub budget: Option<&'a VideoDecodeBudget>,
     pub pixel_target: FramePixelTarget,
+    pub geometry: Option<&'a dyn FrameGeometry>,
 }
 
 impl<'a> DecodeControl<'a> {
@@ -239,6 +261,7 @@ impl<'a> DecodeControl<'a> {
     pub const UNBOUNDED: Self = Self {
         budget: None,
         pixel_target: FramePixelTarget::NONE,
+        geometry: None,
     };
 
     /// Charge `budget` and downscale to `pixel_target`.
@@ -247,7 +270,15 @@ impl<'a> DecodeControl<'a> {
         Self {
             budget: Some(budget),
             pixel_target,
+            geometry: None,
         }
+    }
+
+    /// Only downscale to a size `geometry` lays out exactly as the source.
+    #[must_use]
+    pub fn with_geometry(mut self, geometry: &'a dyn FrameGeometry) -> Self {
+        self.geometry = Some(geometry);
+        self
     }
 
     /// Resolve the decoded size of `frames` frames of `width x height`, then
@@ -260,11 +291,50 @@ impl<'a> DecodeControl<'a> {
         width: u32,
         height: u32,
     ) -> Result<(u32, u32), VideoError> {
-        let (w, h) = scaled_frame_dims(width, height, self.pixel_target.max_frame_pixels(frames));
+        let (w, h) = self.decoded_dims(frames, width, height);
         if let Some(budget) = self.budget {
             budget.reserve(path, frames, w, h)?;
         }
         Ok((w, h))
+    }
+
+    /// The decoded frame size: the source size, the pixel target's downscale,
+    /// or (with a geometry) the smallest size at or above the target that
+    /// keeps the processor's layout, falling back to the source size.
+    #[must_use]
+    pub fn decoded_dims(self, frames: usize, width: u32, height: u32) -> (u32, u32) {
+        let source = (width, height);
+        let Some(max_pixels) = self.pixel_target.max_frame_pixels(frames) else {
+            return source;
+        };
+        let first = scaled_frame_dims(width, height, Some(max_pixels));
+        let Some(geometry) = self.geometry else {
+            return first;
+        };
+        if first == source {
+            return source;
+        }
+        let layouts =
+            |w: u32, h: u32| (geometry.layout(frames, w, h), geometry.layout(frames, h, w));
+        let reference = layouts(width, height);
+        if reference.0.is_none() || reference.1.is_none() {
+            return source;
+        }
+        for step in 0..=GEOMETRY_SEARCH_STEPS {
+            let pixels = u128::from(max_pixels) * u128::from(20 + step) / 20;
+            let candidate = scaled_frame_dims(
+                width,
+                height,
+                Some(u64::try_from(pixels).unwrap_or(u64::MAX)),
+            );
+            if candidate == source {
+                break;
+            }
+            if layouts(candidate.0, candidate.1) == reference {
+                return candidate;
+            }
+        }
+        source
     }
 }
 

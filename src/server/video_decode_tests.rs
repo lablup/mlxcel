@@ -135,16 +135,16 @@ fn glm5_next_video_path_honors_the_budget() {
 #[ignore = "needs ffmpeg 5.0+ on PATH"]
 fn kimi_vl_video_path_honors_the_budget() {
     with_clip("kimi_vl_video_path_honors_the_budget", |videos| {
-        let target = kimi_vl_pixel_target(&KimiVLProcessor::default_config());
+        let processor = KimiVLProcessor::default_config();
         let knobs = VideoFrameKnobs::default();
-        assert_budget_refusal(decode_request_videos(
+        assert_budget_refusal(decode_kimi_vl_videos(
+            &processor,
             videos,
             knobs,
             &tight_budget(),
-            target,
         ));
         let budget = ample_budget();
-        let clips = decode_request_videos(videos, knobs, &budget, target).unwrap();
+        let clips = decode_kimi_vl_videos(&processor, videos, knobs, &budget).unwrap();
         assert_eq!(budget.used(), clips[0].len() * ONE_FRAME);
     });
 }
@@ -280,4 +280,94 @@ fn family_pixel_targets_sit_above_each_processor_ceiling() {
         lfm3.max_frame_pixels(10),
         Some(2 * Lfm3VlVideoConfig::default().max_pixels as u64 / 10)
     );
+}
+
+/// Source sizes the layout tests sweep: common landscape and portrait
+/// resolutions plus off-ratio sizes near rounding boundaries.
+const LAYOUT_SIZES: &[(u32, u32)] = &[
+    (1920, 1080),
+    (1080, 1920),
+    (3840, 2160),
+    (2160, 3840),
+    (2560, 1440),
+    (1280, 720),
+    (1631, 1835),
+    (957, 2099),
+    (826, 1864),
+    (761, 2143),
+    (4096, 4096),
+];
+
+#[track_caller]
+fn assert_downscale_keeps_layout(
+    name: &str,
+    geometry: &dyn FrameGeometry,
+    target: FramePixelTarget,
+) {
+    let budget = ample_budget();
+    for frames in [4usize, 33, 257, 2048] {
+        for &(w, h) in LAYOUT_SIZES {
+            let control = DecodeControl::new(&budget, target).with_geometry(geometry);
+            let (dw, dh) = control.decoded_dims(frames, w, h);
+            assert!(dw <= w && dh <= h, "{name} upscaled {w}x{h} to {dw}x{dh}");
+            for (sw, sh, cw, ch) in [(w, h, dw, dh), (h, w, dh, dw)] {
+                assert_eq!(
+                    geometry.layout(frames, sw, sh),
+                    geometry.layout(frames, cw, ch),
+                    "{name}: {frames} frames of {sw}x{sh} decoded at {cw}x{ch} change the layout"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn downscaled_frames_keep_every_family_layout() {
+    let kimi = KimiVLProcessor::default_config();
+    assert_downscale_keeps_layout(
+        "Kimi-VL",
+        &KimiVlGeometry(&kimi),
+        kimi_vl_pixel_target(&kimi),
+    );
+    for qwen in [
+        Qwen2VLProcessor::new(14, 2, 2),
+        Qwen2VLProcessor::new(14, 2, 2).with_pixel_bounds(3136, 1_003_520),
+    ] {
+        assert_downscale_keeps_layout(
+            "Qwen-VL",
+            &QwenVlGeometry(&qwen),
+            qwen_vl_pixel_target(&qwen),
+        );
+    }
+    let glm = Glm5NextProcessor::default();
+    assert_downscale_keeps_layout(
+        "GLM-5 Next",
+        &Glm5NextGeometry(&glm),
+        glm5_next_pixel_target(&glm),
+    );
+    let lfm3 = lfm3_processor();
+    assert_downscale_keeps_layout("LFM3", &Lfm3Geometry(&lfm3), lfm3_pixel_target(&lfm3));
+}
+
+#[test]
+fn kimi_vl_1080p_downscale_keeps_the_moonvit_grid() {
+    // The plain 2x-ceiling area target lands 1920x1080 at 1689x950, which
+    // MoonViT crops to 43x24 merged blocks instead of the source's 42x24.
+    let kimi = KimiVLProcessor::default_config();
+    let target = kimi_vl_pixel_target(&kimi);
+    let budget = ample_budget();
+    let naive = DecodeControl::new(&budget, target).decoded_dims(8, 1920, 1080);
+    assert_eq!(naive, (1689, 950));
+    assert_ne!(
+        kimi.cropped_size(1689, 950),
+        kimi.cropped_size(1920, 1080),
+        "the area target alone moves the grid"
+    );
+    let geometry = KimiVlGeometry(&kimi);
+    let (w, h) = DecodeControl::new(&budget, target)
+        .with_geometry(&geometry)
+        .decoded_dims(8, 1920, 1080);
+    assert!(w < 1920 && h < 1080, "1080p still downscales: {w}x{h}");
+    assert_eq!(kimi.cropped_size(w as usize, h as usize), (1176, 672));
+    assert_eq!(kimi.cropped_size(1920, 1080), (1176, 672));
 }

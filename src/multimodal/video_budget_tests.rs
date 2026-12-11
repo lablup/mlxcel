@@ -106,7 +106,10 @@ fn frame_extraction_scales_after_selecting() {
     let args = frame_extraction_args("eq(n\\,0)", Some((597, 336)));
     assert_eq!(
         args.get(1).map(String::as_str),
-        Some("select='eq(n\\,0)',setpts=N/FRAME_RATE/TB,scale=597:336:flags=area"),
+        Some(
+            "select='eq(n\\,0)',setpts=N/FRAME_RATE/TB,\
+             scale=w='if(gte(iw\\,ih)\\,597\\,336)':h='if(gte(iw\\,ih)\\,336\\,597)':flags=area"
+        ),
         "the scale filter must follow the selection so only kept frames are scaled"
     );
     assert_eq!(
@@ -183,5 +186,52 @@ fn a_1080p_clip_decodes_within_the_pixel_target_and_is_charged_scaled() {
         "{err:?}"
     );
 
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Encode a 1 s clip of `width x height` tagged with a 90 degree display
+/// rotation, so ffmpeg delivers `height x width` frames.
+fn make_rotated_clip(width: u32, height: u32) -> Option<PathBuf> {
+    let plain = make_clip(width, height)?;
+    let rotated = plain.with_extension("rot.mp4");
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-display_rotation", "90", "-i"])
+        .arg(&plain)
+        .args(["-c", "copy"])
+        .arg(&rotated)
+        .status()
+        .is_ok_and(|status| status.success());
+    let _ = std::fs::remove_file(&plain);
+    ok.then_some(rotated)
+}
+
+#[test]
+#[ignore = "needs ffmpeg 6.0+ on PATH; run `make verify-test-video`"]
+fn a_rotated_clip_downscales_in_its_display_orientation() {
+    let name = "a_rotated_clip_downscales_in_its_display_orientation";
+    if !video_capability_available(name) {
+        return;
+    }
+    let Some(path) = make_rotated_clip(1920, 1080) else {
+        skip_or_fail_video_fixture(name, "could not create the rotated 1920x1080 test video");
+        return;
+    };
+    let source = VideoSource::from_path(path.clone());
+    let budget = VideoDecodeBudget::for_server_request(usize::MAX);
+    let sampled = load_video_source_sampled_controlled(
+        &source,
+        None,
+        Some(2),
+        FrameSamplingPolicy::default(),
+        &VideoLimits::default(),
+        DecodeControl::new(&budget, FramePixelTarget::per_frame(448 * 448)),
+    )
+    .expect("the rotated clip decodes");
+    // The probe reports the coded 1920x1080; the frames arrive portrait and
+    // must keep that aspect instead of being squashed to 597x336.
+    for frame in &sampled.frames {
+        assert_eq!((frame.width(), frame.height()), (336, 597));
+    }
+    assert_eq!(budget.used(), 2 * 597 * 336 * DECODED_BYTES_PER_PIXEL);
     let _ = std::fs::remove_file(&path);
 }

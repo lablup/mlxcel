@@ -22,18 +22,23 @@
 //! a synthetic clip.
 //!
 //! A family's pixel target is its processor's own per-frame (or per-clip)
-//! pixel ceiling times [`NATIVE_DECODE_PIXEL_HEADROOM`]. The headroom keeps
-//! the downscaled frame above the size the processor resizes to, so the
-//! processor still shrinks it from an image of (almost exactly) the source
-//! aspect ratio and lands on the same grid it would have reached from the
-//! full-size frame.
+//! pixel ceiling times [`NATIVE_DECODE_PIXEL_HEADROOM`], so the processor
+//! still shrinks the downscaled frame itself. Headroom alone does not keep the
+//! processor's grid: rounding to a merge factor or flooring a patch count
+//! reads the aspect ratio of the integer frame size, which a downscale
+//! perturbs (Kimi-VL moved 1920x1080 from a 42x24 to a 43x24 merged grid).
+//! Each family therefore also hands the decoder its layout function
+//! ([`FrameGeometry`]); the decoder keeps only a downscaled size whose layout
+//! matches the source's, searching upward from the target, and otherwise
+//! decodes at source size.
 
 use anyhow::{Result, anyhow};
 use image::DynamicImage;
 
 use crate::multimodal::glm5_next_prompt::Glm5NextClip;
 use crate::multimodal::video::{
-    self, DecodeControl, FramePixelTarget, SampledVideo, VideoDecodeBudget, VideoFrameKnobs,
+    self, DecodeControl, FrameGeometry, FramePixelTarget, SampledVideo, VideoDecodeBudget,
+    VideoFrameKnobs,
 };
 use crate::server::media::ResolvedVideo;
 use crate::vision::processors::glm5_next::Glm5NextProcessor;
@@ -103,6 +108,80 @@ pub(crate) fn lfm3_pixel_target(processor: &Lfm3VlProcessor) -> FramePixelTarget
     )
 }
 
+/// Kimi-VL layout: the MoonViT centre crop, which fixes the patch grid.
+struct KimiVlGeometry<'a>(&'a KimiVLProcessor);
+
+impl std::fmt::Debug for KimiVlGeometry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KimiVlGeometry")
+    }
+}
+
+impl FrameGeometry for KimiVlGeometry<'_> {
+    fn layout(&self, _frames: usize, width: u32, height: u32) -> Option<[usize; 4]> {
+        let (w, h) = self
+            .0
+            .cropped_size(usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+        Some([w, h, 0, 0])
+    }
+}
+
+/// Qwen-VL layout: `smart_resize` of the first frame, shared by the clip.
+struct QwenVlGeometry<'a>(&'a Qwen2VLProcessor);
+
+impl std::fmt::Debug for QwenVlGeometry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QwenVlGeometry")
+    }
+}
+
+impl FrameGeometry for QwenVlGeometry<'_> {
+    fn layout(&self, _frames: usize, width: u32, height: u32) -> Option<[usize; 4]> {
+        let (h, w) = self.0.smart_resize(height, width);
+        Some([usize::try_from(h).ok()?, usize::try_from(w).ok()?, 0, 0])
+    }
+}
+
+/// GLM-5 Next layout: the clip's canvas and the content box inside it.
+struct Glm5NextGeometry<'a>(&'a Glm5NextProcessor);
+
+impl std::fmt::Debug for Glm5NextGeometry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Glm5NextGeometry")
+    }
+}
+
+impl FrameGeometry for Glm5NextGeometry<'_> {
+    fn layout(&self, frames: usize, width: u32, height: u32) -> Option<[usize; 4]> {
+        let g = self
+            .0
+            .geometry(
+                frames,
+                usize::try_from(height).ok()?,
+                usize::try_from(width).ok()?,
+                self.0.max_video_tokens,
+            )
+            .ok()?;
+        Some([g.target_h, g.target_w, g.content_h, g.content_w])
+    }
+}
+
+/// LFM3-VL / LFM3-Omni layout: the per-clip target size.
+struct Lfm3Geometry<'a>(&'a Lfm3VlProcessor);
+
+impl std::fmt::Debug for Lfm3Geometry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lfm3Geometry")
+    }
+}
+
+impl FrameGeometry for Lfm3Geometry<'_> {
+    fn layout(&self, frames: usize, width: u32, height: u32) -> Option<[usize; 4]> {
+        let (h, w) = self.0.video_target_size(frames, height, width).ok()?;
+        Some([usize::try_from(h).ok()?, usize::try_from(w).ok()?, 0, 0])
+    }
+}
+
 /// Decode every resolved video with the shared knob sampler, honoring the
 /// per-video FPS override and otherwise `multimodal::video::DEFAULT_FPS`.
 ///
@@ -111,15 +190,42 @@ pub(crate) fn lfm3_pixel_target(processor: &Lfm3VlProcessor) -> FramePixelTarget
 /// already validated rather than re-opening the canonical path.
 ///
 /// Used by: Gemma 4, Gemma 4 Unified (with and without audio), LLaVA
-/// OneVision, and Kimi-VL.
+/// OneVision, and (through [`decode_kimi_vl_videos`]) Kimi-VL.
 pub(crate) fn decode_request_videos(
     videos: &[ResolvedVideo],
     video_knobs: VideoFrameKnobs,
     budget: &VideoDecodeBudget,
     pixel_target: FramePixelTarget,
 ) -> Result<Vec<Vec<DynamicImage>>> {
+    decode_knob_videos(
+        videos,
+        video_knobs,
+        DecodeControl::new(budget, pixel_target),
+    )
+}
+
+/// Kimi-VL: [`decode_request_videos`] downscaling under MoonViT's token
+/// budget to a size that keeps the processor's crop.
+pub(crate) fn decode_kimi_vl_videos(
+    processor: &KimiVLProcessor,
+    videos: &[ResolvedVideo],
+    video_knobs: VideoFrameKnobs,
+    budget: &VideoDecodeBudget,
+) -> Result<Vec<Vec<DynamicImage>>> {
+    let geometry = KimiVlGeometry(processor);
+    decode_knob_videos(
+        videos,
+        video_knobs,
+        DecodeControl::new(budget, kimi_vl_pixel_target(processor)).with_geometry(&geometry),
+    )
+}
+
+fn decode_knob_videos(
+    videos: &[ResolvedVideo],
+    video_knobs: VideoFrameKnobs,
+    control: DecodeControl<'_>,
+) -> Result<Vec<Vec<DynamicImage>>> {
     require_ffmpeg()?;
-    let control = DecodeControl::new(budget, pixel_target);
     let mut decoded_videos: Vec<Vec<DynamicImage>> = Vec::with_capacity(videos.len());
     for resolved in videos {
         let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
@@ -153,7 +259,9 @@ pub(crate) fn decode_qwen_vl_videos(
     require_ffmpeg()?;
     let policy = video_knobs.apply_to(processor.video_sampling_policy());
     let limits = video::VideoLimits::from_env();
-    let control = DecodeControl::new(budget, qwen_vl_pixel_target(processor));
+    let geometry = QwenVlGeometry(processor);
+    let control =
+        DecodeControl::new(budget, qwen_vl_pixel_target(processor)).with_geometry(&geometry);
     videos
         .iter()
         .map(|resolved| {
@@ -190,7 +298,9 @@ pub(crate) fn decode_glm5_next_clips(
     require_ffmpeg()?;
     let policy = video_knobs.apply_to(processor.video_sampling_policy());
     let limits = video::VideoLimits::from_env();
-    let control = DecodeControl::new(budget, glm5_next_pixel_target(processor));
+    let geometry = Glm5NextGeometry(processor);
+    let control =
+        DecodeControl::new(budget, glm5_next_pixel_target(processor)).with_geometry(&geometry);
     let mut clips = Vec::with_capacity(videos.len());
     for resolved in videos {
         let fps = resolved.fps.unwrap_or(processor.video_fps);
@@ -258,7 +368,8 @@ pub(crate) fn decode_lfm3_clips(
     require_ffmpeg()?;
     let config = processor.video_config();
     let limits = video::VideoLimits::from_env();
-    let control = DecodeControl::new(budget, lfm3_pixel_target(processor));
+    let geometry = Lfm3Geometry(processor);
+    let control = DecodeControl::new(budget, lfm3_pixel_target(processor)).with_geometry(&geometry);
     let min_frames = video_knobs
         .min_frames
         .unwrap_or(config.min_frames)
