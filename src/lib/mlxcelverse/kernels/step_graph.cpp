@@ -175,6 +175,8 @@ class Graph {
     for (int i = 0; i < 2; ++i) {
       if (read_event_[i]) {
         // A queued readback must finish before its pinned slot goes.
+        // Like synchronous readback, this wait has no timeout. The
+        // scheduler detects stalled engines (#3692).
         cudaEventSynchronize(read_event_[i]);
         cudaEventDestroy(read_event_[i]);
       }
@@ -226,7 +228,7 @@ class Graph {
   size_t pinned_bytes_{0};
   // Issue #3669: two pinned slots an asynchronous launch copies output 0
   // into, the events recorded behind those copies, and which launch last
-  // wrote each slot. Allocated at the first `launch_async`.
+  // wrote each slot. Allocated at capture.
   void* read_pinned_[2] = {nullptr, nullptr};
   cudaEvent_t read_event_[2] = {nullptr, nullptr};
   uint64_t read_seq_[2] = {0, 0};
@@ -476,11 +478,21 @@ std::shared_ptr<Graph> capture(
           &graph->pinned_, graph->pinned_bytes_, cudaHostAllocDefault),
       "pinned readback allocation");
 
+  auto& enc = encoder();
+  enc.device().make_current();
+  for (int i = 0; i < 2; ++i) {
+    check(
+        cudaHostAlloc(
+            &graph->read_pinned_[i], graph->pinned_bytes_, cudaHostAllocDefault),
+        "pinned asynchronous readback allocation");
+    check(
+        cudaEventCreateWithFlags(&graph->read_event_[i], cudaEventDisableTiming),
+        "readback event creation");
+  }
+
   // From here on every exit leaves the step's arrays holding their values:
   // the captured nodes are launched once (and waited for) before an
   // ordinary failure is reported, and a failure to launch them is fatal.
-  auto& enc = encoder();
-  enc.device().make_current();
   try {
     enc.begin_step_capture();
   } catch (const std::exception& e) {
@@ -603,50 +615,43 @@ void launch(Graph& graph) {
   encoder().launch_step_graph(graph.capture_);
 }
 
-AsyncRead launch_async(Graph& graph) {
+AsyncRead launch_async(Graph& graph, bool fail_record_for_test) {
   if (graph.outputs_.empty()) {
     throw std::invalid_argument("[step_graph] the graph has no output");
   }
-  auto& enc = encoder();
-  enc.device().make_current();
-  for (int i = 0; i < 2; ++i) {
-    if (!graph.read_pinned_[i]) {
-      check(
-          cudaHostAlloc(
-              &graph.read_pinned_[i],
-              graph.pinned_bytes_,
-              cudaHostAllocDefault),
-          "pinned asynchronous readback allocation");
-    }
-    if (!graph.read_event_[i]) {
-      check(
-          cudaEventCreateWithFlags(
-              &graph.read_event_[i], cudaEventDisableTiming),
-          "readback event creation");
-    }
-  }
-  enc.launch_step_graph(graph.capture_);
   const int slot = graph.read_slot_;
   graph.read_slot_ ^= 1;
+  graph.read_seq_[slot] = 0;
+  auto& enc = encoder();
+  enc.device().make_current();
   const auto& out = graph.outputs_[0];
-  // The copy is queued behind the graph on the same stream, so it reads this
-  // launch's output before a later launch of the graph overwrites it.
-  check(
-      cudaMemcpyAsync(
-          graph.read_pinned_[slot],
-          out.device_ptr,
-          out.bytes,
-          cudaMemcpyDefault,
-          enc.stream()),
-      "asynchronous readback (cudaMemcpyAsync)");
-  check(
-      cudaEventRecord(graph.read_event_[slot], enc.stream()),
-      "asynchronous readback (cudaEventRecord)");
+  try {
+    enc.launch_step_graph(graph.capture_);
+    // Same-stream order copies this output before later launches overwrite it.
+    check(
+        cudaMemcpyAsync(
+            graph.read_pinned_[slot],
+            out.device_ptr,
+            out.bytes,
+            cudaMemcpyDefault,
+            enc.stream()),
+        "asynchronous readback (cudaMemcpyAsync)");
+    check(
+        fail_record_for_test ? cudaErrorUnknown
+                             : cudaEventRecord(graph.read_event_[slot], enc.stream()),
+        "asynchronous readback (cudaEventRecord)");
+  } catch (...) {
+    // The copy may be queued with no event covering it. Drain it before a
+    // caller can drop the graph and free the pinned destination.
+    cudaStreamSynchronize(enc.stream());
+    throw;
+  }
   graph.read_seq_[slot] = ++graph.read_counter_;
   return {slot, graph.read_seq_[slot]};
 }
 
-void wait_read(Graph& graph, const AsyncRead& read, void* dst, size_t bytes) {
+void wait_read(
+    Graph& graph, const AsyncRead& read, void* dst, size_t bytes, size_t dst_bytes) {
   if (read.slot < 0 || read.slot > 1 || read.seq == 0 ||
       graph.read_seq_[read.slot] != read.seq) {
     throw std::runtime_error(
@@ -655,10 +660,17 @@ void wait_read(Graph& graph, const AsyncRead& read, void* dst, size_t bytes) {
   if (bytes > graph.outputs_.at(0).bytes) {
     throw std::invalid_argument("[step_graph] readback larger than the output");
   }
+  if (bytes > dst_bytes) {
+    throw std::invalid_argument("[step_graph] readback larger than the destination");
+  }
+  // Like synchronous readback, the event wait has no timeout. The scheduler
+  // detects stalled engines (#3692).
   check(
       cudaEventSynchronize(graph.read_event_[read.slot]),
       "asynchronous readback (cudaEventSynchronize)");
-  std::memcpy(dst, graph.read_pinned_[read.slot], bytes);
+  if (bytes != 0) {
+    std::memcpy(dst, graph.read_pinned_[read.slot], bytes);
+  }
 }
 
 void read_output(Graph& graph, size_t index, void* dst, size_t bytes) {
@@ -768,11 +780,11 @@ void read_output(Graph&, size_t, void*, size_t) {
   throw std::runtime_error("[step_graph] this build has no CUDA port");
 }
 
-AsyncRead launch_async(Graph&) {
+AsyncRead launch_async(Graph&, bool) {
   throw std::runtime_error("[step_graph] this build has no CUDA port");
 }
 
-void wait_read(Graph&, const AsyncRead&, void*, size_t) {
+void wait_read(Graph&, const AsyncRead&, void*, size_t, size_t) {
   throw std::runtime_error("[step_graph] this build has no CUDA port");
 }
 

@@ -129,11 +129,12 @@ struct AsyncRead {
   int slot{0};
   uint64_t seq{0};
 };
-AsyncRead launch_async(Graph& graph);
+AsyncRead launch_async(Graph& graph, bool fail_record_for_test);
 
 // Wait for the copy `read` names and move its first `bytes` (at most the
 // output's size) to `dst`.
-void wait_read(Graph& graph, const AsyncRead& read, void* dst, size_t bytes);
+void wait_read(
+    Graph& graph, const AsyncRead& read, void* dst, size_t bytes, size_t dst_bytes);
 
 // Copy output `index` of the last launch to `dst` (`bytes` must be the
 // output's size) and wait for it: one `cudaMemcpyAsync` and one stream

@@ -29,7 +29,11 @@ use mlxcel_core::cache::SequenceId;
 use mlxcel_core::engine::DecodeGraphStats;
 use mlxcel_core::engine::decode_graphs::greedy_draw;
 
-use super::{BatchScheduler, step_rows};
+use super::{BatchScheduler, FusedSampleParams, step_rows};
+
+pub(super) struct DecodeGraphTick {
+    pub(super) pipeline_params: Option<FusedSampleParams>,
+}
 
 impl BatchScheduler {
     /// Switch decode graphs on for this scheduler's engine. Called when the
@@ -59,23 +63,21 @@ impl BatchScheduler {
     /// synchronous step, where `Engine::step_padded` applies the same rule.
     ///
     /// Used by: `run_decode_tick`
-    pub(super) fn decode_graph_tick(&mut self, seq_ids: &[SequenceId]) -> bool {
-        self.decode_graph_decline(seq_ids).is_none()
-    }
-
-    /// Why this tick is not a decode-graph step, or `None` when it is one.
-    pub(super) fn decode_graph_decline(&mut self, seq_ids: &[SequenceId]) -> Option<&'static str> {
+    pub(super) fn decode_graph_tick(
+        &mut self,
+        seq_ids: &[SequenceId],
+    ) -> Result<DecodeGraphTick, &'static str> {
         if self.engine.decode_graphs().is_none() {
-            return Some("decode graphs are off");
+            return Err("decode graphs are off");
         }
         if self.should_dispatch_speculative() {
-            return Some("a speculative dispatch drives the tick");
+            return Err("a speculative dispatch drives the tick");
         }
         let Some(params) = self.batched_decode_fused_params(seq_ids) else {
-            return Some("the rows do not share one fused draw");
+            return Err("the rows do not share one fused draw");
         };
         if !greedy_draw(&params) {
-            return Some("the draw is stochastic");
+            return Err("the draw is stochastic");
         }
         let bucket = if self.decode_padding && seq_ids.len() >= 2 {
             step_rows::decode_bucket_for(seq_ids.len(), self.active_batch.max_size())
@@ -83,7 +85,7 @@ impl BatchScheduler {
             seq_ids.len()
         };
         if !self.engine.graph_rows(seq_ids, bucket) {
-            return Some("a row keeps KV outside the paged pool, or the bucket is over the cap");
+            return Err("a row keeps KV outside the paged pool, or the bucket is over the cap");
         }
         // Without pipelined graphs (#3669) a replayed step is synchronous, so
         // where the lookahead pipeline can run a multi-row tick the default
@@ -92,12 +94,21 @@ impl BatchScheduler {
         if self.decode_graph_mode.yields_to_lookahead()
             && !self.pipelined_graphs()
             && seq_ids.len() > 1
-            && self.lookahead_params(seq_ids).is_some()
+            && self.lookahead_rows_eligible(seq_ids, self.decode_graphs_armed())
             && self.lookahead_safe()
         {
-            return Some("the lookahead pipeline runs this multi-row tick");
+            return Err("the lookahead pipeline runs this multi-row tick");
         }
-        None
+        let pipeline_params = (self.pipelined_graphs()
+            && self.lookahead_rows_eligible(seq_ids, true))
+        .then_some(params);
+        Ok(DecodeGraphTick { pipeline_params })
+    }
+
+    /// Why this tick is not a decode-graph step.
+    #[cfg(test)]
+    pub(super) fn decode_graph_decline(&mut self, seq_ids: &[SequenceId]) -> Option<&'static str> {
+        self.decode_graph_tick(seq_ids).err()
     }
 
     /// Arm or disarm the engine for a decode-graph step.

@@ -131,6 +131,7 @@ impl BatchScheduler {
             // explicit CLI value when one was passed.
             prefill_grant_interval: resolve_prefill_grant_interval(None),
             max_num_batched_tokens: super::super::tick_policy::max_num_batched_tokens_default(),
+            budget_inactive_warned: Arc::new(AtomicBool::new(false)),
             pending_budgeted_step: None,
             prefill_chunk_override: None,
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,
@@ -277,6 +278,12 @@ impl BatchScheduler {
     /// startup refuses it before it gets here.
     pub fn with_max_num_batched_tokens(mut self, budget: Option<usize>) -> Self {
         self.max_num_batched_tokens = budget.filter(|&n| n > 0);
+        self
+    }
+
+    /// Share the inactive-budget warning across this worker's scheduler builds.
+    pub(crate) fn with_budget_inactive_warned(mut self, warned: Arc<AtomicBool>) -> Self {
+        self.budget_inactive_warned = warned;
         self
     }
 

@@ -260,6 +260,27 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+fn warn_budget_above_model_context_once(
+    warned: &AtomicBool,
+    budget: Option<usize>,
+    ctx_size: usize,
+    model_ctx: Option<usize>,
+    parallel: usize,
+) -> bool {
+    if ctx_size == 0
+        && let (Some(budget), Some(model_ctx)) = (budget, model_ctx)
+        && budget > model_ctx.saturating_mul(parallel)
+        && !warned.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            "warning: --max-num-batched-tokens {budget} exceeds the model context window \
+             ({model_ctx}) times --parallel ({parallel})"
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn spawn_model_worker_with_batch_config(
     model_path: PathBuf,
     adapter_path: Option<PathBuf>,
@@ -313,6 +334,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // logged once per model, not once per process (issue #2783).
             let context_shift_fallback_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let budget_inactive_warned = Arc::new(AtomicBool::new(false));
+            let budget_above_model_context_warned = AtomicBool::new(false);
             let swa_full_no_effect_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
@@ -1023,6 +1046,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
+                if sched_config.context_size_total == 0
+                    && sched_config.max_num_batched_tokens.is_some()
+                    && !budget_above_model_context_warned.load(Ordering::Relaxed)
+                {
+                    warn_budget_above_model_context_once(
+                        &budget_above_model_context_warned,
+                        sched_config.max_num_batched_tokens,
+                        sched_config.context_size_total,
+                        crate::read_model_context_window(&model_path),
+                        sched_config.max_batch_size.max(1),
+                    );
+                }
+
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
                     model,
                     tokenizer,
@@ -1049,6 +1085,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)
                 // plan each tick against --max-num-batched-tokens (#3670).
                 .with_max_num_batched_tokens(sched_config.max_num_batched_tokens)
+                .with_budget_inactive_warned(budget_inactive_warned.clone())
                 .with_token_bias(token_bias)
                 .with_xtc_newline_token_ids(xtc_newline_token_ids)
                 .with_reasoning_budget(sched_config.reasoning_budget, thinking_ids)

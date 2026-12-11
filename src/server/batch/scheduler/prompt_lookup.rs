@@ -651,10 +651,11 @@ impl BatchScheduler {
     /// synchronously (I7).
     pub(super) fn commit_lookahead_without_prime(
         &mut self,
-        la: DecodeLookahead,
+        mut la: DecodeLookahead,
         seq_ids: &[SequenceId],
     ) {
-        let toks = match self.read_lookahead(&la) {
+        let graph_read = matches!(la.read, super::graph_pipeline::LookaheadRead::Graph(_));
+        let toks = match self.read_lookahead(&mut la) {
             Ok(tokens) => tokens,
             Err(msg) => {
                 self.fail_lookahead_readback(la, None, &msg);
@@ -662,6 +663,7 @@ impl BatchScheduler {
             }
         };
         if toks.len() != seq_ids.len() {
+            self.recycle_lookahead_tokens(graph_read, toks);
             let failed = self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
             drop(la);
             let live: Vec<SequenceId> = seq_ids
@@ -679,6 +681,7 @@ impl BatchScheduler {
         // row whose token finishes it (EOS, a stop, `max_tokens`) finishes
         // here and leaves the state a synchronous step leaves.
         self.apply_fused_decode_tokens(seq_ids, &toks);
+        self.recycle_lookahead_tokens(graph_read, toks);
         self.batch_observability.record_lookahead_step();
     }
 

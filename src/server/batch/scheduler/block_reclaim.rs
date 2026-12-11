@@ -387,44 +387,55 @@ impl BatchScheduler {
     /// mint a block the unpadded remainder would not.
     pub(super) fn chunked_prefill_reserved_blocks(&self) -> usize {
         self.chunked_prefill_seq.as_ref().map_or(0, |seq| {
-            let total = seq.prompt_tokens.len();
-            let remaining = total.saturating_sub(seq.prefill_offset);
-            let input = if seq.vlm_embeddings.is_some() {
-                PrefillInput::Embeddings {
-                    executor_pads: false,
-                }
-            } else {
-                PrefillInput::Tokens
-            };
-            let caps = PrefillCaps::for_model(self.engine.model(), should_align_prefill())
-                .with_input(input);
-            let splits = self.snapshot_splits(seq);
-            let chunk = self.chunked_prefill_reservation_chunk();
-            let next_piece = |cursor: usize| {
-                PrefillPlan::next_piece_at(
-                    total,
-                    seq.prefill_start_offset,
-                    splits,
-                    cursor,
-                    chunk,
-                    caps,
-                )
-            };
-            // A piece that ends on a snapshot boundary runs in the same tick
-            // as the piece after it (`run_prefill_pieces`), so that piece's
-            // padding is written before the next reservation too (#3045).
-            let pad = next_piece(seq.prefill_offset).map_or(0, |piece| {
-                let follow = if splits.contains(piece.range.end) {
-                    next_piece(piece.range.end).map_or(0, |next| next.pad_excess())
-                } else {
-                    0
-                };
-                piece.pad_excess() + follow
-            });
+            let (prompt_tokens, padded_tokens) =
+                self.chunked_prefill_write_lengths(seq, self.chunked_prefill_reservation_chunk());
+            let remaining = seq.prompt_tokens.len().saturating_sub(seq.prefill_offset);
             self.engine
                 .pool()
-                .paged_blocks_to_append(seq.seq_id, remaining + pad)
+                .paged_blocks_to_append(seq.seq_id, remaining + (padded_tokens - prompt_tokens))
         })
+    }
+
+    /// Prompt and padded write lengths of the pieces run together at the
+    /// parked cursor. Both the KV fit check and the reservation use this
+    /// geometry, including a second piece at a snapshot boundary (#3045).
+    pub(super) fn chunked_prefill_write_lengths(
+        &self,
+        seq: &SequenceInfo,
+        chunk: PrefillChunk,
+    ) -> (usize, usize) {
+        let input = if seq.vlm_embeddings.is_some() {
+            PrefillInput::Embeddings {
+                executor_pads: false,
+            }
+        } else {
+            PrefillInput::Tokens
+        };
+        let caps =
+            PrefillCaps::for_model(self.engine.model(), should_align_prefill()).with_input(input);
+        let splits = self.snapshot_splits(seq);
+        let next_piece = |cursor| {
+            PrefillPlan::next_piece_at(
+                seq.prompt_tokens.len(),
+                seq.prefill_start_offset,
+                splits,
+                cursor,
+                chunk,
+                caps,
+            )
+        };
+        let Some(piece) = next_piece(seq.prefill_offset) else {
+            return (0, 0);
+        };
+        let mut prompt_tokens = piece.range.len();
+        let mut padded_tokens = piece.padded_len;
+        if splits.contains(piece.range.end)
+            && let Some(follow) = next_piece(piece.range.end)
+        {
+            prompt_tokens += follow.range.len();
+            padded_tokens += follow.padded_len;
+        }
+        (prompt_tokens, padded_tokens)
     }
 
     /// The chunk [`Self::chunked_prefill_reserved_blocks`] sizes the next

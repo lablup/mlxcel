@@ -229,9 +229,11 @@ pub struct BatchObservability {
     /// decode tick committed the kept lookahead's step to the old rows and
     /// primed the next step over the joined batch.
     pub decode_lookahead_admission_joins: AtomicU64,
-    /// Admissions that tore a stored lookahead down (issue #3669): every
-    /// admission off CUDA, or with `MLXCEL_PIPELINE_ADMISSION_JOIN=0`.
+    /// Admissions that discarded a stored graph lookahead because the
+    /// join was disabled or preemption was pending (#3669).
     pub decode_lookahead_admission_teardowns: AtomicU64,
+    /// Routed requests whose detach reply timed out.
+    pub output_thread_detach_timeouts: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -458,6 +460,7 @@ impl BatchObservability {
             decode_graph_pipelined_replays: AtomicU64::new(0),
             decode_lookahead_admission_joins: AtomicU64::new(0),
             decode_lookahead_admission_teardowns: AtomicU64::new(0),
+            output_thread_detach_timeouts: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -630,7 +633,7 @@ impl BatchObservability {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record one admission that tore a stored lookahead down (#3669).
+    /// Record one admission that tore a stored graph lookahead down (#3669).
     pub fn record_admission_teardown(&self) {
         self.decode_lookahead_admission_teardowns
             .fetch_add(1, Ordering::Relaxed);
@@ -956,6 +959,9 @@ impl BatchObservability {
             decode_lookahead_admission_joins: self
                 .decode_lookahead_admission_joins
                 .load(Ordering::Relaxed),
+            output_thread_detach_timeouts: self
+                .output_thread_detach_timeouts
+                .load(Ordering::Relaxed),
             decode_lookahead_admission_teardowns: self
                 .decode_lookahead_admission_teardowns
                 .load(Ordering::Relaxed),
@@ -1119,8 +1125,11 @@ pub struct ObservabilitySnapshot {
     pub decode_graph_pipelined_replays: u64,
     /// Admissions joined to the pipelined decode loop (issue #3669).
     pub decode_lookahead_admission_joins: u64,
-    /// Admissions that tore a stored lookahead down (issue #3669).
+    /// Admissions that discarded a stored graph lookahead because the
+    /// join was disabled or preemption was pending (#3669).
     pub decode_lookahead_admission_teardowns: u64,
+    /// Routed requests whose detach reply timed out.
+    pub output_thread_detach_timeouts: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

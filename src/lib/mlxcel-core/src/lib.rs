@@ -2190,11 +2190,18 @@ mod ffi {
 
         /// Launch the captured graph and queue a copy of its output into a
         /// pinned slot behind it, without waiting.
-        fn step_graph_launch_async(graph: &MlxStepGraph) -> Result<UniquePtr<MlxStepGraphRead>>;
+        fn step_graph_launch_async(
+            graph: &MlxStepGraph,
+            fail_record_for_test: bool,
+        ) -> Result<UniquePtr<MlxStepGraphRead>>;
 
-        /// Wait for that copy and move the leading `out.len()` bytes into
+        /// Wait for that copy and move the leading `out.len()` tokens into
         /// `out`. Throws when a later launch reused the slot.
-        fn step_graph_read_wait(read: &MlxStepGraphRead, out: &mut [u8]) -> Result<()>;
+        fn step_graph_read_wait(
+            read: &MlxStepGraphRead,
+            bytes: usize,
+            out: &mut [i32],
+        ) -> Result<()>;
 
         /// Give the walked step's lazy arrays the captured step's buffers.
         fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;
