@@ -94,6 +94,7 @@ fn images_broadcast_one_frame_and_videos_pad_to_even() {
 /// top-left patch, channel 0 for both frames, then channels 1 and 2.
 #[test]
 fn patch_rows_follow_the_reference_flatten_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = Glm5NextProcessor {
         image_mean: [0.0; 3],
         image_std: [1.0; 3],

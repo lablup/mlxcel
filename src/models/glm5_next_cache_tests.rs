@@ -19,7 +19,7 @@
 use mlxcel_core::generate::LanguageModel;
 
 use super::attention::{LATENT_STEP, SparseCache, pool_step};
-use super::tests::{load_model, max_abs_diff, prompt_tokens, runtime, text_config, to_f32};
+use super::tests::{load_model, max_abs_diff, prompt_tokens, text_config, to_f32};
 use super::{LayerCache, SPARSE_FULL_SLOTS};
 
 const TOLERANCE: f32 = 2e-3;
@@ -52,7 +52,8 @@ fn long_tokens(n: usize) -> Vec<i32> {
 
 #[test]
 fn sparse_latent_buffer_grows_in_steps() {
-    let _rt = runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
     let model = load_model();
     let tokens = long_tokens(LATENT_STEP as usize + 8);
     let prompt = 23;
@@ -90,7 +91,8 @@ fn sparse_latent_buffer_grows_in_steps() {
 
 #[test]
 fn decode_across_a_latent_step_matches_prefill() {
-    let _rt = runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
     let model = load_model();
     let total = LATENT_STEP as usize + 24;
     let split = LATENT_STEP as usize - 8;
@@ -114,7 +116,8 @@ fn decode_across_a_latent_step_matches_prefill() {
 
 #[test]
 fn layer_state_keeps_the_buffer_and_counts_it_once() {
-    let _rt = runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
     let model = load_model();
     let (prompt, decode) = prompt_tokens();
     let mut state = model.make_layer_state().expect("layer state");
@@ -151,7 +154,8 @@ fn layer_state_keeps_the_buffer_and_counts_it_once() {
 
 #[test]
 fn a_state_whose_offset_outruns_its_buffer_is_refused() {
-    let _rt = runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
     let model = load_model();
     let (prompt, _) = prompt_tokens();
     let mut state = model.make_layer_state().expect("layer state");
