@@ -139,7 +139,7 @@ fn resolved_videos(paths: &[PathBuf], fps: f64) -> Vec<ResolvedVideo> {
     paths
         .iter()
         .map(|path| ResolvedVideo {
-            source: VideoSource::Path(path.clone()),
+            source: VideoSource::Path(path.clone()).into(),
             fps: Some(fps),
             temp_guard: None,
         })

@@ -465,6 +465,12 @@ impl BatchScheduler {
         self
     }
 
+    /// Publish this scheduler's prompt admission capability before serving.
+    pub(crate) fn publish_prompt_admission(&self) {
+        self.batch_metrics
+            .publish_prompt_admission_bound(self.max_kv_size);
+    }
+
     /// Returns the configured maximum KV cache size (for tests).
     pub fn max_kv_size(&self) -> Option<usize> {
         self.max_kv_size

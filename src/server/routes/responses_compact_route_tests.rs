@@ -158,6 +158,28 @@ fn error_code(body: &Value) -> Option<&str> {
 }
 
 #[tokio::test]
+async fn responses_summary_output_budget_uses_the_model_window_not_the_slot_limit() {
+    let slot = 2304;
+    let window = 4096;
+    let budget = 1900;
+    let h = harness(ServerConfig {
+        context_size: window,
+        max_kv_size: Some(slot),
+        ..Default::default()
+    });
+    let mut body = compact_body(history());
+    body["max_output_tokens"] = json!(budget);
+    let (status, compacted) = h
+        .post("/v1/responses/compact", &body, Some(&[SUMMARY]))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{compacted}");
+    let prompt = h.prompts.try_recv().expect("summary reached the worker");
+    // The byte-fallback fixture has one token per byte.
+    assert!(prompt.len() < slot);
+    assert!((slot + 1..=window).contains(&(prompt.len() + budget)));
+}
+
+#[tokio::test]
 async fn compact_returns_retained_items_and_one_capsule_that_replays() {
     let h = harness(ServerConfig::default());
     let (status, compacted) = h

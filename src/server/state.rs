@@ -254,16 +254,23 @@ impl BatchMetrics {
             .store(context_size, Ordering::Release);
     }
 
-    /// Publish the per-slot KV bound the scheduler enforces at admission.
+    /// Publish the scheduler's admission capability and per-slot KV bound.
+    /// Zero means unpublished, and a published unbounded scheduler uses MAX.
     pub fn publish_prompt_admission_bound(&self, max_kv_size: Option<usize>) {
-        self.prompt_admission_bound
-            .store(max_kv_size.unwrap_or(0), Ordering::Relaxed);
+        self.prompt_admission_bound.store(
+            max_kv_size.filter(|&size| size != 0).unwrap_or(usize::MAX),
+            Ordering::Release,
+        );
+    }
+
+    pub(crate) fn scheduler_admission_is_ready(&self) -> bool {
+        self.prompt_admission_bound.load(Ordering::Acquire) != 0
     }
 
     /// The per-slot KV bound a text prompt must fit, when one is in force.
     pub fn prompt_admission_bound(&self) -> Option<usize> {
-        let value = self.prompt_admission_bound.load(Ordering::Relaxed);
-        (value > 0).then_some(value)
+        let value = self.prompt_admission_bound.load(Ordering::Acquire);
+        (value != 0 && value != usize::MAX).then_some(value)
     }
 
     /// Return the post-load context override, when the worker published one.

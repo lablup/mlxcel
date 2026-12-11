@@ -220,6 +220,7 @@ impl InProcessServer {
                 &request,
                 RequestPriority::Normal,
                 admission,
+                None,
             ))
             .map_err(error_to_anyhow)?;
         let ChatGeneration {

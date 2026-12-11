@@ -41,6 +41,7 @@ use crate::server::prompt_cache::key::{
 use crate::server::request_options::{
     RequestOptionOverrides, build_server_generate_options_with_live,
 };
+use crate::server::stream_session::{PendingStream, StreamOwner};
 use crate::server::streaming::{sse_channel_resumable, sse_response};
 use crate::server::structured::{
     StructuredOutputConstraint, StructuredOutputError, build_constraint_from_response_format,
@@ -390,7 +391,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     request: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
-    let mut request = match super::parse_json_request(request) {
+    let request = match super::parse_json_request(request) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
@@ -398,40 +399,116 @@ pub async fn chat_completions(
         return response.into_response();
     }
 
+    let stream_owner = super::stream::request_stream_owner(&state, &headers);
+    let conversation_id = request
+        .stream
+        .then(|| super::stream::conversation_id_from_headers(&headers))
+        .flatten();
+    let pending_stream = conversation_id
+        .as_deref()
+        .map(|id| state.stream_sessions.reserve(id, stream_owner.clone()));
+
+    match PendingStream::run(
+        pending_stream.as_ref(),
+        chat_completion_request(
+            &state,
+            &headers,
+            request,
+            stream_owner,
+            pending_stream.as_ref(),
+        ),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => generation_error_to_response(error).into_response(),
+    }
+}
+
+async fn chat_completion_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut request: ChatCompletionRequest,
+    stream_owner: StreamOwner,
+    pending_stream: Option<&PendingStream<'_>>,
+) -> Response {
     // The validation prefix and the per-request constraints are shared with
     // the in-process server `mlxcel run` drives (issue #2173).
     let super::chat_generation::ChatAdmission {
         live,
-        budget_override,
+        mut budget_override,
         structured,
-    } = match super::chat_generation::admit_chat_request(&state, &mut request).await {
+    } = match super::chat_generation::admit_chat_request(state, &mut request).await {
         Ok(admission) => admission,
         Err(response) => return response.into_response(),
     };
 
-    let priority = parse_priority_header(&headers);
-    if request.stream {
-        // b10621 resumable streams (#1444): a streaming request carrying
-        // `X-Conversation-Id` buffers its SSE bytes in a session replayable
-        // via `GET /v1/stream`, scoped to the API key that created it.
-        let resumable = ResumableStreamContext {
-            conversation_id: super::stream::conversation_id_from_headers(&headers),
-            owner: super::stream::request_stream_owner(&state, &headers),
-        };
-        stream_chat_completion(
-            state,
-            live,
-            request,
-            priority,
-            budget_override,
-            structured,
-            resumable,
-        )
-        .await
-    } else {
-        non_stream_chat_completion(state, live, request, priority, budget_override, structured)
+    let mut prepared = match super::chat_compaction::prepare_chat_compaction(
+        state,
+        &live,
+        &mut request,
+        &mut budget_override,
+        None,
+    )
+    .await
+    {
+        Ok((prepared, _)) => prepared,
+        Err(error) => return error.into_response(),
+    };
+
+    let priority = parse_priority_header(headers);
+    let mut retried_media = false;
+    loop {
+        let check = prepared.expanded_prompt_check.clone();
+        let response = if request.stream {
+            stream_chat_completion(
+                state.clone(),
+                live.clone(),
+                &request,
+                priority,
+                budget_override,
+                structured.clone(),
+                stream_owner.clone(),
+                pending_stream,
+                prepared,
+            )
+            .await
+        } else {
+            non_stream_chat_completion(
+                state.clone(),
+                live.clone(),
+                &request,
+                priority,
+                budget_override,
+                structured.clone(),
+                Some(prepared),
+            )
             .await
             .into_response()
+        };
+        if retried_media || pending_stream.is_some_and(PendingStream::is_cancelled) {
+            return response;
+        }
+        let Some((check, before)) =
+            check.and_then(|check| check.compaction_tokens().map(|tokens| (check, tokens)))
+        else {
+            return response;
+        };
+        retried_media = true;
+        match super::chat_compaction::compact_media_overflow(
+            state,
+            &live,
+            &mut request,
+            &mut budget_override,
+            None,
+            &check,
+            before,
+        )
+        .await
+        {
+            Ok((prompt, _)) => prepared = prompt,
+            Err(error) => return error.into_response(),
+        }
     }
 }
 
@@ -620,15 +697,16 @@ pub(crate) fn parse_priority_header(headers: &HeaderMap) -> RequestPriority {
 pub(crate) async fn non_stream_chat_completion(
     state: AppState,
     live: std::sync::Arc<LiveSettings>,
-    request: ChatCompletionRequest,
+    request: &ChatCompletionRequest,
     priority: RequestPriority,
     budget_override: ReasoningBudgetOverride,
     structured: Option<
         std::sync::Arc<std::sync::Mutex<crate::server::structured::StructuredOutputConstraint>>,
     >,
+    prepared: Option<crate::server::chat_request::PreparedChatRequest>,
 ) -> Result<Json<ChatCompletionResponse>, ErrorResponse> {
     // Queue-depth admission control: reject when prefill queue is full
-    if !state.can_accept_request() {
+    if prepared.is_none() && !state.can_accept_request() {
         return Err(ErrorResponse::service_unavailable(
             "All slots are busy. Please try again later.",
         ));
@@ -653,8 +731,10 @@ pub(crate) async fn non_stream_chat_completion(
         primed_open_thinking,
         echo_prefill,
         ..
-    } = super::chat_generation::prepare_chat_generation(&state, &request, priority, admission)
-        .await?;
+    } = super::chat_generation::prepare_chat_generation(
+        &state, request, priority, admission, prepared,
+    )
+    .await?;
     let prompt_cache_enabled = state.prompt_cache.is_some();
 
     // Generate (blocking call handled by model provider's worker thread).
@@ -781,7 +861,7 @@ pub(crate) async fn non_stream_chat_completion(
     );
 
     // Try to parse tool calls from the output
-    if tool_calls::should_parse_tool_calls(&request) {
+    if tool_calls::should_parse_tool_calls(request) {
         let complete_prefix =
             tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason);
         let parse_text = complete_prefix.unwrap_or(&shaping.text);
@@ -800,7 +880,7 @@ pub(crate) async fn non_stream_chat_completion(
         if parsed.failed(&result.finish_reason) {
             return Err(tool_call_parse_error(&parsed.errors[0]));
         }
-        let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, &request);
+        let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, request);
         if !tool_call_responses.is_empty() {
             let mut response = ChatCompletionResponse::new_with_tool_calls(
                 request_id,
@@ -1396,20 +1476,16 @@ pub(crate) async fn stream_asr_completion(
 async fn stream_chat_completion(
     state: AppState,
     live: std::sync::Arc<LiveSettings>,
-    request: ChatCompletionRequest,
+    request: &ChatCompletionRequest,
     priority: RequestPriority,
     budget_override: ReasoningBudgetOverride,
     structured: Option<
         std::sync::Arc<std::sync::Mutex<crate::server::structured::StructuredOutputConstraint>>,
     >,
-    resumable: ResumableStreamContext,
+    stream_owner: crate::server::stream_session::StreamOwner,
+    pending_stream: Option<&PendingStream<'_>>,
+    prepared: crate::server::chat_request::PreparedChatRequest,
 ) -> Response {
-    // Queue-depth admission control: return 503 before opening SSE stream
-    if !state.can_accept_request() {
-        return ErrorResponse::service_unavailable("All slots are busy. Please try again later.")
-            .into_response();
-    }
-
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let model_id = state.display_model_id().to_string();
     let prompt_cache_enabled = state.prompt_cache.is_some();
@@ -1421,7 +1497,11 @@ async fn stream_chat_completion(
         structured,
     };
     let generation = match super::chat_generation::prepare_chat_generation(
-        &state, &request, priority, admission,
+        &state,
+        request,
+        priority,
+        admission,
+        Some(prepared),
     )
     .await
     {
@@ -1444,9 +1524,9 @@ async fn stream_chat_completion(
     // never warm up pays nothing for it.
     let warmup_enabled = warmup_ctx.is_some()
         && !crate::server::prompt_cache::boundary_snapshot_disabled()
-        && !tool_calls::should_parse_tool_calls(&request);
+        && !tool_calls::should_parse_tool_calls(request);
 
-    // Extract include_usage before request is moved into the closure
+    // Extract usage settings for the streaming task.
     let include_usage = request
         .stream_options
         .as_ref()
@@ -1469,7 +1549,7 @@ async fn stream_chat_completion(
     // the same call twice, once as the raw syntax in `delta.content` and once
     // as a tool-call delta.
     let parse_tools =
-        !state.config.skip_chat_parsing && tool_calls::should_parse_tool_calls(&request);
+        !state.config.skip_chat_parsing && tool_calls::should_parse_tool_calls(request);
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, matching the
     // non-streaming route.
     let answer_wrapper = tool_calls::answer_wrapper_enabled(&state.tokenizer);
@@ -1491,22 +1571,28 @@ async fn stream_chat_completion(
     let control_force = (request.params.reasoning_control == Some(true))
         .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     options.reasoning_control = control_force.clone();
-    let control_registration = state.completion_controls.register(
-        request_id.clone(),
-        control_force,
-        resumable.owner.clone(),
-    );
+    let control_registration =
+        state
+            .completion_controls
+            .register(request_id.clone(), control_force, stream_owner.clone());
 
     // b10621 resumable stream (#1444): with `X-Conversation-Id` present,
     // create (or replace) the conversation's session and tee every SSE
     // payload into it. The session's cancellation token replaces the
     // per-connection one, so a client disconnect no longer aborts the
     // generation; `DELETE /v1/stream` and session replacement do.
-    let session = resumable.conversation_id.as_deref().map(|cid| {
-        state
-            .stream_sessions
-            .create_or_replace(cid, resumable.owner.clone())
-    });
+    let session = match pending_stream {
+        Some(pending) => match pending.begin_attempt() {
+            Some(session) => Some(session),
+            None => {
+                return generation_error_to_response(anyhow::anyhow!(
+                    "stream request was superseded or cancelled"
+                ))
+                .into_response();
+            }
+        },
+        None => None,
+    };
 
     // sse_channel also returns an SseKeepAlive that sends periodic
     // SSE comment events. This prevents proxy/client idle-timeout disconnects
@@ -2268,7 +2354,17 @@ async fn stream_chat_completion(
     });
 
     if let Err(error) = admission.wait().await {
+        if let Some(pending) = pending_stream {
+            pending.discard_attempt();
+        }
         return generation_error_to_response(error).into_response();
+    }
+
+    if pending_stream.is_some_and(|pending| !pending.install()) {
+        return generation_error_to_response(anyhow::anyhow!(
+            "stream request was superseded or cancelled"
+        ))
+        .into_response();
     }
 
     sse_response(stream, keepalive)
