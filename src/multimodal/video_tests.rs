@@ -1103,7 +1103,7 @@ fn split_png_stream_rejects_oversized_frame() {
     // before reading all 2 KiB rather than allocating 256 MiB.
     let bogus: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
     let path = Path::new("/synthetic/no-iend.png");
-    let result = split_png_stream(bogus.as_slice(), path, 1, 1024);
+    let result = split_png_stream(bogus.as_slice(), path, 1, 1024, u64::MAX);
 
     match result {
         Err(VideoError::Extract { message, .. }) => {

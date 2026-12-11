@@ -1655,13 +1655,15 @@ fn load_video_source_sampled_impl(
             max_decoded_bytes,
         )?;
     }
-    let decoded = control.plan(&canonical, nframes, meta.width, meta.height)?;
-
     let mut indices = frame_indices_with_policy(meta.total_frames, nframes, target_fps, policy);
+    // Charge the frames ffmpeg is actually asked for, which is what
+    // `extract_frames_single_pass` holds it to.
+    let decoded = control.plan(&canonical, indices.len(), meta.width, meta.height)?;
     let frames = extract_frames_single_pass(
         source,
         &indices,
         limits,
+        (meta.width, meta.height),
         budget::scale_filter_size((meta.width, meta.height), decoded),
     )?;
 
@@ -1799,6 +1801,7 @@ where
         source,
         &indices,
         limits,
+        (meta.width, meta.height),
         budget::scale_filter_size((meta.width, meta.height), decoded),
     )?;
     if frames.is_empty() {
@@ -1921,6 +1924,7 @@ pub fn load_inkling_video_pairs(
         pair_source_indices: Vec<[usize; 2]>,
         timestamps: Vec<f64>,
         sampled_frame_count: usize,
+        source_dims: (u32, u32),
     }
 
     let mut planned = Vec::with_capacity(inputs.len());
@@ -1972,6 +1976,7 @@ pub fn load_inkling_video_pairs(
             pair_source_indices,
             timestamps,
             sampled_frame_count: *sampled_frame_count,
+            source_dims: (meta.width, meta.height),
         });
     }
     if request_frame_count > INKLING_MAX_DECODED_FRAMES {
@@ -1993,8 +1998,13 @@ pub fn load_inkling_video_pairs(
 
     let mut decoded = Vec::with_capacity(inputs.len());
     for (input, plan) in inputs.iter().zip(planned) {
-        let frames =
-            extract_frames_single_pass(input.source, &plan.unique_source_indices, limits, None)?;
+        let frames = extract_frames_single_pass(
+            input.source,
+            &plan.unique_source_indices,
+            limits,
+            plan.source_dims,
+            None,
+        )?;
         if frames.len() != plan.unique_source_indices.len() {
             return Err(VideoError::Extract {
                 path: input.source.canonical_path().to_path_buf(),
@@ -2232,6 +2242,7 @@ pub fn load_video_source_frames_fallback(
         source,
         &indices,
         &limits,
+        (meta.width, meta.height),
         budget::scale_filter_size((meta.width, meta.height), decoded_size),
     )?;
     if frames.is_empty() {
@@ -2292,6 +2303,11 @@ const FPS_MODE_ARG: &str = "-fps_mode";
 /// 1920x1080 reaches the filter as 1080x1920. The filter therefore puts the
 /// long edge on whichever axis is longer in the frame it receives, instead of
 /// squashing a rotated frame into the coded aspect ratio.
+///
+/// `-map 0:v:0` decodes the stream `probe_video` measured (`-select_streams
+/// v:0`). Without it ffmpeg picks the default-disposition or largest video
+/// stream, so a container whose first stream is tiny and whose second is huge
+/// passed the probe caps and the decode budget at the tiny size (#3879).
 fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<String> {
     let scale_filter = scale
         .map(|(width, height)| {
@@ -2307,6 +2323,8 @@ fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<St
         format!("select='{select_expr}',setpts=N/FRAME_RATE/TB{scale_filter}"),
         FPS_MODE_ARG.to_string(),
         "vfr".to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
         "-vcodec".to_string(),
@@ -2346,10 +2364,22 @@ fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<St
 /// ffmpeg child, and ffmpeg opens `/dev/fd/N` (Linux/macOS). This closes
 /// the TOCTOU window between the resolver's `canonicalize` and ffmpeg's
 /// `open` call.
+///
+/// ## Holding ffmpeg to the plan
+///
+/// Callers size their budgets from the probe: `indices.len()` frames of
+/// `source_dims`, or of `scale` when set. The stream ffmpeg decodes can still
+/// disagree with the probe (a mid-stream resolution change re-initializes the
+/// filter graph, which restarts `select`'s frame counter and emits the planned
+/// indices again). The reader therefore refuses any frame beyond
+/// `indices.len()` and any frame whose header declares more pixels than
+/// planned, before decoding it, so decoded memory never exceeds what the
+/// caller charged (#3879).
 fn extract_frames_single_pass(
     source: &VideoSource,
     indices: &[usize],
     limits: &VideoLimits,
+    source_dims: (u32, u32),
     scale: Option<(u32, u32)>,
 ) -> Result<Vec<DynamicImage>, VideoError> {
     if indices.is_empty() {
@@ -2410,12 +2440,23 @@ fn extract_frames_single_pass(
         .take()
         .expect("stdout was piped but is None — this is a bug");
 
-    let frames = split_png_stream(
+    let (planned_w, planned_h) = scale.unwrap_or(source_dims);
+    let frames = match split_png_stream(
         stdout,
         source.canonical_path(),
         indices.len(),
         limits.max_png_frame_bytes,
-    )?;
+        u64::from(planned_w) * u64::from(planned_h),
+    ) {
+        Ok(frames) => frames,
+        Err(err) => {
+            // Stop and reap ffmpeg rather than leaving it decoding into a
+            // closed pipe and then lingering as a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
 
     // Collect stderr and wait for the process exit status.
     let output = child.wait_with_output().map_err(|err| VideoError::Io {
@@ -2453,11 +2494,19 @@ fn extract_frames_single_pass(
 ///    the IEND chunk is one complete PNG file. Decode it and push the result.
 /// 4. Advance the buffer past the IEND chunk and continue from the next PNG
 ///    signature.
+///
+/// The stream is held to the extraction plan: at most `expected_frames`
+/// frames, each declaring at most `max_frame_pixels` pixels in its IHDR
+/// header, which is checked before the frame is decoded. A frame decoded
+/// wider than 8 bits per channel (ffmpeg picks 16-bit PNG for 10-bit sources)
+/// is narrowed to 8 bits so it occupies no more than the
+/// [`DECODED_BYTES_PER_PIXEL`] the budget charges.
 fn split_png_stream<R: Read>(
     mut reader: R,
     path: &Path,
     expected_frames: usize,
     max_png_frame_bytes: usize,
+    max_frame_pixels: u64,
 ) -> Result<Vec<DynamicImage>, VideoError> {
     // IEND chunk bytes: length (4 bytes = 0) + type "IEND" (4) + CRC (4).
     // The CRC of IEND with no data is always 0xAE426082.
@@ -2522,11 +2571,39 @@ fn split_png_stream<R: Read>(
                 continue;
             }
 
+            if frames.len() >= expected_frames {
+                return Err(VideoError::Extract {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "ffmpeg returned more than the {expected_frames} planned frame(s); \
+                         the stream may change resolution mid-clip"
+                    ),
+                });
+            }
+            match png_frame_dimensions(&png_bytes) {
+                Some((w, h)) if u64::from(w) * u64::from(h) <= max_frame_pixels => {}
+                Some((w, h)) => {
+                    return Err(VideoError::Extract {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "ffmpeg returned a {w}x{h} frame, larger than the \
+                             {max_frame_pixels}-pixel frame the probe planned"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(VideoError::Extract {
+                        path: path.to_path_buf(),
+                        message: "ffmpeg returned a PNG frame without an IHDR header".to_string(),
+                    });
+                }
+            }
+
             let img = image::load_from_memory(&png_bytes).map_err(|err| VideoError::Decode {
                 path: path.to_path_buf(),
                 source: err,
             })?;
-            frames.push(img);
+            frames.push(narrow_to_8bit(img));
         }
 
         // No more data from ffmpeg — stop reading.
@@ -2536,6 +2613,31 @@ fn split_png_stream<R: Read>(
     }
 
     Ok(frames)
+}
+
+/// Width and height from a PNG's leading IHDR chunk, which the format
+/// requires to follow the signature.
+fn png_frame_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    let ihdr = png.get(PNG_SIGNATURE.len()..PNG_SIGNATURE.len() + 16)?;
+    if &ihdr[4..8] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(ihdr[8..12].try_into().ok()?);
+    let height = u32::from_be_bytes(ihdr[12..16].try_into().ok()?);
+    Some((width, height))
+}
+
+/// `img` at 8 bits per channel when it uses more than
+/// [`DECODED_BYTES_PER_PIXEL`] bytes per pixel; otherwise unchanged.
+fn narrow_to_8bit(img: DynamicImage) -> DynamicImage {
+    let color = img.color();
+    if usize::from(color.bytes_per_pixel()) <= DECODED_BYTES_PER_PIXEL {
+        img
+    } else if color.has_alpha() {
+        DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    }
 }
 
 /// Return the byte offset of the first occurrence of `needle` in `haystack`,

@@ -235,3 +235,215 @@ fn a_rotated_clip_downscales_in_its_display_orientation() {
     assert_eq!(budget.used(), 2 * 597 * 336 * DECODED_BYTES_PER_PIXEL);
     let _ = std::fs::remove_file(&path);
 }
+
+fn png_bytes(image: &DynamicImage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode a test PNG");
+    bytes
+}
+
+fn extract_message(result: Result<Vec<DynamicImage>, VideoError>) -> String {
+    match result {
+        Err(VideoError::Extract { message, .. }) => message,
+        other => panic!("expected an Extract error, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_png_reader_refuses_frames_beyond_the_plan() {
+    let frame = png_bytes(&DynamicImage::new_rgb8(4, 4));
+    let stream = [frame.clone(), frame].concat();
+    let path = Path::new("/synthetic/extra.png");
+    let message = extract_message(split_png_stream(stream.as_slice(), path, 1, 1 << 20, 16));
+    assert!(message.contains("more than the 1 planned"), "{message}");
+    assert_eq!(
+        split_png_stream(stream.as_slice(), path, 2, 1 << 20, 16)
+            .expect("two planned frames are accepted")
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn the_png_reader_refuses_a_frame_larger_than_planned() {
+    let stream = png_bytes(&DynamicImage::new_rgb8(8, 8));
+    let path = Path::new("/synthetic/large.png");
+    let message = extract_message(split_png_stream(stream.as_slice(), path, 1, 1 << 20, 63));
+    assert!(message.contains("8x8 frame"), "{message}");
+    assert_eq!(
+        png_frame_dimensions(&stream),
+        Some((8, 8)),
+        "the header is read without decoding"
+    );
+    assert_eq!(
+        split_png_stream(stream.as_slice(), path, 1, 1 << 20, 64)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn the_png_reader_narrows_16_bit_frames_to_the_charged_bytes() {
+    let path = Path::new("/synthetic/deep.png");
+    for (deep, alpha) in [
+        (DynamicImage::new_rgb16(4, 4), false),
+        (DynamicImage::new_rgba16(4, 4), true),
+    ] {
+        let frames = split_png_stream(png_bytes(&deep).as_slice(), path, 1, 1 << 20, 16).unwrap();
+        let color = frames[0].color();
+        assert!(usize::from(color.bytes_per_pixel()) <= DECODED_BYTES_PER_PIXEL);
+        assert_eq!(color.has_alpha(), alpha);
+    }
+}
+
+#[test]
+fn frame_extraction_decodes_the_probed_stream() {
+    let args = frame_extraction_args("eq(n\\,0)", None);
+    let map_at = args
+        .iter()
+        .position(|arg| arg == "-map")
+        .expect("extraction must pin the stream it decodes");
+    assert_eq!(args.get(map_at + 1).map(String::as_str), Some("0:v:0"));
+}
+
+fn ffmpeg_ok(args: &[&str], output: &Path) -> bool {
+    Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error"])
+        .args(args)
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A container whose probed first stream is tiny but whose default stream is
+/// large must decode the tiny stream: the probe caps and the budget were
+/// computed for it.
+#[test]
+#[ignore = "needs ffmpeg 5.0+ on PATH; run `make verify-test-video`"]
+fn a_larger_default_stream_is_not_decoded_in_place_of_the_probed_one() {
+    let name = "a_larger_default_stream_is_not_decoded_in_place_of_the_probed_one";
+    if !video_capability_available(name) {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "mlxcel-video-budget-two-streams-{}.mp4",
+        uuid::Uuid::new_v4()
+    ));
+    let built = ffmpeg_ok(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=32x32:rate=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=512x512:rate=4",
+            "-t",
+            "1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-disposition:v:0",
+            "0",
+            "-disposition:v:1",
+            "default",
+        ],
+        &path,
+    );
+    if !built {
+        skip_or_fail_video_fixture(name, "could not create the two-stream test video");
+        return;
+    }
+    let source = VideoSource::from_path(path.clone());
+    let frames = 2usize;
+    let budget = VideoDecodeBudget::for_server_request(frames * 32 * 32 * DECODED_BYTES_PER_PIXEL);
+    let sampled = load_video_source_sampled_controlled(
+        &source,
+        None,
+        Some(frames),
+        FrameSamplingPolicy::default(),
+        &VideoLimits::default(),
+        DecodeControl::new(&budget, FramePixelTarget::NONE),
+    )
+    .expect("the probed stream fits its budget");
+    for frame in &sampled.frames {
+        assert_eq!((frame.width(), frame.height()), (32, 32));
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A resolution change mid-stream re-initializes ffmpeg's filter graph, which
+/// restarts `select`'s frame counter and emits the planned indices again. The
+/// extra frames must be refused, not appended past the charged count.
+#[test]
+#[ignore = "needs ffmpeg 5.0+ on PATH; run `make verify-test-video`"]
+fn a_mid_stream_resolution_change_cannot_return_extra_frames() {
+    let name = "a_mid_stream_resolution_change_cannot_return_extra_frames";
+    if !video_capability_available(name) {
+        return;
+    }
+    let stem = std::env::temp_dir().join(format!(
+        "mlxcel-video-budget-reinit-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let parts = [stem.with_extension("a.ts"), stem.with_extension("b.ts")];
+    let joined = stem.with_extension("ts");
+    let encode = |size: &str, out: &Path| {
+        ffmpeg_ok(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={size}:rate=4"),
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            out,
+        )
+    };
+    let built = encode("32x32", &parts[0])
+        && encode("256x256", &parts[1])
+        && std::fs::read(&parts[0])
+            .and_then(|a| Ok([a, std::fs::read(&parts[1])?].concat()))
+            .and_then(|bytes| std::fs::write(&joined, bytes))
+            .is_ok();
+    if !built {
+        skip_or_fail_video_fixture(name, "could not create the concatenated test video");
+        return;
+    }
+    let source = VideoSource::from_path(joined.clone());
+    match extract_frames_single_pass(&source, &[0, 3], &VideoLimits::default(), (32, 32), None) {
+        Ok(frames) => {
+            assert!(frames.len() <= 2, "{} frames for 2 planned", frames.len());
+            for frame in &frames {
+                assert!(frame.width() * frame.height() <= 32 * 32);
+            }
+        }
+        Err(VideoError::Extract { message, .. }) => {
+            assert!(
+                message.contains("planned"),
+                "unexpected extraction error: {message}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+    for path in parts.iter().chain([&joined]) {
+        let _ = std::fs::remove_file(path);
+    }
+}
