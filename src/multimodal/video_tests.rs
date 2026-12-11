@@ -716,7 +716,7 @@ fn private_temp_dir_refuses_a_prefix_that_is_not_a_plain_name() {
 /// tests below cover the behaviour; this one covers the spelling.
 #[test]
 fn frame_extraction_uses_fps_mode_not_the_removed_vsync() {
-    let args = frame_extraction_args("eq(n\\,0)+eq(n\\,5)");
+    let args = frame_extraction_args("eq(n\\,0)+eq(n\\,5)", None);
 
     assert!(
         !args.iter().any(|arg| arg == "-vsync"),
@@ -740,7 +740,7 @@ fn frame_extraction_uses_fps_mode_not_the_removed_vsync() {
 /// exact combination, so a change here has to be deliberate.
 #[test]
 fn frame_extraction_args_carry_the_png_pipe_contract() {
-    let args = frame_extraction_args("eq(n\\,0)");
+    let args = frame_extraction_args("eq(n\\,0)", None);
 
     assert_eq!(
         args.first().map(String::as_str),
@@ -1103,7 +1103,7 @@ fn split_png_stream_rejects_oversized_frame() {
     // before reading all 2 KiB rather than allocating 256 MiB.
     let bogus: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
     let path = Path::new("/synthetic/no-iend.png");
-    let result = split_png_stream(bogus.as_slice(), path, 1, 1024);
+    let result = split_png_stream(bogus.as_slice(), path, 1, 1024, u64::MAX);
 
     match result {
         Err(VideoError::Extract { message, .. }) => {

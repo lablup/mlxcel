@@ -113,6 +113,14 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use image::DynamicImage;
 
+#[path = "video_budget.rs"]
+mod budget;
+pub use budget::{
+    DECODED_BYTES_PER_PIXEL, DEFAULT_MAX_REQUEST_VIDEO_DECODE_BYTES, DecodeControl, FrameGeometry,
+    FramePixelTarget, MAX_VIDEO_DECODE_BYTES_FLAG, VIDEO_DECODE_BUDGET_EXCEEDED, VideoDecodeBudget,
+    decoded_frame_bytes, scaled_frame_dims,
+};
+
 /// Default FPS target when callers do not specify `--fps`. Mirrors the
 /// upstream Python `FPS = 2.0` constant.
 pub const DEFAULT_FPS: f64 = 2.0;
@@ -373,19 +381,23 @@ impl VideoFrameKnobs {
     }
 
     /// Decode `source` with these knobs, resolving the resource caps from the
-    /// environment exactly as [`load_video_source`] does.
+    /// environment exactly as [`load_video_source`] does, charging `control`'s
+    /// budget and downscaling to its pixel target (#3879).
     pub fn load_source(
         self,
         source: &VideoSource,
         target_fps: Option<f64>,
+        control: DecodeControl<'_>,
     ) -> Result<Vec<DynamicImage>, VideoError> {
-        load_video_source_with_policy(
+        load_video_source_sampled_controlled(
             source,
             target_fps,
             self.num_frames,
             self.sampling_policy(),
             &VideoLimits::from_env(),
+            control,
         )
+        .map(|sampled| sampled.frames)
     }
 }
 
@@ -547,6 +559,24 @@ pub enum VideoError {
     SampledFramesTooMany {
         requested_frames: usize,
         max_frames: usize,
+    },
+    /// The request's decoded frames would exceed its decoded-video byte budget
+    /// ([`VideoDecodeBudget`], #3879). Raised after sampling is planned and
+    /// before ffmpeg starts. The message starts with
+    /// [`VIDEO_DECODE_BUDGET_EXCEEDED`] and names no path, so the server can
+    /// return it to the client as a 400.
+    #[error(
+        "video decode budget exceeded: {frames} frame(s) decoded at {width}x{height} bring the \
+         request to {requested_bytes} bytes, over the {allowed_bytes}-byte limit; {hint}"
+    )]
+    DecodeBudgetExceeded {
+        path: PathBuf,
+        frames: usize,
+        width: u32,
+        height: u32,
+        requested_bytes: u64,
+        allowed_bytes: u64,
+        hint: &'static str,
     },
 }
 
@@ -1561,6 +1591,49 @@ pub fn load_video_source_sampled_with_policy_and_budget(
     limits: &VideoLimits,
     max_decoded_bytes: Option<usize>,
 ) -> Result<SampledVideo, VideoError> {
+    load_video_source_sampled_impl(
+        source,
+        target_fps,
+        target_nframes,
+        policy,
+        limits,
+        max_decoded_bytes,
+        DecodeControl::UNBOUNDED,
+    )
+}
+
+/// Like [`load_video_source_sampled_with_policy`], charging `control`'s
+/// request-wide budget and downscaling each frame to its pixel target while
+/// ffmpeg decodes (#3879). The budget is reserved at the decoded size, after
+/// sampling is planned and before ffmpeg starts.
+pub fn load_video_source_sampled_controlled(
+    source: &VideoSource,
+    target_fps: Option<f64>,
+    target_nframes: Option<usize>,
+    policy: FrameSamplingPolicy,
+    limits: &VideoLimits,
+    control: DecodeControl<'_>,
+) -> Result<SampledVideo, VideoError> {
+    load_video_source_sampled_impl(
+        source,
+        target_fps,
+        target_nframes,
+        policy,
+        limits,
+        None,
+        control,
+    )
+}
+
+fn load_video_source_sampled_impl(
+    source: &VideoSource,
+    target_fps: Option<f64>,
+    target_nframes: Option<usize>,
+    policy: FrameSamplingPolicy,
+    limits: &VideoLimits,
+    max_decoded_bytes: Option<usize>,
+    control: DecodeControl<'_>,
+) -> Result<SampledVideo, VideoError> {
     if !ffmpeg_available() {
         return Err(VideoError::FfmpegMissing);
     }
@@ -1589,9 +1662,17 @@ pub fn load_video_source_sampled_with_policy_and_budget(
             max_decoded_bytes,
         )?;
     }
-
     let mut indices = frame_indices_with_policy(meta.total_frames, nframes, target_fps, policy);
-    let frames = extract_frames_single_pass(source, &indices, meta.fps, limits)?;
+    // Charge the frames ffmpeg is actually asked for, which is what
+    // `extract_frames_single_pass` holds it to.
+    let decoded = control.plan(&canonical, indices.len(), meta.width, meta.height)?;
+    let frames = extract_frames_single_pass(
+        source,
+        &indices,
+        limits,
+        (meta.width, meta.height),
+        budget::scale_filter_size((meta.width, meta.height), decoded),
+    )?;
 
     if frames.is_empty() {
         return Err(VideoError::EmptyVideo(canonical));
@@ -1660,6 +1741,41 @@ pub fn load_video_source_frames_at_with_fps<F>(
 where
     F: FnOnce(usize, f64) -> Result<Vec<usize>, VideoError>,
 {
+    load_video_source_frames_at_impl(
+        source,
+        limits,
+        max_decoded_bytes,
+        DecodeControl::UNBOUNDED,
+        sampler,
+    )
+}
+
+/// [`load_video_source_frames_at_with_fps`] charging `control`'s request-wide
+/// budget and downscaling each frame to its pixel target while ffmpeg decodes
+/// (#3879). The budget is reserved at the decoded size for the sampler's
+/// frame count, before ffmpeg starts.
+pub fn load_video_source_frames_at_controlled<F>(
+    source: &VideoSource,
+    limits: &VideoLimits,
+    control: DecodeControl<'_>,
+    sampler: F,
+) -> Result<SampledVideo, VideoError>
+where
+    F: FnOnce(usize, f64) -> Result<Vec<usize>, VideoError>,
+{
+    load_video_source_frames_at_impl(source, limits, None, control, sampler)
+}
+
+fn load_video_source_frames_at_impl<F>(
+    source: &VideoSource,
+    limits: &VideoLimits,
+    max_decoded_bytes: Option<usize>,
+    control: DecodeControl<'_>,
+    sampler: F,
+) -> Result<SampledVideo, VideoError>
+where
+    F: FnOnce(usize, f64) -> Result<Vec<usize>, VideoError>,
+{
     if !ffmpeg_available() {
         return Err(VideoError::FfmpegMissing);
     }
@@ -1687,7 +1803,14 @@ where
             max_decoded_bytes,
         )?;
     }
-    let frames = extract_frames_single_pass(source, &indices, meta.fps, limits)?;
+    let decoded = control.plan(&canonical, indices.len(), meta.width, meta.height)?;
+    let frames = extract_frames_single_pass(
+        source,
+        &indices,
+        limits,
+        (meta.width, meta.height),
+        budget::scale_filter_size((meta.width, meta.height), decoded),
+    )?;
     if frames.is_empty() {
         return Err(VideoError::EmptyVideo(canonical));
     }
@@ -1808,6 +1931,7 @@ pub fn load_inkling_video_pairs(
         pair_source_indices: Vec<[usize; 2]>,
         timestamps: Vec<f64>,
         sampled_frame_count: usize,
+        source_dims: (u32, u32),
     }
 
     let mut planned = Vec::with_capacity(inputs.len());
@@ -1859,6 +1983,7 @@ pub fn load_inkling_video_pairs(
             pair_source_indices,
             timestamps,
             sampled_frame_count: *sampled_frame_count,
+            source_dims: (meta.width, meta.height),
         });
     }
     if request_frame_count > INKLING_MAX_DECODED_FRAMES {
@@ -1880,8 +2005,13 @@ pub fn load_inkling_video_pairs(
 
     let mut decoded = Vec::with_capacity(inputs.len());
     for (input, plan) in inputs.iter().zip(planned) {
-        let frames =
-            extract_frames_single_pass(input.source, &plan.unique_source_indices, 0.0, limits)?;
+        let frames = extract_frames_single_pass(
+            input.source,
+            &plan.unique_source_indices,
+            limits,
+            plan.source_dims,
+            None,
+        )?;
         if frames.len() != plan.unique_source_indices.len() {
             return Err(VideoError::Extract {
                 path: input.source.canonical_path().to_path_buf(),
@@ -2083,6 +2213,7 @@ pub fn load_video_source_frames_fallback(
     max_frames: usize,
     target_nframes: Option<usize>,
     min_frames: Option<usize>,
+    control: DecodeControl<'_>,
 ) -> Result<(Vec<DynamicImage>, usize), VideoError> {
     if !ffmpeg_available() {
         return Err(VideoError::FfmpegMissing);
@@ -2113,7 +2244,14 @@ pub fn load_video_source_frames_fallback(
     })?;
     let decoded = sampled.min(max_frames.max(MIN_FALLBACK_MAX_FRAMES));
     let indices = uniform_indices(meta.total_frames, decoded);
-    let frames = extract_frames_single_pass(source, &indices, meta.fps, &limits)?;
+    let decoded_size = control.plan(&canonical, indices.len(), meta.width, meta.height)?;
+    let frames = extract_frames_single_pass(
+        source,
+        &indices,
+        &limits,
+        (meta.width, meta.height),
+        budget::scale_filter_size((meta.width, meta.height), decoded_size),
+    )?;
     if frames.is_empty() {
         return Err(VideoError::EmptyVideo(canonical));
     }
@@ -2162,12 +2300,38 @@ const FPS_MODE_ARG: &str = "-fps_mode";
 /// precisely a case where the flag list was wrong on every host while the
 /// suite stayed green, so the spelling needs coverage that does not depend on
 /// the subprocess actually being runnable.
-fn frame_extraction_args(select_expr: &str) -> Vec<String> {
+///
+/// `scale`, when set, appends an ffmpeg `scale` filter after the frame
+/// selection so frames are downscaled while they decode (#3879): only the
+/// selected frames are scaled, and no full-size frame reaches the PNG pipe.
+///
+/// `scale` is in the probed (coded) orientation, but ffmpeg applies a
+/// container rotation tag before `-vf`, so a portrait phone clip coded as
+/// 1920x1080 reaches the filter as 1080x1920. The filter therefore puts the
+/// long edge on whichever axis is longer in the frame it receives, instead of
+/// squashing a rotated frame into the coded aspect ratio.
+///
+/// `-map 0:v:0` decodes the stream `probe_video` measured (`-select_streams
+/// v:0`). Without it ffmpeg picks the default-disposition or largest video
+/// stream, so a container whose first stream is tiny and whose second is huge
+/// passed the probe caps and the decode budget at the tiny size (#3879).
+fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<String> {
+    let scale_filter = scale
+        .map(|(width, height)| {
+            let (long, short) = (width.max(height), width.min(height));
+            format!(
+                ",scale=w='if(gte(iw\\,ih)\\,{long}\\,{short})':\
+                 h='if(gte(iw\\,ih)\\,{short}\\,{long})':flags=area"
+            )
+        })
+        .unwrap_or_default();
     vec![
         "-vf".to_string(),
-        format!("select='{select_expr}',setpts=N/FRAME_RATE/TB"),
+        format!("select='{select_expr}',setpts=N/FRAME_RATE/TB{scale_filter}"),
         FPS_MODE_ARG.to_string(),
         "vfr".to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
         "-vcodec".to_string(),
@@ -2207,11 +2371,23 @@ fn frame_extraction_args(select_expr: &str) -> Vec<String> {
 /// ffmpeg child, and ffmpeg opens `/dev/fd/N` (Linux/macOS). This closes
 /// the TOCTOU window between the resolver's `canonicalize` and ffmpeg's
 /// `open` call.
+///
+/// ## Holding ffmpeg to the plan
+///
+/// Callers size their budgets from the probe: `indices.len()` frames of
+/// `source_dims`, or of `scale` when set. The stream ffmpeg decodes can still
+/// disagree with the probe (a mid-stream resolution change re-initializes the
+/// filter graph, which restarts `select`'s frame counter and emits the planned
+/// indices again). The reader therefore refuses any frame beyond
+/// `indices.len()` and any frame whose header declares more pixels than
+/// planned, before decoding it, so decoded memory never exceeds what the
+/// caller charged (#3879).
 fn extract_frames_single_pass(
     source: &VideoSource,
     indices: &[usize],
-    _video_fps: f64,
     limits: &VideoLimits,
+    source_dims: (u32, u32),
+    scale: Option<(u32, u32)>,
 ) -> Result<Vec<DynamicImage>, VideoError> {
     if indices.is_empty() {
         return Ok(Vec::new());
@@ -2248,7 +2424,7 @@ fn extract_frames_single_pass(
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-loglevel", "error", "-i"])
         .arg(source.ffmpeg_input())
-        .args(frame_extraction_args(&select_expr))
+        .args(frame_extraction_args(&select_expr, scale))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     source.configure_child(&mut cmd);
@@ -2271,12 +2447,23 @@ fn extract_frames_single_pass(
         .take()
         .expect("stdout was piped but is None — this is a bug");
 
-    let frames = split_png_stream(
+    let (planned_w, planned_h) = scale.unwrap_or(source_dims);
+    let frames = match split_png_stream(
         stdout,
         source.canonical_path(),
         indices.len(),
         limits.max_png_frame_bytes,
-    )?;
+        u64::from(planned_w) * u64::from(planned_h),
+    ) {
+        Ok(frames) => frames,
+        Err(err) => {
+            // Stop and reap ffmpeg rather than leaving it decoding into a
+            // closed pipe and then lingering as a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
 
     // Collect stderr and wait for the process exit status.
     let output = child.wait_with_output().map_err(|err| VideoError::Io {
@@ -2314,11 +2501,19 @@ fn extract_frames_single_pass(
 ///    the IEND chunk is one complete PNG file. Decode it and push the result.
 /// 4. Advance the buffer past the IEND chunk and continue from the next PNG
 ///    signature.
+///
+/// The stream is held to the extraction plan: at most `expected_frames`
+/// frames, each declaring at most `max_frame_pixels` pixels in its IHDR
+/// header, which is checked before the frame is decoded. A frame decoded
+/// wider than 8 bits per channel (ffmpeg picks 16-bit PNG for 10-bit sources)
+/// is narrowed to 8 bits so it occupies no more than the
+/// [`DECODED_BYTES_PER_PIXEL`] the budget charges.
 fn split_png_stream<R: Read>(
     mut reader: R,
     path: &Path,
     expected_frames: usize,
     max_png_frame_bytes: usize,
+    max_frame_pixels: u64,
 ) -> Result<Vec<DynamicImage>, VideoError> {
     // IEND chunk bytes: length (4 bytes = 0) + type "IEND" (4) + CRC (4).
     // The CRC of IEND with no data is always 0xAE426082.
@@ -2383,11 +2578,39 @@ fn split_png_stream<R: Read>(
                 continue;
             }
 
+            if frames.len() >= expected_frames {
+                return Err(VideoError::Extract {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "ffmpeg returned more than the {expected_frames} planned frame(s); \
+                         the stream may change resolution mid-clip"
+                    ),
+                });
+            }
+            match png_frame_dimensions(&png_bytes) {
+                Some((w, h)) if u64::from(w) * u64::from(h) <= max_frame_pixels => {}
+                Some((w, h)) => {
+                    return Err(VideoError::Extract {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "ffmpeg returned a {w}x{h} frame, larger than the \
+                             {max_frame_pixels}-pixel frame the probe planned"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(VideoError::Extract {
+                        path: path.to_path_buf(),
+                        message: "ffmpeg returned a PNG frame without an IHDR header".to_string(),
+                    });
+                }
+            }
+
             let img = image::load_from_memory(&png_bytes).map_err(|err| VideoError::Decode {
                 path: path.to_path_buf(),
                 source: err,
             })?;
-            frames.push(img);
+            frames.push(narrow_to_8bit(img));
         }
 
         // No more data from ffmpeg — stop reading.
@@ -2397,6 +2620,31 @@ fn split_png_stream<R: Read>(
     }
 
     Ok(frames)
+}
+
+/// Width and height from a PNG's leading IHDR chunk, which the format
+/// requires to follow the signature.
+fn png_frame_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    let ihdr = png.get(PNG_SIGNATURE.len()..PNG_SIGNATURE.len() + 16)?;
+    if &ihdr[4..8] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(ihdr[8..12].try_into().ok()?);
+    let height = u32::from_be_bytes(ihdr[12..16].try_into().ok()?);
+    Some((width, height))
+}
+
+/// `img` at 8 bits per channel when it uses more than
+/// [`DECODED_BYTES_PER_PIXEL`] bytes per pixel; otherwise unchanged.
+fn narrow_to_8bit(img: DynamicImage) -> DynamicImage {
+    let color = img.color();
+    if usize::from(color.bytes_per_pixel()) <= DECODED_BYTES_PER_PIXEL {
+        img
+    } else if color.has_alpha() {
+        DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    }
 }
 
 /// Return the byte offset of the first occurrence of `needle` in `haystack`,
@@ -2413,3 +2661,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 #[path = "video_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "video_budget_tests.rs"]
+mod budget_tests;

@@ -194,6 +194,7 @@ fn sample_input() -> ServerStartupInput {
         max_image_width: crate::server::DEFAULT_MAX_IMAGE_WIDTH,
         max_image_height: crate::server::DEFAULT_MAX_IMAGE_HEIGHT,
         max_image_decode_alloc_bytes: crate::server::DEFAULT_MAX_IMAGE_DECODE_ALLOC_BYTES,
+        max_video_decode_bytes: crate::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
         enable_elastic_pp: false,
         elastic_pp_drain_timeout: 120,
         elastic_pp_pressure_fraction: 0.92,
@@ -470,6 +471,22 @@ fn into_startup_config_propagates_image_limits() {
     assert_eq!(startup.max_image_width, 4096);
     assert_eq!(startup.max_image_height, 2048);
     assert_eq!(startup.max_image_decode_alloc_bytes, 64 * 1024 * 1024);
+}
+
+#[test]
+fn into_startup_config_propagates_max_video_decode_bytes() {
+    // Issue #3879: the budget must reach `start_server`, which installs it.
+    let mut input = sample_input();
+    input.max_video_decode_bytes = 512 * 1024 * 1024;
+    let startup = input.into_startup_config().expect("valid startup input");
+    assert_eq!(startup.max_video_decode_bytes, 512 * 1024 * 1024);
+    let startup = sample_input()
+        .into_startup_config()
+        .expect("valid startup input");
+    assert_eq!(
+        startup.max_video_decode_bytes,
+        crate::server::DEFAULT_MAX_VIDEO_DECODE_BYTES
+    );
 }
 
 #[test]

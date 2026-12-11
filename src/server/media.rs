@@ -517,6 +517,35 @@ pub(crate) fn current_image_input_limits() -> ImageInputLimits {
     }
 }
 
+/// Default per-request decoded-video budget (`--max-video-decode-bytes`,
+/// #3879): 4 GiB of decoded frames, measured after the decode-time downscale.
+pub const DEFAULT_MAX_VIDEO_DECODE_BYTES: u64 =
+    crate::multimodal::video::DEFAULT_MAX_REQUEST_VIDEO_DECODE_BYTES;
+
+/// Process-wide, like the image limits above: an operator setting resolved at
+/// startup and read by the model worker and the video-to-frames fallback,
+/// neither of which sees the CLI.
+static MAX_VIDEO_DECODE_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_MAX_VIDEO_DECODE_BYTES);
+
+/// Record the operator's `--max-video-decode-bytes`.
+pub(crate) fn configure_max_video_decode_bytes(bytes: u64) {
+    MAX_VIDEO_DECODE_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// The configured per-request decoded-video budget in bytes.
+#[must_use]
+pub(crate) fn current_max_video_decode_bytes() -> u64 {
+    MAX_VIDEO_DECODE_BYTES.load(Ordering::Relaxed)
+}
+
+/// A fresh decoded-video budget for one request, shared by every clip it
+/// carries. Every server video path takes its budget from here.
+#[must_use]
+pub(crate) fn request_video_decode_budget() -> crate::multimodal::video::VideoDecodeBudget {
+    let allowed = usize::try_from(current_max_video_decode_bytes()).unwrap_or(usize::MAX);
+    crate::multimodal::video::VideoDecodeBudget::for_server_request(allowed)
+}
+
 /// Reject a request before resolution when it declares more images than the
 /// configured per-request limit.
 pub(crate) fn validate_image_count(count: usize, limits: ImageInputLimits) -> Result<()> {

@@ -1089,3 +1089,62 @@ async fn request_memory_admission_rejects_before_sse_and_keeps_routes_healthy() 
         0
     );
 }
+
+// ---------------------------------------------------------------------------
+// Decoded-video budget refusal (#3879)
+// ---------------------------------------------------------------------------
+
+/// The worker's wording for a clip over `--max-video-decode-bytes`, with the
+/// server-side path prefix the worker adds.
+fn video_budget_worker_error() -> String {
+    let refusal = crate::multimodal::video::VideoDecodeBudget::for_server_request(1)
+        .reserve(std::path::Path::new("/srv/clips/a.mp4"), 2, 64, 48)
+        .expect_err("two frames exceed a one-byte budget");
+    format!("Failed to load video \"/srv/clips/a.mp4\": {refusal}")
+}
+
+#[test]
+fn a_video_decode_budget_refusal_is_a_client_error_without_the_path() {
+    let response = super::generation_error_response(&anyhow::anyhow!(video_budget_worker_error()));
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.error.error_type, "invalid_request_error");
+    assert_eq!(
+        response.error.code.as_deref(),
+        Some(super::VIDEO_DECODE_BUDGET_EXCEEDED_CODE)
+    );
+    let message = &response.error.message;
+    assert!(
+        message.starts_with(crate::multimodal::video::VIDEO_DECODE_BUDGET_EXCEEDED),
+        "{message}"
+    );
+    assert!(message.contains("24576 bytes"), "{message}");
+    assert!(message.contains("1-byte limit"), "{message}");
+    assert!(message.contains("--max-video-decode-bytes"), "{message}");
+    assert!(!message.contains("/srv/clips"), "{message}");
+}
+
+#[tokio::test]
+async fn chat_completions_answer_a_video_budget_refusal_with_400() {
+    let (app, handle) = scripted_speculative_app();
+    handle.fail(&video_budget_worker_error());
+    let (status, body) = post_to(
+        app,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "route-test-model",
+            "messages": [{"role": "user", "content": "Describe the clip."}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["code"], "video_decode_budget_exceeded",
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--max-video-decode-bytes")),
+        "{body}"
+    );
+}

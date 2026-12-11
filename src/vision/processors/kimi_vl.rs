@@ -74,36 +74,59 @@ impl KimiVLProcessor {
         self
     }
 
+    /// The `(width, height)` MoonViT shrinks a `w x h` image to when its patch
+    /// count exceeds `in_token_limit` (aspect-ratio preserving), `None` when it
+    /// fits.
+    fn token_limited_size(&self, w: usize, h: usize) -> Option<(usize, usize)> {
+        let p = self.patch_size;
+        let patches = (w / p) * (h / p);
+        (patches > self.in_token_limit).then(|| {
+            let scale = (self.in_token_limit as f64 / patches as f64).sqrt();
+            (
+                ((w as f64 * scale) as usize).max(1),
+                ((h as f64 * scale) as usize).max(1),
+            )
+        })
+    }
+
+    /// `(w, h)` raised to at least one merged block, then the `(width,
+    /// height)` of its centre crop to a multiple of `merge * patch`.
+    fn crop_size(&self, w: usize, h: usize) -> ((usize, usize), (usize, usize)) {
+        let crop_w = self.merge_kernel_size[1] * self.patch_size;
+        let crop_h = self.merge_kernel_size[0] * self.patch_size;
+        let (cw, ch) = (w.max(crop_w), h.max(crop_h));
+        ((cw, ch), (cw - cw % crop_w, ch - ch % crop_h))
+    }
+
+    /// The `(width, height)` of the crop [`Self::rescale`] makes from a
+    /// `w x h` image. The server video decoder only downscales a frame to a
+    /// size that keeps this crop (#3879).
+    pub(crate) fn cropped_size(&self, w: usize, h: usize) -> (usize, usize) {
+        let (rw, rh) = self.token_limited_size(w, h).unwrap_or((w, h));
+        self.crop_size(rw, rh).1
+    }
+
     /// Rescale + centre-crop one image to a MoonViT-valid size (both sides a
     /// multiple of `merge * patch`). Returns the cropped RGB image.
     fn rescale(&self, image: &image::DynamicImage) -> image::RgbImage {
         let rgb = image.to_rgb8();
         let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-        let p = self.patch_size;
 
         // Downscale only if the patch count exceeds the budget (aspect-ratio
         // preserving).
         let mut cur = image::DynamicImage::ImageRgb8(rgb);
         let (mut cw, mut ch) = (w, h);
-        let patches = (w / p) * (h / p);
-        if patches > self.in_token_limit {
-            let scale = (self.in_token_limit as f64 / patches as f64).sqrt();
-            cw = ((w as f64 * scale) as usize).max(1);
-            ch = ((h as f64 * scale) as usize).max(1);
+        if let Some((rw, rh)) = self.token_limited_size(w, h) {
+            (cw, ch) = (rw, rh);
             cur = cur.resize_exact(cw as u32, ch as u32, FilterType::CatmullRom);
         }
 
         // Crop both sides down to a multiple of merge*patch (centre crop). Keep
         // at least one merged block so degenerate tiny inputs stay valid.
-        let crop_w = self.merge_kernel_size[1] * p;
-        let crop_h = self.merge_kernel_size[0] * p;
-        let cw = cw.max(crop_w);
-        let ch = ch.max(crop_h);
+        let ((cw, ch), (new_w, new_h)) = self.crop_size(cw, ch);
         if cw != cur.width() as usize || ch != cur.height() as usize {
             cur = cur.resize_exact(cw as u32, ch as u32, FilterType::CatmullRom);
         }
-        let new_w = cw - cw % crop_w;
-        let new_h = ch - ch % crop_h;
         let left = ((cw - new_w) / 2) as u32;
         let top = ((ch - new_h) / 2) as u32;
 

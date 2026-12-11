@@ -367,6 +367,8 @@ pub struct ServerStartupInput {
     pub max_image_width: u32,
     pub max_image_height: u32,
     pub max_image_decode_alloc_bytes: u64,
+    /// Per-request decoded-video budget (`--max-video-decode-bytes`, #3879).
+    pub max_video_decode_bytes: u64,
 
     // Elastic pipeline-parallel repartitioning.
     /// Enable `--enable-elastic-pp`. Off by default.
@@ -1442,6 +1444,7 @@ impl ServerStartupInput {
             max_image_width: self.max_image_width,
             max_image_height: self.max_image_height,
             max_image_decode_alloc_bytes: self.max_image_decode_alloc_bytes,
+            max_video_decode_bytes: self.max_video_decode_bytes,
             enable_elastic_pp: self.enable_elastic_pp,
             elastic_pp_drain_timeout: self.elastic_pp_drain_timeout,
             elastic_pp_pressure_fraction: self.elastic_pp_pressure_fraction,

@@ -3258,6 +3258,20 @@ pub(crate) struct ServeArgs {
     )]
     max_image_decode_alloc_bytes: u64,
 
+    /// Per-request budget for decoded video frames, in bytes (issue #3879).
+    ///
+    /// Summed over every clip in one request at the decoded size, after each
+    /// native-video family downscales frames larger than its processor uses.
+    /// A request over the budget is refused with a 400 before ffmpeg starts.
+    /// Also reads `MLXCEL_VIDEO_MAX_DECODE_BYTES`.
+    #[arg(
+        long = "max-video-decode-bytes",
+        env = "MLXCEL_VIDEO_MAX_DECODE_BYTES",
+        default_value_t = mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
+        value_name = "BYTES"
+    )]
+    max_video_decode_bytes: u64,
+
     /// Enable experimental elastic pipeline-parallel repartitioning.
     #[arg(long = "enable-elastic-pp", default_value_t = false)]
     enable_elastic_pp: bool,

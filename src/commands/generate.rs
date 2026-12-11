@@ -1350,6 +1350,7 @@ pub(crate) fn expand_cli_videos_to_frames(
             max_frames,
             target_nframes,
             min_frames,
+            mlxcel::video::DecodeControl::UNBOUNDED,
         )
         .map_err(|err| anyhow!("Failed to load video {}: {err}", path.display()))?;
         let kept = mlxcel::video::subsample_evenly(frames, max_frames);

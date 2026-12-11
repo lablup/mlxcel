@@ -3830,7 +3830,12 @@ fn prepare_request_video_embeddings(
     }
 
     if let LoadedModel::LlavaOnevisionVLM(onevision) = model {
-        let clips = decode_request_videos(videos, video_knobs)?;
+        let clips = crate::server::video_decode::decode_request_videos(
+            videos,
+            video_knobs,
+            &crate::server::media::request_video_decode_budget(),
+            video::FramePixelTarget::NONE,
+        )?;
         let stills = if images.is_empty() {
             Vec::new()
         } else {
@@ -3921,13 +3926,6 @@ fn prepare_request_video_embeddings(
         }
     };
 
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     // Decode each video honoring the per-video FPS override when supplied;
     // otherwise fall back to `multimodal::video::DEFAULT_FPS`.
     //
@@ -3956,29 +3954,19 @@ fn prepare_request_video_embeddings(
     }
     let effective_knobs = clamped_knobs;
 
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    let mut fps_per_video: Vec<f64> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = effective_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-        fps_per_video.push(fps);
-    }
-
-    let total_frames: usize = decoded_videos.iter().map(Vec::len).sum();
-    tracing::info!(
-        "video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        total_frames
-    );
+    // The Gemma 4 processor resizes every frame to its own fixed soft-token
+    // budget, so frames decode at source size; the request budget still bounds
+    // the total (#3879).
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        effective_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        video::FramePixelTarget::NONE,
+    )?;
+    let fps_per_video: Vec<f64> = videos
+        .iter()
+        .map(|resolved| resolved.fps.unwrap_or(video::DEFAULT_FPS))
+        .collect();
 
     // Optional companion images (e.g. user passes both image_url and video_url).
     let decoded_images: Vec<image::DynamicImage> = if images.is_empty() {
@@ -4156,69 +4144,14 @@ fn prepare_glm5_next_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::glm5_next_prompt::{Glm5NextClip, compute_glm5_next_media_embeddings};
-    use crate::multimodal::video;
+    use crate::multimodal::glm5_next_prompt::compute_glm5_next_media_embeddings;
 
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-    let policy = video_knobs.apply_to(glm.processor.video_sampling_policy());
-    let limits = video::VideoLimits::from_env();
-    let mut clips = Vec::with_capacity(videos.len());
-    for resolved in videos {
-        let fps = resolved.fps.unwrap_or(glm.processor.video_fps);
-        // The reference samples in the loader with its own per-interval
-        // picker; `--video-num-frames` keeps the shared exact-count sampler.
-        let sampled = match video_knobs.num_frames {
-            Some(count) => video::load_video_source_sampled_with_policy(
-                &resolved.source,
-                Some(fps),
-                Some(count),
-                policy,
-                &limits,
-            ),
-            None => {
-                let canonical = resolved.source.canonical_path().to_path_buf();
-                video::load_video_source_frames_at_with_fps(
-                    &resolved.source,
-                    &limits,
-                    None,
-                    |total, source_fps| {
-                        glm.processor
-                            .sample_video_frame_indices(total, source_fps, fps, policy.min_frames)
-                            .map_err(|message| video::VideoError::Extract {
-                                path: canonical.clone(),
-                                message,
-                            })
-                    },
-                )
-            }
-        }
-        .map_err(|err| {
-            anyhow!(
-                "Failed to load GLM-5 Next video {:?}: {}",
-                resolved.source.canonical_path(),
-                err
-            )
-        })?;
-        let source_fps = if sampled.source_fps.is_finite() && sampled.source_fps > 0.0 {
-            sampled.source_fps
-        } else {
-            fps
-        };
-        let frame_times = sampled
-            .frame_indices
-            .iter()
-            .map(|&i| i as f64 / source_fps)
-            .collect();
-        clips.push(Glm5NextClip {
-            frames: sampled.frames,
-            frame_times,
-        });
-    }
+    let clips = crate::server::video_decode::decode_glm5_next_clips(
+        &glm.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
     tracing::info!(
         "GLM-5 Next video request: decoded {} video(s) ({} total frames after sampling)",
         clips.len(),
@@ -4274,40 +4207,17 @@ fn prepare_kimi_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     // Decode each video honouring the per-video FPS override when supplied;
     // otherwise fall back to `multimodal::video::DEFAULT_FPS` (2.0 fps). The
     // fd-backed source means ffmpeg reads the open file description the resolver
-    // already validated.
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = video_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-    }
-
-    let total_frames: usize = decoded_videos.iter().map(Vec::len).sum();
-    tracing::info!(
-        "Kimi-VL video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        total_frames
-    );
+    // already validated. Frames larger than MoonViT's token budget downscale
+    // while they decode (#3879).
+    let decoded_videos = crate::server::video_decode::decode_kimi_vl_videos(
+        &kimi.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
 
     // Optional companion images (e.g. user passes both image_url and video_url).
     let decoded_images: Vec<image::DynamicImage> = if images.is_empty() {
@@ -4340,37 +4250,13 @@ fn prepare_qwen_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     let info = qwen.prompt_info();
-    let policy = video_knobs.apply_to(info.processor.video_sampling_policy());
-    let limits = video::VideoLimits::from_env();
-    let mut sampled_videos: Vec<video::SampledVideo> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(info.processor.video_default_fps);
-        let sampled = video::load_video_source_sampled_with_policy(
-            &resolved.source,
-            Some(fps),
-            video_knobs.num_frames,
-            policy,
-            &limits,
-        )
-        .map_err(|err| {
-            anyhow!(
-                "Failed to load Qwen-VL video {:?}: {}",
-                resolved.source.canonical_path(),
-                err
-            )
-        })?;
-        sampled_videos.push(sampled);
-    }
+    let sampled_videos = crate::server::video_decode::decode_qwen_vl_videos(
+        info.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
 
     let total_frames: usize = sampled_videos
         .iter()
@@ -4537,62 +4423,15 @@ fn prepare_lfm3_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-    use crate::vision::processors::lfm3_vl::{
-        Lfm3VlProcessor, group_seconds, sample_frame_indices,
-    };
+    use crate::vision::processors::lfm3_vl::group_seconds;
 
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
-    let config = model.processor.video_config();
-    let limits = video::VideoLimits::from_env();
-    let min_frames = video_knobs
-        .min_frames
-        .unwrap_or(config.min_frames)
-        .max(config.min_frames);
-    let count_override = video_knobs.num_frames;
-
-    let mut sampled = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let target_fps = resolved.fps.unwrap_or(config.fps);
-        let canonical = resolved.source.canonical_path().to_path_buf();
-        let sampler = |total: usize, source_fps: f64| {
-            let result = match count_override {
-                Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
-                    total,
-                    count,
-                    min_frames,
-                    config.max_frames,
-                ),
-                None => sample_frame_indices(
-                    total,
-                    source_fps,
-                    target_fps,
-                    min_frames,
-                    config.max_frames,
-                ),
-            };
-            result.map_err(|message| video::VideoError::Extract {
-                path: canonical.clone(),
-                message,
-            })
-        };
-        let clip =
-            video::load_video_source_frames_at_with_fps(&resolved.source, &limits, None, sampler)
-                .map_err(|err| {
-                anyhow!(
-                    "Failed to load LFM3-VL video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        sampled.push(clip);
-    }
+    let sampled = crate::server::video_decode::decode_lfm3_clips(
+        &model.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        "LFM3-VL",
+    )?;
 
     // Images first, then videos, exactly like the reference merge order.
     let image_pixels = if images.is_empty() {
@@ -4679,9 +4518,7 @@ fn prepare_lfm3_omni_embeddings(
     audio_data: &[Vec<u8>],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
     use crate::vision::processors::lfm3_omni as omni_processor;
-    use crate::vision::processors::lfm3_vl::{Lfm3VlProcessor, sample_frame_indices};
 
     if audio_data.len() > 1 {
         anyhow::bail!("LFM3-Omni accepts one audio clip per prompt");
@@ -4724,59 +4561,13 @@ fn prepare_lfm3_omni_embeddings(
     let video_pixels = if videos.is_empty() {
         None
     } else {
-        if !video::ffmpeg_available() {
-            return Err(anyhow!(
-                "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-                 on macOS or `apt install ffmpeg` on Linux) and retry."
-            ));
-        }
-        let vl_config = omni.processor.vl().video_config();
-        let limits = video::VideoLimits::from_env();
-        let min_frames = video_knobs
-            .min_frames
-            .unwrap_or(vl_config.min_frames)
-            .max(vl_config.min_frames);
-        let count_override = video_knobs.num_frames;
-        let mut sampled = Vec::with_capacity(videos.len());
-        for resolved in videos.iter() {
-            let target_fps = resolved.fps.unwrap_or(vl_config.fps);
-            let canonical = resolved.source.canonical_path().to_path_buf();
-            let sampler = |total: usize, source_fps: f64| {
-                let result = match count_override {
-                    Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
-                        total,
-                        count,
-                        min_frames,
-                        vl_config.max_frames,
-                    ),
-                    None => sample_frame_indices(
-                        total,
-                        source_fps,
-                        target_fps,
-                        min_frames,
-                        vl_config.max_frames,
-                    ),
-                };
-                result.map_err(|message| video::VideoError::Extract {
-                    path: canonical.clone(),
-                    message,
-                })
-            };
-            let clip = video::load_video_source_frames_at_with_fps(
-                &resolved.source,
-                &limits,
-                None,
-                sampler,
-            )
-            .map_err(|error| {
-                anyhow!(
-                    "Failed to load LFM3-Omni video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    error
-                )
-            })?;
-            sampled.push(clip);
-        }
+        let sampled = crate::server::video_decode::decode_lfm3_clips(
+            omni.processor.vl(),
+            videos,
+            video_knobs,
+            &crate::server::media::request_video_decode_budget(),
+            "LFM3-Omni",
+        )?;
         let temporal_patch_size = omni.processor.temporal_patch_size();
         let timing: Vec<(Vec<usize>, f64)> = sampled
             .iter()
@@ -4882,7 +4673,12 @@ fn prepare_gemma4_unified_video_embeddings(
     image_soft_tokens: Option<usize>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    let decoded_videos = decode_request_videos(videos, video_knobs)?;
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        crate::multimodal::video::FramePixelTarget::NONE,
+    )?;
     // Optional companion images (e.g. user passes both image_url and video_url).
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
@@ -4894,50 +4690,6 @@ fn prepare_gemma4_unified_video_embeddings(
         unified.get_input_embeddings_with_video(&input_ids_arr, &processed_images, &video_frames);
 
     Ok(Some(embeddings))
-}
-
-/// Decode every resolved video into sampled frames, honoring the per-video FPS
-/// override when supplied; otherwise fall back to
-/// `multimodal::video::DEFAULT_FPS` (2.0 fps).
-///
-/// Every `ResolvedVideo` carries a [`crate::multimodal::video::VideoSource`]
-/// handle; on Unix that is fd-backed, so ffmpeg reads from the open file
-/// description the resolver already validated rather than re-opening the
-/// canonical path.
-fn decode_request_videos(
-    videos: &[crate::server::media::ResolvedVideo],
-    video_knobs: crate::multimodal::video::VideoFrameKnobs,
-) -> Result<Vec<Vec<image::DynamicImage>>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = video_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-    }
-
-    tracing::info!(
-        "Video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        decoded_videos.iter().map(Vec::len).sum::<usize>()
-    );
-    Ok(decoded_videos)
 }
 
 /// Patchify every decoded frame and expand the prompt's video placeholders.
@@ -5021,7 +4773,12 @@ fn prepare_gemma4_unified_video_and_audio_embeddings(
     // combined path from being the cheaper way to buy that work.
     let audio_input = gemma4_unified_server_audio_features(unified, audio_data)?;
 
-    let decoded_videos = decode_request_videos(videos, video_knobs)?;
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        crate::multimodal::video::FramePixelTarget::NONE,
+    )?;
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
     let video_frames = gemma4_unified_server_video_frames(unified, prompt_tokens, &decoded_videos)?;
