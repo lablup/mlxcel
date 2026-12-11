@@ -151,6 +151,10 @@ pub mod sparse_csr;
 #[cfg(test)]
 #[path = "cache/sparse_v_tests.rs"]
 mod sparse_v_tests;
+pub mod step_rows;
+#[cfg(test)]
+#[path = "cache/step_rows_tests.rs"]
+mod step_rows_tests;
 pub mod turbo;
 #[cfg(test)]
 #[path = "cache/turbo_tests.rs"]

@@ -27,7 +27,7 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde_json::{Value, json};
 
-use super::attention::{SparseCache, TopkSelection};
+use super::attention::{SparseCache, TopkSelection, pool_step};
 use super::sanitize::sanitize_weights;
 use super::{
     Glm5NextModel, Glm5NextTextConfig, KdaSpec, KimiK3DeltaAttention, KimiK3DeltaCache, Mixer,
@@ -40,7 +40,7 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glm5_next")
 }
 
-fn runtime() -> (impl Sized, impl Sized) {
+pub(crate) fn runtime() -> (impl Sized, impl Sized) {
     let guard = crate::models::embedding_test_support::mlx_test_guard();
     (guard, crate::initialize_runtime())
 }
@@ -50,7 +50,7 @@ pub(crate) fn fixture_config() -> Value {
     serde_json::from_str(&text).expect("parse config.json")
 }
 
-fn text_config() -> Glm5NextTextConfig {
+pub(crate) fn text_config() -> Glm5NextTextConfig {
     Glm5NextTextConfig::from_value(fixture_config()["text_config"].clone()).expect("text_config")
 }
 
@@ -70,7 +70,7 @@ fn expected_json() -> Value {
     serde_json::from_str(&text).expect("parse expected.json")
 }
 
-fn load_model() -> Glm5NextModel {
+pub(crate) fn load_model() -> Glm5NextModel {
     Glm5NextModel::from_weights(&sanitized_fixture_weights(), &text_config()).expect("load model")
 }
 
@@ -388,6 +388,11 @@ fn kda_without_the_lower_bound_fails_the_reference() {
 
 // (b) The pooled indexer.
 
+/// An empty sparse-layer state with its own indexer.
+fn fresh_sparse() -> SparseCache {
+    SparseCache::new(true, pool_step(text_config().index_kpool as i32))
+}
+
 fn indexer_selection(
     model: &Glm5NextModel,
     x: &MlxArray,
@@ -413,7 +418,7 @@ fn indexer_selects_the_reference_pools_and_tail() {
     let x = get(&exp, "idx.x");
     let q = get(&exp, "idx.q_resid");
 
-    let got = indexer_selection(&model, x, q, &mut SparseCache::new(true), 0);
+    let got = indexer_selection(&model, x, q, &mut fresh_sparse(), 0);
     let want = to_i32(get(&exp, "idx.topk"));
     assert_eq!(got, want, "uncached top-k");
     // The last query (position 22) keeps its partial tail 20, 21, 22.
@@ -421,7 +426,7 @@ fn indexer_selects_the_reference_pools_and_tail() {
     assert_eq!(&got[22 * width + width - 3..23 * width], &[20, 21, 22]);
 
     // Cached: an 18-token prefill, then one token at a time.
-    let mut cache = SparseCache::new(true);
+    let mut cache = fresh_sparse();
     let mut rows = indexer_selection(
         &model,
         &slice_seq(x, 0, 18),
@@ -452,16 +457,17 @@ fn indexer_reports_dense_while_every_pool_fits() {
     let indexer = attn.indexer().expect("indexer");
     let x = slice_seq(get(&exp, "idx.x"), 0, 11);
     let q = slice_seq(get(&exp, "idx.q_resid"), 0, 11);
-    let mut cache = SparseCache::new(true);
+    let mut cache = fresh_sparse();
     // 11 tokens: two complete pools, within the two-pool budget.
     assert!(matches!(
         indexer.select(&x, &q, &mut cache, 0),
         TopkSelection::Dense
     ));
-    // The pools still accumulate (two complete, three tokens pending).
+    // The pools still accumulate (two complete, three tokens pending) in
+    // one step of the pooled buffer.
     assert_eq!(
-        mlxcel_core::array_shape(cache.pooled.as_ref().unwrap())[1],
-        2
+        cache.pooled.capacity(),
+        pool_step(text_config().index_kpool as i32)
     );
     assert_eq!(
         mlxcel_core::array_shape(cache.pool_key.as_ref().unwrap())[1],
@@ -471,7 +477,7 @@ fn indexer_reports_dense_while_every_pool_fits() {
 
 // (c) + (d) The four-layer model.
 
-fn prompt_tokens() -> (Vec<i32>, Vec<i32>) {
+pub(crate) fn prompt_tokens() -> (Vec<i32>, Vec<i32>) {
     let tokens: Vec<i32> = expected_json()["tokens"]
         .as_array()
         .expect("tokens")

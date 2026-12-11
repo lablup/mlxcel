@@ -35,6 +35,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::paged_sliding::PagedSlidingKVCache;
+use super::step_rows::OwnWriteMarker;
 use super::{
     ChunkedKVCache, KVCache, KVCacheMode, KvAttention, PagedBlockPool, PagedSequenceState,
     RotatingKVCache, flush_decode_undo_rows, paged_batch_decode_attention,
@@ -130,6 +131,12 @@ pub struct RecurrentState {
     /// (for example Inkling's verify-block convolution windows used by
     /// speculative rewind). Not emitted by [`Self::slots`] or [`Self::names`].
     transient: Vec<(&'static str, Option<UniquePtr<MlxArray>>)>,
+    /// In-place write proofs of step-grown slots ([`StepRows`]), keyed by
+    /// slot name. Second handles to slot tensors, so neither snapshot state
+    /// nor counted by [`Self::nbytes`].
+    ///
+    /// [`StepRows`]: super::step_rows::StepRows
+    markers: Vec<(&'static str, OwnWriteMarker)>,
     pub offset: i32,
     /// Optional host-side per-row token contexts (e.g. Qwen4-Exp PLE n-gram
     /// history). `None` for layers that do not carry host-side token contexts.
@@ -146,6 +153,7 @@ impl RecurrentState {
         Self {
             tensors: names.iter().map(|name| (*name, None)).collect(),
             transient: Vec::new(),
+            markers: Vec::new(),
             offset: 0,
             token_contexts: None,
         }
@@ -157,6 +165,7 @@ impl RecurrentState {
         Self {
             tensors: names.iter().map(|name| (*name, None)).collect(),
             transient: Vec::new(),
+            markers: Vec::new(),
             offset: 0,
             token_contexts: Some(Vec::new()),
         }
@@ -184,6 +193,20 @@ impl RecurrentState {
             Some((_, slot)) => *slot = tensor,
             None if tensor.is_some() => self.transient.push((name, tensor)),
             None => {}
+        }
+    }
+
+    /// Move the in-place write proof of slot `name` out.
+    pub fn take_marker(&mut self, name: &str) -> Option<OwnWriteMarker> {
+        let idx = self.markers.iter().position(|(slot, _)| *slot == name)?;
+        Some(self.markers.swap_remove(idx).1)
+    }
+
+    /// Store the in-place write proof of slot `name`, or drop it for `None`.
+    pub fn put_marker(&mut self, name: &'static str, marker: Option<OwnWriteMarker>) {
+        self.markers.retain(|(slot, _)| *slot != name);
+        if let Some(marker) = marker {
+            self.markers.push((name, marker));
         }
     }
 
@@ -230,6 +253,7 @@ impl RecurrentState {
             *tensor = None;
         }
         self.transient.clear();
+        self.markers.clear();
         self.offset = 0;
         if let Some(contexts) = &mut self.token_contexts {
             contexts.clear();

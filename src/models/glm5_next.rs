@@ -67,7 +67,8 @@ pub(crate) mod attention;
 #[path = "glm5_next_sanitize.rs"]
 pub(crate) mod sanitize;
 
-use attention::{Glm5NextSparseAttention, SparseCache, TopkSelection};
+use attention::{Glm5NextSparseAttention, LATENT_STEP, SparseCache, TopkSelection, pool_step};
+use mlxcel_core::cache::step_rows::StepRows;
 
 /// Default EOS ids (`<|endoftext|>`, `<|user|>`, `<|observation|>`).
 const DEFAULT_EOS_TOKEN_IDS: [i32; 3] = [154820, 154827, 154829];
@@ -845,19 +846,21 @@ pub(crate) enum LayerCache {
 
 impl LayerCache {
     #[cfg(test)]
-    fn fresh(mixer: Glm5NextMixer) -> Self {
+    fn fresh(mixer: Glm5NextMixer, pool_step: i32) -> Self {
         match mixer {
             Glm5NextMixer::Linear => Self::Linear(KimiK3DeltaCache::new()),
-            Glm5NextMixer::SparseFull => Self::Sparse(SparseCache::new(true)),
-            Glm5NextMixer::SparseShared => Self::Sparse(SparseCache::new(false)),
+            Glm5NextMixer::SparseFull => Self::Sparse(SparseCache::new(true, pool_step)),
+            Glm5NextMixer::SparseShared => Self::Sparse(SparseCache::new(false, pool_step)),
         }
     }
 
-    /// Move one layer's tensors out of its pool state.
+    /// Move one layer's tensors (and the in-place write proofs of its
+    /// step-grown buffers) out of its pool state.
     fn take(
         state: &mut LayerState,
         mixer: Glm5NextMixer,
         layer_idx: usize,
+        pool_step: i32,
     ) -> Result<Self, String> {
         let Some(rec) = state.as_recurrent_mut() else {
             return Err(format!(
@@ -872,18 +875,18 @@ impl LayerCache {
                 offset: rec.offset,
             }),
             Glm5NextMixer::SparseFull => Self::Sparse(SparseCache {
-                latent: rec.take(SPARSE_FULL_SLOTS[0]),
+                latent: take_step_rows(rec, SPARSE_FULL_SLOTS[0], LATENT_STEP),
                 pool_key: rec.take(SPARSE_FULL_SLOTS[1]),
                 pool_gate: rec.take(SPARSE_FULL_SLOTS[2]),
-                pooled: rec.take(SPARSE_FULL_SLOTS[3]),
+                pooled: take_step_rows(rec, SPARSE_FULL_SLOTS[3], pool_step),
                 has_pool: true,
                 offset: rec.offset,
             }),
             Glm5NextMixer::SparseShared => Self::Sparse(SparseCache {
-                latent: rec.take(SPARSE_SHARED_SLOTS[0]),
+                latent: take_step_rows(rec, SPARSE_SHARED_SLOTS[0], LATENT_STEP),
                 pool_key: None,
                 pool_gate: None,
-                pooled: None,
+                pooled: StepRows::new(1, pool_step),
                 has_pool: false,
                 offset: rec.offset,
             }),
@@ -903,12 +906,12 @@ impl LayerCache {
             }
             Self::Sparse(cache) => {
                 if cache.has_pool {
-                    rec.put(SPARSE_FULL_SLOTS[0], cache.latent);
+                    put_step_rows(rec, SPARSE_FULL_SLOTS[0], cache.latent);
                     rec.put(SPARSE_FULL_SLOTS[1], cache.pool_key);
                     rec.put(SPARSE_FULL_SLOTS[2], cache.pool_gate);
-                    rec.put(SPARSE_FULL_SLOTS[3], cache.pooled);
+                    put_step_rows(rec, SPARSE_FULL_SLOTS[3], cache.pooled);
                 } else {
-                    rec.put(SPARSE_SHARED_SLOTS[0], cache.latent);
+                    put_step_rows(rec, SPARSE_SHARED_SLOTS[0], cache.latent);
                 }
                 rec.offset = cache.offset;
             }
@@ -920,14 +923,26 @@ impl LayerCache {
         let parts: [Option<&'a MlxArray>; 4] = match self {
             Self::Linear(cache) => [cache.conv.as_deref(), cache.ssm.as_deref(), None, None],
             Self::Sparse(cache) => [
-                cache.latent.as_deref(),
+                cache.latent.buffer.as_deref(),
                 cache.pool_key.as_deref(),
                 cache.pool_gate.as_deref(),
-                cache.pooled.as_deref(),
+                cache.pooled.buffer.as_deref(),
             ],
         };
         out.extend(parts.into_iter().flatten().map(|a| a as *const MlxArray));
     }
+}
+
+/// A step-grown slot and its in-place write proof, moved out of `rec`.
+fn take_step_rows(rec: &mut RecurrentState, name: &'static str, step: i32) -> StepRows {
+    StepRows::from_parts(rec.take(name), rec.take_marker(name), 1, step)
+}
+
+/// Return a step-grown slot and its in-place write proof to `rec`.
+fn put_step_rows(rec: &mut RecurrentState, name: &'static str, rows: StepRows) {
+    let (buffer, marker) = rows.into_parts();
+    rec.put(name, buffer);
+    rec.put_marker(name, marker);
 }
 
 struct DecoderLayer {
@@ -1051,6 +1066,8 @@ pub struct Glm5NextModel {
     hc_mult: i32,
     act_dtype: i32,
     eos_token_ids: Vec<i32>,
+    /// Rows a sparse layer's pooled-key buffer grows by ([`pool_step`]).
+    pool_rows_step: i32,
     /// Layer state of the id-less single-sequence run (the CLI generator).
     fallback: RefCell<Vec<LayerState>>,
 }
@@ -1088,6 +1105,7 @@ impl Glm5NextModel {
             hc_mult: config.hc_mult as i32,
             act_dtype,
             eos_token_ids: config.eos_token_ids(),
+            pool_rows_step: pool_step(config.index_kpool as i32),
             fallback,
         })
     }
@@ -1105,7 +1123,10 @@ impl Glm5NextModel {
     /// Fresh live caches for a direct (test) forward.
     #[cfg(test)]
     pub(crate) fn fresh_caches(&self) -> Vec<LayerCache> {
-        self.mixers.iter().map(|&m| LayerCache::fresh(m)).collect()
+        self.mixers
+            .iter()
+            .map(|&m| LayerCache::fresh(m, self.pool_rows_step))
+            .collect()
     }
 
     /// One sequence (`input_ids` `[1, L]`) through the stack. Returns logits
@@ -1169,7 +1190,7 @@ impl Glm5NextModel {
         }
         let mut caches = Vec::with_capacity(state.len());
         for (i, (layer, &mixer)) in state.iter_mut().zip(&self.mixers).enumerate() {
-            match LayerCache::take(layer, mixer, i) {
+            match LayerCache::take(layer, mixer, i, self.pool_rows_step) {
                 Ok(cache) => caches.push(cache),
                 Err(e) => {
                     for (layer, cache) in state.iter_mut().zip(caches) {
@@ -1438,3 +1459,7 @@ impl LanguageModel for Glm5NextModel {
 #[cfg(test)]
 #[path = "glm5_next_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "glm5_next_cache_tests.rs"]
+mod cache_tests;
