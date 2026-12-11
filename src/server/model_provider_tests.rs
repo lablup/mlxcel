@@ -1393,10 +1393,15 @@ fn count_only_media_job_stops_when_its_owner_drops() {
 }
 
 #[test]
-fn dedicated_worker_does_not_receive_a_count_as_generation() {
+fn media_count_still_reaches_a_worker_without_scheduler_admission() {
+    // Dedicated Florence-2 / Nemotron-Parse loops never publish scheduler
+    // admission. Their media count keeps working as before compaction: the
+    // count-only job reaches the worker, which answers it as a one-token
+    // generation, so `count_tokens` and `input_tokens` do not start failing.
     let (options_tx, options_rx) = mpsc::channel();
     let provider = ModelProvider::recording_for_route_tests(options_tx);
-    let err = provider
+    assert!(!provider.can_check_expanded_prompt());
+    provider
         .count_prompt_tokens_with_media(
             "image prompt".into(),
             sample_options(),
@@ -1407,12 +1412,10 @@ fn dedicated_worker_does_not_receive_a_count_as_generation() {
             &crate::server::ServerConfig::default().live_settings(),
             Arc::new(AtomicBool::new(false)),
         )
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("does not support media prompt counting")
-    );
-    assert!(options_rx.try_recv().is_err());
+        .expect("count answered by the worker");
+    let dispatched = options_rx.try_recv().expect("count reached the worker");
+    assert!(dispatched.count_prompt_only);
+    assert_eq!(dispatched.max_tokens, 1);
 }
 
 #[tokio::test]
