@@ -5567,7 +5567,9 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
 /// 64-row tiles (the last one partial): its last row must also equal that
 /// row run alone. A narrow tile that read the wrong scale factors, ran past
 /// its first tile, a second 32-wide tile that read the first one's scales,
-/// or a prefill tile that wrote the wrong rows, breaks this.
+/// or a prefill tile that wrote the wrong rows, breaks this. From 128 rows the
+/// activations are quantized by a second kernel (one thread per 16-value
+/// group), so the 300-row call also holds it to the bytes of the narrow one.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {

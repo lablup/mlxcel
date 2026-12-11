@@ -2079,7 +2079,79 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
   }
 }
 
+// Many rows (prefill): one thread per 16-value group, two 16-byte loads per
+// operand, and the row from blockIdx.y, so no lane shuffles and no 64-bit
+// division. Each value, the group amax and every 4-value conversion are
+// computed as above, so the bytes are the same.
+constexpr int quant_rows_threads = 128;
+
+template <typename T, bool kGeluMul>
+__global__ __launch_bounds__(quant_rows_threads) void mlxcel_nvfp4_quant_static_rows(
+    const T* __restrict__ a,
+    int64_t lda,
+    int64_t up_offset,
+    int k_groups,
+    const float* __restrict__ input_scale,
+    uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ scales_tiled,
+    int tiled_cols,
+    bool pad32) {
+  const int col = int(blockIdx.x) * quant_rows_threads + int(threadIdx.x);
+  if (col >= k_groups) {
+    return;
+  }
+  const int64_t row = blockIdx.y;
+  const T* src = a + row * lda + int64_t(col) * 16;
+  alignas(16) T v[16];
+  reinterpret_cast<uint4*>(v)[0] = reinterpret_cast<const uint4*>(src)[0];
+  reinterpret_cast<uint4*>(v)[1] = reinterpret_cast<const uint4*>(src)[1];
+  if constexpr (kGeluMul) {
+    alignas(16) T u[16];
+    reinterpret_cast<uint4*>(u)[0] = reinterpret_cast<const uint4*>(src + up_offset)[0];
+    reinterpret_cast<uint4*>(u)[1] = reinterpret_cast<const uint4*>(src + up_offset)[1];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const float g = static_cast<float>(v[j]);
+      const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+      v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
+    }
+  }
+  float bmax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
+  }
+  const float scale_enc = 1.0f / *input_scale;
+  const float scale_dec_b = fminf(bmax / F4E2M1_MAX * scale_enc, F8E4M3_MAX);
+  auto sc = cutlass::float_e4m3_t(scale_dec_b);
+  const float scf = float(sc);
+  const float scale_enc_b = scf > 0.0f ? scale_enc / scf : 0.0f;
+  using Tx4 = Vector4_t<T>;
+  alignas(8) uint16_t q[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    q[j] = scale_cvt_Tx4_to_fp4x4<T, false>(
+        *reinterpret_cast<const Tx4*>(v + 4 * j), scale_enc_b, 0u);
+  }
+  const int64_t gi = row * k_groups + col;
+  *reinterpret_cast<uint2*>(xq + gi * 8) = *reinterpret_cast<const uint2*>(q);
+  const int64_t srow = pad32 ? (row / 32) * 128 + row % 32 : row;
+  const int64_t word = ((srow / 128) * (tiled_cols / 4) + col / 4) * 128 +
+      (srow % 32) * 4 + ((srow / 32) % 4);
+  scales_tiled[word * 4 + (col % 4)] = sc.storage;
+}
+
 } // namespace cu
+
+// MLXCEL_QUANT_ROWS_MIN: the row count from which the activation
+// quantization takes the one-thread-per-group kernel (default 128, 0 off).
+static int64_t quant_rows_min() {
+  static const int64_t v = [] {
+    const char* e = std::getenv("MLXCEL_QUANT_ROWS_MIN");
+    return e ? int64_t(std::strtoll(e, nullptr, 10)) : int64_t(128);
+  }();
+  return v;
+}
 
 void mlxcel_nvfp4_quant_static(
     const array& a,
@@ -2101,6 +2173,43 @@ void mlxcel_nvfp4_quant_static(
   int k_groups = static_cast<int>(width / 16);
   int64_t groups = (a.size() / lda) * k_groups;
   int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
+  const int64_t n_rows = a.size() / lda;
+  const int64_t rows_min = quant_rows_min();
+  // Each row starts 32-byte aligned and so does `up_offset`, so the 16-byte
+  // loads stay aligned.
+  const bool by_rows = rows_min > 0 && n_rows >= rows_min && n_rows <= 65535 &&
+      (lda * int64_t(a.itemsize())) % 32 == 0 && (up_offset * int64_t(a.itemsize())) % 32 == 0 &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(a)) % 32) == 0;
+  if (by_rows) {
+    dispatch_float_types(a.dtype(), "mlxcel_nvfp4_quant_static_rows", [&](auto type_tag) {
+      using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+      if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+        auto launch = [&](auto kernel) {
+          encoder.add_kernel_node(
+              kernel,
+              dim3{
+                  uint32_t((k_groups + cu::quant_rows_threads - 1) / cu::quant_rows_threads),
+                  uint32_t(n_rows)},
+              dim3{cu::quant_rows_threads},
+              gpu_ptr<T>(a),
+              lda,
+              up_offset,
+              k_groups,
+              gpu_ptr<float>(input_scale),
+              gpu_ptr<uint8_t>(xq),
+              gpu_ptr<uint8_t>(scales_tiled),
+              tiled_cols,
+              pad32);
+        };
+        if (gelu_mul) {
+          launch(cu::mlxcel_nvfp4_quant_static_rows<T, true>);
+        } else {
+          launch(cu::mlxcel_nvfp4_quant_static_rows<T, false>);
+        }
+      }
+    });
+    return;
+  }
   const uint32_t blocks = static_cast<uint32_t>(
       (groups * cu::quant_static_lanes + cu::quant_static_threads - 1) /
       cu::quant_static_threads);

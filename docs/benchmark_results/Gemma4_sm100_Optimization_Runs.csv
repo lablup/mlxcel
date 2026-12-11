@@ -736,3 +736,6 @@ s96-02,2026-12-11,96-ring-w3,serving,three-warp narrow ring at d256 by wave rule
 s97-01,2026-12-11,97-kv-norm-scatter,profile,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=64,decode step,11.22,ms,"11.37 before; 754 vs 874 kernels a step; sliding K/V 4.2 vs 3.9+3.9 us"
 s97-02,2026-12-11,97-kv-norm-scatter,serving,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=64,output tok/s,2915.2,tok/s,"2910.1/2920.3 vs 2884.0/2898.5"
 s97-03,2026-12-11,97-kv-norm-scatter,serving,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=32,output tok/s,2159.3,tok/s,"2128.8 before; TPOT 10.00 vs 10.30 ms"
+s98-01,2026-12-11,98-quant-rows,profile,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=64 16k-row prefill,GeGLU+quant launch,525,us,"967 before; quant alone 158 to 50 us"
+s98-02,2026-12-11,98-quant-rows,serving,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=64,output tok/s,2917.3,tok/s,"2937.7/2896.9 vs 2892.3/2907.8; TTFT 924/930 vs 959/947 ms"
+s98-03,2026-12-11,98-quant-rows,serving,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=16,output tok/s,1475.7,tok/s,"rounds 2-3 1474.4/1477.0 vs 1462.1/1463.0; round 1 1430.2 vs 1465.1"

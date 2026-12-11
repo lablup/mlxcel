@@ -1916,6 +1916,30 @@ The pool write now takes both sides at once (`inplace_scatter_rows_pair`). When 
 
 The slab bytes do not change. `kv_pool_write_with_the_head_norm_folded_in_matches_the_separate_launches` writes the same rows through the fused kernel and through the evaluated launch plus scatter (bf16 and f16, the sliding and the global geometry, 1 to 8 rows at scattered slab positions) and requires every byte to match, untouched rows included; dropping the key norm weight in the fused kernel only fails it (29308 of 114688 bytes differ). The head norm tests and the paged attention tests (309) pass. `MLXCEL_KV_NORM_SCATTER=0` keeps the separate launches.
 
+## Step 98: prefill activation quantization, one thread per group
+
+Splitting the c=64 measured window (128 requests, 512x128) against SGLang's: mlxcel's window is 5.76 s against 4.80. The decode step accounts for little of it (11.22 against 10.98 ms). Prefill runs at 27.4k tokens/s against 35.2k, and the GPU sits idle for 472 ms against 73, mostly at cohort changes (Step 99). By kernel, the prefill differences are the activation FP4 quantization (268 ms against about 130 for SGLang's `act_and_mul` plus its quantization), attention (181 against 94 ms; cuDNN bf16 against SGLang's FP8 fmha) and the head norms and copies (413 against 268 ms); the bf16 and W4A4 GEMMs are not behind.
+
+The activation quantization kernel splits each 16-value group over four lanes that load 8 bytes each and combine the amax with two shuffles, and every thread divides 64-bit indices twice. That suits a decode row's few hundred groups. At 16k prefill rows it reached about 1.6 TB/s with the GeGLU in front (967 us for the down projection's input) and 1.4 TB/s without (158 us).
+
+From 128 rows (`MLXCEL_QUANT_ROWS_MIN`, `0` off) the quantization runs a second kernel: one thread per group, two 16-byte loads per operand, the row from `blockIdx.y`. Each value, the group amax and every four-value conversion are computed as before, so the bytes do not change. Decode rows stay on the first kernel.
+
+| 16k-row prefill launch | Step 98 | Step 97 |
+|---|---|---|
+| GeGLU plus quantization (down projection input) | 525 us | 967 us |
+| quantization (gate and up input) | 50 us | 158 us |
+
+| 512x128 | Step 98 | Step 97 |
+|---|---|---|
+| c=64, two rounds | 2937.7, 2896.9 tok/s (TTFT 924, 930 ms) | 2892.3, 2907.8 (959, 947) |
+| c=32 | 2183.3 (TTFT 584) | 2163.6 (603) |
+| c=16, three rounds | 1430.2, 1474.4, 1477.0 (TTFT 336, 297, 294) | 1465.1, 1462.1, 1463.0 (307, 310, 307) |
+| c=8 | 894.7 (TTFT 157) | 891.6 (161) |
+
+TTFT falls by 4 to 35 ms in every round but the first at c=16; throughput moves by less than the rounds differ. The quantization launches overlap other streams' GEMMs in part, so their 440 us saving per prefill launch does not all reach the wall clock.
+
+`nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` already compared a 300-row call against a 21-row one byte for byte; at the new threshold those take the two kernels, and it passes, also with every row count on the new kernel (`MLXCEL_QUANT_ROWS_MIN=1`). Writing each scale byte one column over in the new kernel fails it (300-row call against 21-row call).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2024,4 +2048,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
 | Key/value head norm and RoPE folded into the FP8 pool write | done, Step 97: 120 fewer launches a step, step 11.37 to 11.22 ms, c=32 TPOT 10.30 to 10.00 ms, same slab bytes |
+| Prefill activation FP4 quantization | done, Step 98: one thread per group from 128 rows, 16k-row launch 967 to 525 us (GeGLU) and 158 to 50 us, same bytes |
+| c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, one- or two-row prefills ahead of the cohort) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |
