@@ -5045,13 +5045,58 @@ fn batch_folded_causal_attention(
         return None;
     }
     let fold = |a: &MlxArray, s: &[i32]| reshape(a, &[1, s[0] * s[1], s[2], s[3]]);
-    let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
-        &fold(q, &qs),
-        &fold(k, &ks),
-        &fold(v, &vs),
-        scale,
-    );
-    Some(reshape(&out, &[qs[0], qs[1], qs[2], vs[3]]))
+    let folded = |q: &MlxArray, k: &MlxArray, v: &MlxArray, rows: i32| {
+        let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
+            &fold(q, &[rows, qs[1], qs[2], qs[3]]),
+            &fold(k, &[rows, ks[1], ks[2], ks[3]]),
+            &fold(v, &[rows, vs[1], vs[2], vs[3]]),
+            scale,
+        );
+        reshape(&out, &[rows, qs[1], qs[2], vs[3]])
+    };
+    let rows = qs[0];
+    if (rows as u32).is_power_of_two() || fold_pow2_disabled() {
+        return Some(folded(q, k, v, rows));
+    }
+    // cuDNN plans one SDPA graph per shape, and the folded head count carries
+    // the row count, so every new cohort size cost a plan build on the host
+    // (about 22 ms each, one per head dim) in the middle of a prefill. Runs of
+    // power-of-two rows (31 = 16 + 8 + 4 + 2 + 1) limit the shapes to seven
+    // row counts per length. The pieces are joined in `[B, L, H, D]` order and
+    // handed back as a transposed view, so the copy the join makes is the
+    // one the caller's transpose to `[B, L, H * D]` would have made (Gemma 4
+    // sm_100 report, Step 101).
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut bit = 1 << (31 - (rows as u32).leading_zeros());
+    while start < rows {
+        if rows - start >= bit {
+            let take = |a: &MlxArray| {
+                ffi::slice(
+                    a,
+                    &[start, 0, 0, 0],
+                    &[start + bit, i32::MAX, i32::MAX, i32::MAX],
+                )
+            };
+            let out = folded(&take(q), &take(k), &take(v), bit);
+            pieces.push(ffi::transpose_axes(&out, &[0, 2, 1, 3]));
+            start += bit;
+        }
+        bit >>= 1;
+    }
+    let refs: Vec<&MlxArray> = pieces.iter().map(|p| p.as_ref().unwrap()).collect();
+    Some(ffi::transpose_axes(
+        &concatenate_many(&refs, 0),
+        &[0, 2, 1, 3],
+    ))
+}
+
+/// `MLXCEL_SDPA_FOLD_POW2=0` runs a folded prefill of any row count as one
+/// call (one cuDNN plan per row count), for A/B runs of
+/// [`batch_folded_causal_attention`]'s power-of-two pieces.
+fn fold_pow2_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_FOLD_POW2").as_deref() == Ok("0"))
 }
 
 /// `MLXCEL_SDPA_BATCH_FOLD=0` keeps a multi-row causal prefill as one cuDNN

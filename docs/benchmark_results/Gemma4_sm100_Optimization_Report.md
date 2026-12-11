@@ -1971,6 +1971,21 @@ The patch opened the same window before a prefill whenever the batch had emptied
 
 The means differ by less than the rounds do, so the patch is parked (`src/lib/mlxcelverse/parked/scheduler-cohort-admission-window.patch`).
 
+## Step 101: folded prefill attention in power-of-two pieces
+
+The Step 99 profile of the c=64 window still had the GPU idle for 43.6, 43.9 and 11.1 ms in the middle of prefills, each gap holding a `cuLibraryLoadData`. None was a JIT custom kernel (a temporary timer around `get_jit_module` showed every module built before the first measured request); `MLXCEL_SDPA_PLAN_DEBUG=1` showed 10 cuDNN SDPA plan builds after startup. Step 71 folds a multi-row causal prefill into one row whose head count is rows times heads (`q = 1 x 992 x 640 x 256` for 31 rows), so every new cohort size needs its own plan, one per head dim, at about 22 ms each on the host. Row counts 1, 2, 3, 30 and 31 all appeared for the first time inside the measured window.
+
+`batch_folded_causal_attention` now runs a row count that is not a power of two as power-of-two pieces (31 rows as 16 + 8 + 4 + 2 + 1), so the plans cover at most seven row counts per padded length. Each piece is folded as before, and the pieces are joined in `[B, L, H, D]` order and returned as a transposed view, so the join's copy is the one the caller's transpose to `[B, L, H * D]` would have made. `MLXCEL_SDPA_FOLD_POW2=0` keeps one call per row count. With it, the 10 plan builds after startup were the five piece sizes of the first 31-row cohort at both head dims, and later cohorts built none.
+
+| 512x128 | Step 101 | Step 99 |
+|---|---|---|
+| c=64, two rounds | 2991.1, 3000.0 tok/s (TTFT 890, 871 ms) | 2980.1, 2925.8 (887, 920) |
+| c=32, two rounds | 2205.8, 2209.7 | 2215.0, 2208.8 |
+| c=16 | 1470.2 (TTFT 298) | 1425.9 (317) |
+| c=8 | 892.4 | 895.1 |
+
+The pieces leave each row's attention unchanged: `a_batched_causal_prefill_matches_each_row_alone` now also runs 7 rows (4 + 2 + 1) and 5 rows (4 + 1) and still requires every row to match that row run alone bit for bit; joining the pieces in reverse order fails it. c=32 shows no cost from the extra launches.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2081,5 +2096,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Key/value head norm and RoPE folded into the FP8 pool write | done, Step 97: 120 fewer launches a step, step 11.37 to 11.22 ms, c=32 TPOT 10.30 to 10.00 ms, same slab bytes |
 | Prefill activation FP4 quantization | done, Step 98: one thread per group from 128 rows, 16k-row launch 967 to 525 us (GeGLU) and 158 to 50 us, same bytes |
 | Cohort finalize: block-id hashing, results before donation | done, Step 99: 64-row finalize 20-30 to 9-11 ms, results no longer wait on donations, c=64 2915 to 2981 tok/s |
+| cuDNN plan builds for new prefill cohort sizes | done, Step 101: folded prefill attention in power-of-two row pieces, no plan builds after the first cohort, c=64 2953 to 2996 tok/s |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |

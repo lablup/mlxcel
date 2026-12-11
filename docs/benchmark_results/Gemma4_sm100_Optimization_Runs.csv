@@ -743,3 +743,5 @@ s99-01,2026-12-11,99-finalize,trace,block-id hasher + results before prompt-cach
 s99-02,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=64,output tok/s,2981.5,tok/s,"2972.5/2990.5 vs 2920.6/2910.7; TPOT 14.27/14.37 vs 14.66/14.73"
 s99-03,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=32,output tok/s,2231.6,tok/s,"2185.2 before; TTFT 564 vs 599 ms"
 s100-01,2026-12-11,100-admission-window,serving,cohort admission window 16 gaps + before-prefill window (parked),test-fast,on,512x128 c=64,output tok/s,2982.5,tok/s,"3024.1/2940.9 vs 2956.8/2981.0; within noise, parked"
+s101-01,2026-12-11,101-fold-pow2,trace,folded prefill SDPA in power-of-two row pieces,test-fast,on,512x128 c=64,cuDNN plan builds after first cohort,0,count,"10 builds in the measured window before (row counts 1/2/3/30/31 x 2 head dims)"
+s101-02,2026-12-11,101-fold-pow2,serving,folded prefill SDPA in power-of-two row pieces,test-fast,on,512x128 c=64,output tok/s,2995.6,tok/s,"2991.1/3000.0 vs 2980.1/2925.8"

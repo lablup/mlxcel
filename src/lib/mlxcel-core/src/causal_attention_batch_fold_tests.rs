@@ -14,7 +14,8 @@
 
 //! `batch_folded_causal_attention`: a multi-row causal prefill on CUDA runs
 //! as one row with the rows' heads side by side, and must give each row
-//! exactly what it gets alone (the GQA pairing survives the fold).
+//! exactly what it gets alone (the GQA pairing survives the fold), also when
+//! a row count that is not a power of two runs as power-of-two pieces.
 
 use crate::{causal_attention, concatenate_many, dtype, ffi};
 
@@ -47,6 +48,9 @@ fn a_batched_causal_prefill_matches_each_row_alone() {
         (3, 8, 2, 200, 0, 256),
         (4, 8, 1, 96, 32, 512),
         (2, 4, 4, 130, 0, 128),
+        // Not powers of two: run as pieces of 4 + 2 + 1 and 4 + 1 rows.
+        (7, 8, 2, 77, 0, 256),
+        (5, 4, 1, 64, 16, 512),
     ] {
         let n = |h: i32, len: i32| {
             let a =
