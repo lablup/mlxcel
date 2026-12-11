@@ -10,7 +10,7 @@
 //
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/scaled_dot_product_attention.cpp
 //
-// Three mlxcel changes sit on top of upstream 5a48f9cc:
+// Four mlxcel changes sit on top of upstream 5a48f9cc:
 //
 // 1. #1820, the general fix: a small multi-row call carrying an array mask over
 //    a fixed-size KV cache is canonicalized the way upstream already
@@ -36,7 +36,9 @@
 // takes the vector kernel, and from 256 positions, k and v being slices of a
 // cache buffer whose extent is a multiple of 256, upstream's own
 // canonicalization sends it to cuDNN (use_cudnn_for_decoding) unless 3 is on.
-// Prefill keeps cuDNN unchanged (k_len == q_len, or more rows than the bound).
+//
+// 4. #3824: allow the measured GB10 bf16 multi-row prefill shapes at head
+//    widths 256 and 512. Unfused wide prefill uses f32 scores in fast.cpp.
 
 #include "mlx/backend/cuda/cudnn_utils.h"
 #include "mlx/backend/cuda/device.h"
@@ -834,6 +836,7 @@ bool supports_sdpa_cudnn(
     bool has_arr_mask,
     bool do_causal,
     int window_size,
+    bool prefill_inference,
     Stream s) {
   bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
 
@@ -885,9 +888,20 @@ bool supports_sdpa_cudnn(
     }
   }
 
-  // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  // Only extend the 128 limit for measured GB10 prefill configurations.
+  // Keep all earlier guards, including the native window version floor.
+  if (q.shape(-1) > 128 || v.shape(-1) > 128) {
+    static const bool allow_wide =
+        config::get("MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM", 1) != 0;
+    const auto& device = cu::device(s.device);
+    return enabled && allow_wide && prefill_inference &&
+        device.compute_capability_major() == 12 &&
+        device.compute_capability_minor() == 1 && cudnnGetVersion() >= 91300 &&
+        q.dtype() == bfloat16 && q.shape(2) >= 4 && q.shape(2) == k.shape(2) &&
+        (do_causal || has_arr_mask) && (q.shape(-1) == 256 || q.shape(-1) == 512) &&
+        q.shape(-1) == v.shape(-1);
+  }
+  if (q.shape(-1) % 8 != 0 || v.shape(-1) % 8 != 0) {
     return false;
   }
 
@@ -1287,6 +1301,7 @@ std::tuple<bool, std::string> has_fused_kernel(
     bool do_causal,
     int window_size,
     bool output_logsumexp,
+    bool prefill_inference,
     Stream s) {
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU stream."};
@@ -1296,7 +1311,8 @@ std::tuple<bool, std::string> has_fused_kernel(
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
       (window_size <= 0 || q.shape(2) == 1);
-  if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, window_size, s) &&
+  if (!supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal, window_size, prefill_inference, s) &&
       !vector_ok) {
     std::ostringstream msg;
     msg << "neither the cuDNN attention nor the vector attention kernel "
@@ -1323,8 +1339,12 @@ bool ScaledDotProductAttention::use_fallback(
     bool output_logsumexp,
     bool force_fused,
     Stream s) {
+  // Training can request no statistics when the fast VJP is unavailable.
+  // Exclude it at graph construction; wide cuDNN also excludes the <4-row
+  // vector shapes, so eval cannot reroute a training vector op to cuDNN.
+  const bool prefill_inference = !is_training && !has_sinks && !output_logsumexp;
   auto [has_fused, reason] = has_fused_kernel(
-      q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s);
+      q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, prefill_inference, s);
   if (force_fused) {
     if (!has_fused) {
       std::ostringstream msg;
@@ -1378,7 +1398,8 @@ void ScaledDotProductAttention::eval_gpu(
   }
   int window_size = clip_window(q, k, window_size_);
 
-  if (supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal_, window_size, s)) {
+  if (supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal_, window_size, !has_sinks_ && !output_logsumexp_, s)) {
     if (sinks) {
       sinks = prepare_sdpa_sinks(*sinks, s);
     }
