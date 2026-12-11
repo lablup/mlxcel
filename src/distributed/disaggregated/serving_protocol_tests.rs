@@ -118,6 +118,7 @@ fn result_frame_round_trips_both_phases() {
         request_id: 3,
         phase: ResultPhase::FirstToken,
         tokens: vec![" Hello".to_string()],
+        token_ids: Vec::new(),
         start_sequence: 0,
         done: false,
         error: None,
@@ -128,6 +129,7 @@ fn result_frame_round_trips_both_phases() {
         request_id: 3,
         phase: ResultPhase::Continuation,
         tokens: vec![" world".to_string(), "!".to_string()],
+        token_ids: Vec::new(),
         start_sequence: 1,
         done: true,
         error: None,
@@ -149,6 +151,27 @@ fn result_frame_round_trips_both_phases() {
     }
 }
 
+#[test]
+fn result_frame_token_ids_are_backward_compatible() {
+    let mut payload = serde_json::json!({
+        "request_id": 8,
+        "phase": "continuation",
+        "tokens": ["</think>", "x"],
+        "start_sequence": 1,
+        "done": true,
+        "error": null
+    });
+    let legacy = ResultFrame::decode(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert!(legacy.token_ids.is_empty());
+
+    payload["token_ids"] = serde_json::json!([248069, -1]);
+    let with_ids = ResultFrame::decode(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let (_, encoded) = control_parts(with_ids.encode().unwrap()).unwrap();
+    let decoded = ResultFrame::decode(&encoded).unwrap();
+    assert_eq!(decoded.tokens, ["</think>", "x"]);
+    assert_eq!(decoded.token_ids, [248069, -1]);
+}
+
 /// Issue #387: the worker's authoritative generated-token count round-trips
 /// through the result frame so the router can report exact usage for byte-
 /// fallback tokenizers instead of counting emitted text pieces.
@@ -158,6 +181,7 @@ fn result_frame_carries_authoritative_generated_token_count() {
         request_id: 21,
         phase: ResultPhase::Continuation,
         tokens: Vec::new(),
+        token_ids: Vec::new(),
         start_sequence: 0,
         done: true,
         error: None,

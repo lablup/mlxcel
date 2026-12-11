@@ -220,3 +220,93 @@ fn passthrough_consumes_one_position_as_content() {
     assert_eq!(out.consumed_positions, 1);
     assert_eq!(out.suppressed_positions, 0);
 }
+
+#[test]
+fn in_process_chat_keeps_spelled_markers_as_text() {
+    use crate::server::batch::BatchObservability;
+    use crate::server::qwen4_route_tests::{
+        ANSWER, REASONING, post, scripted_qwen4_state, sse_json,
+    };
+
+    let call = r#"<tool_call>{"name":"echo","arguments":{"text":"<think>"}}</tool_call>"#;
+    let request = json!({
+        "model": "route-test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 256,
+        "stream": true,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]
+                }
+            }
+        }]
+    });
+    let state = scripted_qwen4_state(call);
+    let server = InProcessServer {
+        model_path: state.model_path.clone(),
+        state,
+        observability: Arc::new(BatchObservability::new()),
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    };
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    let turn = server
+        .chat(
+            chat_request_from_json(request.clone()).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            |delta| match delta {
+                ChatDelta::Reasoning(piece) => reasoning.push_str(piece),
+                ChatDelta::Content(piece) => content.push_str(piece),
+            },
+        )
+        .expect("in-process chat completes");
+    assert_eq!(reasoning, REASONING);
+    assert_eq!(content, ANSWER);
+    assert_eq!(turn.reasoning.as_deref(), Some(REASONING));
+    assert_eq!(turn.content, ANSWER);
+    assert_eq!(turn.finish_reason, "tool_calls");
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "echo");
+    let arguments: serde_json::Value = serde_json::from_str(&turn.tool_calls[0].arguments).unwrap();
+    assert_eq!(arguments, json!({"text": "<think>"}));
+
+    let http = server.runtime.block_on(post(
+        scripted_qwen4_state(call),
+        "/v1/chat/completions",
+        &request,
+    ));
+    let (mut http_reasoning, mut http_content) = (String::new(), String::new());
+    let (mut http_name, mut http_arguments) = (String::new(), String::new());
+    let mut http_finish = None;
+    for event in sse_json(&http) {
+        let choice = &event["choices"][0];
+        let delta = &choice["delta"];
+        http_reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        http_content.push_str(delta["content"].as_str().unwrap_or_default());
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for call in calls {
+                assert_eq!(call["index"], 0);
+                let function = &call["function"];
+                http_name.push_str(function["name"].as_str().unwrap_or_default());
+                http_arguments.push_str(function["arguments"].as_str().unwrap_or_default());
+            }
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            http_finish = Some(reason.to_owned());
+        }
+    }
+    assert_eq!((http_reasoning, http_content), (reasoning, content));
+    assert_eq!(http_finish.as_deref(), Some(turn.finish_reason.as_str()));
+    assert_eq!(http_name, turn.tool_calls[0].name);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&http_arguments).unwrap(),
+        arguments
+    );
+}
