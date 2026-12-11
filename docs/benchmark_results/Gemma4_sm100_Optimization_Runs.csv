@@ -739,3 +739,6 @@ s97-03,2026-12-11,97-kv-norm-scatter,serving,KV head norm+RoPE folded into FP8 p
 s98-01,2026-12-11,98-quant-rows,profile,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=64 16k-row prefill,GeGLU+quant launch,525,us,"967 before; quant alone 158 to 50 us"
 s98-02,2026-12-11,98-quant-rows,serving,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=64,output tok/s,2917.3,tok/s,"2937.7/2896.9 vs 2892.3/2907.8; TTFT 924/930 vs 959/947 ms"
 s98-03,2026-12-11,98-quant-rows,serving,prefill NVFP4 activation quant one thread per group,test-fast,on,512x128 c=16,output tok/s,1475.7,tok/s,"rounds 2-3 1474.4/1477.0 vs 1462.1/1463.0; round 1 1430.2 vs 1465.1"
+s99-01,2026-12-11,99-finalize,trace,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=64,64-row finalize,9.5,ms,"20-30 ms before; donation 0.287 to 0.128 ms a row"
+s99-02,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=64,output tok/s,2981.5,tok/s,"2972.5/2990.5 vs 2920.6/2910.7; TPOT 14.27/14.37 vs 14.66/14.73"
+s99-03,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=32,output tok/s,2231.6,tok/s,"2185.2 before; TTFT 564 vs 599 ms"

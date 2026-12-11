@@ -1356,10 +1356,14 @@ impl BatchScheduler {
             .collect();
 
         let has_completed = !finished_ids.is_empty();
+        // Every finished row's result goes out before any row's KV is donated
+        // to the prompt cache: a donation costs about 0.13 ms a sequence on
+        // this thread (Gemma 4 31B), so interleaving them held the last of 64
+        // rows finishing on one step back by about 8 ms, which the client's
+        // next requests then waited for (Gemma 4 sm_100 report, Step 99).
+        let mut sent = Vec::with_capacity(finished_ids.len());
         for id in finished_ids {
             if let Some(mut seq) = self.active_batch.remove(id) {
-                let tokens_generated = seq.generated_tokens.len();
-
                 // Forward the incremental detokenizer's held tail as one final
                 // token event before Done, so streaming clients are not missing
                 // text the non-streaming result.text still carries (issue #633).
@@ -1385,7 +1389,12 @@ impl BatchScheduler {
                     seq.close_text_stream(tail);
                     self.send_finished_result(&mut seq, cached, speculative);
                 }
-
+                sent.push((id, seq));
+            }
+        }
+        for (id, seq) in sent {
+            {
+                let tokens_generated = seq.generated_tokens.len();
                 // donate the full KV cache back to
                 // the prompt-cache store on *healthy* finishes (Stop /
                 // StopSequence / Length / Cancelled) so the next turn of the

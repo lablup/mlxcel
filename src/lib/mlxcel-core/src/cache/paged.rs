@@ -25,6 +25,33 @@ use super::KVCacheMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PagedBlockId(u64);
 
+/// Hasher for maps keyed by [`PagedBlockId`]: one multiply by the 64-bit
+/// golden ratio, whose high bits (the ones `HashMap` buckets and tags by) mix
+/// every bit of the sequential ids. Releasing a finished Gemma 4 31B sequence
+/// touches about 2500 blocks, and with SipHash that cost 0.2 ms a sequence on
+/// the scheduler thread, 13 ms when 64 rows finished on one step (Gemma 4
+/// sm_100 report, Step 99).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BlockIdHasher(u64);
+
+impl std::hash::Hasher for BlockIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A `HashMap` keyed by block id, hashed with [`BlockIdHasher`].
+pub(crate) type BlockIdMap<V> =
+    HashMap<PagedBlockId, V, std::hash::BuildHasherDefault<BlockIdHasher>>;
+
 impl PagedBlockId {
     pub fn from_raw(id: u64) -> Self {
         Self(id)
@@ -471,6 +498,15 @@ impl PagedTurboPageSidecars {
 
     /// Drop all sidecar tensors for a specific block id.
     pub fn forget(&mut self, block_id: PagedBlockId) {
+        // Outside the Turbo4 modes every map is empty; skip the five hashes.
+        if self.v_packed.is_empty()
+            && self.v_norms.is_empty()
+            && self.k_packed.is_empty()
+            && self.k_norms.is_empty()
+            && self.cold_keys.is_empty()
+        {
+            return;
+        }
         self.v_packed.remove(&block_id);
         self.v_norms.remove(&block_id);
         self.k_packed.remove(&block_id);
@@ -518,7 +554,7 @@ struct PagedPoolMeta {
 pub struct PagedBlockPool {
     layout: PagedKvLayout,
     next_block_id: u64,
-    blocks: HashMap<PagedBlockId, PagedBlockRecord>,
+    blocks: BlockIdMap<PagedBlockRecord>,
     free_lists: Vec<Vec<PagedBlockId>>,
     /// Per-page Turbo4 sidecar tensors, keyed by `PagedBlockId`. Empty for
     /// `Fp16`/`Int8` cache modes; populated by Turbo4 sequences via
@@ -540,7 +576,7 @@ pub struct PagedBlockPool {
     /// Per-layer `block_id -> physical row` map keeping the pool tensors
     /// compact. Global `PagedBlockId`s remain unique across layers; rows are
     /// layer-local and assigned lazily on first write to a block.
-    block_rows: Vec<HashMap<PagedBlockId, usize>>,
+    block_rows: Vec<BlockIdMap<usize>>,
     /// Per-layer free row list. A row is pushed here when its block hits
     /// refcount 0 and is reused by the next first-write to a fresh block.
     free_rows: Vec<Vec<usize>>,
@@ -772,12 +808,12 @@ impl PagedBlockPool {
             free_lists: vec![Vec::new(); num_layers],
             layout,
             next_block_id: 0,
-            blocks: HashMap::new(),
+            blocks: BlockIdMap::default(),
             turbo_sidecars: PagedTurboPageSidecars::default(),
             pool_k: (0..num_layers).map(|_| Vec::new()).collect(),
             pool_v: (0..num_layers).map(|_| Vec::new()).collect(),
             pool_meta: vec![None; num_layers],
-            block_rows: vec![HashMap::new(); num_layers],
+            block_rows: vec![BlockIdMap::default(); num_layers],
             free_rows: vec![Vec::new(); num_layers],
             prefill_pairs_cache: Vec::new(),
             next_row: vec![0; num_layers],

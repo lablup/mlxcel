@@ -1940,6 +1940,23 @@ TTFT falls by 4 to 35 ms in every round but the first at c=16; throughput moves 
 
 `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` already compared a 300-row call against a 21-row one byte for byte; at the new threshold those take the two kernels, and it passes, also with every row count on the new kernel (`MLXCEL_QUANT_ROWS_MIN=1`). Writing each scale byte one column over in the new kernel fails it (300-row call against 21-row call).
 
+## Step 99: finishing a cohort without holding up its results
+
+When 64 rows finished on one decode step, the scheduler spent 17 to 30 ms in `finalize_completed` with the GPU idle (temporary timers around the loop's phases, c=64). Per row, sending the result took 0.012 ms and releasing the slot nothing; donating the KV to the prompt cache took 0.29 ms: detaching the paged blocks 0.09, the store insert 0.02, and returning the blocks of the entries the insert evicted 0.20. A Gemma 4 31B sequence holds about 1260 blocks across its 60 layers and each is pinned and released, and every release hashed the block id seven times with SipHash: the pool's block map, the row map, and five Turbo4 sidecar maps that are empty outside the Turbo4 modes.
+
+The pool's block-id maps now hash with one multiply by the 64-bit golden ratio (`BlockIdMap` in `cache/paged.rs`), and the sidecar cleanup returns at once when every sidecar map is empty. A donation fell to 0.13 ms a row (detach 0.033, insert 0.025, release 0.070) and the 64-row finalize to 8.6 to 11 ms.
+
+The remaining 8 ms still sat between the first and the last row's result, because each row was sent and then donated before the next was sent. `finalize_completed` now sends every finished row's result first and donates afterwards, so the donations run while the client turns its responses into the next requests. The donation itself and its order between rows are unchanged.
+
+| 512x128 | Step 99 | Step 98 |
+|---|---|---|
+| c=64, two rounds | 2972.5, 2990.5 tok/s (TPOT 14.27, 14.37 ms) | 2920.6, 2910.7 (14.66, 14.73) |
+| c=32 | 2231.6 (TPOT 9.92, TTFT 564) | 2185.2 (9.93, 599) |
+| c=16, two rounds | 1477.7, 1478.2 | 1430.6, 1473.7 |
+| c=8 | 894.5 | 899.5 |
+
+The block pool's tests (179), the scheduler's (370) and the prompt cache's (421) pass. Nothing on the GPU changes.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2049,5 +2066,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
 | Key/value head norm and RoPE folded into the FP8 pool write | done, Step 97: 120 fewer launches a step, step 11.37 to 11.22 ms, c=32 TPOT 10.30 to 10.00 ms, same slab bytes |
 | Prefill activation FP4 quantization | done, Step 98: one thread per group from 128 rows, 16k-row launch 967 to 525 us (GeGLU) and 158 to 50 us, same bytes |
-| c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, one- or two-row prefills ahead of the cohort) |
+| Cohort finalize: block-id hashing, results before donation | done, Step 99: 64-row finalize 20-30 to 9-11 ms, results no longer wait on donations, c=64 2915 to 2981 tok/s |
+| c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort still open) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |
