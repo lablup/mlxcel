@@ -742,3 +742,4 @@ s98-03,2026-12-11,98-quant-rows,serving,prefill NVFP4 activation quant one threa
 s99-01,2026-12-11,99-finalize,trace,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=64,64-row finalize,9.5,ms,"20-30 ms before; donation 0.287 to 0.128 ms a row"
 s99-02,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=64,output tok/s,2981.5,tok/s,"2972.5/2990.5 vs 2920.6/2910.7; TPOT 14.27/14.37 vs 14.66/14.73"
 s99-03,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-cache donation,test-fast,on,512x128 c=32,output tok/s,2231.6,tok/s,"2185.2 before; TTFT 564 vs 599 ms"
+s100-01,2026-12-11,100-admission-window,serving,cohort admission window 16 gaps + before-prefill window (parked),test-fast,on,512x128 c=64,output tok/s,2982.5,tok/s,"3024.1/2940.9 vs 2956.8/2981.0; within noise, parked"

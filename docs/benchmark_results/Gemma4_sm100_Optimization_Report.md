@@ -1957,6 +1957,20 @@ The remaining 8 ms still sat between the first and the last row's result, becaus
 
 The block pool's tests (179), the scheduler's (370) and the prompt cache's (421) pass. Nothing on the GPU changes.
 
+## Step 100: a longer admission window at cohort changes (negative result)
+
+With temporary timers around the scheduler loop (c=64), the next cohort's 64 requests reached the scheduler over 30 to 40 ms. Two to four of them were often prefilled alone first (49 to 174 ms): they came in while the scheduler finalized the rows that left, or behind a prompt-cache warm-up that woke it, and neither path opens the Step 80 admission window. Where the window did open, its four-gap cap (20 ms) admitted 24 to 41 of the 64.
+
+The patch opened the same window before a prefill whenever the batch had emptied and fewer requests were queued than rows had just left, and raised the cap to 16 gaps (it still closes on a 5 ms silence or once the expected count is in). Traced, the warm-up cohort was admitted whole (64 in 29 ms), but the measured run still opened with one request (the client sent it more than a gap ahead of the rest), and in mid-run windows a silence longer than 5 ms closed them after about 30 requests. A prefill takes about 31 rows (16k tokens) at a time anyway, so a whole cohort is still two prefills.
+
+| 512x128 | patch | Step 99 |
+|---|---|---|
+| c=64, two rounds | 3024.1, 2940.9 tok/s | 2956.8, 2981.0 |
+| c=32, two rounds | 2174.3, 2183.1 | 2180.5, 2172.9 |
+| c=8 | 891.7 | 894.8 |
+
+The means differ by less than the rounds do, so the patch is parked (`src/lib/mlxcelverse/parked/scheduler-cohort-admission-window.patch`).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2067,5 +2081,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Key/value head norm and RoPE folded into the FP8 pool write | done, Step 97: 120 fewer launches a step, step 11.37 to 11.22 ms, c=32 TPOT 10.30 to 10.00 ms, same slab bytes |
 | Prefill activation FP4 quantization | done, Step 98: one thread per group from 128 rows, 16k-row launch 967 to 525 us (GeGLU) and 158 to 50 us, same bytes |
 | Cohort finalize: block-id hashing, results before donation | done, Step 99: 64-row finalize 20-30 to 9-11 ms, results no longer wait on donations, c=64 2915 to 2981 tok/s |
-| c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort still open) |
+| c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |
