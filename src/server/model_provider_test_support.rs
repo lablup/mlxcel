@@ -421,6 +421,7 @@ impl ModelProvider {
                         }
                         let mut text = String::new();
                         let mut tokens_emitted = 0usize;
+                        let mut token_ids = Vec::new();
                         let mut aborted = false;
                         let mut finish_reason = "stop";
                         let mut stop_kind = crate::server::model_provider::StopKind::Eos;
@@ -433,14 +434,18 @@ impl ModelProvider {
                                 ScriptedStreamStep::Admit => {
                                     let _ = response_tx.send(GenerateEvent::Admitted);
                                 }
-                                ScriptedStreamStep::Token(token) => {
+                                ScriptedStreamStep::Token(token, token_id) => {
                                     if aborted {
                                         continue;
                                     }
                                     text.push_str(&token);
                                     tokens_emitted += 1;
-                                    let _ = response_tx
-                                        .send(GenerateEvent::Token(token, TokenMeta::default()));
+                                    token_ids.extend(token_id);
+                                    let meta = TokenMeta {
+                                        token_id,
+                                        ..TokenMeta::default()
+                                    };
+                                    let _ = response_tx.send(GenerateEvent::Token(token, meta));
                                 }
                                 ScriptedStreamStep::Snapshot(preview) => {
                                     let meta = TokenMeta {
@@ -450,6 +455,7 @@ impl ModelProvider {
                                     let _ = response_tx.send(GenerateEvent::Token(preview, meta));
                                 }
                                 ScriptedStreamStep::Commit(committed) => {
+                                    token_ids.clear();
                                     text = committed;
                                     tokens_emitted = 1;
                                     break;
@@ -489,10 +495,13 @@ impl ModelProvider {
                             stop_kind,
                             logprobs: None,
                             cached_tokens: 0,
-                            // A canned id run so a route test can assert the
-                            // `return_tokens` projection (#1477); the counts
-                            // stay zero, as every other route test expects.
-                            generated_token_ids: vec![9001, 9002],
+                            generated_token_ids: match token_ids.len() {
+                                // Preserve the legacy text-only return_tokens fixture (#1477).
+                                0 => vec![9001, 9002],
+                                len if len == tokens_emitted => token_ids,
+                                // A partial id sequence cannot describe the completed text.
+                                _ => Vec::new(),
+                            },
                             structured_output: None,
                             speculative,
                         }));
@@ -543,7 +552,7 @@ pub(crate) enum ScriptedAdmission {
 pub(crate) enum ScriptedStreamStep {
     Admit,
     /// Emit one token to the live stream.
-    Token(String),
+    Token(String, Option<i32>),
     /// Replace a preview without contributing any committed tokens.
     Snapshot(String),
     /// End a snapshot stream with committed text carried only by Done.
@@ -580,7 +589,14 @@ impl ScriptedStreamHandle {
     pub(crate) fn token(&self, token: &str) {
         let _ = self
             .step_tx
-            .send(ScriptedStreamStep::Token(token.to_string()));
+            .send(ScriptedStreamStep::Token(token.to_string(), None));
+    }
+
+    /// Emit the decoded piece and retain its id in the completed result.
+    pub(crate) fn token_with_id(&self, token: String, id: i32) {
+        self.step_tx
+            .send(ScriptedStreamStep::Token(token, Some(id)))
+            .expect("scripted worker accepts the token");
     }
 
     pub(crate) fn snapshot(&self, text: &str) {

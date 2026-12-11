@@ -729,6 +729,25 @@ enum DeltaGate {
     },
 }
 
+/// Geometry and options of one KDA layer, for a family that borrows
+/// [`KimiK3DeltaAttention`] without a [`KimiK3TextConfig`].
+///
+/// Used by: KimiK3 (through [`KimiK3DeltaAttention::from_weights`]),
+/// Glm5Next (`glm5_next.rs`)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KdaSpec {
+    pub(crate) hidden_size: usize,
+    pub(crate) num_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) kernel_size: usize,
+    pub(crate) gate_lower_bound: Option<f32>,
+    pub(crate) use_full_rank_gate: bool,
+    /// Epsilon of `o_norm`.
+    pub(crate) rms_norm_eps: f32,
+    pub(crate) group_size: i32,
+    pub(crate) bits: i32,
+}
+
 /// Kimi Delta Attention with the fused `qkv_proj` / `qkv_conv`, the
 /// lower-bounded gate and the (full-rank) sigmoid output gate.
 ///
@@ -908,12 +927,37 @@ impl KimiK3DeltaAttention {
         prefix: &str,
         act_dtype: i32,
     ) -> Result<Self, String> {
-        let gs = config.group_size();
-        let bits = config.bits();
-        let num_heads = config.delta_num_heads();
-        let head_dim = config.delta_head_dim();
-        let projection_dim = config.delta_projection_dim();
-        let kernel_size = config.linear_attn_config.short_conv_kernel_size;
+        let spec = KdaSpec {
+            hidden_size: config.hidden_size,
+            num_heads: config.delta_num_heads(),
+            head_dim: config.delta_head_dim(),
+            kernel_size: config.linear_attn_config.short_conv_kernel_size,
+            gate_lower_bound: config.linear_attn_config.gate_lower_bound,
+            use_full_rank_gate: config.linear_attn_config.use_full_rank_gate,
+            rms_norm_eps: config.rms_norm_eps,
+            group_size: config.group_size(),
+            bits: config.bits(),
+        };
+        Self::from_spec(weights, &spec, prefix, act_dtype)
+    }
+
+    /// Build a KDA layer from an explicit [`KdaSpec`], for a family that
+    /// borrows this layer without a [`KimiK3TextConfig`].
+    ///
+    /// Used by: KimiK3 (through [`Self::from_weights`]), Glm5Next
+    /// (`glm5_next.rs`)
+    pub(crate) fn from_spec(
+        weights: &WeightMap,
+        spec: &KdaSpec,
+        prefix: &str,
+        act_dtype: i32,
+    ) -> Result<Self, String> {
+        let gs = spec.group_size;
+        let bits = spec.bits;
+        let num_heads = spec.num_heads;
+        let head_dim = spec.head_dim;
+        let projection_dim = num_heads * head_dim;
+        let kernel_size = spec.kernel_size;
 
         let qkv_proj =
             UnifiedLinear::from_weights(weights, &format!("{prefix}.qkv_proj"), gs, bits)?;
@@ -949,7 +993,7 @@ impl KimiK3DeltaAttention {
         // and `reshape` throws inside MLX on a width that is not
         // `num_heads * head_dim`. An MLX exception crossing the cxx bridge is
         // an uncatchable abort, so the width is named here instead.
-        let gate_out_key = if config.linear_attn_config.use_full_rank_gate {
+        let gate_out_key = if spec.use_full_rank_gate {
             format!("{prefix}.g_proj.weight")
         } else {
             format!("{prefix}.g_b_proj.weight")
@@ -965,7 +1009,7 @@ impl KimiK3DeltaAttention {
             weights,
             &format!("{prefix}.o_proj.weight"),
             0,
-            config.hidden_size,
+            spec.hidden_size,
             "hidden_size",
         )?;
 
@@ -991,7 +1035,7 @@ impl KimiK3DeltaAttention {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.f_b_proj"), gs, bits)?;
         let b_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.b_proj"), gs, bits)?;
 
-        let gate = if config.linear_attn_config.use_full_rank_gate {
+        let gate = if spec.use_full_rank_gate {
             DeltaGate::FullRank(UnifiedLinear::from_weights(
                 weights,
                 &format!("{prefix}.g_proj"),
@@ -1052,14 +1096,14 @@ impl KimiK3DeltaAttention {
             gate,
             a_log,
             dt_bias,
-            o_norm: RMSNorm::new(o_norm_weight, config.rms_norm_eps),
+            o_norm: RMSNorm::new(o_norm_weight, spec.rms_norm_eps),
             o_proj,
             num_heads: num_heads as i32,
             head_dim: head_dim as i32,
             projection_dim: projection_dim as i32,
             kernel_size: kernel_size as i32,
             scale: (head_dim as f32).powf(-0.5),
-            gate_lower_bound: config.linear_attn_config.gate_lower_bound,
+            gate_lower_bound: spec.gate_lower_bound,
         })
     }
 }

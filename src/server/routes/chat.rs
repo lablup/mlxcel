@@ -854,6 +854,10 @@ pub(crate) async fn non_stream_chat_completion(
         &result.generated_token_ids,
         &result.text,
         echo_prefill.as_deref().map_or(0, str::len),
+        matches!(
+            result.stop_kind,
+            crate::server::model_provider::StopKind::Word(_)
+        ),
     );
 
     // Try to parse tool calls from the output
@@ -861,13 +865,16 @@ pub(crate) async fn non_stream_chat_completion(
         let complete_prefix =
             tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason);
         let parse_text = complete_prefix.unwrap_or(&shaping.text);
-        let (mut shaped, mut parsed) = shape_tool_chat_reply(
-            parse_text,
-            request.tools.as_deref(),
-            primed_open_thinking,
-            answer_wrapper,
-            reasoning_format,
-        );
+        let (mut shaped, mut parsed) = {
+            let _scope = shaping.parse_scope();
+            shape_tool_chat_reply(
+                parse_text,
+                request.tools.as_deref(),
+                primed_open_thinking,
+                answer_wrapper,
+                reasoning_format,
+            )
+        };
         shaping.unmask_shaped(&mut shaped);
         shaping.unmask_parsed(&mut parsed);
         if parsed.failed(&result.finish_reason) {
@@ -1822,7 +1829,10 @@ async fn stream_chat_completion(
                             if let Some(range) = cb.think_controls.as_ref().and_then(|c| {
                                 c.marker_range(&token, meta.token_id, cb.accumulated.len())
                             }) {
-                                cb.accumulated_controls.push(range);
+                                crate::server::qwen4_output_markers::append_structural_range(
+                                    &mut cb.accumulated_controls,
+                                    range,
+                                );
                             }
                             cb.accumulated.push_str(&token);
                         }
@@ -1970,6 +1980,8 @@ async fn stream_chat_completion(
                         if let Some(tool_stream) = cb.tool_stream.as_mut() {
                             tool_stream.feed(
                                 &token,
+                                cb.think_controls.as_ref(),
+                                meta.token_id,
                                 &request_id_inner,
                                 &model_id_inner,
                                 &mut pending,
@@ -2178,11 +2190,14 @@ async fn stream_chat_completion(
             let (mut parsed, origins) = match snapshot_calls {
                 Some(parsed) => (parsed, Vec::new()),
                 None => {
-                    let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
-                        complete_prefix.unwrap_or(&shaping.text),
-                        tools_ref,
-                        primed_open_thinking,
-                    );
+                    let (mut parsed, origins) = {
+                        let _scope = shaping.parse_scope();
+                        tool_calls::parse_tool_calls_for_stream(
+                            complete_prefix.unwrap_or(&shaping.text),
+                            tools_ref,
+                            primed_open_thinking,
+                        )
+                    };
                     shaping.unmask_parsed(&mut parsed);
                     let origins = origins
                         .into_iter()

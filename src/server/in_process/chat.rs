@@ -278,7 +278,10 @@ impl InProcessServer {
                         if let Some(range) = think_controls.as_ref().and_then(|controls| {
                             controls.marker_range(&token, meta.token_id, text.raw.len())
                         }) {
-                            raw_controls.push(range);
+                            crate::server::qwen4_output_markers::append_structural_range(
+                                &mut raw_controls,
+                                range,
+                            );
                         }
                         text.raw.push_str(&token);
                     }
@@ -308,6 +311,7 @@ impl InProcessServer {
                 &text.raw,
                 &raw_controls,
             );
+            let _scope = shaping.parse_scope();
             let mut parsed = tool_calls::parse_tool_calls_with_context(
                 &shaping.text,
                 request.tools.as_deref(),

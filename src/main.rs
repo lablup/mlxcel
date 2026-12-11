@@ -773,9 +773,9 @@ pub(crate) struct GenerationOptions {
     #[arg(long, value_name = "PATH")]
     pub(crate) audio: Option<PathBuf>,
 
-    /// Video file paths. Families with a native video path (Gemma 4, Inkling,
-    /// Kimi-VL, Qwen-VL) consume the clip through their own temporal
-    /// processor; every other VLM with a vision tower decodes the clip and
+    /// Video file paths. Families with a native video path (Gemma 4,
+    /// GLM-5 Next, Inkling, Kimi-VL, Qwen-VL) consume the clip through their
+    /// own temporal processor; every other VLM with a vision tower decodes the clip and
     /// sends the sampled frames as ordered images (see `--video-max-frames`).
     /// Pass the flag multiple times for multiple videos: `--video clip1.mp4
     /// --video clip2.mp4`. Frame extraction requires `ffmpeg` on PATH.

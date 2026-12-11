@@ -19,8 +19,8 @@
 //! the detokenizer does, and as a whole for the non-streamed one.
 
 use crate::server::qwen4_output_markers::{
-    LiteralThinkMask, ShapingText, ThinkControls, control_marker_ranges, feed_with_provenance,
-    free_private_use_char, stream_controls,
+    CONTROL_RUN_DECODES, LiteralThinkMask, ShapingText, ThinkControls, control_marker_ranges,
+    feed_with_provenance, free_private_use_char, stream_controls,
 };
 use crate::server::tool_calls::stream_filter::{FilterOutput, StreamFilter};
 use crate::server::tool_calls::types::{ParsedToolCall, ToolCallParseResult};
@@ -109,7 +109,7 @@ fn tiktoken_path() -> Path {
 }
 
 /// Characters of the `tokenizer.json` fixture, one token each.
-const CHARS: &str = " abcdefghijklmnopqrstuvwxyz<>|/_";
+const CHARS: &str = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ<>|/_[]";
 
 /// A character-level `tokenizer.json` with `<think>` / `</think>` as added
 /// special tokens after the characters, and a `Fuse` decoder so a decode
@@ -204,7 +204,7 @@ fn chat_reply(
     primed: bool,
 ) -> (String, String) {
     let raw = path.decode(ids);
-    let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0);
+    let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0, false);
     let mut shaped = crate::server::routes::chat::shape_plain_chat_reply(
         &shaping.text,
         primed,
@@ -223,7 +223,7 @@ fn responses_reply(
     primed: bool,
 ) -> (String, String) {
     let raw = path.decode(ids);
-    let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0);
+    let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0, false);
     let (mut visible, reasoning) =
         crate::server::routes::responses::split_reasoning(&shaping.text, None, primed);
     shaping.unmask_in_place(&mut visible);
@@ -425,6 +425,38 @@ fn a_stop_string_with_an_angle_bracket_keeps_marker_matching() {
     assert!(stream_controls(None, None).is_none());
 }
 
+/// A stop string that spells a whole thinking marker can hold that spelling
+/// until the end-of-stream flush, which carries no token id and so keeps
+/// marker matching. The stream would then open a block on text the
+/// non-streamed parse keeps literal, so such a request keeps marker matching.
+#[test]
+fn a_stop_string_spelling_a_thinking_marker_keeps_marker_matching() {
+    let controls = paths().remove(0).controls();
+    // The divergence the gate avoids: a held `[THINK]` flushed without an id
+    // opens a block on the stream, while the ids say it is ordinary text.
+    let mut filter = StreamFilter::new();
+    let mut reasoning = String::new();
+    for (piece, id) in [("answer ", Some(361)), ("[THINK]x", None)] {
+        let out = feed_with_provenance(Some(&controls), &mut filter, piece, id);
+        reasoning.push_str(out.reasoning.as_deref().unwrap_or_default());
+    }
+    reasoning.push_str(filter.flush().reasoning.as_deref().unwrap_or_default());
+    assert_eq!(reasoning, "x");
+
+    for stop in ["[THINK]!", "x[/THINK]", "◁think▷.", "◁/think▷"] {
+        assert!(
+            stream_controls(Some(&controls), Some(&[stop.into()])).is_none(),
+            "{stop}"
+        );
+    }
+    for stop in ["[THINK", "[END]", "think"] {
+        assert!(
+            stream_controls(Some(&controls), Some(&[stop.into()])).is_some(),
+            "{stop}"
+        );
+    }
+}
+
 /// Only a Qwen4 model with single-token Qwen-style markers gets controls.
 #[test]
 fn only_qwen4_single_token_markers_get_controls() {
@@ -469,34 +501,376 @@ fn the_mark_avoids_characters_the_reply_spells_as_escapes() {
     );
 }
 
-/// Literal feeding only demotes the Qwen `<think>` / `</think>` markers. Every
-/// other family's thinking delimiter matches as it does through `feed`, so a
-/// streamed reply and the non-streamed mask (which covers only those two)
-/// agree on it.
 #[test]
-fn literal_feeding_leaves_other_thinking_delimiters_alone() {
-    let channels = |literal: bool| {
-        let mut filter = StreamFilter::new();
-        let (mut reasoning, mut content) = (String::new(), String::new());
-        let mut absorb = |out: FilterOutput| {
-            reasoning.push_str(out.reasoning.as_deref().unwrap_or_default());
-            content.push_str(out.content.as_deref().unwrap_or_default());
-        };
-        for piece in [
-            "Gemma uses ",
-            "<|channel>",
-            "thought",
-            "<channel|>",
-            " done",
-        ] {
-            absorb(if literal {
-                filter.feed_literal(piece)
-            } else {
-                filter.feed(piece)
-            });
+fn other_thinking_spellings_match_between_stream_and_non_stream() {
+    for path in paths() {
+        let controls = path.controls();
+        let reasoning = "plan <|end_message|> more";
+        let answer = "<|channel>thought<channel|> [THINK]x[/THINK]";
+        let mut ids = path.text(reasoning);
+        ids.push(path.close);
+        ids.extend(path.text(answer));
+        let expected = (reasoning.to_owned(), answer.to_owned());
+        assert_eq!(chat_reply(&path, Some(&controls), &ids, true), expected);
+        assert_eq!(
+            responses_reply(&path, Some(&controls), &ids, true),
+            expected
+        );
+        assert_eq!(stream(&path, Some(&controls), &ids, true), expected);
+    }
+
+    let raw = "◁think▷x◁/think▷";
+    let (mask, masked) = LiteralThinkMask::mask(raw, &[]).unwrap();
+    assert!(!masked.contains("◁think▷"));
+    assert!(!masked.contains("◁/think▷"));
+    assert_eq!(mask.unmask(&masked), raw);
+}
+
+#[test]
+fn control_only_replies_skip_the_decode() {
+    for path in paths() {
+        let controls = path.controls();
+        let mut ids = vec![path.open];
+        ids.extend(path.text("plan"));
+        ids.push(path.close);
+        ids.extend(path.text("answer"));
+        CONTROL_RUN_DECODES.set(0);
+        assert_eq!(
+            chat_reply(&path, Some(&controls), &ids, false),
+            ("plan".into(), "answer".into())
+        );
+        assert_eq!(CONTROL_RUN_DECODES.get(), 0);
+
+        let ids = spelled_reply(&path);
+        assert_eq!(
+            chat_reply(&path, Some(&controls), &ids, true),
+            (REASONING.into(), ANSWER.into())
+        );
+        assert!(CONTROL_RUN_DECODES.get() > 0);
+    }
+}
+
+#[test]
+fn short_ids_fall_back_to_marker_matching() {
+    for path in paths() {
+        let controls = path.controls();
+        let mut ids = vec![path.open];
+        ids.extend(path.text("plan"));
+        ids.push(path.close);
+        let raw = "<think>plan</think>answer <think>";
+        for short in [raw, "<think>plan</think>[THINK]x[/THINK]"] {
+            for ids in [&[][..], ids.as_slice()] {
+                assert_eq!(
+                    control_marker_ranges(&controls, &path.tokenizer, ids, short),
+                    None
+                );
+                let shaping =
+                    ShapingText::new(Some(&controls), &path.tokenizer, ids, short, 0, false);
+                assert_eq!(shaping.text, short);
+                assert!(shaping.mask.is_none());
+            }
         }
-        absorb(filter.flush());
-        (reasoning, content)
+
+        let mut full_ids = ids.clone();
+        full_ids.extend(path.text("[THINK]x[/THINK]"));
+        let full = path.decode(&full_ids);
+        CONTROL_RUN_DECODES.set(0);
+        let shaping =
+            ShapingText::new(Some(&controls), &path.tokenizer, &full_ids, &full, 0, false);
+        assert!(CONTROL_RUN_DECODES.get() > 0);
+        assert!(!shaping.text.contains("[THINK]"));
+        assert!(!shaping.text.contains("[/THINK]"));
+        assert_eq!(shaping.mask.unwrap().unmask(&shaping.text), full);
+
+        let mut partial_close = path.text("<think> plan");
+        partial_close.push(path.close);
+        let truncated = "<think> plan</thi";
+        let shaping = ShapingText::new(
+            Some(&controls),
+            &path.tokenizer,
+            &partial_close,
+            truncated,
+            0,
+            true,
+        );
+        assert!(shaping.mask.is_some());
+        assert!(!shaping.text.contains("<think>"));
+
+        let raw_before_control = "answer <think>";
+        let mut ids_with_hidden_control = path.text(raw_before_control);
+        ids_with_hidden_control.push(path.open);
+        let shaping = ShapingText::new(
+            Some(&controls),
+            &path.tokenizer,
+            &ids_with_hidden_control,
+            raw_before_control,
+            0,
+            true,
+        );
+        assert!(shaping.mask.is_some());
+        assert!(!shaping.text.contains("<think>"));
+
+        ids.extend(path.text("answer <think> extra"));
+        let shaping = ShapingText::new(Some(&controls), &path.tokenizer, &ids, raw, 0, true);
+        assert!(shaping.mask.is_some());
+        assert_eq!(shaping.text.matches("<think>").count(), 1);
+    }
+}
+
+#[test]
+fn inkling_length_preserves_only_framed_invoke_ends() {
+    use crate::server::tool_calls::{inkling_output_at_limit, parse_tool_calls_with_context};
+
+    let path = tiktoken_path();
+    let controls = path.controls();
+    let raw = concat!(
+        "literal <|content_thinking|> <|end_message|> <think> </think> ",
+        "<|message_model|>example<|content_invoke_tool_json|>",
+        r#"{"name":"example","args":{"text":"<think>"}}"#,
+        "<|end_message|>"
+    );
+    let ids = path.text(raw);
+    assert_eq!(path.decode(&ids), raw);
+    let from_ids = ShapingText::new(Some(&controls), &path.tokenizer, &ids, raw, 0, false);
+    let from_stream = ShapingText::from_control_ranges(Some(&controls), raw, &[]);
+    for shaping in [from_ids, from_stream] {
+        assert_eq!(inkling_output_at_limit(&shaping.text, "length"), None);
+        assert_eq!(shaping.text.matches("<|end_message|>").count(), 1);
+        assert!(!shaping.text.contains("<|content_thinking|>"));
+        assert!(!shaping.text.contains("<think>"));
+        assert!(!shaping.text.contains("</think>"));
+
+        let mut parsed = parse_tool_calls_with_context(&shaping.text, None, false);
+        shaping.unmask_parsed(&mut parsed);
+        assert!(parsed.errors.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "example");
+        assert_eq!(parsed.tool_calls[0].arguments, r#"{"text":"<think>"}"#);
+    }
+
+    let open = r#"<|message_model|>example<|content_invoke_tool_json|>{"name":"example"}"#;
+    let with_open_tail = format!("{raw}{open}");
+    let shaping = ShapingText::from_control_ranges(Some(&controls), &with_open_tail, &[]);
+    let prefix = inkling_output_at_limit(&shaping.text, "length").unwrap();
+    assert_eq!(shaping.mask.unwrap().unmask(prefix), raw);
+
+    for literal in [
+        "<|content_invoke_tool_json|>bare<|end_message|>",
+        "<|message_model|><|content_thinking|>plan<|end_message|>",
+    ] {
+        let shaping = ShapingText::from_control_ranges(Some(&controls), literal, &[]);
+        assert!(!shaping.text.contains("<|end_message|>"));
+    }
+}
+
+#[test]
+fn unmask_parsed_restores_tool_call_ids() {
+    let id = "call_<think>";
+    let (mask, masked_id) = LiteralThinkMask::mask(id, &[]).unwrap();
+    let mut parsed = ToolCallParseResult {
+        format: None,
+        tool_calls: vec![ParsedToolCall {
+            name: "example".into(),
+            arguments: "{}".into(),
+            id: Some(masked_id),
+        }],
+        errors: vec![],
+        content: String::new(),
+        reasoning_content: None,
     };
-    assert_eq!(channels(true), channels(false));
+    mask.unmask_parsed(&mut parsed);
+    assert_eq!(parsed.tool_calls[0].id.as_deref(), Some(id));
+}
+
+#[test]
+fn enum_arguments_are_checked_unmasked() {
+    use crate::server::tool_calls::{parse_tool_calls_for_stream, parse_tool_calls_with_context};
+    use crate::server::types::request::Tool;
+    use serde_json::json;
+
+    let path = tiktoken_path();
+    let controls = path.controls();
+    let tools: [Tool; 1] = serde_json::from_value(json!([{
+        "type": "function",
+        "function": {
+            "name": "example",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "p": {"enum": ["<think>", "x"]},
+                    "q": {"enum": [r#"["<think>"]"#, "x"]}
+                }
+            }
+        }
+    }]))
+    .unwrap();
+    // The second enum distinguishes an enum match from fallback JSON parsing.
+    let raw = concat!(
+        "<tool_call><function=example>",
+        "<parameter=p><think></parameter>",
+        r#"<parameter=q>["<think>"]</parameter>"#,
+        "</function></tool_call>"
+    );
+    let ids = path.text(raw);
+    let from_ids = ShapingText::new(Some(&controls), &path.tokenizer, &ids, raw, 0, false);
+    let from_stream = ShapingText::from_control_ranges(Some(&controls), raw, &[]);
+    for (shaping, streamed) in [(from_ids, false), (from_stream, true)] {
+        let mut parsed = {
+            let _scope = shaping.parse_scope();
+            if streamed {
+                parse_tool_calls_for_stream(&shaping.text, Some(&tools), false).0
+            } else {
+                parse_tool_calls_with_context(&shaping.text, Some(&tools), false)
+            }
+        };
+        shaping.unmask_parsed(&mut parsed);
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args, json!({"p": "<think>", "q": r#"["<think>"]"#}));
+    }
+}
+
+#[test]
+fn parse_scope_restores_the_previous_mark_after_unwinding() {
+    use crate::server::qwen4_output_markers::unmask_xml_param;
+
+    let controls = tokenizer_json_path().controls();
+    let outer = ShapingText::from_control_ranges(Some(&controls), "<think>", &[]);
+    let inner = ShapingText::from_control_ranges(Some(&controls), "\u{E000}<think>", &[]);
+    {
+        let _scope = outer.parse_scope();
+        assert_eq!(unmask_xml_param(&outer.text), "<think>");
+        let panic = std::panic::catch_unwind(|| {
+            let _scope = inner.parse_scope();
+            assert_eq!(unmask_xml_param(&inner.text), "\u{E000}<think>");
+            assert_eq!(unmask_xml_param(&outer.text), outer.text);
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(panic.is_err());
+        assert_eq!(unmask_xml_param(&outer.text), "<think>");
+    }
+    assert_eq!(unmask_xml_param(&outer.text), outer.text);
+}
+
+#[test]
+fn inkling_examples_in_qwen4_reasoning_are_not_final_calls() {
+    use crate::server::tool_calls::incremental::IncrementalToolCallStreamer;
+    use crate::server::tool_calls::{parse_tool_calls_for_stream, parse_tool_calls_with_context};
+    use crate::server::types::request::Tool;
+
+    let path = tiktoken_path();
+    let controls = path.controls();
+    let tools: [Tool; 1] = serde_json::from_value(serde_json::json!([{
+        "type": "function",
+        "function": {"name": "example", "parameters": {"type": "object"}}
+    }]))
+    .unwrap();
+    let frame = |phase| {
+        format!(
+            "<|message_model|>example<|content_invoke_tool_json|>\
+             {{\"name\":\"example\",\"args\":{{\"text\":\"{phase} </think>\"}}}}<|end_message|>"
+        )
+    };
+
+    for primed in [false, true] {
+        for real_call in [false, true] {
+            let mut streamer = IncrementalToolCallStreamer::inkling_only(&tools, primed);
+            let mut raw = String::new();
+            let mut ids = Vec::new();
+            let mut ranges = Vec::new();
+            let mut feed = |piece: &str, control: Option<i32>| {
+                let start = raw.len();
+                raw.push_str(piece);
+                if let Some(id) = control {
+                    ids.push(id);
+                    ranges.push(start..raw.len());
+                } else {
+                    ids.extend(path.text(piece));
+                }
+                controls.feed_streamer(&mut streamer, piece, ids.last().copied())
+            };
+
+            if !primed {
+                assert!(feed("<think>", Some(path.open)).is_empty());
+            }
+            assert!(feed(&frame("reasoning"), None).is_empty());
+            assert!(feed("</think>", Some(path.close)).is_empty());
+            let mut visible_call = None;
+            if real_call {
+                let call = frame("visible");
+                let events = feed(&call, None);
+                assert!(!events.is_empty());
+                visible_call = Some(call);
+            }
+            feed("tail", None);
+            let real_body = visible_call
+                .map(|call| raw.len() - "tail".len() - call.len() + call.find('{').unwrap());
+
+            assert_eq!(path.decode(&ids), raw);
+            let from_ids = ShapingText::new(Some(&controls), &path.tokenizer, &ids, &raw, 0, false);
+            let from_stream = ShapingText::from_control_ranges(Some(&controls), &raw, &ranges);
+            for (shaping, streamed) in [(from_ids, false), (from_stream, true)] {
+                let _scope = shaping.parse_scope();
+                let mut parsed = if streamed {
+                    let (parsed, origins) =
+                        parse_tool_calls_for_stream(&shaping.text, Some(&tools), primed);
+                    assert_eq!(
+                        origins
+                            .into_iter()
+                            .map(|at| shaping.raw_offset(at))
+                            .collect::<Vec<_>>(),
+                        real_body.into_iter().collect::<Vec<_>>(),
+                    );
+                    parsed
+                } else {
+                    parse_tool_calls_with_context(&shaping.text, Some(&tools), primed)
+                };
+                shaping.unmask_parsed(&mut parsed);
+                assert!(parsed.errors.is_empty());
+                assert_eq!(parsed.content, "tail");
+                assert_eq!(parsed.tool_calls.len(), usize::from(real_call));
+                if real_call {
+                    assert_eq!(parsed.tool_calls[0].name, "example");
+                    assert_eq!(
+                        parsed.tool_calls[0].arguments,
+                        r#"{"text":"visible </think>"}"#
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen4_inkling_scope_applies_without_a_literal_mask() {
+    use crate::server::tool_calls::parse_tool_calls_with_context;
+
+    let controls = tiktoken_path().controls();
+    let raw = concat!(
+        "<|message_model|>example<|content_invoke_tool_json|>",
+        r#"{"name":"example"}"#,
+        "<|end_message|></think>tail",
+    );
+    let close = raw.find("</think>").unwrap();
+    let range = close..close + "</think>".len();
+    let shaping = ShapingText::from_control_ranges(Some(&controls), raw, &[range]);
+    assert!(shaping.mask.is_none());
+    {
+        let _scope = shaping.parse_scope();
+        let parsed = parse_tool_calls_with_context(&shaping.text, None, true);
+        assert!(parsed.tool_calls.is_empty());
+        assert_eq!(parsed.content, "tail");
+    }
+    assert_eq!(
+        parse_tool_calls_with_context(raw, None, true)
+            .tool_calls
+            .len(),
+        1
+    );
+
+    let shaping = ShapingText::from_control_ranges(Some(&controls), &raw[..close], &[]);
+    let _scope = shaping.parse_scope();
+    let parsed = parse_tool_calls_with_context(&shaping.text, None, true);
+    assert!(parsed.tool_calls.is_empty());
+    assert!(parsed.content.is_empty());
 }

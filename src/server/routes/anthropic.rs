@@ -46,6 +46,9 @@ use crate::server::anthropic_translator::{
 use crate::server::chat_request::{PreparedChatRequest, request_has_effective_input};
 use crate::server::config::ReasoningBudgetOverride;
 use crate::server::model_provider::{ChatWorkerGoneError, QueueFullError};
+use crate::server::qwen4_output_markers::{
+    ShapingText, ThinkControls, feed_with_provenance, stream_controls,
+};
 use crate::server::stream_session::PendingStream;
 use crate::server::streaming::sse_response;
 use crate::server::streaming_anthropic::{
@@ -562,11 +565,21 @@ fn non_stream_messages(
     // Parse tool calls and recover the visible/reasoning split using the
     // shared chat helpers.
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let think_controls = ThinkControls::for_state(&state);
+    let shaping = ShapingText::new(
+        think_controls.as_ref(),
+        &state.tokenizer,
+        &result.generated_token_ids,
+        &result.text,
+        0,
+        result.stop_kind.word().is_some(),
+    );
     let truncated = parse_tools
-        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
-    let output = truncated.unwrap_or(&result.text);
-    let parsed_tools = if parse_tools {
+    let output = truncated.unwrap_or(&shaping.text);
+    let mut parsed_tools = if parse_tools {
+        let _scope = shaping.parse_scope();
         let mut parsed = tool_calls::parse_tool_calls_with_context(
             output,
             translated.chat_request.tools.as_deref(),
@@ -579,6 +592,18 @@ fn non_stream_messages(
     } else {
         None
     };
+    let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
+        super::responses::split_reasoning(output, parsed_tools.as_ref(), primed_open_thinking)
+    } else {
+        split_visible_reasoning(output, parsed_tools.as_ref())
+    };
+    shaping.unmask_in_place(&mut visible_text);
+    if let Some(reasoning) = &mut reasoning_text {
+        shaping.unmask_in_place(reasoning);
+    }
+    if let Some(parsed) = &mut parsed_tools {
+        shaping.unmask_parsed(parsed);
+    }
     if let Some(parsed) = &parsed_tools
         && parsed.failed(&result.finish_reason)
     {
@@ -593,7 +618,6 @@ fn non_stream_messages(
         .filter(|p| p.has_tool_calls())
         .map(|p| p.tool_calls.as_slice());
 
-    let (visible_text, reasoning_text) = split_visible_reasoning(output, parsed_tools.as_ref());
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
     // that defines it, as the streaming filter does.
     let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
@@ -834,6 +858,11 @@ async fn stream_messages(
             super::slots::slot_params_json(&options, true),
             Some(options.max_tokens as i64),
         );
+        let controls = stream_controls(
+            ThinkControls::for_state(&state).as_ref(),
+            options.stop_sequences.as_deref(),
+        );
+        let mut raw_controls = Vec::new();
         let mut full_raw = String::new();
         let mut stream_filter = if primed_open_thinking {
             StreamFilter::new_primed_open_thinking()
@@ -851,7 +880,7 @@ async fn stream_messages(
 
         let result = state
             .model_provider
-            .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+            .generate_streaming_with_meta_reserved_live(
                 prepared.prompt,
                 options,
                 prepared.image_data,
@@ -861,14 +890,41 @@ async fn stream_messages(
                 queue_reservation,
                 cancelled,
                 &live,
-                |token, _lp| {
+                |token, meta, lp| {
+                    if token.is_empty() && lp.is_none() {
+                        return;
+                    }
                     message_start.send(local_prompt_tokens);
                     slot.on_token(&token);
-                    full_raw.push_str(&token);
+                    if call_stream.is_some() {
+                        if let Some(range) = controls
+                            .as_ref()
+                            .and_then(|c| c.marker_range(&token, meta.token_id, full_raw.len()))
+                        {
+                            crate::server::qwen4_output_markers::append_structural_range(
+                                &mut raw_controls,
+                                range,
+                            );
+                        }
+                        full_raw.push_str(&token);
+                    }
                     // Keep content and reasoning messages ordered when one decoded
                     // fragment contains more than one Inkling message.
-                    for part in token.split_inclusive("<|end_message|>") {
-                        let emit = stream_filter.feed(part);
+                    let mut parts = token.split_inclusive("<|end_message|>").peekable();
+                    while let Some(part) = parts.next() {
+                        let emit = if parts.peek().is_some()
+                            && controls.is_some()
+                            && meta.token_id.is_some()
+                        {
+                            stream_filter.feed_literal(part)
+                        } else {
+                            feed_with_provenance(
+                                controls.as_ref(),
+                                &mut stream_filter,
+                                part,
+                                meta.token_id,
+                            )
+                        };
                         if include_thinking
                             && let Some(reasoning) = emit.reasoning.filter(|s| !s.is_empty())
                         {
@@ -885,7 +941,7 @@ async fn stream_messages(
                         }
                     }
                     if let Some(streamer) = &mut call_stream {
-                        streamer.feed(&token);
+                        streamer.feed(&token, controls.as_ref(), meta.token_id);
                     }
                 },
                 |stats| {
@@ -959,8 +1015,10 @@ async fn stream_messages(
         // An unclosed invoke at the generation limit is not a completed
         // call, even when its JSON body happened to be complete.
         let outcome = call_stream.map_or(Ok((false, false)), |streamer| {
+            let shaping =
+                ShapingText::from_control_ranges(controls.as_ref(), &full_raw, &raw_controls);
             streamer.finish(
-                &full_raw,
+                &shaping,
                 &result.finish_reason,
                 &message_id,
                 &sender,
