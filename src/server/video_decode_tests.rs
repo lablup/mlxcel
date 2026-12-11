@@ -59,7 +59,7 @@ fn synthetic_clip(test_name: &str) -> Option<(PathBuf, PathBuf)> {
 
 fn resolved(clip: &Path) -> ResolvedVideo {
     ResolvedVideo {
-        source: VideoSource::from_path(clip.to_path_buf()),
+        source: VideoSource::from_path(clip.to_path_buf()).into(),
         fps: Some(2.0),
         temp_guard: None,
     }
