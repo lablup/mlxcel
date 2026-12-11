@@ -99,6 +99,7 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -134,6 +135,7 @@ use crate::server::ChatTemplateProcessor;
 use crate::server::config::{
     LiveSettings, ReasoningBudgetOverride, ServerConfig, ServerGenerateOptions,
 };
+use crate::server::qwen4_output_markers::{ShapingText, ThinkControls, feed_with_provenance};
 use crate::server::routes::parse_json_request;
 use crate::server::runtime_settings::{self, KnobSpec, Rejected};
 use crate::server::streaming::{SseKeepAlive, sse_response};
@@ -197,6 +199,9 @@ pub struct RouterState {
 
     /// Tokenizer matching the served model.
     pub tokenizer: Arc<MlxcelTokenizer>,
+
+    /// Thinking controls inferred once from the served model.
+    think_controls: Option<ThinkControls>,
 
     /// Model directory used to resolve derived language-bias token maps.
     pub model_path: PathBuf,
@@ -327,6 +332,11 @@ impl RouterState {
         let startup_live = Arc::new(startup_settings);
         let current_live = Arc::new(RwLock::new(startup_live.clone()));
 
+        let think_controls = ThinkControls::for_model(
+            chat_template.qwen4_segments().is_some(),
+            &tokenizer.infer_thinking_markers_with_template(Some(chat_template.template_source())),
+        );
+
         Ok(Self {
             transport,
             pending: Mutex::new(HashMap::new()),
@@ -340,6 +350,7 @@ impl RouterState {
             decode_hits: Mutex::new(HashMap::new()),
             chat_template,
             tokenizer,
+            think_controls,
             model_path,
             config,
             startup_live,
@@ -987,11 +998,12 @@ async fn route_chat(
     // router never renders such a prompt at all.
     // Keyed on the vocabulary family, like the K3 guard above, so it does
     // not depend on a flag only the startup path sets.
+    let has_qwen4_segments = state.chat_template.qwen4_segments().is_some();
     if state
         .tokenizer
         .tiktoken()
         .is_some_and(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)
-        && state.chat_template.qwen4_segments().is_none()
+        && !has_qwen4_segments
     {
         anyhow::bail!(
             "Qwen4 chat: the loaded tokenizer cannot encode message text as data; the \
@@ -1035,22 +1047,17 @@ async fn route_chat(
         anyhow::bail!("the disaggregated router supports text-only requests");
     }
 
-    // A native chat renderer produced token ids rather than a prompt the
-    // remote worker can re-render (#1338). The router's wire form carries the
-    // prompt string only, and re-tokenizing the XTML text on the far side
-    // would re-recognize control-token spellings that came out of message
-    // bodies, so the request is refused instead of served with a prompt whose
-    // structure the caller could influence. DeepSeek-VL2 also lands here: it
-    // encodes each turn separately, and the joined string would re-tokenize
-    // differently at the turn boundaries. A Qwen4 request whose message text
-    // spells a control token lands here for the same reason (issue #3767):
-    // its ids come from the data-segment encoder, and the flat string would
-    // re-tokenize that text as the control token.
-    if prepared.prompt_token_ids.is_some() {
+    // Only Qwen4 data-segment IDs may bypass flat tokenization. Native
+    // renderers take precedence during preparation, so retain their refusal
+    // even if a state also has a Qwen4 segment encoder attached.
+    if prepared.prompt_token_ids.is_some()
+        && (!has_qwen4_segments
+            || state.chat_template.kimi_k3().is_some()
+            || state.chat_template.deepseek_vl2.is_some())
+    {
         anyhow::bail!(
             "the disaggregated router does not support native chat formats (Kimi K3, \
-             DeepSeek-VL2) or a Qwen4 request whose message text spells a control token: their \
-             pre-rendered prompt token ids cannot be carried to a remote worker"
+             DeepSeek-VL2): their pre-rendered prompt token ids cannot be carried to a remote worker"
         );
     }
 
@@ -1109,8 +1116,15 @@ async fn route_chat(
     // (`chatcmpl-<n>`) is preserved exactly.
     let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let request_id_str = format!("chatcmpl-{request_id}");
-    let (prompt_tokens, rx) =
-        start_handoff(&state, &prompt, request_id, &request_id_str, &opts).await?;
+    let (prompt_tokens, rx) = start_handoff(
+        &state,
+        &prompt,
+        prepared.prompt_token_ids,
+        request_id,
+        &request_id_str,
+        &opts,
+    )
+    .await?;
 
     if request.stream {
         // Streaming: spawn a task that drives the handoff and feeds SSE events
@@ -1205,7 +1219,7 @@ async fn route_chat(
                 &request_id_str2,
                 handoff_timeout,
                 max_tokens,
-                |text| {
+                |text, token_id| {
                     frame_counted += 1;
                     raw.push_str(text);
                     // `--skip-chat-parsing` forces a pure content parser, so
@@ -1221,7 +1235,8 @@ async fn route_chat(
                             post_thinking_gap: None,
                         });
                     } else {
-                        emit_filtered(filter.feed(text));
+                        let controls = state2.think_controls.as_ref();
+                        emit_filtered(feed_with_provenance(controls, &mut filter, text, token_id));
                     }
                 },
             )
@@ -1313,6 +1328,8 @@ async fn route_chat(
         // and a `usage` block matching single-node's `ChatCompletionResponse`
         // shape (issue #398).
         let mut raw = String::new();
+        let controls = state.think_controls.as_ref().filter(|_| !skip_chat_parsing);
+        let mut control_ranges = Vec::new();
         let mut frame_counted = 0usize;
         let mut rx = rx;
         let r = drive_handoff_result(
@@ -1320,8 +1337,16 @@ async fn route_chat(
             &request_id_str,
             Duration::from_secs(live.timeout_seconds),
             opts.max_tokens,
-            |text| {
+            |text, token_id| {
                 frame_counted += 1;
+                if let Some(range) =
+                    controls.and_then(|c| c.marker_range(text, token_id, raw.len()))
+                {
+                    crate::server::qwen4_output_markers::append_structural_range(
+                        &mut control_ranges,
+                        range,
+                    );
+                }
                 raw.push_str(text);
             },
         )
@@ -1341,6 +1366,8 @@ async fn route_chat(
         };
         let shaped = shape_router_chat_reply(
             &raw,
+            controls,
+            &control_ranges,
             skip_chat_parsing,
             primed_open_thinking,
             answer_wrapper,
@@ -1384,6 +1411,8 @@ async fn route_chat(
 /// either.
 fn shape_router_chat_reply(
     raw: &str,
+    controls: Option<&ThinkControls>,
+    control_ranges: &[Range<usize>],
     skip_chat_parsing: bool,
     primed_open_thinking: bool,
     answer_wrapper: bool,
@@ -1395,12 +1424,18 @@ fn shape_router_chat_reply(
             reasoning_content: None,
         };
     }
-    super::routes::chat::shape_plain_chat_reply(
-        raw,
-        primed_open_thinking,
-        answer_wrapper,
-        reasoning_format,
-    )
+    let shaping = ShapingText::from_control_ranges(controls, raw, control_ranges);
+    let mut shaped = {
+        let _scope = shaping.parse_scope();
+        super::routes::chat::shape_plain_chat_reply(
+            &shaping.text,
+            primed_open_thinking,
+            answer_wrapper,
+            reasoning_format,
+        )
+    };
+    shaping.unmask_shaped(&mut shaped);
+    shaped
 }
 
 /// POST /v1/completions
@@ -1530,7 +1565,7 @@ async fn route_completion(
     let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let response_id = format!("cmpl-{}", uuid::Uuid::new_v4());
     let (prompt_tokens, rx) =
-        start_handoff(&state, &prompt, request_id, &response_id, &opts).await?;
+        start_handoff(&state, &prompt, None, request_id, &response_id, &opts).await?;
 
     if request.stream {
         // Streaming: spawn a task that drives the handoff and feeds text
@@ -1564,7 +1599,7 @@ async fn route_completion(
                 &response_id2,
                 handoff_timeout,
                 max_tokens,
-                |text| {
+                |text, _| {
                     frame_counted += 1;
                     let chunk = CompletionChunk::content(
                         response_id2.clone(),
@@ -1648,7 +1683,7 @@ async fn route_completion(
             &response_id,
             Duration::from_secs(live.timeout_seconds),
             opts.max_tokens,
-            |piece| {
+            |piece, _| {
                 text.push_str(piece);
                 frame_counted += 1;
             },
@@ -1689,8 +1724,9 @@ async fn route_completion(
 /// Shared dispatch body for the router's chat and text-completion handlers
 /// (issue #200).
 ///
-/// Tokenizes the rendered `prompt` with the worker's `add_special` rule
-/// (`!tokenizer.prompt_carries_bos(prompt)`), routes it to
+/// Uses the validated Qwen4 data-segment IDs when supplied. Otherwise it
+/// tokenizes the rendered `prompt` with the worker's `add_special` rule
+/// (`!tokenizer.prompt_carries_bos(prompt)`). Routes the tokens to
 /// a prefill node, registers a per-request result channel keyed by the numeric
 /// `request_id`, and sends the [`PrefillRequestFrame`]. The caller then drives
 /// the returned receiver with [`drive_handoff_result`] and shapes the
@@ -1705,20 +1741,25 @@ async fn route_completion(
 async fn start_handoff(
     state: &Arc<RouterState>,
     prompt: &str,
+    qwen4_prompt_ids: Option<Vec<i32>>,
     request_id: u64,
     response_id: &str,
     opts: &ServerGenerateOptions,
 ) -> Result<(usize, UnboundedReceiver<ResultFrame>)> {
-    // Tokenize the rendered prompt. Match the worker's behavior: skip the
-    // BOS special token when the prompt already starts with one.
-    let add_special = !state.tokenizer.prompt_carries_bos(prompt);
-    let token_ids: Vec<i32> = state
-        .tokenizer
-        .encode(prompt, add_special)
-        .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?
-        .into_iter()
-        .map(|t| t as i32)
-        .collect();
+    let token_ids = match qwen4_prompt_ids {
+        Some(ids) => ids,
+        None => {
+            // Skip adding a BOS when the rendered prompt already carries one.
+            let add_special = !state.tokenizer.prompt_carries_bos(prompt);
+            state
+                .tokenizer
+                .encode(prompt, add_special)
+                .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?
+                .into_iter()
+                .map(|t| t as i32)
+                .collect()
+        }
+    };
     let prompt_tokens = token_ids.len();
 
     // The router tracks the request under the string id derived from
@@ -1917,7 +1958,8 @@ fn wants_stream_usage(request: &ChatCompletionRequest) -> bool {
 }
 
 /// Consume the two-part disaggregated result (prefill first token + decode
-/// continuation), call `on_token` for every text piece in order, and return the
+/// continuation), call `on_token` for every text piece and its optional token id
+/// in order, and return the
 /// authoritative generation outcome once the stream is finalized (or an error
 /// occurs).
 ///
@@ -1929,9 +1971,14 @@ async fn drive_handoff_result(
     request_id_str: &str,
     handoff_timeout: Duration,
     max_tokens: usize,
-    mut on_token: impl FnMut(&str),
+    mut on_token: impl FnMut(&str, Option<i32>),
 ) -> Result<HandoffOutcome> {
     let bridge = StreamBridge::new(request_id_str.to_string(), handoff_timeout);
+    let token_id = |frame: &ResultFrame, index: usize| {
+        (frame.token_ids.len() == frame.tokens.len())
+            .then(|| frame.token_ids[index])
+            .filter(|&id| id != -1)
+    };
 
     // Accumulate the per-node authoritative model-token counts (issue #387): the
     // prefill first-token frame carries its count, the decode terminal frame
@@ -1965,7 +2012,7 @@ async fn drive_handoff_result(
                 is_final: false,
             })
             .map_err(|e| anyhow::anyhow!("stream bridge: {e}"))?;
-        on_token(text);
+        on_token(text, token_id(&first, 0));
     }
     if first.done {
         bridge.finalize();
@@ -2022,7 +2069,7 @@ async fn drive_handoff_result(
                 cont.start_sequence
             );
         }
-        for text in &cont.tokens {
+        for (index, text) in cont.tokens.iter().enumerate() {
             bridge
                 .submit_decode_token(&TokenEvent {
                     token_id: 0,
@@ -2032,7 +2079,7 @@ async fn drive_handoff_result(
                     is_final: false,
                 })
                 .map_err(|e| anyhow::anyhow!("stream bridge: {e}"))?;
-            on_token(text);
+            on_token(text, token_id(&cont, index));
             seq += 1;
         }
         if cont.done {

@@ -648,8 +648,13 @@ impl Drop for TempFile {
 ///
 /// Used by: `commands::generate::CliVideoFrames` (CLI video-frames fallback)
 /// and `server::media` (native-video data URI and HTTP materialization).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PrivateTempDir {
+    inner: std::sync::Arc<PrivateTempDirInner>,
+}
+
+#[derive(Debug)]
+struct PrivateTempDirInner {
     path: PathBuf,
 }
 
@@ -674,13 +679,15 @@ impl PrivateTempDir {
             builder.mode(0o700);
         }
         builder.create(&path)?;
-        Ok(Self { path })
+        Ok(Self {
+            inner: std::sync::Arc::new(PrivateTempDirInner { path }),
+        })
     }
 
     /// Borrow the directory path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// Write `bytes` to a new file called `name` inside the directory, created
@@ -695,7 +702,7 @@ impl PrivateTempDir {
         use std::io::Write as _;
 
         require_plain_file_name(name)?;
-        let path = self.path.join(name);
+        let path = self.path().join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -708,7 +715,7 @@ impl PrivateTempDir {
     }
 }
 
-impl Drop for PrivateTempDir {
+impl Drop for PrivateTempDirInner {
     fn drop(&mut self) {
         if let Err(err) = std::fs::remove_dir_all(&self.path)
             && self.path.exists()

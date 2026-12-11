@@ -635,6 +635,15 @@ fn classify(
         return Some((Vec::new(), KvArchKind::PureSsm));
     }
 
+    // GLM-5 Next keeps its sparse latent and pooled indexer keys in
+    // recurrent slots, not an MLA `KVCache`, so its `kv_lora_rank` must not
+    // reach the MLA branch below (issue #3880).
+    if glm5_next_arch::is_glm5_next(&mt)
+        && let Some(groups) = glm5_next_arch::groups(text)
+    {
+        return Some((groups, KvArchKind::Hybrid));
+    }
+
     // 2. MLA / compressed KV (DeepSeek). `kv_lora_rank` is the tell. MLA sizes
     //    its cache from explicit latent/rope/v dims, so it needs the head count
     //    but NOT `head_dim` (a config may omit it). V3/V3.2 and the latent-pair
@@ -1233,6 +1242,16 @@ fn estimate_kv_arch_inner(
             state as f64 / 1e6
         ));
     }
+    // GLM-5 Next's KDA layers hold a fixed per-sequence state (issue #3880).
+    if glm5_next_arch::is_glm5_next(&model_type.to_ascii_lowercase())
+        && let Some(state) = glm5_next_arch::fixed_state_bytes(&text).filter(|s| *s > 0)
+    {
+        total_bytes = total_bytes.saturating_add(state.saturating_mul(batch));
+        detail.push_str(&format!(
+            "; plus {:.1} MB KDA recurrent state per sequence",
+            state as f64 / 1e6
+        ));
+    }
     Some(KvArchEstimate {
         total_bytes,
         sliding_bytes,
@@ -1241,6 +1260,13 @@ fn estimate_kv_arch_inner(
         detail,
     })
 }
+
+#[path = "kv_arch_glm5_next.rs"]
+mod glm5_next_arch;
+
+#[cfg(test)]
+#[path = "kv_arch_glm5_next_tests.rs"]
+mod glm5_next_tests;
 
 #[cfg(test)]
 #[path = "kv_arch_latent_pair_tests.rs"]

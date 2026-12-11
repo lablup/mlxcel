@@ -31,7 +31,9 @@ pub mod stream_filter;
 pub mod types;
 
 pub use atem::render_muse_channels_for_display;
-pub(crate) use inkling::inkling_output_at_limit;
+pub(crate) use inkling::{
+    END_MESSAGE as INKLING_END_MESSAGE, inkling_invoke_end_offsets, inkling_output_at_limit,
+};
 pub(crate) use parser::parse_tool_calls_for_stream;
 pub use parser::{
     clean_structural_tokens, content_with_thinking_block, generate_tool_call_id, parse_tool_calls,

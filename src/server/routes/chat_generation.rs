@@ -176,6 +176,7 @@ pub(crate) async fn prepare_chat_generation<'r>(
     request: &'r ChatCompletionRequest,
     priority: RequestPriority,
     admission: ChatAdmission,
+    prepared: Option<PreparedChatRequest>,
 ) -> Result<ChatGeneration<'r>, ErrorResponse> {
     let ChatAdmission {
         live,
@@ -186,23 +187,31 @@ pub(crate) async fn prepare_chat_generation<'r>(
     // true) follows whether the prompt-prefix cache is installed.
     let prompt_cache_enabled = state.prompt_cache.is_some();
     // Re-inject reasoning this server generated for content-only assistant
-    // turns (issue #2110). Only the render sees the filled copy: the cache
-    // context, tool parsing and the echo record read the request as sent.
+    // turns (issue #2110). Echo lookup and recording use the submitted history.
     let echo_scope = crate::server::reasoning_echo::chat_scope(state, &live, request);
-    let render_request =
-        crate::server::reasoning_echo::render_request(state, echo_scope.as_ref(), request);
-    let mut prepared = prepare_chat_request_with_cache_and_video_allowlist(
-        &state.chat_template,
-        &render_request,
-        live.chat_template_kwargs.as_ref(),
-        prompt_cache_enabled,
-        state.history_boundary_render(),
-        state.prefill_assistant(),
-        &state.thinking_markers,
-        &state.video_dir_allowlist,
-    )
-    .await
-    .map_err(|err| ErrorResponse::new(err.to_string(), "invalid_request_error"))?;
+    let (mut prepared, render_request) = if let Some(mut prepared) = prepared {
+        let render_request = prepared
+            .render_request
+            .take()
+            .map_or(Cow::Borrowed(request), |snapshot| Cow::Owned(*snapshot));
+        (prepared, render_request)
+    } else {
+        let render_request =
+            crate::server::reasoning_echo::render_request(state, echo_scope.as_ref(), request);
+        let prepared = prepare_chat_request_with_cache_and_video_allowlist(
+            &state.chat_template,
+            &render_request,
+            live.chat_template_kwargs.as_ref(),
+            prompt_cache_enabled,
+            state.history_boundary_render(),
+            state.prefill_assistant(),
+            &state.thinking_markers,
+            &state.video_dir_allowlist,
+        )
+        .await
+        .map_err(|err| ErrorResponse::new(err.to_string(), "invalid_request_error"))?;
+        (prepared, render_request)
+    };
     let echo_prefill = request
         .resolve_echo()
         .then(|| prepared.assistant_prefill.clone())
@@ -212,7 +221,7 @@ pub(crate) async fn prepare_chat_generation<'r>(
     let prompt_cache_ctx = build_prompt_cache_request_context(
         state,
         &live,
-        request,
+        &render_request,
         &prepared.image_data,
         &prepared.audio_data,
         prepared.boundary_renders(),
@@ -241,6 +250,10 @@ pub(crate) async fn prepare_chat_generation<'r>(
     options.prompt_cache_ctx = prompt_cache_ctx;
     // Per-request Gemma 4 image soft-token budget, validated by preparation.
     options.image_soft_tokens = prepared.image_soft_tokens;
+    crate::server::model_provider::AdmissionNotification::install_expanded_check(
+        &mut options,
+        prepared.expanded_prompt_check.take(),
+    );
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3, #1338) produced token ids; handing

@@ -61,6 +61,13 @@ migration exceptions: `/completions` and `/embeddings` now return the native
 `llama-server` schemas. Clients expecting OpenAI objects must use
 `/v1/completions` and `/v1/embeddings`.
 
+`POST /v1/chat/completions` and `POST /v1/messages` compact a history
+that leaves no room in the effective model context. The batch scheduler
+checks media prompts after expansion during generation admission. Both accept
+`context_management` to set an earlier token threshold or `[]` to opt out.
+Compaction finishes before the response opens and uses the normal JSON or SSE
+reply schema. See [Chat Completions and Messages compaction](responses-api.md#chat-completions-and-messages-compaction).
+
 `POST /v1/completions` accepts `prompt` as a string or an array containing
 exactly one string. For example, `"prompt": ["Hello"]` is handled identically
 to `"prompt": "Hello"`, in both streaming and non-streaming requests. Empty

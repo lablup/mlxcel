@@ -30,6 +30,7 @@ pub mod anthropic;
 pub mod audio;
 pub mod cache;
 pub mod chat;
+mod chat_compaction;
 pub(crate) mod chat_generation;
 pub mod completions;
 pub mod control;

@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
-use super::{CAPSULE_VERSION, SUMMARY_PREFIX};
+use super::CAPSULE_VERSION;
 use crate::server::types::responses_request::{
     ResponseInputContent, ResponseInputItem, ResponseInputRole, ResponseToolOutput,
 };
@@ -106,10 +106,9 @@ pub(crate) fn compaction_item(encoded: String) -> ResponseCompactionItem {
 /// The assistant message a summary replays as. Empty summaries replay as
 /// nothing.
 pub(crate) fn summary_message(summary: &str) -> Option<ResponseInputItem> {
-    let summary = summary.trim();
-    (!summary.is_empty()).then(|| ResponseInputItem::Message {
+    Some(ResponseInputItem::Message {
         role: ResponseInputRole::Assistant,
-        content: ResponseInputContent::Text(format!("{SUMMARY_PREFIX}{summary}")),
+        content: ResponseInputContent::Text(super::summary_text(summary)?),
         name: None,
     })
 }
