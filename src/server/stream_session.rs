@@ -406,6 +406,11 @@ impl PendingStream<'_> {
         anyhow::bail!("stream request was superseded or cancelled")
     }
 
+    /// Start a dispatch attempt. The request has passed its preflight
+    /// (compaction included), so it now supersedes the published stream, as
+    /// `create_or_replace` does at the same point: the old generation stops
+    /// here rather than when this one is admitted, so an attempt waiting on
+    /// admission never waits behind the stream it replaces.
     pub(crate) fn begin_attempt(&self) -> Option<Arc<StreamSession>> {
         let mut sessions = self.manager.sessions.lock().ok()?;
         let pending = sessions.pending.get_mut(&self.key)?;
@@ -414,6 +419,10 @@ impl PendingStream<'_> {
         }
         let fresh = self.manager.new_session(&self.key.conversation_id);
         pending.attempt = Some(fresh.clone());
+        if let Some(previous) = sessions.installed.remove(&self.key) {
+            previous.cancel();
+            previous.finalize();
+        }
         Some(fresh)
     }
 
@@ -548,8 +557,8 @@ impl StreamSessionManager {
         }
     }
 
-    /// Prefer the published stream while its replacement is being admitted.
-    /// With no published stream, clients can follow the pending attempt.
+    /// The published stream, or else the attempt a replacement has started
+    /// dispatching (which removed the stream it replaces).
     pub(crate) fn get(
         &self,
         conversation_id: &str,

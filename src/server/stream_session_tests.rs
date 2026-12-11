@@ -292,27 +292,42 @@ fn late_admission_cannot_replace_a_newer_stream() {
 }
 
 #[test]
-fn failed_retry_preserves_the_installed_stream_and_delete_aborts_pending_admission() {
+fn preflight_keeps_the_installed_stream_and_dispatch_supersedes_it() {
     let manager = manager();
     let installed = manager.create_or_replace("conv", None);
-    let replacement = manager.reserve("conv", None);
-    let preflight = replacement.begin_attempt().unwrap();
-    replacement.discard_attempt();
-    let retry = replacement.begin_attempt().unwrap();
-    assert!(preflight.is_done());
+    // A reservation still in preflight (compaction) leaves the published
+    // stream running; dropping it, as a failed preflight does, changes nothing.
+    let abandoned = manager.reserve("conv", None);
     assert!(Arc::ptr_eq(
         &manager.get("conv", &None).unwrap(),
         &installed
     ));
+    drop(abandoned);
+    assert!(!installed.is_cancelled());
+
+    // Dispatch supersedes it at once, not after admission, so a replacement
+    // waiting for a slot never waits behind the stream it replaces.
+    let replacement = manager.reserve("conv", None);
+    let first = replacement.begin_attempt().unwrap();
+    assert!(installed.is_cancelled());
+    assert!(installed.is_done());
+    assert!(Arc::ptr_eq(&manager.get("conv", &None).unwrap(), &first));
+    replacement.discard_attempt();
+    let retry = replacement.begin_attempt().unwrap();
+    assert!(first.is_done());
+    assert!(Arc::ptr_eq(&manager.get("conv", &None).unwrap(), &retry));
     replacement.discard_attempt();
     drop(replacement);
     assert!(retry.is_cancelled());
-    assert!(!installed.is_cancelled());
+    assert!(manager.get("conv", &None).is_none());
+}
 
+#[test]
+fn delete_aborts_pending_admission() {
+    let manager = manager();
     let detached = manager.reserve("conv", None);
     let attempt = detached.begin_attempt().unwrap();
     manager.evict_and_cancel("conv", &None);
-    assert!(installed.is_cancelled());
     assert!(attempt.is_cancelled());
     assert!(!detached.install());
     assert!(manager.get("conv", &None).is_none());

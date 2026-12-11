@@ -865,7 +865,15 @@ async fn assert_pending_stream_cancelled(stage: PendingStage) {
             );
             assert!(cancelled.load(Ordering::Acquire));
 
-            assert_eq!(installed.is_cancelled(), !replace);
+            // DELETE removes the published stream at once. A replacement
+            // supersedes it when the replacement dispatches (as
+            // `create_or_replace` did), not once it is admitted; that is
+            // checked after the replacement completes below. A request still
+            // in preflight keeps it
+            // (`dropping_stream_request_before_headers_cancels_its_summary`).
+            if !replace {
+                assert!(installed.is_cancelled());
+            }
             h.handle.finish();
             if let Some(replacement) = replacement {
                 if memory {
