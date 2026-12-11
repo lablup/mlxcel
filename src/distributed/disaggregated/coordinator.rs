@@ -460,6 +460,7 @@ impl ServingCoordinator {
                     request_id: request.request_id,
                     phase: ResultPhase::FirstToken,
                     tokens: Vec::new(),
+                    token_ids: Vec::new(),
                     start_sequence: 0,
                     done: true,
                     error: Some(
@@ -523,6 +524,7 @@ impl ServingCoordinator {
                         request_id: request.request_id,
                         phase: ResultPhase::FirstToken,
                         tokens: Vec::new(),
+                        token_ids: Vec::new(),
                         start_sequence: 0,
                         done: true,
                         error: Some(format!("prefill failed: {e}")),
@@ -572,6 +574,7 @@ impl ServingCoordinator {
                 request_id: request.request_id,
                 phase: ResultPhase::FirstToken,
                 tokens: drained.tokens,
+                token_ids: drained.token_ids,
                 start_sequence: 0,
                 done: drained.done || frame.is_none(),
                 // The node's prompt-cache report rides only a successful
@@ -656,6 +659,7 @@ impl ServingCoordinator {
                                 request_id: request.request_id,
                                 phase: ResultPhase::Continuation,
                                 tokens: Vec::new(),
+                                token_ids: Vec::new(),
                                 start_sequence: 0,
                                 done: true,
                                 error: Some(format!(
@@ -689,6 +693,7 @@ impl ServingCoordinator {
                         request_id: request.request_id,
                         phase: ResultPhase::Continuation,
                         tokens: Vec::new(),
+                        token_ids: Vec::new(),
                         start_sequence: 0,
                         done: true,
                         error: Some(format!("decode handoff to {decode_peer} failed: {e}")),
@@ -827,6 +832,7 @@ impl ServingCoordinator {
                         request_id: meta.request_id,
                         phase: ResultPhase::Continuation,
                         tokens: drained.tokens,
+                        token_ids: drained.token_ids,
                         start_sequence: next_sequence,
                         done: false,
                         error: drained.error,
@@ -864,6 +870,7 @@ impl ServingCoordinator {
                     next_sequence
                 },
                 tokens: drained.tokens,
+                token_ids: drained.token_ids,
                 done: true,
                 error: drained.error,
                 generated_tokens: decode_generated,
@@ -884,6 +891,8 @@ impl ServingCoordinator {
 struct DrainedGeneration {
     /// Detokenized text pieces, in generation order.
     tokens: Vec<String>,
+    /// Ids for the emitted pieces, with missing provenance encoded as `-1`.
+    token_ids: Vec<i32>,
     /// `true` when a terminal [`GenerateEvent::Done`] was seen.
     done: bool,
     /// A generation error message, if one was emitted.
@@ -911,6 +920,7 @@ struct DrainedGeneration {
 /// usage even for byte-fallback tokenizers (issue #387).
 fn drain_generation_events(rx: &mpsc::Receiver<GenerateEvent>) -> DrainedGeneration {
     let mut tokens = Vec::new();
+    let mut token_ids = Vec::new();
     let mut done = false;
     let mut error = None;
     let mut completion_tokens = None;
@@ -919,9 +929,10 @@ fn drain_generation_events(rx: &mpsc::Receiver<GenerateEvent>) -> DrainedGenerat
             // b10621 sends a partial frame per decoded token, so a piece held
             // back by the stop matcher arrives as an empty string (#1477); a
             // drain that accumulates text has nothing to add for one.
-            GenerateEvent::Token(t, _) | GenerateEvent::TokenWithLogprobs(t, _, _) => {
+            GenerateEvent::Token(t, meta) | GenerateEvent::TokenWithLogprobs(t, meta, _) => {
                 if !t.is_empty() {
                     tokens.push(t);
+                    token_ids.push(meta.token_id.unwrap_or(-1));
                 }
             }
             GenerateEvent::Done(result) => {
@@ -938,6 +949,7 @@ fn drain_generation_events(rx: &mpsc::Receiver<GenerateEvent>) -> DrainedGenerat
     }
     DrainedGeneration {
         tokens,
+        token_ids,
         done,
         error,
         completion_tokens,

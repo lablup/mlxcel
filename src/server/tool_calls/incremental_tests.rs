@@ -174,6 +174,21 @@ fn assert_streams_like_final(
 const HERMES: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>";
 
 #[test]
+fn literal_bracket_thinking_opener_keeps_following_tool_call_live() {
+    let tools = [serde_json::from_value(serde_json::json!({
+        "type": "function", "function": {"name": "weather"}
+    }))
+    .unwrap()];
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    assert!(streamer.feed_literal("[").is_empty());
+    assert!(streamer.feed("THINK]").is_empty());
+    let events =
+        streamer.feed_literal(r#"<tool_call>{"name":"weather","arguments":{}}</tool_call>"#);
+    assert!(events.iter().any(|event| matches!(event,
+        ToolCallStreamEvent::Start { name, .. } if name == "weather")));
+}
+
+#[test]
 fn public_call_records_support_exhaustive_literals() {
     let parsed = crate::server::tool_calls::ParsedToolCall {
         name: "example".into(),
@@ -678,7 +693,7 @@ fn a_panicking_fragment_disables_the_streamer_and_keeps_the_plan_consistent() {
     let sent_events = streamer.feed(head);
     let sent = collect(&sent_events)[&0].arguments.clone();
     let lost = streamer.contained(|st| {
-        st.feed_inner(": \"Paris\"");
+        st.feed_inner(": \"Paris\"", 0);
         panic!("injected");
     });
     assert!(lost.is_empty());
