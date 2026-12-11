@@ -5557,15 +5557,17 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
 }
 
 /// Up to 8 rows run the W4A4 GEMMs on an 8-wide activation tile, up to 16 on
-/// a 16-wide one, and more on the 64-wide tiles (`W4A4Gemm` in the CUDA
-/// overlay's fp_qmv.cu, backed by the CUTLASS header overlays). The tile width
-/// does not change the K order, and the static activation scales make each
-/// row's quantization independent of the others, so a row must come out bit
-/// for bit the same in a 5-, 12- and 21-row call, and in a 300-row prefill
-/// call, which spans five 64-row tiles (the last one partial): its last row
-/// must also equal that row run alone. A narrow tile that read the wrong
-/// scale factors, ran past its first tile, or a prefill tile that wrote the
-/// wrong rows, breaks this.
+/// a 16-wide one, up to 32 on a 32-wide one, 33 to 64 rows the down GEMM on
+/// 32-wide tiles over scales padded to a 128-row block per tile, and more on
+/// the 64-wide tiles (`W4A4Gemm` in the CUDA overlay's fp_qmv.cu, backed by
+/// the CUTLASS header overlays). The tile width does not change the K order,
+/// and the static activation scales make each row's quantization independent
+/// of the others, so a row must come out bit for bit the same in a 5-, 12-,
+/// 21-, 40- and 64-row call, and in a 300-row prefill call, which spans five
+/// 64-row tiles (the last one partial): its last row must also equal that
+/// row run alone. A narrow tile that read the wrong scale factors, ran past
+/// its first tile, a second 32-wide tile that read the first one's scales,
+/// or a prefill tile that wrote the wrong rows, breaks this.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
@@ -5608,6 +5610,13 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
         run_from(299, 1)[..],
         "the 300-row call's last row against that row alone"
     );
+    for rows in [40, 64] {
+        assert_eq!(
+            run(rows)[..],
+            prefill[..(rows * m) as usize],
+            "{rows}-row call against the 300-row call"
+        );
+    }
     let first = 5 * m as usize;
     assert!(
         narrow8.iter().any(|v| *v != 0.0),

@@ -36,6 +36,12 @@
 // one block through a zero stride), but the TMEM scale address is not moved
 // per tile, so a narrow tile is only correct when the problem's N fits in the
 // first tile; the caller (mlxcel_nvfp4_w4a4_gemm in fp_qmv.cu) checks that.
+// A 32-wide tile instead reads a 128-row scale block of its own: the caller
+// writes row r's scales at padded row (r / 32) * 128 + r % 32 (Gemma 4
+// sm_100 report, Step 93), so each tile's scales start its block and no TMEM
+// offset is needed. Moving the TMEM scale address by one word per 32-wide
+// tile, the way upstream moves it by two for a 64-wide one, faults
+// (misaligned address).
 // The rest of the file is upstream. This copy is found ahead of the fetched
 // CUTLASS on the mlx target's include path (src/lib/mlxcelverse/CMakeLists.txt).
 #pragma once
@@ -133,7 +139,7 @@ struct CollectiveMma<
 
   using CtaShape_MNK = decltype(shape_div(TileShape{}, AtomThrShapeMNK{}));
   static_assert(shape<1>(CtaShape_MNK{}) == 192 or shape<1>(CtaShape_MNK{}) == 64 or
-      shape<1>(CtaShape_MNK{}) == 8 or shape<1>(CtaShape_MNK{}) == 16 or
+      shape<1>(CtaShape_MNK{}) == 8 or shape<1>(CtaShape_MNK{}) == 16 or shape<1>(CtaShape_MNK{}) == 32 or
       shape<1>(CtaShape_MNK{}) == 128 or shape<1>(CtaShape_MNK{}) == 256,
       "Cta N should be one of 64/128/192/256");
 
@@ -143,6 +149,7 @@ struct CollectiveMma<
   static constexpr int IsCtaN192 = shape<1>(CtaShape_MNK{}) == 192;
   static constexpr int IsCtaN64 = shape<1>(CtaShape_MNK{}) == 64;
   static constexpr int IsCtaNSmall = shape<1>(CtaShape_MNK{}) < 64;
+  static constexpr int IsCtaN32 = shape<1>(CtaShape_MNK{}) == 32;
   static constexpr int CtaNRepeat = 128 / shape<1>(CtaShape_MNK{});
   static int constexpr CTA_N_SF = cutlass::ceil_div(size<1>(CtaShape_MNK{}), Blk_MN{}) * Blk_MN{};
   // Tile shape used for partitioning Scale Factor B.
@@ -618,7 +625,16 @@ struct CollectiveMma<
 
     // Check for SFA SFB layout requirement
     const auto layout_sfa_ref = take<0,2>(Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(problem_shape_MNKL));
-    const auto layout_sfb_ref = take<0,2>(Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(problem_shape_MNKL));
+    // [mlxcel] A 32-wide tile takes its scales padded to a 128-row block per tile.
+    const auto layout_sfb_ref = [&] {
+      if constexpr (IsCtaN32) {
+        auto [M_, N_, K_, L_] = problem_shape_MNKL;
+        return take<0,2>(Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(
+            cute::make_shape(M_, int((N_ + 31) / 32 * 128), K_, L_)));
+      } else {
+        return take<0,2>(Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(problem_shape_MNKL));
+      }
+    }();
 
     implementable = implementable && (layout_sfa_ref == take<0,2>(args.layout_SFA));
     if (!implementable) {
@@ -744,6 +760,12 @@ struct CollectiveMma<
         auto new_stride = make_stride(make_stride(stride<0,0>(mSFB_tmp),
                                       make_stride(_0{}, stride<0,1>(mSFB_tmp))), stride<1>(mSFB_tmp), stride<2>(mSFB_tmp));
         return make_tensor(mSFB_tmp.data(), make_layout(new_shape, new_stride));
+      }
+      else if constexpr (IsCtaN32) {
+        // [mlxcel] A 32-wide tile reads its own 128-row scale block: the
+        // caller lays the activation scales out with row r at padded row
+        // (r / 32) * 128 + r % 32, so every tile's scales start the block.
+        return observed_tma_load_sfb_->get_tma_tensor(shape(layout_SFB_));
       }
       else if constexpr (IsCtaNSmall) {
         Tensor mSFB_tmp = observed_tma_load_sfb_->get_tma_tensor(shape(layout_SFB_));

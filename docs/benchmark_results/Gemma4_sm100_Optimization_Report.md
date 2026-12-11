@@ -1787,6 +1787,49 @@ With the cheaper issue, two warps a tile beat four again at head dim 512 (33.9 a
 
 The page-boundary arithmetic is new, and the existing tests could not see a mistake in it: each test row's pages were consecutive pool rows, so stepping from a page into the next pool row instead of the row's next page read the right keys. The 40-row test now writes every row's first half before any second half, so a row's pages break in the middle; taking the first key of the second page from the first page's base (`key <= brk`) fails it at RMS 2.9e-2, and the kernel as committed passes at the earlier RMS (3.246e-4 and 3.218e-4). The paged cache tests (179) pass.
 
+## Step 93: SGLang's tiles for the W4A4 MLP GEMMs at 17 to 64 rows
+
+A per-kernel breakdown of the 64-row decode step against SGLang's (median over about 380 steps each, 11.81 against 11.27 ms of kernels) puts the gaps at the sliding attention (+173 us a step), the MLP GEMMs (+264 us: gate+up 25.4 against 22.8 us a layer, down 18.6 against 16.8 us), the head norm, RoPE and KV write (+141 us) and the sampler (about +40 us). The sliding-layer q/k/v GEMM is not one: it takes 29.7 us a call against SGLang's 31.6; mlxcel runs the same cuBLAS kernel for the global layers' q projection, which made its per-step sum look larger.
+
+SGLang's MLP GEMMs are FlashInfer's persistent CuTe DSL kernel, which its autotuner runs at 64 rows as a 256-row tile on an SM pair with a 64-wide activation tile in a 4x1 cluster (gate+up, 132 CTAs) and a 32-wide activation tile in a 4x2 cluster (down, 88 CTAs). mlxcel's CUTLASS kernel is the same kind (sm_100 block-scaled, warp-specialized, CLC tile scheduler): with 215 KB of shared memory and 8 stages, the down projection ran on 21 SM pairs (42 SMs at about 81 GB/s each). A standalone harness of the same `W4A4Gemm` (CUDA graph of 60 launches over four weight copies) reproduces the server's times and checks every output bit against the 64-wide kernel:
+
+| B200, 64 rows | down 5376 x 21504 | gate+up 43008 x 5376 |
+|---|---|---|
+| 64-wide, 2x1 cluster (before) | 18.20 us | 24.79 us |
+| no-smem epilogue (9 stages instead of 8) | 18.01 | 25.44 |
+| 64-wide, 4x1 cluster | 18.78 | 23.97 |
+| 32-wide on the SM pair, padded scales | 17.17 | 25.17 |
+| 32-wide, 2x2 cluster | 17.11 | 26.79 |
+
+A 32-wide tile needed two changes to the CUTLASS overlay. CUTLASS keeps one 128-row scale block for the activation and moves the TMEM scale address by two words for the second 64-wide tile; moving it by one word for a 32-wide tile faults (misaligned address). Instead the 32-wide tile reads a 128-row block of its own: the activation quantization writes row r's scales at padded row (r / 32) * 128 + r % 32, so every tile's scales start its block. Up to 32 rows there is one tile and the layouts agree.
+
+| B200 harness | 17 rows | 32 rows | 48 rows | 64 rows | 96 rows |
+|---|---|---|---|---|---|
+| down, 64-wide | 18.10 | 18.14 | 18.14 | 18.20 | 18.52 |
+| down, 32-wide | 16.81 | 16.84 | 17.11 | 17.18 | 18.20 |
+| gate+up, 64-wide | 23.67 | 23.94 | 24.45 | 24.77 | 26.56 |
+| gate+up, 4x1 cluster | 23.52 | 23.81 | 23.63 | 23.94 | 29.26 |
+| gate+up, 32-wide | 23.32 | 23.50 | 24.98 | 25.17 | 29.36 |
+
+So `mlxcel_nvfp4_w4a4_gemm` now takes the 32-wide tile at 17 to 32 rows, and at 33 to 64 rows the 32-wide tile over padded scales when the weight's 256-row tiles times the 32-row tiles fit in half the SMs (the down projection; the MLP primitive asks `mlxcel_nvfp4_w4a4_wants_pad32` before quantizing) or the 4x1 cluster when the weight has more 256-row tiles than SM pairs (gate+up). `MLXCEL_NVFP4_W4A4_MID=0` keeps the 64-wide 2x1 kernel.
+
+| c=64 serving profile | Step 93 | Step 92 |
+|---|---|---|
+| gate+up GEMM | 24.4 us (grid 4x84) | 25.4 us |
+| down GEMM | 18.0 us (grid 4x21) | 18.6 us |
+| decode step at 64 rows (median) | 11.50 ms | 11.59 ms (SGLang 10.98) |
+
+| 512x128 | Step 93 | Step 92 |
+|---|---|---|
+| c=64, two rounds | 2877.0, 2840.6 tok/s (TPOT 14.67, 14.94 ms) | 2841.8, 2818.3 (15.00, 14.86) |
+| c=32, two rounds | 2091.2, 2138.4 (TPOT 10.51, 10.27) | 2131.6, 2053.2 (10.38, 10.69) |
+| c=16 | 1422.8 (8.69) | 1432.6 (8.71) |
+| c=8 | 887.4 (7.74) | 889.4 (7.75) |
+
+The step gains about 90 us (0.8%), under the serving runs' round-to-round spread. The sums do not change (one MMA chain along K per output), so greedy output is unchanged. `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` now also compares 40- and 64-row calls against the 300-row call; with the quantization writing unpadded scales while the down GEMM reads padded ones, it fails at 40 rows.
+
+FlashInfer's CuTe DSL kernel itself was not ported: it is compiled from Python at run time, and at the same tile mlxcel's CUTLASS kernel already matched it (Step 34). The remaining MLP gap is about 0.8 us a layer on gate+up.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1889,4 +1932,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
 | Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
+| W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

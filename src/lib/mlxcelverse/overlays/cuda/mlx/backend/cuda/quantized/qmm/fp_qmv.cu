@@ -1302,11 +1302,15 @@ namespace cu {
 // activation rows fit in one tile (checked in mlxcel_nvfp4_w4a4_gemm). This
 // is FlashInfer's decode tactic for these shapes (CuTe DSL
 // Sm100BlockScaledPersistentDenseGemmKernel, mma tile 128 x 8, swap_ab).
-template <typename TD, bool TwoSm = false, int TileN = 64>
+// A 32-wide tile reads one 128-row scale block per tile, so past 32 rows its
+// activation scales must be written padded (mlxcel_nvfp4_w4a4_wants_pad32).
+// ClusterM > 1 puts that many SM pairs (or SMs) in a cluster along the weight
+// rows, which share the activation tile through multicast.
+template <typename TD, bool TwoSm = false, int TileN = 64, int ClusterM = 1>
 struct W4A4Gemm {
   using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
   using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::Int<TileN>, cute::_256>;
-  using Cluster = cute::Shape<cute::Int<TwoSm ? 2 : 1>, cute::_1, cute::_1>;
+  using Cluster = cute::Shape<cute::Int<(TwoSm ? 2 : 1) * ClusterM>, cute::_1, cute::_1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm100,
       cutlass::arch::OpClassBlockScaledTensorOp,
@@ -1365,11 +1369,51 @@ w4a4_packed(cute::Stride<cute::Int<1>, IntT, int64_t> s, int rows, int cols) {
   return s;
 }
 
+inline bool w4a4_env_on(const char* name) {
+  const char* e = std::getenv(name);
+  return !(e && e[0] == '0' && e[1] == '\0');
+}
+
+// 17 to 64 activation rows (batched decode) on SM pairs (Gemma 4 sm_100
+// report, Step 93): a 32-wide tile, and past 32 rows either a 32-wide tile
+// over padded scales when the weight has few 256-row tiles (the down
+// projection) or the 64-wide tile in a 4x1 cluster when it has many
+// (gate+up). MLXCEL_NVFP4_W4A4_MID=0 keeps the 64-wide 2x1 kernel.
+inline bool w4a4_mid() {
+  static const bool on = w4a4_env_on("MLXCEL_NVFP4_W4A4_MID") &&
+      w4a4_env_on("MLXCEL_NVFP4_W4A4_2SM");
+  return on;
+}
+
 } // namespace cu
+
+bool mlxcel_nvfp4_w4a4_wants_pad32(
+    int rows,
+    int M,
+    Dtype out_dtype,
+    cu::CommandEncoder& encoder) {
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
+  if (!cu::w4a4_mid() || rows <= 32 || rows > 64 || M % 256 != 0 ||
+      out_dtype != bfloat16) {
+    return false;
+  }
+  static const int sm_count =
+      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+          encoder.device().cuda_device());
+  // Measured on a B200 at 64 rows: 5376 x 21504 18.2 to 17.2 us on 42 SM
+  // pairs, 16384 x 5376 10.5 to 12.0 us on 128 pairs.
+  return (M / 256) * ((rows + 31) / 32) <= sm_count / 2;
+#else
+  return false;
+#endif
+}
 
 // out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
 // tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
 // GEMM cannot take the shape, leaving the caller to its other paths.
+// `scales_x_pad32` says the activation scales of row r sit at padded row
+// (r / 32) * 128 + r % 32 (mlxcel_nvfp4_quant_static with pad32, as
+// mlxcel_nvfp4_w4a4_wants_pad32 asks); only the 32-wide tile reads that.
 bool mlxcel_nvfp4_w4a4_gemm(
     const array& xq,
     const array& scales_x_tiled,
@@ -1380,10 +1424,15 @@ bool mlxcel_nvfp4_w4a4_gemm(
     int rows,
     int M,
     int K,
-    cu::CommandEncoder& encoder) {
+    cu::CommandEncoder& encoder,
+    bool scales_x_pad32) {
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
   if (rows < 1 || M % 128 != 0 || K % 256 != 0 ||
       (out.dtype() != bfloat16 && out.dtype() != float16)) {
+    return false;
+  }
+  if (scales_x_pad32 &&
+      (out.dtype() != bfloat16 || M % 256 != 0 || rows > 64)) {
     return false;
   }
   bool launched = false;
@@ -1416,17 +1465,21 @@ bool mlxcel_nvfp4_w4a4_gemm(
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
   // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 2 for the 128-wide 2-SM
-  // tile, 16 or 32 for the 8- or 16-wide 1-SM tile.
+  // tile, 16 or 32 for the 8- or 16-wide 1-SM tile, 3 for the 64-wide 2-SM
+  // tile in a 4x1 cluster, 64 for the 32-wide 2-SM tile.
   auto run = [&](auto tag, auto n_tag) {
     using TD = decltype(tag);
     constexpr int kTag = decltype(n_tag)::value;
-    constexpr bool kTwo = kTag == 1 || kTag == 2;
+    constexpr bool kTwo = kTag == 1 || kTag == 2 || kTag == 3 || kTag == 64;
     constexpr int kTileN = kTag >= 16 ? kTag / 2 : (kTag == 2 ? 128 : 64);
-    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN>::Kernel;
-    if (kTwo && M % 256 != 0) {
+    constexpr int kClusterM = kTag == 3 ? 2 : 1;
+    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN, kClusterM>::Kernel;
+    if (kTwo && M % (256 * kClusterM) != 0) {
       return;
     }
-    if (kTileN < 64 && rows > kTileN) {
+    // A 32-wide tile reads padded scales past its first tile; the narrower
+    // ones read only their first tile's scales.
+    if (kTileN == 32 ? (rows > 32 && !scales_x_pad32) : (kTileN < 64 && rows > kTileN)) {
       return;
     }
     using Main = typename Kernel::CollectiveMainloop;
@@ -1438,7 +1491,8 @@ bool mlxcel_nvfp4_w4a4_gemm(
     auto sD = cu::w4a4_packed(typename Kernel::StrideD{}, M, rows);
     auto shape = cute::make_shape(M, rows, K, 1);
     auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
-    auto lSFB = Sm::tile_atom_to_shape_SFB(shape);
+    auto lSFB = Sm::tile_atom_to_shape_SFB(cute::make_shape(
+        M, kTileN == 32 ? (rows + 31) / 32 * 128 : rows, K, 1));
     static const int sm_count =
         cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
             encoder.device().cuda_device());
@@ -1476,7 +1530,7 @@ bool mlxcel_nvfp4_w4a4_gemm(
         kernel,
         grid,
         block,
-        dim3{kTwo ? 2u : 1u, 1, 1},
+        dim3{(kTwo ? 2u : 1u) * kClusterM, 1, 1},
         uint32_t(smem),
         params);
     launched = true;
@@ -1487,11 +1541,31 @@ bool mlxcel_nvfp4_w4a4_gemm(
   encoder.set_input_array(scales_w_tiled);
   encoder.set_input_array(alpha);
   encoder.set_output_array(out);
+  if (scales_x_pad32) {
+    run(cutlass::bfloat16_t{}, std::integral_constant<int, 64>{});
+    return launched;
+  }
+  static const int sm_count_pairs =
+      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+          encoder.device().cuda_device()) / 2;
   if (out.dtype() == bfloat16) {
     if (narrow && rows <= 8) {
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 16>{});
     } else if (narrow && rows <= 16) {
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 32>{});
+    }
+    // 17 to 32 rows fit one 32-wide tile, whose scales need no padding. On a
+    // B200 at 32 rows: 5376 x 21504 18.1 to 16.8 us, 43008 x 5376 23.9 to
+    // 23.5 us, the sums unchanged.
+    if (cu::w4a4_mid() && !launched && rows > 16 && rows <= 32) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 64>{});
+    }
+    // More 256-row tiles than SM pairs: a 4x1 cluster shares the activation
+    // tile between two pairs. On a B200 at 64 rows, 43008 x 5376 24.8 to
+    // 23.9 us; the 21-tile down projection lost 0.6 us this way.
+    if (cu::w4a4_mid() && !launched && rows > 32 && rows <= 64 &&
+        M / 256 > sm_count_pairs) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 3>{});
     }
     if (two_sm && !launched && wide && rows >= 128) {
       run(cutlass::bfloat16_t{}, std::integral_constant<int, 2>{});
@@ -1538,7 +1612,8 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
     const float* __restrict__ input_scale,
     uint8_t* __restrict__ xq,
     uint8_t* __restrict__ scales_tiled,
-    int tiled_cols) {
+    int tiled_cols,
+    bool pad32) {
   const int64_t t = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
   const int64_t gi = t / quant_static_lanes;
   const int lane = static_cast<int>(t % quant_static_lanes);
@@ -1579,8 +1654,10 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
       *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
   *reinterpret_cast<uint16_t*>(xq + gi * 8 + lane * 2) = q;
   if (lane == 0) {
-    const int64_t word = ((row / 128) * (tiled_cols / 4) + col / 4) * 128 +
-        (row % 32) * 4 + ((row / 32) % 4);
+    // Padded for the 32-wide GEMM tile: row r at (r / 32) * 128 + r % 32.
+    const int64_t srow = pad32 ? (row / 32) * 128 + row % 32 : row;
+    const int64_t word = ((srow / 128) * (tiled_cols / 4) + col / 4) * 128 +
+        (srow % 32) * 4 + ((srow / 32) % 4);
     scales_tiled[word * 4 + (col % 4)] = sc.storage;
   }
 }
@@ -1593,7 +1670,8 @@ void mlxcel_nvfp4_quant_static(
     const array& input_scale,
     array& xq,
     array& scales_tiled,
-    cu::CommandEncoder& encoder) {
+    cu::CommandEncoder& encoder,
+    bool pad32) {
   encoder.set_input_array(a);
   encoder.set_input_array(input_scale);
   encoder.set_output_array(xq);
@@ -1625,7 +1703,8 @@ void mlxcel_nvfp4_quant_static(
             gpu_ptr<float>(input_scale),
             gpu_ptr<uint8_t>(xq),
             gpu_ptr<uint8_t>(scales_tiled),
-            tiled_cols);
+            tiled_cols,
+            pad32);
       };
       if (gelu_mul) {
         launch(cu::mlxcel_nvfp4_quant_static<T, true>);

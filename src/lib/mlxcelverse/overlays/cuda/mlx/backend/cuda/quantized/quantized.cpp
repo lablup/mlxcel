@@ -82,6 +82,12 @@ bool mlxcel_nvfp4_w4a4_gemm(
     int rows,
     int M,
     int K,
+    cu::CommandEncoder& encoder,
+    bool scales_x_pad32 = false);
+bool mlxcel_nvfp4_w4a4_wants_pad32(
+    int rows,
+    int M,
+    Dtype out_dtype,
     cu::CommandEncoder& encoder);
 void mlxcel_nvfp4_quant_static(
     const array& a,
@@ -89,7 +95,8 @@ void mlxcel_nvfp4_quant_static(
     const array& input_scale,
     array& xq,
     array& scales_tiled,
-    cu::CommandEncoder& encoder);
+    cu::CommandEncoder& encoder,
+    bool pad32 = false);
 bool fp_qmv_tc_rows(
     const array& x,
     const array& w,
@@ -1149,22 +1156,28 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
       encoder.add_temporary(a);
       return a;
     };
-    auto quantized = [&](int k) {
-      auto [po, pi] = get_padded_scale_dims(rows, k / 16);
+    // `pad32` scales put row r at (r / 32) * 128 + r % 32 for the 32-wide
+    // GEMM tile (mlxcel_nvfp4_w4a4_wants_pad32).
+    auto quantized = [&](int k, bool pad32) {
+      auto [po, pi] =
+          get_padded_scale_dims(pad32 ? (rows + 31) / 32 * 128 : rows, k / 16);
       return std::make_pair(alloc({rows, k / 8}, uint32), alloc({po, pi}, uint8));
     };
-    auto [xq, sx] = quantized(K);
+    auto [xq, sx] = quantized(K, false);
     mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
     array gu = alloc({rows, N2}, x.dtype());
     array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
     array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
-    auto [hq, sh] = quantized(N);
+    const bool pad_down =
+        mlxcel_nvfp4_w4a4_wants_pad32(rows, M, out.dtype(), encoder);
+    auto [hq, sh] = quantized(N, pad_down);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wgu, sgu, inputs[7], gu, rows, N2, K, encoder)) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] gate/up GEMM rejected the shape");
     }
-    mlxcel_nvfp4_quant_static(gu, true, inputs[6], hq, sh, encoder);
-    if (!mlxcel_nvfp4_w4a4_gemm(hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder)) {
+    mlxcel_nvfp4_quant_static(gu, true, inputs[6], hq, sh, encoder, pad_down);
+    if (!mlxcel_nvfp4_w4a4_gemm(
+            hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder, pad_down)) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] down GEMM rejected the shape");
     }
   }

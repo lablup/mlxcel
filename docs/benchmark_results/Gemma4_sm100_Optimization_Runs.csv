@@ -722,3 +722,8 @@ s92-01,2026-12-11,92-ring-issue,harness,stream-K launch (equal tile runs per res
 s92-02,2026-12-11,92-ring-issue,harness,per-tile page bases in the copy issue; d512 pairs 3 stages,nvcc -O3,n/a,64 rows 580 tokens,sliding attention,56.4,us,"61.1 before; global 33.9 vs 38.7 (quad) / 36.7 (quad with new issue)"
 s92-03,2026-12-11,92-ring-issue,profile,all Step 92 changes,test-fast,on,512x128 c=64,sliding attention,56.6,us,"61.9 before; global 32.5 vs 36.7; step 11.59 vs 11.93 ms"
 s92-04,2026-12-11,92-ring-issue,serving,all Step 92 changes,test-fast,on,512x128 c=64,TPOT,14.78,ms,"Step 91 15.24; round 2 14.84 vs 15.11; tok/s 2897.0/2856.3 vs 2813.8/2873.6; c=32 x3 2047.5/2075.1/2098.1 vs 2071.2/2065.9/2055.3; c=16 1437.0 vs 1416.3; c=8 888.6 vs 884.3"
+s93-01,2026-12-11,93-w4a4-mid,harness,64-wide 2SM no-smem epilogue (9 stages),nvcc -O3,n/a,64 rows,down GEMM,18.01,us,"18.20 before; gate+up 25.44 vs 24.79; negative"
+s93-02,2026-12-11,93-w4a4-mid,harness,32-wide 2SM tile over padded activation scales,nvcc -O3,n/a,64 rows,down GEMM,17.17,us,"18.20 before; bit-identical; TMEM one-word shift faulted"
+s93-03,2026-12-11,93-w4a4-mid,harness,64-wide 2SM tile in a 4x1 cluster,nvcc -O3,n/a,64 rows,gate+up GEMM,23.97,us,"24.79 before; bit-identical"
+s93-04,2026-12-11,93-w4a4-mid,profile,all Step 93 changes,test-fast,on,512x128 c=64,decode step,11.50,ms,"11.59 before; gate+up 24.4 vs 25.4 us; down 18.0 vs 18.6 us"
+s93-05,2026-12-11,93-w4a4-mid,serving,all Step 93 changes,test-fast,on,512x128 c=64,TPOT,14.67,ms,"Step 92 15.00; round 2 14.94 vs 14.86; c=32 10.51/10.27 vs 10.38/10.69; within noise"
