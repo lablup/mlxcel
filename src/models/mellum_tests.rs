@@ -408,6 +408,7 @@ fn logits_of(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// next decode step's logits are identical (issue #3263).
 #[test]
 fn sliding_rollback_after_verify_matches_shorter_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = [1, 5, 2, 7, 3, 6, 4];
     let block = [2, 6, 1];
     let next = [5];
