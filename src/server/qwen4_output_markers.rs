@@ -192,12 +192,22 @@ pub(crate) fn append_structural_range(ranges: &mut Vec<Range<usize>>, range: Ran
 /// it with a later, ordinary token's id, which would turn a real `</think>`
 /// into text. Every held part of a marker either starts at its `<` or ends at
 /// its `>`, so such a request keeps today's marker matching.
+///
+/// A stop string that spells a whole thinking marker (`[THINK]` or
+/// `◁think▷` in a longer stop) can make the matcher hold that spelling to
+/// the end of the stream. The end-of-stream flush carries no token id, and a
+/// piece without an id keeps marker matching, so the stream would open or
+/// close a block on text the non-streamed parse keeps literal. Such a request
+/// keeps marker matching too.
 pub(crate) fn stream_controls(
     controls: Option<&ThinkControls>,
     stop_sequences: Option<&[String]>,
 ) -> Option<ThinkControls> {
-    let stop_may_hold_a_marker =
-        stop_sequences.is_some_and(|stops| stops.iter().any(|stop| stop.contains(['<', '>'])));
+    let stop_may_hold_a_marker = stop_sequences.is_some_and(|stops| {
+        stops.iter().any(|stop| {
+            stop.contains(['<', '>']) || thinking_spellings().any(|marker| stop.contains(marker))
+        })
+    });
     if stop_may_hold_a_marker {
         return None;
     }

@@ -425,6 +425,38 @@ fn a_stop_string_with_an_angle_bracket_keeps_marker_matching() {
     assert!(stream_controls(None, None).is_none());
 }
 
+/// A stop string that spells a whole thinking marker can hold that spelling
+/// until the end-of-stream flush, which carries no token id and so keeps
+/// marker matching. The stream would then open a block on text the
+/// non-streamed parse keeps literal, so such a request keeps marker matching.
+#[test]
+fn a_stop_string_spelling_a_thinking_marker_keeps_marker_matching() {
+    let controls = paths().remove(0).controls();
+    // The divergence the gate avoids: a held `[THINK]` flushed without an id
+    // opens a block on the stream, while the ids say it is ordinary text.
+    let mut filter = StreamFilter::new();
+    let mut reasoning = String::new();
+    for (piece, id) in [("answer ", Some(361)), ("[THINK]x", None)] {
+        let out = feed_with_provenance(Some(&controls), &mut filter, piece, id);
+        reasoning.push_str(out.reasoning.as_deref().unwrap_or_default());
+    }
+    reasoning.push_str(filter.flush().reasoning.as_deref().unwrap_or_default());
+    assert_eq!(reasoning, "x");
+
+    for stop in ["[THINK]!", "x[/THINK]", "◁think▷.", "◁/think▷"] {
+        assert!(
+            stream_controls(Some(&controls), Some(&[stop.into()])).is_none(),
+            "{stop}"
+        );
+    }
+    for stop in ["[THINK", "[END]", "think"] {
+        assert!(
+            stream_controls(Some(&controls), Some(&[stop.into()])).is_some(),
+            "{stop}"
+        );
+    }
+}
+
 /// Only a Qwen4 model with single-token Qwen-style markers gets controls.
 #[test]
 fn only_qwen4_single_token_markers_get_controls() {
