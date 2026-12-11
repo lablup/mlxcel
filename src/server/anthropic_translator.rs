@@ -105,7 +105,16 @@ pub(crate) fn anthropic_request_to_chat_with_groups(
     let mut messages: Vec<Message> = Vec::new();
     let mut extra_body_fields =
         crate::server::types::request::image_geometry_fields(&request.extra);
-    if let Some(control) = request.extra.get("context_management") {
+    // Only the mlxcel compaction array is carried. Anthropic's own
+    // `context_management` is an object (`{"edits": [...]}`, the context
+    // editing beta) that clients such as Claude Code send on their own; it was
+    // ignored before compaction existed and stays ignored, so it neither
+    // fails validation nor disables compaction.
+    if let Some(control) = request
+        .extra
+        .get("context_management")
+        .filter(|control| control.is_array() || control.is_null())
+    {
         extra_body_fields.insert("context_management".to_string(), control.clone());
     }
 

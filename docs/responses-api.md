@@ -605,8 +605,10 @@ count reaches the threshold.
 Omit the field or send `null` to compact only at the window limit. Send
 `"context_management": []` to bypass compaction and use the route's normal
 prompt admission. Messages accepts the same array as Chat Completions.
-The Responses-specific `compaction_trigger` input item and the Anthropic
-beta `context_management.edits` object are outside this extension.
+The Responses-specific `compaction_trigger` input item is outside this
+extension. On Messages, Anthropic's own object-shaped `context_management`
+(the `edits` context editing beta) is ignored, as it was before compaction
+existed: it neither fails validation nor disables compaction.
 
 Compaction keeps the system instructions, the latest user turn and recent
 whole turns. It preserves tool-call/result groups and uses the same

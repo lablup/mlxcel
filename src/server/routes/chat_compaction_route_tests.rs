@@ -320,6 +320,32 @@ async fn disabled_and_below_threshold_dispatch_only_original_history() {
 }
 
 #[tokio::test]
+async fn messages_ignores_anthropic_context_editing_object() {
+    // Anthropic's own `context_management` (the context editing beta) is an
+    // object that clients send unprompted; it must neither fail validation
+    // nor turn compaction off.
+    let edits = json!({"edits": [{"type": "clear_tool_uses_20250919"}]});
+    let h = Harness::new(2048);
+
+    let mut body = history(MESSAGES, false, 0);
+    body["context_management"] = edits.clone();
+    let (status, reply) = h.post(MESSAGES, &body, &[ANSWER]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let prompts = h.drain_prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(!prompts[0].contains(SUMMARY_INSTRUCTION));
+
+    let mut body = history(MESSAGES, false, 1500);
+    body["context_management"] = edits;
+    let (status, reply) = h.post(MESSAGES, &body, &[HANDOFF, ANSWER]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_reply(MESSAGES, false, &reply);
+    let prompts = h.drain_prompts();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains(SUMMARY_INSTRUCTION));
+}
+
+#[tokio::test]
 async fn oversized_latest_turn_and_invalid_control_fail_before_sse() {
     for route in [CHAT, MESSAGES] {
         let h = Harness::new(2048);
