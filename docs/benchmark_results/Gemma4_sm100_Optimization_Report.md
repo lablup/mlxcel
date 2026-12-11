@@ -28,6 +28,17 @@ Same checkpoint copy, one B200, OpenAI chat endpoint, `vllm bench serve` as the 
 | mlxcel-server, defaults (4 slots) | 24.02 ms | 631.3 ms | 34.7 | 93.1 | 91.4 | 40.65 ms |
 | mlxcel-bench-decode (engine path, not a server) | 12.0 ms | 113 ms prefill | 83 | | | |
 
+**Where it stands after Step 96** (512x128 with Gemma sampling, SGLang 1.0.0 with the same sampling from Steps 81 and 84; mlxcel `--parallel c --ctx-size 131072`, `test-fast` build):
+
+| c | mlxcel tok/s (TPOT) | SGLang tok/s (TPOT) | ratio |
+|---|---|---|---|
+| 8 | 892.5 (7.73 ms) | 903.5, 900.1 (7.60 ms) | 99% |
+| 16 | 1439.0 (8.67 ms) | 1515 (8.4 ms) | 95% |
+| 32 | 2107.8 (10.21 ms) | 2398 (9.6 ms) | 88% |
+| 64 | 2855.6 to 2885.9 (14.7 to 14.9 ms) | 3412 (13.3 ms) | 84% |
+
+The median 64-row decode step under nsys is 11.37 ms against SGLang's 10.98. Per step, mlxcel is behind on the MLP GEMMs (about +170 us), the global layers' head norm and RoPE (+141 us, partly because that kernel shares the GPU with the k/v GEMM on another stream), the sliding attention (55.0 against 52.5 us a layer, +125 us) and the sampler (+40 us), and ahead on the q/k/v GEMM. The rest of this section is the comparison as it stood at the start of the work.
+
 The served path is the gap. Single-stream server decode (22.5 ms) is almost twice the engine path's (12.0 ms), and batched decode cost grows close to linearly with the batch (22.5, 74.9 and 187.6 ms per step at 1, 8 and 32 rows), where vLLM and SGLang stay between 6.9 and 10.4 ms. Making mlxcel faster than vLLM starts with the server's batched decode path, then single-stream decode and prefill.
 
 Published numbers for this model on B200 or B300 at batch 1 do not exist that we could find: the only B200 figure for the NVFP4 checkpoint is NVIDIA's Dynamo / TensorRT-LLM agentic run at concurrency 192 with MTP (57 tok/s per user, 1097 output tok/s per GPU, 64K median input; https://docs.nvidia.com/dynamo/latest/recipes/gemma-4-31b). The nearest single-user points are a vendor page reporting 110 tok/s for the NVFP4 checkpoint under vLLM on one GB300 and SGLang's cookbook reporting 79.6 tok/s for 31B on two H200 at TP2.
@@ -1982,9 +1993,10 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norms at 64 decode rows (Step 85) | done: c=64 +3.5 to 4.9%, c=8 unchanged |
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
-| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
+| Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; Step 96: sliding 55.0 us; open: sliding 55.0 against 52.5 us SGLang, global 32.5 against 29.8 |
 | Head norm and RoPE, four heads a block sharing the angle table | done, Step 94: global q 10.6 to 10.0 us, global k/v 5.8 to 4.4 us, step 11.50 to 11.47 ms; the angles cost about 1 us of the global query kernel |
 | Head-dim-256 ring: three warps a CTA when it saves a wave | done, Step 96: sliding layer 56.6 to 55.0 us at 64 rows; c=32 TPOT 10.54 to 10.21 ms |
-| W4A4 GEMM tactic autotuning (FlashInfer-style, cached per device) | done, Step 95: on by default; keeps the hand-chosen tactics for Gemma 4 on the B200; next: cuBLAS bf16 GEMMs and the attention ring configuration |
+| W4A4 GEMM tactic autotuning (FlashInfer-style, cached per device) | done, Step 95: on by default; keeps the hand-chosen tactics for Gemma 4 on the B200; the ring kernels can not take it (MLX custom kernels in the graph, time set by each row's length), so Step 96 chose their warps by a wave rule instead; the cuBLAS bf16 GEMMs already beat SGLang's per call |
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
+| 64-row decode step against SGLang (11.37 against 10.98 ms after Step 96) | open: MLP GEMMs +170 us a step (gate+up 24.4 against 22.8 us), global head norm and RoPE +141 us (concurrent with the k/v GEMM), sliding attention +125 us, sampler +40 us |
