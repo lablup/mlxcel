@@ -669,8 +669,8 @@ impl ResponsesCompactionBackend<'_> {
 
 /// Count the actual template and media expansion through the input-token path.
 ///
-/// Used by: ResponsesCompactionBackend, ChatCompactionBackend.
-pub(super) async fn count_compaction_prompt(
+/// Used by: ResponsesCompactionBackend.
+async fn count_compaction_prompt(
     state: &AppState,
     live: &std::sync::Arc<LiveSettings>,
     chat: ChatCompletionRequest,

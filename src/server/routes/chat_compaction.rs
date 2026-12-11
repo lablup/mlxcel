@@ -255,18 +255,34 @@ async fn compact(
 struct ChatGroup(Vec<Message>);
 
 fn group_messages(messages: &[Message], groups: Option<&[usize]>) -> Vec<ChatGroup> {
-    let Some(groups) = groups else {
-        return messages
+    let ungrouped = || {
+        messages
             .iter()
             .cloned()
             .map(|message| ChatGroup(vec![message]))
-            .collect();
+            .collect()
+    };
+    let Some(groups) = groups else {
+        return ungrouped();
     };
     let mut items = Vec::new();
     let (instructions, conversation): (Vec<_>, Vec<_>) = messages
         .iter()
         .cloned()
         .partition(|message| message.role == Role::System);
+    // The sizes come from the translator's own walk. Should they ever stop
+    // covering the conversation exactly, grouping would drop the leftover
+    // messages (or index an empty group), so fall back to one message per
+    // item: the call/result bookkeeping in `safe_boundaries` still keeps a
+    // tool exchange from being split.
+    if groups.contains(&0) || groups.iter().sum::<usize>() != conversation.len() {
+        tracing::warn!(
+            groups = groups.len(),
+            messages = conversation.len(),
+            "Messages compaction groups do not cover the conversation; compacting per message"
+        );
+        return ungrouped();
+    }
     items.extend(
         instructions
             .into_iter()
@@ -278,7 +294,6 @@ fn group_messages(messages: &[Message], groups: Option<&[usize]>) -> Vec<ChatGro
             .iter()
             .map(|&size| ChatGroup(conversation.by_ref().take(size).collect())),
     );
-    debug_assert!(conversation.next().is_none());
     items
 }
 
@@ -421,12 +436,22 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
         let request = self.summary_request(head);
         let summary = auto_summary_tokens(self.context);
         let retry = auto_retry_tokens(self.context, summary);
-        let prepared = self
-            .fitting_summary
-            .lock()
-            .unwrap()
-            .take()
-            .expect("summary fit was checked");
+        let cached = self.fitting_summary.lock().unwrap().take();
+        let prepared = match cached {
+            Some(prepared) => prepared,
+            // `compact_history` checks the fit of every head it summarizes,
+            // so this only runs if that order ever changes.
+            None => match self.prepare_summary(head).await? {
+                (prepared, true) => prepared,
+                (_, false) => {
+                    return Err(CompactionError::ContextLengthExceeded(
+                        "the summary prompt and output budget exceed the active context \
+                         window; original context preserved"
+                            .to_string(),
+                    ));
+                }
+            },
+        };
         summarize_with_retry(summary, (retry > summary).then_some(retry), |budget| {
             let mut request = request.clone();
             request.params.max_tokens = Some(budget);
@@ -436,6 +461,22 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
     }
 
     async fn summary_fits(&self, head: &[ChatGroup]) -> Result<bool, CompactionError> {
+        let (prepared, fits) = self.prepare_summary(head).await?;
+        // The binary search selects its last successful probe.
+        if fits {
+            *self.fitting_summary.lock().unwrap() = Some(prepared);
+        }
+        Ok(fits)
+    }
+}
+
+impl ChatCompactionBackend<'_> {
+    /// Render and count the summary request for `head`, and whether it plus
+    /// the largest summary budget fits the window.
+    async fn prepare_summary(
+        &self,
+        head: &[ChatGroup],
+    ) -> Result<(PreparedChatRequest, bool), CompactionError> {
         let request = self.summary_request(head);
         // Use server-selected kwargs and no reasoning-echo or KV cache scope.
         let mut prepared = prepare_chat_request_with_cache_and_video_allowlist(
@@ -455,11 +496,7 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
         let budget =
             resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
         let fits = count.saturating_add(budget) <= self.context;
-        // The binary search selects its last successful probe.
-        if fits {
-            *self.fitting_summary.lock().unwrap() = Some(prepared);
-        }
-        Ok(fits)
+        Ok((prepared, fits))
     }
 }
 

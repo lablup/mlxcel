@@ -940,3 +940,33 @@ async fn explicit_threshold_leaves_media_on_a_generation_only_worker() {
         assert!(!jobs[0].count_prompt_only);
     }
 }
+
+#[test]
+fn mismatched_message_groups_fall_back_to_one_message_per_item() {
+    use crate::server::types::request::Role;
+
+    let messages = [Role::System, Role::User, Role::Assistant, Role::User]
+        .into_iter()
+        .enumerate()
+        .map(|(index, role)| super::message(role, format!("message {index}")))
+        .collect::<Vec<_>>();
+    let texts = |items: &[super::ChatGroup]| {
+        super::flatten(items)
+            .iter()
+            .map(|message| message.content.text())
+            .collect::<Vec<_>>()
+    };
+    let all: Vec<String> = (0..4).map(|index| format!("message {index}")).collect();
+
+    // Groups that cover the conversation keep their shape.
+    let grouped = super::group_messages(&messages, Some(&[2, 1]));
+    assert_eq!(grouped.len(), 3);
+    assert_eq!(texts(&grouped), all);
+
+    // Too few, too many, or an empty group never drops or panics.
+    for groups in [&[1][..], &[2, 2], &[0, 3]] {
+        let items = super::group_messages(&messages, Some(groups));
+        assert_eq!(items.len(), 4, "{groups:?}");
+        assert_eq!(texts(&items), all, "{groups:?}");
+    }
+}
