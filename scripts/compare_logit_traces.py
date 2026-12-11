@@ -95,6 +95,14 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    for i, (a, b) in enumerate(zip(ref, cand)):
+        if a[:2] != b[:2]:
+            print(
+                f"traces cover different chunk/position coordinates at index {i}: "
+                f"reference {a[:2]}, candidate {b[:2]}; they are not comparable",
+                file=sys.stderr,
+            )
+            return 2
     mismatched = [i for i, (a, b) in enumerate(zip(ref, cand)) if a[2] != b[2]]
     if mismatched:
         print(
