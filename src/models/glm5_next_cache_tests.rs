@@ -148,3 +148,33 @@ fn layer_state_keeps_the_buffer_and_counts_it_once() {
         .sum();
     assert_eq!(rec.nbytes(), slots);
 }
+
+#[test]
+fn a_state_whose_offset_outruns_its_buffer_is_refused() {
+    let _rt = runtime();
+    let model = load_model();
+    let (prompt, _) = prompt_tokens();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("prefill"),
+    );
+    // A restored state that claims more tokens than its latent holds would
+    // append past the buffer; the forward must refuse it, not panic.
+    let rec = state[1].as_recurrent_mut().expect("recurrent");
+    let capacity = mlxcel_core::array_shape(rec.get(SPARSE_FULL_SLOTS[0]).expect("latent"))[1];
+    rec.offset = capacity + 1;
+    let ids = mlxcel_core::from_slice_i32(&[prompt[0]], &[1, 1]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    let err = model
+        .forward_layer_state(&request, &mut [&mut state])
+        .err()
+        .expect("an overrun state is refused");
+    assert!(err.contains("rows, its offset needs"), "{err}");
+    // The refused state keeps its tensors.
+    let rec = state[1].as_recurrent().expect("recurrent");
+    assert!(rec.get(SPARSE_FULL_SLOTS[0]).is_some(), "latent kept");
+}

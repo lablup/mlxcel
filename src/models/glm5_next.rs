@@ -68,7 +68,7 @@ pub(crate) mod attention;
 pub(crate) mod sanitize;
 
 use attention::{Glm5NextSparseAttention, LATENT_STEP, SparseCache, TopkSelection, pool_step};
-use mlxcel_core::cache::step_rows::StepRows;
+use mlxcel_core::cache::step_rows::{StepRows, rows_along};
 
 /// Default EOS ids (`<|endoftext|>`, `<|user|>`, `<|observation|>`).
 const DEFAULT_EOS_TOKEN_IDS: [i32; 3] = [154820, 154827, 154829];
@@ -861,6 +861,7 @@ impl LayerCache {
         mixer: Glm5NextMixer,
         layer_idx: usize,
         pool_step: i32,
+        kpool: i32,
     ) -> Result<Self, String> {
         let Some(rec) = state.as_recurrent_mut() else {
             return Err(format!(
@@ -868,6 +869,24 @@ impl LayerCache {
                 state.storage_name()
             ));
         };
+        // A step-grown buffer must hold every row its offset claims, or the
+        // next append would run past it; refuse the state instead (a restored
+        // snapshot that does not match its token count, say).
+        match mixer {
+            Glm5NextMixer::Linear => {}
+            Glm5NextMixer::SparseFull => {
+                require_rows(rec, SPARSE_FULL_SLOTS[0], rec.offset, layer_idx)?;
+                require_rows(
+                    rec,
+                    SPARSE_FULL_SLOTS[3],
+                    rec.offset / kpool.max(1),
+                    layer_idx,
+                )?;
+            }
+            Glm5NextMixer::SparseShared => {
+                require_rows(rec, SPARSE_SHARED_SLOTS[0], rec.offset, layer_idx)?;
+            }
+        }
         Ok(match mixer {
             Glm5NextMixer::Linear => Self::Linear(KimiK3DeltaCache {
                 conv: rec.take(LINEAR_SLOTS[0]),
@@ -931,6 +950,27 @@ impl LayerCache {
         };
         out.extend(parts.into_iter().flatten().map(|a| a as *const MlxArray));
     }
+}
+
+/// `Err` unless slot `name` of `rec` holds at least `need` rows.
+fn require_rows(
+    rec: &RecurrentState,
+    name: &str,
+    need: i32,
+    layer_idx: usize,
+) -> Result<(), String> {
+    if need < 0 {
+        return Err(format!(
+            "glm5_next forward: layer {layer_idx} has a negative offset ({need} {name} rows)"
+        ));
+    }
+    let have = rec.get(name).map_or(0, |a| rows_along(a, 1));
+    if have < need {
+        return Err(format!(
+            "glm5_next forward: layer {layer_idx} {name} holds {have} rows, its offset needs {need}"
+        ));
+    }
+    Ok(())
 }
 
 /// A step-grown slot and its in-place write proof, moved out of `rec`.
@@ -1068,6 +1108,8 @@ pub struct Glm5NextModel {
     eos_token_ids: Vec<i32>,
     /// Rows a sparse layer's pooled-key buffer grows by ([`pool_step`]).
     pool_rows_step: i32,
+    /// Tokens per indexer pool (`index_kpool`).
+    index_kpool: i32,
     /// Layer state of the id-less single-sequence run (the CLI generator).
     fallback: RefCell<Vec<LayerState>>,
 }
@@ -1106,6 +1148,7 @@ impl Glm5NextModel {
             act_dtype,
             eos_token_ids: config.eos_token_ids(),
             pool_rows_step: pool_step(config.index_kpool as i32),
+            index_kpool: config.index_kpool as i32,
             fallback,
         })
     }
@@ -1190,7 +1233,7 @@ impl Glm5NextModel {
         }
         let mut caches = Vec::with_capacity(state.len());
         for (i, (layer, &mixer)) in state.iter_mut().zip(&self.mixers).enumerate() {
-            match LayerCache::take(layer, mixer, i, self.pool_rows_step) {
+            match LayerCache::take(layer, mixer, i, self.pool_rows_step, self.index_kpool) {
                 Ok(cache) => caches.push(cache),
                 Err(e) => {
                     for (layer, cache) in state.iter_mut().zip(caches) {

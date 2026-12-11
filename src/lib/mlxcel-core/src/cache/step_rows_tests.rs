@@ -113,3 +113,16 @@ fn inplace_appends_never_change_rows_a_shared_snapshot_holds() {
         "the owner never sees the restored rows"
     );
 }
+
+#[test]
+fn replacing_a_recurrent_slot_drops_its_marker() {
+    let mut rec = super::RecurrentState::with_slots(&["latent"]);
+    let first = rows(&[1.0]);
+    let marker = OwnWriteMarker::new(&first, 1);
+    rec.put("latent", Some(first));
+    rec.put_marker("latent", Some(marker));
+    // A restore installs a different tensor: the old proof (and the old
+    // buffer it holds) must go with it.
+    rec.put("latent", Some(rows(&[2.0])));
+    assert!(rec.take_marker("latent").is_none());
+}

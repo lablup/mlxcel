@@ -227,8 +227,14 @@ impl RecurrentState {
     }
 
     /// Store `tensor` under `name`, keeping the slot's position when it
-    /// already exists and appending it otherwise.
+    /// already exists and appending it otherwise. Drops the slot's in-place
+    /// write proof: it no longer describes the stored tensor, and keeping it
+    /// would hold the replaced buffer alive (re-attach one with
+    /// [`Self::put_marker`]).
     pub fn put(&mut self, name: &'static str, tensor: Option<UniquePtr<MlxArray>>) {
+        if !self.markers.is_empty() {
+            self.markers.retain(|(slot, _)| *slot != name);
+        }
         match self.tensors.iter_mut().find(|(slot, _)| *slot == name) {
             Some((_, slot)) => *slot = tensor,
             None => self.tensors.push((name, tensor)),
