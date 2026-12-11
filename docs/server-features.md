@@ -88,6 +88,16 @@ router's `/v1/chat/completions` behaves the same way, including HTTP 413 for a
 body over its size limit. On the single-node server, one server-wide layer
 answers every HTTP 413 in the OpenAI envelope, on the Anthropic routes too.
 
+Video input is bounded per request by `--max-video-decode-bytes` (default 4
+GiB, env `MLXCEL_VIDEO_MAX_DECODE_BYTES`), the decoded frame bytes summed over
+every clip in the request. Native-video families downscale frames larger than
+their processor uses while ffmpeg decodes them, and the budget is charged at
+that decoded size. A request over the budget gets HTTP 400 with code
+`video_decode_budget_exceeded` before any frame is decoded; the message names
+the requested and allowed bytes, the frame count, the decoded resolution and
+the flag. See [`environment-variables.md`](environment-variables.md) for the
+other video limits.
+
 The checked-in b10621 manifest under `compat/llama-server/b10621/` is the
 authoritative compatibility inventory. It classifies every pinned option,
 route, and native completion field as supported, aliased, not applicable, or

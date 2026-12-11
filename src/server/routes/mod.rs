@@ -330,6 +330,9 @@ pub(crate) fn generation_error_response(err: &anyhow::Error) -> ErrorResponse {
     // GenerateEvent::Error, so the classification keys on the one wording the
     // admission guard emits.
     let message = err.to_string();
+    if let Some(refusal) = video_decode_budget_refusal(&message) {
+        return refusal;
+    }
     if message.contains("exceeds the available context size") {
         let mut response = ErrorResponse::new(message, "exceed_context_size_error");
         response.status = axum::http::StatusCode::BAD_REQUEST;
@@ -354,6 +357,24 @@ pub(crate) fn generation_error_response(err: &anyhow::Error) -> ErrorResponse {
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     };
     response
+}
+
+/// Error code of a request whose decoded video frames exceed the server's
+/// per-request budget (`--max-video-decode-bytes`, #3879).
+pub(crate) const VIDEO_DECODE_BUDGET_EXCEEDED_CODE: &str = "video_decode_budget_exceeded";
+
+/// A 400 for a worker error that is a decoded-video budget refusal.
+///
+/// The worker reports errors as strings, so this keys on the refusal's fixed
+/// leading words. The client sees the refusal from those words onward: the
+/// worker's "Failed to load video <path>" prefix would name a server-side
+/// path, and the client already knows which clips it sent.
+fn video_decode_budget_refusal(message: &str) -> Option<ErrorResponse> {
+    let start = message.find(crate::multimodal::video::VIDEO_DECODE_BUDGET_EXCEEDED)?;
+    let mut response = ErrorResponse::new(&message[start..], "invalid_request_error");
+    response.status = axum::http::StatusCode::BAD_REQUEST;
+    response.error.code = Some(VIDEO_DECODE_BUDGET_EXCEEDED_CODE.to_string());
+    Some(response)
 }
 
 #[cfg(test)]

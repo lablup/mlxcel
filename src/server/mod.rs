@@ -118,6 +118,7 @@ pub mod tls;
 pub mod tool_calls;
 pub mod transport;
 pub mod types;
+pub(crate) mod video_decode;
 #[cfg(feature = "webui")]
 pub mod webui;
 pub mod whisper_stt;
@@ -165,8 +166,8 @@ pub use config::{
 pub use cors::{CorsPolicy, OriginPolicy};
 pub use media::{
     DEFAULT_MAX_IMAGE_DECODE_ALLOC_BYTES, DEFAULT_MAX_IMAGE_HEIGHT, DEFAULT_MAX_IMAGE_PAYLOAD_SIZE,
-    DEFAULT_MAX_IMAGE_WIDTH, DEFAULT_MAX_IMAGES_PER_REQUEST, INKLING2_AUDIO_REFUSAL,
-    ImageInputLimits, configure_media_admission, media_admission_disabled,
+    DEFAULT_MAX_IMAGE_WIDTH, DEFAULT_MAX_IMAGES_PER_REQUEST, DEFAULT_MAX_VIDEO_DECODE_BYTES,
+    INKLING2_AUDIO_REFUSAL, ImageInputLimits, configure_media_admission, media_admission_disabled,
 };
 pub(crate) use media::{
     current_image_input_limits, is_combined_video_audio_rejection, media_capability_rejection,

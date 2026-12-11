@@ -1008,6 +1008,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         max_image_width: args.max_image_width,
         max_image_height: args.max_image_height,
         max_image_decode_alloc_bytes: args.max_image_decode_alloc_bytes,
+        max_video_decode_bytes: args.max_video_decode_bytes,
         enable_elastic_pp: args.enable_elastic_pp,
         elastic_pp_drain_timeout: args.elastic_pp_drain_timeout,
         elastic_pp_pressure_fraction: args.elastic_pp_pressure_fraction,

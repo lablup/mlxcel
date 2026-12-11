@@ -4425,10 +4425,59 @@ fn queued_video_decode_returns_without_decoding_once_cancelled() {
         "/no/such/clip.mp4",
     ));
 
-    let decoded = decode_video_frames_blocking(&source, 2.0, 4, None, None, &cancel)
+    let budget = crate::multimodal::video::VideoDecodeBudget::for_server_request(0);
+    let decoded = decode_video_frames_blocking(&source, 2.0, 4, None, None, &cancel, &budget)
         .expect("a cancelled decode returns before touching ffmpeg");
 
     assert!(decoded.is_none());
+}
+
+/// The video-to-frames fallback charges the request's decoded-video budget
+/// before ffmpeg decodes (#3879), and the refusal names the flag.
+#[test]
+#[ignore = "needs ffmpeg 5.0+ on PATH"]
+fn fallback_video_decode_honors_the_request_budget() {
+    use crate::multimodal::video::{
+        MAX_VIDEO_DECODE_BYTES_FLAG, VIDEO_DECODE_BUDGET_EXCEEDED, VideoDecodeBudget, VideoError,
+    };
+    assert!(
+        crate::multimodal::video::ffmpeg_available(),
+        "this test was run explicitly, so a missing ffmpeg is a failure and not a skip"
+    );
+    let dir = std::env::temp_dir().join(format!("mlxcel-video-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x48:rate=10")
+        .args(["-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success(), "ffmpeg could not build the fixture clip");
+    let source = crate::multimodal::video::VideoSource::from_path(clip.clone());
+    let cancel = CancellationToken::new();
+    let one_frame = 64 * 48 * 4;
+
+    // 2 s at 2 fps samples 4 frames; a budget below one frame refuses them.
+    let tight = VideoDecodeBudget::for_server_request(one_frame - 1);
+    let err = decode_video_frames_blocking(&source, 2.0, 4, None, None, &cancel, &tight)
+        .expect_err("four frames exceed a sub-frame budget");
+    assert!(
+        matches!(err, VideoError::DecodeBudgetExceeded { .. }),
+        "{err:?}"
+    );
+    let message = err.to_string();
+    assert!(message.contains(VIDEO_DECODE_BUDGET_EXCEEDED), "{message}");
+    assert!(message.contains(MAX_VIDEO_DECODE_BYTES_FLAG), "{message}");
+
+    let ample = VideoDecodeBudget::for_server_request(16 * one_frame);
+    let (frames, _) = decode_video_frames_blocking(&source, 2.0, 4, None, None, &cancel, &ample)
+        .unwrap()
+        .expect("not cancelled");
+    assert_eq!(ample.used(), frames.len() * one_frame);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// ChatML with a Qwen3-style refusal to render a message list that has no user

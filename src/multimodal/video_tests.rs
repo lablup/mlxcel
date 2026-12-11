@@ -716,7 +716,7 @@ fn private_temp_dir_refuses_a_prefix_that_is_not_a_plain_name() {
 /// tests below cover the behaviour; this one covers the spelling.
 #[test]
 fn frame_extraction_uses_fps_mode_not_the_removed_vsync() {
-    let args = frame_extraction_args("eq(n\\,0)+eq(n\\,5)");
+    let args = frame_extraction_args("eq(n\\,0)+eq(n\\,5)", None);
 
     assert!(
         !args.iter().any(|arg| arg == "-vsync"),
@@ -740,7 +740,7 @@ fn frame_extraction_uses_fps_mode_not_the_removed_vsync() {
 /// exact combination, so a change here has to be deliberate.
 #[test]
 fn frame_extraction_args_carry_the_png_pipe_contract() {
-    let args = frame_extraction_args("eq(n\\,0)");
+    let args = frame_extraction_args("eq(n\\,0)", None);
 
     assert_eq!(
         args.first().map(String::as_str),

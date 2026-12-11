@@ -201,6 +201,7 @@ fn sample_args() -> crate::ServeArgs {
         max_image_width: mlxcel::server::DEFAULT_MAX_IMAGE_WIDTH,
         max_image_height: mlxcel::server::DEFAULT_MAX_IMAGE_HEIGHT,
         max_image_decode_alloc_bytes: mlxcel::server::DEFAULT_MAX_IMAGE_DECODE_ALLOC_BYTES,
+        max_video_decode_bytes: mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
         enable_elastic_pp: false,
         elastic_pp_drain_timeout: 120,
         elastic_pp_pressure_fraction: 0.92,
@@ -366,6 +367,15 @@ fn build_startup_input_propagates_image_limits() {
     assert_eq!(input.max_image_width, 2048);
     assert_eq!(input.max_image_height, 1024);
     assert_eq!(input.max_image_decode_alloc_bytes, 16 * 1024 * 1024);
+}
+
+#[test]
+fn build_startup_input_propagates_max_video_decode_bytes() {
+    // Issue #3879: the serve front forwards the decoded-video budget.
+    let mut args = sample_args();
+    args.max_video_decode_bytes = 256 * 1024 * 1024;
+    let input = build_startup_input(args).expect("resolve");
+    assert_eq!(input.max_video_decode_bytes, 256 * 1024 * 1024);
 }
 
 #[test]
