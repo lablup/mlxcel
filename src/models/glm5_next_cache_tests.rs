@@ -1,0 +1,180 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Step-grown sparse-layer buffers (issue #3880): the latent and pooled keys
+//! grow `LATENT_STEP` rows at a time instead of being copied every token, and
+//! decoding across a growth boundary still matches a one-shot prefill.
+
+use mlxcel_core::generate::LanguageModel;
+
+use super::attention::{LATENT_STEP, SparseCache, pool_step};
+use super::tests::{load_model, max_abs_diff, prompt_tokens, runtime, text_config, to_f32};
+use super::{LayerCache, SPARSE_FULL_SLOTS};
+
+const TOLERANCE: f32 = 2e-3;
+/// Fixture vocabulary size (logit row width).
+const VOCAB: usize = 64;
+
+fn round_up(n: i32, step: i32) -> i32 {
+    (n + step - 1) / step * step
+}
+
+fn sparse(cache: &LayerCache) -> &SparseCache {
+    match cache {
+        LayerCache::Sparse(cache) => cache,
+        LayerCache::Linear(_) => panic!("expected a sparse layer"),
+    }
+}
+
+/// `n` pseudo-random fixture-vocabulary tokens. Not a cycle of the prompt:
+/// repeated pools score identically, and the top-k order of exact ties is
+/// not defined, so a prefill and a decode could select different pools.
+fn long_tokens(n: usize) -> Vec<i32> {
+    let mut state = 0x2545_f491_u32;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i32 % VOCAB as i32
+        })
+        .collect()
+}
+
+#[test]
+fn sparse_latent_buffer_grows_in_steps() {
+    let _rt = runtime();
+    let model = load_model();
+    let tokens = long_tokens(LATENT_STEP as usize + 8);
+    let prompt = 23;
+    let mut caches = model.fresh_caches();
+    let ids = mlxcel_core::from_slice_i32(&tokens[..prompt], &[1, prompt as i32]);
+    mlxcel_core::eval(&model.forward_row(&ids, None, &mut caches, Some(prompt - 1)));
+    let kpool = text_config().index_kpool as i32;
+    for (consumed, &tok) in tokens.iter().enumerate().skip(prompt) {
+        let ids = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        mlxcel_core::eval(&model.forward_row(&ids, None, &mut caches, None));
+        let offset = consumed as i32 + 1;
+        let want = round_up(offset, LATENT_STEP);
+        // Layer 1 runs its own indexer, layer 3 shares its selection.
+        for layer in [1, 3] {
+            let cache = sparse(&caches[layer]);
+            assert_eq!(cache.offset, offset);
+            assert_eq!(
+                cache.latent.capacity(),
+                want,
+                "layer {layer} latent capacity at offset {offset}"
+            );
+            assert!(cache.latent.marker.is_some(), "own write recorded");
+        }
+        // The pooled keys grow one pool step (a latent step of tokens) at a
+        // time, once a complete pool no longer fits.
+        let step = pool_step(kpool);
+        let pools = offset / kpool;
+        assert_eq!(
+            sparse(&caches[1]).pooled.capacity(),
+            round_up(pools, step).max(step),
+            "pooled capacity at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn decode_across_a_latent_step_matches_prefill() {
+    let _rt = runtime();
+    let model = load_model();
+    let total = LATENT_STEP as usize + 24;
+    let split = LATENT_STEP as usize - 8;
+    let tokens = long_tokens(total);
+
+    let mut caches = model.fresh_caches();
+    let ids = mlxcel_core::from_slice_i32(&tokens, &[1, total as i32]);
+    let full = to_f32(&model.forward_row(&ids, None, &mut caches, None));
+
+    let mut caches = model.fresh_caches();
+    let ids = mlxcel_core::from_slice_i32(&tokens[..split], &[1, split as i32]);
+    let mut rows = to_f32(&model.forward_row(&ids, None, &mut caches, Some(split - 1)));
+    for &tok in &tokens[split..total - 1] {
+        let ids = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        rows.extend(to_f32(&model.forward_row(&ids, None, &mut caches, None)));
+    }
+    let want = &full[(split - 1) * VOCAB..(total - 1) * VOCAB];
+    let diff = max_abs_diff(&rows, want);
+    assert!(diff < TOLERANCE, "decode across a step boundary: {diff}");
+}
+
+#[test]
+fn layer_state_keeps_the_buffer_and_counts_it_once() {
+    let _rt = runtime();
+    let model = load_model();
+    let (prompt, decode) = prompt_tokens();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("prefill"),
+    );
+    for &tok in &decode {
+        let ids = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+        mlxcel_core::eval(
+            &model
+                .forward_layer_state(&request, &mut [&mut state])
+                .expect("decode"),
+        );
+    }
+    let rec = state[1].as_recurrent().expect("recurrent");
+    let latent = rec.get(SPARSE_FULL_SLOTS[0]).expect("latent");
+    assert_eq!(mlxcel_core::array_shape(latent)[1], LATENT_STEP);
+    let pooled = rec.get(SPARSE_FULL_SLOTS[3]).expect("pooled");
+    let kpool = text_config().index_kpool as i32;
+    assert_eq!(mlxcel_core::array_shape(pooled)[1], pool_step(kpool));
+    // The in-place proof is a second handle, not state: bytes count the slots.
+    let slots: usize = rec
+        .slots()
+        .filter_map(|(_, t)| t)
+        .map(mlxcel_core::array_nbytes)
+        .sum();
+    assert_eq!(rec.nbytes(), slots);
+}
+
+#[test]
+fn a_state_whose_offset_outruns_its_buffer_is_refused() {
+    let _rt = runtime();
+    let model = load_model();
+    let (prompt, _) = prompt_tokens();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("prefill"),
+    );
+    // A restored state that claims more tokens than its latent holds would
+    // append past the buffer; the forward must refuse it, not panic.
+    let rec = state[1].as_recurrent_mut().expect("recurrent");
+    let capacity = mlxcel_core::array_shape(rec.get(SPARSE_FULL_SLOTS[0]).expect("latent"))[1];
+    rec.offset = capacity + 1;
+    let ids = mlxcel_core::from_slice_i32(&[prompt[0]], &[1, 1]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    let err = model
+        .forward_layer_state(&request, &mut [&mut state])
+        .err()
+        .expect("an overrun state is refused");
+    assert!(err.contains("rows, its offset needs"), "{err}");
+    // The refused state keeps its tensors.
+    let rec = state[1].as_recurrent().expect("recurrent");
+    assert!(rec.get(SPARSE_FULL_SLOTS[0]).is_some(), "latent kept");
+}

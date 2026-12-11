@@ -45,6 +45,12 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use super::{Glm5NextTextConfig, cast_to, rms_norm, take_weight};
 use crate::models::kimi_linear::MultiLinear;
 
+#[path = "glm5_next_sparse_cache.rs"]
+mod sparse_cache;
+
+use sparse_cache::append;
+pub(crate) use sparse_cache::{LATENT_STEP, SparseCache, pool_step};
+
 /// Query rows per gathered sparse-attention block.
 const SPARSE_QUERY_CHUNK: i32 = 64;
 /// Query rows per dense-attention block (bounds the score matrix).
@@ -64,44 +70,6 @@ impl TopkSelection {
             Self::Dense => Self::Dense,
             Self::Indices(idx) => Self::Indices(mlxcel_core::copy(idx)),
         }
-    }
-}
-
-/// One sparse layer's state: the latent history and, for a layer that runs
-/// its own indexer, the pooling buffers.
-pub(crate) struct SparseCache {
-    /// `[1, S, R]` latent of every consumed token.
-    pub(crate) latent: Option<UniquePtr<MlxArray>>,
-    /// `[1, r, Dk]` keys of the trailing incomplete pool (`r < kpool`).
-    pub(crate) pool_key: Option<UniquePtr<MlxArray>>,
-    /// `[1, r, Dk]` gate logits of the trailing incomplete pool.
-    pub(crate) pool_gate: Option<UniquePtr<MlxArray>>,
-    /// `[1, P, Dk]` compressed pool keys.
-    pub(crate) pooled: Option<UniquePtr<MlxArray>>,
-    pub(crate) has_pool: bool,
-    pub(crate) offset: i32,
-}
-
-impl SparseCache {
-    #[cfg(test)]
-    pub(crate) fn new(has_pool: bool) -> Self {
-        Self {
-            latent: None,
-            pool_key: None,
-            pool_gate: None,
-            pooled: None,
-            has_pool,
-            offset: 0,
-        }
-    }
-}
-
-fn append(prev: Option<UniquePtr<MlxArray>>, new: &MlxArray, axis: i32) -> UniquePtr<MlxArray> {
-    match prev {
-        Some(prev) if mlxcel_core::array_shape(&prev)[axis as usize] > 0 => {
-            mlxcel_core::concatenate(&prev, new, axis)
-        }
-        _ => mlxcel_core::copy(new),
     }
 }
 
@@ -217,18 +185,34 @@ impl Glm5NextIndexer {
         mlxcel_core::sum_axis(&mlxcel_core::multiply(&probs, &keys), 2, false)
     }
 
-    /// Fold this step's keys into the pools. Returns the pool count.
-    fn update_pools(&self, x: &MlxArray, cache: &mut SparseCache) -> i32 {
+    /// Fold this step's keys (positions `offset..offset + L`) into the pools.
+    /// Returns the valid pooled keys `[1, P, Dk]` (`None` before the first
+    /// complete pool) and their count `P`.
+    fn update_pools(
+        &self,
+        x: &MlxArray,
+        cache: &mut SparseCache,
+        offset: i32,
+    ) -> (Option<UniquePtr<MlxArray>>, i32) {
         let (k, gate) = self.project_keys(x);
         let all_k = append(cache.pool_key.take(), &k, 1);
         let all_g = append(cache.pool_gate.take(), &gate, 1);
         let total = mlxcel_core::array_shape(&all_k)[1];
         let ready = total / self.kpool * self.kpool;
+        // Every consumed token went through here, so `offset / kpool` pools
+        // are complete and the pending pool holds the rest.
+        let prev_pools = offset / self.kpool;
+        debug_assert_eq!(
+            total - mlxcel_core::array_shape(&k)[1],
+            offset % self.kpool,
+            "pending pool rows out of step with the layer offset"
+        );
+        let mut pooled = None;
         if ready > 0 {
             let ready_k = mlxcel_core::utils::slice_axis(&all_k, 1, 0, ready);
             let ready_g = mlxcel_core::utils::slice_axis(&all_g, 1, 0, ready);
             let pools = self.compress_pools(&ready_k, &ready_g);
-            cache.pooled = Some(append(cache.pooled.take(), &pools, 1));
+            pooled = Some(cache.pooled.append(&pools, prev_pools));
         }
         if ready < total {
             cache.pool_key = Some(mlxcel_core::utils::slice_axis(&all_k, 1, ready, total));
@@ -237,10 +221,9 @@ impl Glm5NextIndexer {
             cache.pool_key = None;
             cache.pool_gate = None;
         }
-        cache
-            .pooled
-            .as_ref()
-            .map_or(0, |p| mlxcel_core::array_shape(p)[1])
+        let pool_count = prev_pools + ready / self.kpool;
+        let pooled = pooled.or_else(|| cache.pooled.valid(pool_count));
+        (pooled, pool_count)
     }
 
     /// Selection for `x` `[1, L, hidden]` at positions `offset..offset + L`.
@@ -252,19 +235,25 @@ impl Glm5NextIndexer {
         cache: &mut SparseCache,
         offset: i32,
     ) -> TopkSelection {
-        let pool_count = self.update_pools(x, cache);
+        let (pooled, pool_count) = self.update_pools(x, cache, offset);
         let budget = self.index_topk / self.kpool;
         if pool_count <= budget && (self.kpool == 1 || self.always_select_tail) {
             return TopkSelection::Dense;
         }
-        TopkSelection::Indices(self.sparse_indices(x, q_resid, cache, offset, pool_count))
+        TopkSelection::Indices(self.sparse_indices(
+            x,
+            q_resid,
+            pooled.as_deref(),
+            offset,
+            pool_count,
+        ))
     }
 
     fn sparse_indices(
         &self,
         x: &MlxArray,
         q_resid: &MlxArray,
-        cache: &SparseCache,
+        pooled: Option<&MlxArray>,
         offset: i32,
         pool_count: i32,
     ) -> UniquePtr<MlxArray> {
@@ -289,7 +278,7 @@ impl Glm5NextIndexer {
                 mlxcel_core::copy(&candidates),
             )
         } else {
-            let pooled = cache.pooled.as_ref().expect("pool_count > 0 implies pools");
+            let pooled = pooled.expect("pool_count > 0 implies pools");
             let q = self.wq_b.forward(q_resid);
             let q = mlxcel_core::reshape(&q, &[1, l, self.n_heads, self.head_dim]);
             let weights = mlxcel_core::astype(&self.weights_proj.forward(x), dtype::FLOAT32);
@@ -446,7 +435,8 @@ impl Glm5NextSparseAttention {
         let new_latent = self
             .kv_a_layernorm
             .forward(&self.kv_a_proj_with_mqa.forward(x));
-        let latent = append(cache.latent.take(), &new_latent, 1);
+        // The valid `[1, offset + L, R]` rows of the step-grown buffer.
+        let latent = cache.latent.append(&new_latent, offset);
 
         let selection = match &self.indexer {
             Some(indexer) => indexer.select(x, &q_resid, cache, offset),
@@ -465,7 +455,6 @@ impl Glm5NextSparseAttention {
         let out = mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]);
         let out = mlxcel_core::reshape(&out, &[b, l, self.num_heads * self.v_head_dim]);
 
-        cache.latent = Some(latent);
         cache.offset = offset + l;
         *topk = Some(selection);
         self.o_proj.forward(&out)
@@ -511,7 +500,6 @@ impl Glm5NextSparseAttention {
         let s = mlxcel_core::array_shape(latent)[1];
         let w = mlxcel_core::array_shape(idx)[2];
         let act = mlxcel_core::array_dtype(q);
-        let latent2d = mlxcel_core::reshape(latent, &[s, r]);
         let lo = mlxcel_core::full_f32(&[1], 0.0, dtype::INT32);
         let hi = mlxcel_core::full_f32(&[1], (s - 1) as f32, dtype::INT32);
         let zero = mlxcel_core::full_f32(&[1], 0.0, dtype::INT32);
@@ -530,7 +518,9 @@ impl Glm5NextSparseAttention {
                 &mlxcel_core::less(&chunk, &bound),
             );
             let safe = mlxcel_core::clip(&chunk, &lo, &hi);
-            let gathered = mlxcel_core::take(&latent2d, &mlxcel_core::reshape(&safe, &[c * w]), 0);
+            // Gather from the `[1, S, R]` view itself: reshaping a prefix of
+            // the step-grown buffer could copy the whole history.
+            let gathered = mlxcel_core::take(latent, &mlxcel_core::reshape(&safe, &[c * w]), 1);
             let kv = mlxcel_core::reshape(&gathered, &[c, 1, w, r]);
             let mask = additive_mask(&mlxcel_core::reshape(&valid, &[c, 1, 1, w]), act);
             let q_chunk = mlxcel_core::utils::slice_axis(&q_rows, 0, start, end);
