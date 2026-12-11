@@ -1844,6 +1844,23 @@ Each block of `head_norm_rope` normalized and rotated one head and computed the 
 
 The angles are not what keeps the global query kernel at 10 us: with an approximate reciprocal, `__cosf` and `__sinf` (a diagnostic build, not kept) it took 8.9 us. That launch runs on its own stream beside the key and value projection, so its CUPTI duration includes the GEMM it shares the SMs with; the per-kernel comparison with SGLang's 11 us a global layer overstates the gap. The fused results stay bit for bit those of the separate ops (`head_norm_rope_matches_the_separate_ops` and its prefill variant, at 2, 4 and 16 heads); with every group reading the first group's reduction both fail.
 
+## Step 95: autotuning the W4A4 GEMM tactic
+
+Steps 28, 34, 46 and 93 chose the W4A4 GEMM's tile and cluster by hand from harness sweeps of Gemma 4 31B's two MLP shapes on a B200. Another model's shapes, or another GPU, would need the sweeps again. FlashInfer, which SGLang uses, times its tactics instead (its autotuner, during warm-up). `mlxcel_nvfp4_w4a4_gemm` now does the same for bf16 outputs: the first GEMM of a weight shape and row bucket (8, 16, 24 to 64 in steps of 8, then 128, 256, 512) times every tactic that can take it, on the real weight with scratch activations, and keeps the fastest when it beats the measured rule by 2%. The choice goes to `~/.cache/mlxcel/autotune/w4a4-<device>-sm<count>.tsv` (or `MLXCEL_AUTOTUNE_CACHE`) and loads at the next start; `MLXCEL_AUTOTUNE=0` keeps the rules and `MLXCEL_AUTOTUNE_DEBUG=1` prints each choice. Every tactic sums each output along K in the same order, so tuning changes the time and never the result.
+
+Two measurement details decided whether the tuner agreed with a decode step:
+
+| Down projection 5376 x 21504 at 64 rows, B200 | 32-wide tile | 64-wide tile |
+|---|---|---|
+| decode step (nsys) | 18.0 us | 18.6 us |
+| tuner, one launch between CUDA events | 12.29 us (floor) | 12.29 us |
+| tuner, memset L2 flush, batch difference | 25.16 | 24.48 (chosen, step 11.47 to 11.53 ms) |
+| tuner, read-only L2 flush, batch difference | 17.64 (chosen) | |
+
+CUDA events on this host resolve about 2 us (every time came out a multiple of 2.048 us), so one launch cannot be timed; the tuner times ten L2 flushes each followed by the GEMM against ten flushes alone. A `memset` flush leaves the L2 full of dirty lines whose write-back slows the GEMM after it, by 7 us on the down projection, enough to pick the wrong tile; a kernel that reads 256 MB evicts the weights without that. With it the tuner's times match the decode step's (gate+up 24.7 us at 64 rows, 23.0 at 8; down 17.6 and 16.1) and it keeps the hand-chosen tactics for Gemma 4 on the B200 (step 11.48 ms against 11.47).
+
+A new key costs about 35 ms once (seven tactics, three rounds of ten launches), and a second start loads the file and times nothing. A tactic tuned at a bucket's top row count runs every count below it, except that the padded 32-wide tile needs the caller to have written padded scales; a cached choice that cannot take the call falls back to the rule. The W4A4 tests (`nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` among them) pass with autotuning on and off.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1947,5 +1964,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
 | Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
 | Head norm and RoPE, four heads a block sharing the angle table | done, Step 94: global q 10.6 to 10.0 us, global k/v 5.8 to 4.4 us, step 11.50 to 11.47 ms; the angles cost about 1 us of the global query kernel |
+| W4A4 GEMM tactic autotuning (FlashInfer-style, cached per device) | done, Step 95: on by default; keeps the hand-chosen tactics for Gemma 4 on the B200; next: cuBLAS bf16 GEMMs and the attention ring configuration |
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

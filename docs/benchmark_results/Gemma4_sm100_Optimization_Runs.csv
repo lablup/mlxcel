@@ -729,3 +729,5 @@ s93-04,2026-12-11,93-w4a4-mid,profile,all Step 93 changes,test-fast,on,512x128 c
 s93-05,2026-12-11,93-w4a4-mid,serving,all Step 93 changes,test-fast,on,512x128 c=64,TPOT,14.67,ms,"Step 92 15.00; round 2 14.94 vs 14.86; c=32 10.51/10.27 vs 10.38/10.69; within noise"
 s94-01,2026-12-11,94-head-norm-hpb,profile,four heads a block sharing the RoPE angle table,test-fast,on,512x128 c=64,global q head norm+rope,9.98,us,"10.58 before; global k/v 4.35 vs 5.84; step 11.47 vs 11.50 ms"
 s94-02,2026-12-11,94-head-norm-hpb,profile,diagnostic: approximate reciprocal and __cosf/__sinf (not kept),test-fast,on,512x128 c=64,global q head norm+rope,8.88,us,"angles cost about 1 us; kernel shares SMs with the concurrent k/v GEMM"
+s95-01,2026-12-11,95-w4a4-autotune,profile,autotune with memset L2 flush (rejected),test-fast,on,512x128 c=64,decode step,11.53,ms,"11.47 before; tuner timed down 25.2 us and chose the 64-wide tile (18.6 us in the step)"
+s95-02,2026-12-11,95-w4a4-autotune,profile,autotune with read-only L2 flush,test-fast,on,512x128 c=64,decode step,11.48,ms,"tuner times match the step (down 17.6, gate+up 24.7 us); keeps the hand-chosen tactics"

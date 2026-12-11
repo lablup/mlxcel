@@ -87,7 +87,11 @@ bool mlxcel_nvfp4_w4a4_gemm(
 bool mlxcel_nvfp4_w4a4_wants_pad32(
     int rows,
     int M,
+    int K,
     Dtype out_dtype,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
     cu::CommandEncoder& encoder);
 void mlxcel_nvfp4_quant_static(
     const array& a,
@@ -1168,8 +1172,8 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
     array gu = alloc({rows, N2}, x.dtype());
     array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
     array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
-    const bool pad_down =
-        mlxcel_nvfp4_w4a4_wants_pad32(rows, M, out.dtype(), encoder);
+    const bool pad_down = mlxcel_nvfp4_w4a4_wants_pad32(
+        rows, M, N, out.dtype(), wd, sd, inputs[8], encoder);
     auto [hq, sh] = quantized(N, pad_down);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wgu, sgu, inputs[7], gu, rows, N2, K, encoder)) {

@@ -38,6 +38,15 @@
 #include <cuda_fp8.h>
 #include <cutlass/float8.h>
 #include <cutlass/numeric_conversion.h>
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 // [mlxcel] CUTLASS block-scaled NVFP4 GEMM for the W4A4 decode path.
 #include <cute/tensor.hpp>
@@ -1374,35 +1383,563 @@ inline bool w4a4_env_on(const char* name) {
   return !(e && e[0] == '0' && e[1] == '\0');
 }
 
+// A 256-row tile on a pair of SMs (CUTLASS's 2SM kernel) when the weight's
+// row count allows it: each SM of the pair holds half of the activation
+// tile, which leaves shared memory for more pipeline stages, and at decode
+// the down projection streams its weight from 42 SMs. Measured on a B200,
+// Gemma 4 31B: gate+up 26.2 to 22.7 us, down 19.1 to 17.6 us; the sums are
+// unchanged. MLXCEL_NVFP4_W4A4_2SM=0 keeps the 1SM kernel.
+inline bool w4a4_two_sm() {
+  static const bool on = w4a4_env_on("MLXCEL_NVFP4_W4A4_2SM");
+  return on;
+}
+
+// An 8- or 16-wide activation tile when the rows fit in it (W4A4Gemm).
+// Measured on a B200, Gemma 4 31B decode: down 17.6 to 15.9 us, gate+up
+// 22.7 to 23.2 us against the 2SM kernel, decode 124.0 to 125.5 tok/s, the
+// sums unchanged (the K order is the same). MLXCEL_NVFP4_W4A4_NARROW=0
+// keeps the 64-wide tiles.
+inline bool w4a4_narrow() {
+  static const bool on = w4a4_env_on("MLXCEL_NVFP4_W4A4_NARROW");
+  return on;
+}
+
+// A 128-wide activation tile on the SM pair once a GEMM has 128 rows or
+// more (prefill). Measured on a B200, Gemma 4 31B, 1024 rows: gate+up 135.6
+// to 96.7 us, down 67.5 to 51.9 us; pp512 16040 to 16870 tok/s; the sums
+// are unchanged (one MMA chain along K per output). A 256-wide tile halved
+// pp512 (7225 tok/s). MLXCEL_NVFP4_W4A4_WIDE=0 keeps the 64-wide tile.
+inline bool w4a4_wide() {
+  static const bool on = w4a4_env_on("MLXCEL_NVFP4_W4A4_WIDE");
+  return on;
+}
+
 // 17 to 64 activation rows (batched decode) on SM pairs (Gemma 4 sm_100
 // report, Step 93): a 32-wide tile, and past 32 rows either a 32-wide tile
 // over padded scales when the weight has few 256-row tiles (the down
 // projection) or the 64-wide tile in a 4x1 cluster when it has many
 // (gate+up). MLXCEL_NVFP4_W4A4_MID=0 keeps the 64-wide 2x1 kernel.
 inline bool w4a4_mid() {
-  static const bool on = w4a4_env_on("MLXCEL_NVFP4_W4A4_MID") &&
-      w4a4_env_on("MLXCEL_NVFP4_W4A4_2SM");
+  static const bool on =
+      w4a4_env_on("MLXCEL_NVFP4_W4A4_MID") && w4a4_two_sm();
   return on;
 }
 
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
+
+// Tactics of the W4A4 GEMM, all summing each output along K in the same
+// order, so the choice changes the time and never the result:
+//   0  64-wide activation tile, one SM      1  64-wide, SM pair (2x1)
+//   2  128-wide, SM pair                    3  64-wide, two SM pairs (4x1)
+//   16 8-wide, one SM (rows <= 8)           32 16-wide, one SM (rows <= 16)
+//   64 32-wide, SM pair (rows <= 32, or padded scales past that)
+constexpr int kW4A4Tags[] = {16, 32, 64, 3, 2, 1, 0};
+
+struct W4A4Ptrs {
+  const void* w;
+  const void* xq;
+  const void* sw;
+  const void* sx;
+  const float* alpha;
+  void* out;
+};
+
+inline int w4a4_sm_count(int device) {
+  static const int n =
+      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
+  return n;
+}
+
+// Whether tactic `tag` can run `rows` rows of an M x K weight; `pad32` says
+// the activation scales are padded for the 32-wide tile (only that tile
+// reads them).
+inline bool w4a4_tag_ok(int tag, int rows, int M, bool pad32) {
+  const bool two = tag == 1 || tag == 2 || tag == 3 || tag == 64;
+  if (two && M % (tag == 3 ? 512 : 256) != 0) {
+    return false;
+  }
+  if (pad32 != (tag == 64 && rows > 32)) {
+    return false;
+  }
+  switch (tag) {
+    case 16:
+      return rows <= 8;
+    case 32:
+      return rows <= 16;
+    case 64:
+      return rows <= 64;
+    default:
+      return true;
+  }
+}
+
+// Builds the kernel's parameters for tactic kTag and adds it to the encoder's
+// graph, or launches it on `stream` when the encoder is null (autotuning).
+template <typename TD, int kTag>
+bool w4a4_launch(
+    const W4A4Ptrs& p,
+    int rows,
+    int M,
+    int K,
+    bool pad32,
+    int device,
+    CommandEncoder* encoder,
+    cudaStream_t stream) {
+  constexpr bool kTwo = kTag == 1 || kTag == 2 || kTag == 3 || kTag == 64;
+  constexpr int kTileN = kTag >= 16 ? kTag / 2 : (kTag == 2 ? 128 : 64);
+  constexpr int kClusterM = kTag == 3 ? 2 : 1;
+  using Kernel = typename W4A4Gemm<TD, kTwo, kTileN, kClusterM>::Kernel;
+  if (!w4a4_tag_ok(kTag, rows, M, pad32)) {
+    return false;
+  }
+  using Main = typename Kernel::CollectiveMainloop;
+  using Sm = typename Main::Sm1xxBlkScaledConfig;
+  using EA = typename cutlass::float_e2m1_t;
+  using ES = typename cutlass::float_ue4m3_t;
+  auto sA = w4a4_packed(typename Kernel::StrideA{}, M, K);
+  auto sB = w4a4_packed(typename Kernel::StrideB{}, rows, K);
+  auto sD = w4a4_packed(typename Kernel::StrideD{}, M, rows);
+  auto shape = cute::make_shape(M, rows, K, 1);
+  auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
+  auto lSFB = Sm::tile_atom_to_shape_SFB(cute::make_shape(
+      M, kTileN == 32 ? (rows + 31) / 32 * 128 : rows, K, 1));
+  typename Kernel::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {M, rows, K, 1},
+      {reinterpret_cast<const EA*>(p.w),
+       sA,
+       reinterpret_cast<const EA*>(p.xq),
+       sB,
+       reinterpret_cast<const ES*>(p.sw),
+       lSFA,
+       reinterpret_cast<const ES*>(p.sx),
+       lSFB},
+      {{}, nullptr, sD, reinterpret_cast<TD*>(p.out), sD}};
+  args.epilogue.thread.alpha_ptr = p.alpha;
+  args.epilogue.thread.beta = 0.0f;
+  args.hw_info.device_id = device;
+  args.hw_info.sm_count = w4a4_sm_count(device);
+  if (!Kernel::can_implement(args)) {
+    return false;
+  }
+  auto params = Kernel::to_underlying_arguments(args, nullptr);
+  const dim3 grid = Kernel::get_grid_shape(params);
+  const dim3 block = Kernel::get_block_shape();
+  constexpr int smem = Kernel::SharedStorageSize;
+  auto kernel = cutlass::device_kernel<Kernel>;
+  static bool attr_set = [&] {
+    CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    return true;
+  }();
+  (void)attr_set;
+  const dim3 cluster{(kTwo ? 2u : 1u) * kClusterM, 1, 1};
+  if (encoder != nullptr) {
+    encoder->add_kernel_node_ex(
+        kernel, grid, block, cluster, uint32_t(smem), params);
+    return true;
+  }
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = smem;
+  config.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = cluster.x;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  config.attrs = attr;
+  config.numAttrs = 1;
+  return cudaLaunchKernelEx(&config, kernel, params) == cudaSuccess;
+}
+
+template <typename TD>
+bool w4a4_dispatch(
+    int tag,
+    const W4A4Ptrs& p,
+    int rows,
+    int M,
+    int K,
+    bool pad32,
+    int device,
+    CommandEncoder* encoder,
+    cudaStream_t stream) {
+  switch (tag) {
+#define MLXCEL_W4A4_TAG(t)                \
+  case t:                                 \
+    return w4a4_launch<TD, t>(            \
+        p, rows, M, K, pad32, device, encoder, stream);
+    MLXCEL_W4A4_TAG(0)
+    MLXCEL_W4A4_TAG(1)
+    MLXCEL_W4A4_TAG(2)
+    MLXCEL_W4A4_TAG(3)
+    MLXCEL_W4A4_TAG(16)
+    MLXCEL_W4A4_TAG(32)
+    MLXCEL_W4A4_TAG(64)
+#undef MLXCEL_W4A4_TAG
+    default:
+      return false;
+  }
+}
+
+// The measured rules of Steps 28, 34, 46 and 93 for a bf16 GEMM: the tactic
+// when autotuning is off, and the one autotuning must beat.
+inline int w4a4_default_tag(int rows, int M, bool can_pad, int device) {
+  const int pairs = w4a4_sm_count(device) / 2;
+  if (w4a4_narrow() && rows <= 8) {
+    return 16;
+  }
+  if (w4a4_narrow() && rows <= 16) {
+    return 32;
+  }
+  if (w4a4_mid() && rows <= 32 && M % 256 == 0) {
+    return 64;
+  }
+  if (w4a4_mid() && rows <= 64 && can_pad && M % 256 == 0 &&
+      (M / 256) * ((rows + 31) / 32) <= pairs) {
+    return 64;
+  }
+  if (w4a4_mid() && rows > 32 && rows <= 64 && M % 512 == 0 &&
+      M / 256 > pairs) {
+    return 3;
+  }
+  if (w4a4_two_sm() && w4a4_wide() && rows >= 128 && M % 256 == 0) {
+    return 2;
+  }
+  if (w4a4_two_sm() && M % 256 == 0) {
+    return 1;
+  }
+  return 0;
+}
+
+// Autotuning (Report Step 95). A bf16 W4A4 GEMM of a new weight shape and
+// row bucket times every tactic once, on its real weight with scratch
+// activations and the L2 cleared before each launch (in a decode step the
+// weights are not in L2), and keeps the fastest when it beats the measured
+// rule above by 2%. Choices persist in MLXCEL_AUTOTUNE_CACHE, by default
+// ~/.cache/mlxcel/autotune/w4a4-<device>.tsv, and load at the next start.
+// MLXCEL_AUTOTUNE=0 keeps the rules. Every tactic sums in the same order, so
+// tuning changes speed only.
+inline bool w4a4_autotune_on() {
+  static const bool on = w4a4_env_on("MLXCEL_AUTOTUNE");
+  return on;
+}
+
+inline int w4a4_bucket(int rows) {
+  if (rows <= 8) {
+    return 8;
+  }
+  if (rows <= 16) {
+    return 16;
+  }
+  if (rows <= 64) {
+    return (rows + 7) / 8 * 8;
+  }
+  int b = 128;
+  while (b < rows) {
+    b *= 2;
+  }
+  return b;
+}
+
+struct W4A4TuneCache {
+  std::mutex mu;
+  bool loaded = false;
+  std::string path;
+  std::unordered_map<std::string, int> tags;
+};
+
+inline W4A4TuneCache& w4a4_tune_cache() {
+  static W4A4TuneCache c;
+  return c;
+}
+
+inline std::string w4a4_tune_key(int M, int K, int bucket, bool can_pad) {
+  return std::to_string(M) + " " + std::to_string(K) + " " +
+      std::to_string(bucket) + " " + (can_pad ? "1" : "0");
+}
+
+inline void w4a4_tune_load(W4A4TuneCache& c, int device) {
+  if (c.loaded) {
+    return;
+  }
+  c.loaded = true;
+  if (const char* e = std::getenv("MLXCEL_AUTOTUNE_CACHE")) {
+    c.path = e;
+  } else if (const char* home = std::getenv("HOME")) {
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, device);
+    std::string name = prop.name;
+    for (auto& ch : name) {
+      if (!std::isalnum(static_cast<unsigned char>(ch))) {
+        ch = '_';
+      }
+    }
+    c.path = std::string(home) + "/.cache/mlxcel/autotune/w4a4-" + name +
+        "-sm" + std::to_string(prop.multiProcessorCount) + ".tsv";
+  }
+  if (c.path.empty()) {
+    return;
+  }
+  std::ifstream in(c.path);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream ls(line);
+    std::string version;
+    int m, k, b, pad, tag;
+    if (ls >> version >> m >> k >> b >> pad >> tag && version == "v1") {
+      c.tags[w4a4_tune_key(m, k, b, pad != 0)] = tag;
+    }
+  }
+}
+
+inline void w4a4_tune_store(
+    W4A4TuneCache& c,
+    int M,
+    int K,
+    int bucket,
+    bool can_pad,
+    int tag,
+    float best_us,
+    float rule_us) {
+  if (c.path.empty()) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(c.path).parent_path(), ec);
+  std::ofstream out(c.path, std::ios::app);
+  out << "v1 " << M << " " << K << " " << bucket << " " << (can_pad ? 1 : 0)
+      << " " << tag << " " << best_us << " " << rule_us << "\n";
+}
+
+// Reads `n` 16-byte words, which evicts the L2 without leaving dirty lines
+// whose write-back would slow the next kernel (a memset flush did: the
+// tuner then timed the down projection 7 us slower than a decode step runs
+// it, and chose the wrong tile).
+__global__ void w4a4_l2_flush(const uint4* __restrict__ p, size_t n, uint4* sink) {
+  uint32_t acc = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n;
+       i += size_t(gridDim.x) * blockDim.x) {
+    const uint4 v = __ldcg(p + i);
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (acc == 0x9e3779b9u) {
+    sink[0] = make_uint4(acc, 0, 0, 0);
+  }
+}
+
+// Time of tactic `tag` with a cold L2, or a negative number when it cannot
+// take the shape. CUDA events resolve about 2 us on this host, too coarse
+// for one launch, so a batch of ten L2 flushes (`w4a4_l2_flush`) each followed by the GEMM is
+// timed against ten flushes alone; the best of three rounds is kept.
+inline float w4a4_time(
+    int tag,
+    const W4A4Ptrs& p,
+    int rows,
+    int M,
+    int K,
+    bool pad32,
+    int device,
+    cudaStream_t stream,
+    void* flush,
+    size_t flush_bytes) {
+  constexpr int kReps = 10;
+  cudaEvent_t e[3];
+  for (auto& x : e) {
+    cudaEventCreate(&x);
+  }
+  // A first launch loads the kernel and checks the shape.
+  bool ok = w4a4_dispatch<cutlass::bfloat16_t>(
+      tag, p, rows, M, K, pad32, device, nullptr, stream);
+  float best = -1.0f;
+  for (int round = 0; round < 3 && ok; round++) {
+    cudaEventRecord(e[0], stream);
+    for (int i = 0; i < kReps && ok; i++) {
+      w4a4_l2_flush<<<1184, 256, 0, stream>>>(
+          static_cast<const uint4*>(flush), flush_bytes / 16,
+          static_cast<uint4*>(flush));
+      ok = w4a4_dispatch<cutlass::bfloat16_t>(
+          tag, p, rows, M, K, pad32, device, nullptr, stream);
+    }
+    cudaEventRecord(e[1], stream);
+    for (int i = 0; i < kReps; i++) {
+      w4a4_l2_flush<<<1184, 256, 0, stream>>>(
+          static_cast<const uint4*>(flush), flush_bytes / 16,
+          static_cast<uint4*>(flush));
+    }
+    cudaEventRecord(e[2], stream);
+    cudaEventSynchronize(e[2]);
+    float with_ms = 0.0f;
+    float without_ms = 0.0f;
+    cudaEventElapsedTime(&with_ms, e[0], e[1]);
+    cudaEventElapsedTime(&without_ms, e[1], e[2]);
+    const float us = (with_ms - without_ms) * 1000.0f / kReps;
+    if (best < 0.0f || us < best) {
+      best = us;
+    }
+  }
+  for (auto& x : e) {
+    cudaEventDestroy(x);
+  }
+  if (!ok || cudaGetLastError() != cudaSuccess) {
+    return -1.0f;
+  }
+  return best;
+}
+
+// The tactic for a bf16 GEMM of `rows` rows over an M x K weight; `can_pad`
+// says the caller can write padded activation scales (tactic 64 past 32
+// rows).
+inline int w4a4_tactic(
+    int rows,
+    int M,
+    int K,
+    bool can_pad,
+    const W4A4Ptrs& real,
+    int device) {
+  const int rule = w4a4_default_tag(rows, M, can_pad, device);
+  if (!w4a4_autotune_on() || rows > 512) {
+    return rule;
+  }
+  const int bucket = w4a4_bucket(rows);
+  auto& c = w4a4_tune_cache();
+  std::lock_guard<std::mutex> lock(c.mu);
+  w4a4_tune_load(c, device);
+  const std::string key = w4a4_tune_key(M, K, bucket, can_pad);
+  if (auto it = c.tags.find(key); it != c.tags.end()) {
+    const int tag = it->second;
+    // A tactic tuned at the bucket's top row count also runs every row count
+    // below it, except the padded 32-wide tile at 32 rows or fewer.
+    const bool pad = tag == 64 && rows > 32;
+    return w4a4_tag_ok(tag, rows, M, pad) && (!pad || can_pad) ? tag : rule;
+  }
+  // Scratch activations, output and an L2-sized flush buffer, once.
+  static void* scratch = nullptr;
+  static size_t scratch_bytes = 0;
+  static void* flush = nullptr;
+  constexpr size_t flush_bytes = size_t(256) << 20;
+  static cudaStream_t stream = nullptr;
+  const size_t rows_sf = size_t(bucket + 127) / 128 * 128 * 4;
+  const size_t need = size_t(bucket) * K / 2 + rows_sf * (K / 16) +
+      size_t(bucket) * M * 2 + (size_t(3) << 8);
+  CHECK_CUDA_ERROR(cudaDeviceSynchronize());
+  if (stream == nullptr) {
+    CHECK_CUDA_ERROR(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK_CUDA_ERROR(cudaMalloc(&flush, flush_bytes));
+    CHECK_CUDA_ERROR(cudaMemsetAsync(flush, 0, flush_bytes, stream));
+  }
+  if (need > scratch_bytes) {
+    if (scratch != nullptr) {
+      CHECK_CUDA_ERROR(cudaFree(scratch));
+    }
+    CHECK_CUDA_ERROR(cudaMalloc(&scratch, need));
+    scratch_bytes = need;
+  }
+  auto* base = static_cast<uint8_t*>(scratch);
+  W4A4Ptrs p = real;
+  p.xq = base;
+  p.sx = base + size_t(bucket) * K / 2;
+  p.out = base + size_t(bucket) * K / 2 + rows_sf * (K / 16) + 256;
+  // Codes of 0.5 and scales of 1.0 (e4m3 0x38): plain finite values.
+  CHECK_CUDA_ERROR(cudaMemsetAsync(base, 0x11, size_t(bucket) * K / 2, stream));
+  CHECK_CUDA_ERROR(cudaMemsetAsync(
+      const_cast<void*>(p.sx), 0x38, rows_sf * (K / 16), stream));
+  int best = rule;
+  float rule_us = -1.0f;
+  float best_us = -1.0f;
+  for (int tag : kW4A4Tags) {
+    const bool pad = tag == 64 && bucket > 32;
+    if (pad && !can_pad) {
+      continue;
+    }
+    const float us = w4a4_time(
+        tag, p, bucket, M, K, pad, device, stream, flush, flush_bytes);
+    if (us < 0.0f) {
+      continue;
+    }
+    if (tag == rule) {
+      rule_us = us;
+    }
+    if (best_us < 0.0f || us < best_us) {
+      best_us = us;
+      best = tag;
+    }
+  }
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+  if (rule_us > 0.0f && best_us > 0.98f * rule_us) {
+    best = rule;
+  }
+  if (const char* d = std::getenv("MLXCEL_AUTOTUNE_DEBUG");
+      d && d[0] == '1') {
+    fprintf(
+        stderr,
+        "[mlxcel autotune] w4a4 M=%d K=%d rows<=%d pad=%d: tactic %d "
+        "(%.2f us), rule %d (%.2f us)\n",
+        M,
+        K,
+        bucket,
+        can_pad ? 1 : 0,
+        best,
+        best == rule ? rule_us : best_us,
+        rule,
+        rule_us);
+  }
+  c.tags[key] = best;
+  w4a4_tune_store(c, M, K, bucket, can_pad, best, best_us, rule_us);
+  const bool pad = best == 64 && rows > 32;
+  return w4a4_tag_ok(best, rows, M, pad) ? best : rule;
+}
+
+inline W4A4Ptrs w4a4_ptrs(
+    const array& xq,
+    const array& sx,
+    const array& w,
+    const array& sw,
+    const array& alpha,
+    array* out) {
+  return W4A4Ptrs{
+      gpu_ptr<uint8_t>(w),
+      gpu_ptr<uint8_t>(xq),
+      gpu_ptr<uint8_t>(sw),
+      gpu_ptr<uint8_t>(sx),
+      gpu_ptr<float>(alpha),
+      out != nullptr ? static_cast<void*>(gpu_ptr<uint8_t>(*out)) : nullptr};
+}
+
+#endif // CUTLASS_ARCH_MMA_SM100_SUPPORTED
+
 } // namespace cu
 
+// Whether the W4A4 GEMM of `rows` rows over the M x K weight `w` will read
+// activation scales padded for the 32-wide tile (mlxcel_nvfp4_quant_static
+// with pad32), so the caller quantizes them that way. Asks the tactic the
+// GEMM will take, autotuning it on first use.
 bool mlxcel_nvfp4_w4a4_wants_pad32(
     int rows,
     int M,
+    int K,
     Dtype out_dtype,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
     cu::CommandEncoder& encoder) {
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
-  if (!cu::w4a4_mid() || rows <= 32 || rows > 64 || M % 256 != 0 ||
-      out_dtype != bfloat16) {
+  if (rows <= 32 || rows > 64 || out_dtype != bfloat16 || M % 128 != 0 ||
+      K % 256 != 0) {
     return false;
   }
-  static const int sm_count =
-      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
-          encoder.device().cuda_device());
-  // Measured on a B200 at 64 rows: 5376 x 21504 18.2 to 17.2 us on 42 SM
-  // pairs, 16384 x 5376 10.5 to 12.0 us on 128 pairs.
-  return (M / 256) * ((rows + 31) / 32) <= sm_count / 2;
+  const int device = encoder.device().cuda_device();
+  // Only the weight pointers are read for tuning; the activations are scratch.
+  const auto real = cu::W4A4Ptrs{
+      gpu_ptr<uint8_t>(w),
+      nullptr,
+      gpu_ptr<uint8_t>(scales_w_tiled),
+      nullptr,
+      gpu_ptr<float>(alpha),
+      nullptr};
+  return cu::w4a4_tactic(rows, M, K, true, real, device) == 64;
 #else
   return false;
 #endif
@@ -1435,151 +1972,31 @@ bool mlxcel_nvfp4_w4a4_gemm(
       (out.dtype() != bfloat16 || M % 256 != 0 || rows > 64)) {
     return false;
   }
-  bool launched = false;
-  // A 256-row tile on a pair of SMs (CUTLASS's 2SM kernel) when the weight's
-  // row count allows it: each SM of the pair holds half of the activation
-  // tile, which leaves shared memory for more pipeline stages, and at decode
-  // the down projection streams its weight from 42 SMs. Measured on a B200,
-  // Gemma 4 31B: gate+up 26.2 to 22.7 us, down 19.1 to 17.6 us; the sums are
-  // unchanged. MLXCEL_NVFP4_W4A4_2SM=0 keeps the 1SM kernel.
-  static const bool two_sm = [] {
-    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_2SM");
-    return !(e && e[0] == '0' && e[1] == '\0');
-  }();
-  // An 8- or 16-wide activation tile when the rows fit in it (W4A4Gemm).
-  // Measured on a B200, Gemma 4 31B decode: down 17.6 to 15.9 us, gate+up
-  // 22.7 to 23.2 us against the 2SM kernel, decode 124.0 to 125.5 tok/s, the
-  // sums unchanged (the K order is the same). MLXCEL_NVFP4_W4A4_NARROW=0
-  // keeps the 64-wide tiles.
-  static const bool narrow = [] {
-    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_NARROW");
-    return !(e && e[0] == '0' && e[1] == '\0');
-  }();
-  // A 128-wide activation tile on the SM pair once a GEMM has 128 rows or
-  // more (prefill). Measured on a B200, Gemma 4 31B, 1024 rows: gate+up 135.6
-  // to 96.7 us, down 67.5 to 51.9 us; pp512 16040 to 16870 tok/s; the sums
-  // are unchanged (one MMA chain along K per output). A 256-wide tile halved
-  // pp512 (7225 tok/s). MLXCEL_NVFP4_W4A4_WIDE=0 keeps the 64-wide tile.
-  static const bool wide = [] {
-    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_WIDE");
-    return !(e && e[0] == '0' && e[1] == '\0');
-  }();
-  // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 2 for the 128-wide 2-SM
-  // tile, 16 or 32 for the 8- or 16-wide 1-SM tile, 3 for the 64-wide 2-SM
-  // tile in a 4x1 cluster, 64 for the 32-wide 2-SM tile.
-  auto run = [&](auto tag, auto n_tag) {
-    using TD = decltype(tag);
-    constexpr int kTag = decltype(n_tag)::value;
-    constexpr bool kTwo = kTag == 1 || kTag == 2 || kTag == 3 || kTag == 64;
-    constexpr int kTileN = kTag >= 16 ? kTag / 2 : (kTag == 2 ? 128 : 64);
-    constexpr int kClusterM = kTag == 3 ? 2 : 1;
-    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN, kClusterM>::Kernel;
-    if (kTwo && M % (256 * kClusterM) != 0) {
-      return;
-    }
-    // A 32-wide tile reads padded scales past its first tile; the narrower
-    // ones read only their first tile's scales.
-    if (kTileN == 32 ? (rows > 32 && !scales_x_pad32) : (kTileN < 64 && rows > kTileN)) {
-      return;
-    }
-    using Main = typename Kernel::CollectiveMainloop;
-    using Sm = typename Main::Sm1xxBlkScaledConfig;
-    using EA = typename cutlass::float_e2m1_t;
-    using ES = typename cutlass::float_ue4m3_t;
-    auto sA = cu::w4a4_packed(typename Kernel::StrideA{}, M, K);
-    auto sB = cu::w4a4_packed(typename Kernel::StrideB{}, rows, K);
-    auto sD = cu::w4a4_packed(typename Kernel::StrideD{}, M, rows);
-    auto shape = cute::make_shape(M, rows, K, 1);
-    auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
-    auto lSFB = Sm::tile_atom_to_shape_SFB(cute::make_shape(
-        M, kTileN == 32 ? (rows + 31) / 32 * 128 : rows, K, 1));
-    static const int sm_count =
-        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
-            encoder.device().cuda_device());
-    typename Kernel::Arguments args{
-        cutlass::gemm::GemmUniversalMode::kGemm,
-        {M, rows, K, 1},
-        {reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(w)),
-         sA,
-         reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(xq)),
-         sB,
-         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_w_tiled)),
-         lSFA,
-         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_x_tiled)),
-         lSFB},
-        {{}, nullptr, sD, reinterpret_cast<TD*>(gpu_ptr<uint8_t>(out)), sD}};
-    args.epilogue.thread.alpha_ptr = gpu_ptr<float>(alpha);
-    args.epilogue.thread.beta = 0.0f;
-    args.hw_info.device_id = encoder.device().cuda_device();
-    args.hw_info.sm_count = sm_count;
-    if (!Kernel::can_implement(args)) {
-      return;
-    }
-    auto params = Kernel::to_underlying_arguments(args, nullptr);
-    const dim3 grid = Kernel::get_grid_shape(params);
-    const dim3 block = Kernel::get_block_shape();
-    constexpr int smem = Kernel::SharedStorageSize;
-    auto kernel = cutlass::device_kernel<Kernel>;
-    static bool attr_set = [&] {
-      CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      return true;
-    }();
-    (void)attr_set;
-    encoder.add_kernel_node_ex(
-        kernel,
-        grid,
-        block,
-        dim3{(kTwo ? 2u : 1u) * kClusterM, 1, 1},
-        uint32_t(smem),
-        params);
-    launched = true;
-  };
+  const int device = encoder.device().cuda_device();
   encoder.set_input_array(xq);
   encoder.set_input_array(scales_x_tiled);
   encoder.set_input_array(w);
   encoder.set_input_array(scales_w_tiled);
   encoder.set_input_array(alpha);
   encoder.set_output_array(out);
+  const auto p =
+      cu::w4a4_ptrs(xq, scales_x_tiled, w, scales_w_tiled, alpha, &out);
+  if (out.dtype() != bfloat16) {
+    return cu::w4a4_dispatch<cutlass::half_t>(
+        0, p, rows, M, K, false, device, &encoder, nullptr);
+  }
   if (scales_x_pad32) {
-    run(cutlass::bfloat16_t{}, std::integral_constant<int, 64>{});
-    return launched;
+    return cu::w4a4_dispatch<cutlass::bfloat16_t>(
+        64, p, rows, M, K, true, device, &encoder, nullptr);
   }
-  static const int sm_count_pairs =
-      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
-          encoder.device().cuda_device()) / 2;
-  if (out.dtype() == bfloat16) {
-    if (narrow && rows <= 8) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 16>{});
-    } else if (narrow && rows <= 16) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 32>{});
+  const int tag = cu::w4a4_tactic(rows, M, K, false, p, device);
+  for (int t : {tag, 1, 0}) {
+    if (cu::w4a4_dispatch<cutlass::bfloat16_t>(
+            t, p, rows, M, K, false, device, &encoder, nullptr)) {
+      return true;
     }
-    // 17 to 32 rows fit one 32-wide tile, whose scales need no padding. On a
-    // B200 at 32 rows: 5376 x 21504 18.1 to 16.8 us, 43008 x 5376 23.9 to
-    // 23.5 us, the sums unchanged.
-    if (cu::w4a4_mid() && !launched && rows > 16 && rows <= 32) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 64>{});
-    }
-    // More 256-row tiles than SM pairs: a 4x1 cluster shares the activation
-    // tile between two pairs. On a B200 at 64 rows, 43008 x 5376 24.8 to
-    // 23.9 us; the 21-tile down projection lost 0.6 us this way.
-    if (cu::w4a4_mid() && !launched && rows > 32 && rows <= 64 &&
-        M / 256 > sm_count_pairs) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 3>{});
-    }
-    if (two_sm && !launched && wide && rows >= 128) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 2>{});
-    }
-    if (two_sm && !launched) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});
-    }
-    if (!launched) {
-      run(cutlass::bfloat16_t{}, std::integral_constant<int, 0>{});
-    }
-  } else {
-    run(cutlass::half_t{}, std::integral_constant<int, 0>{});
   }
-  return launched;
+  return false;
 #else
   return false;
 #endif
