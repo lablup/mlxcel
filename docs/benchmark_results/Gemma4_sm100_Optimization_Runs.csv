@@ -731,3 +731,5 @@ s94-01,2026-12-11,94-head-norm-hpb,profile,four heads a block sharing the RoPE a
 s94-02,2026-12-11,94-head-norm-hpb,profile,diagnostic: approximate reciprocal and __cosf/__sinf (not kept),test-fast,on,512x128 c=64,global q head norm+rope,8.88,us,"angles cost about 1 us; kernel shares SMs with the concurrent k/v GEMM"
 s95-01,2026-12-11,95-w4a4-autotune,profile,autotune with memset L2 flush (rejected),test-fast,on,512x128 c=64,decode step,11.53,ms,"11.47 before; tuner timed down 25.2 us and chose the 64-wide tile (18.6 us in the step)"
 s95-02,2026-12-11,95-w4a4-autotune,profile,autotune with read-only L2 flush,test-fast,on,512x128 c=64,decode step,11.48,ms,"tuner times match the step (down 17.6, gate+up 24.7 us); keeps the hand-chosen tactics"
+s96-01,2026-12-11,96-ring-w3,profile,three-warp narrow ring at d256 by wave rule,test-fast,on,512x128 c=64,decode step,11.37,ms,"11.48 before; sliding 56.6 to 55.0 us"
+s96-02,2026-12-11,96-ring-w3,serving,three-warp narrow ring at d256 by wave rule,test-fast,on,512x128 c=32,output tok/s,2107.8,tok/s,"2066.1 before; TPOT 10.21 vs 10.54 ms; c=64 2855.6/2855.6 vs 2885.9/2864.5 (noise)"

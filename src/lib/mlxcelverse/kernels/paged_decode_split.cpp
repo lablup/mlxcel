@@ -920,6 +920,8 @@ constexpr int kRingSmemBytes = kRingWarps * kRingStages * (16 * 320 + 16 * 272);
 constexpr int kRingWarpsNarrow = 4;
 constexpr int kRingStagesNarrow = 2;
 constexpr int kRingSmemBytesNarrow = kRingWarpsNarrow * kRingStagesNarrow * (16 * 320 + 16 * 272);
+constexpr int kRingWarpsNarrow3 = 3;
+constexpr int kRingSmemBytesNarrow3 = kRingWarpsNarrow3 * kRingStagesNarrow * (16 * 320 + 16 * 272);
 // Head dim 512 runs W / WPair tiles at once; behind the ring each warp keeps
 // 512 bytes for swapping partial scores (Report Step 91).
 constexpr int ring512_smem(int warps, int wpair, int stages) {
@@ -952,6 +954,8 @@ struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_n;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_n;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_n3;
+    std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_n3;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_q;
     std::optional<mlx::core::fast::CustomKernelFunction> split_tcr_direct_q;
     std::optional<mlx::core::fast::CustomKernelFunction> combine;
@@ -992,6 +996,13 @@ Kernels& kernels() {
             "mlxcel_paged_decode_split_tcr_direct_n", in, {"out"},
             std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
             true, kRingSmemBytesNarrow);
+        k.split_tcr_n3 = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_n3", in, out, split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytesNarrow3);
+        k.split_tcr_direct_n3 = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_decode_split_tcr_direct_n3", in, {"out"},
+            std::string("#define MLXCEL_TCR_DIRECT\n") + split_count + TCR_SOURCE, TC_HEADER,
+            true, kRingSmemBytesNarrow3);
         k.split_tcr_q = mlx::core::fast::cuda_kernel(
             "mlxcel_paged_decode_split_tcr_q", in, out, split_count + TCR_SOURCE, TC_HEADER,
             true, kRing512SmemNarrow);
@@ -1020,6 +1031,26 @@ int sm_count() {
         return v > 0 ? v : 132;
     }();
     return n;
+}
+
+// Ring CTAs an SM holds, from the shared memory each takes (the ring
+// kernels' 32 warps a CTA at most and their registers allow more).
+int ring_ctas_per_sm(int smem_bytes) {
+    static const int per_sm = [] {
+        int v = 0;
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) !=
+                cudaSuccess) {
+            cudaGetLastError();
+            v = 0;
+        }
+#endif
+        return v;
+    }();
+    // The driver reserves 1 KB of shared memory per CTA.
+    return per_sm / (smem_bytes + 1024);
 }
 
 // The ring kernel needs the E4M3 pair conversion (sm_89) and its 227 KB
@@ -1205,8 +1236,30 @@ mlx::core::array paged_decode_split(
             return v && std::string(v) == "1";
         }();
         const bool quad = d == 512 && quad512;
+        static const int w3_env = [] {
+            const char* v = std::getenv("MLXCEL_PAGED_RING_W3");
+            return v ? std::atoi(v) : -1;
+        }();
+        // Head dim 256 beyond one wave: four warps a CTA (three CTAs an SM)
+        // or three (four CTAs an SM, so a CTA's slice takes about 4/3 as
+        // long). A launch takes the three-warp ring when its whole waves,
+        // weighted that way, finish sooner: 4 x waves(3 warps) < 3 x
+        // waves(4 warps). Gemma 4 31B on a B200 (Report Step 96): three
+        // warps won at 32 and 64 rows and lost at 16, 24, 48 and 96, as the
+        // rule predicts; 64 rows' sliding layer 56.6 to 55.0 us.
+        // `MLXCEL_PAGED_RING_W3=0` keeps four warps, `=1` forces three.
+        bool w3 = false;
+        if (d == 256 && narrow && w3_env != 0) {
+            const int ctas = tblocks * tsplits * b;
+            const int s4 = ring_ctas_per_sm(kRingSmemBytesNarrow) * sm_count();
+            const int s3 = ring_ctas_per_sm(kRingSmemBytesNarrow3) * sm_count();
+            w3 = w3_env == 1 ||
+                (s3 > 0 && s4 > 0 &&
+                 4 * ((ctas + s3 - 1) / s3) < 3 * ((ctas + s4 - 1) / s4));
+        }
         const int wpair = quad ? 4 : d / 256;
         const int ring_warps = quad ? (narrow ? kRing512WarpsNarrow : kRing512Warps)
+                                    : w3 ? kRingWarpsNarrow3
                                     : (narrow ? kRingWarpsNarrow : kRingWarps);
         const int stages = d == 512 ? kRing512Stages : (narrow ? kRingStagesNarrow : kRingStages);
         std::vector<std::pair<std::string, TemplateArg>> tcr_args = {
@@ -1228,9 +1281,12 @@ mlx::core::array paged_decode_split(
         // memory size; the one-wave ring at either head dim fits 227 KB.
         const bool n512 = d == 512 && narrow;
         auto& direct = n512 ? ks.split_tcr_direct_q
+                       : w3     ? ks.split_tcr_direct_n3
                        : narrow ? ks.split_tcr_direct_n
                                 : ks.split_tcr_direct;
-        auto& split_k = n512 ? ks.split_tcr_q : narrow ? ks.split_tcr_n : ks.split_tcr;
+        auto& split_k = n512 ? ks.split_tcr_q
+                        : w3 ? ks.split_tcr_n3
+                        : narrow ? ks.split_tcr_n : ks.split_tcr;
         if (tsplits == 1) {
             return (*direct)(
                 ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,

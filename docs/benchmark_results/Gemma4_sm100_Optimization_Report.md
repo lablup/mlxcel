@@ -1861,6 +1861,26 @@ CUDA events on this host resolve about 2 us (every time came out a multiple of 2
 
 A new key costs about 35 ms once (seven tactics, three rounds of ten launches), and a second start loads the file and times nothing. A tactic tuned at a bucket's top row count runs every count below it, except that the padded 32-wide tile needs the caller to have written padded scales; a cached choice that cannot take the call falls back to the rule. The W4A4 tests (`nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` among them) pass with autotuning on and off.
 
+## Step 96: three warps a CTA for the head-dim-256 ring when that saves a wave
+
+Step 92's harness measured a three-warp narrow ring at head dim 256 faster than the four-warp one at 32 and 64 rows (32.1 and 54.2 against 36.2 and 56.2 us) and slower at 16, 24, 48 and 96, and kept four warps. Three warps of two stages take 57 KB, so four CTAs fit an SM against three; with twelve warps an SM either way, a three-warp CTA's slice takes about 4/3 as long. Counting whole waves with that weight, three warps win when 4 x waves(3) < 3 x waves(4), which reproduces all six measurements: at 64 rows (1024 sliding CTAs on 148 SMs) two waves against three, at 32 rows one against two, at 96 rows three against four (a tie, so four warps). The launch now applies that rule, taking the CTAs an SM from the device's shared memory per SM, so another GPU or head count gets its own answer; `MLXCEL_PAGED_RING_W3=0` keeps four warps and `=1` forces three.
+
+The ring kernels can not be autotuned the way Step 95 tunes the W4A4 GEMM: they are MLX custom kernels launched from the graph, and their time depends on each row's length, which the launch does not know when it picks a variant.
+
+| c=64 serving profile | Step 96 | Step 95 |
+|---|---|---|
+| sliding attention | 55.0 us | 56.6 us |
+| decode step at 64 rows (median) | 11.37 ms | 11.48 ms (SGLang 10.98) |
+
+| 512x128 | Step 96 | Step 95 |
+|---|---|---|
+| c=64, two rounds | 2855.6, 2855.6 tok/s (TPOT 14.74, 14.87 ms) | 2885.9, 2864.5 (TPOT 14.72, 14.94) |
+| c=32 | 2107.8 (TPOT 10.21) | 2066.1 (TPOT 10.54) |
+| c=16 | 1439.0 (TPOT 8.67) | 1400.1 (TPOT 8.83) |
+| c=8 | 892.5 (TPOT 7.73) | 891.7 (TPOT 7.72) |
+
+c=64 serving moves 30 tok/s between rounds of one binary, more than the 1% the step gained. The 40-row ring test now also runs 64 rows at head dim 256, which takes the three-warp ring (RMS 3.276e-4 against the gathered window); launching it templated for four warps fails that case at RMS 0.447 and passes the 40-row cases, which the rule keeps on four warps. The paged attention tests (309) pass.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1964,6 +1984,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
 | Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
 | Head norm and RoPE, four heads a block sharing the angle table | done, Step 94: global q 10.6 to 10.0 us, global k/v 5.8 to 4.4 us, step 11.50 to 11.47 ms; the angles cost about 1 us of the global query kernel |
+| Head-dim-256 ring: three warps a CTA when it saves a wave | done, Step 96: sliding layer 56.6 to 55.0 us at 64 rows; c=32 TPOT 10.54 to 10.21 ms |
 | W4A4 GEMM tactic autotuning (FlashInfer-style, cached per device) | done, Step 95: on by default; keeps the hand-chosen tactics for Gemma 4 on the B200; next: cuBLAS bf16 GEMMs and the attention ring configuration |
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

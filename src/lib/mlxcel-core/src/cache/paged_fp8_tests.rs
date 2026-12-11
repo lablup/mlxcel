@@ -402,7 +402,8 @@ fn paged_decode_split_matches_the_gathered_window() {
 /// (640 sliding, 160 global), which takes the narrow four-warp ring
 /// (Report Step 84) instead of the eight-warp one. It must still give the
 /// attention of the gathered visible window, also where a row's pages are
-/// not consecutive in the pool (Report Step 92).
+/// not consecutive in the pool (Report Step 92). Sixty-four rows (1024
+/// sliding CTAs) take the three-warp ring at head dim 256 (Step 96).
 #[test]
 fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
     if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
@@ -411,8 +412,8 @@ fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
     if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
         return;
     }
-    let lens: Vec<usize> = (0..40).map(|i| 17 + (i * 97) % 1000).collect();
-    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
+    for (rows, hq, hkv, d) in [(40, 32, 16, 256), (40, 32, 4, 512), (64, 32, 16, 256)] {
+        let lens: Vec<usize> = (0..rows).map(|i| 17 + (i * 97) % 1000).collect();
         let mut p = pool(1, PagedKvDtype::Fp8E4m3);
         p.set_slab_blocks(4096).unwrap();
         // Each row is written in two halves, every row's first half before
@@ -472,8 +473,8 @@ fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
             want.extend(to_f32(&ffi::matmul(&ffi::softmax(&s, -1), &v)));
         }
         let e = rms(&to_f32(&out), &want);
-        eprintln!("split d {d} 40 rows: RMS against the gathered window {e:.3e}");
-        assert!(e < 4e-3, "split d {d} 40 rows RMS {e}");
+        eprintln!("split d {d} {rows} rows: RMS against the gathered window {e:.3e}");
+        assert!(e < 4e-3, "split d {d} {rows} rows RMS {e}");
     }
 }
 
