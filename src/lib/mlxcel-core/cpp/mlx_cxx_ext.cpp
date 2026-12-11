@@ -720,6 +720,27 @@ std::unique_ptr<MlxArray> scatter_rows(
         mlxcel::turbo::scatter_rows(dst.inner, src.inner, pairs.inner));
 }
 
+void inplace_scatter_rows_pair(
+    const MlxArray& dst_k,
+    const MlxArray& dst_v,
+    const MlxArray& k_rows,
+    const MlxArray& v_rows,
+    const MlxArray& pairs,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out) {
+    auto fused = mlxcel::turbo::kv_norm_rope_scatter(
+        dst_k.inner, dst_v.inner, k_rows.inner, v_rows.inner, pairs.inner);
+    if (fused.size() == 2) {
+        k_out = std::make_unique<MlxArray>(std::move(fused[0]));
+        v_out = std::make_unique<MlxArray>(std::move(fused[1]));
+        return;
+    }
+    k_out = std::make_unique<MlxArray>(
+        mlxcel::turbo::inplace_scatter_rows(dst_k.inner, k_rows.inner, pairs.inner));
+    v_out = std::make_unique<MlxArray>(
+        mlxcel::turbo::inplace_scatter_rows(dst_v.inner, v_rows.inner, pairs.inner));
+}
+
 // Persistent decode step inputs (#3667).
 // Implementation in `src/lib/mlxcelverse/kernels/step_inputs.cpp`.
 bool step_inputs_available() {

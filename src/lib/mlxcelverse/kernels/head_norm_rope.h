@@ -51,4 +51,20 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& freqs,
     bool use_freqs);
 
+// The pool write of a decode step's keys and values with the key/value
+// launch above folded in (Gemma 4 sm_100 report, Step 97). `k_rows` and
+// `v_rows` must be `[B, 1, Hk, D]` transposes of that launch's two outputs at
+// L = 1, and `dst_k` / `dst_v` FP8 E4M3 byte slabs: the launch's arithmetic
+// then runs in one kernel that writes source row pairs[j][0] at slab token
+// row pairs[j][1], as `inplace_scatter_rows` would, the same bytes, sharing
+// the slabs' buffers. Returns {new dst_k, new dst_v}, or an empty vector when
+// the sources are anything else (the caller then scatters them).
+// `MLXCEL_KV_NORM_SCATTER=0` always returns empty.
+std::vector<mlx::core::array> kv_norm_rope_scatter(
+    const mlx::core::array& dst_k,
+    const mlx::core::array& dst_v,
+    const mlx::core::array& k_rows,
+    const mlx::core::array& v_rows,
+    const mlx::core::array& pairs);
+
 } // namespace mlxcel::turbo

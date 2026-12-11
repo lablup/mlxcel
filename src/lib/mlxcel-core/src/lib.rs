@@ -2387,6 +2387,22 @@ mod ffi {
         /// rows written otherwise. Safe for fresh or recycled rows.
         fn scatter_rows(dst: &MlxArray, src: &MlxArray, pairs: &MlxArray) -> UniquePtr<MlxArray>;
 
+        /// [`inplace_scatter_rows`] for both sides of a decode step's KV
+        /// write. When `k_rows` and `v_rows` are the `[B, 1, Hk, D]`
+        /// transposes of a single-token `head_norm_rope_batched` key/value
+        /// launch and the slabs are FP8, one kernel runs that launch's
+        /// arithmetic and writes the encoded rows into the slabs (Gemma 4
+        /// sm_100 report, Step 97); otherwise two scatters.
+        fn inplace_scatter_rows_pair(
+            dst_k: &MlxArray,
+            dst_v: &MlxArray,
+            k_rows: &MlxArray,
+            v_rows: &MlxArray,
+            pairs: &MlxArray,
+            k_out: &mut UniquePtr<MlxArray>,
+            v_out: &mut UniquePtr<MlxArray>,
+        );
+
         fn sdpa_supports_fast_path(
             q: &MlxArray,
             k: &MlxArray,

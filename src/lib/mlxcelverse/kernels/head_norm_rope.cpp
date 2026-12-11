@@ -39,11 +39,20 @@
 #include <mlx/ops.h>
 
 #include <mlx/backend/cuda/cuda.h>
+#include <mlx/primitives.h>
+
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+#include <mlx/backend/cuda/device.h>
+#include <mlx/backend/cuda/jit_module.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -277,7 +286,319 @@ bool token_rows(const mlx::core::array& a, int batch, int tokens, int width) {
         a.strides(0) % 8 == 0 && (tokens == 1 || a.strides(1) >= width);
 }
 
+// What the key/value launch of one decode step was built with, so a pool
+// write that consumes its outputs can run the same arithmetic itself
+// (kv_norm_rope_scatter). Keyed by the launch's primitive, held weakly: an
+// entry whose graph is gone never matches again.
+struct KvLaunch {
+    std::weak_ptr<mlx::core::Primitive> prim;
+    mlx::core::Dtype t;
+    mlx::core::Dtype freq_t;
+    int dim;
+    int heads;
+    int hpb;
+    int rope_half;
+    bool use_freqs;
+    int eps_bits;
+    int eps_v_bits;
+    int log2_base_bits;
+    int scale_bits;
+};
+
+std::mutex& kv_launch_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::deque<KvLaunch>& kv_launches() {
+    static std::deque<KvLaunch> d;
+    return d;
+}
+
+void record_kv_launch(KvLaunch launch) {
+    std::lock_guard<std::mutex> lock(kv_launch_mutex());
+    auto& d = kv_launches();
+    // A step records one launch per layer; a few steps' worth is plenty.
+    while (d.size() >= 1024 || (!d.empty() && d.front().prim.expired())) {
+        d.pop_front();
+    }
+    d.push_back(std::move(launch));
+}
+
+std::optional<KvLaunch> find_kv_launch(const mlx::core::Primitive* prim) {
+    std::lock_guard<std::mutex> lock(kv_launch_mutex());
+    for (auto it = kv_launches().rbegin(); it != kv_launches().rend(); ++it) {
+        auto p = it->prim.lock();
+        if (p && p.get() == prim) {
+            return *it;
+        }
+    }
+    return std::nullopt;
+}
+
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+// The key/value launch with its outputs written as FP8 E4M3 bytes straight
+// into rows of the pool's K and V slabs: block (pair j, head group) reads
+// source row pairs[j][0] and writes slab token row pairs[j][1]. The body is
+// HEAD_NORM_ROPE_BODY with only its two stores changed, and each value is
+// rounded to `T` before it is encoded, exactly as the separate launch and
+// the scatter's `__nv_fp8_e4m3(x).__x` do, so the bytes are the same.
+constexpr const char* KV_SCATTER_PRELUDE = R"(
+    const uint32_t hk = (uint32_t)Heads;
+    constexpr uint32_t groups = 2u * (uint32_t)Heads / (uint32_t)Hpb;
+    const uint32_t j = blockIdx.x / groups;
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
+    const uint32_t row = (uint32_t)pairs[2 * j];
+    const long long drow = (long long)pairs[2 * j + 1];
+    const uint32_t t = 0;
+    const bool plain = h >= hk;
+    const T* src;
+    const T* w;
+    unsigned char* dst8;
+    float e;
+    if (!plain) {
+        src = k + (long long)row * k_stride + (long long)h * (uint32_t)Dim;
+        w = k_w;
+        dst8 = dst_k + (drow * hk + h) * (uint32_t)Dim;
+        e = __int_as_float(EpsBits);
+    } else {
+        const uint32_t hh = h - hk;
+        src = v + (long long)row * v_stride + (long long)hh * (uint32_t)Dim;
+        w = nullptr;
+        dst8 = dst_v + (drow * hk + hh) * (uint32_t)Dim;
+        e = __int_as_float(EpsVBits);
+    }
+)";
+
+std::string replace_once(std::string s, const std::string& from, const std::string& to) {
+    const auto at = s.find(from);
+    if (at == std::string::npos || s.find(from, at + 1) != std::string::npos) {
+        throw std::logic_error("[kv_norm_rope_scatter] body store not found once: " + from);
+    }
+    return s.replace(at, from.size(), to);
+}
+
+const char* cuda_type(mlx::core::Dtype d) {
+    if (d == mlx::core::bfloat16) {
+        return "__nv_bfloat16";
+    }
+    if (d == mlx::core::float16) {
+        return "__half";
+    }
+    return "float";
+}
+
+class KvNormRopeScatter : public mlx::core::Primitive {
+ public:
+    KvNormRopeScatter(mlx::core::Stream stream, KvLaunch launch)
+        : mlx::core::Primitive(stream), l_(std::move(launch)) {}
+
+    void eval_cpu(const std::vector<mlx::core::array>&, std::vector<mlx::core::array>&) override {
+        throw std::runtime_error("[kv_norm_rope_scatter] CUDA only");
+    }
+
+    void eval_gpu(
+        const std::vector<mlx::core::array>& inputs,
+        std::vector<mlx::core::array>& outputs) override {
+        namespace cu = mlx::core::cu;
+        // inputs: dst_k, dst_v, k, v, k_w, offsets, freqs, pairs
+        const auto& k = inputs[2];
+        const auto& v = inputs[3];
+        const auto& pairs = inputs[7];
+        auto& s = stream();
+        auto& encoder = cu::get_command_encoder(s);
+        // The slabs' buffers are adopted: the caller owns the rows written
+        // (the in-place scatter's contract).
+        outputs[0].copy_shared_buffer(inputs[0]);
+        outputs[1].copy_shared_buffer(inputs[1]);
+        const int n_pairs = pairs.shape(0);
+        if (n_pairs == 0) {
+            return;
+        }
+        // MLX caches compiled modules on disk by name, so the name carries a
+        // hash of the kernel text as well as its parameters.
+        static const size_t text_hash =
+            std::hash<std::string>{}(std::string(KV_SCATTER_PRELUDE) + HEAD_NORM_ROPE_BODY);
+        const std::string name = "mlxcel_kv_norm_rope_scatter_" + std::to_string(text_hash) + "_" +
+            std::string(cuda_type(l_.t)) +
+            "_" + cuda_type(l_.freq_t) + "_" + std::to_string(l_.dim) + "_" +
+            std::to_string(l_.heads) + "_" + std::to_string(l_.hpb) + "_" +
+            std::to_string(l_.rope_half) + "_" + std::to_string(l_.use_freqs) + "_" +
+            std::to_string(l_.eps_bits) + "_" + std::to_string(l_.eps_v_bits) + "_" +
+            std::to_string(l_.log2_base_bits) + "_" + std::to_string(l_.scale_bits);
+        const KvLaunch l = l_;
+        cu::JitModule& mod = cu::get_jit_module(encoder.device(), name, [l]() {
+            std::string body = HEAD_NORM_ROPE_BODY;
+            body = replace_once(body, "store_vector<NR>(dst, lid, y, dim);", "MLXCEL_STORE_FP8(y);");
+            body = replace_once(body, "store_vector<NR>(dst, lid, o, dim);", "MLXCEL_STORE_FP8(o);");
+            std::string src = R"(
+#include "mlx/backend/cuda/device/utils.cuh"
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+#include <cuda_fp8.h>
+// NR values of one lane as NR FP8 bytes (NR is 8 for 16-bit T).
+#define MLXCEL_STORE_FP8(vec)                                                  \
+    {                                                                          \
+        alignas(8) unsigned char b_[NR];                                       \
+        _Pragma("unroll")                                                      \
+        for (int q_ = 0; q_ < NR; q_++) {                                      \
+            b_[q_] = __nv_fp8_e4m3(vec[q_]).__x;                               \
+        }                                                                      \
+        *reinterpret_cast<uint2*>(dst8 + lid * NR) =                           \
+            *reinterpret_cast<const uint2*>(b_);                               \
+    }
+namespace mlx::core::cu {
+extern "C" __global__ void mlxcel_kv_norm_rope_scatter(
+)";
+            src += std::string("    const ") + cuda_type(l.t) + "* k, const " + cuda_type(l.t) +
+                "* v, const " + cuda_type(l.t) + "* k_w, const int* offsets, const " +
+                cuda_type(l.freq_t) +
+                "* freqs, unsigned char* dst_k, unsigned char* dst_v, const int* pairs, "
+                "long long k_stride, long long v_stride) {\n";
+            src += std::string("  using T = ") + cuda_type(l.t) + ";\n";
+            auto ci = [&src](const char* n, long long v) {
+                src += std::string("  constexpr int ") + n + " = " + std::to_string(v) + ";\n";
+            };
+            ci("Dim", l.dim);
+            ci("Heads", l.heads);
+            ci("Hpb", l.hpb);
+            ci("RopeHalf", l.rope_half);
+            ci("EpsBits", l.eps_bits);
+            ci("EpsVBits", l.eps_v_bits);
+            ci("Log2BaseBits", l.log2_base_bits);
+            ci("ScaleBits", l.scale_bits);
+            src += std::string("  constexpr bool UseFreqs = ") + (l.use_freqs ? "true" : "false") +
+                ";\n";
+            src += KV_SCATTER_PRELUDE;
+            src += body;
+            src += "\n}\n} // namespace mlx::core::cu\n";
+            return std::make_tuple(
+                false, src, std::vector<std::string>{"mlx::core::cu::mlxcel_kv_norm_rope_scatter"});
+        });
+        CUfunction kernel = mod.get_kernel("mlx::core::cu::mlxcel_kv_norm_rope_scatter");
+        cu::KernelArgs args;
+        args.append(k);
+        args.append(v);
+        args.append(inputs[4]);
+        args.append(inputs[5]);
+        args.append(inputs[6]);
+        args.append(outputs[0]);
+        args.append(outputs[1]);
+        args.append(pairs);
+        args.append<int64_t>(k.strides(0));
+        args.append<int64_t>(v.strides(0));
+        for (int i = 2; i < 8; i++) {
+            encoder.set_input_array(inputs[i]);
+        }
+        encoder.set_output_array(outputs[0]);
+        encoder.set_output_array(outputs[1]);
+        const uint32_t groups = 2u * static_cast<uint32_t>(l_.heads / l_.hpb);
+        encoder.add_kernel_node_raw(
+            kernel,
+            dim3(static_cast<uint32_t>(n_pairs) * groups, 1, 1),
+            dim3(64u * static_cast<uint32_t>(l_.hpb), 1, 1),
+            {},
+            0,
+            args.args());
+    }
+
+    const char* name() const override {
+        return "KvNormRopeScatter";
+    }
+
+    bool is_equivalent(const mlx::core::Primitive& other) const override {
+        const auto& o = static_cast<const KvNormRopeScatter&>(other);
+        return o.l_.t == l_.t && o.l_.freq_t == l_.freq_t && o.l_.dim == l_.dim &&
+            o.l_.heads == l_.heads && o.l_.hpb == l_.hpb && o.l_.rope_half == l_.rope_half &&
+            o.l_.use_freqs == l_.use_freqs && o.l_.eps_bits == l_.eps_bits &&
+            o.l_.eps_v_bits == l_.eps_v_bits && o.l_.log2_base_bits == l_.log2_base_bits &&
+            o.l_.scale_bits == l_.scale_bits;
+    }
+
+    std::vector<mlx::core::Shape> output_shapes(
+        const std::vector<mlx::core::array>& inputs) override {
+        return {inputs[0].shape(), inputs[1].shape()};
+    }
+
+ private:
+    KvLaunch l_;
+};
+#endif
+
+bool kv_norm_rope_scatter_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MLXCEL_KV_NORM_SCATTER");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 } // namespace
+
+std::vector<mlx::core::array> kv_norm_rope_scatter(
+    const mlx::core::array& dst_k,
+    const mlx::core::array& dst_v,
+    const mlx::core::array& k_rows,
+    const mlx::core::array& v_rows,
+    const mlx::core::array& pairs) {
+#ifndef MLXCEL_BRIDGE_CUDA_BACKEND
+    (void)dst_k;
+    (void)dst_v;
+    (void)k_rows;
+    (void)v_rows;
+    (void)pairs;
+    return {};
+#else
+    using namespace mlx::core;
+    if (!kv_norm_rope_scatter_enabled() || dst_k.dtype() != uint8 || dst_v.dtype() != uint8 ||
+        !dst_k.flags().row_contiguous || !dst_v.flags().row_contiguous ||
+        pairs.dtype() != int32 || pairs.ndim() != 2 || pairs.shape(1) != 2) {
+        return {};
+    }
+    // k_rows and v_rows are `[B, 1, Hk, D]` transposes of the key/value
+    // launch's two outputs.
+    auto launch_output = [](const array& rows) -> std::optional<array> {
+        if (!rows.has_primitive() || rows.inputs().size() != 1 ||
+            dynamic_cast<const Transpose*>(&rows.primitive()) == nullptr) {
+            return std::nullopt;
+        }
+        const array& base = rows.inputs()[0];
+        if (!base.has_primitive()) {
+            return std::nullopt;
+        }
+        return base;
+    };
+    const auto kb = launch_output(k_rows);
+    const auto vb = launch_output(v_rows);
+    if (!kb || !vb || kb->primitive_ptr().get() != vb->primitive_ptr().get()) {
+        return {};
+    }
+    const auto launch = find_kv_launch(kb->primitive_ptr().get());
+    if (!launch) {
+        return {};
+    }
+    const auto outs = kb->outputs();
+    if (outs.size() != 2 || outs[0].id() != kb->id() || outs[1].id() != vb->id()) {
+        return {};
+    }
+    const auto& ins = kb->inputs(); // k, v, k_w, offsets, freqs
+    if (ins.size() != 5 || kb->ndim() != 4 || kb->shape(2) != 1 ||
+        kb->shape(1) != launch->heads || kb->shape(3) != launch->dim) {
+        return {};
+    }
+    const int64_t row = static_cast<int64_t>(launch->heads) * launch->dim;
+    if (dst_k.size() % row != 0 || dst_v.size() % row != 0) {
+        return {};
+    }
+    auto stream = default_stream(default_device());
+    std::vector<array> in = {dst_k, dst_v, ins[0], ins[1], ins[2], ins[3], ins[4], pairs};
+    return array::make_arrays(
+        {dst_k.shape(), dst_v.shape()},
+        {dst_k.dtype(), dst_v.dtype()},
+        std::make_shared<KvNormRopeScatter>(stream, *launch),
+        in);
+#endif
+}
 
 std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& q,
@@ -411,6 +732,21 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         std::nullopt,
         false,
         {});
+    if (tokens == 1) {
+        record_kv_launch(KvLaunch{
+            kv_out[0].primitive_ptr(),
+            t,
+            freqs.dtype(),
+            head_dim,
+            n_kv_heads,
+            hpb_kv,
+            rope_dims / 2,
+            use_freqs,
+            float_bits(eps),
+            float_bits(eps_v),
+            float_bits(std::log2(base)),
+            float_bits(scale)});
+    }
     auto q_ret = q_rows == tokens
         ? q_out[0]
         : mlx::core::slice(q_out[0], {0, 0, 0, 0}, {batch, n_heads, tokens, head_dim});

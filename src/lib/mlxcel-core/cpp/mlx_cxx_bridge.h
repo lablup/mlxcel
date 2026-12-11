@@ -3250,6 +3250,17 @@ std::unique_ptr<MlxArray> scatter_rows(
     const MlxArray& dst,
     const MlxArray& src,
     const MlxArray& pairs);
+// Both sides of a decode step's in-place KV write: the fused key/value norm,
+// RoPE and FP8 write (`mlxcel::turbo::kv_norm_rope_scatter`) when the rows
+// come from that launch, two `inplace_scatter_rows` otherwise.
+void inplace_scatter_rows_pair(
+    const MlxArray& dst_k,
+    const MlxArray& dst_v,
+    const MlxArray& k_rows,
+    const MlxArray& v_rows,
+    const MlxArray& pairs,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

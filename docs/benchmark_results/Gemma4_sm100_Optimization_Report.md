@@ -37,7 +37,7 @@ Same checkpoint copy, one B200, OpenAI chat endpoint, `vllm bench serve` as the 
 | 32 | 2107.8 (10.21 ms) | 2398 (9.6 ms) | 88% |
 | 64 | 2855.6 to 2885.9 (14.7 to 14.9 ms) | 3412 (13.3 ms) | 84% |
 
-The median 64-row decode step under nsys is 11.37 ms against SGLang's 10.98. Per step, mlxcel is behind on the MLP GEMMs (about +170 us), the global layers' head norm and RoPE (+141 us, partly because that kernel shares the GPU with the k/v GEMM on another stream), the sliding attention (55.0 against 52.5 us a layer, +125 us) and the sampler (+40 us), and ahead on the q/k/v GEMM. The rest of this section is the comparison as it stood at the start of the work.
+The median 64-row decode step under nsys is 11.37 ms against SGLang's 10.98 (11.22 ms after Step 97). Per step, mlxcel is behind on the MLP GEMMs (about +170 us), the global layers' head norm and RoPE (+141 us, partly because that kernel shares the GPU with the k/v GEMM on another stream), the sliding attention (55.0 against 52.5 us a layer, +125 us) and the sampler (+40 us), and ahead on the q/k/v GEMM. The rest of this section is the comparison as it stood at the start of the work.
 
 The served path is the gap. Single-stream server decode (22.5 ms) is almost twice the engine path's (12.0 ms), and batched decode cost grows close to linearly with the batch (22.5, 74.9 and 187.6 ms per step at 1, 8 and 32 rows), where vLLM and SGLang stay between 6.9 and 10.4 ms. Making mlxcel faster than vLLM starts with the server's batched decode path, then single-stream decode and prefill.
 
@@ -1892,6 +1892,30 @@ The ring kernels can not be autotuned the way Step 95 tunes the W4A4 GEMM: they 
 
 c=64 serving moves 30 tok/s between rounds of one binary, more than the 1% the step gained. The 40-row ring test now also runs 64 rows at head dim 256, which takes the three-warp ring (RMS 3.276e-4 against the gathered window); launching it templated for four warps fails that case at RMS 0.447 and passes the 40-row cases, which the rule keeps on four warps. The paged attention tests (309) pass.
 
+## Step 97: the key/value head norm and RoPE folded into the FP8 pool write
+
+Durations against SGLang's at 64 rows (per step, Step 96 profile): mlxcel's cuBLAS GEMMs are 132 us shorter than SGLang's; the q/k/v GEMM's start-to-start time looked longer only because it includes the wait that follows it. The MLP GEMMs are +168 us, attention +107, the head norm, RoPE and KV write +105 and the sampler about +40. The MLP tactics already match SGLang's (Steps 93 and 95), and the remaining difference there is programmatic dependent launch (parked at Step 22), so this step takes the KV write.
+
+A decode step ran three launches per layer for the keys and values: the key/value head norm and RoPE kernel (`head_norm_rope`, bf16 out), then the in-place FP8 scatter into the pool's K slab and into its V slab (3.9 + 3.9 us a sliding layer at 64 rows). That path runs beside the query kernel and is the longer of the two. SGLang does the same work in one kernel (`fused_fp8_qkv_kv_cache`, 5.9 us).
+
+The pool write now takes both sides at once (`inplace_scatter_rows_pair`). When its K and V rows are the transposed outputs of a single-token key/value launch and the slabs are FP8, it builds one kernel (`mlxcel_kv_norm_rope_scatter`) from the same body as the launch with only the two stores changed: each lane's values are rounded to bf16 as before, then encoded as E4M3 exactly as the scatter encoded them, and written at the slab row the pair names. The launch's parameters are kept per launch (keyed weakly by its primitive), so the call sites in Gemma 4 and the paged cache did not change; any other source takes the two scatters. The unfused key/value launch stays in the graph and is evaluated only if something else reads it (the per-row write, KV-shared layers). MLX caches compiled modules on disk by name, so the kernel's name carries a hash of its text.
+
+| c=64 serving profile | Step 97 | Step 96 |
+|---|---|---|
+| sliding layer K/V: norm + RoPE, write | 4.2 us (one kernel) | 3.9 + 3.9 us |
+| global layer K/V | 5.6 us | 4.3 + 4.4 us |
+| kernels per step | 754 | 874 |
+| decode step at 64 rows (median) | 11.22 ms | 11.37 ms (SGLang 10.98) |
+
+| 512x128 | Step 97 | Step 96 |
+|---|---|---|
+| c=64, two rounds | 2910.1, 2920.3 tok/s (TPOT 14.62, 14.61 ms) | 2884.0, 2898.5 (14.77, 14.66) |
+| c=32 | 2159.3 (TPOT 10.00) | 2128.8 (10.30) |
+| c=16 | 1462.0 (TPOT 8.53) | 1445.4 (8.62) |
+| c=8 | 891.5 (TPOT 7.72) | 892.0 (7.73) |
+
+The slab bytes do not change. `kv_pool_write_with_the_head_norm_folded_in_matches_the_separate_launches` writes the same rows through the fused kernel and through the evaluated launch plus scatter (bf16 and f16, the sliding and the global geometry, 1 to 8 rows at scattered slab positions) and requires every byte to match, untouched rows included; dropping the key norm weight in the fused kernel only fails it (29308 of 114688 bytes differ). The head norm tests and the paged attention tests (309) pass. `MLXCEL_KV_NORM_SCATTER=0` keeps the separate launches.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1999,4 +2023,5 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 GEMM tactic autotuning (FlashInfer-style, cached per device) | done, Step 95: on by default; keeps the hand-chosen tactics for Gemma 4 on the B200; the ring kernels can not take it (MLX custom kernels in the graph, time set by each row's length), so Step 96 chose their warps by a wave rule instead; the cuBLAS bf16 GEMMs already beat SGLang's per call |
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |
-| 64-row decode step against SGLang (11.37 against 10.98 ms after Step 96) | open: MLP GEMMs +170 us a step (gate+up 24.4 against 22.8 us), global head norm and RoPE +141 us (concurrent with the k/v GEMM), sliding attention +125 us, sampler +40 us |
+| Key/value head norm and RoPE folded into the FP8 pool write | done, Step 97: 120 fewer launches a step, step 11.37 to 11.22 ms, c=32 TPOT 10.30 to 10.00 ms, same slab bytes |
+| 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |

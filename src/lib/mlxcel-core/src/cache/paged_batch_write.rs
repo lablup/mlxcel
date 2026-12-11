@@ -206,8 +206,15 @@ impl PagedBlockPool {
                     std::mem::replace(&mut self.pool_k[layer_idx][slab], cxx::UniquePtr::null());
                 let old_v =
                     std::mem::replace(&mut self.pool_v[layer_idx][slab], cxx::UniquePtr::null());
-                self.pool_k[layer_idx][slab] = ffi::inplace_scatter_rows(&old_k, &k_rows, &pairs);
-                self.pool_v[layer_idx][slab] = ffi::inplace_scatter_rows(&old_v, &v_rows, &pairs);
+                // A float source from the head norm and RoPE launch is
+                // normalized, rotated and encoded by the write itself.
+                let mut new_k = cxx::UniquePtr::null();
+                let mut new_v = cxx::UniquePtr::null();
+                ffi::inplace_scatter_rows_pair(
+                    &old_k, &old_v, &k_rows, &v_rows, &pairs, &mut new_k, &mut new_v,
+                );
+                self.pool_k[layer_idx][slab] = new_k;
+                self.pool_v[layer_idx][slab] = new_v;
                 summary.batched_launches += 2;
             }
         }

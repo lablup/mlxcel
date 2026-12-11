@@ -208,3 +208,117 @@ fn head_norm_rope_matches_the_separate_ops_over_a_prefill_chunk() {
         check_prefill(dt, 2, 77, 8, 2, 128, false);
     }
 }
+
+/// The decode step's KV pool write with the key/value launch folded in
+/// (`kv_norm_rope_scatter`, Step 97) against the launch followed by the FP8
+/// scatter. The same rows must land at the same slab rows with the same
+/// bytes, and the rows not written must stay as they were.
+fn check_pool_write(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool) {
+    let width = (hq + 2 * hk) * d;
+    let qkv = random(41, &[batch, 1, width], dt, 0.0, 2.0);
+    let q = slice_last_dim(&qkv, 0, hq * d);
+    let k = slice_last_dim(&qkv, hq * d, (hq + hk) * d);
+    let v = slice_last_dim(&qkv, (hq + hk) * d, width);
+    let q_norm = RMSNorm::new(random(42, &[d], dt, 1.0, 0.3), 1e-6);
+    let k_norm = RMSNorm::new(random(43, &[d], dt, 1.0, 0.3), 1e-6);
+    let offsets: Vec<i32> = (0..batch).map(|b| 11 + 613 * b).collect();
+    let freqs = proportional
+        .then(|| crate::rope_proportional::compute_proportional_rope_freqs(d, 0.25, 1.0e6, 1.0))
+        .flatten();
+    fn rope(f: Option<&MlxArray>, d: i32) -> HeadRope<'_> {
+        match f {
+            Some(f) => HeadRope::Freqs(f),
+            None => HeadRope::Base {
+                dims: d,
+                base: 10_000.0,
+                scale: 1.0,
+            },
+        }
+    }
+    let slab_rows = 3 * batch + 4;
+    let pairs: Vec<i32> = (0..batch)
+        .flat_map(|b| [b, (3 * b + 2) % slab_rows])
+        .collect();
+    let pairs = from_slice_i32(&pairs, &[batch, 2]);
+    let slab = || {
+        let s = astype(
+            &full_f32(&[slab_rows, hk * d], 17.0, dtype::FLOAT32),
+            dtype::UINT8,
+        );
+        eval(&s);
+        s
+    };
+    let write = |gk: &MlxArray, gv: &MlxArray| {
+        let (dk, dv) = (slab(), slab());
+        let mut nk = UniquePtr::null();
+        let mut nv = UniquePtr::null();
+        inplace_scatter_rows_pair(
+            &dk,
+            &dv,
+            &transpose_axes(gk, &[0, 2, 1, 3]),
+            &transpose_axes(gv, &[0, 2, 1, 3]),
+            &pairs,
+            &mut nk,
+            &mut nv,
+        );
+        eval(&nk);
+        eval(&nv);
+        (array_to_raw_bytes(&nk), array_to_raw_bytes(&nv))
+    };
+    // Fused: the launch's outputs are still unevaluated graph nodes.
+    let (_, gk, gv) = head_norm_rope_batched(
+        &q,
+        &k,
+        &v,
+        &q_norm,
+        &k_norm,
+        1e-6,
+        hq,
+        hk,
+        d,
+        rope(freqs.as_deref(), d),
+        &offsets,
+    )
+    .expect("eligible inputs run fused");
+    let (fk, fv) = write(&gk, &gv);
+    // Separate: evaluating the launch first leaves the write plain rows.
+    let (_, gk, gv) = head_norm_rope_batched(
+        &q,
+        &k,
+        &v,
+        &q_norm,
+        &k_norm,
+        1e-6,
+        hq,
+        hk,
+        d,
+        rope(freqs.as_deref(), d),
+        &offsets,
+    )
+    .expect("eligible inputs run fused");
+    eval(&gk);
+    eval(&gv);
+    let (sk, sv) = write(&gk, &gv);
+    let label = format!("pool write dtype {dt} batch {batch} hk {hk} d {d}");
+    for (side, got, want) in [("k", &fk, &sk), ("v", &fv, &sv)] {
+        let differ = got.iter().zip(want.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            differ,
+            0,
+            "{label} {side}: {differ} of {} bytes differ",
+            got.len()
+        );
+        // Each written row differs from the slab's fill somewhere.
+        assert!(got.iter().filter(|&&x| x != 17).count() > (batch * hk * d) as usize / 2);
+    }
+}
+
+#[test]
+fn kv_pool_write_with_the_head_norm_folded_in_matches_the_separate_launches() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        check_pool_write(dt, 8, 32, 16, 256, false);
+        check_pool_write(dt, 5, 32, 4, 512, true);
+        check_pool_write(dt, 1, 32, 16, 256, false);
+    }
+}

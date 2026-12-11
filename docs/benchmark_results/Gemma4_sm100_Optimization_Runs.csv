@@ -733,3 +733,6 @@ s95-01,2026-12-11,95-w4a4-autotune,profile,autotune with memset L2 flush (reject
 s95-02,2026-12-11,95-w4a4-autotune,profile,autotune with read-only L2 flush,test-fast,on,512x128 c=64,decode step,11.48,ms,"tuner times match the step (down 17.6, gate+up 24.7 us); keeps the hand-chosen tactics"
 s96-01,2026-12-11,96-ring-w3,profile,three-warp narrow ring at d256 by wave rule,test-fast,on,512x128 c=64,decode step,11.37,ms,"11.48 before; sliding 56.6 to 55.0 us"
 s96-02,2026-12-11,96-ring-w3,serving,three-warp narrow ring at d256 by wave rule,test-fast,on,512x128 c=32,output tok/s,2107.8,tok/s,"2066.1 before; TPOT 10.21 vs 10.54 ms; c=64 2855.6/2855.6 vs 2885.9/2864.5 (noise)"
+s97-01,2026-12-11,97-kv-norm-scatter,profile,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=64,decode step,11.22,ms,"11.37 before; 754 vs 874 kernels a step; sliding K/V 4.2 vs 3.9+3.9 us"
+s97-02,2026-12-11,97-kv-norm-scatter,serving,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=64,output tok/s,2915.2,tok/s,"2910.1/2920.3 vs 2884.0/2898.5"
+s97-03,2026-12-11,97-kv-norm-scatter,serving,KV head norm+RoPE folded into FP8 pool write,test-fast,on,512x128 c=32,output tok/s,2159.3,tok/s,"2128.8 before; TPOT 10.00 vs 10.30 ms"
