@@ -25,28 +25,37 @@ use tower::ServiceExt;
 
 use super::{default_generation_settings, default_generation_settings_with_live, geometry_block};
 use crate::server::config::ServerConfig;
-use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, create_app};
+use crate::server::{
+    AppState, ChatTemplateKwargs, ChatTemplateProcessor, ModelProvider, create_app,
+};
 use crate::tokenizer::MlxcelTokenizer;
 
-fn app_with_runtime_geometry(
+fn state_with_template(
     config: ServerConfig,
+    template: &str,
     runtime_geometry: Option<(usize, Option<usize>)>,
-) -> Router {
+) -> AppState {
     let (options_tx, _options_rx) = mpsc::channel();
     let provider = Arc::new(ModelProvider::recording_for_route_tests(options_tx));
     let batch_metrics = provider.batch_metrics().clone();
     if let Some((context_size, max_kv_size)) = runtime_geometry {
         batch_metrics.publish_runtime_context_geometry(context_size, max_kv_size);
     }
-    let state = AppState::new(
+    AppState::new(
         provider,
         config,
-        ChatTemplateProcessor::with_template("ok".to_string()),
+        ChatTemplateProcessor::with_template(template.to_string()),
         MlxcelTokenizer::stub(),
         PathBuf::from("props-test-model"),
         batch_metrics,
-    );
-    create_app(state)
+    )
+}
+
+fn app_with_runtime_geometry(
+    config: ServerConfig,
+    runtime_geometry: Option<(usize, Option<usize>)>,
+) -> Router {
+    create_app(state_with_template(config, "ok", runtime_geometry))
 }
 
 fn app_with(config: ServerConfig) -> Router {
@@ -315,7 +324,67 @@ async fn get_props_carries_the_b10621_key_set() {
         body["media_marker"]
     );
     let caps = body["chat_template_caps"].as_object().expect("caps object");
-    assert_eq!(caps.len(), 9, "the nine jinja::caps keys: {caps:?}");
+    assert_eq!(
+        caps.len(),
+        11,
+        "nine b10621 keys plus two effort lists: {caps:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_props_reports_qwen4_effort_rejections() {
+    let template = include_str!("../../../tests/fixtures/qwen4_moe/chat_template.jinja");
+    let app = create_app(state_with_template(ServerConfig::default(), template, None));
+    let (status, body) = send(app, Method::GET, "/props").await;
+    assert_eq!(status, StatusCode::OK);
+    let rejected = body
+        .pointer("/chat_template_caps/reasoning_effort_rejected")
+        .and_then(serde_json::Value::as_array)
+        .expect("client-visible rejection list");
+    assert_eq!(rejected, &["minimal", "medium", "max"]);
+    // The request pipeline maps "none" to enable_thinking=false; passing
+    // "none" directly to this template would have raised.
+    assert_eq!(
+        body["chat_template_caps"]["reasoning_effort_levels"],
+        serde_json::json!(["none", "low", "high", "xhigh"])
+    );
+}
+
+#[tokio::test]
+async fn get_props_reports_all_levels_when_template_ignores_effort() {
+    let (status, body) = send(app_with(ServerConfig::default()), Method::GET, "/props").await;
+    assert_eq!(status, StatusCode::OK);
+    let caps = &body["chat_template_caps"];
+    assert_eq!(caps["reasoning_effort_rejected"], serde_json::json!([]));
+    assert_eq!(
+        caps["reasoning_effort_levels"],
+        serde_json::json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
+}
+
+#[tokio::test]
+async fn get_props_omits_effort_lists_when_live_defaults_reject_the_baseline() {
+    let template = "{% if blocked or reasoning_strength == 'medium' %}{{ raise_exception('no') }}{% endif %}ok";
+    let state = state_with_template(ServerConfig::default(), template, None);
+    let app = create_app(state.clone());
+    let (status, body) = send(app.clone(), Method::GET, "/props").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["chat_template_caps"]["reasoning_effort_rejected"],
+        serde_json::json!(["medium"])
+    );
+
+    let mut live = state.live();
+    let mut kwargs = ChatTemplateKwargs::new();
+    kwargs.set("blocked", serde_json::json!(true));
+    Arc::make_mut(&mut live).chat_template_kwargs = Some(kwargs);
+    *state.current_live.write().unwrap() = live;
+    let (status, body) = send(app, Method::GET, "/props").await;
+    assert_eq!(status, StatusCode::OK);
+    let caps = body["chat_template_caps"].as_object().expect("caps object");
+    assert_eq!(caps.len(), 9);
+    assert!(!caps.contains_key("reasoning_effort_rejected"));
+    assert!(!caps.contains_key("reasoning_effort_levels"));
 }
 
 #[tokio::test]
