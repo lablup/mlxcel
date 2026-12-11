@@ -102,14 +102,28 @@ class GuardTests(unittest.TestCase):
             self.assertIn("sample 1: clean", text)
 
     def test_a_foreign_gpu_process_during_the_run_rejects_every_attempt(self):
-        with tempfile.TemporaryDirectory() as kfd:
-            # The command itself registers a foreign GPU holder (pid 1) once it
-            # is running, so the idle wait passes and the monitor must catch it.
-            cmd = f"mkdir -p {kfd}/1; sleep 2.5; rmdir {kfd}/1"
-            r = run_guard(kfd, "--idle-secs", "1", "--max-attempts", "2", "--",
-                          "bash", "-c", cmd)
+        with tempfile.TemporaryDirectory() as kfd, tempfile.TemporaryDirectory() as out:
+            log = pathlib.Path(out) / "guard.log"
+            # The monitor can read KFD before mkdir and spend longer than a
+            # sample interval scanning /proc. Keep pid 1 registered until this
+            # attempt sees it, then release it for the next idle wait.
+            cmd = r"""
+                log=$2
+                samples() { grep -c ' sample [0-9]*: CONTENDED foreign_gpu=\[1:' "$log"; }
+                before=$(samples)
+                mkdir "$1/1" || exit 1
+                trap 'rmdir "$1/1"' EXIT
+                SECONDS=0
+                while (( $(samples) == before )); do
+                    (( SECONDS < 15 )) || exit 1
+                    sleep 0.05
+                done
+            """
+            r = run_guard(kfd, "--idle-secs", "1", "--max-attempts", "2",
+                          "--log", str(log), "--", "bash", "-c", cmd, "holder", kfd, str(log))
             self.assertEqual(r.returncode, 75, r.stderr)
-            self.assertIn("CONTENDED foreign_gpu=[1:", r.stderr)
+            for attempt in (1, 2):
+                self.assertIn(f"attempt {attempt}: REJECTED (contended), exit 0", r.stderr)
             self.assertIn("every attempt (2) was contended", r.stderr)
 
     def test_the_commands_own_gpu_process_is_not_contention(self):
