@@ -1830,6 +1830,20 @@ The step gains about 90 us (0.8%), under the serving runs' round-to-round spread
 
 FlashInfer's CuTe DSL kernel itself was not ported: it is compiled from Python at run time, and at the same tile mlxcel's CUTLASS kernel already matched it (Step 34). The remaining MLP gap is about 0.8 us a layer on gate+up.
 
+## Step 94: four heads a block in the head norm and RoPE kernel
+
+Each block of `head_norm_rope` normalized and rotated one head and computed the token's RoPE angle table itself, between two block barriers: for Gemma 4's global-layer queries 256 angles (a double-precision reciprocal of the proportional table, `cos` and `sin`) 32 times a token. A block now takes four heads (64 threads each, each head's reduction in the same order), the heads share one angle table, and the table is computed while the loads are in flight. `MLXCEL_HEAD_NORM_ROPE_HPB=1` restores one head a block.
+
+| c=64 serving profile, per call | Step 94 | Step 93 |
+|---|---|---|
+| global q (32 heads, d512) | 9.98 us | 10.58 us |
+| global k and v | 4.35 | 5.84 |
+| sliding q (32 heads, d256) | 4.35 | 4.59 |
+| sliding k and v | 3.95 | 3.89 |
+| decode step at 64 rows (median) | 11.47 ms | 11.50 ms |
+
+The angles are not what keeps the global query kernel at 10 us: with an approximate reciprocal, `__cosf` and `__sinf` (a diagnostic build, not kept) it took 8.9 us. That launch runs on its own stream beside the key and value projection, so its CUPTI duration includes the GEMM it shares the SMs with; the per-kernel comparison with SGLang's 11 us a global layer overstates the gap. The fused results stay bit for bit those of the separate ops (`head_norm_rope_matches_the_separate_ops` and its prefill variant, at 2, 4 and 16 heads); with every group reading the first group's reduction both fail.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -1932,5 +1946,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Gemma norm kernels in large prefills (Step 86) | done: 16K rows 343 to 180 us, c=64 +1.5%, 8K TTFT -1.9% |
 | One q/k/v GEMM from 16 rows (Step 88) | done: c=16 +4.6%, c=64 +3.1%, c=8 unchanged |
 | Attention ring kernel at 64 rows | Step 89: sliding 67.6 to 64.1 us; Step 91: global 46.3 to 36.7 us; Step 92 (copy issue): sliding 56.6 us, global 32.5 us; open: sliding 56.6 against 52.5 us SGLang, global 32.5 against 29.8 |
+| Head norm and RoPE, four heads a block sharing the angle table | done, Step 94: global q 10.6 to 10.0 us, global k/v 5.8 to 4.4 us, step 11.50 to 11.47 ms; the angles cost about 1 us of the global query kernel |
 | W4A4 MLP GEMMs at 17 to 64 rows (SGLang: 32-wide down tile, 4x1 gate+up cluster) | done, Step 93: down 18.6 to 18.0 us, gate+up 25.4 to 24.4 us in serving, step 11.59 to 11.50 ms; open: gate+up 24.4 against 22.8 us |
 | Decode padding for Gemma 4 rows (model-owned layer state) | open |

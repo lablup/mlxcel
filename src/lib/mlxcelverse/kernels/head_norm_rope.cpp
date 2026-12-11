@@ -75,9 +75,10 @@ constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
     // Block (row, token, head); token `t` sits at position offsets[row] + t.
     // The output may have more token rows than the input (`out_tokens`, the
     // grid's), padded for the attention call; their blocks write nothing.
-    const uint32_t out_tokens = gridDim.x / ((uint32_t)q_shape[0] * (uint32_t)Heads);
-    const uint32_t bt = blockIdx.x / (uint32_t)Heads;
-    const uint32_t h = blockIdx.x % (uint32_t)Heads;
+    constexpr uint32_t groups = (uint32_t)Heads / (uint32_t)Hpb;
+    const uint32_t out_tokens = gridDim.x / ((uint32_t)q_shape[0] * groups);
+    const uint32_t bt = blockIdx.x / groups;
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
     const uint32_t row = bt / out_tokens;
     const uint32_t t = bt % out_tokens;
     if (t >= (uint32_t)q_shape[1]) {
@@ -95,8 +96,10 @@ constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
 constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
     const uint32_t hk = (uint32_t)Heads;
     const uint32_t tokens = (uint32_t)k_shape[1];
-    const uint32_t bt = blockIdx.x / (2u * hk);
-    const uint32_t h = blockIdx.x % (2u * hk);
+    constexpr uint32_t groups = 2u * (uint32_t)Heads / (uint32_t)Hpb;
+    const uint32_t bt = blockIdx.x / groups;
+    // Hpb divides Heads, so a block holds only key heads or only value heads.
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
     const uint32_t row = bt / tokens;
     const uint32_t t = bt % tokens;
     const bool plain = h >= hk;
@@ -121,19 +124,43 @@ constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
 )";
 
 constexpr const char* HEAD_NORM_ROPE_BODY = R"(
-    const uint32_t lid = threadIdx.x;
+    // Hpb heads a block, 64 threads each; the heads share the token's angles.
+    const uint32_t lid = threadIdx.x % 64u;
+    const uint32_t grp = threadIdx.x / 64u;
     constexpr uint32_t dim = (uint32_t)Dim;
     constexpr int NR = 16 / (int)sizeof(T);
     constexpr uint32_t nvec = dim / (uint32_t)NR;
     constexpr uint32_t half = (uint32_t)RopeHalf;
-    __shared__ float red[2];
-    __shared__ T sx[dim];
+    __shared__ float red[Hpb][2];
+    __shared__ T sx_all[Hpb][dim];
+    T* sx = sx_all[grp];
     auto cta = cooperative_groups::this_thread_block();
     auto warp = cooperative_groups::tiled_partition<32>(cta);
 
     // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
     // squares added in order within the vector, then the block reduction.
     const AlignedVector<T, NR> xv = load_vector<NR>(src, lid, dim, T(0));
+
+    // Each angle once per block, shared by the pair's two outputs and the
+    // block's heads, spread over every thread and computed while the loads
+    // are in flight (the angles depend only on the row's position).
+    __shared__ float cos_t[half];
+    __shared__ float sin_t[half];
+    if (!plain) {
+        const float L = __int_as_float(ScaleBits) * (float)(offsets[row] + (int)t);
+        for (uint32_t p = threadIdx.x; p < half; p += blockDim.x) {
+            float inv_freq;
+            if constexpr (UseFreqs) {
+                inv_freq = 1.0 / (double)(float)freqs[p];
+            } else {
+                const float d = (float)p / (float)half;
+                inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
+            }
+            const float theta = L * inv_freq;
+            cos_t[p] = cos(theta);
+            sin_t[p] = sin(theta);
+        }
+    }
     float acc = 0.0f;
     #pragma unroll
     for (int j = 0; j < NR; j++) {
@@ -142,10 +169,10 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     }
     float r = cooperative_groups::reduce(warp, acc, cooperative_groups::plus<float>());
     if (warp.thread_rank() == 0) {
-        red[warp.meta_group_rank()] = r;
+        red[grp][warp.meta_group_rank() % 2u] = r;
     }
     cta.sync();
-    r = warp.thread_rank() < 2u ? red[warp.thread_rank()] : 0.0f;
+    r = warp.thread_rank() < 2u ? red[grp][warp.thread_rank()] : 0.0f;
     r = cooperative_groups::reduce(warp, r, cooperative_groups::plus<float>());
     const float n = rsqrtf(r / (float)dim + e);
 
@@ -175,23 +202,6 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
         for (int j = 0; j < NR; j++) {
             sx[lid * NR + j] = y[j];
         }
-    }
-    // Each angle once per block, shared by the pair's two outputs and spread
-    // over every thread (the angles depend only on the row's position).
-    __shared__ float cos_t[half];
-    __shared__ float sin_t[half];
-    const float L = __int_as_float(ScaleBits) * (float)(offsets[row] + (int)t);
-    for (uint32_t p = lid; p < half; p += blockDim.x) {
-        float inv_freq;
-        if constexpr (UseFreqs) {
-            inv_freq = 1.0 / (double)(float)freqs[p];
-        } else {
-            const float d = (float)p / (float)half;
-            inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
-        }
-        const float theta = L * inv_freq;
-        cos_t[p] = cos(theta);
-        sin_t[p] = sin(theta);
     }
     __syncthreads();
     if (lid >= nvec) {
@@ -328,7 +338,24 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         return {};
     }
     const int threads = 64;
-    auto args = [&](int heads) {
+    // Heads a block: they share the RoPE angle table, which every block
+    // otherwise computed alone (32 times a token for Gemma 4's queries).
+    // Report Step 94. MLXCEL_HEAD_NORM_ROPE_HPB=1 restores one head a block.
+    static const int hpb_max = [] {
+        const char* e = std::getenv("MLXCEL_HEAD_NORM_ROPE_HPB");
+        const int v = e ? std::atoi(e) : 4;
+        return v == 1 || v == 2 || v == 4 || v == 8 ? v : 4;
+    }();
+    auto pick_hpb = [&](int heads) {
+        int h = hpb_max;
+        while (h > 1 && heads % h != 0) {
+            h /= 2;
+        }
+        return h;
+    };
+    const int hpb_q = pick_hpb(n_heads);
+    const int hpb_kv = pick_hpb(n_kv_heads);
+    auto args = [&](int heads, int hpb) {
         return std::vector<std::pair<std::string, TemplateArg>>{
             // Every input whose dtype can vary names it (`make
             // verify-kernel-dtype-keys`): q, k, v and the weights share `T`.
@@ -337,6 +364,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"FreqT", freqs.dtype()},
             {"Dim", head_dim},
             {"Heads", heads},
+            {"Hpb", hpb},
             {"RopeHalf", rope_dims / 2},
             {"UseFreqs", use_freqs},
             {"EpsBits", float_bits(eps)},
@@ -368,8 +396,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         {{batch, n_heads, q_rows, head_dim}},
         {t},
         std::make_tuple(threads * batch * q_rows * n_heads, 1, 1),
-        std::make_tuple(threads, 1, 1),
-        args(n_heads),
+        std::make_tuple(threads * hpb_q, 1, 1),
+        args(n_heads, hpb_q),
         std::nullopt,
         false,
         {});
@@ -378,8 +406,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         {{batch, n_kv_heads, tokens, head_dim}, {batch, n_kv_heads, tokens, head_dim}},
         {t, t},
         std::make_tuple(threads * batch * tokens * 2 * n_kv_heads, 1, 1),
-        std::make_tuple(threads, 1, 1),
-        args(n_kv_heads),
+        std::make_tuple(threads * hpb_kv, 1, 1),
+        args(n_kv_heads, hpb_kv),
         std::nullopt,
         false,
         {});
