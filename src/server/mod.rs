@@ -66,6 +66,7 @@ pub(crate) mod qwen4_chat_segments;
 pub(crate) mod qwen4_output_markers;
 #[cfg(test)]
 mod qwen4_route_tests;
+pub(crate) mod reasoning_effort_probe;
 // `pub(crate)` so `crate::decision::media` reuses the guarded fetchers.
 pub(crate) mod media;
 mod media_net;
