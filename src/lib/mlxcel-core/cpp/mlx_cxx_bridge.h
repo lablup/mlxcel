@@ -3083,6 +3083,7 @@ bool head_norm_rope_batched(
     const MlxArray& offsets,
     const MlxArray& freqs,
     bool use_freqs,
+    bool v_norm,
     std::unique_ptr<MlxArray>& q_out,
     std::unique_ptr<MlxArray>& k_out,
     std::unique_ptr<MlxArray>& v_out);

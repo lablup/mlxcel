@@ -1617,12 +1617,14 @@ inline int w4a4_default_tag(int rows, int M, bool can_pad, int device) {
 // row bucket times every tactic once, on its real weight with scratch
 // activations and the L2 cleared before each launch (in a decode step the
 // weights are not in L2), and keeps the fastest when it beats the measured
-// rule above by 2%. Choices persist in MLXCEL_AUTOTUNE_CACHE, by default
-// ~/.cache/mlxcel/autotune/w4a4-<device>.tsv, and load at the next start.
-// MLXCEL_AUTOTUNE=0 keeps the rules. Every tactic sums in the same order, so
+// rule above by 2%. Choices persist in MLXCEL_W4A4_AUTOTUNE_CACHE, by default
+// ${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/autotune/w4a4-<device>.tsv, and load at
+// the next start. MLXCEL_W4A4_AUTOTUNE=0 keeps the rules. The names are not
+// MLXCEL_AUTOTUNE*, which belong to the opt-in tactic tuner of issue #906
+// (default off), while this one is on by default. Every tactic sums in the same order, so
 // tuning changes speed only.
 inline bool w4a4_autotune_on() {
-  static const bool on = w4a4_env_on("MLXCEL_AUTOTUNE");
+  static const bool on = w4a4_env_on("MLXCEL_W4A4_AUTOTUNE");
   return on;
 }
 
@@ -1665,9 +1667,11 @@ inline void w4a4_tune_load(W4A4TuneCache& c, int device) {
     return;
   }
   c.loaded = true;
-  if (const char* e = std::getenv("MLXCEL_AUTOTUNE_CACHE")) {
+  const char* cache_dir = std::getenv("MLXCEL_CACHE_DIR");
+  const char* home = std::getenv("HOME");
+  if (const char* e = std::getenv("MLXCEL_W4A4_AUTOTUNE_CACHE")) {
     c.path = e;
-  } else if (const char* home = std::getenv("HOME")) {
+  } else if ((cache_dir && cache_dir[0]) || home) {
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, device);
     std::string name = prop.name;
@@ -1676,7 +1680,10 @@ inline void w4a4_tune_load(W4A4TuneCache& c, int device) {
         ch = '_';
       }
     }
-    c.path = std::string(home) + "/.cache/mlxcel/autotune/w4a4-" + name +
+    const std::string root = cache_dir && cache_dir[0]
+        ? std::string(cache_dir)
+        : std::string(home) + "/.cache/mlxcel";
+    c.path = root + "/autotune/w4a4-" + name +
         "-sm" + std::to_string(prop.multiProcessorCount) + ".tsv";
   }
   if (c.path.empty()) {
@@ -1871,7 +1878,7 @@ inline int w4a4_tactic(
   if (rule_us > 0.0f && best_us > 0.98f * rule_us) {
     best = rule;
   }
-  if (const char* d = std::getenv("MLXCEL_AUTOTUNE_DEBUG");
+  if (const char* d = std::getenv("MLXCEL_W4A4_AUTOTUNE_DEBUG");
       d && d[0] == '1') {
     fprintf(
         stderr,

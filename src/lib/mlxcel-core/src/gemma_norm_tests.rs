@@ -20,7 +20,8 @@
 
 use super::*;
 use crate::layers::{
-    RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale, gemma_norm_add_scale_norm,
+    GemmaRMSNorm, RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale, gemma_norm_add_scale_norm,
+    gemma_rms_norm_add, gemma_rms_norm_add_norm,
 };
 
 fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
@@ -245,5 +246,31 @@ fn gemma_norms_on_unaligned_views_match_the_unfused_ops() {
             &normed,
             &n2.forward(&out),
         );
+    }
+}
+
+/// The Gemma 2 / Gemma 3 decoder layer's `1 + w` norms: post-attention norm,
+/// residual add and pre-feed-forward norm, then post-feed-forward norm and
+/// residual add, each bit for bit what the separate ops give.
+#[test]
+fn gemma_rms_norm_sandwich_matches_the_unfused_ops() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        // Gemma 3 4B / 27B and Gemma 2 9B widths.
+        for &(rows, dim) in &[(1, 2560), (16, 2560), (300, 2560), (8, 5376), (5, 3584)] {
+            let h = random(41, &[1, rows, dim], dt, 0.0, 3.0);
+            let x = random(42, &[1, rows, dim], dt, 0.0, 1.0);
+            let g = |seed| GemmaRMSNorm::new(random(seed, &[dim], dt, 0.0, 0.2), 1e-6);
+            let (n1, n2, n3) = (g(43), g(44), g(45));
+            let (after, normed) =
+                gemma_rms_norm_add_norm(&h, &x, &n1, &n2).expect("eligible inputs run fused");
+            let want_after = add(&x, &n1.forward(&h));
+            let want_normed = n2.forward(&want_after);
+            let label = format!("dtype {dt} rows {rows} dim {dim}");
+            assert_matches(&format!("{label} new_residual"), &after, &want_after);
+            assert_matches(&format!("{label} normed"), &normed, &want_normed);
+            let out = gemma_rms_norm_add(&h, &x, &n3).expect("eligible inputs run fused");
+            assert_matches(&format!("{label} add"), &out, &add(&x, &n3.forward(&h)));
+        }
     }
 }

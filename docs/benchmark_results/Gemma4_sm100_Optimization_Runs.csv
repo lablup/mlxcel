@@ -745,3 +745,6 @@ s99-03,2026-12-11,99-finalize,serving,block-id hasher + results before prompt-ca
 s100-01,2026-12-11,100-admission-window,serving,cohort admission window 16 gaps + before-prefill window (parked),test-fast,on,512x128 c=64,output tok/s,2982.5,tok/s,"3024.1/2940.9 vs 2956.8/2981.0; within noise, parked"
 s101-01,2026-12-11,101-fold-pow2,trace,folded prefill SDPA in power-of-two row pieces,test-fast,on,512x128 c=64,cuDNN plan builds after first cohort,0,count,"10 builds in the measured window before (row counts 1/2/3/30/31 x 2 head dims)"
 s101-02,2026-12-11,101-fold-pow2,serving,folded prefill SDPA in power-of-two row pieces,test-fast,on,512x128 c=64,output tok/s,2995.6,tok/s,"2991.1/3000.0 vs 2980.1/2925.8"
+s102-01,2026-12-12,102-shared-reach,serving,fused head norm+RoPE via forward_split_attention,test-fast,on,Qwen3-4B-4bit 512x128 c=16,output tok/s,987.0,tok/s,"off 976.3; greedy text identical"
+s102-02,2026-12-12,102-shared-reach,serving,Gemma sandwich norms in Gemma 3,test-fast,on,gemma-3-4b-it-4bit 512x128 c=16,output tok/s,575.0,tok/s,"on 556.8/596.5/571.7 vs off 581.0/593.8/588.9 (noise); greedy identical"
+s102-03,2026-12-12,102-shared-reach,serving,Gemma 4 regression check,test-fast,on,512x128 c=64,output tok/s,2984.0,tok/s,"Step 101 2991/3000"

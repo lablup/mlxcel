@@ -49,7 +49,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     float scale,
     const mlx::core::array& offsets,
     const mlx::core::array& freqs,
-    bool use_freqs);
+    bool use_freqs,
+    bool v_norm);
 
 // The pool write of a decode step's keys and values with the key/value
 // launch above folded in (Gemma 4 sm_100 report, Step 97). `k_rows` and

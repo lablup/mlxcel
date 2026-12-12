@@ -1986,6 +1986,29 @@ The Step 99 profile of the c=64 window still had the GPU idle for 43.6, 43.9 and
 
 The pieces leave each row's attention unchanged: `a_batched_causal_prefill_matches_each_row_alone` now also runs 7 rows (4 + 2 + 1) and 5 rows (4 + 1) and still requires every row to match that row run alone bit for bit; joining the pieces in reverse order fails it. c=32 shows no cost from the extra launches.
 
+## Step 102: shared-code reach of the fused head norm and sandwich norms
+
+Two of the Gemma 4 kernels apply to other families as they are, so this step moves them behind shared entry points instead of leaving them on the Gemma 4 path alone.
+
+- **Per-head q/k norm plus RoPE** (`head_norm_rope`, Step 66). The kernel gains a `VNorm` template flag: off, the value heads are copied into the `[B, H, L, D]` layout unnormalized, which is the Qwen 3 and Gemma 3 shape (only q and k carry a norm). `head_norm_rope_batched` takes `v_eps: Option<f32>`, and the FP8 pool-write variant of Step 97 carries the flag too. `SplitAttention` gets a `fused_head_norm_rope` hook (default `None`); when a family returns its two norms and its rotation, `batched_decode::forward_split_attention` runs the two fused launches in place of two norms, two rotations and the head transposes, for batched decode and batched prefill. Qwen 3 and Qwen 3 MoE opt in for their base-frequency RoPE (a frequency-table scheme with a magnitude scale keeps the separate ops).
+- **Gemma sandwich norms** (`gemma_norm`, Steps 85/86). `gemma_rms_norm_add_norm` and `gemma_rms_norm_add` take `GemmaRMSNorm` (`1 + w`) layers, the latter as the add-scale kernel with a scale of exactly 1. Gemma 2 and Gemma 3 decoder layers (single, batched decode, and the Gemma 3 backbone) use them; Gemma 3 keeps its clipping residual add for f16 activations, where the fused add would round an overflow to infinity instead of saturating.
+
+The W4A4 GEMM autotuner of Step 95 also moves to `MLXCEL_W4A4_AUTOTUNE`, `MLXCEL_W4A4_AUTOTUNE_CACHE` and `MLXCEL_W4A4_AUTOTUNE_DEBUG`: it had reused `MLXCEL_AUTOTUNE`, the switch of the opt-in tactic tuner of issue #906, with the opposite default. Its default cache path now follows `MLXCEL_CACHE_DIR` like that tuner's.
+
+| Check | Result |
+|---|---|
+| `head_norm_rope_without_a_value_norm_passes_values_through` (Qwen 3 8B and Gemma 3 4B head shapes, bf16/f16) | bit-identical; fails when the pass-through is disabled |
+| `gemma_rms_norm_sandwich_matches_the_unfused_ops` (widths 2560, 3584, 5376, 1 to 300 rows) | bit-identical; fails when handed `w` instead of `1 + w` |
+| Qwen3-4B-4bit serving, 8 greedy rows twice, fused on / `MLXCEL_HEAD_NORM_ROPE=0` | text identical; nsys shows two `head_norm_rope` launches a layer |
+| Qwen3-4B-4bit, 512x128 c=16 | 987.0 against 976.3 tok/s (TPOT 13.39 against 13.50 ms) |
+| gemma-3-4b-it-4bit, greedy, on / `MLXCEL_GEMMA_FUSED_NORMS=0` | text identical; `gemma_norm_add_scale` in the profile |
+| gemma-3-4b-it-4bit, 512x128 c=16, three runs each | on 556.8, 596.5, 571.7; off 581.0, 593.8, 588.9 tok/s (noise) |
+| gemma-2-2b-it-4bit, greedy on / off; c=16 after the first (JIT) run | text identical; 389.8, 383.6 against 389.4, 388.8 tok/s |
+| Gemma 4 31B NVFP4, c=64 | 2984 tok/s (Step 101: 2991, 3000) |
+| Root lib tests `gemma2 gemma3 qwen3 batched_decode`, core `batched_decode gemma_norm head_norm_rope paged_batch` | 678 and 46 passed |
+
+On the 4-bit affine checkpoints the norms are a small share of a decode step: at c=16 `qmm_sm80_kernel` takes about 80% of GPU time on both Qwen3-4B and Gemma 3 4B, and Gemma 3's batched decode spends another 1.5 s of a 12 s profile in 711k `copy_gg_nd` launches. Those are the larger shared targets these models expose on sm_100 (affine 4-bit GEMM at 9 to 64 rows; Gemma 3's per-row decode copies).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2097,5 +2120,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill activation FP4 quantization | done, Step 98: one thread per group from 128 rows, 16k-row launch 967 to 525 us (GeGLU) and 158 to 50 us, same bytes |
 | Cohort finalize: block-id hashing, results before donation | done, Step 99: 64-row finalize 20-30 to 9-11 ms, results no longer wait on donations, c=64 2915 to 2981 tok/s |
 | cuDNN plan builds for new prefill cohort sizes | done, Step 101: folded prefill attention in power-of-two row pieces, no plan builds after the first cohort, c=64 2953 to 2996 tok/s |
+| Shared-code reach of Gemma 4 kernels | done, Step 102: fused q/k norm + RoPE in `forward_split_attention` (Qwen 3, Qwen 3 MoE), Gemma sandwich norms in Gemma 2/3, bit-identical; W4A4 autotuner env renamed |
+| Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | open |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |

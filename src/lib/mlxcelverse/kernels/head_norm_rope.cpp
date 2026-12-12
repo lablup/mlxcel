@@ -149,6 +149,17 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
     // squares added in order within the vector, then the block reduction.
     const AlignedVector<T, NR> xv = load_vector<NR>(src, lid, dim, T(0));
+    // Values without a norm (Qwen 3, Gemma 3: only q and k are normalized)
+    // are copied into the `[B, H, L, D]` layout as they are. A block holds
+    // only value heads or only key heads, so the return is block-uniform.
+    if constexpr (!VNorm) {
+        if (plain) {
+            if (lid < nvec) {
+                store_vector<NR>(dst, lid, xv, dim);
+            }
+            return;
+        }
+    }
 
     // Each angle once per block, shared by the pair's two outputs and the
     // block's heads, spread over every thread and computed while the loads
@@ -303,6 +314,7 @@ struct KvLaunch {
     int eps_v_bits;
     int log2_base_bits;
     int scale_bits;
+    bool v_norm;
 };
 
 std::mutex& kv_launch_mutex() {
@@ -425,12 +437,14 @@ class KvNormRopeScatter : public mlx::core::Primitive {
             std::to_string(l_.heads) + "_" + std::to_string(l_.hpb) + "_" +
             std::to_string(l_.rope_half) + "_" + std::to_string(l_.use_freqs) + "_" +
             std::to_string(l_.eps_bits) + "_" + std::to_string(l_.eps_v_bits) + "_" +
-            std::to_string(l_.log2_base_bits) + "_" + std::to_string(l_.scale_bits);
+            std::to_string(l_.log2_base_bits) + "_" + std::to_string(l_.scale_bits) + "_" +
+            std::to_string(l_.v_norm);
         const KvLaunch l = l_;
         cu::JitModule& mod = cu::get_jit_module(encoder.device(), name, [l]() {
             std::string body = HEAD_NORM_ROPE_BODY;
             body = replace_once(body, "store_vector<NR>(dst, lid, y, dim);", "MLXCEL_STORE_FP8(y);");
             body = replace_once(body, "store_vector<NR>(dst, lid, o, dim);", "MLXCEL_STORE_FP8(o);");
+            body = replace_once(body, "store_vector<NR>(dst, lid, xv, dim);", "MLXCEL_STORE_FP8(xv);");
             std::string src = R"(
 #include "mlx/backend/cuda/device/utils.cuh"
 #include <cooperative_groups.h>
@@ -469,6 +483,7 @@ extern "C" __global__ void mlxcel_kv_norm_rope_scatter(
             ci("ScaleBits", l.scale_bits);
             src += std::string("  constexpr bool UseFreqs = ") + (l.use_freqs ? "true" : "false") +
                 ";\n";
+            src += std::string("  constexpr bool VNorm = ") + (l.v_norm ? "true" : "false") + ";\n";
             src += KV_SCATTER_PRELUDE;
             src += body;
             src += "\n}\n} // namespace mlx::core::cu\n";
@@ -512,7 +527,7 @@ extern "C" __global__ void mlxcel_kv_norm_rope_scatter(
             o.l_.heads == l_.heads && o.l_.hpb == l_.hpb && o.l_.rope_half == l_.rope_half &&
             o.l_.use_freqs == l_.use_freqs && o.l_.eps_bits == l_.eps_bits &&
             o.l_.eps_v_bits == l_.eps_v_bits && o.l_.log2_base_bits == l_.log2_base_bits &&
-            o.l_.scale_bits == l_.scale_bits;
+            o.l_.scale_bits == l_.scale_bits && o.l_.v_norm == l_.v_norm;
     }
 
     std::vector<mlx::core::Shape> output_shapes(
@@ -616,7 +631,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     float scale,
     const mlx::core::array& offsets,
     const mlx::core::array& freqs,
-    bool use_freqs) {
+    bool use_freqs,
+    bool v_norm) {
     using mlx::core::fast::TemplateArg;
     if (!(mlx::core::default_device() == mlx::core::Device::gpu &&
           mlx::core::cu::is_available())) {
@@ -688,6 +704,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"Hpb", hpb},
             {"RopeHalf", rope_dims / 2},
             {"UseFreqs", use_freqs},
+            {"VNorm", v_norm},
             {"EpsBits", float_bits(eps)},
             {"EpsVBits", float_bits(eps_v)},
             {"Log2BaseBits", float_bits(std::log2(base))},
@@ -745,7 +762,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             float_bits(eps),
             float_bits(eps_v),
             float_bits(std::log2(base)),
-            float_bits(scale)});
+            float_bits(scale),
+            v_norm});
     }
     auto q_ret = q_rows == tokens
         ? q_out[0]

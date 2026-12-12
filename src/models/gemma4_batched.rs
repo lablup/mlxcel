@@ -123,7 +123,7 @@ impl Attention {
                 raw_values.as_deref().unwrap_or(raw_keys),
                 &self.q_norm,
                 k_norm,
-                self.v_norm.eps(),
+                Some(self.v_norm.eps()),
                 self.n_heads,
                 self.n_kv_heads,
                 self.head_dim,

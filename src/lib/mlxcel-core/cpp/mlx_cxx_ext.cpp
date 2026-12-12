@@ -474,13 +474,14 @@ bool head_norm_rope_batched(
     const MlxArray& offsets,
     const MlxArray& freqs,
     bool use_freqs,
+    bool v_norm,
     std::unique_ptr<MlxArray>& q_out,
     std::unique_ptr<MlxArray>& k_out,
     std::unique_ptr<MlxArray>& v_out) {
     auto outs = mlxcel::turbo::head_norm_rope_batched(
         q.inner, k.inner, v.inner, q_w.inner, k_w.inner, eps, eps_v, n_heads,
         n_kv_heads, head_dim, rope_dims, base, scale, offsets.inner, freqs.inner,
-        use_freqs);
+        use_freqs, v_norm);
     if (outs.size() != 3) {
         return false;
     }

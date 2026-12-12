@@ -899,6 +899,10 @@ pub struct GemmaRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// Pre-computed (1 + weight) to avoid per-forward allocation
     adjusted_weight: UniquePtr<MlxArray>,
+    /// A one-element `1` in the weight dtype: the layer scalar handed to the
+    /// fused norm + add kernel ([`gemma_rms_norm_add`]), which multiplies by
+    /// it exactly.
+    unit_scale: UniquePtr<MlxArray>,
     pub eps: f32,
 }
 
@@ -908,9 +912,11 @@ impl GemmaRMSNorm {
     pub fn new(weight: UniquePtr<MlxArray>, eps: f32) -> Self {
         let ones = ffi::ones(&[ffi::array_shape(&weight)[0]], ffi::array_dtype(&weight));
         let adjusted_weight = ffi::add(&ones, &weight);
+        let unit_scale = ffi::ones(&[1], ffi::array_dtype(&weight));
         Self {
             weight,
             adjusted_weight,
+            unit_scale,
             eps,
         }
     }
@@ -1488,8 +1494,9 @@ pub enum HeadRope<'a> {
 }
 
 /// Attention heads in two CUDA launches (q, then k and v):
-/// `q = rope(q_norm(q))`, `k = rope(k_norm(k))`, `v = rms_norm(v, v_eps)`,
-/// returned as `[B, H, L, D]`. `q` is `[B, L, n_heads * head_dim]`, `k` and
+/// `q = rope(q_norm(q))`, `k = rope(k_norm(k))`, `v = rms_norm(v, v_eps)`
+/// (`v` unchanged when `v_eps` is `None`, the families that normalize only
+/// queries and keys), returned as `[B, H, L, D]`. `q` is `[B, L, n_heads * head_dim]`, `k` and
 /// `v` are `[B, L, n_kv_heads * head_dim]` (column slices of one projection
 /// are fine) and token `t` of row `b` sits at position `offsets[b] + t`:
 /// batched decode at `L = 1`, or a uniform prefill chunk. The rounding follows
@@ -1499,7 +1506,8 @@ pub enum HeadRope<'a> {
 /// separate ops.
 ///
 /// Used by: Gemma 4 (`Attention::forward_batched_decode`, the uniform path
-/// of `Attention::forward`)
+/// of `Attention::forward`), [`head_norm_rope_split`] (Qwen 3 family and
+/// Gemma 3 batched decode through `batched_decode::forward_split_attention`)
 #[allow(clippy::too_many_arguments)]
 pub fn head_norm_rope_batched(
     q: &MlxArray,
@@ -1507,7 +1515,7 @@ pub fn head_norm_rope_batched(
     v: &MlxArray,
     q_norm: &RMSNorm,
     k_norm: &RMSNorm,
-    v_eps: f32,
+    v_eps: Option<f32>,
     n_heads: i32,
     n_kv_heads: i32,
     head_dim: i32,
@@ -1542,7 +1550,7 @@ pub fn head_norm_rope_batched(
         &q_norm.weight,
         &k_norm.weight,
         q_norm.eps,
-        v_eps,
+        v_eps.unwrap_or(0.0),
         n_heads,
         n_kv_heads,
         head_dim,
@@ -1552,6 +1560,7 @@ pub fn head_norm_rope_batched(
         &offsets,
         freqs,
         use_freqs,
+        v_eps.is_some(),
         &mut q_out,
         &mut k_out,
         &mut v_out,
@@ -1590,6 +1599,68 @@ pub fn gemma_norm_add_norm(
         &mut normed,
     ) {
         Ok(true) => Some((new_residual, normed)),
+        _ => None,
+    }
+}
+
+/// [`gemma_norm_add_norm`] for [`GemmaRMSNorm`] (`1 + weight`) layers:
+/// `(residual + norm1(h), norm2(residual + norm1(h)))`, the post-attention
+/// norm, residual add and pre-feed-forward norm of a Gemma 2 / Gemma 3
+/// decoder layer. Bit-identical to the three separate ops; `None` under the
+/// same conditions as [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 2 (`TransformerBlock`), Gemma 3 (`gemma3_backbone`)
+pub fn gemma_rms_norm_add_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm1: &GemmaRMSNorm,
+    norm2: &GemmaRMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    if !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut new_residual = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_norm(
+        h,
+        residual,
+        norm1.adjusted_weight(),
+        norm1.eps,
+        norm2.adjusted_weight(),
+        norm2.eps,
+        &mut new_residual,
+        &mut normed,
+    ) {
+        Ok(true) => Some((new_residual, normed)),
+        _ => None,
+    }
+}
+
+/// `residual + norm(h)` for a [`GemmaRMSNorm`] layer in one CUDA kernel, the
+/// post-feed-forward norm and residual add of a Gemma 2 / Gemma 3 decoder
+/// layer (the add-scale kernel with a scale of exactly 1). Bit-identical to
+/// the two separate ops; `None` under the same conditions as
+/// [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 2 (`TransformerBlock`), Gemma 3 (`gemma3_backbone`)
+pub fn gemma_rms_norm_add(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &GemmaRMSNorm,
+) -> Option<UniquePtr<MlxArray>> {
+    if !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    match ffi::gemma_norm_add_scale(
+        h,
+        residual,
+        norm.adjusted_weight(),
+        norm.eps,
+        &norm.unit_scale,
+        &mut out,
+    ) {
+        Ok(true) => Some(out),
         _ => None,
     }
 }

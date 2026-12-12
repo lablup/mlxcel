@@ -2123,6 +2123,7 @@ mod ffi {
             offsets: &MlxArray,
             freqs: &MlxArray,
             use_freqs: bool,
+            v_norm: bool,
             q_out: &mut UniquePtr<MlxArray>,
             k_out: &mut UniquePtr<MlxArray>,
             v_out: &mut UniquePtr<MlxArray>,

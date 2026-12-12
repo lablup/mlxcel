@@ -72,6 +72,12 @@ fn heads(x: &MlxArray, batch: i32, h: i32, d: i32) -> UniquePtr<MlxArray> {
 }
 
 fn check(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool) {
+    check_v(dt, batch, hq, hk, d, proportional, true);
+}
+
+/// `v_norm == false` is the Qwen 3 / Gemma 3 shape: only q and k carry a
+/// norm, and the values must come back exactly as given, in head layout.
+fn check_v(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool, v_norm: bool) {
     let width = (hq + 2 * hk) * d;
     let qkv = random(21, &[batch, 1, width], dt, 0.0, 2.0);
     let q = slice_last_dim(&qkv, 0, hq * d);
@@ -91,8 +97,9 @@ fn check(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool) {
             scale: 1.0,
         },
     };
+    let v_eps = v_norm.then_some(1e-6);
     let (gq, gk, gv) = head_norm_rope_batched(
-        &q, &k, &v, &q_norm, &k_norm, 1e-6, hq, hk, d, rope, &offsets,
+        &q, &k, &v, &q_norm, &k_norm, v_eps, hq, hk, d, rope, &offsets,
     )
     .expect("eligible inputs run fused");
     let rotate = |x: &MlxArray| match freqs.as_deref() {
@@ -124,12 +131,17 @@ fn check(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool) {
         &k_norm.forward(&heads(&k, batch, hk, d)),
         &[0, 2, 1, 3],
     ));
-    let wv = transpose_axes(
-        &fast_rms_norm_no_weight(&heads(&v, batch, hk, d), 1e-6),
-        &[0, 2, 1, 3],
+    let wv = if v_norm {
+        transpose_axes(
+            &fast_rms_norm_no_weight(&heads(&v, batch, hk, d), 1e-6),
+            &[0, 2, 1, 3],
+        )
+    } else {
+        transpose_axes(&heads(&v, batch, hk, d), &[0, 2, 1, 3])
+    };
+    let label = format!(
+        "dtype {dt} batch {batch} hq {hq} hk {hk} d {d} proportional {proportional} v_norm {v_norm}"
     );
-    let label =
-        format!("dtype {dt} batch {batch} hq {hq} hk {hk} d {d} proportional {proportional}");
     assert_identical(&format!("{label} q"), &gq, &wq);
     assert_identical(&format!("{label} k"), &gk, &wk);
     assert_identical(&format!("{label} v"), &gv, &wv);
@@ -145,6 +157,18 @@ fn head_norm_rope_matches_the_separate_ops() {
         check(dt, 1, 32, 16, 256, false);
         check(dt, 1, 32, 4, 512, true);
         check(dt, 3, 8, 2, 128, false);
+    }
+}
+
+#[test]
+fn head_norm_rope_without_a_value_norm_passes_values_through() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        // Qwen 3 8B (32 q heads, 8 kv heads, d 128) and Gemma 3 4B (8 q, 4
+        // kv, d 256) decode rows.
+        check_v(dt, 8, 32, 8, 128, false, false);
+        check_v(dt, 1, 32, 8, 128, false, false);
+        check_v(dt, 5, 8, 4, 256, false, false);
     }
 }
 
@@ -173,7 +197,17 @@ fn check_prefill(dt: i32, batch: i32, l: i32, hq: i32, hk: i32, d: i32, proporti
         },
     };
     let (gq, gk, gv) = head_norm_rope_batched(
-        &q, &k, &v, &q_norm, &k_norm, 1e-6, hq, hk, d, rope, &offsets,
+        &q,
+        &k,
+        &v,
+        &q_norm,
+        &k_norm,
+        Some(1e-6),
+        hq,
+        hk,
+        d,
+        rope,
+        &offsets,
     )
     .expect("eligible inputs run fused");
     let rotate = |x: &MlxArray| match freqs.as_deref() {
@@ -272,7 +306,7 @@ fn check_pool_write(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional:
         &v,
         &q_norm,
         &k_norm,
-        1e-6,
+        Some(1e-6),
         hq,
         hk,
         d,
@@ -288,7 +322,7 @@ fn check_pool_write(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional:
         &v,
         &q_norm,
         &k_norm,
-        1e-6,
+        Some(1e-6),
         hq,
         hk,
         d,
