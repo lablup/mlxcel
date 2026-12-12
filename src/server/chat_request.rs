@@ -304,7 +304,7 @@ fn reject_or_return_render_error(err: anyhow::Error) -> Result<anyhow::Error> {
     let Some(message) = template_rejection_message(&err).map(str::to_string) else {
         return Ok(err);
     };
-    if EFFORT_PROBE.try_with(|_| ()).is_err() {
+    if !in_effort_probe() {
         tracing::info!("Chat template rejected the request: {message}");
     }
     Err(err.context(format!(
@@ -869,6 +869,13 @@ tokio::task_local! {
     static EFFORT_PROBE: ();
 }
 
+/// True while [`probe_reasoning_effort_support`] is preparing a synthetic
+/// request: the rejection and render-fallback logs drop to `debug`, since no
+/// client sent that request.
+fn in_effort_probe() -> bool {
+    EFFORT_PROBE.try_with(|_| ()).is_ok()
+}
+
 pub(crate) struct ReasoningEffortSupport {
     pub(crate) levels: Vec<&'static str>,
     pub(crate) rejected: Vec<&'static str>,
@@ -1339,10 +1346,14 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // failure: fail the request instead of answering from a
                 // stripped prompt. See `reject_or_return_render_error`.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!(
-                    "Chat template render (raw) failed, using fallback: {:#}",
-                    err
-                );
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render (raw) fell back: {err:#}");
+                } else {
+                    tracing::warn!(
+                        "Chat template render (raw) failed, using fallback: {:#}",
+                        err
+                    );
+                }
                 // Security (H-1): use pre-stripped messages so that a
                 // template-breaking payload cannot bypass rolling-checkpoint
                 // stripping and leak prior <think> blocks to the model prompt.
@@ -1384,7 +1395,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // refused a caller-supplied value must not degrade to a
                 // fallback prompt.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render fell back: {err:#}");
+                } else {
+                    tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                }
                 // Security (H-1): use pre-stripped messages for the same reason.
                 (render_simple_fallback(&messages), None, None)
             }
@@ -3047,6 +3062,10 @@ mod reasoning_content_tests;
 #[cfg(test)]
 #[path = "chat_request_video_allowlist_tests.rs"]
 mod video_allowlist_tests;
+
+#[cfg(test)]
+#[path = "chat_request_effort_probe_log_tests.rs"]
+mod effort_probe_log_tests;
 
 #[cfg(test)]
 #[path = "chat_request_deepseek_v4_tests.rs"]
