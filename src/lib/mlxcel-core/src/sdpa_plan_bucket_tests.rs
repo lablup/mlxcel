@@ -88,6 +88,58 @@ fn reference_attention(
     matmul(&softmax_precise(&biased, 3), &vf)
 }
 
+/// Gemma 4 attends at unit scale; rounding wide QK products to bf16 before
+/// softmax changes the distribution even if softmax accumulates in f32.
+/// The second mask limits each query to the last 64 visible keys.
+#[test]
+fn wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale() {
+    if !cuda_is_available() {
+        return;
+    }
+    let length = 256;
+    for (heads, width) in [(4, 256), (2, 512)] {
+        let shape = [1, heads, length, width];
+        for dtype in [crate::dtype::BFLOAT16, crate::dtype::FLOAT16] {
+            let scaled = |scale| {
+                astype(
+                    &multiply(&test_tensor(&shape), &from_slice_f32(&[scale], &[1])),
+                    dtype,
+                )
+            };
+            let q = scaled(2.0);
+            let k = scaled(1.7);
+            let v = astype(&test_tensor(&shape), dtype);
+            for window in [0, 64] {
+                let mask = crate::utils::create_causal_mask_with_window_full(
+                    length,
+                    0,
+                    (window != 0).then_some(window),
+                );
+                let out = crate::causal_attention(&q, &k, &v, 1.0, 0.0, window);
+                let reference = reference_attention(&q, &k, &v, 1.0, &mask);
+                let check = |path: &str, value: &MlxArray, expected: &MlxArray| {
+                    assert_eq!(array_dtype(value), dtype);
+                    let diff = subtract(&astype(value, crate::dtype::FLOAT32), expected);
+                    let rms = scalar_f32(&sqrt(&mean_all(&multiply(&diff, &diff))));
+                    let case = format!("{path}: head dim {width}, dtype {dtype}, window {window}");
+                    eprintln!("{case}: RMS {rms:.3e}");
+                    assert!(rms < 2.5e-3, "{case}: RMS {rms}");
+                };
+                check("service", &out, &reference);
+                if window > 0 {
+                    let native =
+                        crate::window_sdpa::native_causal_window_attention(&q, &k, &v, 1.0, window);
+                    check("native window", &native, &reference);
+                } else {
+                    let split = layers::chunked_causal_attention(&q, &k, &v, 1.0, length - 1);
+                    let last = |a: &MlxArray| slice(a, &[0, 0, length - 1, 0], &shape);
+                    check("last chunk row", &last(&split), &last(&reference));
+                }
+            }
+        }
+    }
+}
+
 /// Prefill `prior` positions and then append a `block`-row verify block, the
 /// way a speculative round drives the cache, and return the live window.
 fn cache_window(

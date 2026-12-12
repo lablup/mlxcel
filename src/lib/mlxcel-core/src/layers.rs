@@ -6046,9 +6046,10 @@ fn metal_sdpa_materializes_scores(
 ///
 /// Mirrors `supports_sdpa_cudnn` in
 /// `mlx/backend/cuda/scaled_dot_product_attention.cpp`: the cuDNN flash SDPA
-/// requires `head_dim % 8 == 0 && head_dim <= 128` for both Q and V and an
-/// f16/bf16 dtype (gemma-3/gemma-4/gemma-3n use head_dim 256 and never
-/// qualify, issue #672). The softcap composite (`compiled_softcap_sdpa*`)
+/// normally requires head dimensions up to 128 divisible by 8 and an
+/// f16/bf16 dtype. Conservatively budget for the fallback even on GB10:
+/// a wide fused prefill can turn into unfused chunks over longer keys
+/// (#3824). The softcap composite (`compiled_softcap_sdpa*`)
 /// is an explicit op graph and always materializes. `supports_sdpa_vector`
 /// only covers `q_len < 4`, which the chunk gate's own `q_len` threshold
 /// already excludes. Non-CUDA builds return false: Metal asks MLX itself
@@ -6249,7 +6250,7 @@ fn gate_query_chunk_len(
 /// matrix larger than the chunk budget, or `None` to run unchunked.
 ///
 /// gemma-4-31b at a 32768-token single-pass prefill materializes
-/// `32 heads * 32768^2 * 2 B ~= 68 GiB` of scores in the CUDA fallback and
+/// `32 heads * 32768^2 * 4 B = 128 GiB` of scores in the CUDA fallback and
 /// OOMs GB10 (#672). Chunking the query axis bounds the transient to the
 /// budget while leaving per-row results mathematically identical: softmax and
 /// the value matmul are row-independent, and every chunk still sees the full
@@ -6282,10 +6283,9 @@ pub(crate) fn materializing_sdpa_query_chunk(
 /// The budget is checked before the backend's fallback rules, so the Metal
 /// probe only runs for a call that would be over budget if it materialized.
 ///
-/// Both the flash-eligibility check and the score row size use the attention
-/// dtype, `result_type(q, k, v)`, because that is the dtype MLX's fallback
-/// materializes the scores in: 4 bytes for a bf16 query over fp16 K/V, where
-/// q's dtype would say 2 (issue #2422).
+/// The eligibility check uses the attention dtype, `result_type(q, k, v)`.
+/// The CUDA ops fallback widens wide-head prefill scores to f32 (#3824);
+/// other paths budget the result dtype, including f32 mixed inputs (#2422).
 #[allow(clippy::too_many_arguments)]
 fn sdpa_query_chunk_within_budget(
     q: &MlxArray,
@@ -6317,12 +6317,30 @@ fn sdpa_query_chunk_within_budget(
         return None;
     }
     let attention_dtype = ffi::sdpa_attention_dtype(q, k, v);
-    let bytes = crate::dtype::size_bytes(attention_dtype).unwrap_or(4);
+    let wide_half_ops = backend == ChunkGateBackend::Cuda
+        && q_shape[3] > 128
+        && softcap <= 0.0
+        && matches!(
+            attention_dtype,
+            crate::dtype::FLOAT16 | crate::dtype::BFLOAT16
+        );
+    let bytes = if wide_half_ops {
+        4 // Wide-head ops prefill keeps its score matrix in f32.
+    } else {
+        crate::dtype::size_bytes(attention_dtype).unwrap_or(4)
+    };
     let per_row = (q_shape[0].max(1) as usize)
         .saturating_mul(q_shape[1].max(1) as usize)
         .saturating_mul(k_len.max(1) as usize)
         .saturating_mul(bytes);
     let chunk = gate_query_chunk_len(per_row, q_len, budget, backend)?;
+    // The balanced chunk calculation rounds up. Keep widened scores under
+    // the byte limit even when the last row does not divide it evenly.
+    let chunk = if wide_half_ops {
+        (chunk as usize).min((budget / per_row).max(1)) as i32
+    } else {
+        chunk
+    };
     let materializes = match backend {
         ChunkGateBackend::Cuda => {
             cuda_sdpa_materializes_scores(q, v, attention_dtype, softcap)
@@ -6407,6 +6425,31 @@ fn mask_in_score_dtype(
         .then(|| ffi::astype(mask, q_dtype))
 }
 
+/// A single remaining prefill row looks like decode to the CUDA overlay.
+/// Keep that row on the same f32 math as the rest without changing decode.
+fn dispatch_prefill_chunk(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    mask: Option<&MlxArray>,
+    softcap: f32,
+) -> UniquePtr<MlxArray> {
+    use crate::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    if cfg!(feature = "cuda") && softcap <= 0.0 {
+        let shape = ffi::array_shape(q);
+        if shape[2] == 1 && shape[3] > 128 {
+            let dtype = ffi::sdpa_attention_dtype(q, k, v);
+            if matches!(dtype, FLOAT16 | BFLOAT16) {
+                let widen = |x: &MlxArray| ffi::astype(x, FLOAT32);
+                let out = attention_dispatch(&widen(q), &widen(k), &widen(v), scale, mask, softcap);
+                return ffi::astype(&out, dtype);
+            }
+        }
+    }
+    attention_dispatch(q, k, v, scale, mask, softcap)
+}
+
 /// Query-chunked SDPA: identical math to a single [`attention_dispatch`] call,
 /// with the transient score matrix bounded to `heads * chunk * k_len` (#672).
 fn chunked_query_attention(
@@ -6432,7 +6475,7 @@ fn chunked_query_attention(
         let base_ref: Option<&MlxArray> = sliced.as_deref().or(mask);
         let cast = base_ref.and_then(|m| mask_in_score_dtype(m, &q_c, k, v));
         let mask_ref: Option<&MlxArray> = cast.as_deref().or(base_ref);
-        parts.push(attention_dispatch(&q_c, k, v, scale, mask_ref, softcap));
+        parts.push(dispatch_prefill_chunk(&q_c, k, v, scale, mask_ref, softcap));
         start = stop;
     }
     let ptrs: Vec<*const MlxArray> = parts
@@ -6489,7 +6532,7 @@ pub(crate) fn chunked_causal_attention(
         let mask = crate::utils::create_causal_mask(stop - start, offset + start);
         // Keep the per-chunk mask in the score dtype (see mask_in_score_dtype).
         let mask = mask_in_score_dtype(mask.as_ref().unwrap(), &q_c, &k_c, &v_c).unwrap_or(mask);
-        parts.push(attention_dispatch(
+        parts.push(dispatch_prefill_chunk(
             &q_c,
             &k_c,
             &v_c,
@@ -9840,7 +9883,7 @@ mod tests {
     /// K/V attends in float32, which cuDNN declines at any head dim, so MLX's
     /// fallback materializes 4-byte scores. Judged from q's bf16, the gate
     /// skipped chunking at head_dim 128 and budgeted 2 bytes per score at
-    /// head_dim 256 (issue #2422). Same-dtype decisions must not move.
+    /// head_dim 256 (issue #2422). Wide-head prefill now widens half inputs too.
     #[test]
     fn query_chunk_gate_sizes_mixed_half_kv_from_the_attention_dtype() {
         use crate::dtype::{BFLOAT16, FLOAT16, FLOAT32};
@@ -9877,16 +9920,16 @@ mod tests {
         assert_eq!(decide(256, BFLOAT16, FLOAT16), cuda.then_some(16));
 
         // Same dtype: head_dim 128 stays on cuDNN, head_dim 256 materializes
-        // at 2 bytes per score, float32 at 4. Unchanged by the fix.
+        // at 4 bytes per score for both half formats (#3824).
         for dt in [BFLOAT16, FLOAT16] {
             assert_eq!(decide(128, dt, dt), None);
-            assert_eq!(decide(256, dt, dt), cuda.then_some(32));
+            assert_eq!(decide(256, dt, dt), cuda.then_some(16));
         }
         assert_eq!(decide(128, FLOAT32, FLOAT32), cuda.then_some(16));
 
         // The full gate keeps a non-tile chunk on CUDA: the #3052 tile floor
-        // is Metal-only. [1, 2, 100, 256] fp16 over 100 keys is 400 B a row,
-        // 40 000 B in all, so a 20 000 B budget splits it into 2 chunks of 50
+        // is Metal-only. [1, 2, 100, 256] over 100 keys is 800 B per f32 row,
+        // so a 40 000 B budget splits it into 2 chunks of 50
         // (the Metal floor would make it 32).
         if cuda {
             let qkv = || ffi::astype(&test_tensor(&[1, 2, 100, 256]), FLOAT16);
@@ -9899,10 +9942,24 @@ mod tests {
                     0.0,
                     false,
                     false,
-                    20_000,
+                    40_000,
                     ChunkGateBackend::Cuda
                 ),
                 Some(50)
+            );
+            // Three balanced chunks would round up to 34 rows (27,200 B).
+            assert_eq!(
+                sdpa_query_chunk_within_budget(
+                    &q,
+                    &k,
+                    &v,
+                    0.0,
+                    false,
+                    false,
+                    26_800,
+                    ChunkGateBackend::Cuda
+                ),
+                Some(33)
             );
         }
 
