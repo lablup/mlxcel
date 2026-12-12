@@ -32,6 +32,14 @@ fn app_with_runtime_geometry(
     config: ServerConfig,
     runtime_geometry: Option<(usize, Option<usize>)>,
 ) -> Router {
+    app_with_template_and_geometry(config, runtime_geometry, "ok")
+}
+
+fn app_with_template_and_geometry(
+    config: ServerConfig,
+    runtime_geometry: Option<(usize, Option<usize>)>,
+    template: &str,
+) -> Router {
     let (options_tx, _options_rx) = mpsc::channel();
     let provider = Arc::new(ModelProvider::recording_for_route_tests(options_tx));
     let batch_metrics = provider.batch_metrics().clone();
@@ -41,7 +49,7 @@ fn app_with_runtime_geometry(
     let state = AppState::new(
         provider,
         config,
-        ChatTemplateProcessor::with_template("ok".to_string()),
+        ChatTemplateProcessor::with_template(template.to_string()),
         MlxcelTokenizer::stub(),
         PathBuf::from("props-test-model"),
         batch_metrics,
@@ -315,7 +323,11 @@ async fn get_props_carries_the_b10621_key_set() {
         body["media_marker"]
     );
     let caps = body["chat_template_caps"].as_object().expect("caps object");
-    assert_eq!(caps.len(), 9, "the nine jinja::caps keys: {caps:?}");
+    assert_eq!(
+        caps.len(),
+        11,
+        "the nine jinja::caps keys plus the two reasoning_effort lists: {caps:?}"
+    );
 }
 
 #[tokio::test]
@@ -421,4 +433,59 @@ async fn endpoint_toggles_reflect_the_flags() {
     assert_eq!(body["endpoint_props"], true);
     assert_eq!(body["endpoint_metrics"], true);
     assert_eq!(body["endpoint_slots"], false);
+}
+
+// -- reasoning_effort_levels / reasoning_effort_rejected (issue #3886) --
+
+async fn caps_for(template: &str) -> serde_json::Value {
+    let app = app_with_template_and_geometry(ServerConfig::default(), None, template);
+    let (status, body) = send(app, Method::GET, "/props").await;
+    assert_eq!(status, StatusCode::OK);
+    body["chat_template_caps"].clone()
+}
+
+#[tokio::test]
+async fn get_props_reports_the_qwen4_template_refused_effort_levels() {
+    let caps = caps_for(include_str!(
+        "../../../tests/fixtures/qwen4_moe/chat_template.jinja"
+    ))
+    .await;
+    assert_eq!(
+        caps["reasoning_effort_rejected"],
+        serde_json::json!(["minimal", "medium", "max"])
+    );
+    assert_eq!(
+        caps["reasoning_effort_levels"],
+        serde_json::json!(["none", "low", "high", "xhigh"])
+    );
+}
+
+#[tokio::test]
+async fn get_props_reports_every_level_for_a_template_without_effort_handling() {
+    let caps = caps_for("ok").await;
+    assert_eq!(caps["reasoning_effort_rejected"], serde_json::json!([]));
+    assert_eq!(
+        caps["reasoning_effort_levels"],
+        serde_json::json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
+}
+
+/// The pointer AI:GO's `props_reasoning_effort_rejected()` reads.
+#[tokio::test]
+async fn reasoning_effort_rejected_sits_where_llama_cpp_clients_read_it() {
+    let (_, body) = send(app_with(ServerConfig::default()), Method::GET, "/props").await;
+    let rejected = body
+        .pointer("/chat_template_caps/reasoning_effort_rejected")
+        .and_then(serde_json::Value::as_array)
+        .expect("/chat_template_caps/reasoning_effort_rejected is an array");
+    assert!(rejected.iter().all(serde_json::Value::is_string));
+}
+
+#[tokio::test]
+async fn get_props_omits_both_lists_when_the_template_refuses_the_baseline() {
+    let caps = caps_for("{{ raise_exception('this template refuses every request') }}").await;
+    let caps = caps.as_object().expect("caps object");
+    assert!(!caps.contains_key("reasoning_effort_rejected"), "{caps:?}");
+    assert!(!caps.contains_key("reasoning_effort_levels"), "{caps:?}");
+    assert_eq!(caps.len(), 9, "the nine jinja::caps keys stay: {caps:?}");
 }

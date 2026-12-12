@@ -279,6 +279,23 @@ pub(super) fn log_once_sessions() -> &'static Mutex<HashSet<String>> {
     LOGGED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+tokio::task_local! {
+    /// Set while `/props` probes the template with synthetic requests
+    /// ([`super::reasoning_effort_probe`]), so the per-request render logs do
+    /// not fire for requests no client sent.
+    static CAPABILITY_PROBE: ();
+}
+
+/// Run `future` as a capability probe: preparation inside it logs template
+/// rejections and render fallbacks at `debug` instead of `INFO` / `WARN`.
+pub(crate) async fn as_capability_probe<F: std::future::Future>(future: F) -> F::Output {
+    CAPABILITY_PROBE.scope((), future).await
+}
+
+fn in_capability_probe() -> bool {
+    CAPABILITY_PROBE.try_with(|()| ()).is_ok()
+}
+
 /// Turn a template-raised refusal into a request error; leave every other
 /// render failure to the caller's fallback (issue #1164).
 ///
@@ -304,7 +321,11 @@ fn reject_or_return_render_error(err: anyhow::Error) -> Result<anyhow::Error> {
     let Some(message) = template_rejection_message(&err).map(str::to_string) else {
         return Ok(err);
     };
-    tracing::info!("Chat template rejected the request: {message}");
+    if in_capability_probe() {
+        tracing::debug!("Chat template rejected a capability probe: {message}");
+    } else {
+        tracing::info!("Chat template rejected the request: {message}");
+    }
     Err(err.context(format!(
         "the model's chat template rejected this request: {message}"
     )))
@@ -1295,10 +1316,14 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // failure: fail the request instead of answering from a
                 // stripped prompt. See `reject_or_return_render_error`.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!(
-                    "Chat template render (raw) failed, using fallback: {:#}",
-                    err
-                );
+                if in_capability_probe() {
+                    tracing::debug!("Capability probe render (raw) fell back: {err:#}");
+                } else {
+                    tracing::warn!(
+                        "Chat template render (raw) failed, using fallback: {:#}",
+                        err
+                    );
+                }
                 // Security (H-1): use pre-stripped messages so that a
                 // template-breaking payload cannot bypass rolling-checkpoint
                 // stripping and leak prior <think> blocks to the model prompt.
@@ -1340,7 +1365,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // refused a caller-supplied value must not degrade to a
                 // fallback prompt.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                if in_capability_probe() {
+                    tracing::debug!("Capability probe render fell back: {err:#}");
+                } else {
+                    tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                }
                 // Security (H-1): use pre-stripped messages for the same reason.
                 (render_simple_fallback(&messages), None, None)
             }
