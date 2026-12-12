@@ -77,7 +77,7 @@ decode 경로에 코드를 추가하지 않았으므로 decode 처리량 변화�
 
 - **테스트**: 아래 새 테스트 4개를 추가했다. 범위를 좁힌 suite는 CUDA에서 `--test-threads=1`로 통과: `snapshot_sizing` 32, `scheduler_whole_prompt_hit_tests` 3, `scheduler_model_owned_cache_tests` 10, `prompt_cache::state_snapshot` 21, `server::prompt_cache::store` 63, `mellum` 28, VLM gate 테스트. 크기 산정 함수의 다른 호출자: `prompt_cache::ctx_checkpoints` 7, `prompt_cache::hybrid_ssm` 23, `prompt_cache::policy` 3, `server::startup` 122, `server::in_process` 28.
 - **기술 부채**: 변화 없음. 아래 후속 두 건은 알려진 한계이며 새 부채가 아니다.
-- **Lint**: main을 병합하기 전 브랜치에서 `cargo clippy -D warnings`(lib과 tests), `cargo fmt --check`, `scripts/ci` 검사 세 개가 통과했다. 병합된 브랜치의 gate: TBD (orchestrator gate).
+- **Lint**: main을 병합하기 전 브랜치에서 `cargo clippy -D warnings`(lib과 tests), `cargo fmt --check`, `scripts/ci` 검사 세 개가 통과했다. main을 병합한 브랜치의 gate: clippy `-D warnings`(lib, tests), `cargo fmt --check`, `scripts/ci` 검사 네 개 통과; 범위 테스트 모두 통과: snapshot_sizing 32, scheduler_whole_prompt_hit_tests 3, scheduler_model_owned_cache_tests 10, prompt_cache::state_snapshot 21, server::prompt_cache::store 63, mellum 31, prompt_cache::hybrid_ssm 23, server::startup 122, server::in_process 28, multimodal_cache_bypass 1, vlm_prefix_sharing 1, sensenova 36.
 
 ---
 
@@ -229,7 +229,7 @@ Mellum이 전체 KV 엔트리 snapshot 계열에 포함
 ## 8. 후속 조치
 
 ### 완료 필요
-- [ ] 병합된 브랜치의 orchestrator gate(clippy, 범위 테스트, `scripts/ci` 검사): TBD (orchestrator gate).
+- [x] 병합된 브랜치의 orchestrator gate(clippy, 범위 테스트, `scripts/ci` 검사): 통과.
 - [ ] flag를 켠 multimodal hit은 엔트리 길이가 16의 배수여야 한다(955 토큰 엔트리에서 `apc_consistent_prefix_len`이 944를 주고 whole-entry 규칙이 거절). 별도 이슈로 등록.
 - [ ] MTP burst 뒤 chat 2번째 턴은 0을 cache한다. burst가 end-of-generation 엔트리만 저장하고 다시 렌더링된 턴이 이와 맞지 않기 때문이다(#3794 항목 2 한계). 같은 후속 이슈에 등록.
 
@@ -246,7 +246,7 @@ Mellum이 전체 KV 엔트리 snapshot 계열에 포함
 
 ### A. 테스트 결과
 - 범위를 좁힌 CUDA suite, `--test-threads=1`: 2.4 참조.
-- Orchestrator gate: TBD (orchestrator gate).
+- Orchestrator gate: clippy `-D warnings`(lib, tests), `cargo fmt --check`, `scripts/ci` 검사 네 개 통과; 범위 테스트 모두 통과: snapshot_sizing 32, scheduler_whole_prompt_hit_tests 3, scheduler_model_owned_cache_tests 10, prompt_cache::state_snapshot 21, server::prompt_cache::store 63, mellum 31, prompt_cache::hybrid_ssm 23, server::startup 122, server::in_process 28, multimodal_cache_bypass 1, vlm_prefix_sharing 1, sensenova 36.
 
 ### B. 성능 벤치마크
 - 결정성과 크기 측정: 2.2 참조. 이 변경에는 처리량 벤치마크를 실행하지 않았다.

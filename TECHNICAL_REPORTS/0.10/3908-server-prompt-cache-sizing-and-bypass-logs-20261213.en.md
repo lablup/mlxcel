@@ -77,7 +77,7 @@ No decode throughput change: the PR adds no code on the decode path.
 
 - **Tests**: four new tests (below). Scoped suites pass on CUDA with `--test-threads=1`: `snapshot_sizing` 32, `scheduler_whole_prompt_hit_tests` 3, `scheduler_model_owned_cache_tests` 10, `prompt_cache::state_snapshot` 21, `server::prompt_cache::store` 63, `mellum` 28, plus the VLM gate tests. Other callers of the sizing functions: `prompt_cache::ctx_checkpoints` 7, `prompt_cache::hybrid_ssm` 23, `prompt_cache::policy` 3, `server::startup` 122, `server::in_process` 28.
 - **Technical Debt**: unchanged. The two follow-ups below are known limits, not new debt.
-- **Lint**: `cargo clippy -D warnings` on lib and tests, `cargo fmt --check` and the three `scripts/ci` checks passed on the branch before the merge of main. Gate on the merged branch: TBD (orchestrator gate).
+- **Lint**: `cargo clippy -D warnings` on lib and tests, `cargo fmt --check` and the three `scripts/ci` checks passed on the branch before the merge of main. Gate on the branch merged with main: clippy `-D warnings` (lib and tests), `cargo fmt --check` and the four `scripts/ci` checks clean; scoped tests all pass: snapshot_sizing 32, scheduler_whole_prompt_hit_tests 3, scheduler_model_owned_cache_tests 10, prompt_cache::state_snapshot 21, server::prompt_cache::store 63, mellum 31, prompt_cache::hybrid_ssm 23, server::startup 122, server::in_process 28, multimodal_cache_bypass 1, vlm_prefix_sharing 1, sensenova 36.
 
 ---
 
@@ -229,7 +229,7 @@ New failing-first tests: `nemotron_h_snapshot_counts_its_mamba_state`, `nemotron
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] Orchestrator gate on the merged branch (clippy, scoped tests, `scripts/ci` checks): TBD (orchestrator gate).
+- [x] Orchestrator gate on the merged branch (clippy, scoped tests, `scripts/ci` checks): passed.
 - [ ] Flag-on multimodal hit needs an entry length that is a multiple of 16 (944 of a 955-token entry via `apc_consistent_prefix_len`, and the whole-entry rule refuses it). Filed as a separate issue.
 - [ ] Chat turn 2 after an MTP burst caches 0, because the burst stores only an end-of-generation entry that the re-rendered turn does not match (#3794 item 2 limit). Filed in the same follow-up.
 
@@ -246,7 +246,7 @@ New failing-first tests: `nemotron_h_snapshot_counts_its_mamba_state`, `nemotron
 
 ### A. Test Results
 - Scoped CUDA suites with `--test-threads=1`: see 2.4.
-- Orchestrator gate: TBD (orchestrator gate).
+- Orchestrator gate: clippy `-D warnings` (lib and tests), `cargo fmt --check` and the four `scripts/ci` checks clean; scoped tests all pass: snapshot_sizing 32, scheduler_whole_prompt_hit_tests 3, scheduler_model_owned_cache_tests 10, prompt_cache::state_snapshot 21, server::prompt_cache::store 63, mellum 31, prompt_cache::hybrid_ssm 23, server::startup 122, server::in_process 28, multimodal_cache_bypass 1, vlm_prefix_sharing 1, sensenova 36.
 
 ### B. Performance Benchmarks
 - Determinism and sizing measurements: see 2.2. No throughput benchmark was run for this change.
