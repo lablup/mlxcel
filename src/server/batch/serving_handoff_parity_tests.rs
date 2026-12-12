@@ -907,6 +907,17 @@ fn serving_handoff_parity_stops_on_config_eos_minicpm() {
 #[test]
 #[ignore = "loads qwen3-0.6b-4bit and runs real GPU forwards; run with --ignored"]
 fn networked_decode_batches_overlapping_handoffs() {
+    check_networked_decode(false);
+}
+
+/// Invalid framing on the next handoff must not truncate admitted streams.
+#[test]
+#[ignore = "loads qwen3-0.6b-4bit and runs real GPU forwards; run with --ignored"]
+fn networked_decode_drains_live_requests_on_framing_error() {
+    check_networked_decode(true);
+}
+
+fn check_networked_decode(bad_frame: bool) {
     use crate::distributed::disaggregated::serving_protocol::{
         DecodeMetaFrame, ResultFrame, ResultPhase, control_parts, sampling_to_serializable,
     };
@@ -963,6 +974,11 @@ fn networked_decode_batches_overlapping_handoffs() {
                     send_kv().await.unwrap();
                     client.send("decode", metadata(2)).await.unwrap();
                     send_kv().await.unwrap();
+                    if bad_frame {
+                        // A control frame instead of KV breaks the next pair.
+                        client.send("decode", metadata(1)).await.unwrap();
+                        client.send("decode", metadata(1)).await.unwrap();
+                    }
                     sent_rest = true;
                 }
                 if result.done {
@@ -976,10 +992,22 @@ fn networked_decode_batches_overlapping_handoffs() {
             }
             assert_eq!(finished, [1, 2, 0]);
         };
-        tokio::select! {
-            status = decode.run_decode_role_networked(&mut scheduler) => panic!("decode stopped: {status:?}"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), receive) => result.unwrap(),
-        }
+
+        let exercise = async {
+            if bad_frame {
+                tokio::join!(async {
+                    let err = decode.run_decode_role_networked(&mut scheduler).await.unwrap_err();
+                    assert!(format!("{err:#}").contains("got Control"));
+                    assert!(scheduler.active_batch.is_empty(), "truncated active requests");
+                }, receive);
+            } else {
+                tokio::select! {
+                    status = decode.run_decode_role_networked(&mut scheduler) => panic!("decode stopped: {status:?}"),
+                    () = receive => {}
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(45), exercise).await.unwrap();
     });
     let metrics = scheduler.batch_observability.snapshot();
     eprintln!(

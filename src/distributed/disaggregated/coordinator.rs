@@ -783,16 +783,26 @@ impl ServingCoordinator {
         scheduler: &mut BatchScheduler,
     ) -> Result<()> {
         let mut streams = Vec::new();
-        let mut closed = false;
+        let mut intake_result = None;
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
-        while !closed || !streams.is_empty() {
+        loop {
+            if streams.is_empty()
+                && let Some(result) = intake_result.take()
+            {
+                return result;
+            }
             tokio::select! {
                 biased;
-                handoff = &mut incoming, if !closed && scheduler.can_admit_handoff() => {
-                    let Some((meta, bytes)) = handoff? else {
-                        closed = true;
-                        continue;
+                handoff = &mut incoming, if intake_result.is_none() && scheduler.can_admit_handoff() => {
+                    let (meta, bytes) = match handoff {
+                        Ok(Some(pair)) => pair,
+                        // A broken frame ends intake, but earlier requests still
+                        // own live slots. Drain them before returning the error.
+                        end => {
+                            intake_result = Some(end.map(|_| ()));
+                            continue;
+                        }
                     };
                     incoming.set(self.next_decode_handoff());
                     let (tx, rx) = mpsc::channel();
@@ -845,7 +855,6 @@ impl ServingCoordinator {
                 streams.swap_remove(i);
             }
         }
-        Ok(())
     }
 }
 
