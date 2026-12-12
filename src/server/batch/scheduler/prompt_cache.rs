@@ -234,7 +234,20 @@ impl BatchScheduler {
                     // Recurrent families, and rotating families whose ring
                     // has wrapped, cannot drop the last token. A cold prefill
                     // is the only correct answer; a partial or duplicated
-                    // restore would silently change the output.
+                    // restore would silently change the output. Say so once
+                    // at INFO (#3898): a client replaying a prompt otherwise
+                    // sees `cached_tokens: 0` with no reason anywhere.
+                    static REPLAY_LOGGED: std::sync::Once = std::sync::Once::new();
+                    REPLAY_LOGGED.call_once(|| {
+                        tracing::info!(
+                            stored = snapshot_entry.tokens.len(),
+                            "prompt-cache: a request that repeats a stored prompt exactly is \
+                             prefilled cold (cached_tokens 0) on this model, because its \
+                             recurrent or wrapped sliding-window state cannot give back the \
+                             last prompt token; a request that extends a stored prompt still \
+                             reuses it (logged once per process)"
+                        );
+                    });
                     tracing::debug!(
                         matched = store_matched_len,
                         reuse_cap = matched_len,

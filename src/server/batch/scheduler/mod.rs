@@ -218,6 +218,82 @@ fn vlm_prefix_sharing_allowed(
     enabled && is_multimodal && !has_videos && !requires_mode_restore
 }
 
+/// Why a multimodal request is prefilled without the prompt-prefix cache
+/// (issue #3898). Without a visible reason, an image request reporting
+/// `cached_tokens: 0` on every turn reads as a broken cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultimodalCacheBypass {
+    /// `--enable-vlm-prefix-cache` is off (the default).
+    SharingOff,
+    /// The request carries video, which the multimodal digest cannot key.
+    Video,
+    /// The family's per-sequence adapter mode cannot be restored on adopt.
+    ModeRestore,
+}
+
+impl MultimodalCacheBypass {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::SharingOff => {
+                "image and audio requests do not use the prompt-prefix cache unless the server \
+                 runs with --enable-vlm-prefix-cache (MLXCEL_ENABLE_VLM_PREFIX_CACHE)"
+            }
+            Self::Video => {
+                "video requests never use the prompt-prefix cache: the multimodal digest does \
+                 not cover frame bytes or per-clip timing"
+            }
+            Self::ModeRestore => {
+                "this model's multimodal requests never use the prompt-prefix cache: an adopted \
+                 prefix cannot restore its per-sequence speech or vision adapter mode"
+            }
+        }
+    }
+
+    /// Log the reason at INFO, once per process for each reason.
+    fn log_once(self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: [AtomicBool; 3] = [
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ];
+        let slot = match self {
+            Self::SharingOff => 0,
+            Self::Video => 1,
+            Self::ModeRestore => 2,
+        };
+        if !LOGGED[slot].swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "prompt-cache: multimodal request prefilled cold (cached_tokens 0): {} \
+                 (logged once per process)",
+                self.reason()
+            );
+        }
+    }
+}
+
+/// The reason a multimodal request bypasses the prompt-prefix cache, or `None`
+/// for a text-only request and for one [`vlm_prefix_sharing_allowed`] admits.
+#[inline]
+fn multimodal_cache_bypass(
+    enabled: bool,
+    is_multimodal: bool,
+    has_videos: bool,
+    requires_mode_restore: bool,
+) -> Option<MultimodalCacheBypass> {
+    if !is_multimodal {
+        None
+    } else if has_videos {
+        Some(MultimodalCacheBypass::Video)
+    } else if requires_mode_restore {
+        Some(MultimodalCacheBypass::ModeRestore)
+    } else if !enabled {
+        Some(MultimodalCacheBypass::SharingOff)
+    } else {
+        None
+    }
+}
+
 fn effective_decode_storage_backend(
     requested: DecodeStorageBackend,
     max_batch_size: usize,

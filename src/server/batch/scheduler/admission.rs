@@ -392,6 +392,18 @@ impl BatchScheduler {
         // A guarded request must not restore/copy a warm snapshot while a
         // preceding request is running. Keep retained snapshots in the measured
         // resident baseline and run this request cold after final admission.
+        if is_multimodal
+            && !vlm_sharing_ok
+            && options.prompt_cache_ctx.is_some()
+            && let Some(bypass) = multimodal_cache_bypass(
+                self.enable_vlm_prefix_cache,
+                is_multimodal,
+                !videos.is_empty(),
+                matches!(self.engine.model(), LoadedModel::Phi4MMVLM(_)),
+            )
+        {
+            bypass.log_once();
+        }
         let ctx_ref = if (is_multimodal && !vlm_sharing_ok)
             || (!is_multimodal && self.request_memory_policy_enabled())
         {

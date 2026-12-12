@@ -806,6 +806,10 @@ prompt-prefix reuse across same-session follow-up turns with the same image.
 The default stays off for VLM requests, and text-only prompt-cache behavior is
 unchanged.
 
+With the default, an image or audio request reports `cached_tokens: 0` on every turn, and the server says why once per process at INFO (`prompt-cache: multimodal request prefilled cold`). Video requests, and Phi-4-multimodal requests, never use the cache, and that line names those reasons too. Text requests to the same server reuse the cache as usual. Measured on `granite-docling-v2-2b` on GB10 (#3898): three chained text-only chat turns reported 0, 176 and 240 cached tokens, and two chained raw completions 528 and 544. The same three turns with one image reported 0, 0 and 0 by default. With `--enable-vlm-prefix-cache`, turn 2 reported 928 of 942. Turn 3 reported 0: a multimodal hit must cover the whole stored entry (#124), and with APC on the store reports a match floored to a 16-token block (944 of a 955-token entry here), so the hit was declined. A flag-on multimodal follow-up therefore hits only when the stored entry's length is a multiple of the APC block size, as turn 2's 928-token entry was.
+
+A family whose snapshot cannot drop its last token (a recurrent hybrid such as Nemotron-H, or a sliding-window family whose ring has wrapped, such as Mellum past its 1,024-token window) prefills an exact replay of a stored prompt cold, because a hit has to leave the last prompt token for the prefill to produce a logit. The server logs this once per process at INFO. A request that extends a stored prompt, such as the next turn of a conversation or a raw completion continued with new text, still reuses it.
+
 ### Speculative decoding under continuous batching
 
 Supplying a drafter checkpoint (`--draft-model` on `mlxcel serve`,
