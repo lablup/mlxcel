@@ -389,6 +389,58 @@ impl NemotronHMtpDraftModel {
         Ok(())
     }
 
+    /// Drafter prefill over `chunk`-sized ranges (issue #3900): the targets
+    /// chunk their own prompt forward, so the head does too instead of one
+    /// whole-prompt `forward_hidden_stack`. The cache offset carries RoPE and
+    /// the mask across ranges; only the last range's output seeds the draft.
+    /// A single range (short prompt, chunk 0) is the unsplit forward.
+    pub(crate) fn prefill_chunked(
+        &mut self,
+        prompt_tokens: &[i32],
+        hidden: &MlxArray,
+        first_bonus: i32,
+        sampler: &SamplingConfig,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
+    ) -> Result<(), DrafterError> {
+        self.require_bound()?;
+        let p = prompt_tokens.len();
+        if p == 0 {
+            return Ok(());
+        }
+        let shape = mlxcel_core::array_shape(hidden);
+        if shape.len() != 3 || shape[1] != p as i32 {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "nemotron_h_mtp drafter prefill needs one hidden state per prompt token: \
+                     hidden shape {shape:?} for a {p}-token prompt"
+                ),
+            });
+        }
+        self.clear_runtime_state();
+        let mut shifted: Vec<i32> = prompt_tokens[1..].to_vec();
+        shifted.push(first_bonus);
+        let ranges = crate::models::gemma4_mtp_target::mtp_prefill_ranges(0, p, chunk, None);
+        let mut last = None;
+        for range in ranges {
+            let (start, end) = (range.start as i32, range.end as i32);
+            let piece = if range.len() == p {
+                None
+            } else {
+                Some(mlxcel_core::slice(
+                    hidden,
+                    &[0, start, 0],
+                    &[shape[0], end, shape[2]],
+                ))
+            };
+            let hidden_piece = piece.as_deref().unwrap_or(hidden);
+            last = Some(self.forward_hidden_stack(&shifted[range], hidden_piece)?);
+        }
+        let out = last.ok_or_else(|| DrafterError::DraftFailed {
+            reason: "nemotron_mtp drafter prefill: empty prefill plan".into(),
+        })?;
+        self.set_seed(&out, sampler)
+    }
+
     fn trim_caches(&mut self, n: i32) -> Result<(), DrafterError> {
         for kv in &mut self.caches {
             let trimmed = kv.trim(n);
@@ -528,25 +580,13 @@ impl Drafter for NemotronHMtpDraftModel {
         first_bonus: i32,
         sampler: &SamplingConfig,
     ) -> Result<(), DrafterError> {
-        self.require_bound()?;
-        let p = prompt_tokens.len();
-        if p == 0 {
-            return Ok(());
-        }
-        let shape = mlxcel_core::array_shape(hidden);
-        if shape.len() != 3 || shape[1] != p as i32 {
-            return Err(DrafterError::DraftFailed {
-                reason: format!(
-                    "nemotron_h_mtp drafter prefill needs one hidden state per prompt token: \
-                     hidden shape {shape:?} for a {p}-token prompt"
-                ),
-            });
-        }
-        self.clear_runtime_state();
-        let mut shifted: Vec<i32> = prompt_tokens[1..].to_vec();
-        shifted.push(first_bonus);
-        let out = self.forward_hidden_stack(&shifted, hidden)?;
-        self.set_seed(&out, sampler)
+        self.prefill_chunked(
+            prompt_tokens,
+            hidden,
+            first_bonus,
+            sampler,
+            mlxcel_core::prefill_plan::PrefillChunk::process_default(),
+        )
     }
 
     fn accept_verified_tokens(

@@ -387,3 +387,95 @@ fn the_server_and_cli_gate_declines_an_oversized_block() {
     assert!(!target.mtp_exactness_allows(mellum_mtp_config::MAX_BLOCK_SIZE + 1));
     assert!(!target.mtp_exactness_allows(usize::MAX));
 }
+
+/// A bound drafter plus the pieces it borrows from; the tempdir must outlive it.
+fn bound_drafter() -> (MellumMtpDraftModel, MellumWrapper, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    write_target_checkpoint(dir.path(), 1);
+    let mut drafter =
+        MellumMtpDraftModel::from_target_checkpoint(dir.path()).expect("drafter builds");
+    let target = tiny_target();
+    drafter.bind(&target).expect("bind");
+    (drafter, target, dir)
+}
+
+const PROMPT: [i32; 7] = [1, 2, 3, 4, 5, 6, 7];
+
+fn prompt_hidden() -> mlxcel_core::UniquePtr<MlxArray> {
+    mlxcel_core::from_slice_f32(&ramp(7 * HIDDEN, 3), &[1, 7, HIDDEN as i32])
+}
+
+/// The pre-#3900 behaviour, written out independently: one whole-prompt
+/// `forward_hidden_stack`, then seed from its output.
+fn prefill_single_pass(drafter: &mut MellumMtpDraftModel, sampler: &SamplingConfig) {
+    drafter.clear_runtime_state();
+    let mut shifted: Vec<i32> = PROMPT[1..].to_vec();
+    shifted.push(9 % VOCAB as i32);
+    let x = drafter
+        .forward_hidden_stack(&shifted, &prompt_hidden())
+        .expect("forward");
+    drafter.set_seed(&x, sampler).expect("seed");
+}
+
+fn seed_of(drafter: &MellumMtpDraftModel) -> (Vec<f32>, Option<i32>, (i32, i32, i32, bool)) {
+    (
+        values(drafter.seed_hidden.as_ref().expect("seed")),
+        drafter.seed_token,
+        drafter.state_probe(),
+    )
+}
+
+#[test]
+fn a_prompt_that_fits_one_chunk_prefills_bit_identically_to_the_single_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let sampler = SamplingConfig::greedy();
+    let bonus = 9 % VOCAB as i32;
+    let (mut reference, _t, _d) = bound_drafter();
+    prefill_single_pass(&mut reference, &sampler);
+    let want = seed_of(&reference);
+    for chunk in [0usize, 7, 64] {
+        let (mut drafter, _t, _d) = bound_drafter();
+        drafter
+            .prefill_chunked(&PROMPT, &prompt_hidden(), bonus, &sampler, chunk.into())
+            .expect("prefill");
+        assert_eq!(seed_of(&drafter), want, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn a_chunked_prefill_matches_the_single_pass_within_tolerance() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let sampler = SamplingConfig::greedy();
+    let bonus = 9 % VOCAB as i32;
+    let (mut reference, _t, _d) = bound_drafter();
+    prefill_single_pass(&mut reference, &sampler);
+    let (want_hidden, want_token, want_probe) = seed_of(&reference);
+    for chunk in [1usize, 2, 3] {
+        let (mut drafter, _t, _d) = bound_drafter();
+        drafter
+            .prefill_chunked(&PROMPT, &prompt_hidden(), bonus, &sampler, chunk.into())
+            .expect("prefill");
+        let (hidden, token, probe) = seed_of(&drafter);
+        assert_eq!(
+            probe, want_probe,
+            "cache and position cover the whole prompt"
+        );
+        assert_eq!(token, want_token, "chunk {chunk}");
+        let worst = hidden
+            .iter()
+            .zip(&want_hidden)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "chunk {chunk}: seed hidden drifts by {worst}");
+    }
+}
+
+#[test]
+fn the_bench_and_cli_gate_rejects_an_oversized_block() {
+    let target = tiny_target();
+    assert!(super::check_mellum_mtp_allowed(&target, 2).is_ok());
+    let over = mellum_mtp_config::MAX_BLOCK_SIZE + 1;
+    let err = super::check_mellum_mtp_allowed(&target, over).expect_err("declined");
+    assert!(err.contains(&format!("--draft-block-size {over}")), "{err}");
+    assert!(super::check_mellum_mtp_allowed(&target, 1).is_err());
+}

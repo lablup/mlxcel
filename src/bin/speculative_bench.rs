@@ -560,6 +560,14 @@ fn run_mtp(
         mlxcel::model_variant_label(&model)
     );
 
+    // Mellum: the CLI and the server decline a pairing whose verify rollback
+    // is not exact; refuse it here too, before any drafter IO, instead of
+    // timing a configuration production will not run (#3900).
+    if let LoadedModel::Mellum(mellum) = &model {
+        mlxcel::models::mellum_mtp_drafter::check_mellum_mtp_allowed(mellum, block_size)
+            .map_err(|reason| anyhow::anyhow!("MTP bench: {reason}"))?;
+    }
+
     let prompt_tokens = encode_prompt(&tokenizer, prompt)?;
     eprintln!(
         "[bench/mtp] Prompt {} tokens, max_new {}",
