@@ -214,6 +214,33 @@ struct Row {
 }
 
 impl Row {
+    fn measured(
+        pairing: &str,
+        target: &Path,
+        kind: BenchKind,
+        batch: usize,
+        block_size: Option<u32>,
+        stats: &GenerationStats,
+        acceptance: Option<MtpAcceptanceSummary>,
+    ) -> Self {
+        Self {
+            pairing: pairing.to_string(),
+            target_dir: target.to_path_buf(),
+            kind,
+            batch,
+            block_size,
+            // Both engines emit the first token during prefill. Use the same
+            // decode-window rate as the progress log, not total tokens / time.
+            tok_per_sec: Some(stats.decode_tok_per_sec),
+            decode_ms: Some(stats.decode_time_ms),
+            generated_tokens: Some(stats.generated_tokens),
+            speedup_vs_baseline: None,
+            acceptance_rate: acceptance.map(|s| s.acceptance_rate()),
+            accepted_len: acceptance.map(|s| summary_accepted_len(&s)),
+            status_note: None,
+        }
+    }
+
     fn deferred(
         pairing: &str,
         target: &Path,
@@ -364,14 +391,12 @@ fn encode_prompt(tokenizer: &MlxcelTokenizer, prompt: &str) -> Result<Vec<i32>> 
     Ok(ids.into_iter().map(|t| t as i32).collect())
 }
 
-/// Run the no-drafter baseline against a real on-disk target. Returns the
-/// decode wall-clock and the number of generated tokens so the caller can
-/// fill in a `Row`.
+/// Run the no-drafter baseline and return the engine's measured statistics.
 ///
 /// Streaming progress is logged via `eprintln!` so the parent shell sees
 /// the row finish even on long real-model runs (avoids the 600s stream
 /// watchdog the orchestrator notes).
-fn run_baseline(target_dir: &Path, prompt: &str, max_tokens: usize) -> Result<(f64, usize)> {
+fn run_baseline(target_dir: &Path, prompt: &str, max_tokens: usize) -> Result<GenerationStats> {
     eprintln!("[bench/baseline] Loading target from {:?}", target_dir);
 
     let _runtime = initialize_runtime();
@@ -410,29 +435,20 @@ fn run_baseline(target_dir: &Path, prompt: &str, max_tokens: usize) -> Result<(f
             |_| true,
         )
         .context("baseline generation failed")?;
-    let (tokens, stats): (Vec<i32>, GenerationStats) = (run.tokens, run.stats);
+    let stats = run.stats;
     mlxcel_core::synchronize_default();
     let elapsed = started.elapsed();
-    // `DirectEngine::generate` returns only the generated tokens (not the
-    // prompt prepended) in `tokens`, and `GenerationStats::generated_tokens`
-    // carries the count internally. The wall-clock used for tok/s is the
-    // `decode_time_ms` field of GenerationStats, which excludes the
-    // prefill (matches upstream `_dflash_rounds` / `_mtp_rounds` perf
-    // measurement).
-    let _ = elapsed; // kept for diagnostic logging only; tok/s uses stats.decode_*
-    // `gen` is a reserved Rust 2024 keyword, so we use `generated` here.
-    let generated = tokens.len();
     eprintln!(
         "[bench/baseline] Done: prompt={} prefill_ms={:.1} decode_ms={:.1} \
          generated={} tok/s={:.1} (wall {:.1}s)",
         stats.prompt_tokens,
         stats.prefill_time_ms,
         stats.decode_time_ms,
-        generated,
+        stats.generated_tokens,
         stats.decode_tok_per_sec,
         elapsed.as_secs_f64(),
     );
-    Ok((stats.decode_time_ms, generated))
+    Ok(stats)
 }
 
 /// MTP target families this bench can drive, named in the unsupported-variant
@@ -476,8 +492,7 @@ fn mtp_target_supported(model: &LoadedModel) -> bool {
 }
 
 /// Run the MTP speculative path against a real on-disk target + MTP drafter.
-/// Returns the decode wall-clock (ms), the number of generated tokens and the
-/// run's acceptance summary so the caller can fill in a `Row`.
+/// Returns the generator's measured statistics and acceptance summary.
 ///
 /// Mirrors [`run_baseline`]: same runtime init, warm-up, and streaming
 /// progress, but drives the MTP round loop through the target family's
@@ -500,7 +515,7 @@ fn run_mtp(
     prompt: &str,
     max_tokens: usize,
     block_size: Option<u32>,
-) -> Result<(f64, usize, Option<MtpAcceptanceSummary>)> {
+) -> Result<(GenerationStats, Option<MtpAcceptanceSummary>)> {
     use mlxcel::models::drafter_loader::load_drafter;
     use mlxcel::models::gemma4_mtp_target::{
         Gemma4MtpTargetAdapter, Gemma4UnifiedMtpTargetAdapter, Gemma4VLMtpTargetAdapter,
@@ -746,7 +761,7 @@ fn run_mtp_timed<T, F>(
     prompt_tokens: &[i32],
     max_tokens: usize,
     block_size: usize,
-) -> Result<(f64, usize, Option<MtpAcceptanceSummary>)>
+) -> Result<(GenerationStats, Option<MtpAcceptanceSummary>)>
 where
     T: mlxcel_core::speculative::mtp::MtpTarget,
     F: Fn(mlxcel_core::cache::SequenceId) -> T,
@@ -783,7 +798,7 @@ where
     let seq_id = mlxcel_core::cache::SequenceId::from_raw(99_001);
     let mut generator = MtpGenerator::new(make_adapter(seq_id), drafter, block_size);
     let started = Instant::now();
-    let (tokens, _logprobs, stats) = generator.generate(
+    let (_tokens, _logprobs, stats) = generator.generate(
         prompt_tokens,
         max_tokens,
         &sampling,
@@ -801,7 +816,6 @@ where
     let acceptance = generator.last_acceptance();
     target_lm.release_sequence_state_by_id(seq_id);
 
-    let generated = tokens.len();
     let (acc_rate, acc_len, rounds) = acceptance
         .map(|s| (s.acceptance_rate(), summary_accepted_len(&s), s.rounds))
         .unwrap_or((0.0, 0.0, 0));
@@ -812,14 +826,14 @@ where
         stats.prompt_tokens,
         stats.prefill_time_ms,
         stats.decode_time_ms,
-        generated,
+        stats.generated_tokens,
         stats.decode_tok_per_sec,
         elapsed.as_secs_f64(),
         rounds,
         acc_rate,
         acc_len,
     );
-    Ok((stats.decode_time_ms, generated, acceptance))
+    Ok((stats, acceptance))
 }
 
 /// Mean accepted draft tokens per speculative round for a summary
@@ -905,16 +919,15 @@ fn compute_speedups(rows: &mut [Row]) {
         .collect();
     for row in rows.iter_mut() {
         if matches!(row.kind, BenchKind::None) {
-            // Baseline rows have speedup 1.00× by definition; render that
-            // explicitly so the table cell is never empty for a successful
-            // baseline.
-            if row.tok_per_sec.is_some() {
+            // An empty decode window has no measurable speedup, even over itself.
+            if row.tok_per_sec.is_some_and(|rate| rate > 0.0) {
                 row.speedup_vs_baseline = Some(1.0);
             }
             continue;
         }
         let key = (row.target_dir.clone(), row.batch);
         if let (Some(this), Some(&base)) = (row.tok_per_sec, baseline.get(&key))
+            && this > 0.0
             && base > 0.0
         {
             row.speedup_vs_baseline = Some(this / base);
@@ -969,24 +982,7 @@ fn bench_paths(
 
     match kind {
         BenchKind::None => match run_baseline(target_path, prompt, max_tokens) {
-            Ok((decode_ms, generated)) => Row {
-                pairing: name.to_string(),
-                target_dir: target_path.to_path_buf(),
-                kind,
-                batch,
-                block_size,
-                tok_per_sec: if decode_ms > 0.0 {
-                    Some(generated as f64 / (decode_ms / 1000.0))
-                } else {
-                    None
-                },
-                decode_ms: Some(decode_ms),
-                generated_tokens: Some(generated),
-                speedup_vs_baseline: None,
-                acceptance_rate: None,
-                accepted_len: None,
-                status_note: None,
-            },
+            Ok(stats) => Row::measured(name, target_path, kind, batch, block_size, &stats, None),
             Err(e) => Row::deferred(
                 name,
                 target_path,
@@ -1008,24 +1004,15 @@ fn bench_paths(
                 );
             };
             match run_mtp(target_path, draft_path, prompt, max_tokens, block_size) {
-                Ok((decode_ms, generated, acceptance)) => Row {
-                    pairing: name.to_string(),
-                    target_dir: target_path.to_path_buf(),
+                Ok((stats, acceptance)) => Row::measured(
+                    name,
+                    target_path,
                     kind,
                     batch,
                     block_size,
-                    tok_per_sec: if decode_ms > 0.0 {
-                        Some(generated as f64 / (decode_ms / 1000.0))
-                    } else {
-                        None
-                    },
-                    decode_ms: Some(decode_ms),
-                    generated_tokens: Some(generated),
-                    speedup_vs_baseline: None,
-                    acceptance_rate: acceptance.map(|s| s.acceptance_rate()),
-                    accepted_len: acceptance.map(|s| summary_accepted_len(&s)),
-                    status_note: None,
-                },
+                    &stats,
+                    acceptance,
+                ),
                 Err(e) => Row::deferred(
                     name,
                     target_path,
@@ -1125,4 +1112,47 @@ fn main() -> Result<()> {
     compute_speedups(&mut rows);
     print_markdown_table(&rows);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measured(kind: BenchKind, generated: usize, decode_ms: f64) -> Row {
+        let stats = GenerationStats {
+            generated_tokens: generated,
+            decode_time_ms: decode_ms,
+            decode_tok_per_sec: mlxcel_core::generate::decode_tok_per_sec(
+                generated.saturating_sub(1),
+                decode_ms,
+            ),
+            ..Default::default()
+        };
+        Row::measured("test", Path::new("model"), kind, 1, None, &stats, None)
+    }
+
+    #[test]
+    fn decode_rate_and_speedup_exclude_the_prefill_token() {
+        // With different output lengths the two N/(N-1) errors do not cancel.
+        let mut rows = [
+            measured(BenchKind::None, 5, 20.0),
+            measured(BenchKind::Mtp, 3, 5.0),
+        ];
+        compute_speedups(&mut rows);
+        assert_eq!(rows[0].generated_tokens, Some(5));
+        assert_eq!(rows[0].decode_ms, Some(20.0));
+        assert_eq!(rows[0].tok_per_sec, Some(200.0));
+        assert_eq!(rows[1].tok_per_sec, Some(400.0));
+        assert_eq!(rows[1].speedup_vs_baseline, Some(2.0));
+    }
+
+    #[test]
+    fn prefill_only_runs_have_zero_rate_and_no_speedup() {
+        for kind in [BenchKind::None, BenchKind::Mtp] {
+            let mut rows = [measured(BenchKind::None, 5, 20.0), measured(kind, 1, 0.001)];
+            compute_speedups(&mut rows);
+            assert_eq!(rows[1].tok_per_sec, Some(0.0));
+            assert_eq!(rows[1].speedup_vs_baseline, None);
+        }
+    }
 }
