@@ -11,6 +11,7 @@
 #include "paged_decode_split.h"     // CUDA single-query paged decode.
 #include "fused_norm.h"
 #include "head_norm_rope.h"        // per-head norm + RoPE for batched decode (CUDA).
+#include "kernel_tactics.h"        // per-row-bucket launch tactics.
 #include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
@@ -455,6 +456,38 @@ bool gemma_norm_add_scale_norm(
 
 bool gemma_norm_fused_available() {
     return mlxcel::turbo::gemma_norm_fused_available();
+}
+
+bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value) {
+    return mlxcel::tactics::kernel_tactic_set(op, geometry, rows, value);
+}
+
+int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows) {
+    if (op < 0 || op >= static_cast<int>(mlxcel::tactics::Op::Count)) {
+        return -1;
+    }
+    return mlxcel::tactics::kernel_tactic(
+        static_cast<mlxcel::tactics::Op>(op), geometry, rows);
+}
+
+void kernel_tactic_clear() {
+    mlxcel::tactics::kernel_tactic_clear();
+}
+
+int32_t paged_split_sm_count() {
+    return mlxcel::turbo::paged_split_sm_count();
+}
+
+bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out) {
+    if (out.size() < 5 || n_rep < 1 || hq < 1 || b < 1) {
+        return false;
+    }
+    int plan[5];
+    mlxcel::turbo::paged_ring_plan(n_rep, hq, d, b, plan);
+    for (int i = 0; i < 5; ++i) {
+        out[i] = plan[i];
+    }
+    return true;
 }
 
 bool head_norm_rope_batched(

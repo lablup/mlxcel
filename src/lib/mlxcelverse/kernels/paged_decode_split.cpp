@@ -33,6 +33,7 @@
 #include "paged_decode_split.h"
 
 #include "gpu_backend.h"
+#include "kernel_tactics.h"
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
@@ -1084,7 +1085,91 @@ bool split_enabled() {
     return on;
 }
 
+// The FP8 ring launch for `b` rows of `hq` query heads in GQA groups of
+// `n_rep` at head dim `d`: query heads per CTA, splits, narrow ring, three
+// warps, four-warp-pair (quad) tiles. The launcher and `mlxcel tune
+// --kernels` (through `paged_ring_plan`) read the same plan.
+struct RingPlan {
+    int tg;
+    int splits;
+    bool narrow;
+    bool w3;
+    bool quad;
+};
+
+RingPlan ring_plan(int n_rep, int hq, int d, int b) {
+    // A tuned (query heads per CTA, splits, narrow, three-warp) choice for
+    // this GQA group, head dim and row bucket (`kernel_tactics.h`, written
+    // by `mlxcel tune --kernels`) replaces the rules below; the env
+    // overrides still win.
+    using mlxcel::tactics::Op;
+    const int geo = (n_rep << 16) | d;
+    auto tuned = [&](Op op) { return mlxcel::tactics::kernel_tactic(op, geo, b); };
+    int tg = std::min(n_rep, 8);
+    while (n_rep % tg != 0) {
+        tg--;
+    }
+    if (const int g_t = tuned(Op::PagedRingGroup); g_t >= 1 && g_t <= 8 && n_rep % g_t == 0) {
+        tg = g_t;
+    }
+    const int tblocks = hq / tg;
+    int tsplits = std::min(256, std::max(1, sm_count() / std::max(1, tblocks * b)));
+    if (const int s_t = tuned(Op::PagedRingSplits); s_t >= 1 && s_t <= 256) {
+        tsplits = s_t;
+    }
+    // More CTAs than one wave: the narrow ring, three CTAs per SM.
+    // MLXCEL_PAGED_RING_NARROW=0 keeps eight warps, =1 forces the narrow ring.
+    static const int narrow_env = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_RING_NARROW");
+        return v ? std::atoi(v) : -1;
+    }();
+    const int narrow_t = narrow_env == -1 ? tuned(Op::PagedRingNarrow) : -1;
+    const bool narrow = narrow_env == 1 || narrow_t == 1 ||
+        (narrow_env != 0 && narrow_t != 0 && tblocks * tsplits * b > sm_count());
+    static const bool quad512 = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_RING512_QUAD");
+        return v && std::string(v) == "1";
+    }();
+    const bool quad = d == 512 && quad512;
+    static const int w3_env = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_RING_W3");
+        return v ? std::atoi(v) : -1;
+    }();
+    // Head dim 256 beyond one wave: four warps a CTA (three CTAs an SM)
+    // or three (four CTAs an SM, so a CTA's slice takes about 4/3 as
+    // long). A launch takes the three-warp ring when its whole waves,
+    // weighted that way, finish sooner: 4 x waves(3 warps) < 3 x
+    // waves(4 warps). Gemma 4 31B on a B200 (Report Step 96): three
+    // warps won at 32 and 64 rows and lost at 16, 24, 48 and 96, as the
+    // rule predicts; 64 rows' sliding layer 56.6 to 55.0 us.
+    // `MLXCEL_PAGED_RING_W3=0` keeps four warps, `=1` forces three.
+    bool w3 = false;
+    if (d == 256 && narrow && w3_env != 0) {
+        const int ctas = tblocks * tsplits * b;
+        const int s4 = ring_ctas_per_sm(kRingSmemBytesNarrow) * sm_count();
+        const int s3 = ring_ctas_per_sm(kRingSmemBytesNarrow3) * sm_count();
+        const int w3_t = w3_env == -1 ? tuned(Op::PagedRingW3) : -1;
+        w3 = w3_env == 1 || w3_t == 1 ||
+            (w3_t != 0 && s3 > 0 && s4 > 0 &&
+             4 * ((ctas + s3 - 1) / s3) < 3 * ((ctas + s4 - 1) / s4));
+    }
+    return {tg, tsplits, narrow, w3, quad};
+}
+
 } // namespace
+
+void paged_ring_plan(int n_rep, int hq, int d, int b, int out[5]) {
+    const RingPlan p = ring_plan(n_rep, hq, d, b);
+    out[0] = p.tg;
+    out[1] = p.splits;
+    out[2] = p.narrow ? 1 : 0;
+    out[3] = p.w3 ? 1 : 0;
+    out[4] = p.quad ? 1 : 0;
+}
+
+int paged_split_sm_count() {
+    return sm_count();
+}
 
 bool paged_decode_split_eligible(
     const mlx::core::array& q,
@@ -1217,46 +1302,13 @@ mlx::core::array paged_decode_split(
         return !(v && std::string(v) == "0");
     }();
     if (ring_on && fp8 && (d == 256 || (d == 512 && ring512)) && ring_supported()) {
-        int tg = std::min(n_rep, 8);
-        while (n_rep % tg != 0) {
-            tg--;
-        }
+        const RingPlan plan = ring_plan(n_rep, hq, d, b);
+        const int tg = plan.tg;
         const int tblocks = hq / tg;
-        const int tsplits = std::min(256, std::max(1, sm_count() / std::max(1, tblocks * b)));
-        // More CTAs than one wave: the narrow ring, three CTAs per SM.
-        // MLXCEL_PAGED_RING_NARROW=0 keeps eight warps, =1 forces the narrow ring.
-        static const int narrow_env = [] {
-            const char* v = std::getenv("MLXCEL_PAGED_RING_NARROW");
-            return v ? std::atoi(v) : -1;
-        }();
-        const bool narrow = narrow_env == 1 ||
-            (narrow_env != 0 && tblocks * tsplits * b > sm_count());
-        static const bool quad512 = [] {
-            const char* v = std::getenv("MLXCEL_PAGED_RING512_QUAD");
-            return v && std::string(v) == "1";
-        }();
-        const bool quad = d == 512 && quad512;
-        static const int w3_env = [] {
-            const char* v = std::getenv("MLXCEL_PAGED_RING_W3");
-            return v ? std::atoi(v) : -1;
-        }();
-        // Head dim 256 beyond one wave: four warps a CTA (three CTAs an SM)
-        // or three (four CTAs an SM, so a CTA's slice takes about 4/3 as
-        // long). A launch takes the three-warp ring when its whole waves,
-        // weighted that way, finish sooner: 4 x waves(3 warps) < 3 x
-        // waves(4 warps). Gemma 4 31B on a B200 (Report Step 96): three
-        // warps won at 32 and 64 rows and lost at 16, 24, 48 and 96, as the
-        // rule predicts; 64 rows' sliding layer 56.6 to 55.0 us.
-        // `MLXCEL_PAGED_RING_W3=0` keeps four warps, `=1` forces three.
-        bool w3 = false;
-        if (d == 256 && narrow && w3_env != 0) {
-            const int ctas = tblocks * tsplits * b;
-            const int s4 = ring_ctas_per_sm(kRingSmemBytesNarrow) * sm_count();
-            const int s3 = ring_ctas_per_sm(kRingSmemBytesNarrow3) * sm_count();
-            w3 = w3_env == 1 ||
-                (s3 > 0 && s4 > 0 &&
-                 4 * ((ctas + s3 - 1) / s3) < 3 * ((ctas + s4 - 1) / s4));
-        }
+        const int tsplits = plan.splits;
+        const bool narrow = plan.narrow;
+        const bool w3 = plan.w3;
+        const bool quad = plan.quad;
         const int wpair = quad ? 4 : d / 256;
         const int ring_warps = quad ? (narrow ? kRing512WarpsNarrow : kRing512Warps)
                                     : w3 ? kRingWarpsNarrow3

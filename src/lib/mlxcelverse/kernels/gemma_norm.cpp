@@ -39,6 +39,7 @@
 // count is `gridDim.x`); see the prologue for the two thread layouts.
 
 #include "gemma_norm.h"
+#include "kernel_tactics.h"
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
@@ -501,12 +502,22 @@ std::pair<int, int> launch_shape(int dim, int n_reads) {
 // 64, which put a 64-row decode step on the lane layout: 12.4 and 13.2 us
 // for add_norm and add_scale_norm on Gemma 4 31B (B200) against 5.1 and 5.8
 // with a thread per vector (Report Step 85). Prefill chunks of 512 rows and
-// more keep the lane layout.
-int per_thread_vectors(std::int64_t rows, int chunks) {
+// more keep the lane layout. Without the env override, a tuned choice for this
+// width and row bucket (`kernel_tactics.h`: 1 lane layout, 0 a thread per
+// vector) wins over the 128-row threshold.
+int per_thread_vectors(std::int64_t rows, int chunks, int dim) {
     static const std::int64_t threshold = [] {
         const char* v = std::getenv("MLXCEL_GEMMA_NORM_LANE_ROWS");
-        return v != nullptr ? std::atoll(v) : std::int64_t{128};
+        return v != nullptr ? std::atoll(v) : std::int64_t{-1};
     }();
+    if (threshold < 0) {
+        const int tuned =
+            mlxcel::tactics::kernel_tactic(mlxcel::tactics::Op::GemmaNormLane, dim, rows);
+        if (tuned == 0 || tuned == 1) {
+            return tuned == 1 ? chunks : 1;
+        }
+        return rows >= 128 ? chunks : 1;
+    }
     return threshold > 0 && rows >= threshold ? chunks : 1;
 }
 
@@ -565,7 +576,7 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int per_thread = per_thread_vectors(rows, chunks);
+    const int per_thread = per_thread_vectors(rows, chunks, dim);
     const int threads = lanes * chunks / per_thread;
     const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {
@@ -607,7 +618,7 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int per_thread = per_thread_vectors(rows, chunks);
+    const int per_thread = per_thread_vectors(rows, chunks, dim);
     const int threads = lanes * chunks / per_thread;
     const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {
@@ -650,7 +661,7 @@ std::vector<mlx::core::array> gemma_norm_add_scale_norm(
     }
     const auto rows = static_cast<std::int64_t>(h.size() / dim);
     auto [lanes, chunks] = launch_shape(dim, 8);
-    const int per_thread = per_thread_vectors(rows, chunks);
+    const int per_thread = per_thread_vectors(rows, chunks, dim);
     const int threads = lanes * chunks / per_thread;
     const std::int64_t blocks = rows;
     std::vector<std::pair<std::string, TemplateArg>> template_args = {

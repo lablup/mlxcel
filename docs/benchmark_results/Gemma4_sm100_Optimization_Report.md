@@ -2034,6 +2034,35 @@ No value beat the defaults by 1.5%, so the profile records the defaults, and it 
 
 Validation: catalog tests (knob allowlist and scope, source priority, signature matching, every knob documented in `environment-variables.md`, built-in catalog parses) and tuner tests (prompts share no prefix across runs, search space follows device, quantization and `--include-numeric`) pass; a start with a crafted profile applies its allowed knob, skips an `LD_PRELOAD` entry and an out-of-range value, and keeps an operator-set value; a Qwen3-4B tune ran seven starts with a 0.5% spread and kept the defaults.
 
+## Step 104: kernel tactics per device and a kernel tuner
+
+The serving knobs of Step 103 are process-wide. The choices inside a launcher, such as how many heads one block of the fused head norm takes, how many query heads and splits a paged decode CTA takes, and whether the ring runs narrow or with three warps, depend on the GPU's SM count and shared memory, the model's GQA group and head dim, and the row count. This step adds a table those launchers read and a command that fills it (full description in [`docs/tuning-profiles.md`](../tuning-profiles.md#kernel-tactics-in-a-profile)).
+
+- **Tactic table** (`kernels/kernel_tactics.{h,cpp}`). One entry per (op, geometry `(heads << 16) | head_dim`, power-of-two row bucket). The fused head norm + RoPE (`head_norm_rope_hpb`), the FP8 paged ring (`paged_ring_group`, `_splits`, `_narrow`, `_w3`) and the Gemma norm lane layout (`gemma_norm_lane`) read it after their env overrides and before their built-in rules. The ring's choice is now one function, `ring_plan`, which the launcher and the tuner both call.
+- **Profiles carry it.** A tuning profile's `kernel_tactics` list is validated (known op, allowed value, row cap) and applied at start when the device matches. `mlxcel tune --serving` keeps an existing list and hands it to its children.
+- **`mlxcel tune --kernels`** micro-benchmarks each cell on random operands of the model's shapes (decode buckets 1 to `--parallel`, prefill 512 and 2048). Candidates whose output differs from the rule's are left out unless `--include-numeric`.
+
+Getting the micro-benchmark to predict serving took four corrections. Each one removed a false win:
+
+| Correction | Before it | Evidence |
+|---|---|---|
+| Capture each cell's launches as one CUDA graph and replay it 16 times a sample | Every candidate measured 28 to 80 us, the host cost of a launch | Head norm then measured 3.8 us, ring 5.6 us |
+| Check bit-identity at the tuned context and a long one (8x, 4096 to 32768) | The narrow ring at one row was bit-identical at 576 tokens and not at 4096; the table has no context axis | 10 exact entries dropped to 0 |
+| Capture the rule twice (a control); drop candidates equal to the rule's own launch, read from the launcher | A 64-row global-layer candidate identical to the rule won by 9% | Two captures of the same launches: 225.7 and 207.6 us |
+| Capture with `MLX_USE_CUDA_GRAPHS=0` (launches chained in order, as in a decode step); time only the tuned context | Overlapped launches measured throughput, and the long context dominated the sum; both favored the wrong split count | Tables chosen that way served slower (below) |
+
+Serving A/B on Gemma 4 31B NVFP4 (512-token prompts, 128 output tokens, two rounds, profile on against off):
+
+| Table | Entries | Kernel claim | c=1 tok/s on / off | c=4 | c=8 |
+|---|---|---|---|---|---|
+| Exact, one context | 10 | ring 1 row 5.60 to 3.84 us | 141.1 / 140.3 | | |
+| Numeric, overlapped | 42 | ring 14 to 36% faster | 139.7 / 140.2 | | 875.8 / 888.6 |
+| Numeric, chained, summed contexts | 15 | 3 to 10% faster | | 487.1 / 488.1 | 877.9 / 889.0 |
+
+The first table's +0.6% at c=1 came from entries that change the numbers at long contexts, so it is not kept. With all four corrections, the full tune finds no exact tactic that beats the rules, and with `--include-numeric` one: global layer, one row, 12.0 to 10.9 us, about 0.15% of a decode step and below what serving resolves. The built-in rules were set on this B200 in Steps 60 to 101, so the B200 profile carries no `kernel_tactics`. The table is for devices and checkpoints those rules were not measured on.
+
+Validation: tactic table tests (names, value ranges, bucketing, slot overflow, profile apply) and a reachability test (an entry changes the plan `paged_ring_plan` reports, only for its bucket and geometry; with the launcher's table lookup stubbed out the test fails); kernel shape tests for Gemma 4 and Qwen 3; launcher tests `paged_fp8` 13, `head_norm_rope` 4, `gemma_norm` 7, `paged_batch` 31 pass.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2148,5 +2177,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Shared-code reach of Gemma 4 kernels | done, Step 102: fused q/k norm + RoPE in `forward_split_attention` (Qwen 3, Qwen 3 MoE), Gemma sandwich norms in Gemma 2/3, bit-identical; W4A4 autotuner env renamed |
 | Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | open |
 | Tuning profiles and `mlxcel tune --serving` (per device and checkpoint, catalog sources) | done, Step 103: Gemma 4 B200 search keeps the defaults (no knob above 1.5%); built-in catalog entry recorded |
+| Kernel tactics per device (heads per block, GQA group, splits, ring width by row bucket) and `mlxcel tune --kernels` | done, Step 104: B200 rules already best for Gemma 4 (no exact entry; one numeric entry at 0.15%); four micro-benchmark corrections recorded |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |

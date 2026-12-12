@@ -751,3 +751,7 @@ s102-03,2026-12-12,102-shared-reach,serving,Gemma 4 regression check,test-fast,o
 s103-01,2026-12-12,103-tuning-profiles,serving,mlxcel tune --serving defaults,test-fast,on,tuner load 128x512x128 c=64,output tok/s,3648.2,tok/s,"tuner metric, not vllm bench; default-valued knob runs 3590-3604"
 s103-02,2026-12-12,103-tuning-profiles,serving,MLXCEL_SDPA_PREFILL_BUCKET=0,test-fast,off,tuner load 128x512x128 c=64,output tok/s,3370.2,tok/s,"-7.6% vs defaults"
 s103-03,2026-12-12,103-tuning-profiles,serving,MLXCEL_GEMMA_NORM_LANE_ROWS=64,test-fast,off,tuner load 128x512x128 c=64,output tok/s,3453.1,tok/s,"-5.3% vs defaults"
+s104-01,2026-12-12,104-kernel-tactics,serving,10 exact ring tactics (one context),test-fast,off,512x128 c=1,output tok/s,141.1,tok/s,"off 140.3; entries not bit-identical at 4096 tokens, dropped"
+s104-02,2026-12-12,104-kernel-tactics,serving,42 numeric tactics (overlapped capture),test-fast,off,512x128 c=8,output tok/s,875.8,tok/s,"off 888.6 (-1.4%); c=1 139.7 vs 140.2"
+s104-03,2026-12-12,104-kernel-tactics,serving,15 numeric tactics (chained, summed contexts),test-fast,off,512x128 c=8,output tok/s,877.9,tok/s,"off 889.0 (-1.2%); c=4 487.1 vs 488.1"
+s104-04,2026-12-12,104-kernel-tactics,micro,mlxcel tune --kernels (all corrections),test-fast,on,gemma4 31b cells rows 1-64,exact tactics found,0,count,"numeric: 1 (global ring 1 row 12.0 to 10.9 us)"

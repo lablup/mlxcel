@@ -11,7 +11,7 @@ mlxcel has two kinds of tuning, for two kinds of knobs.
 
 The W4A4 NVFP4 GEMM also tunes its own tactic the first time it sees a weight shape (`MLXCEL_W4A4_AUTOTUNE`, on by default); that cache lives beside the tactic cache.
 
-This page covers tuning profiles.
+This page covers tuning profiles, which carry two things: process-wide knobs, and a per-row-bucket table of launch parameters for mlxcel's own CUDA kernels (see [Kernel tactics in a profile](#kernel-tactics-in-a-profile)).
 
 ## What a profile is
 
@@ -74,4 +74,25 @@ Each candidate is a fresh `mlxcel serve` child (the knobs are read once per proc
 
 The profile goes to the user tuning directory (or `--output`), so the next start on this machine uses it. To share it, copy it into the model repository as `mlxcel-tuning.json`, into a `MLXCEL_TUNING_CATALOG` directory, or propose it for the built-in catalog with the measurement it records.
 
-A full search over the eight exact knobs on Gemma 4 31B NVFP4 at 64 clients takes about 30 server starts.
+A full search over the eight exact knobs on Gemma 4 31B NVFP4 at 64 clients takes about 30 server starts. When the output profile already holds kernel tactics (below), every serving child applies them, so the knobs are searched on top of the tuned kernels, and the written profile keeps them.
+
+## Kernel tactics in a profile
+
+Some launch parameters of mlxcel's CUDA kernels depend on how many rows a launch has (a decode step's batch, a prefill chunk's tokens) and on the device (its SM count, shared memory, clocks), so one process-wide value cannot be right everywhere. Each launcher reads a table keyed by (op, geometry, row bucket) before falling back to its built-in rule (`src/lib/mlxcelverse/kernels/kernel_tactics.h`). Rows round up to the next power of two, so an entry for 64 rows serves 33 to 64; a bucket with no entry keeps the rule, and an explicitly set environment variable for the same knob still wins.
+
+| Op | Geometry | Values | Replaces |
+|---|---|---|---|
+| `head_norm_rope_hpb` | heads, head dim | 1, 2, 4, 8 | 4 heads a block (`MLXCEL_HEAD_NORM_ROPE_HPB`) |
+| `paged_ring_group` | GQA group, head dim | divisors of the group up to 8 | the largest such divisor |
+| `paged_ring_splits` | GQA group, head dim | 1 to 256 | one wave of CTAs |
+| `paged_ring_narrow` | GQA group, head dim | 0, 1 | narrow ring beyond one wave (`MLXCEL_PAGED_RING_NARROW`) |
+| `paged_ring_w3` | GQA group, head dim 256 | 0, 1 | the whole-wave rule of Step 96 (`MLXCEL_PAGED_RING_W3`) |
+| `gemma_norm_lane` | hidden width | 0, 1 | lane layout from 128 rows (`MLXCEL_GEMMA_NORM_LANE_ROWS`) |
+
+The `paged_ring_*` ops are the FP8 paged decode tensor-core ring (`paged_decode_split.cpp`). A profile lists entries as `"kernel_tactics": [{"op": "paged_ring_narrow", "geometry": 131328, "rows": 1, "value": 1}, ...]` (geometry is `heads_or_group << 16 | head_dim`). Entries are validated like knobs (known op, allowed value, power-of-two bucket) and applied only from a profile that names the device arch it was measured on.
+
+```bash
+mlxcel tune --kernels -m models/<model> --parallel 64
+```
+
+measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), and the Gemma norms at the hidden width, for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.

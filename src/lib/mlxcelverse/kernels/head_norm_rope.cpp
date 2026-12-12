@@ -34,6 +34,7 @@
 // or `1.0 / freqs[i]`, `x1 * cos - x2 * sin` and `x1 * sin + x2 * cos` in fp32.
 
 #include "head_norm_rope.h"
+#include "kernel_tactics.h"
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
@@ -678,13 +679,21 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     // Heads a block: they share the RoPE angle table, which every block
     // otherwise computed alone (32 times a token for Gemma 4's queries).
     // Report Step 94. MLXCEL_HEAD_NORM_ROPE_HPB=1 restores one head a block.
-    static const int hpb_max = [] {
+    // Unset, a tuned value for this head count and row bucket applies
+    // (`kernel_tactics.h`), then 4.
+    static const int hpb_env = [] {
         const char* e = std::getenv("MLXCEL_HEAD_NORM_ROPE_HPB");
-        const int v = e ? std::atoi(e) : 4;
-        return v == 1 || v == 2 || v == 4 || v == 8 ? v : 4;
+        const int v = e ? std::atoi(e) : 0;
+        return v == 1 || v == 2 || v == 4 || v == 8 ? v : 0;
     }();
+    const std::int64_t rows = static_cast<std::int64_t>(batch) * tokens;
     auto pick_hpb = [&](int heads) {
-        int h = hpb_max;
+        int h = hpb_env;
+        if (h == 0) {
+            const int tuned = mlxcel::tactics::kernel_tactic(
+                mlxcel::tactics::Op::HeadNormRopeHpb, (heads << 16) | head_dim, rows);
+            h = tuned == 1 || tuned == 2 || tuned == 4 || tuned == 8 ? tuned : 4;
+        }
         while (h > 1 && heads % h != 0) {
             h /= 2;
         }

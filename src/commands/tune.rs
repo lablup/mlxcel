@@ -157,6 +157,23 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) serving: bool,
 
+    /// Measure per-row-bucket launch tactics of the in-tree CUDA kernels
+    /// (head norm blocks, FP8 paged decode ring launch, Gemma norm layout)
+    /// for `-m`'s shapes, up to `--parallel` decode rows, and write them into
+    /// the tuning profile. Reads only `config.json`.
+    #[arg(long)]
+    pub(crate) kernels: bool,
+
+    /// `--kernels`: visible context per row for the paged decode cells
+    /// (default: `--input-len` + `--output-len` / 2).
+    #[arg(long)]
+    pub(crate) context: Option<usize>,
+
+    /// `--kernels`: shorter sampling per candidate (about a quarter of the
+    /// default budget), for a first look.
+    #[arg(long)]
+    pub(crate) quick: bool,
+
     /// Print the tuning profile a start with `-m` would apply on this device
     /// (and the candidates it was chosen from), then exit.
     #[arg(long)]
@@ -191,8 +208,8 @@ pub(crate) struct TuneArgs {
     #[arg(long = "knob", value_name = "NAME")]
     pub(crate) knobs: Vec<String>,
 
-    /// `--serving`: also search knobs that change arithmetic (split counts,
-    /// reduction order), not only speed.
+    /// `--serving` / `--kernels`: also search knobs and launch tactics that
+    /// change arithmetic (split counts, reduction order), not only speed.
     #[arg(long)]
     pub(crate) include_numeric: bool,
 
@@ -200,7 +217,7 @@ pub(crate) struct TuneArgs {
     #[arg(long, default_value_t = 0.015)]
     pub(crate) min_gain: f64,
 
-    /// `--serving`: where to write the profile (default: the user tuning
+    /// `--serving` / `--kernels`: where to write the profile (default: the user tuning
     /// directory under the cache root).
     #[arg(long, value_name = "PATH")]
     pub(crate) output: Option<PathBuf>,
@@ -224,7 +241,7 @@ impl TuneArgs {
         self.prompts.unwrap_or(2 * self.concurrency()).max(1)
     }
 
-    fn profile_config(&self) -> ProfileConfig {
+    pub(crate) fn profile_config(&self) -> ProfileConfig {
         ProfileConfig {
             warmup: self.warmup,
             warmup_budget_us: self.warmup_ms * 1000.0,
@@ -530,6 +547,9 @@ pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
     }
     if args.serving {
         return super::tune_serving::run_serving_tune(&args);
+    }
+    if args.kernels {
+        return super::tune_kernels::run_kernel_tune(&args);
     }
     let store = TacticStore::from_cache_root();
     match store.dir() {

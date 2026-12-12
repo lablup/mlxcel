@@ -364,6 +364,12 @@ pub struct TuningProfile {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured: Option<Measured>,
+    /// Per-row-bucket launch tactics of the in-tree CUDA kernels
+    /// ([`super::kernel_tactics`]), measured by `mlxcel tune --kernels`.
+    /// Applied only from a profile that names the device arch it was
+    /// measured on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_tactics: Vec<super::kernel_tactics::KernelTactic>,
 }
 
 impl TuningProfile {
@@ -677,6 +683,30 @@ pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
             Skipped::OperatorSet(n) => format!("tuning profile: kept the operator's {n}"),
         });
     }
+    lines.extend(apply_profile_kernel_tactics(&profile));
+    lines
+}
+
+/// Apply a selected profile's kernel tactics, returning log lines. A profile
+/// that does not name the device arch it was measured on carries no
+/// trustworthy launch shapes, so its table is skipped.
+pub fn apply_profile_kernel_tactics(profile: &TuningProfile) -> Vec<String> {
+    if profile.kernel_tactics.is_empty() {
+        return Vec::new();
+    }
+    if profile.device.arch.is_none() {
+        return vec![format!(
+            "tuning profile: skipped {} kernel tactics (the profile names no device arch)",
+            profile.kernel_tactics.len()
+        )];
+    }
+    let (set, refused) = super::kernel_tactics::apply_kernel_tactics(&profile.kernel_tactics);
+    let mut lines = vec![format!("tuning profile: {set} kernel tactics set")];
+    lines.extend(
+        refused
+            .into_iter()
+            .map(|r| format!("tuning profile: skipped kernel tactic ({r})")),
+    );
     lines
 }
 

@@ -82,6 +82,7 @@ use std::sync::{Mutex, OnceLock};
 
 pub mod bucket;
 pub mod catalog;
+pub mod kernel_tactics;
 pub mod ops;
 pub mod profile;
 pub mod store;

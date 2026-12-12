@@ -2102,6 +2102,21 @@ mod ffi {
         /// Whether the fused Gemma sandwich-norm kernels can run.
         fn gemma_norm_fused_available() -> bool;
 
+        /// Set the launch tactic for (op, geometry, row bucket of `rows`) in the
+        /// in-tree kernels' table (`kernel_tactics.h`); false when the op is
+        /// unknown or its geometry slots are full.
+        fn kernel_tactic_set(op: i32, geometry: i32, rows: i64, value: i32) -> bool;
+        /// The table's value for (op, geometry, row bucket), or -1.
+        fn kernel_tactic_get(op: i32, geometry: i32, rows: i64) -> i32;
+        /// Clear the kernel tactic table.
+        fn kernel_tactic_clear();
+        /// SM count the paged split decode sizes its grid by (132 when unknown).
+        fn paged_split_sm_count() -> i32;
+        /// The FP8 ring launch a paged split decode of `b` rows would take
+        /// (after env overrides and the tactic table): heads per CTA, splits,
+        /// narrow, three warps, quad. False when `out` is shorter than 5.
+        fn paged_ring_plan(n_rep: i32, hq: i32, d: i32, b: i32, out: &mut [i32]) -> bool;
+
         /// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA
         /// only (`head_norm_rope.cpp`). Returns false, leaving the outputs
         /// alone, when the inputs are not eligible.

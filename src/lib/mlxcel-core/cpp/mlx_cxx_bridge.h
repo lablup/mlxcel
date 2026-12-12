@@ -3063,6 +3063,14 @@ bool gemma_norm_add_scale_norm(
     std::unique_ptr<MlxArray>& normed_out);
 bool gemma_norm_fused_available();
 
+// Per-row-bucket kernel launch tactics, see
+// `src/lib/mlxcelverse/kernels/kernel_tactics.h`.
+bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value);
+int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows);
+void kernel_tactic_clear();
+int32_t paged_split_sm_count();
+bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out);
+
 // Per-head RMSNorm plus RoPE for batched decode (CUDA only), see
 // `src/lib/mlxcelverse/kernels/head_norm_rope.cpp`. Returns false, leaving the
 // outputs untouched, when the inputs are not eligible.

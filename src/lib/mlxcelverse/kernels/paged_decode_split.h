@@ -22,6 +22,13 @@ namespace mlxcel::turbo {
 // head dim 256 or 512, a whole number of query heads per KV head, a bf16,
 // f16 or f32 query and a 16-bit pool (of the query's dtype unless the query
 // is f32) or FP8 E4M3 bytes (`uint8`).
+// SM count the split launch sizes its grid by (132 when unknown).
+int paged_split_sm_count();
+
+// The FP8 ring launch a call would take for `b` rows (after env overrides and
+// the kernel tactic table): heads per CTA, splits, narrow, three warps, quad.
+void paged_ring_plan(int n_rep, int hq, int d, int b, int out[5]);
+
 bool paged_decode_split_eligible(
     const mlx::core::array& q,
     const mlx::core::array& k_pool,

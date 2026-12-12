@@ -148,9 +148,13 @@ fn spawn_server(
         .args(["--ctx-size", &args.ctx_size.to_string()])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(&args.serve_args);
-    // A clean slate: no catalog profile, and none of the searched knobs
-    // inherited from the shell, so every arm differs only by `env`.
-    cmd.env(TUNING_PROFILE_ENV, "off");
+    // A clean slate: no catalog profile (except the kernel tactics of the
+    // profile being tuned, which every arm shares), and none of the searched
+    // knobs inherited from the shell, so every arm differs only by `env`.
+    match CHILD_PROFILE.get().and_then(Option::as_ref) {
+        Some(p) => cmd.env(TUNING_PROFILE_ENV, p),
+        None => cmd.env(TUNING_PROFILE_ENV, "off"),
+    };
     for k in KNOBS {
         cmd.env_remove(k.name);
     }
@@ -364,6 +368,62 @@ fn describe(env: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// Profile holding only the kernel tactics of the profile being tuned, which
+/// every serving child applies (`None`: children apply no profile).
+static CHILD_PROFILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Where `mlxcel tune --serving` / `--kernels` write their profile.
+pub(crate) fn profile_output(
+    args: &TuneArgs,
+    device: &DeviceSignature,
+    model: &ModelSignature,
+) -> Result<PathBuf> {
+    Ok(match &args.output {
+        Some(p) => p.clone(),
+        None => user_profile_dir()
+            .context("no cache directory; pass --output")?
+            .join(format!("{}.json", file_stem(device, model))),
+    })
+}
+
+/// A profile naming this device and checkpoint, with nothing in it yet.
+pub(crate) fn empty_profile(device: &DeviceSignature, model: &ModelSignature) -> TuningProfile {
+    TuningProfile {
+        schema: PROFILE_SCHEMA,
+        name: format!(
+            "{} {} ({})",
+            device.name, model.model_type, model.quantization
+        ),
+        device: DeviceMatch {
+            name: Some(device.name.clone()),
+            arch: device.arch.clone(),
+        },
+        model: ModelMatch {
+            model_type: Some(model.model_type.clone()),
+            quantization: Some(model.quantization.clone()),
+            hidden_size: Some(model.hidden_size),
+            num_hidden_layers: Some(model.num_hidden_layers),
+        },
+        ..Default::default()
+    }
+}
+
+/// The profile already at `path`, when it is a single profile for this device
+/// and checkpoint (so the other tuner's half of it can be kept).
+pub(crate) fn existing_profile(
+    path: &Path,
+    device: &DeviceSignature,
+    model: &ModelSignature,
+) -> Option<TuningProfile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut all = mlxcel_core::autotune::catalog::parse_profiles(&text).ok()?;
+    if all.len() != 1 {
+        return None;
+    }
+    let p = all.pop()?;
+    p.match_score(device, model).map(|_| p)
+}
+
 fn file_stem(device: &DeviceSignature, model: &ModelSignature) -> String {
     let raw = format!(
         "{}-{}-{}-{}x{}",
@@ -394,14 +454,29 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let device = DeviceSignature::current();
     let knobs = search_space(&args.knobs, args.include_numeric, &device, &model_sig)?;
-    let output = match &args.output {
-        Some(p) => p.clone(),
-        None => user_profile_dir()
-            .context("no cache directory; pass --output")?
-            .join(format!("{}.json", file_stem(&device, &model_sig))),
-    };
+    let output = profile_output(args, &device, &model_sig)?;
     let log_dir = std::env::temp_dir().join(format!("mlxcel-tune-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
+    // Kernel tactics measured earlier (`--kernels`) stay in the profile and
+    // apply to every serving arm.
+    let kernel_tactics = existing_profile(&output, &device, &model_sig)
+        .map(|p| p.kernel_tactics)
+        .unwrap_or_default();
+    let child = if kernel_tactics.is_empty() {
+        None
+    } else {
+        let mut p = empty_profile(&device, &model_sig);
+        p.kernel_tactics = kernel_tactics.clone();
+        let path = log_dir.join("kernel-tactics.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&p)?)?;
+        println!(
+            "  serving arms apply the {} kernel tactics already in {}",
+            kernel_tactics.len(),
+            output.display()
+        );
+        Some(path)
+    };
+    let _ = CHILD_PROFILE.set(child);
     println!(
         "serving tune: {} on {} ({}), {} knobs, --parallel {} c={} {} prompts {}x{}",
         model.display(),
@@ -475,21 +550,7 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
         }
     }
     let profile = TuningProfile {
-        schema: PROFILE_SCHEMA,
-        name: format!(
-            "{} {} ({})",
-            device.name, model_sig.model_type, model_sig.quantization
-        ),
-        device: DeviceMatch {
-            name: Some(device.name.clone()),
-            arch: device.arch.clone(),
-        },
-        model: ModelMatch {
-            model_type: Some(model_sig.model_type.clone()),
-            quantization: Some(model_sig.quantization.clone()),
-            hidden_size: Some(model_sig.hidden_size),
-            num_hidden_layers: Some(model_sig.num_hidden_layers),
-        },
+        kernel_tactics,
         workload: Some(Workload {
             parallel: Some(args.parallel),
             concurrency: Some(args.concurrency()),
@@ -503,6 +564,7 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
             output_tok_s: (final_tok_s * 10.0).round() / 10.0,
             baseline_tok_s: (final_base * 10.0).round() / 10.0,
         }),
+        ..empty_profile(&device, &model_sig)
     };
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)?;
