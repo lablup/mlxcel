@@ -2340,6 +2340,38 @@ fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<St
     ]
 }
 
+/// The `select` filter expression that passes exactly the frames at `indices`.
+///
+/// Each index becomes `eq(n\,i)` (the comma is backslash-escaped because the
+/// filter graph parser would otherwise read it as a filter separator), and the
+/// terms are summed, which acts as a logical OR. The sum is grouped as a
+/// balanced tree, `((a+b)+(c+d))`, instead of a flat `a+b+c+...` chain: ffmpeg
+/// 9 parses a flat chain recursively and rejects one longer than 100 terms
+/// ("Error while parsing expression"), which failed every extraction of more
+/// than 100 frames. The balanced form nests only about `2 * log2(len)` levels.
+fn frame_select_expr(indices: &[usize]) -> String {
+    fn group(out: &mut String, indices: &[usize]) {
+        match indices {
+            [] => {}
+            [idx] => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "eq(n\\,{idx})");
+            }
+            _ => {
+                let (left, right) = indices.split_at(indices.len() / 2);
+                out.push('(');
+                group(out, left);
+                out.push('+');
+                group(out, right);
+                out.push(')');
+            }
+        }
+    }
+    let mut out = String::with_capacity(indices.len() * 16);
+    group(&mut out, indices);
+    out
+}
+
 /// Extract the requested frames in a **single** `ffmpeg` invocation.
 ///
 /// Uses the ffmpeg `select` filter to pick exactly the frames at `indices`
@@ -2357,10 +2389,8 @@ fn frame_extraction_args(select_expr: &str, scale: Option<(u32, u32)>) -> Vec<St
 ///
 /// ## Filter expression
 ///
-/// The `select` expression is `eq(n\,0)+eq(n\,5)+...` where each `n` is a
-/// 0-based frame index. ffmpeg's `select` filter compares the frame
-/// presentation number `n` against each operand and outputs a frame when
-/// any equality holds. The `+` operator is a logical OR.
+/// The `select` expression ORs one `eq(n\,i)` per requested 0-based frame
+/// index with `+`, grouped as a balanced tree by [`frame_select_expr`].
 ///
 /// ## fd-bearing source support
 ///
@@ -2410,14 +2440,7 @@ fn extract_frames_single_pass(
         });
     }
 
-    // Build the select filter: "eq(n\,0)+eq(n\,5)+eq(n\,30)+..."
-    // Backslash-escape the comma inside eq() because the filter graph
-    // parser would otherwise interpret the comma as a filter separator.
-    let select_expr: String = indices
-        .iter()
-        .map(|idx| format!("eq(n\\,{idx})"))
-        .collect::<Vec<_>>()
-        .join("+");
+    let select_expr = frame_select_expr(indices);
 
     // Spawn ffmpeg with stdout piped; stderr is piped so we can surface
     // error messages on failure.
