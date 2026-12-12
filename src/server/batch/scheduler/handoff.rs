@@ -604,6 +604,21 @@ impl BatchScheduler {
         while self.decode_handoff_step() {}
     }
 
+    /// Leave queued handoffs on the transport until a decode slot is free.
+    pub(crate) fn can_admit_handoff(&self) -> bool {
+        !self.active_batch.is_full()
+    }
+
+    /// A dropped reply path cancels only its own row. Use the normal cleanup
+    /// path so its slot and any decode lookahead are released together.
+    pub(crate) fn cancel_handoff(&mut self, id: SequenceId) {
+        if let Some(seq) = self.active_batch.get(id) {
+            seq.cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.finalize_completed();
+        }
+    }
+
     /// One decode tick of the handoff drive loop (issue #199): run a single
     /// `execute_decode_step` + `finalize_completed` over the active batch and
     /// report whether any sequence remains. The networked decode role calls
