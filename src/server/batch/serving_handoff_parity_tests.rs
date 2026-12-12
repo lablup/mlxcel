@@ -901,3 +901,92 @@ fn serving_handoff_parity_stops_on_config_eos_minicpm() {
     assert_eq!(done.finish_reason, ref_done.finish_reason);
     assert_eq!(handoff_text, ref_text);
 }
+
+/// A partial second handoff must not stall an active request. Once its KV
+/// arrives, the shorter request must finish first, freeing a slot for a third.
+#[test]
+#[ignore = "loads qwen3-0.6b-4bit and runs real GPU forwards; run with --ignored"]
+fn networked_decode_batches_overlapping_handoffs() {
+    use crate::distributed::disaggregated::serving_protocol::{
+        DecodeMetaFrame, ResultFrame, ResultPhase, control_parts, sampling_to_serializable,
+    };
+    let _runtime = crate::initialize_runtime();
+    let dir = repo_model_dir(QWEN3_DIR);
+    if !dir.exists() {
+        eprintln!("Skipping: model not found at {}", dir.display());
+        return;
+    }
+    let (model, tokenizer) = crate::load_model(&dir).unwrap();
+    let mut scheduler = build_paged_scheduler(model, tokenizer, crate::read_eos_token_ids(&dir));
+    let id = scheduler.allocate_sequence_state().unwrap();
+    let (seq, _rx) = make_request(id, &crate::tokenizer::load_tokenizer(&dir).unwrap());
+    let wire = scheduler.prefill_request_for_handoff(seq).unwrap().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let router = MockRouter::new();
+        let client = MockTransport::new("client".into(), router.clone(), Default::default()).await;
+        let transport = MockTransport::new("decode".into(), router, Default::default()).await;
+        let decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), "");
+        let budgets = [16, 4, 5];
+        let metadata = |id: usize| DecodeMetaFrame {
+            request_id: id as u64,
+            max_tokens: budgets[id],
+            sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+            reply_to: "client".into(),
+        }.encode().unwrap();
+        let send_kv = || crate::distributed::disaggregated::handoff_impl::send_handoff_payload(
+            &client, "decode", &wire,
+        );
+        client.send("decode", metadata(0)).await.unwrap();
+        send_kv().await.unwrap();
+        client.send("decode", metadata(1)).await.unwrap();
+
+        let receive = async {
+            let mut next = [1; 3];
+            let mut finished = Vec::new();
+            let mut sent_rest = false;
+            while finished.len() < budgets.len() {
+                let (_, message) = client.recv().await.unwrap();
+                let (_, payload) = control_parts(message).unwrap();
+                let result = ResultFrame::decode(&payload).unwrap();
+                let id = result.request_id as usize;
+                assert_eq!(result.phase, ResultPhase::Continuation);
+                assert_eq!(result.error, None);
+                assert!(!finished.contains(&id));
+                if !sent_rest {
+                    assert_eq!(id, 0);
+                    assert!(!result.done);
+                    send_kv().await.unwrap();
+                    client.send("decode", metadata(2)).await.unwrap();
+                    send_kv().await.unwrap();
+                    sent_rest = true;
+                }
+                if result.done {
+                    assert_eq!(result.generated_tokens, Some(budgets[id] - 1));
+                    finished.push(id);
+                } else {
+                    assert_eq!(result.start_sequence, next[id]);
+                    assert_eq!(result.generated_tokens, None);
+                    next[id] += result.tokens.len() as u64;
+                }
+            }
+            assert_eq!(finished, [1, 2, 0]);
+        };
+        tokio::select! {
+            status = decode.run_decode_role_networked(&mut scheduler) => panic!("decode stopped: {status:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), receive) => result.unwrap(),
+        }
+    });
+    let metrics = scheduler.batch_observability.snapshot();
+    eprintln!(
+        "networked handoffs: {} continuation tokens in {} decode ticks",
+        metrics.total_decode_tokens, metrics.decode_steps_processed
+    );
+    assert_eq!(metrics.total_decode_tokens, 15 + 3 + 4);
+    assert!(metrics.decode_steps_processed < metrics.total_decode_tokens);
+    assert!(scheduler.active_batch.is_empty());
+}

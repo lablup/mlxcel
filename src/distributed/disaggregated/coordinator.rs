@@ -761,127 +761,157 @@ impl ServingCoordinator {
         }
     }
 
-    /// Live decode role loop (#126 B3b2a): reconstruct networked handoffs and
-    /// return the continuation over the network.
-    ///
-    /// The decode counterpart of [`Self::run_prefill_role_networked`]: each
-    /// iteration reads the prefill node's [`DecodeMetaFrame`] then the KV frame,
-    /// reconstructs the sequence on a fresh pool slot, decodes it to completion,
-    /// and returns the continuation tokens to the metadata's `reply_to` (the
-    /// client). The decode node has no fixed handoff peer: it replies to whatever
-    /// address each request carries, so the merged client stream is the prefill
-    /// node's first token plus this continuation.
-    ///
-    /// The loop returns when the transport's inbound channel closes. The future
-    /// is `!Send` for the same reason as the prefill loop.
+    /// Treat the metadata and KV frames as one receive operation. Its future
+    /// stays pinned across decode ticks, including when only metadata has arrived.
+    async fn next_decode_handoff(&self) -> Result<Option<(DecodeMetaFrame, Vec<u8>)>> {
+        let Some(meta) = self.next_decode_meta().await? else {
+            return Ok(None);
+        };
+        let (_, bytes) = self
+            .recv_handoff()
+            .await
+            .context("decode role: receive the KV handoff after its metadata")?;
+        Ok(Some((meta, bytes)))
+    }
+
+    /// Drive the networked decode role on the scheduler's current thread.
+    /// Wait for a handoff when idle; otherwise admit ready handoffs up to the
+    /// batch limit, yielding to the transport between decode ticks (#3851).
+    /// Closing the input stops admissions but does not truncate active streams.
     pub(crate) async fn run_decode_role_networked(
         &self,
         scheduler: &mut BatchScheduler,
     ) -> Result<()> {
-        loop {
-            let Some(meta) = self.next_decode_meta().await? else {
-                break;
-            };
-
-            // The KV handoff frame follows its metadata frame on the wire.
-            let (_from, bytes) = self
-                .recv_handoff()
-                .await
-                .context("decode role: receive the KV handoff after its metadata")?;
-
-            let (token_tx, token_rx) = mpsc::channel();
-            let reasoning_budget = meta.sampling.reasoning_budget;
-            let thinking_enter_block_on_start = meta.sampling.thinking_enter_block_on_start;
-            let sampling = sampling_from_serializable(&meta.sampling);
-            scheduler
-                .ingest_handoff_as_active(
-                    &bytes,
-                    meta.max_tokens as usize,
-                    sampling,
-                    reasoning_budget,
-                    thinking_enter_block_on_start,
-                    token_tx,
-                )
-                .context("decode role: ingest the handoff as an active sequence")?;
-
-            // Stream the continuation incrementally (issue #199): after every
-            // decode tick, drain the tokens that tick produced and ship them
-            // as a non-terminal Continuation frame, so the client sees tokens
-            // during decode instead of after the whole generation finishes.
-            // The sends are awaited sequentially, so frames leave in order;
-            // `start_sequence` tags each frame's first token (1-based, the
-            // prefill first token is sequence 0) so the router can detect
-            // gaps or reordering on the wire.
-            let mut next_sequence: u64 = 1;
-            // The decode node's authoritative count of model tokens it generated
-            // after the handoff (issue #387), accumulated from whichever tick's
-            // terminal `Done` event carries it. The decode `decode_state` is
-            // seeded with the prompt and the prefill node's first token, so this
-            // count covers only the decode continuation; the router adds the
-            // prefill node's first-token count for the request total.
-            let mut decode_generated: Option<u64> = None;
-            loop {
-                let active = scheduler.decode_handoff_step();
-                let drained = drain_generation_events(&token_rx);
-                if let Some(count) = drained.completion_tokens {
-                    decode_generated = Some(count);
-                }
-                if !drained.tokens.is_empty() || drained.error.is_some() {
-                    let frame_tokens = drained.tokens.len() as u64;
-                    let result = ResultFrame {
-                        request_id: meta.request_id,
-                        phase: ResultPhase::Continuation,
-                        tokens: drained.tokens,
-                        token_ids: drained.token_ids,
-                        start_sequence: next_sequence,
-                        done: false,
-                        error: drained.error,
-                        // Only the terminal frame carries the count; intermediate
-                        // continuation frames leave it None.
-                        generated_tokens: None,
-                        prompt_cache_enabled: None,
+        let mut streams = Vec::new();
+        let mut closed = false;
+        let incoming = self.next_decode_handoff();
+        tokio::pin!(incoming);
+        while !closed || !streams.is_empty() {
+            tokio::select! {
+                biased;
+                handoff = &mut incoming, if !closed && scheduler.can_admit_handoff() => {
+                    let Some((meta, bytes)) = handoff? else {
+                        closed = true;
+                        continue;
                     };
-                    self.transport
-                        .send(&meta.reply_to, result.encode()?)
-                        .await
-                        .context("decode role: stream a continuation frame to reply_to")?;
-                    next_sequence += frame_tokens;
+                    incoming.set(self.next_decode_handoff());
+                    let (tx, rx) = mpsc::channel();
+                    let stream = DecodeStream {
+                        request_id: meta.request_id,
+                        reply_to: meta.reply_to,
+                        rx,
+                        next_sequence: 1, // prefill owns sequence zero
+                    };
+                    match scheduler.ingest_handoff_as_active(
+                        &bytes,
+                        meta.max_tokens as usize,
+                        sampling_from_serializable(&meta.sampling),
+                        meta.sampling.reasoning_budget,
+                        meta.sampling.thinking_enter_block_on_start,
+                        tx,
+                    ) {
+                        Ok(id) => streams.push((id, stream)),
+                        Err(e) => {
+                            // An admission failure must not tear down other live requests.
+                            let error = format!("decode role: ingest handoff: {e}");
+                            if let Err(e) = stream.finish(&*self.transport, Some(error), None).await {
+                                tracing::warn!(request_id = meta.request_id, "decode role: status send failed: {e}");
+                            }
+                        }
+                    }
+                    continue;
                 }
-                if !active {
-                    break;
-                }
+                () = tokio::task::yield_now(), if !streams.is_empty() => {}
             }
 
-            // Terminal frame. The per-tick drain above runs after each
-            // finalize_completed, so this drain is normally empty; it exists
-            // as a defensive catch-all so no event can be dropped. The
-            // authoritative decode count rides this terminal frame even when the
-            // count's `Done` event arrived on an earlier tick.
-            let drained = drain_generation_events(&token_rx);
-            if let Some(count) = drained.completion_tokens {
-                decode_generated = Some(count);
+            scheduler.decode_handoff_step();
+            let mut i = 0;
+            while i < streams.len() {
+                let (id, stream) = &mut streams[i];
+                match stream.flush(&*self.transport).await {
+                    Ok(false) => {
+                        i += 1;
+                        continue;
+                    }
+                    Ok(true) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            request_id = stream.request_id,
+                            "decode role: reply failed: {e}"
+                        );
+                        scheduler.cancel_handoff(*id);
+                    }
+                }
+                streams.swap_remove(i);
             }
-            let result = ResultFrame {
-                request_id: meta.request_id,
-                phase: ResultPhase::Continuation,
-                start_sequence: if drained.tokens.is_empty() {
-                    0
-                } else {
-                    next_sequence
-                },
-                tokens: drained.tokens,
-                token_ids: drained.token_ids,
-                done: true,
-                error: drained.error,
-                generated_tokens: decode_generated,
-                prompt_cache_enabled: None,
-            };
-            self.transport
-                .send(&meta.reply_to, result.encode()?)
-                .await
-                .context("decode role: return the terminal continuation frame to reply_to")?;
         }
         Ok(())
+    }
+}
+
+/// Each request has its own channel and wire sequence, independent of the
+/// scheduler's row order and of when other requests finish.
+struct DecodeStream {
+    request_id: u64,
+    reply_to: String,
+    rx: mpsc::Receiver<GenerateEvent>,
+    next_sequence: u64,
+}
+
+impl DecodeStream {
+    /// Drain this tick's events and report whether this stream is finished.
+    async fn flush(&mut self, transport: &dyn Transport) -> Result<bool> {
+        let drained = drain_generation_events(&self.rx);
+        if !drained.tokens.is_empty() {
+            let count = drained.tokens.len() as u64;
+            let frame = ResultFrame {
+                request_id: self.request_id,
+                phase: ResultPhase::Continuation,
+                tokens: drained.tokens,
+                token_ids: drained.token_ids,
+                start_sequence: self.next_sequence,
+                done: false,
+                error: None,
+                generated_tokens: None,
+                prompt_cache_enabled: None,
+            };
+            transport
+                .send(&self.reply_to, frame.encode()?)
+                .await
+                .context("decode role: stream a continuation frame to reply_to")?;
+            self.next_sequence += count;
+        }
+        if !drained.done && drained.error.is_none() {
+            return Ok(false);
+        }
+        self.finish(transport, drained.error, drained.completion_tokens)
+            .await?;
+        Ok(true)
+    }
+
+    // Only the terminal frame carries this request's decode count; the
+    // router adds the prefill node's first token (#387).
+    async fn finish(
+        &self,
+        transport: &dyn Transport,
+        error: Option<String>,
+        generated_tokens: Option<u64>,
+    ) -> Result<()> {
+        let terminal = ResultFrame {
+            request_id: self.request_id,
+            phase: ResultPhase::Continuation,
+            tokens: Vec::new(),
+            token_ids: Vec::new(),
+            start_sequence: 0,
+            done: true,
+            error,
+            generated_tokens,
+            prompt_cache_enabled: None,
+        };
+        transport
+            .send(&self.reply_to, terminal.encode()?)
+            .await
+            .context("decode role: return the terminal continuation frame to reply_to")
     }
 }
 
@@ -907,15 +937,8 @@ struct DrainedGeneration {
     completion_tokens: Option<u64>,
 }
 
-/// Drain a finished generation channel into its text pieces, terminal flag, any
-/// error, and the authoritative generated-token count.
-///
-/// The serving-role scheduler entries
-/// ([`BatchScheduler::prefill_text_request_for_handoff`] /
-/// [`BatchScheduler::decode_handoff_until_idle`]) run synchronously to
-/// completion and emit their [`GenerateEvent`]s on a local channel before
-/// returning, so a non-blocking drain after the call collects the whole half of
-/// the stream. The terminal `Done` event carries the worker's true model-token
+/// Drain the events available after a synchronous prefill or decode tick.
+/// The terminal `Done` event carries the worker's true model-token
 /// count, which the caller forwards on the wire so the router can report exact
 /// usage even for byte-fallback tokenizers (issue #387).
 fn drain_generation_events(rx: &mpsc::Receiver<GenerateEvent>) -> DrainedGeneration {
