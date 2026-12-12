@@ -2009,6 +2009,31 @@ The W4A4 GEMM autotuner of Step 95 also moves to `MLXCEL_W4A4_AUTOTUNE`, `MLXCEL
 
 On the 4-bit affine checkpoints the norms are a small share of a decode step: at c=16 `qmm_sm80_kernel` takes about 80% of GPU time on both Qwen3-4B and Gemma 3 4B, and Gemma 3's batched decode spends another 1.5 s of a 12 s profile in 711k `copy_gg_nd` launches. Those are the larger shared targets these models expose on sm_100 (affine 4-bit GEMM at 9 to 64 rows; Gemma 3's per-row decode copies).
 
+## Step 103: tuning profiles and a serving tuner
+
+Steps 60 to 102 left a dozen process-wide knobs whose best value was measured on this B200 for this checkpoint, and nothing that carries those values to another device or model except the defaults in the code. This step adds a profile catalog and a command that measures one (full description in [`docs/tuning-profiles.md`](../tuning-profiles.md)).
+
+- **Profiles** (`autotune/catalog.rs`). A JSON profile names a device (name, `sm_XY`), a checkpoint signature (`model_type`, quantization label, hidden size, layer count) and knob values. Every `mlxcel` and `mlxcel-server` start takes the first source holding a match: `MLXCEL_TUNING_PROFILE`, the user's `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/tuning/`, `MLXCEL_TUNING_CATALOG` directories, the checkpoint's own `mlxcel-tuning.json`, then the catalog built into the binary. A profile may set only registered knobs, only to listed values, only where they apply (device, quantization), and never over a variable the operator set, since a profile can come from a model repository.
+- **`mlxcel tune --serving`** (`commands/tune_serving.rs`). Coordinate descent from the defaults: each candidate is a fresh `mlxcel serve` child driven by a built-in streaming load (unique random-word prompts, `ignore_eos`, one warm-up round), and a value is kept only above `--min-gain` (1.5%), then re-measured against the defaults before it is written. Knobs that change arithmetic stay out unless `--include-numeric`. `mlxcel tune --show-profile` prints the signatures and the profile a start would apply.
+
+The full search on Gemma 4 31B NVFP4 (`--parallel 64`, 64 clients, 128 prompts of 512 tokens, 128 output tokens, 8 exact knobs, 28 server starts, about 70 minutes):
+
+| Knob | Values tried (tok/s) | Default |
+|---|---|---|
+| defaults | 3648.2 (first run) | |
+| `MLXCEL_PREFILL_CHUNK` | 1024: 3595.5, 2048: 3582.2, 4096: 3598.7 | unset |
+| `MLXCEL_PREFILL_GRANT_INTERVAL` | 8: 3532.1, 16: 3602.8, 32: 3590.0 | 16 |
+| `MLXCEL_ADMISSION_COALESCE_US` | 0: 3598.3, 2000: 3541.9, 5000: 3587.9, 10000: 3578.1 | unset |
+| `MLXCEL_SDPA_PREFILL_BUCKET` | 0: **3370.2**, 64: 3569.4, 128: 3582.2, 256: 3599.1 | on |
+| `MLXCEL_SDPA_FOLD_POW2` | 0: **3507.9**, 1: 3590.0 | 1 |
+| `MLXCEL_HEAD_NORM_ROPE_HPB` | 1: 3603.7, 2: 3573.9, 4: 3586.2, 8: 3582.6 | 1 |
+| `MLXCEL_GEMMA_NORM_LANE_ROWS` | 64: **3453.1**, 128: 3589.1, 256: 3598.0 | 128 |
+| `MLXCEL_QUANT_ROWS_MIN` | 0: **3532.3**, 64: 3609.0, 128: 3598.2, 256: 3589.6 | 128 |
+
+No value beat the defaults by 1.5%, so the profile records the defaults, and it is the built-in catalog entry (`tuning-catalog/b200-gemma4-31b-nvfp4.json`, empty `env`). Turning off a step's change costs what that step measured: the prefill plan buckets 7.6%, the lane-layout norms below 128 rows 5.3%, the power-of-two fold 3.8%, the per-group activation quantization 3.2%. Runs that set a knob to its default value land at 3590 to 3604, 1.5% under the first defaults run, which is the spread the `--min-gain` default is set against. The tuner's tok/s (completion tokens over the measured round's wall time, after a warm-up round) is not the `vllm bench serve` number of the earlier steps (2984 at c=64) and is meant only for comparing runs of one search.
+
+Validation: catalog tests (knob allowlist and scope, source priority, signature matching, every knob documented in `environment-variables.md`, built-in catalog parses) and tuner tests (prompts share no prefix across runs, search space follows device, quantization and `--include-numeric`) pass; a start with a crafted profile applies its allowed knob, skips an `LD_PRELOAD` entry and an out-of-range value, and keeps an operator-set value; a Qwen3-4B tune ran seven starts with a 0.5% spread and kept the defaults.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2122,5 +2147,6 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | cuDNN plan builds for new prefill cohort sizes | done, Step 101: folded prefill attention in power-of-two row pieces, no plan builds after the first cohort, c=64 2953 to 2996 tok/s |
 | Shared-code reach of Gemma 4 kernels | done, Step 102: fused q/k norm + RoPE in `forward_split_attention` (Qwen 3, Qwen 3 MoE), Gemma sandwich norms in Gemma 2/3, bit-identical; W4A4 autotuner env renamed |
 | Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | open |
+| Tuning profiles and `mlxcel tune --serving` (per device and checkpoint, catalog sources) | done, Step 103: Gemma 4 B200 search keeps the defaults (no knob above 1.5%); built-in catalog entry recorded |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
 | 64-row decode step against SGLang (11.22 against 10.98 ms after Step 97) | open: MLP GEMMs +168 us a step (gate+up 24.3 against 23.1 us, down 18.0 against 17.1; the tactics match, so likely SGLang's programmatic dependent launch), attention +107 us, sampler +40 us |

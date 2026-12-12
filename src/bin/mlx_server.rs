@@ -2470,6 +2470,15 @@ fn main() -> anyhow::Result<()> {
             ))
         })
         .collect();
+    // The matching tuning profile (`mlxcel tune --serving`, the model
+    // directory, a shared or the built-in catalog); operator-set variables
+    // win. Same contract: before any MLX op or worker thread.
+    let mut autotune_notices = autotune_notices;
+    autotune_notices.extend(
+        mlxcel_core::autotune::catalog::apply_tuning_profile(cli.server.model.as_deref())
+            .into_iter()
+            .map(StartupNotice::info),
+    );
 
     // The Tokio runtime is built here rather than by `#[tokio::main]` so
     // `--threads-http` can size its worker pool (#1432); llama-server b10621

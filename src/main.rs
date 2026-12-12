@@ -3966,6 +3966,23 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Publish the matching tuning profile's knob values (measured by
+    // `mlxcel tune --serving`, or from the model directory, a shared catalog
+    // or the built-in one). Operator-set variables win; must run before any
+    // MLX op or worker thread. `tune` sets its children's knobs itself.
+    if !matches!(cli.command, Commands::Tune(_)) {
+        let lines =
+            mlxcel_core::autotune::catalog::apply_tuning_profile(cli_model_dir(&cli.command));
+        for line in lines {
+            match &mut cli.command {
+                Commands::Serve(args) => args
+                    .startup_notices
+                    .push(mlxcel::server::StartupNotice::info(line)),
+                _ => tracing::info!("{line}"),
+            }
+        }
+    }
+
     // `serve` reports these from `start_server`, where its subscriber exists.
     if !matches!(cli.command, Commands::Serve(_)) {
         mlxcel_core::native_env::log_effective_native_env();

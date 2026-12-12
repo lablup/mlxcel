@@ -748,3 +748,6 @@ s101-02,2026-12-11,101-fold-pow2,serving,folded prefill SDPA in power-of-two row
 s102-01,2026-12-12,102-shared-reach,serving,fused head norm+RoPE via forward_split_attention,test-fast,on,Qwen3-4B-4bit 512x128 c=16,output tok/s,987.0,tok/s,"off 976.3; greedy text identical"
 s102-02,2026-12-12,102-shared-reach,serving,Gemma sandwich norms in Gemma 3,test-fast,on,gemma-3-4b-it-4bit 512x128 c=16,output tok/s,575.0,tok/s,"on 556.8/596.5/571.7 vs off 581.0/593.8/588.9 (noise); greedy identical"
 s102-03,2026-12-12,102-shared-reach,serving,Gemma 4 regression check,test-fast,on,512x128 c=64,output tok/s,2984.0,tok/s,"Step 101 2991/3000"
+s103-01,2026-12-12,103-tuning-profiles,serving,mlxcel tune --serving defaults,test-fast,on,tuner load 128x512x128 c=64,output tok/s,3648.2,tok/s,"tuner metric, not vllm bench; default-valued knob runs 3590-3604"
+s103-02,2026-12-12,103-tuning-profiles,serving,MLXCEL_SDPA_PREFILL_BUCKET=0,test-fast,off,tuner load 128x512x128 c=64,output tok/s,3370.2,tok/s,"-7.6% vs defaults"
+s103-03,2026-12-12,103-tuning-profiles,serving,MLXCEL_GEMMA_NORM_LANE_ROWS=64,test-fast,off,tuner load 128x512x128 c=64,output tok/s,3453.1,tok/s,"-5.3% vs defaults"
