@@ -23,19 +23,31 @@
 //! server borrows it from the pool) and on the wrapper's fallback slot
 //! otherwise (the offline CLI).
 //!
-//! ## Why the verify replays decode steps
+//! ## How the verify runs
 //!
 //! The temperature-0 contract is that a verify block emits the tokens the
-//! classic decode chain would. Mellum's sliding layers keep a
+//! classic decode chain would. Two forwards meet it:
+//!
+//! - the **chain** ([`MtpVerifyMode::Chain`]) runs the block one token at a
+//!   time through the decode step's own graph
+//!   ([`MellumModel::forward_hidden_with_caches`] at `L = 1`), so every cache
+//!   write and every attention call is the one classic decode makes and the
+//!   logits are byte-identical by construction;
+//! - the **block** ([`MtpVerifyMode::Block`], issue #3878) keeps the cache
+//!   writes and the attention call per position and runs over the whole
+//!   block the stateless sub-operations its plan names (see
+//!   `mellum_mtp_block_verify`). A sub-operation may be batched only where
+//!   MLX dispatches the same arithmetic at `M = K` as at `M = 1`, which
+//!   `mellum_mtp_probe` measures per width, most batched plan first. A width
+//!   with no byte-identical plan, a one-token verify and
+//!   `MLXCEL_MTP_VERIFY_BLOCK=0` take the chain.
+//!
+//! A plain multi-token forward is neither: Mellum's sliding layers keep a
 //! `RotatingKVCache` whose ring, once the window has filled, is read in
-//! physical slot order by the single-token decode step. A multi-token append
-//! rewrites that layout (`update_concat`), so a batched verify past the window
-//! leaves the ring in a state classic decode never produces, and its rollback
-//! cannot restore the rows the block overwrote. The verify therefore runs the
-//! block one token at a time through the decode step's own graph
-//! ([`MellumModel::forward_hidden_with_caches`] at `L = 1`), so every cache
-//! write and every attention call is the one classic decode makes, and the
-//! logits are byte-identical by construction rather than by measurement.
+//! physical slot order by the single-token decode step, and a multi-token
+//! append rewrites that layout (`update_concat`), so its rollback cannot
+//! restore the rows the block overwrote. Both verify forwards therefore write
+//! each row as its own single-token append.
 //!
 //! The rollback uses the rotating cache's decode-write undo log (issue
 //! #2159): each sliding layer logs at least `block_size` writes, and the
@@ -52,7 +64,10 @@ use mlxcel_core::cache::{
 };
 use mlxcel_core::{MlxArray, UniquePtr};
 
+#[cfg(doc)]
+use super::MellumModel;
 use super::MellumWrapper;
+use crate::models::mtp_block_verify::MtpVerifyMode;
 
 impl MellumWrapper {
     /// Run `f` over the sequence's layer state, or over the fallback slot when
@@ -108,10 +123,10 @@ impl MellumWrapper {
         })
     }
 
-    /// Verify `input_ids` (`[1, block]`) on the sequence's state as `block`
-    /// single-token decode steps: `(logits [1, block, vocab], post-norm hidden
-    /// [1, block, hidden])`. See the module docs for why the block is not one
-    /// batched forward.
+    /// Verify `tokens` (`[bonus] ++ draft`) on the sequence's state: `(logits
+    /// [1, block, vocab], post-norm hidden [1, block, hidden])`. Runs as one
+    /// block where [`Self::mtp_verify_mode`] has proven the width and as
+    /// single-token decode steps otherwise (see the module docs).
     ///
     /// Used by: `MellumMtpTargetAdapter::verify_forward`.
     pub(crate) fn mtp_verify_for_sequence(
@@ -119,36 +134,67 @@ impl MellumWrapper {
         tokens: &[i32],
         state: Option<&mut [LayerState]>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let block = tokens.len().max(1);
+        // Decided before the state is borrowed: a first use of a width runs
+        // the exactness probe, on caches of its own.
+        let mode = self.mtp_verify_mode(tokens.len());
+        self.mtp_verify_with_mode(tokens, state, mode)
+    }
+
+    /// [`Self::mtp_verify_for_sequence`] in an explicit `mode`.
+    ///
+    /// Used by: [`Self::mtp_verify_for_sequence`], the block verify tests.
+    pub(crate) fn mtp_verify_with_mode(
+        &self,
+        tokens: &[i32],
+        state: Option<&mut [LayerState]>,
+        mode: MtpVerifyMode,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         self.with_mtp_state(state, |caches| {
-            for layer in caches.iter_mut() {
-                if let LayerState::Rotating(cache) = layer
-                    && cache.decode_undo_depth() < block
-                {
-                    cache.set_decode_undo_depth(block);
-                }
-            }
-            let mut logits = Vec::with_capacity(tokens.len());
-            let mut hidden = Vec::with_capacity(tokens.len());
-            {
-                let _scope = DecodeLookaheadAppendScope::enter();
-                for &token in tokens {
-                    let ids = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
-                    let h = self.model.forward_hidden_with_caches(&ids, caches);
-                    // Each step's undo-row copies are scheduled right after
-                    // its forward is built, before the next step's writes
-                    // (the `flush_decode_undo_rows` contract).
-                    flush_decode_undo_rows(caches.iter_mut().filter_map(|layer| match layer {
-                        LayerState::Rotating(cache) => Some(cache),
-                        _ => None,
-                    }));
-                    let normed = self.model.norm.forward(&h);
-                    logits.push(self.model.project_normed(&normed));
-                    hidden.push(normed);
-                }
-            }
-            (concat_positions(&logits), concat_positions(&hidden))
+            self.mtp_verify_on_state(tokens, caches, mode)
         })
+    }
+
+    /// The verify forward over `caches` themselves.
+    ///
+    /// Used by: [`Self::mtp_verify_with_mode`], the exactness probe
+    /// (`mellum_mtp_probe`), which runs on throwaway caches.
+    pub(super) fn mtp_verify_on_state(
+        &self,
+        tokens: &[i32],
+        caches: &mut [LayerState],
+        mode: MtpVerifyMode,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let block = tokens.len().max(1);
+        for layer in caches.iter_mut() {
+            if let LayerState::Rotating(cache) = layer
+                && cache.decode_undo_depth() < block
+            {
+                cache.set_decode_undo_depth(block);
+            }
+        }
+        let _scope = DecodeLookaheadAppendScope::enter();
+        if let MtpVerifyMode::Block(plan) = mode
+            && tokens.len() >= 2
+        {
+            return self.model.forward_verify_block(tokens, caches, plan);
+        }
+        let mut logits = Vec::with_capacity(tokens.len());
+        let mut hidden = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let ids = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
+            let h = self.model.forward_hidden_with_caches(&ids, caches);
+            // Each step's undo-row copies are scheduled right after its
+            // forward is built, before the next step's writes (the
+            // `flush_decode_undo_rows` contract).
+            flush_decode_undo_rows(caches.iter_mut().filter_map(|layer| match layer {
+                LayerState::Rotating(cache) => Some(cache),
+                _ => None,
+            }));
+            let normed = self.model.norm.forward(&h);
+            logits.push(self.model.project_normed(&normed));
+            hidden.push(normed);
+        }
+        (concat_positions(&logits), concat_positions(&hidden))
     }
 
     /// Unwind the last `rejected` verify positions from every layer of the
@@ -174,15 +220,25 @@ impl MellumWrapper {
             return Ok(());
         }
         self.with_mtp_state(state, |caches| {
-            caches
-                .iter_mut()
-                .enumerate()
-                .try_for_each(|(index, layer)| {
-                    layer
-                        .rewind_decode_appends(rejected)
-                        .map_err(|err| format!("Mellum MTP rollback, layer {index}: {err}"))
-                })
+            Self::mtp_rollback_on_state(caches, rejected)
         })
+    }
+
+    /// The rollback over `caches` themselves.
+    ///
+    /// Used by: [`Self::mtp_rollback_for_sequence`], the exactness probe.
+    pub(super) fn mtp_rollback_on_state(
+        caches: &mut [LayerState],
+        rejected: i32,
+    ) -> Result<(), String> {
+        caches
+            .iter_mut()
+            .enumerate()
+            .try_for_each(|(index, layer)| {
+                layer
+                    .rewind_decode_appends(rejected)
+                    .map_err(|err| format!("Mellum MTP rollback, layer {index}: {err}"))
+            })
     }
 
     /// Absolute offset of the sequence's state: the first full-attention
@@ -201,10 +257,13 @@ impl MellumWrapper {
 
     /// Whether MTP may engage on this model at `block_size`.
     ///
-    /// The verify replays decode steps, so the block is byte-identical to
-    /// the chain by construction and there is nothing to measure. What can
-    /// still fail is the rollback: the rotating cache's undo log covers FP16
-    /// storage only, so a sliding layer stored in any other mode declines.
+    /// Two static declines come first: a block wider than the head allows,
+    /// and a sliding layer stored in anything but FP16 (the rotating cache's
+    /// undo log, which the rollback needs, covers FP16 storage only). The
+    /// rest is measured: [`Self::mtp_gate_block_width`] runs the
+    /// block-versus-chain probe through
+    /// [`mtp_exactness_gate`](crate::models::speculative_exactness::mtp_exactness_gate),
+    /// which also picks whether verify blocks of this width run batched.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
     /// `run_offline_mtp` gate.
@@ -218,13 +277,11 @@ impl MellumWrapper {
             tracing::warn!("Mellum MTP declined: {reason}");
             return false;
         }
-        match self.mtp_decline_reason() {
-            Some(reason) => {
-                tracing::warn!("Mellum MTP declined: {reason}");
-                false
-            }
-            None => true,
+        if let Some(reason) = self.mtp_decline_reason() {
+            tracing::warn!("Mellum MTP declined: {reason}");
+            return false;
         }
+        self.mtp_gate_block_width(block_size)
     }
 
     /// Why MTP cannot engage on this model's configured caches, if it cannot.
