@@ -27,6 +27,7 @@
 use axum::{Json, extract::State, response::IntoResponse, response::Response};
 
 use super::slots::llama_not_supported;
+use crate::server::chat_request::probe_reasoning_effort_support;
 use crate::server::config::ServerConfig;
 use crate::server::types::{EmbeddingCapability, RerankCapability, ServerCapabilities};
 use crate::server::{AppState, LiveSettings};
@@ -181,17 +182,19 @@ fn model_ftype(state: &AppState) -> String {
 
 /// The b10621 `chat_template_caps` map, derived from the loaded template.
 ///
-/// The nine keys are `jinja::caps::to_map` at the pinned commit
+/// The original nine keys are `jinja::caps::to_map` at the pinned commit
 /// (https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/common/jinja/caps.cpp).
 /// b10621 derives them by probing the template with synthetic renders;
 /// mlxcel derives them from what its own pipeline does with the template:
 /// content is normalized to strings before rendering, tool support follows
 /// the template's tools hint, and reasoning caps follow the template's use
-/// of the corresponding variables.
-fn chat_template_caps(state: &AppState) -> serde_json::Value {
+/// of the corresponding variables. For the two b11944 effort lists we probe
+/// each level with this request's live defaults; omit both if the baseline
+/// request fails so clients can distinguish unknown from no rejections.
+async fn chat_template_caps(state: &AppState, live: &LiveSettings) -> serde_json::Value {
     let source = state.chat_template.template_source();
     let tools = state.chat_template.supports_tools_hint();
-    serde_json::json!({
+    let mut caps = serde_json::json!({
         "supports_string_content": true,
         "supports_typed_content": false,
         "supports_tools": tools,
@@ -201,12 +204,21 @@ fn chat_template_caps(state: &AppState) -> serde_json::Value {
         "supports_preserve_reasoning": source.contains("reasoning_content"),
         "supports_reasoning_effort": source.contains("reasoning_effort"),
         "supports_object_arguments": false,
-    })
+    });
+    if let Some(support) =
+        probe_reasoning_effort_support(&state.chat_template, live.chat_template_kwargs.as_ref())
+            .await
+    {
+        caps["reasoning_effort_levels"] = serde_json::json!(support.levels);
+        caps["reasoning_effort_rejected"] = serde_json::json!(support.rejected);
+    }
+    caps
 }
 
 /// GET /props
 pub async fn props(State(state): State<AppState>) -> Json<serde_json::Value> {
     let live = state.live();
+    let caps = chat_template_caps(&state, &live).await;
     let tokenizer_config = read_model_json(&state, "tokenizer_config.json");
     let mut geometry = geometry_block(&state.config);
     geometry["n_kv_max"] = serde_json::json!(state.effective_max_kv_size());
@@ -238,7 +250,7 @@ pub async fn props(State(state): State<AppState>) -> Json<serde_json::Value> {
         "ui": false,
         "ui_settings": {},
         "chat_template": state.chat_template.template_source(),
-        "chat_template_caps": chat_template_caps(&state),
+        "chat_template_caps": caps,
         "bos_token": special_token_string(tokenizer_config.as_ref(), "bos_token"),
         "eos_token": special_token_string(tokenizer_config.as_ref(), "eos_token"),
         "build_info": concat!("mlxcel-", env!("CARGO_PKG_VERSION")),
