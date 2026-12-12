@@ -26,9 +26,9 @@ use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::SamplingConfig;
 
 use super::{
-    MAX_CONSECUTIVE_EVAL_FAILURES, advance_eval_failure_count, build_handoff_thinking_state,
-    effective_decode_storage_backend, eval_failures_reached_limit,
-    resolve_max_batch_prefill_tokens, select_block_reclaim_victim_from,
+    MAX_CONSECUTIVE_EVAL_FAILURES, MultimodalCacheBypass, advance_eval_failure_count,
+    build_handoff_thinking_state, effective_decode_storage_backend, eval_failures_reached_limit,
+    multimodal_cache_bypass, resolve_max_batch_prefill_tokens, select_block_reclaim_victim_from,
     select_eviction_victim_from, vlm_prefix_sharing_allowed,
 };
 use crate::server::batch::active::ActiveBatch;
@@ -1199,6 +1199,44 @@ fn vlm_prefix_sharing_gate_pins_safety_conditions() {
     assert!(!vlm_prefix_sharing_allowed(true, true, false, true));
     // The one eligible case: opted in, multimodal, no video.
     assert!(vlm_prefix_sharing_allowed(true, true, false, false));
+}
+
+/// #3898: every multimodal request the sharing gate refuses has a named
+/// reason (the scheduler logs it once at INFO), and the reasons agree with the
+/// gate itself, so a `cached_tokens: 0` image request is never left silent.
+#[test]
+fn multimodal_cache_bypass_names_every_refusal() {
+    use MultimodalCacheBypass::{ModeRestore, SharingOff, Video};
+    assert_eq!(
+        multimodal_cache_bypass(false, true, false, false),
+        Some(SharingOff)
+    );
+    assert!(SharingOff.reason().contains("--enable-vlm-prefix-cache"));
+    assert_eq!(
+        multimodal_cache_bypass(true, true, true, false),
+        Some(Video)
+    );
+    assert_eq!(
+        multimodal_cache_bypass(false, true, true, false),
+        Some(Video)
+    );
+    assert_eq!(
+        multimodal_cache_bypass(true, true, false, true),
+        Some(ModeRestore)
+    );
+    for enabled in [false, true] {
+        for videos in [false, true] {
+            for mode in [false, true] {
+                // Text-only requests are not multimodal bypasses.
+                assert_eq!(multimodal_cache_bypass(enabled, false, videos, mode), None);
+                assert_eq!(
+                    multimodal_cache_bypass(enabled, true, videos, mode).is_none(),
+                    vlm_prefix_sharing_allowed(enabled, true, videos, mode),
+                    "enabled={enabled} videos={videos} mode={mode}"
+                );
+            }
+        }
+    }
 }
 
 /// #124 step b: the scheduler must fold the request context's multimodal

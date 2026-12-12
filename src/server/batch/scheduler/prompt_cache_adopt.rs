@@ -87,6 +87,11 @@ impl BatchScheduler {
         // back to a cold prefill) before consuming anything; the entry stays
         // available for a later exact match.
         if require_whole_entry && store_matched_len < entry.tokens.len() {
+            tracing::debug!(
+                matched = store_matched_len,
+                stored = entry.tokens.len(),
+                "prompt-cache partial match declined for a multimodal request"
+            );
             self.batch_observability.record_prompt_cache_reject(
                 PromptCacheRejectReason::ModeMismatch,
                 None,
