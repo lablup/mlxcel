@@ -653,10 +653,8 @@ fn cli_binaries_resolve_to_the_path_cargo_built_them_at() {
 /// binary the compile-time match arm does not name by hand must still
 /// resolve, derived from this test binary's own `deps/` location rather than
 /// a `CARGO_BIN_EXE_*` constant. `speculative_bench` is the live example, a
-/// real fourth `[[bin]]` target in `Cargo.toml` that no `CARGO_BIN_EXE_*` case
-/// names and that no other integration test spawns, so nothing else in the
-/// suite exercises this branch, including the `deps`-parent layout check
-/// added alongside it.
+/// real fourth `[[bin]]` target in `Cargo.toml` that this resolver does not
+/// special-case. The path tests spawn it directly, bypassing this branch.
 #[test]
 fn resolve_repo_binary_derives_the_path_for_a_binary_the_compile_time_case_does_not_name() {
     let (resolved, report) = resolve_repo_binary("speculative_bench");

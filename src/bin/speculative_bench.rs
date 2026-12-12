@@ -922,45 +922,59 @@ fn compute_speedups(rows: &mut [Row]) {
     }
 }
 
-/// Build a `Row` for a single pairing using the supplied prompt + max_tokens.
-fn bench_one_pairing(p: &Pairing, prompt: &str, batch: usize, max_tokens: usize) -> Row {
-    let target_path = resolve_model_dir(p.target_subdir);
+/// Only the sweep catalog names checkpoints relative to the model stores.
+fn bench_sweep_pairing(p: &Pairing, block_size: Option<u32>, args: &Args) -> Row {
+    bench_paths(
+        p.name,
+        &resolve_model_dir(p.target_subdir),
+        p.draft_subdir.map(resolve_model_dir).as_deref(),
+        p.kind,
+        block_size,
+        args,
+    )
+}
+
+fn bench_paths(
+    name: &str,
+    target_path: &Path,
+    draft_path: Option<&Path>,
+    kind: BenchKind,
+    block_size: Option<u32>,
+    args: &Args,
+) -> Row {
+    let batch = args.batch;
+    let prompt = &args.prompt;
+    let max_tokens = args.max_tokens;
     if !target_path.exists() {
         return Row::deferred(
-            p.name,
-            &target_path,
-            p.kind,
+            name,
+            target_path,
+            kind,
             batch,
-            p.block_size,
+            block_size,
             "target checkpoint missing on disk",
         );
     }
 
-    // Speculative pairings still need their drafter directory on disk for
-    // the eventual end-to-end run; report missing drafter as DEFERRED with
-    // the dedicated note so the table makes the limitation visible.
-    if let Some(draft_sub) = p.draft_subdir {
-        let draft_path = resolve_model_dir(draft_sub);
-        if !draft_path.exists() {
-            return Row::deferred(
-                p.name,
-                &target_path,
-                p.kind,
-                batch,
-                p.block_size,
-                "drafter checkpoint missing on disk",
-            );
-        }
+    if kind != BenchKind::None && draft_path.is_some_and(|path| !path.exists()) {
+        return Row::deferred(
+            name,
+            target_path,
+            kind,
+            batch,
+            block_size,
+            "drafter checkpoint missing on disk",
+        );
     }
 
-    match p.kind {
-        BenchKind::None => match run_baseline(&target_path, prompt, max_tokens) {
+    match kind {
+        BenchKind::None => match run_baseline(target_path, prompt, max_tokens) {
             Ok((decode_ms, generated)) => Row {
-                pairing: p.name.to_string(),
-                target_dir: target_path,
-                kind: p.kind,
+                pairing: name.to_string(),
+                target_dir: target_path.to_path_buf(),
+                kind,
                 batch,
-                block_size: p.block_size,
+                block_size,
                 tok_per_sec: if decode_ms > 0.0 {
                     Some(generated as f64 / (decode_ms / 1000.0))
                 } else {
@@ -974,36 +988,32 @@ fn bench_one_pairing(p: &Pairing, prompt: &str, batch: usize, max_tokens: usize)
                 status_note: None,
             },
             Err(e) => Row::deferred(
-                p.name,
-                &target_path,
-                p.kind,
+                name,
+                target_path,
+                kind,
                 batch,
-                p.block_size,
+                block_size,
                 &format!("baseline run failed: {e}"),
             ),
         },
         BenchKind::Mtp => {
-            // The MTP path needs the drafter directory; report missing
-            // drafter as DEFERRED (already handled above, but a None
-            // draft_subdir is a config error worth a clear note).
-            let Some(draft_sub) = p.draft_subdir else {
+            let Some(draft_path) = draft_path else {
                 return Row::deferred(
-                    p.name,
-                    &target_path,
-                    p.kind,
+                    name,
+                    target_path,
+                    kind,
                     batch,
-                    p.block_size,
-                    "MTP pairing missing draft_subdir",
+                    block_size,
+                    "MTP run requires --draft <drafter-dir>",
                 );
             };
-            let draft_path = resolve_model_dir(draft_sub);
-            match run_mtp(&target_path, &draft_path, prompt, max_tokens, p.block_size) {
+            match run_mtp(target_path, draft_path, prompt, max_tokens, block_size) {
                 Ok((decode_ms, generated, acceptance)) => Row {
-                    pairing: p.name.to_string(),
-                    target_dir: target_path,
-                    kind: p.kind,
+                    pairing: name.to_string(),
+                    target_dir: target_path.to_path_buf(),
+                    kind,
                     batch,
-                    block_size: p.block_size,
+                    block_size,
                     tok_per_sec: if decode_ms > 0.0 {
                         Some(generated as f64 / (decode_ms / 1000.0))
                     } else {
@@ -1017,21 +1027,21 @@ fn bench_one_pairing(p: &Pairing, prompt: &str, batch: usize, max_tokens: usize)
                     status_note: None,
                 },
                 Err(e) => Row::deferred(
-                    p.name,
-                    &target_path,
-                    p.kind,
+                    name,
+                    target_path,
+                    kind,
                     batch,
-                    p.block_size,
+                    block_size,
                     &format!("MTP run failed: {e}"),
                 ),
             }
         }
         BenchKind::Dflash => Row::deferred(
-            p.name,
-            &target_path,
-            p.kind,
+            name,
+            target_path,
+            kind,
             batch,
-            p.block_size,
+            block_size,
             "DEFERRED — DFlash loader + public Qwen3NextCache API",
         ),
     }
@@ -1072,7 +1082,7 @@ fn main() -> Result<()> {
             // K ∈ {2, 4, 8} (issue #638). The K override replaces the
             // pairing's default block size.
             if matches!(p.kind, BenchKind::None) {
-                let row = bench_one_pairing(p, &args.prompt, args.batch, args.max_tokens);
+                let row = bench_sweep_pairing(p, p.block_size, &args);
                 eprintln!(
                     "[bench] Finished pairing: {} -> tok/s={:?} status={:?}",
                     row.pairing, row.tok_per_sec, row.status_note,
@@ -1081,15 +1091,7 @@ fn main() -> Result<()> {
                 continue;
             }
             for &k in &args.k_values {
-                let pairing_k = Pairing {
-                    name: p.name,
-                    target_subdir: p.target_subdir,
-                    draft_subdir: p.draft_subdir,
-                    kind: p.kind,
-                    block_size: Some(k),
-                };
-                let mut row =
-                    bench_one_pairing(&pairing_k, &args.prompt, args.batch, args.max_tokens);
+                let mut row = bench_sweep_pairing(p, Some(k), &args);
                 // Distinguish the per-K rows in the rendered table.
                 row.pairing = format!("{} (K={k})", p.name);
                 eprintln!(
@@ -1103,125 +1105,21 @@ fn main() -> Result<()> {
         let target = args
             .target
             .as_deref()
-            .context("--target is required when --sweep is not set")?
-            .to_path_buf();
-        let target_file_name = target.file_name().with_context(|| {
-            format!(
+            .context("--target is required when --sweep is not set")?;
+        if target.file_name().is_none() {
+            anyhow::bail!(
                 "--target must name a model directory, got {}",
                 target.display()
-            )
-        })?;
-        let pairing_name = format!("{} ({})", target.display(), args.kind);
-        let synthetic = Pairing {
-            name: Box::leak(pairing_name.into_boxed_str()),
-            target_subdir: Box::leak(
-                target_file_name
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_boxed_str(),
-            ),
-            draft_subdir: args
-                .draft
-                .as_ref()
-                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-                .map(|s| -> &'static str { Box::leak(s.into_boxed_str()) }),
-            kind: args.kind,
-            block_size: args.block_size,
-        };
-        // The synthetic pairing references the canonical layout via
-        // `resolve_model_dir`; pass the explicit `--target` directly so an
-        // operator who points at a non-canonical path is honored.
-        let row = if synthetic.target_subdir == target_file_name.to_string_lossy() {
-            // Default canonical path; fall back to `bench_one_pairing` which
-            // re-resolves via `resolve_model_dir`.
-            bench_one_pairing(&synthetic, &args.prompt, args.batch, args.max_tokens)
-        } else {
-            // Operator passed an absolute path that does not match the
-            // canonical `models/<name>` layout; honor it directly.
-            match args.kind {
-                BenchKind::None => match run_baseline(&target, &args.prompt, args.max_tokens) {
-                    Ok((decode_ms, generated)) => Row {
-                        pairing: synthetic.name.to_string(),
-                        target_dir: target.clone(),
-                        kind: args.kind,
-                        batch: args.batch,
-                        block_size: args.block_size,
-                        tok_per_sec: if decode_ms > 0.0 {
-                            Some(generated as f64 / (decode_ms / 1000.0))
-                        } else {
-                            None
-                        },
-                        decode_ms: Some(decode_ms),
-                        generated_tokens: Some(generated),
-                        speedup_vs_baseline: None,
-                        acceptance_rate: None,
-                        accepted_len: None,
-                        status_note: None,
-                    },
-                    Err(e) => Row::deferred(
-                        synthetic.name,
-                        &target,
-                        args.kind,
-                        args.batch,
-                        args.block_size,
-                        &format!("baseline run failed: {e}"),
-                    ),
-                },
-                BenchKind::Mtp => match args.draft.as_deref() {
-                    Some(draft) => match run_mtp(
-                        &target,
-                        draft,
-                        &args.prompt,
-                        args.max_tokens,
-                        args.block_size,
-                    ) {
-                        Ok((decode_ms, generated, acceptance)) => Row {
-                            pairing: synthetic.name.to_string(),
-                            target_dir: target.clone(),
-                            kind: args.kind,
-                            batch: args.batch,
-                            block_size: args.block_size,
-                            tok_per_sec: if decode_ms > 0.0 {
-                                Some(generated as f64 / (decode_ms / 1000.0))
-                            } else {
-                                None
-                            },
-                            decode_ms: Some(decode_ms),
-                            generated_tokens: Some(generated),
-                            speedup_vs_baseline: None,
-                            acceptance_rate: acceptance.map(|s| s.acceptance_rate()),
-                            accepted_len: acceptance.map(|s| summary_accepted_len(&s)),
-                            status_note: None,
-                        },
-                        Err(e) => Row::deferred(
-                            synthetic.name,
-                            &target,
-                            args.kind,
-                            args.batch,
-                            args.block_size,
-                            &format!("MTP run failed: {e}"),
-                        ),
-                    },
-                    None => Row::deferred(
-                        synthetic.name,
-                        &target,
-                        args.kind,
-                        args.batch,
-                        args.block_size,
-                        "MTP run requires --draft <drafter-dir>",
-                    ),
-                },
-                BenchKind::Dflash => Row::deferred(
-                    synthetic.name,
-                    &target,
-                    args.kind,
-                    args.batch,
-                    args.block_size,
-                    "DEFERRED — DFlash loader + public Qwen3NextCache API",
-                ),
-            }
-        };
-        rows.push(row);
+            );
+        }
+        rows.push(bench_paths(
+            &format!("{} ({})", target.display(), args.kind),
+            target,
+            args.draft.as_deref(),
+            args.kind,
+            args.block_size,
+            &args,
+        ));
     }
 
     compute_speedups(&mut rows);
