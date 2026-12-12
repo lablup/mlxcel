@@ -2847,15 +2847,9 @@ fn run_offline_mtp(
     // Mellum (#3263): the same single call the server's `mtp_capable_target`
     // makes. The verify replays decode steps, so only the rollback's FP16
     // rotating-storage requirement can decline.
-    if let LoadedModel::Mellum(mellum) = model
-        && !mellum.mtp_exactness_allows(block_size)
-    {
-        return Err(anyhow!(
-            "Mellum MTP speculative decoding declined at --draft-block-size {block_size}: \
-             the verify rollback needs FP16 sliding-window caches and at least two rows. \
-             Use the default --kv-cache-mode and a block size from 2 to 16, or omit \
-             --draft-model."
-        ));
+    if let LoadedModel::Mellum(mellum) = model {
+        mlxcel::models::mellum_mtp_drafter::check_mellum_mtp_allowed(mellum, block_size)
+            .map_err(|reason| anyhow!(reason))?;
     }
 
     // Resolve the concrete target reference the drafter binds to, and reject any

@@ -50,6 +50,25 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use crate::models::mellum::{DecoderLayer, compute_yarn_rope, get_weight_copy};
 use crate::models::mellum_mtp_config::{self, LAYER_PREFIX, MellumMtpConfig};
 
+/// The one decline message the CLI (`generate.rs`) and the offline bench
+/// (`speculative_bench`) print when [`MellumWrapper::mtp_exactness_allows`]
+/// refuses a pairing; the server logs the same call's reason instead.
+/// `Ok(())` when production would engage MTP at `block_size`.
+pub fn check_mellum_mtp_allowed(
+    target: &crate::models::mellum::MellumWrapper,
+    block_size: usize,
+) -> Result<(), String> {
+    if target.mtp_exactness_allows(block_size) {
+        return Ok(());
+    }
+    Err(format!(
+        "Mellum MTP speculative decoding declined at --draft-block-size {block_size}: \
+         the verify rollback needs FP16 sliding-window caches and at least two rows. \
+         Use the default --kv-cache-mode and a block size from 2 to 16, or omit \
+         --draft-model."
+    ))
+}
+
 /// LM head borrowed from the target at `bind()` time.
 enum MtpLmHead {
     Linear(UnifiedLinear),
@@ -307,6 +326,59 @@ impl MellumMtpDraftModel {
         Ok(())
     }
 
+    /// Drafter prefill over `chunk`-sized ranges (issue #3900): the targets
+    /// chunk their own prompt forward, so the head does too instead of one
+    /// whole-prompt `forward_hidden_stack`. The cache offset carries RoPE and
+    /// the mask across ranges; only the last range's output seeds the draft.
+    /// A single range (short prompt, chunk 0) is the unsplit forward.
+    pub(crate) fn prefill_chunked(
+        &mut self,
+        prompt_tokens: &[i32],
+        hidden: &MlxArray,
+        first_bonus: i32,
+        sampler: &SamplingConfig,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
+    ) -> Result<(), DrafterError> {
+        self.require_bound()?;
+        self.clear_runtime_state();
+        let p = prompt_tokens.len();
+        if p == 0 {
+            return Ok(());
+        }
+        let shape = mlxcel_core::array_shape(hidden);
+        if shape.len() != 3 || shape[1] != p as i32 {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "mellum_mtp drafter prefill: hidden shape {shape:?} does not cover the \
+                     {p}-token prompt"
+                ),
+            });
+        }
+        // Position i pairs token_{i+1} with hidden_i.
+        let mut shifted: Vec<i32> = prompt_tokens[1..].to_vec();
+        shifted.push(first_bonus);
+        let ranges = crate::models::gemma4_mtp_target::mtp_prefill_ranges(0, p, chunk, None);
+        let mut last = None;
+        for range in ranges {
+            let (start, end) = (range.start as i32, range.end as i32);
+            let piece = if range.len() == p {
+                None
+            } else {
+                Some(mlxcel_core::slice(
+                    hidden,
+                    &[0, start, 0],
+                    &[shape[0], end, shape[2]],
+                ))
+            };
+            let hidden_piece = piece.as_deref().unwrap_or(hidden);
+            last = Some(self.forward_hidden_stack(&shifted[range], hidden_piece)?);
+        }
+        let x = last.ok_or_else(|| DrafterError::DraftFailed {
+            reason: "mellum_mtp drafter prefill: empty prefill plan".into(),
+        })?;
+        self.set_seed(&x, sampler)
+    }
+
     /// Test and diagnostic accessor: `(cache_offset, next_position,
     /// round_appended, has_seed)`.
     pub fn state_probe(&self) -> (i32, i32, i32, bool) {
@@ -394,26 +466,13 @@ impl Drafter for MellumMtpDraftModel {
         first_bonus: i32,
         sampler: &SamplingConfig,
     ) -> Result<(), DrafterError> {
-        self.require_bound()?;
-        self.clear_runtime_state();
-        let p = prompt_tokens.len();
-        if p == 0 {
-            return Ok(());
-        }
-        let shape = mlxcel_core::array_shape(hidden);
-        if shape.len() != 3 || shape[1] != p as i32 {
-            return Err(DrafterError::DraftFailed {
-                reason: format!(
-                    "mellum_mtp drafter prefill: hidden shape {shape:?} does not cover the \
-                     {p}-token prompt"
-                ),
-            });
-        }
-        // Position i pairs token_{i+1} with hidden_i.
-        let mut shifted: Vec<i32> = prompt_tokens[1..].to_vec();
-        shifted.push(first_bonus);
-        let x = self.forward_hidden_stack(&shifted, hidden)?;
-        self.set_seed(&x, sampler)
+        self.prefill_chunked(
+            prompt_tokens,
+            hidden,
+            first_bonus,
+            sampler,
+            mlxcel_core::prefill_plan::PrefillChunk::process_default(),
+        )
     }
 
     fn accept_verified_tokens(

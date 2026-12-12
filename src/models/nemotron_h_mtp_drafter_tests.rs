@@ -603,3 +603,67 @@ fn block_size_is_capped() {
         assert!(err.contains("block_size"), "{bad}: {err}");
     }
 }
+
+const PROMPT: [i32; 7] = [3, 7, 11, 5, 2, 8, 1];
+
+fn prompt_hidden() -> UniquePtr<MlxArray> {
+    hidden_block(7, 21)
+}
+
+/// The pre-#3900 behaviour, written out independently: one whole-prompt
+/// `forward_hidden_stack`, then seed from its output.
+fn prefill_single_pass(drafter: &mut NemotronHMtpDraftModel) {
+    drafter.clear_runtime_state();
+    let mut shifted: Vec<i32> = PROMPT[1..].to_vec();
+    shifted.push(9);
+    let out = drafter
+        .forward_hidden_stack(&shifted, &prompt_hidden())
+        .expect("forward");
+    drafter.set_seed(&out, &greedy()).expect("seed");
+}
+
+fn seed_of(drafter: &NemotronHMtpDraftModel) -> (Vec<f32>, Option<i32>, i32) {
+    (
+        values(drafter.seed_hidden.as_ref().expect("seed")),
+        drafter.seed_token,
+        drafter.next_position,
+    )
+}
+
+#[test]
+fn a_prompt_that_fits_one_chunk_prefills_bit_identically_to_the_single_pass() {
+    let _guard = mlx_test_guard();
+    let (mut reference, _target) = bound(stacked_drafter());
+    prefill_single_pass(&mut reference);
+    let want = seed_of(&reference);
+    for chunk in [0usize, 7, 64] {
+        let (mut drafter, _target) = bound(stacked_drafter());
+        drafter
+            .prefill_chunked(&PROMPT, &prompt_hidden(), 9, &greedy(), chunk.into())
+            .expect("prefill");
+        assert_eq!(seed_of(&drafter), want, "chunk {chunk}");
+    }
+}
+
+#[test]
+fn a_chunked_prefill_matches_the_single_pass_within_tolerance() {
+    let _guard = mlx_test_guard();
+    let (mut reference, _target) = bound(stacked_drafter());
+    prefill_single_pass(&mut reference);
+    let (want_hidden, want_token, want_pos) = seed_of(&reference);
+    for chunk in [1usize, 2, 3] {
+        let (mut drafter, _target) = bound(stacked_drafter());
+        drafter
+            .prefill_chunked(&PROMPT, &prompt_hidden(), 9, &greedy(), chunk.into())
+            .expect("prefill");
+        let (hidden, token, pos) = seed_of(&drafter);
+        assert_eq!(pos, want_pos, "position covers the whole prompt");
+        assert_eq!(token, want_token, "chunk {chunk}");
+        let worst = hidden
+            .iter()
+            .zip(&want_hidden)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "chunk {chunk}: seed hidden drifts by {worst}");
+    }
+}
