@@ -735,6 +735,51 @@ fn frame_extraction_uses_fps_mode_not_the_removed_vsync() {
     );
 }
 
+/// The select expression stays shallow however many frames are requested.
+///
+/// ffmpeg 9 rejects a flat `eq(n\,0)+eq(n\,1)+...` chain longer than 100
+/// terms, so `frame_select_expr` groups the sum as a balanced tree. This holds
+/// the shape (every index present once, nesting logarithmic) without ffmpeg;
+/// `load_video_extracts_more_than_one_hundred_frames` covers a real decode.
+#[test]
+fn frame_select_expr_is_a_balanced_or_of_every_index() {
+    assert_eq!(frame_select_expr(&[]), "");
+    assert_eq!(frame_select_expr(&[7]), "eq(n\\,7)");
+    assert_eq!(frame_select_expr(&[0, 5]), "(eq(n\\,0)+eq(n\\,5))");
+    assert_eq!(
+        frame_select_expr(&[0, 5, 9]),
+        "(eq(n\\,0)+(eq(n\\,5)+eq(n\\,9)))"
+    );
+
+    let indices: Vec<usize> = (0..768).map(|i| i * 3).collect();
+    let expr = frame_select_expr(&indices);
+    for idx in &indices {
+        assert_eq!(
+            expr.matches(&format!("eq(n\\,{idx})")).count(),
+            1,
+            "index {idx} must appear exactly once"
+        );
+    }
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    for ch in expr.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    assert_eq!(depth, 0, "parentheses must balance");
+    // eq(...) adds one level; the grouping adds ceil(log2(768)) = 10.
+    assert!(
+        max_depth <= 11,
+        "nesting must stay logarithmic, got {max_depth}"
+    );
+}
+
 /// The rest of the extraction argument list is a behavioural contract too: the
 /// PNG-over-stdout pipeline in `split_png_stream` only works because of this
 /// exact combination, so a change here has to be deliberate.
@@ -806,6 +851,36 @@ fn make_test_video(
         .ok()?;
 
     if status.success() { Some(path) } else { None }
+}
+
+/// More than 100 frames decode in one pass (ffmpeg 9 rejected the flat
+/// select chain the extractor used to build for this, see
+/// `frame_select_expr_is_a_balanced_or_of_every_index`).
+#[test]
+#[ignore = "needs ffmpeg 5.0+ on PATH; run `make verify-test-video`"]
+fn load_video_extracts_more_than_one_hundred_frames() {
+    if !video_capability_available("load_video_extracts_more_than_one_hundred_frames") {
+        return;
+    }
+    let video_path = match make_test_video(64, 48, 30, 5.0) {
+        Some(p) => p,
+        None => {
+            skip_or_fail_video_fixture(
+                "load_video_extracts_more_than_one_hundred_frames",
+                "could not create the 64x48 30fps 5s test video",
+            );
+            return;
+        }
+    };
+    let frames = load_video(&video_path, Some(30.0), None);
+    let _ = std::fs::remove_file(&video_path);
+
+    let frames = frames.expect("a 150-frame extraction must succeed");
+    assert!(
+        frames.len() > 100,
+        "expected about 150 frames from 5 s at 30 fps, got {}",
+        frames.len()
+    );
 }
 
 #[test]
@@ -1334,8 +1409,11 @@ fn source_ffmpeg_input_for_test(source: &VideoSource) -> std::path::PathBuf {
 /// it is skipped in CI but can be run manually with:
 ///
 /// ```sh
-/// cargo test --lib -- multimodal::video::tests::bench_single_pass_768_frames --ignored --nocapture
+/// cargo test --profile test-fast --lib -- multimodal::video::tests::bench_single_pass_768_frames --ignored --nocapture
 /// ```
+///
+/// Use an optimized profile: PNG decoding in a debug build alone takes about
+/// 3 s for these 768 frames (M3 Ultra), against about 400 ms under `test-fast`.
 ///
 /// The test synthesises a video large enough to drive ~768 frame extraction
 /// and asserts the wall time is below 500 ms. The assertion is intentionally

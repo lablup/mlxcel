@@ -330,6 +330,9 @@ async fn video_fallback_count_equals_the_usage_of_the_same_body() {
         },
         ServerConfig {
             video_max_frames: 4,
+            // Eight frames expand to 8,000+ tokens, past the 4,096 default, and
+            // this test compares counting with usage, not context compaction.
+            context_size: 16_384,
             ..ServerConfig::default()
         },
         vec![dir.canonicalize().expect("canonical clip dir")],
