@@ -64,7 +64,7 @@ Mellum과 Nemotron-H의 MTP drafter head는 두 target이 이미 자체 prefill�
 
 - **테스트**: 테스트 5개를 추가했다. head마다 하나의 청크에 들어가는 prompt의 seed가 독립적인 단일 패스 기준(#3900 이전 동작을 테스트 안에 그대로 구현)과 비트 단위로 같은지, 청크 prefill의 seed가 단일 패스와 1e-4 이내인지를 확인한다. Mellum 파일에는 공용 decline helper가 `MAX_BLOCK_SIZE + 1`을 거부하는지 확인하는 테스트가 하나 더 있다. gpu-lock 아래 `--test-threads=1`로 실행: `mellum` 30 통과, `nemotron_h` 114 통과 및 3 ignored.
 - **기술 부채**: 감소. decline 문구의 정의가 하나가 되었다. 두 head의 prefill 본문은 구조가 같다(공통 helper 추출은 하지 않음, 3.3 참조).
-- **Lint**: clippy `-D warnings` 통과 (orchestrator gate): TBD, 유지보수자가 확인 예정이며 여기서는 주장하지 않는다.
+- **Lint**: main을 병합한 브랜치에서 `cargo clippy --profile test-fast --features cuda -p mlxcel --lib --tests -- -D warnings` 통과 (orchestrator gate).
 
 ---
 
@@ -213,7 +213,7 @@ range가 하나(`range.len() == p`)이면 slice를 건너뛰고 원래 hidden �
 ### A. 테스트 결과
 - gpu-lock 아래 `--test-threads=1`: `mellum` 30 통과, `nemotron_h` 114 통과 및 3 ignored.
 - 새 테스트: 단일 range seed가 독립 단일 패스 기준과 비트 동일, 청크 seed가 단일 패스와 1e-4 이내, decline helper가 `MAX_BLOCK_SIZE + 1` 거부.
-- Clippy `-D warnings`: TBD (orchestrator gate, 확인 예정).
+- Clippy `-D warnings`: 통과 (main을 병합한 브랜치에서 orchestrator gate). 같은 게이트에서 `mellum` 30, `nemotron_h` 114 (3 ignored), `drafter_loader` 5, `speculative_burst` 75 모두 통과.
 
 ### B. 성능 벤치마크
 2.2 참조. 경합 중 GPU의 단일 실행이며 속도 주장은 하지 않는다.

@@ -64,7 +64,7 @@ Real checkpoint `Mellum2.1-12B-A2.5B-Thinking-MTP`, prompt over 3,000 tokens, 64
 
 - **Test Coverage**: five tests added. Per head: a prompt that fits one chunk seeds bit-identically to an independent single-pass reference (the pre-#3900 behaviour written out in the test), and a chunked prefill seeds within 1e-4 of the single pass. One more, in the Mellum file, rejects `MAX_BLOCK_SIZE + 1` through the shared decline helper on the tiny target. Run under gpu-lock with `--test-threads=1`: `mellum` 30 passed; `nemotron_h` 114 passed, 3 ignored.
 - **Technical Debt**: decreased. The decline text has one definition, and the two per-head prefill bodies are identical in structure (a shared helper is possible but was not extracted, see 3.3).
-- **Lint**: clippy `-D warnings` clean (orchestrator gate): TBD, to be verified by the maintainer; not claimed here.
+- **Lint**: `cargo clippy --profile test-fast --features cuda -p mlxcel --lib --tests -- -D warnings` clean on the branch merged with main (orchestrator gate).
 
 ---
 
@@ -213,7 +213,7 @@ None.
 ### A. Test Results
 - Under gpu-lock, `--test-threads=1`: `mellum` 30 passed; `nemotron_h` 114 passed, 3 ignored.
 - New tests: single-range seed bit-identical to an independent single-pass reference; chunked seed within 1e-4 of single-pass; decline helper rejects `MAX_BLOCK_SIZE + 1`.
-- Clippy `-D warnings`: TBD (orchestrator gate, to be verified).
+- Clippy `-D warnings`: clean (orchestrator gate on the branch merged with main). The same gate re-ran `mellum` 30, `nemotron_h` 114 (3 ignored), `drafter_loader` 5 and `speculative_burst` 75, all passing.
 
 ### B. Performance Benchmarks
 See section 2.2. Single runs, contended GPU, no speed claim.
