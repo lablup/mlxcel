@@ -176,7 +176,7 @@ fn qwen4_moe_mtp_follows_the_apple_gpu_generation_gate() {
         (AppleSiliconGen::M5, true),
     ] {
         let wide = chip.wide_quantized_projections();
-        let static_default = mtp_b1_default(None, batching, wide);
+        let static_default = mtp_b1_default(None, batching, wide, false);
         assert_eq!(static_default, on_by_default, "{chip:?}");
         assert_eq!(
             resolve_verdict(Some(classify_speedup(1.14)), static_default),
@@ -188,7 +188,7 @@ fn qwen4_moe_mtp_follows_the_apple_gpu_generation_gate() {
             "unfavorable profile on {chip:?}"
         );
         assert!(
-            mtp_b1_default(Some("1"), batching, wide),
+            mtp_b1_default(Some("1"), batching, wide, false),
             "{chip:?} forced on"
         );
     }

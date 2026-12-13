@@ -88,6 +88,58 @@ fn reference_attention(
     matmul(&softmax_precise(&biased, 3), &vf)
 }
 
+/// Gemma 4 attends at unit scale; rounding wide QK products to bf16 before
+/// softmax changes the distribution even if softmax accumulates in f32.
+/// The second mask limits each query to the last 64 visible keys.
+#[test]
+fn wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale() {
+    if !cuda_is_available() {
+        return;
+    }
+    let length = 256;
+    for (heads, width) in [(4, 256), (2, 512)] {
+        let shape = [1, heads, length, width];
+        for dtype in [crate::dtype::BFLOAT16, crate::dtype::FLOAT16] {
+            let scaled = |scale| {
+                astype(
+                    &multiply(&test_tensor(&shape), &from_slice_f32(&[scale], &[1])),
+                    dtype,
+                )
+            };
+            let q = scaled(2.0);
+            let k = scaled(1.7);
+            let v = astype(&test_tensor(&shape), dtype);
+            for window in [0, 64] {
+                let mask = crate::utils::create_causal_mask_with_window_full(
+                    length,
+                    0,
+                    (window != 0).then_some(window),
+                );
+                let out = crate::causal_attention(&q, &k, &v, 1.0, 0.0, window);
+                let reference = reference_attention(&q, &k, &v, 1.0, &mask);
+                let check = |path: &str, value: &MlxArray, expected: &MlxArray| {
+                    assert_eq!(array_dtype(value), dtype);
+                    let diff = subtract(&astype(value, crate::dtype::FLOAT32), expected);
+                    let rms = scalar_f32(&sqrt(&mean_all(&multiply(&diff, &diff))));
+                    let case = format!("{path}: head dim {width}, dtype {dtype}, window {window}");
+                    eprintln!("{case}: RMS {rms:.3e}");
+                    assert!(rms < 2.5e-3, "{case}: RMS {rms}");
+                };
+                check("service", &out, &reference);
+                if window > 0 {
+                    let native =
+                        crate::window_sdpa::native_causal_window_attention(&q, &k, &v, 1.0, window);
+                    check("native window", &native, &reference);
+                } else {
+                    let split = layers::chunked_causal_attention(&q, &k, &v, 1.0, length - 1);
+                    let last = |a: &MlxArray| slice(a, &[0, 0, length - 1, 0], &shape);
+                    check("last chunk row", &last(&split), &last(&reference));
+                }
+            }
+        }
+    }
+}
+
 /// Prefill `prior` positions and then append a `block`-row verify block, the
 /// way a speculative round drives the cache, and return the live window.
 fn cache_window(
@@ -184,51 +236,6 @@ fn sdpa_plan_bucket_last_verify_row_is_unaffected_by_the_padded_tail() {
             "prior={prior} block={block}: the fully open last verify row \
              diverged from the same row computed alone by {diff}"
         );
-    }
-}
-
-/// Multi-query attention at Gemma 4's head dims and unit scale (q/k norms put
-/// the scores in the tens) must stay at cuDNN's accuracy on compute capability
-/// 10.x (Report Step 58). The ops fallback these calls took before rounds the
-/// scores to bf16 before the softmax: on these inputs it measured 3.8e-3 (head
-/// dim 256) and 7.1e-3 (512) RMS against the f32 reference, cuDNN 1.0e-3 and
-/// 9.9e-4. Other devices keep the fallback, so the bound applies to 10.x only.
-#[test]
-fn wide_head_dim_prefill_attention_matches_the_f32_reference_at_unit_scale() {
-    if !default_device_is_gpu() {
-        return;
-    }
-    if crate::cuda_arch::cuda_compute_capability().map(|(major, _)| major) != Some(10) {
-        return;
-    }
-    let l = 256;
-    for (heads, d) in [(4, 256), (2, 512)] {
-        let q = astype(
-            &multiply(
-                &test_tensor(&[1, heads, l, d]),
-                &from_slice_f32(&[2.0], &[1]),
-            ),
-            crate::dtype::BFLOAT16,
-        );
-        let k = astype(
-            &multiply(
-                &test_tensor(&[1, heads, l, d]),
-                &from_slice_f32(&[1.7], &[1]),
-            ),
-            crate::dtype::BFLOAT16,
-        );
-        let v = bf16_tensor(&[1, heads, l, d]);
-        let out = crate::causal_attention(&q, &k, &v, 1.0, 0.0, 0);
-        let mask = astype(
-            &crate::utils::create_causal_mask(l, 0),
-            crate::dtype::FLOAT32,
-        );
-        let reference = reference_attention(&q, &k, &v, 1.0, &mask);
-        let diff = subtract(&astype(&out, crate::dtype::FLOAT32), &reference);
-        let rms = scalar_f32(&sqrt(&mean_all(&multiply(&diff, &diff))));
-        eprintln!("head dim {d}: RMS against the f32 reference {rms:.3e}");
-        assert!(!has_nan(&out), "head dim {d}: NaN");
-        assert!(rms < 2.5e-3, "head dim {d}: RMS {rms}");
     }
 }
 

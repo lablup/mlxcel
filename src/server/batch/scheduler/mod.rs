@@ -1382,6 +1382,10 @@ mod scheduler_pipeline_failure_tests;
 mod scheduler_prompt_cache_plan_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_chained_turn_partition_tests.rs"]
+mod scheduler_chained_turn_partition_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_whole_prompt_hit_tests.rs"]
 mod scheduler_whole_prompt_hit_tests;
 

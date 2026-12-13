@@ -43,7 +43,7 @@ use std::time::Duration;
 /// The model-owned fixture scheduler of `scheduler_model_owned_cache_tests`
 /// with an explicit prefill chunk, so the plan's chunk pieces run across
 /// ticks.
-fn plan_scheduler(store: Arc<PromptCacheStore>, chunk: usize) -> BatchScheduler {
+pub(super) fn plan_scheduler(store: Arc<PromptCacheStore>, chunk: usize) -> BatchScheduler {
     plan_scheduler_with_model(tiny_gemma3(), store, chunk)
 }
 
@@ -479,7 +479,7 @@ fn turn_ctx(history: Option<&[i32]>) -> PromptCacheRequestContext {
 /// scheduler to completion, chunked prefill ticks included, and return the
 /// result plus the plan the scheduler built for the request and the prefill
 /// tokens it forwarded.
-fn run_turn(
+pub(super) fn run_turn(
     sched: &mut BatchScheduler,
     tokens: &[i32],
     history: Option<&[i32]>,

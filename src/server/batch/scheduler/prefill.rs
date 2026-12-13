@@ -315,14 +315,27 @@ impl BatchScheduler {
     /// forces MTP on while profiling, then returns its settled verdict. Without
     /// a policy (adaptive disabled) this is the pre-#333 static per-hardware
     /// gate ([`crate::server::batch::speculative_burst::mtp_b1_burst_enabled`]), which reads
-    /// `MLXCEL_ENABLE_MTP_B1` and the hardware default. A pure read with no
-    /// per-token cost.
+    /// `MLXCEL_ENABLE_MTP_B1`, the hardware default, and whether the target's
+    /// verify block batches its weight reads (issue #3929). A cheap read with
+    /// no per-token cost.
     pub(super) fn mtp_b1_should_run(&self) -> bool {
         match &self.mtp_policy {
             Some(policy) => policy.should_attempt_b1(),
-            None => crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
-                self.engine.model().supports_batching(),
-            ),
+            None => {
+                let verify_batches_weight_reads = match &self.speculative_dispatch {
+                    crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
+                        crate::server::batch::speculative_burst::mtp_verify_batches_weight_reads(
+                            self.engine.model(),
+                            *block_size as usize,
+                        )
+                    }
+                    _ => false,
+                };
+                crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
+                    self.engine.model().supports_batching(),
+                    verify_batches_weight_reads,
+                )
+            }
         }
     }
 
