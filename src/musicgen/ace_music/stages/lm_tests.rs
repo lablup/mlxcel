@@ -83,6 +83,7 @@ fn a_stage_scores_its_tokens_like_the_full_head() {
                 .map(|at| lm.token(stage, at).expect("token"))
                 .collect();
             assert_eq!(named, ids, "{stage:?}");
+            assert_eq!(lm.token(stage, ids.len()), None, "{stage:?} scores more");
             let worst = values(&lm.scores(stage).expect("scores"))
                 .iter()
                 .zip(&ids)
