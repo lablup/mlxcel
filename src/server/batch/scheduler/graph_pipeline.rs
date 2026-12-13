@@ -52,7 +52,8 @@ use mlxcel_core::engine::StepTokens;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{
-    BatchScheduler, DecodeLookahead, SequenceId, decode_tick, lookahead_teardown_positions,
+    BatchScheduler, DecodeLookahead, FusedSampleParams, SequenceId, decode_graphs::DecodeGraphTick,
+    decode_tick, lookahead_teardown_positions,
 };
 
 /// How a [`DecodeLookahead`]'s tokens reach the host.
@@ -79,8 +80,8 @@ impl BatchScheduler {
     /// replay.
     ///
     /// Used by: `run_decode_tick`
-    pub(super) fn graph_pipeline_tick(&self, seq_ids: &[SequenceId]) -> bool {
-        self.pipelined_graphs() && self.lookahead_params_with(seq_ids, true).is_some()
+    pub(super) fn graph_pipeline_tick(&self, tick: DecodeGraphTick) -> Option<FusedSampleParams> {
+        tick.pipeline_params
     }
 
     /// Whether the engine is armed for a decode-graph step this tick.
@@ -93,18 +94,23 @@ impl BatchScheduler {
     /// Step n's tokens on the host, one per `la.ids` entry. Blocks on the
     /// step's own completion only: on the lazy array's evaluation, or on the
     /// event behind a pipelined replay's copy, while step n+1 keeps running.
-    pub(super) fn read_lookahead(&mut self, la: &DecodeLookahead) -> Result<Vec<i32>, String> {
+    pub(super) fn read_lookahead(&mut self, la: &mut DecodeLookahead) -> Result<Vec<i32>, String> {
         let rows = la.ids.len();
-        match &la.read {
+        match &mut la.read {
             LookaheadRead::Lazy => decode_tick::read_lookahead_tokens(&la.tokens),
             LookaheadRead::Graph(read) => {
                 decode_tick::injected_lookahead_read_failure()?;
                 let host = match read {
-                    StepTokens::Host(host) => host.clone(),
-                    StepTokens::Pending(pending) => match self.engine.decode_graphs_mut() {
-                        Some(graphs) => graphs.wait(pending, rows)?,
-                        None => pending.wait(rows)?,
-                    },
+                    StepTokens::Host(host) => host,
+                    StepTokens::Pending(pending) => {
+                        return match self.engine.decode_graphs_mut() {
+                            Some(graphs) => {
+                                graphs.wait(pending, rows)?;
+                                Ok(graphs.take_read_tokens())
+                            }
+                            None => pending.wait(rows),
+                        };
+                    }
                 };
                 if host.len() < rows {
                     return Err(format!(
@@ -112,8 +118,16 @@ impl BatchScheduler {
                         host.len()
                     ));
                 }
-                Ok(host[..rows].to_vec())
+                host.truncate(rows);
+                Ok(std::mem::take(host))
             }
+        }
+    }
+
+    /// Return a consumed graph read's allocation to the engine.
+    pub(super) fn recycle_lookahead_tokens(&mut self, graph_read: bool, tokens: Vec<i32>) {
+        if graph_read && let Some(graphs) = self.engine.decode_graphs_mut() {
+            graphs.recycle_read_tokens(tokens);
         }
     }
 
@@ -126,7 +140,7 @@ impl BatchScheduler {
             LookaheadRead::Graph(StepTokens::Pending(pending)) => {
                 decode_tick::injected_lookahead_read_failure()?;
                 match self.engine.decode_graphs_mut() {
-                    Some(graphs) => graphs.wait(pending, 0).map(drop),
+                    Some(graphs) => graphs.wait(pending, 0).map(|_| ()),
                     None => pending.wait(0).map(drop),
                 }
             }
@@ -153,7 +167,9 @@ impl BatchScheduler {
             let _ = self.record_eval_failure(&err);
         }
         let failed = self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
-        drop(la);
+        if let LookaheadRead::Graph(StepTokens::Host(tokens)) = la.read {
+            self.recycle_lookahead_tokens(true, tokens);
+        }
         failed
     }
 

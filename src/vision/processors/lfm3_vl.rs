@@ -345,6 +345,27 @@ impl Lfm3VlProcessor {
         self.video
     }
 
+    /// The `(height, width)` every frame of a `frames`-frame clip of
+    /// `height x width` is resized to ([`video_target_size`] with this
+    /// processor's settings).
+    pub fn video_target_size(
+        &self,
+        frames: usize,
+        height: u32,
+        width: u32,
+    ) -> Result<(u32, u32), String> {
+        video_target_size(
+            frames,
+            height,
+            width,
+            self.patch_size,
+            self.temporal_patch_size,
+            self.merge_size,
+            self.video.min_pixels,
+            self.video.max_pixels,
+        )
+    }
+
     #[must_use]
     pub fn temporal_patch_size(&self) -> usize {
         self.temporal_patch_size
@@ -444,16 +465,8 @@ impl Lfm3VlProcessor {
                     self.temporal_patch_size
                 ));
             }
-            let (target_h, target_w) = video_target_size(
-                t,
-                first.height().max(1),
-                first.width().max(1),
-                self.patch_size,
-                self.temporal_patch_size,
-                self.merge_size,
-                self.video.min_pixels,
-                self.video.max_pixels,
-            )?;
+            let (target_h, target_w) =
+                self.video_target_size(t, first.height().max(1), first.width().max(1))?;
             let mut normalized = frames
                 .iter()
                 .map(|frame| {

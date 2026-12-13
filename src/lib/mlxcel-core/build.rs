@@ -195,6 +195,9 @@ fn main() {
         .file("../mlxcelverse/kernels/inkling2_kernels.cpp")
         .file("../mlxcelverse/kernels/inkling2_grouped_experts.cpp")
         .file("../mlxcelverse/kernels/row_invariant_matvec.cpp")
+        // Multi-row dense product with the bytes of MLX's one-row CUDA gemv
+        // (#3912), CUDA only.
+        .file("../mlxcelverse/kernels/gemv_rows.cpp")
         // Fused Turbo4Delegated cold-V weighted-sum kernel
         // launcher. Reads the packed cold V directly so the dequantised
         // FP16 cold body never materialises in global memory; the host
@@ -591,6 +594,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/inkling2_grouped_experts.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/row_invariant_matvec.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/row_invariant_matvec.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemv_rows.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemv_rows.cpp");
     println!("cargo:rerun-if-env-changed=MLX_CUDA_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=MLX_ROCM_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");

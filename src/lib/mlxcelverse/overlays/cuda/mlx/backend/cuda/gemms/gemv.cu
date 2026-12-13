@@ -770,6 +770,24 @@ inline bool mma_rows_enabled() {
 
 } // namespace mlxcel_gemv
 
+// [mlxcel] Whether a one-row bf16/f16 product with K inputs takes one of the
+// direct layouts above on the default device (given 16-byte aligned
+// operands, as the allocator hands out) rather than `gemv_single`. The
+// multi-row `gemv_rows` kernel (`mlxcelverse/kernels/gemv_rows.cpp`)
+// reproduces `gemv_single` only, so it sends such products through this
+// one-row path row by row instead.
+bool mlxcel_gemv_direct_layout(int K, Dtype dtype) {
+  if ((dtype != bfloat16 && dtype != float16) || !mlxcel_gemv::enabled()) {
+    return false;
+  }
+  if (mlxcel_gemv::pick_row_layout(K).bs != 0 &&
+      mlxcel_gemv::row_layout_enabled() &&
+      device(mlx::core::Device::gpu).compute_capability_major() >= 10) {
+    return true;
+  }
+  return mlxcel_gemv::pick_threads(K) != 0;
+}
+
 bool can_use_gemv(int M, int N, int K, bool a_transposed, bool b_transposed) {
   return (M == 1 && b_transposed) || (N == 1 && !a_transposed);
 }

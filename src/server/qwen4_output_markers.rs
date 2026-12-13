@@ -38,10 +38,17 @@
 //! `<|im_end|>` is the EOS that stops generation. Tool-call markers keep their
 //! text matching.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ops::Range;
 
-use crate::server::tool_calls::stream_filter::{FilterOutput, StreamFilter};
+use crate::server::tool_calls::parser::THINKING_MARKER_PAIRS;
+use crate::server::tool_calls::stream_filter::{
+    FilterOutput, StreamFilter, chat_thinking_delimiters,
+};
 use crate::server::tool_calls::types::ToolCallParseResult;
+use crate::server::tool_calls::{INKLING_END_MESSAGE, inkling_invoke_end_offsets};
 use crate::tokenizer::{MlxcelTokenizer, ThinkingMarkers};
 
 /// The two Qwen-style thinking markers.
@@ -112,7 +119,10 @@ impl ThinkControls {
         piece: &str,
         token_id: Option<i32>,
     ) -> FilterOutput {
-        match token_id.and_then(|id| self.marker(id)) {
+        let Some(id) = token_id else {
+            return filter.feed(piece);
+        };
+        match self.marker(id) {
             Some(marker) => {
                 let literal = piece.strip_suffix(marker).map_or(0, str::len);
                 filter.feed_with_literal_prefix(piece, literal)
@@ -123,20 +133,54 @@ impl ThinkControls {
 }
 
 impl ThinkControls {
-    /// The byte range of the marker in `piece` that a control token produced,
-    /// with `piece` appended to text of length `offset`. Streaming routes
-    /// that also accumulate the reply record these ranges for the final
-    /// tool-call parse ([`ShapingText::from_control_ranges`]).
+    /// Feed a token's tool-call text using the same control suffix rule as the stream filter.
+    pub(crate) fn feed_streamer(
+        &self,
+        parser: &mut crate::server::tool_calls::incremental::IncrementalToolCallStreamer,
+        piece: &str,
+        token_id: Option<i32>,
+    ) -> Vec<crate::server::tool_calls::incremental::ToolCallStreamEvent> {
+        let Some(id) = token_id else {
+            return parser.feed(piece);
+        };
+        match self.marker(id) {
+            Some(marker) => {
+                let literal = piece.strip_suffix(marker).map_or(0, str::len);
+                parser.feed_with_literal_prefix(piece, literal)
+            }
+            None => parser.feed_literal(piece),
+        }
+    }
+}
+
+impl ThinkControls {
+    /// Bytes where marker matching remains enabled in the accumulated reply.
+    /// A known control contributes only its marker suffix; a legacy token
+    /// event with no ID keeps text matching for delimiters starting in it.
+    /// Empty hold-back events never own a delimiter.
     pub(crate) fn marker_range(
         &self,
         piece: &str,
         token_id: Option<i32>,
         offset: usize,
     ) -> Option<Range<usize>> {
-        let marker = self.marker(token_id?)?;
+        let Some(id) = token_id else {
+            return (!piece.is_empty()).then_some(offset..offset + piece.len());
+        };
+        let marker = self.marker(id)?;
         piece
             .ends_with(marker)
             .then(|| offset + piece.len() - marker.len()..offset + piece.len())
+    }
+}
+
+/// Keep sorted, coalesced spans where thinking delimiters may act. In
+/// particular, a legacy worker sending only text needs a single span.
+pub(crate) fn append_structural_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if let Some(last) = ranges.last_mut().filter(|last| last.end == range.start) {
+        last.end = range.end;
+    } else {
+        ranges.push(range);
     }
 }
 
@@ -148,12 +192,22 @@ impl ThinkControls {
 /// it with a later, ordinary token's id, which would turn a real `</think>`
 /// into text. Every held part of a marker either starts at its `<` or ends at
 /// its `>`, so such a request keeps today's marker matching.
+///
+/// A stop string that spells a whole thinking marker (`[THINK]` or
+/// `◁think▷` in a longer stop) can make the matcher hold that spelling to
+/// the end of the stream. The end-of-stream flush carries no token id, and a
+/// piece without an id keeps marker matching, so the stream would open or
+/// close a block on text the non-streamed parse keeps literal. Such a request
+/// keeps marker matching too.
 pub(crate) fn stream_controls(
     controls: Option<&ThinkControls>,
     stop_sequences: Option<&[String]>,
 ) -> Option<ThinkControls> {
-    let stop_may_hold_a_marker =
-        stop_sequences.is_some_and(|stops| stops.iter().any(|stop| stop.contains(['<', '>'])));
+    let stop_may_hold_a_marker = stop_sequences.is_some_and(|stops| {
+        stops.iter().any(|stop| {
+            stop.contains(['<', '>']) || thinking_spellings().any(|marker| stop.contains(marker))
+        })
+    });
     if stop_may_hold_a_marker {
         return None;
     }
@@ -171,6 +225,31 @@ pub(crate) fn feed_with_provenance(
         Some(controls) => controls.feed(filter, piece, token_id),
         None => filter.feed(piece),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONTROL_RUN_DECODES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn decoded_run_len(tokenizer: &MlxcelTokenizer, ids: &[i32]) -> Option<usize> {
+    if ids.is_empty() {
+        return Some(0);
+    }
+    let ids: Vec<u32> = ids
+        .iter()
+        .map(|&id| u32::try_from(id).unwrap_or_default())
+        .collect();
+    #[cfg(test)]
+    CONTROL_RUN_DECODES.set(CONTROL_RUN_DECODES.get() + 1);
+    Some(tokenizer.decode(&ids, false).ok()?.len())
+}
+
+fn thinking_spellings() -> impl Iterator<Item = &'static str> {
+    THINKING_MARKER_PAIRS
+        .into_iter()
+        .flat_map(|(open, close)| [open, close])
+        .chain(chat_thinking_delimiters())
 }
 
 /// Byte ranges of `text` produced by a thinking control id in `ids`, the
@@ -195,22 +274,49 @@ pub(crate) fn control_marker_ranges(
         let Some(marker) = controls.marker(id) else {
             continue;
         };
-        let run: Vec<u32> = ids[run_start..index]
-            .iter()
-            .map(|&id| u32::try_from(id).unwrap_or_default())
-            .collect();
-        offset += tokenizer.decode(&run, false).ok()?.len();
+        offset += decoded_run_len(tokenizer, &ids[run_start..index])?;
         run_start = index + 1;
         if offset >= text.len() {
             return Some(ranges);
         }
-        if !text.get(offset..)?.starts_with(marker) {
-            return None;
+        let remaining = text.get(offset..)?;
+        if !remaining.starts_with(marker) {
+            return marker.starts_with(remaining).then_some(ranges);
         }
         ranges.push(offset..offset + marker.len());
         offset += marker.len();
     }
-    Some(ranges)
+    (offset + decoded_run_len(tokenizer, &ids[run_start..])? >= text.len()).then_some(ranges)
+}
+
+/// Locate controls without decoding when no generated marker needs masking.
+/// If a marker needs masking, decoding must first check that the ids cover it.
+fn exact_control_ranges(
+    controls: &ThinkControls,
+    ids: &[i32],
+    text: &str,
+) -> Option<Vec<Range<usize>>> {
+    let mut control_markers = ids.iter().filter_map(|&id| controls.marker(id));
+    let mut ranges = Vec::new();
+    let markers = text.match_indices('<').filter_map(|(start, _)| {
+        let tail = &text[start..];
+        [THINK_OPEN, THINK_CLOSE]
+            .into_iter()
+            .find(|marker| tail.starts_with(marker))
+            .map(|marker| (start, marker))
+    });
+    for (start, marker) in markers {
+        if control_markers.next() != Some(marker) {
+            return None;
+        }
+        ranges.push(start..start + marker.len());
+    }
+    (!ranges.is_empty()
+        && control_markers.next().is_none()
+        && !thinking_spellings()
+            .filter(|&marker| marker != THINK_OPEN && marker != THINK_CLOSE)
+            .any(|marker| text.contains(marker)))
+    .then_some(ranges)
 }
 
 /// The first Basic Multilingual Plane private-use character that neither
@@ -248,7 +354,7 @@ pub(crate) fn free_private_use_char(text: &str) -> Option<char> {
 
 /// A reversible rewrite of the thinking markers a reply spells in text.
 ///
-/// Each spelled `<think>` / `</think>` gets `mark` inserted after its `<`, so
+/// Each spelled marker gets `mark` inserted after its first character, so
 /// no text parser matches it, while the markers control tokens produced are
 /// left alone. `mark` is a private-use character absent from the reply, so
 /// removing every `mark` from an output restores exactly the reply's text.
@@ -262,23 +368,37 @@ impl LiteralThinkMask {
     /// ids produced). `None` when `text` spells no marker, so the caller
     /// shapes `text` unchanged, or when no private-use character is free.
     pub(crate) fn mask(text: &str, controls: &[Range<usize>]) -> Option<(Self, String)> {
-        let mut literal: Vec<usize> = [THINK_OPEN, THINK_CLOSE]
-            .iter()
-            .flat_map(|marker| text.match_indices(marker).map(|(pos, _)| pos))
-            .filter(|pos| !controls.iter().any(|range| range.start == *pos))
+        if matches!(controls, [all] if all.start == 0 && all.end == text.len()) {
+            return None;
+        }
+        // This spelling also terminates Inkling invokes. Keep only the ends
+        // recognized as part of framed invokes by the tool-call parser.
+        let inkling_ends = if text.contains(INKLING_END_MESSAGE) {
+            inkling_invoke_end_offsets(text)
+        } else {
+            Vec::new()
+        };
+        let mut literal: Vec<usize> = thinking_spellings()
+            .flat_map(|marker| text.match_indices(marker))
+            .filter(|(pos, marker)| {
+                let index = controls.partition_point(|range| range.end <= *pos);
+                !controls.get(index).is_some_and(|range| range.contains(pos))
+                    && (*marker != INKLING_END_MESSAGE || inkling_ends.binary_search(pos).is_err())
+            })
+            .map(|(pos, marker)| pos + marker.chars().next().expect("nonempty marker").len_utf8())
             .collect();
         if literal.is_empty() {
             return None;
         }
         literal.sort_unstable();
+        literal.dedup();
         let mark = free_private_use_char(text)?;
         let mut masked = String::with_capacity(text.len() + literal.len() * mark.len_utf8());
         let mut from = 0;
         for pos in literal {
-            // Every marker starts with `<`, one byte.
-            masked.push_str(&text[from..=pos]);
+            masked.push_str(&text[from..pos]);
             masked.push(mark);
-            from = pos + 1;
+            from = pos;
         }
         masked.push_str(&text[from..]);
         Some((Self { mark }, masked))
@@ -313,6 +433,9 @@ impl LiteralThinkMask {
         for call in &mut parsed.tool_calls {
             self.unmask_in_place(&mut call.name);
             self.unmask_in_place(&mut call.arguments);
+            if let Some(id) = call.id.as_mut() {
+                self.unmask_in_place(id);
+            }
         }
         for error in &mut parsed.errors {
             self.unmask_in_place(error);
@@ -320,53 +443,80 @@ impl LiteralThinkMask {
     }
 }
 
+thread_local! {
+    static ACTIVE_PARSE: Cell<(Option<char>, bool)> = const { Cell::new((None, false)) };
+}
+
+struct ParseScope {
+    previous: (Option<char>, bool),
+    // The guard must restore the mark on the thread where it was installed.
+    _thread: PhantomData<*mut ()>,
+}
+
+impl Drop for ParseScope {
+    fn drop(&mut self) {
+        ACTIVE_PARSE.set(self.previous);
+    }
+}
+
+pub(crate) fn unmask_xml_param(raw: &str) -> Cow<'_, str> {
+    match ACTIVE_PARSE.get().0 {
+        Some(mark) if raw.contains(mark) => Cow::Owned(raw.replace(mark, "")),
+        _ => Cow::Borrowed(raw),
+    }
+}
+
+pub(crate) fn has_qwen4_parse_provenance() -> bool {
+    ACTIVE_PARSE.get().1
+}
+
 /// The masked reply of a Qwen4 request, ready to shape.
 ///
 /// `text` is the reply to hand to the shaping code: the masked form when the
 /// reply spells a thinking marker in text, else the reply itself.
 pub(crate) struct ShapingText<'a> {
-    pub(crate) text: std::borrow::Cow<'a, str>,
+    pub(crate) text: Cow<'a, str>,
     pub(crate) mask: Option<LiteralThinkMask>,
+    has_provenance: bool,
 }
 
 impl<'a> ShapingText<'a> {
     /// Prepare `raw` for the text parsers. `raw[generated_from..]` is the
     /// text decoded from `ids`; anything before it (an echoed prefill) is
     /// text. Without controls (not Qwen4), or when `ids` cannot locate the
-    /// controls in the generated text, `raw` is returned unchanged.
+    /// controls in the generated text, `raw` is returned unchanged. A stop
+    /// match may have cut off some of the decoded text, so use the decoded
+    /// runs to locate the controls in that case.
     pub(crate) fn new(
         controls: Option<&ThinkControls>,
         tokenizer: &MlxcelTokenizer,
         ids: &[i32],
         raw: &'a str,
         generated_from: usize,
+        stop_truncated: bool,
     ) -> Self {
-        // Nothing to mask unless the reply spells a marker; skip decoding the
-        // control runs for the common reply that spells none.
-        let spells_a_marker = raw.contains(THINK_OPEN) || raw.contains(THINK_CLOSE);
-        let masked = controls
-            .filter(|_| spells_a_marker)
+        let ranges = controls
+            .filter(|_| thinking_spellings().any(|marker| raw.contains(marker)))
             .and_then(|controls| {
                 let generated = raw.get(generated_from..)?;
-                let ranges = control_marker_ranges(controls, tokenizer, ids, generated)?;
+                if ids.is_empty() && !generated.is_empty() {
+                    return None;
+                }
+                let exact = (!stop_truncated)
+                    .then(|| exact_control_ranges(controls, ids, generated))
+                    .flatten();
+                let ranges = match exact {
+                    Some(ranges) => ranges,
+                    None => control_marker_ranges(controls, tokenizer, ids, generated)?,
+                };
                 Some(
                     ranges
                         .into_iter()
                         .map(|range| range.start + generated_from..range.end + generated_from)
                         .collect::<Vec<_>>(),
                 )
-            })
-            .and_then(|ranges| LiteralThinkMask::mask(raw, &ranges));
-        match masked {
-            Some((mask, text)) => Self {
-                text: std::borrow::Cow::Owned(text),
-                mask: Some(mask),
-            },
-            None => Self {
-                text: std::borrow::Cow::Borrowed(raw),
-                mask: None,
-            },
-        }
+            });
+        Self::with_ranges(raw, ranges.as_deref())
     }
 
     /// Prepare `raw` whose control-produced marker ranges are already known
@@ -377,15 +527,30 @@ impl<'a> ShapingText<'a> {
         raw: &'a str,
         ranges: &[Range<usize>],
     ) -> Self {
-        match controls.and_then(|_| LiteralThinkMask::mask(raw, ranges)) {
+        Self::with_ranges(raw, controls.map(|_| ranges))
+    }
+
+    fn with_ranges(raw: &'a str, ranges: Option<&[Range<usize>]>) -> Self {
+        let has_provenance = ranges.is_some();
+        match ranges.and_then(|ranges| LiteralThinkMask::mask(raw, ranges)) {
             Some((mask, text)) => Self {
-                text: std::borrow::Cow::Owned(text),
+                text: Cow::Owned(text),
                 mask: Some(mask),
+                has_provenance,
             },
             None => Self {
-                text: std::borrow::Cow::Borrowed(raw),
+                text: Cow::Borrowed(raw),
                 mask: None,
+                has_provenance,
             },
+        }
+    }
+
+    /// Expose Qwen4 provenance and the argument mask during a synchronous parse.
+    pub(crate) fn parse_scope(&self) -> impl Drop {
+        ParseScope {
+            previous: ACTIVE_PARSE.replace((self.mask.map(|mask| mask.mark), self.has_provenance)),
+            _thread: PhantomData,
         }
     }
 

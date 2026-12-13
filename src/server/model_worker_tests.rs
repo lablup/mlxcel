@@ -1704,3 +1704,54 @@ fn vision_cache_keys_partition_on_detail() {
     let other = vision_cache_keys(&[b"other".to_vec()], None);
     assert_ne!(other[0].clone().unwrap(), none);
 }
+
+#[test]
+fn budget_above_the_default_model_context_warns_once_per_worker() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::warn_budget_above_model_context_once;
+
+    let warned = AtomicBool::new(false);
+    assert!(!warn_budget_above_model_context_once(
+        &warned,
+        Some(4097),
+        1024,
+        Some(1024),
+        4
+    ));
+    assert!(!warn_budget_above_model_context_once(
+        &warned,
+        Some(4096),
+        0,
+        Some(1024),
+        4
+    ));
+    assert!(!warn_budget_above_model_context_once(
+        &warned,
+        Some(4097),
+        0,
+        None,
+        4
+    ));
+    assert!(warn_budget_above_model_context_once(
+        &warned,
+        Some(4097),
+        0,
+        Some(1024),
+        4
+    ));
+    assert!(!warn_budget_above_model_context_once(
+        &warned,
+        Some(4097),
+        0,
+        Some(1024),
+        4
+    ));
+    assert!(warn_budget_above_model_context_once(
+        &AtomicBool::new(false),
+        Some(4097),
+        0,
+        Some(1024),
+        4
+    ));
+}

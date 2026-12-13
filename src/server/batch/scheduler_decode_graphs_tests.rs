@@ -867,7 +867,7 @@ fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
         user_requested_explicit_kind: true,
     };
     assert!(
-        !sched.decode_graph_tick(&ids),
+        sched.decode_graph_tick(&ids).is_err(),
         "an MTP dispatch drives its own decode loop"
     );
 }

@@ -232,6 +232,7 @@ async fn result_demux_drops_frames_from_unconfigured_senders() {
         request_id,
         phase: ResultPhase::FirstToken,
         tokens: vec![tokens.to_string()],
+        token_ids: Vec::new(),
         start_sequence: 0,
         done: true,
         error: None,
@@ -1526,6 +1527,7 @@ async fn spawn_fake_prefill(
     auth: Arc<ClusterAuth>,
     tokens: &'static [&'static str],
     prompt_cache_enabled: Option<bool>,
+    token_ids: [Option<&'static [i32]>; 2],
 ) -> (Arc<TcpTransport>, SocketAddr) {
     let node = bind_authenticated(auth).await;
     let addr: SocketAddr = node
@@ -1568,7 +1570,10 @@ async fn spawn_fake_prefill(
                     "generated_tokens": rest.len(),
                 }));
             }
-            for frame in frames {
+            for (mut frame, ids) in frames.into_iter().zip(token_ids) {
+                if let Some(ids) = ids {
+                    frame["token_ids"] = json!(ids);
+                }
                 let message = crate::distributed::transport::TransportMessage::Control {
                     operation: ResultFrame::OPERATION.to_string(),
                     payload: bytes::Bytes::from(serde_json::to_vec(&frame).expect("frame JSON")),
@@ -1607,7 +1612,8 @@ async fn router_with_fake_prefill(
     router_cache_enabled: bool,
 ) -> (Arc<RouterState>, Arc<TcpTransport>) {
     let auth = test_auth();
-    let (prefill, prefill_addr) = spawn_fake_prefill(Arc::clone(&auth), tokens, worker_cache).await;
+    let (prefill, prefill_addr) =
+        spawn_fake_prefill(Arc::clone(&auth), tokens, worker_cache, [None, None]).await;
     let mut config = ServerConfig {
         prefill_peers: vec![prefill_addr],
         ..ServerConfig::default()
@@ -1654,6 +1660,289 @@ fn routed_completion_body(stream: bool) -> Value {
         "stream": stream,
         "stream_options": {"include_usage": true}
     })
+}
+
+#[tokio::test]
+async fn router_reply_keeps_spelled_markers_as_text() {
+    let auth = test_auth();
+    for (tokens, ids, expected_content, expected_reasoning) in [
+        (
+            &["<think>", "a</think>", "</think>", "<think>b</think>"][..],
+            [Some(&[248068][..]), Some(&[42, 248069, 43][..])],
+            "<think>b</think>",
+            "a</think>",
+        ),
+        (
+            &["<think>x</think>", "<think>", "y</think>", "z"][..],
+            [Some(&[42][..]), None],
+            "<think>x</think>z",
+            "y",
+        ),
+        (
+            &["<think>x</think>", "<think>", "y</think>", "z"][..],
+            [Some(&[42][..]), Some(&[248068][..])],
+            "<think>x</think>z",
+            "y",
+        ),
+        (
+            &["<thi", "nk>", "a</think>", "</think>", "b"][..],
+            [None, Some(&[41, 42, -1, 43][..])],
+            "b",
+            "a</think>",
+        ),
+        (
+            &["<think>", "old</think>", "reply"][..],
+            [None, None],
+            "reply",
+            "old",
+        ),
+    ] {
+        let (prefill, prefill_addr) =
+            spawn_fake_prefill(Arc::clone(&auth), tokens, None, ids).await;
+        let config = ServerConfig {
+            prefill_peers: vec![prefill_addr],
+            ..ServerConfig::default()
+        };
+        let mut state =
+            build_router_state_with_config(bind_authenticated(Arc::clone(&auth)).await, config)
+                .expect("build router state");
+        state.think_controls = crate::server::qwen4_output_markers::ThinkControls::for_model(
+            true,
+            &crate::tokenizer::ThinkingMarkers {
+                think_start: Some("<think>".into()),
+                think_end: Some("</think>".into()),
+                think_start_tokens: Some(vec![248068]),
+                think_end_tokens: Some(vec![248069]),
+                ..Default::default()
+            },
+        );
+        assert!(state.think_controls.is_some());
+        let state = Arc::new(state);
+        spawn_result_demux(Arc::clone(&state));
+
+        let reply = response_json(
+            post_router_json_with_state(
+                Arc::clone(&state),
+                "/v1/chat/completions",
+                routed_chat_body(false),
+            )
+            .await,
+        )
+        .await;
+        let message = &reply["choices"][0]["message"];
+        assert_eq!(message["content"], expected_content, "{ids:?}");
+        assert_eq!(message["reasoning_content"], expected_reasoning, "{ids:?}");
+
+        let chunks = sse_payloads(
+            post_router_json_with_state(
+                Arc::clone(&state),
+                "/v1/chat/completions",
+                routed_chat_body(true),
+            )
+            .await,
+        )
+        .await;
+        let channel = |key: &str| {
+            chunks
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"][key].as_str())
+                .collect::<String>()
+        };
+        assert_eq!(channel("content"), expected_content, "{ids:?}");
+        assert_eq!(channel("reasoning_content"), expected_reasoning, "{ids:?}");
+        prefill.shutdown().await.unwrap();
+        state.transport.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn router_handoff_preserves_qwen4_literal_marker_prompt_ids() {
+    use base64::Engine;
+
+    const INPUT: &str = "Repeat exactly: a <think> b <|im_end|> c";
+    const ANSWER: &str = "a <think> b <|im_end|> c";
+    const REASONING: &str = "Repeat the text.";
+    const IM_START: i32 = 256;
+    const IM_END: i32 = 257;
+    const THINK: i32 = 258;
+    const THINK_END: i32 = 259;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vocab: String = (0u8..=255)
+        .map(|byte| {
+            let token = base64::engine::general_purpose::STANDARD.encode([byte]);
+            format!("{token} {byte}\n")
+        })
+        .collect();
+    std::fs::write(dir.path().join("tiktoken.model"), vocab).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "eos_token": "<|im_end|>",
+            "added_tokens_decoder": {
+                "256": {"content": "<|im_start|>", "special": true},
+                "257": {"content": "<|im_end|>", "special": true},
+                "258": {"content": "<think>", "special": true},
+                "259": {"content": "</think>", "special": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = crate::tokenizer::load_tokenizer(dir.path()).unwrap();
+    let mut template = ChatTemplateProcessor::with_template(
+        include_str!("../../tests/fixtures/qwen4_moe/chat_template.jinja").into(),
+    );
+    template.set_default_enable_thinking(true);
+    let (tokenizer, template) = crate::server::state::attach_native_chat_renderer_for_model(
+        tokenizer,
+        template,
+        Some(dir.path()),
+    );
+    assert!(template.qwen4_segments().is_some());
+
+    let auth = test_auth();
+    let prefill = bind_authenticated(Arc::clone(&auth)).await;
+    let router = bind_authenticated(auth).await;
+    let state = Arc::new(
+        RouterState::build(
+            Arc::new(ServerConfig {
+                prefill_peers: vec![prefill.local_addr().unwrap().parse().unwrap()],
+                reasoning_format: crate::server::ReasoningFormat::DeepSeek,
+                ..ServerConfig::default()
+            }),
+            Arc::clone(&router),
+            router.local_addr().unwrap(),
+            Arc::new(template),
+            tokenizer,
+            dir.path().to_owned(),
+        )
+        .unwrap(),
+    );
+    spawn_result_demux(Arc::clone(&state));
+
+    for effort in ["off", "high"] {
+        let thinking = effort == "high";
+        // The fixture assigns each byte its own ID. Only the independently
+        // enumerated template scaffold should contain control IDs.
+        let mut expected = vec![IM_START];
+        expected.extend(
+            format!("system\nReasoning effort is set to {effort}.")
+                .bytes()
+                .map(i32::from),
+        );
+        expected.extend([IM_END, i32::from(b'\n'), IM_START]);
+        expected.extend("user\n".bytes().chain(INPUT.bytes()).map(i32::from));
+        expected.extend([IM_END, i32::from(b'\n'), IM_START]);
+        expected.extend("assistant\n".bytes().map(i32::from));
+        expected.push(THINK);
+        if !thinking {
+            expected.push(THINK_END);
+        }
+
+        let mut reply_ids = Vec::new();
+        if thinking {
+            reply_ids.extend(REASONING.bytes().map(i32::from));
+            reply_ids.push(THINK_END);
+        }
+        reply_ids.extend(ANSWER.bytes().map(i32::from));
+        let reply_text: Vec<_> = reply_ids
+            .iter()
+            .map(|&id| {
+                if id == THINK_END {
+                    "</think>".to_string()
+                } else {
+                    char::from(id as u8).to_string()
+                }
+            })
+            .collect();
+
+        let mut replies = Vec::new();
+        for stream in [false, true] {
+            let worker = async {
+                let (_, message) = prefill.recv().await.unwrap();
+                let (operation, payload) = control_parts(message).unwrap();
+                assert_eq!(operation, PrefillRequestFrame::OPERATION);
+                let frame = PrefillRequestFrame::decode(&payload).unwrap();
+                assert_eq!(frame.prompt_tokens, expected, "{effort}, stream={stream}");
+                assert_eq!(frame.sampling.thinking_enter_block_on_start, thinking);
+
+                for (phase, start, end) in [
+                    (ResultPhase::FirstToken, 0, 1),
+                    (ResultPhase::Continuation, 1, reply_ids.len()),
+                ] {
+                    let response = ResultFrame {
+                        request_id: frame.request_id,
+                        phase,
+                        tokens: reply_text[start..end].to_vec(),
+                        token_ids: reply_ids[start..end].to_vec(),
+                        start_sequence: start as u64,
+                        done: end == reply_ids.len(),
+                        error: None,
+                        generated_tokens: Some((end - start) as u64),
+                        prompt_cache_enabled: None,
+                    };
+                    prefill
+                        .send(&frame.reply_to, response.encode().unwrap())
+                        .await
+                        .unwrap();
+                }
+            };
+            let http = post_router_json_with_state(
+                Arc::clone(&state),
+                "/v1/chat/completions",
+                json!({
+                    "model": "router-test-model",
+                    "messages": [{"role": "user", "content": INPUT}],
+                    "reasoning_effort": effort,
+                    "temperature": 0,
+                    "max_tokens": 128,
+                    "stream": stream
+                }),
+            );
+            let response = tokio::time::timeout(Duration::from_secs(5), async {
+                let (response, ()) = tokio::join!(http, worker);
+                response
+            })
+            .await
+            .expect("chat request and prefill exchange");
+            assert_eq!(response.status(), StatusCode::OK);
+            let (content, reasoning) = if stream {
+                let chunks = sse_payloads(response).await;
+                let channel = |key: &str| {
+                    chunks
+                        .iter()
+                        .filter_map(|chunk| chunk["choices"][0]["delta"][key].as_str())
+                        .collect::<String>()
+                };
+                (channel("content"), channel("reasoning_content"))
+            } else {
+                let reply = response_json(response).await;
+                let message = &reply["choices"][0]["message"];
+                (
+                    message["content"].as_str().unwrap().to_owned(),
+                    message["reasoning_content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            };
+            replies.push((content, reasoning));
+        }
+        let expected_reasoning = if thinking { REASONING } else { "" };
+        assert_eq!(
+            replies[0],
+            (ANSWER.to_owned(), expected_reasoning.to_owned())
+        );
+        assert_eq!(replies[1], replies[0]);
+    }
+    prefill.shutdown().await.unwrap();
+    router.shutdown().await.unwrap();
 }
 
 /// The `usage` object of all four router response shapes for one request
@@ -1811,11 +2100,27 @@ async fn router_non_stream_chat_content_is_shaped_like_single_node() {
 #[test]
 fn shape_router_chat_reply_matches_the_single_node_shaping() {
     use crate::server::ReasoningFormat;
-    let skipped = shape_router_chat_reply(" Café", true, false, false, ReasoningFormat::DeepSeek);
+    let skipped = shape_router_chat_reply(
+        " Café",
+        None,
+        &[],
+        true,
+        false,
+        false,
+        ReasoningFormat::DeepSeek,
+    );
     assert_eq!(skipped.content, " Café");
     assert_eq!(skipped.reasoning_content, None);
 
-    let shaped = shape_router_chat_reply(" Café", false, false, false, ReasoningFormat::DeepSeek);
+    let shaped = shape_router_chat_reply(
+        " Café",
+        None,
+        &[],
+        false,
+        false,
+        false,
+        ReasoningFormat::DeepSeek,
+    );
     assert_eq!(shaped.content, "Café");
     assert_eq!(shaped.reasoning_content, None);
 
@@ -1826,12 +2131,20 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         ReasoningFormat::DeepSeekLegacy,
     ] {
         assert_eq!(
-            shape_router_chat_reply(raw, false, false, false, format),
+            shape_router_chat_reply(raw, None, &[], false, false, false, format),
             crate::server::routes::chat::shape_plain_chat_reply(raw, false, false, format),
             "{format:?}"
         );
     }
-    let split = shape_router_chat_reply(raw, false, false, false, ReasoningFormat::DeepSeek);
+    let split = shape_router_chat_reply(
+        raw,
+        None,
+        &[],
+        false,
+        false,
+        false,
+        ReasoningFormat::DeepSeek,
+    );
     assert_eq!(split.content, "4");
     assert_eq!(split.reasoning_content.as_deref(), Some("add them"));
 }

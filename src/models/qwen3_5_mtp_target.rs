@@ -59,13 +59,15 @@ use std::cell::RefCell;
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
+use mlxcel_core::prefill_plan::PrefillSplits;
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 use mlxcel_core::speculative::mtp::target::{
     MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput,
 };
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::gemma4_mtp_target::Gemma4MtpTargetAdapter;
+use crate::models::gemma4_mtp_target::{Gemma4MtpTargetAdapter, mtp_prefill_ranges};
+use crate::models::mtp_prefill_capture::{PrefillCapture, run_prefill_segments};
 use crate::models::qwen3_5::{GdnRollbackSnapshot, Qwen35Model};
 
 /// Flatten the post-norm verify hidden plus the GDN rollback snapshots into
@@ -168,6 +170,12 @@ pub struct Qwen35MtpTargetAdapter<'a> {
     /// stateful drafter skips its prompt prefill and builds history from
     /// accepted tokens only — reduced draft context, identical correctness.
     prefill_start_offset: usize,
+    /// Snapshot boundaries the classic scheduler splits its prefill at
+    /// (issue #3922). The prefill is otherwise one forward.
+    prefill_boundary: PrefillSplits,
+    /// Prompt positions the scheduler copies the state at during the prefill
+    /// (issue #3922).
+    prefill_capture: Option<PrefillCapture<'a>>,
 }
 
 /// The caches an adapter runs over.
@@ -189,6 +197,8 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
             model,
             state: StateSource::Fallback,
             prefill_start_offset: 0,
+            prefill_boundary: PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -210,6 +220,8 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
                 None => StateSource::Missing(seq_id),
             },
             prefill_start_offset: 0,
+            prefill_boundary: PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -233,6 +245,23 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
         self
     }
 
+    /// Split the prefill at the classic scheduler's snapshot boundaries
+    /// (issue #3922), as classic serving splits the same prompt.
+    #[must_use]
+    pub fn with_prefill_boundary(mut self, boundary: impl Into<PrefillSplits>) -> Self {
+        self.prefill_boundary = boundary.into();
+        self
+    }
+
+    /// Copy the sequence state at the capture's positions during the prefill
+    /// (issue #3922). Only the scheduler's pool state is captured; the
+    /// offline fallback slot has no prompt cache.
+    #[must_use]
+    pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
+        self.prefill_capture = capture;
+        self
+    }
+
     /// Capture-layer list for the verify pass: the last decoder layer only.
     fn capture_last_layer(&self) -> [usize; 1] {
         [self.model.num_layers().saturating_sub(1)]
@@ -252,18 +281,49 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
         // (restored by the scheduler's APC snapshot adoption), so forward
         // only the suffix; RoPE continues from the cache's restored offset.
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
-        let forward_tokens = &prompt_tokens[offset..];
-        let prompt_arr =
-            mlxcel_core::from_slice_i32(forward_tokens, &[1, forward_tokens.len() as i32]);
+        // One forward per piece: the whole suffix, split only at the
+        // scheduler's snapshot boundaries (issue #3922).
+        let ranges = mtp_prefill_ranges(offset, prompt_tokens.len(), 0, self.prefill_boundary);
 
         // Batched-causal prefill, byte-identical to the classic path (NOT
         // the per-position verify attention — see
         // `forward_prefill_with_last_hidden`'s doc for why that matters for
         // first-token parity and prefill cost).
-        let (logits, hidden_pre) = self.with_state(|state| {
-            self.model
-                .forward_prefill_with_last_hidden_for_sequence(&prompt_arr, state)
-        });
+        let forward = |segment: &[std::ops::Range<usize>]| {
+            let mut last = None;
+            let mut hidden = Vec::with_capacity(segment.len());
+            for range in segment {
+                let chunk = &prompt_tokens[range.clone()];
+                let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
+                let (logits, hidden_pre) = self.with_state(|state| {
+                    self.model
+                        .forward_prefill_with_last_hidden_for_sequence(&ids, state)
+                });
+                last = Some(logits);
+                hidden.push(hidden_pre);
+            }
+            let hidden = if hidden.len() == 1 {
+                hidden.pop().expect("one piece")
+            } else {
+                let refs: Vec<&MlxArray> = hidden
+                    .iter()
+                    .map(|h| h.as_ref().expect("a prefill returns its hidden"))
+                    .collect();
+                mlxcel_core::concatenate_many(&refs, 1)
+            };
+            (
+                last.expect("an MTP prefill forwards at least one piece"),
+                hidden,
+            )
+        };
+        let (logits, hidden_pre) =
+            run_prefill_segments(&ranges, self.prefill_capture.as_ref(), forward, |end| {
+                if let (Some(capture), StateSource::Pool(state)) =
+                    (self.prefill_capture.as_ref(), &self.state)
+                {
+                    capture.take(end, &state.borrow());
+                }
+            });
 
         // First bonus from the last-position logits, with the
         // history-dependent-penalty context and the sampler's token bias —
@@ -506,6 +566,20 @@ impl<'a> Qwen35VLMtpTargetAdapter<'a> {
     #[must_use]
     pub fn with_prefill_start_offset(mut self, prefill_start_offset: usize) -> Self {
         self.inner = self.inner.with_prefill_start_offset(prefill_start_offset);
+        self
+    }
+
+    /// [`Qwen35MtpTargetAdapter::with_prefill_boundary`] on the inner adapter.
+    #[must_use]
+    pub fn with_prefill_boundary(mut self, boundary: impl Into<PrefillSplits>) -> Self {
+        self.inner = self.inner.with_prefill_boundary(boundary);
+        self
+    }
+
+    /// [`Qwen35MtpTargetAdapter::with_prefill_capture`] on the inner adapter.
+    #[must_use]
+    pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
+        self.inner = self.inner.with_prefill_capture(capture);
         self
     }
 }

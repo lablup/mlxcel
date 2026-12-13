@@ -234,6 +234,115 @@ fn qwen35_vlm_checkpoint_counts_its_recurrent_state() {
     assert_eq!(rec.fixed_state_bytes, 78_446_592);
 }
 
+/// SenseNova-Loop (#3217) holds one state per execution visit: the 9B
+/// release runs 56 visits over 32 layers, 42 of them gated-delta and 14
+/// full-attention, so a snapshot carries 42 recurrent states and 14 KV slots
+/// where the same layers without the loop carry 24 and 8.
+#[test]
+fn sensenova_loop_sizes_snapshots_by_visit() {
+    let text = json!({
+        "model_type": "qwen3_5_text",
+        "num_hidden_layers": 32,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "hidden_size": 4096,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    });
+    let plain = json!({"model_type": "qwen3_5", "text_config": text});
+    let looped = json!({
+        "model_type": "sensenova_loop",
+        "text_config": text,
+        "vision_config": {"depth": 27},
+        "loop_settings": {"start": 4, "end": 28, "eval_count": 2, "counts": [2]},
+    });
+    let recommend = |cfg: &serde_json::Value| {
+        recommend_model_snapshot_capacity_from_config(
+            cfg,
+            8192,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            Some(64 * 1024 * 1024 * 1024),
+            KVCacheMode::Fp16,
+        )
+        .expect("recommendation")
+    };
+    let (plain, looped_rec) = (recommend(&plain), recommend(&looped));
+    assert_eq!(plain.fixed_state_bytes % 24, 0);
+    assert_eq!(
+        looped_rec.fixed_state_bytes,
+        plain.fixed_state_bytes / 24 * 42
+    );
+    assert_eq!(
+        looped_rec.kv_bytes_at_representative_tokens,
+        plain.kv_bytes_at_representative_tokens / 8 * 14
+    );
+    let plain_checkpoint =
+        state_checkpoint_bytes(&json!({"model_type": "qwen3_5", "text_config": text}));
+    assert_eq!(state_checkpoint_bytes(&looped), plain_checkpoint / 24 * 42);
+}
+
+/// Sizing reads the untrusted `config.json` at startup: a SenseNova-Loop
+/// config with a hostile loop count or layer count must size promptly (the
+/// plan is refused and the closed-form linear count applies), not loop over
+/// the declared count.
+#[test]
+fn sensenova_loop_sizing_returns_promptly_on_hostile_counts() {
+    let text = json!({
+        "model_type": "qwen3_5_text",
+        "num_hidden_layers": 32,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "hidden_size": 4096,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4
+    });
+    let mut huge_loop = json!({
+        "model_type": "sensenova_loop",
+        "text_config": text,
+        "vision_config": {"depth": 27},
+        "loop_settings": {"start": 4, "end": 28, "eval_count": 1u64 << 62, "counts": [1u64 << 62]},
+    });
+    let mut huge_layers = huge_loop.clone();
+    huge_layers["loop_settings"] = json!({"start": 4, "end": 28, "eval_count": 2, "counts": [2]});
+    huge_layers["text_config"]["num_hidden_layers"] = json!(1u64 << 40);
+    for config in [&mut huge_loop, &mut huge_layers] {
+        // Only returning matters; the values themselves are not asserted.
+        let _ = recommend_model_snapshot_capacity_from_config(
+            config,
+            8192,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            Some(64 * 1024 * 1024 * 1024),
+            KVCacheMode::Fp16,
+        );
+        let _ = state_checkpoint_bytes(config);
+    }
+}
+
+#[test]
+fn the_closed_form_linear_count_matches_the_layer_walk() {
+    let config = json!({"model_type": "qwen3_5"});
+    for (layers, interval) in [(0u64, 1u64), (1, 1), (32, 4), (33, 4), (48, 3), (7, 8)] {
+        let walked = (0..layers)
+            .filter(|layer| !(layer + 1).is_multiple_of(interval))
+            .count() as u64;
+        assert_eq!(
+            linear_state_count(&config, layers, interval),
+            walked,
+            "{layers}/{interval}"
+        );
+    }
+}
+
 #[test]
 fn an_unset_context_size_sizes_for_the_representative_window() {
     // `context_size == 0` is the default launch (no `--ctx-size`).
@@ -882,4 +991,149 @@ fn every_qwen4_exp_family_model_type_is_sized_as_qwen4_exp() {
             "{model_type}"
         );
     }
+}
+
+/// A Nemotron Omni wrapper config (Nemotron 3.5 Super VL ships
+/// `nemotron_h_omni`, Nano Omni `NemotronH_Nano_Omni_Reasoning_V3`): the
+/// decoder lives under `llm_config`, not `text_config` (issue #3898).
+fn nemotron_omni_config(model_type: &str) -> Value {
+    json!({
+        "model_type": model_type,
+        "architectures": ["NemotronH_Omni_Reasoning_V3"],
+        "llm_config": {
+            "model_type": "nemotron_h",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "mamba_num_heads": 128,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "conv_kernel": 4,
+            "expand": 2,
+            "max_position_embeddings": 1_048_576,
+            "mamba_ssm_cache_dtype": "float32",
+            "layers_block_type": super_vl_block_types()
+        },
+        "vision_config": {"model_type": "radio"}
+    })
+}
+
+/// Nemotron 3.5 Super VL's 88 decoder blocks: 40 Mamba-2, 8 attention and
+/// 40 MoE (their order does not change the sizing).
+fn super_vl_block_types() -> Vec<&'static str> {
+    let mut types = vec!["mamba"; 40];
+    types.extend(["attention"; 8]);
+    types.extend(["moe"; 40]);
+    types
+}
+
+#[test]
+fn nemotron_h_snapshot_counts_its_mamba_state() {
+    let decoder = nemotron_omni_config("nemotron_h_omni")["llm_config"].clone();
+    let rec = recommend_model_snapshot_capacity_from_config(
+        &decoder,
+        0,
+        PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+        None,
+        KVCacheMode::Fp16,
+    )
+    .unwrap();
+    // 40 Mamba layers x (float32 SSM 128 x 64 x 128 + bf16 conv
+    // (8192 + 2 x 8 x 128) x 3). On GB10 the Super VL pack's entries measured
+    // 173.7 MB on average at 489 to 609 tokens: this state plus about 8 KiB
+    // of attention KV per token.
+    assert_eq!(rec.fixed_state_bytes, 40 * (4_194_304 + 61_440));
+    assert_eq!(
+        rec.entry_bytes,
+        rec.kv_bytes_at_representative_tokens + rec.fixed_state_bytes
+    );
+    assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
+}
+
+#[test]
+fn nemotron_omni_wrapper_is_sized_from_its_llm_config() {
+    for model_type in [
+        "nemotron_h_omni",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "nemotron_h_nano_omni",
+    ] {
+        let wrapper = nemotron_omni_config(model_type);
+        let rec = recommend_model_snapshot_capacity_from_config(
+            &wrapper,
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .unwrap_or_else(|| panic!("{model_type}: the wrapper got no model-aware snapshot raise"));
+        let decoder = recommend_model_snapshot_capacity_from_config(
+            &wrapper["llm_config"],
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .expect("the bare decoder is model-aware");
+        assert_eq!(rec.entry_bytes, decoder.entry_bytes, "{model_type}");
+        assert_eq!(rec.capacity_bytes, decoder.capacity_bytes, "{model_type}");
+        assert_eq!(rec.architecture, decoder.architecture, "{model_type}");
+        assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
+    }
+}
+
+#[test]
+fn llm_config_is_not_unwrapped_for_other_families() {
+    // `llm_config` means something else elsewhere; only the Nemotron Omni
+    // wrapper (and OXR, through the shared helper) is read through it.
+    let mut other = nemotron_omni_config("nemotron_h_omni");
+    other["model_type"] = json!("some_other_vlm");
+    assert!(
+        recommend_model_snapshot_capacity_from_config(
+            &other,
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn mellum_snapshot_store_is_sized_for_a_full_kv_entry() {
+    // Mellum keeps a scheduler-owned KV state and reuses it only through
+    // snapshots, like the other attention-only snapshot families (#3898).
+    let mut layer_types = Vec::new();
+    for _ in 0..7 {
+        layer_types.extend([
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ]);
+    }
+    let cfg = json!({
+        "model_type": "mellum",
+        "hidden_size": 2304,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "sliding_window": 1024,
+        "layer_types": layer_types,
+        "max_position_embeddings": 131_072
+    });
+    let rec = recommend_model_snapshot_capacity_from_config(
+        &cfg,
+        0,
+        PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+        None,
+        KVCacheMode::Fp16,
+    )
+    .expect("Mellum gets a model-aware snapshot raise");
+    // Unwindowed: 28 layers x 8192 tokens x 4 KV heads x 128 x (K + V) x fp16.
+    assert_eq!(rec.entry_bytes, 28 * 8192 * 4 * 128 * 2 * 2);
+    assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
 }

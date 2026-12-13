@@ -31,7 +31,7 @@ use std::time::Instant;
 use mlxcel_core::cache::{DetachedPagedCacheSet, PagedBlockId};
 use mlxcel_core::generate::ModelStateSnapshot;
 
-use super::apc_lookup::{ApcStoreStats, apc_consistent_prefix_len};
+use super::apc_lookup::{ApcStoreStats, apc_consistent_prefix_len, apc_whole_entry_prefix_len};
 use super::block_hash::{ApcBlockHash, BlockHashChain};
 use super::entry::{
     CacheEntry, DetachedKvSet, DetachedKvSetHolder, ModelSnapshotEntry, SnapshotOrigin,
@@ -684,6 +684,17 @@ impl PromptCacheStore {
     /// subsystems.
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// The external prefix tier this store was configured with (issue
+    /// #3699), `None` when the cache is purely local.
+    pub fn external_prefix_config(
+        &self,
+    ) -> Option<crate::distributed::external_prefix::config::ExternalPrefixConfig> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.config.external_prefix.clone())
     }
 
     /// Whether the store will accept inserts. When `false`, `insert` short
@@ -1394,14 +1405,30 @@ impl PromptCacheStore {
                     // trie-reported match depth at face value. The entry will
                     // be replaced by an APC-aware version after the next
                     // insert on this key.
+                    //
+                    // The floor to a block boundary would leave a
+                    // non-aligned entry one partial block short of a
+                    // whole-entry match, which multimodal requests require
+                    // (#124), so a verified partial tail block lifts the
+                    // match to the entry's full length (issue #3909).
                     let apc_matched = if apc_on && let Some(hashes) = entry_apc_hashes.as_deref() {
-                        apc_consistent_prefix_len(
+                        let floored = apc_consistent_prefix_len(
                             tokens,
                             hashes,
                             block_size,
                             hash_algo,
                             key.mm_digest.as_bytes(),
                             winner.matched,
+                        );
+                        apc_whole_entry_prefix_len(
+                            tokens,
+                            entry_arc.tokens.len(),
+                            hashes,
+                            block_size,
+                            hash_algo,
+                            key.mm_digest.as_bytes(),
+                            winner.matched,
+                            floored,
                         )
                     } else {
                         winner.matched

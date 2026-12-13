@@ -433,6 +433,14 @@ pub enum VlmPreparationSummary {
         total_image_tokens: i32,
         prerendered: bool,
     },
+    /// GLM-5 Next expanded each `<|image|>` marker into `t*h*w/4`
+    /// placeholders (and each `<|video|>` marker into per-group blocks).
+    Glm5Next {
+        image_blocks: usize,
+        video_blocks: usize,
+        total_image_tokens: i32,
+        total_video_tokens: i32,
+    },
     /// Kimi-VL 2.5 expanded one or more video clips (and optional companion
     /// images) into `<|media_pad|>` runs. `frame_slots` is the total number of
     /// sampled frames across all clips; `total_image_tokens` is the merged token
@@ -3088,6 +3096,29 @@ where
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,
                 preparation,
+            }))
+        }
+        VlmRuntimeRef::Glm5Next(model) => {
+            // Each image runs the tower on its own grid; no vision cache for
+            // this first integration.
+            let _ = active_caches;
+            let _ = image_cache_keys;
+            let (embeddings, stats) =
+                crate::multimodal::glm5_next_prompt::compute_glm5_next_media_embeddings(
+                    model,
+                    prompt_tokens,
+                    images,
+                    &[],
+                    |text| encode(text, false),
+                )?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::Glm5Next {
+                    image_blocks: stats.image_blocks,
+                    video_blocks: stats.video_blocks,
+                    total_image_tokens: stats.total_image_tokens as i32,
+                    total_video_tokens: stats.total_video_tokens as i32,
+                }),
             }))
         }
         VlmRuntimeRef::KimiK3(model) => {

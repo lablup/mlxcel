@@ -3243,3 +3243,40 @@ fn every_qwen4_exp_family_model_type_detects() {
         );
     }
 }
+
+/// The published GLM-5.3-Flash 4-bit config (issue #2403) routes to the
+/// GLM-5 Next VLM, which takes native video.
+#[test]
+fn glm5_3_flash_config_detects_glm5_next_with_native_video() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/glm5_next/glm5_3_flash_config.json");
+    let directory = tempfile::tempdir().unwrap();
+    fs::copy(&fixture, directory.path().join("config.json")).unwrap();
+    let detected = super::detection::get_model_type(directory.path()).unwrap();
+    assert_eq!(detected, ModelType::Glm5NextVLM);
+    assert!(super::detection::model_type_has_native_video(detected));
+    assert!(super::detection::model_type_is_vision_capable(detected));
+
+    let full: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&fixture).unwrap()).unwrap();
+    let mut config =
+        crate::models::glm5_next::Glm5NextTextConfig::from_value(full["text_config"].clone())
+            .expect("text config");
+    config.quantization = full.get("quantization").cloned();
+    assert_eq!(config.num_hidden_layers, 45);
+    use crate::models::glm5_next::Glm5NextMixer;
+    assert_eq!(config.mixer(0), Glm5NextMixer::Linear);
+    assert_eq!(config.mixer(3), Glm5NextMixer::SparseFull);
+    assert_eq!(
+        config.quantization_for("model.layers.3.mlp.switch_mlp.down_proj"),
+        (64, 5)
+    );
+    assert_eq!(
+        config.quantization_for("model.layers.3.mlp.shared_experts.up_proj"),
+        (64, 6)
+    );
+    assert_eq!(
+        config.quantization_for("model.layers.3.self_attn.o_proj"),
+        (64, 4)
+    );
+}

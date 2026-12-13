@@ -267,6 +267,8 @@ pub(crate) async fn count_prompt_tokens(
     options.pre_rendered_prompt_tokens = prepared.prompt_token_ids;
     let provider = Arc::clone(&state.model_provider);
     let live = Arc::clone(live);
+    let cancellation = crate::server::model_provider::CancelOnDrop::default();
+    let cancelled = cancellation.token();
     tokio::task::spawn_blocking(move || {
         provider.count_prompt_tokens_with_media(
             prepared.prompt,
@@ -276,6 +278,7 @@ pub(crate) async fn count_prompt_tokens(
             prepared.videos,
             prepared.media,
             &live,
+            cancelled,
         )
     })
     .await

@@ -27,6 +27,7 @@ pub mod fastvlm;
 pub mod florence2;
 pub mod gemma4;
 pub mod gemma4_unified;
+pub mod glm5_next;
 pub mod got_ocr;
 pub mod granite_docling;
 pub mod granite_embedding_vision;

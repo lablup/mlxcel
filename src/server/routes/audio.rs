@@ -235,9 +235,10 @@ async fn compat_transcribe(
         match super::chat::non_stream_chat_completion(
             state.clone(),
             live,
-            request,
+            &request,
             crate::server::batch::RequestPriority::default(),
             reasoning_budget,
+            None,
             None,
         )
         .await

@@ -290,7 +290,10 @@ pub(super) fn run_round(
                     .as_ref()
                     .and_then(|c| c.marker_range(&token, meta.token_id, raw.len()))
                 {
-                    raw_controls.push(range);
+                    crate::server::qwen4_output_markers::append_structural_range(
+                        &mut raw_controls,
+                        range,
+                    );
                 }
                 raw.push_str(&token);
                 let out = crate::server::qwen4_output_markers::feed_with_provenance(

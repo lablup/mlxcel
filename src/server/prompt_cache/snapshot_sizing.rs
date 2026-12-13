@@ -148,6 +148,7 @@ pub fn recommend_model_kv_store_capacity_from_config(
     available_memory_bytes: Option<u64>,
     kv_mode: impl Into<KvSizing>,
 ) -> Option<SnapshotCapacityRecommendation> {
+    let config = sizing_config(config);
     let representative_tokens = representative_tokens(context_size);
     let arch = estimate_kv_arch_from_config(config, representative_tokens, kv_mode, 1)?;
     let fixed_state_bytes = recurrent_fixed_state_bytes(config, representative_tokens);
@@ -176,6 +177,29 @@ pub fn recommend_model_kv_store_capacity_from_config(
         target_entries: MODEL_AWARE_SNAPSHOT_TARGET_ENTRIES,
         architecture: arch.detail,
     })
+}
+
+/// The decoder section the sizing reads.
+///
+/// Nemotron Omni (Nano Omni and Nemotron 3.5 Super VL, `nemotron_h_omni`)
+/// nests its Nemotron-H decoder under `llm_config` instead of `text_config`,
+/// and the shared [`text_config`] unwraps `llm_config` only for OXR. Read from
+/// the wrapper level, the decoder had no layer count, so no model-aware raise
+/// applied and the store kept the compiled-in default (issue #3898).
+fn sizing_config(config: &Value) -> &Value {
+    let omni = config
+        .get("model_type")
+        .and_then(Value::as_str)
+        .is_some_and(|mt| {
+            crate::models::registry::model_type_keys(crate::models::ModelType::NemotronHNanoOmniVLM)
+                .contains(&mt.trim().to_ascii_lowercase().as_str())
+        });
+    match config.get("llm_config") {
+        Some(decoder) if omni && decoder.is_object() && config.get("text_config").is_none() => {
+            decoder
+        }
+        _ => config,
+    }
 }
 
 fn read_config(model_dir: &Path) -> Option<Value> {
@@ -278,6 +302,7 @@ pub fn recommend_model_snapshot_capacity_from_config_with_entries(
     target_entries: u64,
     kv_mode: impl Into<KvSizing>,
 ) -> Option<SnapshotCapacityRecommendation> {
+    let config = sizing_config(config);
     let representative_tokens = representative_tokens(context_size);
     // Unwindowed on purpose: the history-boundary snapshot is captured right
     // after a prefill forward, before any sliding layer wraps, so a
@@ -377,8 +402,9 @@ fn snapshot_family_is_model_aware(
     }
     // Families whose server state is model-owned and reused only through
     // snapshots (`supports_snapshot_reuse`). The attention-only ones among
-    // them (Gemma 3/4, Llama 4, AFMoE, Kolibri-1, Spark-X2.5, Inkling) park a full KV state per
-    // entry, which is what outgrows the fixed default on a large checkpoint.
+    // them (Gemma 3/4, Llama 4, AFMoE, Kolibri-1, Mellum, Spark-X2.5, Inkling)
+    // park a full KV state per entry, which is what outgrows the fixed default
+    // on a large checkpoint or a long conversation.
     model_types(config).iter().any(|mt| {
         matches!(
             mt.as_str(),
@@ -388,6 +414,7 @@ fn snapshot_family_is_model_aware(
                 | "llama4"
                 | "afmoe"
                 | "kolibri1"
+                | "mellum"
                 | "spark2_5"
                 | "inkling"
                 | "inkling_mm_model"
@@ -461,6 +488,7 @@ pub fn recommend_state_checkpoint_capacity_from_config(
     config: &Value,
     available_memory_bytes: Option<u64>,
 ) -> Option<SnapshotCapacityRecommendation> {
+    let config = sizing_config(config);
     let entry_bytes = state_checkpoint_bytes(config);
     if entry_bytes == 0 {
         return None;
@@ -509,6 +537,7 @@ pub fn recommend_ring_checkpoint_capacity_from_config(
     available_memory_bytes: Option<u64>,
 ) -> Option<SnapshotCapacityRecommendation> {
     let kv_mode: KvSizing = kv_mode.into();
+    let config = sizing_config(config);
     if !ring_checkpoint_family(config) || kv_mode.mode != mlxcel_core::cache::KVCacheMode::Fp16 {
         return None;
     }
@@ -571,9 +600,7 @@ fn qwen3_next_checkpoint_bytes(config: &Value) -> usize {
     let interval = get_u64(text, &["full_attention_interval"])
         .filter(|v| *v > 0)
         .unwrap_or(1);
-    let linear_layers = (0..num_layers)
-        .filter(|layer| !(layer + 1).is_multiple_of(interval))
-        .count() as u64;
+    let linear_layers = linear_state_count(config, num_layers, interval);
     let key_head_dim = get_u64(text, &["linear_key_head_dim"])
         .or_else(|| get_u64(text, HEAD_DIM_KEYS))
         .unwrap_or(128);
@@ -617,6 +644,48 @@ fn recurrent_fixed_state_bytes(config: &Value, representative_tokens: u64) -> us
     }
     qwen3_next_fixed_state_bytes(config)
         .saturating_add(qwen4_exp_state_bytes(config, representative_tokens))
+        .saturating_add(nemotron_h_mamba_state_bytes(config))
+}
+
+/// Bytes of the Mamba-2 state a Nemotron-H snapshot carries besides the
+/// attention KV: per Mamba layer, the float32 SSM state
+/// (`mamba_num_heads x mamba_head_dim x ssm_state_size`) and the bf16
+/// convolution window (`(mamba_num_heads x mamba_head_dim + 2 x n_groups x
+/// ssm_state_size) x (conv_kernel - 1)`).
+///
+/// Without it the store was sized from the few attention layers alone, about
+/// 67 MB at 8,192 tokens on Nemotron 3.5 Super VL, while a measured entry is
+/// 174 MB at 500 tokens, so the 512 MiB default held three entries and no
+/// raise applied (issue #3898).
+fn nemotron_h_mamba_state_bytes(config: &Value) -> usize {
+    let text = text_config(config);
+    if text.get("model_type").and_then(Value::as_str) != Some("nemotron_h") {
+        return 0;
+    }
+    let mamba_layers = match text.get("hybrid_override_pattern").and_then(Value::as_str) {
+        Some(pattern) => pattern.chars().filter(|c| *c == 'M').count() as u64,
+        None => text
+            .get("layers_block_type")
+            .or_else(|| text.get("layer_types"))
+            .and_then(Value::as_array)
+            .map_or(0, |types| {
+                types.iter().filter(|t| t.as_str() == Some("mamba")).count() as u64
+            }),
+    };
+    let heads = get_u64(text, &["mamba_num_heads"]).unwrap_or(0);
+    let head_dim = get_u64(text, &["mamba_head_dim"]).unwrap_or(0);
+    let state = get_u64(text, &["ssm_state_size"]).unwrap_or(0);
+    let groups = get_u64(text, &["n_groups"]).unwrap_or(1);
+    let taps = get_u64(text, &["conv_kernel"])
+        .unwrap_or(4)
+        .saturating_sub(1);
+    let inner = heads.saturating_mul(head_dim);
+    let ssm = inner.saturating_mul(state).saturating_mul(4);
+    let conv = inner
+        .saturating_add(groups.saturating_mul(state).saturating_mul(2))
+        .saturating_mul(taps)
+        .saturating_mul(2);
+    usize::try_from(mamba_layers.saturating_mul(ssm.saturating_add(conv))).unwrap_or(usize::MAX)
 }
 
 /// Bytes of a `qwen4_exp` snapshot other than the attention KV: the fixed
@@ -694,6 +763,25 @@ fn qwen4_exp_state_bytes(config: &Value, representative_tokens: u64) -> usize {
     usize::try_from(fixed.saturating_add(index_bytes)).unwrap_or(usize::MAX)
 }
 
+/// GatedDeltaNet states one sequence holds: one per linear layer, or, for
+/// SenseNova-Loop, one per linear visit of its execution plan (42 over 24
+/// linear layers on the 9B release, #3217).
+fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
+    let loop_plan = crate::models::sensenova_loop::is_sensenova_loop_config(config)
+        .then(|| crate::models::sensenova_loop::parse_loop_plan(config).ok())
+        .flatten();
+    match loop_plan {
+        Some(plan) => plan
+            .visit_is_linear
+            .iter()
+            .filter(|linear| **linear)
+            .count() as u64,
+        // Layers i in 0..n with (i + 1) % interval != 0, in closed form so a
+        // hostile layer count cannot turn sizing into a long loop.
+        None => num_layers - num_layers / interval.max(1),
+    }
+}
+
 fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
     let text = text_config(config);
     if !model_types(config)
@@ -708,9 +796,7 @@ fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
     let Some(interval) = get_u64(text, &["full_attention_interval"]).filter(|v| *v > 0) else {
         return 0;
     };
-    let linear_layers = (0..num_layers)
-        .filter(|layer| !(layer + 1).is_multiple_of(interval))
-        .count() as u64;
+    let linear_layers = linear_state_count(config, num_layers, interval);
     if linear_layers == 0 {
         return 0;
     }

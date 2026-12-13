@@ -490,6 +490,34 @@ fn cli_video_content_part_count_enables_qwen_vl_videos() {
     assert_eq!(cli_video_content_part_count(dir.path(), 0), 0);
 }
 
+/// GLM-5 Next (issue #2403) takes `--video` natively: the CLI renders a
+/// video part, and the bundled release template places both media blocks in
+/// the user turn ahead of the question, where the server puts them.
+#[test]
+fn glm5_next_cli_renders_media_blocks_inside_the_user_turn() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = serde_json::json!({
+        "model_type": "glm5_next",
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "text_config": {"model_type": "glm5_next_text"},
+        "vision_config": {"model_type": "glm5_next_vision"}
+    });
+    fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    assert_eq!(cli_video_content_part_count(dir.path(), 1), 1);
+
+    let processor = ChatTemplateProcessor::with_template(
+        include_str!("../server/glm5_next_chat_template.jinja").to_string(),
+    );
+    let prompt = apply_vlm_chat_template(&processor, "Q", &media(1, 1, 0)).unwrap();
+    assert!(
+        prompt.contains(
+            "<|user|><|begin_of_image|><|image|><|end_of_image|>\
+             <|begin_of_video|><|video|><|end_of_video|>Q<|assistant|>"
+        ),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn vlm_chat_template_omits_video_when_template_lacks_video_support() {
     // A template that handles images but NOT video must not emit a video

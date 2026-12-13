@@ -131,6 +131,7 @@ impl BatchScheduler {
             // explicit CLI value when one was passed.
             prefill_grant_interval: resolve_prefill_grant_interval(None),
             max_num_batched_tokens: super::super::tick_policy::max_num_batched_tokens_default(),
+            budget_inactive_warned: Arc::new(AtomicBool::new(false)),
             pending_budgeted_step: None,
             prefill_chunk_override: None,
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,
@@ -163,7 +164,9 @@ impl BatchScheduler {
             thinking_token_ids: None,
             prompt_cache: None,
             prompt_cache_seq_ctx: std::collections::HashMap::new(),
+            external_prefix: None,
             prompt_cache_prompt_end_stored: std::collections::HashSet::new(),
+            burst_boundary_captured: std::collections::HashSet::new(),
             snapshot_growth_gate: super::prompt_cache::default_snapshot_growth_gate(),
             prompt_cache_adopted_lineage: std::collections::HashMap::new(),
             prompt_cache_warmups: std::collections::VecDeque::new(),
@@ -277,6 +280,12 @@ impl BatchScheduler {
     /// startup refuses it before it gets here.
     pub fn with_max_num_batched_tokens(mut self, budget: Option<usize>) -> Self {
         self.max_num_batched_tokens = budget.filter(|&n| n > 0);
+        self
+    }
+
+    /// Share the inactive-budget warning across this worker's scheduler builds.
+    pub(crate) fn with_budget_inactive_warned(mut self, warned: Arc<AtomicBool>) -> Self {
+        self.budget_inactive_warned = warned;
         self
     }
 
@@ -463,6 +472,12 @@ impl BatchScheduler {
         // re-evaluating it never reports the fallback again; keep the record.
         self.context_shift_forced_off |= forced_off;
         self
+    }
+
+    /// Publish this scheduler's prompt admission capability before serving.
+    pub(crate) fn publish_prompt_admission(&self) {
+        self.batch_metrics
+            .publish_prompt_admission_bound(self.max_kv_size);
     }
 
     /// Returns the configured maximum KV cache size (for tests).

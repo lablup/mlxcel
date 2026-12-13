@@ -81,9 +81,64 @@ Decisions, Next steps, References. Return only the handoff, without reasoning or
 commentary.";
 
 /// Lead-in of the assistant message a replayed summary becomes.
-const SUMMARY_PREFIX: &str = "Summary of the earlier conversation:\n";
+pub(crate) fn summary_text(summary: &str) -> Option<String> {
+    let summary = summary.trim();
+    (!summary.is_empty()).then(|| format!("Summary of the earlier conversation:\n{summary}"))
+}
 
 // -- Selection -----------------------------------------------------------------
+
+/// The conversation properties needed to compact without converting the
+/// route's message format or losing message content.
+pub(crate) trait CompactionItem: Clone + Send + Sync {
+    fn is_instruction(&self) -> bool;
+    fn is_user(&self) -> bool;
+    fn open_calls<'a>(&'a self, open: &mut HashSet<&'a str>);
+    fn close_calls(&self, open: &mut HashSet<&str>) -> bool;
+    fn summary(text: &str) -> Option<Vec<Self>>;
+
+    fn can_start_tail(&self) -> bool {
+        self.is_user()
+    }
+
+    fn preserve_latest_exchange() -> bool {
+        false
+    }
+}
+
+impl CompactionItem for ResponseInputItem {
+    fn is_instruction(&self) -> bool {
+        is_instruction(self)
+    }
+
+    fn is_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                role: ResponseInputRole::User,
+                ..
+            }
+        )
+    }
+
+    fn open_calls<'a>(&'a self, open: &mut HashSet<&'a str>) {
+        if let Self::FunctionCall { call_id, .. } = self {
+            open.insert(call_id);
+        }
+    }
+
+    fn close_calls(&self, open: &mut HashSet<&str>) -> bool {
+        if let Self::FunctionCallOutput { call_id, .. } = self {
+            open.remove(call_id.as_str())
+        } else {
+            false
+        }
+    }
+
+    fn summary(text: &str) -> Option<Vec<Self>> {
+        summary_message(text).map(|item| vec![item])
+    }
+}
 
 /// Indices of `conversation` (instructions already removed) where a split is
 /// safe: before a user message while no call is open, or right after the
@@ -92,26 +147,16 @@ const SUMMARY_PREFIX: &str = "Summary of the earlier conversation:\n";
 ///
 /// A call without an output keeps every later index unsafe, so a history
 /// that ends in an unfinished tool group keeps the whole group.
-pub(crate) fn safe_boundaries(conversation: &[ResponseInputItem]) -> Vec<usize> {
-    let mut open: HashSet<&str> = HashSet::new();
+pub(crate) fn safe_boundaries<I: CompactionItem>(conversation: &[I]) -> Vec<usize> {
+    let mut open = HashSet::new();
     let mut boundaries = Vec::new();
     for (index, item) in conversation.iter().enumerate() {
-        match item {
-            ResponseInputItem::Message {
-                role: ResponseInputRole::User,
-                ..
-            } if open.is_empty() => boundaries.push(index),
-            ResponseInputItem::FunctionCall { call_id, .. } => {
-                open.insert(call_id.as_str());
-            }
-            // The guard closes the call either way; only the output that
-            // closes the last open call marks a boundary.
-            ResponseInputItem::FunctionCallOutput { call_id, .. }
-                if open.remove(call_id.as_str()) && open.is_empty() =>
-            {
-                boundaries.push(index + 1)
-            }
-            _ => {}
+        if item.can_start_tail() && open.is_empty() {
+            boundaries.push(index);
+        }
+        item.open_calls(&mut open);
+        if item.close_calls(&mut open) && open.is_empty() && !I::preserve_latest_exchange() {
+            boundaries.push(index + 1);
         }
     }
     boundaries.retain(|&b| b > 0 && b < conversation.len());
@@ -119,21 +164,20 @@ pub(crate) fn safe_boundaries(conversation: &[ResponseInputItem]) -> Vec<usize> 
     boundaries
 }
 
+pub(crate) fn compaction_boundaries<I: CompactionItem>(conversation: &[I]) -> Vec<usize> {
+    let mut boundaries = safe_boundaries(conversation);
+    if I::preserve_latest_exchange()
+        && let Some(latest_user) = conversation.iter().rposition(CompactionItem::is_user)
+    {
+        boundaries.retain(|&cut| cut <= latest_user);
+    }
+    boundaries
+}
+
 /// What survives a split of `conversation` at `cut`: the latest user message
 /// when it falls in the summarized prefix, then everything from `cut` on.
-pub(crate) fn retained_after(
-    conversation: &[ResponseInputItem],
-    cut: usize,
-) -> Vec<ResponseInputItem> {
-    let latest_user = conversation.iter().rposition(|item| {
-        matches!(
-            item,
-            ResponseInputItem::Message {
-                role: ResponseInputRole::User,
-                ..
-            }
-        )
-    });
+pub(crate) fn retained_after<I: CompactionItem>(conversation: &[I], cut: usize) -> Vec<I> {
+    let latest_user = conversation.iter().rposition(CompactionItem::is_user);
     let mut retained = Vec::with_capacity(conversation.len() - cut + 1);
     if let Some(user) = latest_user.filter(|&user| user < cut) {
         retained.push(conversation[user].clone());
@@ -213,12 +257,9 @@ pub(crate) struct SummaryPass {
 ///
 /// The route implements it on the `/v1/responses` render, count and worker
 /// path; tests implement it with a scripted counter.
-pub(crate) trait CompactionBackend {
-    /// Prompt tokens of `items` rendered as one Responses request.
-    fn count(
-        &self,
-        items: &[ResponseInputItem],
-    ) -> impl Future<Output = Result<usize, CompactionError>> + Send;
+pub(crate) trait CompactionBackend<I: CompactionItem = ResponseInputItem> {
+    /// Prompt tokens of `items` rendered as one request.
+    fn count(&self, items: &[I]) -> impl Future<Output = Result<usize, CompactionError>> + Send;
 
     /// Generate the handoff for `head` with [`SUMMARY_INSTRUCTION`] appended.
     /// Fails with [`CompactionError::ContextLengthExceeded`] when that prompt
@@ -227,7 +268,7 @@ pub(crate) trait CompactionBackend {
     /// covers both generations.
     fn summarize(
         &self,
-        head: &[ResponseInputItem],
+        head: &[I],
     ) -> impl Future<Output = Result<SummaryPass, CompactionError>> + Send;
 
     /// Whether [`Self::summarize`] on `head` fits the window: its prompt,
@@ -235,7 +276,7 @@ pub(crate) trait CompactionBackend {
     /// may use (a retry's included). Generates nothing.
     fn summary_fits(
         &self,
-        head: &[ResponseInputItem],
+        head: &[I],
     ) -> impl Future<Output = Result<bool, CompactionError>> + Send;
 }
 
@@ -257,9 +298,9 @@ pub(crate) struct CompactionLimits {
 /// A successful compaction: the new context is `instructions`, the summary,
 /// then `retained`.
 #[derive(Debug, Clone)]
-pub(crate) struct CompactionOutcome {
-    pub instructions: Vec<ResponseInputItem>,
-    pub retained: Vec<ResponseInputItem>,
+pub(crate) struct CompactionOutcome<I = ResponseInputItem> {
+    pub instructions: Vec<I>,
+    pub retained: Vec<I>,
     pub summary: SummaryPass,
     pub tokens_before: usize,
     pub tokens_after: usize,
@@ -281,15 +322,15 @@ pub(crate) fn default_keep_tokens(context_tokens: usize) -> usize {
 /// `summarize_in_passes`); a single turn too long for any pass, or a
 /// newest turn that alone fills the window, still fails with
 /// [`CompactionError::ContextLengthExceeded`].
-pub(crate) async fn compact_history<B: CompactionBackend>(
+pub(crate) async fn compact_history<I: CompactionItem, B: CompactionBackend<I>>(
     backend: &B,
-    items: Vec<ResponseInputItem>,
+    items: Vec<I>,
     limits: CompactionLimits,
-) -> Result<CompactionOutcome, CompactionError> {
+) -> Result<CompactionOutcome<I>, CompactionError> {
     let tokens_before = match backend.count(&items).await {
         Ok(tokens) => tokens,
         Err(err) => {
-            tracing::info!(reason = err.reason(), "Responses compaction refused");
+            tracing::info!(reason = err.reason(), "Conversation compaction refused");
             return Err(err);
         }
     };
@@ -299,25 +340,25 @@ pub(crate) async fn compact_history<B: CompactionBackend>(
 /// [`compact_history`] for a caller that already counted `items`
 /// (`tokens_before`) with the same backend, as automatic compaction does to
 /// test its threshold.
-pub(crate) async fn compact_history_counted<B: CompactionBackend>(
+pub(crate) async fn compact_history_counted<I: CompactionItem, B: CompactionBackend<I>>(
     backend: &B,
-    items: Vec<ResponseInputItem>,
+    items: Vec<I>,
     limits: CompactionLimits,
     tokens_before: usize,
-) -> Result<CompactionOutcome, CompactionError> {
+) -> Result<CompactionOutcome<I>, CompactionError> {
     let result = compact_history_inner(backend, items, limits, tokens_before).await;
     if let Err(err) = &result {
-        tracing::info!(reason = err.reason(), "Responses compaction refused");
+        tracing::info!(reason = err.reason(), "Conversation compaction refused");
     }
     result
 }
 
-async fn compact_history_inner<B: CompactionBackend>(
+async fn compact_history_inner<I: CompactionItem, B: CompactionBackend<I>>(
     backend: &B,
-    items: Vec<ResponseInputItem>,
+    items: Vec<I>,
     limits: CompactionLimits,
     tokens_before: usize,
-) -> Result<CompactionOutcome, CompactionError> {
+) -> Result<CompactionOutcome<I>, CompactionError> {
     if tokens_before > limits.context_tokens && !limits.multi_pass {
         return Err(CompactionError::ContextLengthExceeded(format!(
             "input is {tokens_before} tokens, above the {}-token context window; compaction \
@@ -340,8 +381,8 @@ async fn compact_history_inner<B: CompactionBackend>(
         )));
     }
     let (instructions, conversation): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(is_instruction);
-    let boundaries = safe_boundaries(&conversation);
+        items.into_iter().partition(CompactionItem::is_instruction);
+    let boundaries = compaction_boundaries(&conversation);
     if boundaries.is_empty() {
         return Err(CompactionError::NoSplitPoint(
             "nothing to compact: input has no completed turn before the latest one".to_string(),
@@ -383,7 +424,7 @@ async fn compact_history_inner<B: CompactionBackend>(
         keep_tokens = limits.keep_tokens,
         summarized_items = cut,
         retained_items = retained.len(),
-        "Responses compaction started"
+        "Conversation compaction started"
     );
 
     let mut head = instructions.clone();
@@ -393,14 +434,14 @@ async fn compact_history_inner<B: CompactionBackend>(
     } else {
         backend.summarize(&head).await?
     };
-    let Some(summary_item) = summary_message(&summary.text) else {
+    let Some(summary_items) = I::summary(&summary.text) else {
         return Err(CompactionError::SummaryFailed(
             "compaction produced an empty summary; original context preserved".to_string(),
         ));
     };
 
     let mut compacted = instructions.clone();
-    compacted.push(summary_item);
+    compacted.extend(summary_items);
     compacted.extend(retained.iter().cloned());
     let tokens_after = backend.count(&compacted).await?;
     if tokens_after >= tokens_before {
@@ -421,7 +462,7 @@ async fn compact_history_inner<B: CompactionBackend>(
     tracing::info!(
         tokens_before,
         tokens_after,
-        "Responses compaction completed"
+        "Conversation compaction completed"
     );
     Ok(CompactionOutcome {
         instructions,
@@ -446,18 +487,18 @@ async fn compact_history_inner<B: CompactionBackend>(
 ///
 /// Each pass binary-searches its end, since a longer run never fits where a
 /// shorter one does not: `O(log n)` counts of at most one window per pass.
-async fn summarize_in_passes<B: CompactionBackend>(
+async fn summarize_in_passes<I: CompactionItem, B: CompactionBackend<I>>(
     backend: &B,
-    instructions: &[ResponseInputItem],
-    head: &[ResponseInputItem],
+    instructions: &[I],
+    head: &[I],
     limits: CompactionLimits,
 ) -> Result<SummaryPass, CompactionError> {
     let mut pending = head;
-    let mut handoff: Option<ResponseInputItem> = None;
+    let mut handoff = Vec::new();
     let mut total = SummaryPass::default();
     for pass in 1..=MAX_SUMMARY_PASSES {
         let mut prefix = instructions.to_vec();
-        prefix.extend(handoff.take());
+        prefix.append(&mut handoff);
         let chunk = |end: usize| {
             let mut chunk = prefix.clone();
             chunk.extend_from_slice(&pending[..end]);
@@ -492,14 +533,14 @@ async fn summarize_in_passes<B: CompactionBackend>(
         let end = ends[low - 1];
         let input = chunk(end);
         let step = backend.summarize(&input).await?;
-        let Some(item) = summary_message(&step.text) else {
+        let Some(items) = I::summary(&step.text) else {
             return Err(CompactionError::SummaryFailed(format!(
                 "compaction pass {pass} produced an empty summary; original context preserved"
             )));
         };
         let read = backend.count(&input).await?;
         let mut folded = instructions.to_vec();
-        folded.push(item.clone());
+        folded.extend_from_slice(&items);
         let written = backend.count(&folded).await?;
         if written >= read {
             return Err(CompactionError::ContextLengthExceeded(format!(
@@ -518,12 +559,12 @@ async fn summarize_in_passes<B: CompactionBackend>(
             remaining_items = pending.len(),
             read_tokens = read,
             handoff_tokens = written,
-            "Responses compaction pass completed"
+            "Conversation compaction pass completed"
         );
         if pending.is_empty() {
             return Ok(total);
         }
-        handoff = Some(item);
+        handoff = items;
     }
     Err(CompactionError::ContextLengthExceeded(format!(
         "the history needs more than {MAX_SUMMARY_PASSES} summary passes to fit the {}-token \

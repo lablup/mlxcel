@@ -196,3 +196,110 @@ fn untruncatable_whole_entry_hit_falls_back_to_cold_prefill() {
     assert_eq!(queued.prefill_start_offset, 0);
     assert_eq!(queued.already_cached_tokens, 0);
 }
+
+/// APC store (16-token blocks) plus a cycle-Llama scheduler on `storage`,
+/// with one finished turn donated. Returns the scheduler, the next turn's
+/// prompt (the stored conversation plus new text), and the stored entry's
+/// length, which the test asserts is not block-aligned.
+fn non_aligned_entry_fixture(
+    storage: crate::server::config::DecodeStorageBackend,
+) -> (BatchScheduler, Vec<i32>, usize) {
+    use super::scheduler_prompt_cache_metrics_tests::{production_scheduler, run_turn};
+    use super::scheduler_prompt_lookup_tests::cycle_llama;
+    use crate::server::prompt_cache::{ApcConfig, ApcHashAlgo, PromptCacheConfig};
+    use crate::server::state::BatchMetrics;
+
+    let apc = ApcConfig {
+        enabled: true,
+        block_size: APC_BLOCK,
+        num_blocks: None,
+        hash: ApcHashAlgo::Sha256,
+    };
+    let store = Arc::new(PromptCacheStore::with_config(
+        PromptCacheConfig::new(true, 1 << 20, 32, std::time::Duration::from_secs(600), 4)
+            .with_apc(apc),
+    ));
+    let metrics = Arc::new(BatchMetrics::new());
+    let mut sched = production_scheduler(
+        crate::LoadedModel::Llama(cycle_llama()),
+        Vec::new(),
+        storage,
+        &metrics,
+        Arc::clone(&store),
+    );
+
+    // The fixture's vocabulary is 16 tokens, so the prompt cycles.
+    let first: Vec<i32> = (0..30).map(|t| t % 16).collect();
+    let turn1 = run_turn(&mut sched, &first, 5);
+    let mut stored = first.clone();
+    stored.extend_from_slice(&turn1.generated_token_ids);
+    assert_eq!(store.len(), 1, "turn 1 donated one entry");
+
+    // Turn 3 of an image chat: the stored conversation plus the new turn.
+    let mut next = stored.clone();
+    next.extend([3, 4, 5, 6, 7]);
+    let ctx = cache_ctx();
+    let key = BatchScheduler::compose_prompt_cache_key(&ctx, &next, None);
+    let entry_len = store
+        .lookup_longest_prefix(&key, &next)
+        .expect("the stored conversation is a prefix of the next turn")
+        .0
+        .tokens
+        .len();
+    assert_ne!(
+        entry_len % APC_BLOCK,
+        0,
+        "the stored entry is not block-aligned"
+    );
+    assert!(stored.starts_with(&next[..entry_len]));
+    (sched, next, entry_len)
+}
+
+const APC_BLOCK: usize = 16;
+
+/// A multimodal request (`require_whole_entry`) must adopt a stored dense
+/// entry whose length is not a multiple of the APC block size (issue #3909).
+///
+/// Before the fix the APC lookup floored every match to a 16-token block, so a
+/// 35-token entry matched 32, the #124 whole-entry rule declined it, and a
+/// Granite Docling chat turn 3 reported `cached_tokens: 0`. The store now
+/// verifies the entry's partial tail block, reports the whole entry, and the
+/// adopt goes through. A text request (`require_whole_entry == false`) gains
+/// the same whole-entry reuse.
+#[test]
+fn multimodal_request_adopts_non_aligned_whole_entry_under_apc() {
+    let (mut sched, next, entry_len) =
+        non_aligned_entry_fixture(crate::server::config::DecodeStorageBackend::Dense);
+    let (seq_id, adopted) = sched
+        .try_adopt_cached_prefix(&cache_ctx(), &next, true)
+        .adopted()
+        .expect("a verified whole-entry match must be adopted under require_whole_entry");
+    assert_eq!(adopted, entry_len, "the whole entry is adopted");
+    sched.release_sequence_caches(seq_id);
+}
+
+/// On the paged backend the adopt floors to the 32-token pool block, which
+/// would leave the end of a non-aligned entry (possibly media placeholders)
+/// for the token-path suffix. A multimodal request must decline; a text
+/// request still adopts the floored prefix (issue #3909).
+#[test]
+fn multimodal_request_declines_a_pool_floored_whole_entry() {
+    let (mut sched, next, entry_len) =
+        non_aligned_entry_fixture(crate::server::config::DecodeStorageBackend::Paged);
+    assert!(
+        sched
+            .try_adopt_cached_prefix(&cache_ctx(), &next, true)
+            .adopted()
+            .is_none(),
+        "a floored multimodal adopt must decline"
+    );
+    let (seq_id, adopted) = sched
+        .try_adopt_cached_prefix(&cache_ctx(), &next, false)
+        .adopted()
+        .expect("a text request adopts the floored prefix");
+    assert!(
+        adopted < entry_len,
+        "the paged adopt floors to the pool block"
+    );
+    sched.release_sequence_caches(seq_id);
+}

@@ -496,3 +496,81 @@ fn state_checkpoints_do_not_depend_on_apc() {
     assert_eq!(run(false), 20);
     assert_eq!(run(true), run(false));
 }
+
+// Issue #3909: a stored entry whose length is not a multiple of the APC block
+// size must still match in full when the request extends it, because the
+// stored chain's partial tail block can be verified like any other block.
+// Before the fix the match floored to 32 of 35, and the multimodal
+// whole-entry rule (#124) then declined every such entry.
+#[test]
+fn apc_whole_entry_match_covers_non_aligned_entry_tail() {
+    let store = PromptCacheStore::with_config(apc_on_config());
+    let mm = multimodal_digest_from_vecs(&[], &[]);
+
+    let stored: Vec<i32> = (0..35).collect();
+    store
+        .insert(
+            &PromptCacheKey::new_full("model", None, "tpl", None, mm, &stored),
+            CacheEntry::new_for_test(stored.clone(), 1024),
+        )
+        .expect("insert stored entry");
+
+    let mut extends = stored.clone();
+    extends.extend(500..505);
+    assert_eq!(extends.len(), 40);
+    let key = PromptCacheKey::new_full("model", None, "tpl", None, mm, &extends);
+    let (entry, matched) = store
+        .lookup_longest_prefix(&key, &extends)
+        .expect("a request extending the entry must hit");
+    assert_eq!(entry.tokens.len(), 35);
+    assert_eq!(
+        matched, 35,
+        "the verified partial tail block must lift the match to the whole entry"
+    );
+
+    // Last entry token differs: the tail block diverges, so the match stays
+    // floored at the last agreeing full block.
+    let mut diverges = extends.clone();
+    diverges[34] = 9_999;
+    let key = PromptCacheKey::new_full("model", None, "tpl", None, mm, &diverges);
+    let (_, matched) = store
+        .lookup_longest_prefix(&key, &diverges)
+        .expect("the shared full blocks still hit");
+    assert_eq!(
+        matched, 32,
+        "a diverging tail keeps the block-floored match"
+    );
+}
+
+// Issue #3909: the tail block hash folds in the multimodal digest, so a
+// request with the same tokens but a different image cannot borrow the
+// whole-entry extension (it misses at the bucket level or at block 0).
+#[test]
+fn apc_whole_entry_tail_check_respects_multimodal_digest() {
+    let store = PromptCacheStore::with_config(apc_on_config());
+    let image_a = multimodal_digest(&[b"image-a"], &[]);
+    let image_b = multimodal_digest(&[b"image-b"], &[]);
+
+    let stored: Vec<i32> = (0..35).collect();
+    store
+        .insert(
+            &PromptCacheKey::new_full("model", None, "tpl", None, image_a, &stored),
+            CacheEntry::new_for_test(stored.clone(), 1024),
+        )
+        .expect("insert stored entry");
+
+    let mut request = stored.clone();
+    request.extend(500..505);
+    let key_a = PromptCacheKey::new_full("model", None, "tpl", None, image_a, &request);
+    let (_, matched) = store
+        .lookup_longest_prefix(&key_a, &request)
+        .expect("same image hits");
+    assert_eq!(matched, 35);
+
+    let key_b = PromptCacheKey::new_full("model", None, "tpl", None, image_b, &request);
+    let matched_b = store
+        .lookup_longest_prefix(&key_b, &request)
+        .map(|(_, m)| m)
+        .unwrap_or(0);
+    assert_eq!(matched_b, 0, "a different image must not match any block");
+}

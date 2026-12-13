@@ -1961,6 +1961,21 @@ fn serve_video_frame_knobs_parse_from_flags_and_envs() {
 }
 
 #[test]
+fn serve_max_video_decode_bytes_parses_with_a_4_gib_default() {
+    // Issue #3879: the per-request decoded-video budget on `mlxcel serve`.
+    let _lock = cli_env_lock();
+    assert_eq!(
+        parse_serve_args(&[]).max_video_decode_bytes,
+        mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES
+    );
+    assert_eq!(mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES, 4 << 30);
+    let args = parse_serve_args(&["--max-video-decode-bytes", "1048576"]);
+    assert_eq!(args.max_video_decode_bytes, 1_048_576);
+    let _env = ScopedEnv::set(&[("MLXCEL_VIDEO_MAX_DECODE_BYTES", "2048")]);
+    assert_eq!(parse_serve_args(&[]).max_video_decode_bytes, 2048);
+}
+
+#[test]
 fn generate_video_frame_knobs_parse_from_flags_and_envs() {
     // The one-shot front carries the same knob on the CLI's ordered-image
     // fallback (issue #2399); the fields live on the flattened

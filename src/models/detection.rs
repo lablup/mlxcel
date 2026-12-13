@@ -741,6 +741,7 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
             | ModelType::Qwen35MoeVLM
             | ModelType::Qwen4ExpVLM
             | ModelType::MiMoV2VLM
+            | ModelType::Glm5NextVLM
     )
 }
 
@@ -993,6 +994,20 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35,
             ModelType::Qwen35VLM,
         ),
+        // SenseNova-Loop (#3217): a Qwen 3.5 VLM with a looped, mHC-routed
+        // decoder. No text-only release exists, so a config without a vision
+        // tower is refused rather than loaded through a path that would drop
+        // the loop.
+        "sensenova_loop" => {
+            if has_vision_config(v) {
+                Ok(ModelType::SenseNovaLoopVLM)
+            } else {
+                Err(anyhow::anyhow!(
+                    "SenseNova Loop (sensenova_loop) config.json has no vision_config; only the \
+                     vision-language release (SenseNovaLoopForConditionalGeneration) is supported"
+                ))
+            }
+        }
         // Prism's Hadamard-rotated Qwen3.5 packs (Ternary Bonsai 2). The pack
         // schema decides the layout: schema 1 is the text-only mlx-lm keying,
         // schema 2 the mlx-vlm vision-language one. Without a schema, fall back
@@ -1332,6 +1347,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         }
         "glm4v" => Ok(ModelType::Glm4v),
         "glm4v_moe" => Ok(ModelType::Glm4vMoe),
+        // GLM-5 Next (GLM-5.3-Flash, issue #2403): always the VLM; the text
+        // stack has no standalone export.
+        "glm5_next" => Ok(ModelType::Glm5NextVLM),
         "glm_ocr" => Ok(ModelType::GlmOcr),
         // Text-only Youtu-LLM. The vendor checkpoint labels itself `youtu` and
         // a community conversion `youtu_llm`; both were rejected outright

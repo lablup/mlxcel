@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlxcel_core::drafter::DrafterKind;
@@ -276,12 +276,110 @@ pub(crate) fn context_exceeded_message(request_tokens: usize, max: usize) -> Str
     )
 }
 
-/// One-shot HTTP admission signal. Clones share a single sender, not multiple
-/// acknowledgements. Providers remove this from generation options before enqueue.
+/// A request-local gate on the expanded media prompt. Once the scheduler
+/// takes the check, leaving that scope acknowledges admission processing.
+/// Worker errors remain on the generation channel.
 #[derive(Debug, Clone)]
-pub struct AdmissionNotification(Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<()>>>>>);
+pub(crate) struct ExpandedPromptCheck {
+    pub(crate) context: usize,
+    trigger: usize,
+    compaction_tokens: Arc<std::sync::atomic::AtomicUsize>,
+    worker: Option<mpsc::Sender<Option<usize>>>,
+}
+
+impl ExpandedPromptCheck {
+    pub(crate) fn new(context: usize, trigger: usize) -> Self {
+        Self {
+            context,
+            trigger,
+            compaction_tokens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            worker: None,
+        }
+    }
+
+    pub(crate) fn worker_channel(&mut self) -> mpsc::Receiver<Option<usize>> {
+        let (sender, receiver) = mpsc::channel();
+        self.worker = Some(sender);
+        receiver
+    }
+
+    pub(crate) fn message(&self, tokens: usize) -> String {
+        if tokens >= self.context {
+            context_exceeded_message(tokens, self.context)
+        } else {
+            format!(
+                "request ({tokens} tokens) reached the compaction threshold ({})",
+                self.trigger
+            )
+        }
+    }
+
+    pub(crate) fn compaction_tokens(&self) -> Option<usize> {
+        let tokens = self.compaction_tokens.load(Ordering::Acquire);
+        (tokens != 0).then_some(tokens)
+    }
+}
+
+pub(crate) struct ExpandedPromptAdmission {
+    check: ExpandedPromptCheck,
+    overflow: Option<usize>,
+}
+
+impl ExpandedPromptAdmission {
+    pub(crate) fn check(&mut self, tokens: usize) -> bool {
+        if tokens < self.check.trigger {
+            return true;
+        }
+        self.overflow = Some(tokens);
+        false
+    }
+
+    pub(crate) fn message(&self, tokens: usize) -> String {
+        self.check.message(tokens)
+    }
+}
+
+impl Drop for ExpandedPromptAdmission {
+    fn drop(&mut self) {
+        if !thread::panicking()
+            && let Some(worker) = self.check.worker.take()
+        {
+            let _ = worker.send(self.overflow);
+        }
+    }
+}
+
+type HttpAdmissionSender = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<()>>>>>;
+
+/// Provider-owned HTTP acknowledgement and optional scheduler context check.
+#[derive(Debug, Clone)]
+pub struct AdmissionNotification {
+    http: Option<HttpAdmissionSender>,
+    expanded: Option<ExpandedPromptCheck>,
+}
 
 impl AdmissionNotification {
+    pub(crate) fn install_expanded_check(
+        options: &mut ServerGenerateOptions,
+        check: Option<ExpandedPromptCheck>,
+    ) {
+        if let Some(check) = check {
+            options.admission_notification = Some(Self {
+                http: None,
+                expanded: Some(check),
+            });
+        }
+    }
+
+    pub(crate) fn take_expanded_check(
+        options: &mut ServerGenerateOptions,
+    ) -> Option<ExpandedPromptAdmission> {
+        Some(ExpandedPromptAdmission {
+            check: options.admission_notification.as_mut()?.expanded.take()?,
+            overflow: None,
+        })
+    }
+
     fn complete<T>(self, result: &Result<T>) {
         let result = match result {
             Ok(_) => Ok(()),
@@ -301,7 +399,8 @@ impl AdmissionNotification {
                 }
             }
         };
-        if let Ok(mut sender) = self.0.lock()
+        if let Some(http) = self.http
+            && let Ok(mut sender) = http.lock()
             && let Some(sender) = sender.take()
         {
             let _ = sender.send(result);
@@ -321,8 +420,13 @@ impl AdmissionWaiter {
     // Used by: NemotronH (guarded), all other serving models (immediate bypass).
     pub(crate) fn arm(options: &mut ServerGenerateOptions, cancelled: Arc<AtomicBool>) -> Self {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        options.admission_notification =
-            Some(AdmissionNotification(Arc::new(Mutex::new(Some(sender)))));
+        let notification = options
+            .admission_notification
+            .get_or_insert(AdmissionNotification {
+                http: None,
+                expanded: None,
+            });
+        notification.http = Some(Arc::new(Mutex::new(Some(sender))));
         Self {
             receiver: Some(receiver),
             cancelled,
@@ -346,6 +450,57 @@ impl Drop for AdmissionWaiter {
     fn drop(&mut self) {
         if !self.admitted {
             self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Ties blocking worker work to the async caller that owns this guard.
+#[derive(Default)]
+pub(crate) struct CancelOnDrop(Arc<AtomicBool>);
+
+impl CancelOnDrop {
+    pub(crate) fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn await_expanded_admission(
+    receiver: &mpsc::Receiver<Option<usize>>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Result<Option<usize>> {
+    let started = Instant::now();
+    loop {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "request cancelled before media admission"
+        );
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(overflow) => {
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Acquire),
+                    "request cancelled before media admission"
+                );
+                return Ok(overflow);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow::Error::new(ChatWorkerGoneError));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= timeout => {
+                cancelled.store(true, Ordering::Release);
+                anyhow::bail!(
+                    "model worker did not complete media admission within {}s",
+                    timeout.as_secs()
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -2136,6 +2291,7 @@ impl ModelProvider {
             Vec::new(),
             MediaRequestMetadata::default(),
             Some(RequestRuntimeDefaults::from_live(live)),
+            None,
             on_prefill,
         )
     }
@@ -2205,31 +2361,7 @@ impl ModelProvider {
             videos,
             media,
             None,
-            |_| {},
-        )
-    }
-
-    /// Prepared HTTP generation with one captured live-settings snapshot.
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_with_media_and_videos_declared_live(
-        &self,
-        prompt: String,
-        options: ServerGenerateOptions,
-        images: Vec<Vec<u8>>,
-        audio: Vec<Vec<u8>>,
-        videos: Vec<ResolvedVideo>,
-        media: MediaRequestMetadata,
-        live: &crate::server::LiveSettings,
-    ) -> Result<GenerationResult> {
-        self.generate_with_media_and_videos_declared_runtime(
-            prompt,
-            options,
-            images,
-            audio,
-            videos,
-            media,
-            Some(RequestRuntimeDefaults::from_live(live)),
+            None,
             |_| {},
         )
     }
@@ -2259,6 +2391,36 @@ impl ModelProvider {
             videos,
             media,
             Some(RequestRuntimeDefaults::from_live(live)),
+            None,
+            on_prefill,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_with_media_and_videos_declared_live_cancellable<P>(
+        &self,
+        prompt: String,
+        options: ServerGenerateOptions,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        videos: Vec<ResolvedVideo>,
+        media: MediaRequestMetadata,
+        live: &crate::server::LiveSettings,
+        cancelled: Arc<AtomicBool>,
+        on_prefill: P,
+    ) -> Result<GenerationResult>
+    where
+        P: FnMut(PrefillStats),
+    {
+        self.generate_with_media_and_videos_declared_runtime(
+            prompt,
+            options,
+            images,
+            audio,
+            videos,
+            media,
+            Some(RequestRuntimeDefaults::from_live(live)),
+            Some(cancelled),
             on_prefill,
         )
     }
@@ -2273,6 +2435,7 @@ impl ModelProvider {
         videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         runtime: Option<RequestRuntimeDefaults>,
+        cancelled: Option<Arc<AtomicBool>>,
         on_prefill: P,
     ) -> Result<GenerationResult>
     where
@@ -2288,11 +2451,17 @@ impl ModelProvider {
             audio,
             videos,
             media,
-            Arc::new(AtomicBool::new(false)),
+            cancelled.clone().unwrap_or_default(),
             runtime,
             QueueReservationMode::Auto,
         )?;
-        drain_generation_events_observing_prefill(response_rx, timeout, |_| {}, on_prefill)
+        drain_generation_events_observing_prefill(
+            response_rx,
+            timeout,
+            cancelled.as_deref(),
+            |_| {},
+            on_prefill,
+        )
     }
 
     /// Generate text with streaming callback
@@ -2833,6 +3002,17 @@ impl ModelProvider {
         )
     }
 
+    pub(crate) fn prompt_tokenizer_or<'a>(
+        &'a self,
+        fallback: &'a crate::tokenizer::MlxcelTokenizer,
+    ) -> &'a crate::tokenizer::MlxcelTokenizer {
+        self.prompt_tokenizer.as_deref().unwrap_or(fallback)
+    }
+
+    pub(crate) fn can_check_expanded_prompt(&self) -> bool {
+        self.batch_metrics.scheduler_admission_is_ready()
+    }
+
     // Used by: all serving models via every generation HTTP dialect and in-process callers.
     #[allow(clippy::too_many_arguments)]
     fn send_generate_request_with_cancellation_and_metadata(
@@ -2849,17 +3029,11 @@ impl ModelProvider {
     ) -> Result<mpsc::Receiver<GenerateEvent>> {
         let mut options = options;
         let mut notification = options.admission_notification.take();
-        // Media requests keep their existing streaming semantics: this
-        // handshake must not wait for their worker's first event or reclassify
-        // asynchronous errors that previously followed SSE headers. A text
-        // request answers it from the dispatch below, which waits for the
-        // worker only under request-memory admission, so a prompt the
-        // dispatch can already refuse gets a real status code (#2877).
-        if (!images.is_empty() || !audio.is_empty() || !videos.is_empty())
-            && let Some(notification) = notification.take()
-        {
-            notification.complete(&Ok(()));
-        }
+        let is_media = !images.is_empty() || !audio.is_empty() || !videos.is_empty();
+        let expanded_check = notification
+            .as_mut()
+            .and_then(|admission| admission.expanded.take());
+        AdmissionNotification::install_expanded_check(&mut options, expanded_check);
         let result = self.send_generate_request_with_cancellation_and_metadata_inner(
             prompt,
             options,
@@ -2872,7 +3046,18 @@ impl ModelProvider {
             queue_reservation_mode,
         );
         if let Some(notification) = notification {
-            notification.complete(&result);
+            if is_media
+                && result.as_ref().err().is_some_and(|error| {
+                    error
+                        .downcast_ref::<crate::server::media::MediaCardinalityError>()
+                        .is_some()
+                })
+            {
+                // Resolved-media errors have historically been reported in the stream.
+                notification.complete(&Ok(()));
+            } else {
+                notification.complete(&result);
+            }
         }
         result
     }
@@ -2995,6 +3180,20 @@ impl ModelProvider {
             QueueReservationMode::PreReserved(reservation) => reservation,
         };
 
+        let expanded_admission = options
+            .admission_notification
+            .as_mut()
+            .and_then(|admission| admission.expanded.as_mut())
+            .map(|check| (check.clone(), check.worker_channel()));
+
+        let admission_timeout = runtime
+            .as_ref()
+            .map_or(self.decode_hang_timeout, |runtime| runtime.decode_timeout);
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "request cancelled before dispatch"
+        );
+
         if self
             .request_tx
             .send(ModelRequest::Generate {
@@ -3015,6 +3214,13 @@ impl ModelProvider {
             return Err(anyhow::Error::new(ChatWorkerGoneError));
         }
 
+        if let Some((check, receiver)) = expanded_admission
+            && let Some(tokens) =
+                await_expanded_admission(&receiver, &cancelled, admission_timeout)?
+        {
+            check.compaction_tokens.store(tokens, Ordering::Release);
+            anyhow::bail!(check.message(tokens));
+        }
         let admission = if wait_for_admission {
             await_request_admission(&response_rx, &cancelled)
         } else {
@@ -3287,6 +3493,7 @@ where
 pub(super) fn drain_generation_events_observing_prefill<F, P>(
     response_rx: mpsc::Receiver<GenerateEvent>,
     decode_hang_timeout: Duration,
+    cancelled: Option<&AtomicBool>,
     mut on_token: F,
     mut on_prefill: P,
 ) -> Result<GenerationResult>
@@ -3296,8 +3503,11 @@ where
 {
     let mut accumulated_logprobs: Vec<TokenLogprobData> = Vec::new();
 
-    let mut result =
-        drain_generation_events_impl(&response_rx, decode_hang_timeout, |event| match event {
+    let mut result = drain_generation_events_until_cancelled(
+        &response_rx,
+        decode_hang_timeout,
+        cancelled,
+        |event| match event {
             GenerateEvent::Token(token, _) => {
                 if !token.is_empty() {
                     on_token(token);
@@ -3319,7 +3529,8 @@ where
             GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
             GenerateEvent::Admitted => Ok(None),
             GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
-        })?;
+        },
+    )?;
 
     if !accumulated_logprobs.is_empty() {
         result.logprobs = Some(accumulated_logprobs);
@@ -3461,40 +3672,59 @@ where
 pub(super) fn drain_generation_events_impl<H>(
     response_rx: &mpsc::Receiver<GenerateEvent>,
     decode_hang_timeout: Duration,
+    handler: H,
+) -> Result<GenerationResult>
+where
+    H: FnMut(GenerateEvent) -> Result<Option<GenerationResult>>,
+{
+    drain_generation_events_until_cancelled(response_rx, decode_hang_timeout, None, handler)
+}
+
+fn drain_generation_events_until_cancelled<H>(
+    response_rx: &mpsc::Receiver<GenerateEvent>,
+    decode_hang_timeout: Duration,
+    cancelled: Option<&AtomicBool>,
     mut handler: H,
 ) -> Result<GenerationResult>
 where
     H: FnMut(GenerateEvent) -> Result<Option<GenerationResult>>,
 {
-    // True once any token, logprob-token, or Done event has been seen.
-    // `Done` may arrive before any token (e.g. max_tokens=0 guard), so the
-    // flag reflects "the decode phase has begun" rather than "a token arrived".
     let mut decode_phase_started = false;
 
     loop {
-        // Phase 1: infinite wait during prefill.
-        // Phase 2: bounded wait during decode to detect hangs.
-        let event = if decode_phase_started {
-            match response_rx.recv_timeout(decode_hang_timeout) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(anyhow::anyhow!(
+        let started = Instant::now();
+        let event = loop {
+            anyhow::ensure!(
+                !cancelled.is_some_and(|token| token.load(Ordering::Acquire)),
+                "request cancelled during generation"
+            );
+            let remaining =
+                decode_phase_started.then(|| decode_hang_timeout.saturating_sub(started.elapsed()));
+            let poll = Duration::from_millis(100);
+            let received = match (remaining, cancelled) {
+                (Some(remaining), Some(_)) => response_rx.recv_timeout(remaining.min(poll)),
+                (Some(remaining), None) => response_rx.recv_timeout(remaining),
+                (None, Some(_)) => response_rx.recv_timeout(poll),
+                (None, None) => response_rx
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match received {
+                Ok(event) => break event,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow::Error::new(ChatWorkerGoneError));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if decode_phase_started && started.elapsed() >= decode_hang_timeout =>
+                {
+                    anyhow::bail!(
                         "model worker did not produce a token within {}s after decode started; \
                          possible hang or crash. \
                          Increase --timeout if this model legitimately takes longer.",
                         decode_hang_timeout.as_secs()
-                    ));
+                    );
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(anyhow::Error::new(ChatWorkerGoneError));
-                }
-            }
-        } else {
-            // Prefill may take minutes for very large prompts — wait without
-            // any timeout so we never spuriously abort a valid request.
-            match response_rx.recv() {
-                Ok(ev) => ev,
-                Err(_) => return Err(anyhow::Error::new(ChatWorkerGoneError)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         };
 

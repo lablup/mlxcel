@@ -494,6 +494,9 @@ pub struct ServerStartupConfig {
     pub max_image_height: u32,
     /// Maximum decoder allocation budget passed to `image::Limits`.
     pub max_image_decode_alloc_bytes: u64,
+    /// Per-request decoded-video budget in bytes (`--max-video-decode-bytes`,
+    /// issue #3879), summed over every clip of one request.
+    pub max_video_decode_bytes: u64,
 
     // Elastic pipeline-parallel repartitioning.
     /// When `true`, the runtime constructs the elastic repartition coordinator
@@ -909,6 +912,7 @@ impl Default for ServerStartupConfig {
             max_image_width: crate::server::DEFAULT_MAX_IMAGE_WIDTH,
             max_image_height: crate::server::DEFAULT_MAX_IMAGE_HEIGHT,
             max_image_decode_alloc_bytes: crate::server::DEFAULT_MAX_IMAGE_DECODE_ALLOC_BYTES,
+            max_video_decode_bytes: crate::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
             enable_elastic_pp: false,
             elastic_pp_drain_timeout: 120,
             elastic_pp_pressure_fraction: 0.92,
@@ -4052,6 +4056,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     if !image_only {
         crate::loading::maybe_disable_cuda_graphs_for_model_for_path(&startup.model_path);
         validate_muse_glimmer_unsupported_startup(&startup)?;
+        validate_sensenova_loop_unsupported_startup(&startup)?;
         validate_nld_generation_mode_startup(&startup)?;
     }
 
@@ -4062,6 +4067,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
         max_height: startup.max_image_height,
         max_decode_alloc_bytes: startup.max_image_decode_alloc_bytes,
     });
+    super::media::configure_max_video_decode_bytes(startup.max_video_decode_bytes);
 
     // Axis A weight-load surgery. Install the
     // pipeline *before* worker startup so the spawned model loader
@@ -5429,3 +5435,7 @@ mod tests;
 #[cfg(test)]
 #[path = "muse_glimmer_startup_guard_tests.rs"]
 mod muse_glimmer_startup_guard_tests;
+
+#[path = "sensenova_startup_guard.rs"]
+mod sensenova_startup_guard;
+pub(crate) use sensenova_startup_guard::validate_sensenova_loop_unsupported_startup;

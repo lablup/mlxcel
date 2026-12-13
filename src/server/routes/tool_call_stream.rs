@@ -21,6 +21,7 @@
 //!
 //! Used by: routes/chat, routes/responses
 
+use crate::server::qwen4_output_markers::ThinkControls;
 use crate::server::responses_translator::short_uuid;
 use crate::server::streaming_responses::ResponseStreamEmitter;
 use crate::server::tool_calls::incremental::{IncrementalToolCallStreamer, ToolCallStreamEvent};
@@ -64,11 +65,17 @@ impl ChatToolCallStream {
     pub(crate) fn feed(
         &mut self,
         token: &str,
+        controls: Option<&ThinkControls>,
+        token_id: Option<i32>,
         request_id: &str,
         model: &str,
         out: &mut Vec<ChatCompletionChunk>,
     ) {
-        for event in self.streamer.feed(token) {
+        let events = match controls {
+            Some(controls) => controls.feed_streamer(&mut self.streamer, token, token_id),
+            None => self.streamer.feed(token),
+        };
+        for event in events {
             if self.streamer.is_inkling() {
                 if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
                     let ends = self.fragment_ends.entry(index).or_default();
@@ -240,10 +247,16 @@ impl ResponsesToolCallStream {
     pub(crate) fn feed(
         &mut self,
         token: &str,
+        controls: Option<&ThinkControls>,
+        token_id: Option<i32>,
         em: &mut ResponseStreamEmitter,
     ) -> Vec<ResponseStreamEvent> {
         let mut out = Vec::new();
-        for event in self.streamer.feed(token) {
+        let events = match controls {
+            Some(controls) => controls.feed_streamer(&mut self.streamer, token, token_id),
+            None => self.streamer.feed(token),
+        };
+        for event in events {
             match event {
                 ToolCallStreamEvent::Start { name, id, .. } => {
                     // A function-call item follows the items before it: close
@@ -480,6 +493,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_streamer_ignores_spelled_thinking_markers() {
+        let controls = ThinkControls::for_model(
+            true,
+            &crate::tokenizer::ThinkingMarkers {
+                think_start: Some("<think>".into()),
+                think_end: Some("</think>".into()),
+                think_start_tokens: Some(vec![248068]),
+                think_end_tokens: Some(vec![248069]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tools = [serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "weather"}
+        }))
+        .unwrap()];
+        let mut chat = ChatToolCallStream::new(&tools, None, true);
+        let mut responses = ResponsesToolCallStream::new(&tools, None, true);
+        let mut emitter = ResponseStreamEmitter::new();
+        let mut chunks = Vec::new();
+        let mut events = Vec::new();
+        let mut raw = String::new();
+        let mut ranges = Vec::new();
+
+        let mut feed = |piece: &str, id| {
+            if let Some(range) = controls.marker_range(piece, id, raw.len()) {
+                ranges.push(range);
+            }
+            raw.push_str(piece);
+            chat.feed(piece, Some(&controls), id, "request", "model", &mut chunks);
+            events.extend(responses.feed(piece, Some(&controls), id, &mut emitter));
+            (chunks.len(), events.len())
+        };
+        let hidden_call =
+            r#"<tool_call>{"name":"weather","arguments":{"city":"hidden"}}</tool_call>"#;
+        for piece in ["reasoning <", "/think", ">", hidden_call] {
+            assert_eq!(feed(piece, Some(361)), (0, 0));
+        }
+
+        // The detokenizer can release a literal prefix together with a real close.
+        let close_with_prefix = format!("</think>{hidden_call}</think>");
+        assert_eq!(feed(&close_with_prefix, Some(248069)), (0, 0));
+        for piece in ["visible <", "think", ">"] {
+            assert_eq!(feed(piece, Some(361)), (0, 0));
+        }
+        let (chat_live, responses_live) = feed(
+            r#"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>"#,
+            Some(361),
+        );
+        assert!(chat_live > 0 && responses_live > 0);
+        let chat_has_live_arguments = chunks
+            .iter()
+            .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+            .any(|delta| !delta.is_empty());
+        assert!(chat_has_live_arguments);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } if !delta.is_empty()
+        )));
+
+        let shaping = crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+            Some(&controls),
+            &raw,
+            &ranges,
+        );
+        let (mut parsed, origins) =
+            tool_calls::parse_tool_calls_for_stream(&shaping.text, Some(&tools), true);
+        shaping.unmask_parsed(&mut parsed);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let mut response_calls = parsed.tool_calls.clone();
+        chunks.extend(chat.finish(&mut parsed.tool_calls, &origins, "request", "model"));
+        events.extend(responses.finish(
+            &mut response_calls,
+            &origins,
+            &mut emitter,
+            "request",
+            false,
+        ));
+
+        let chat_arguments: String = chunks
+            .iter()
+            .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+            .collect();
+        let response_arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chat_arguments, parsed.tool_calls[0].arguments);
+        assert_eq!(response_arguments, parsed.tool_calls[0].arguments);
+
+        let mut chat = ChatToolCallStream::new(&tools, None, true);
+        let mut chunks = Vec::new();
+        chat.feed(
+            "</think>",
+            Some(&controls),
+            None,
+            "request",
+            "model",
+            &mut chunks,
+        );
+        chat.feed(
+            hidden_call,
+            Some(&controls),
+            None,
+            "request",
+            "model",
+            &mut chunks,
+        );
+        assert!(!chunks.is_empty(), "missing ids use text-marker matching");
+    }
+
+    #[test]
     fn truncated_inkling_arguments_do_not_emit_done() {
         let tools = [serde_json::from_value(serde_json::json!({
             "type": "function", "function": {"name": "weather"}
@@ -491,7 +623,7 @@ mod tests {
         );
         let mut responses = ResponsesToolCallStream::new(&tools, None, false);
         let mut emitter = ResponseStreamEmitter::new();
-        responses.feed(raw, &mut emitter);
+        responses.feed(raw, None, None, &mut emitter);
         let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
         let events = responses.finish(&mut [], &[], &mut emitter, "request", truncated);
         assert!(
@@ -510,7 +642,7 @@ mod tests {
         let raw = r#"<tool_call>{"name":"weather","arguments":{"city":"Par"#;
         let mut responses = ResponsesToolCallStream::new(&tools, None, false);
         let mut emitter = ResponseStreamEmitter::new();
-        responses.feed(raw, &mut emitter);
+        responses.feed(raw, None, None, &mut emitter);
         let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
         let events = responses.finish(&mut [], &[], &mut emitter, "request", truncated);
         assert!(matches!(events.as_slice(), [
@@ -536,8 +668,8 @@ mod tests {
             let mut events = Vec::new();
             for fragment in raw.as_bytes().chunks(1) {
                 let token = std::str::from_utf8(fragment).unwrap();
-                chat.feed(token, "request", "model", &mut chunks);
-                events.extend(responses.feed(token, &mut emitter));
+                chat.feed(token, None, None, "request", "model", &mut chunks);
+                events.extend(responses.feed(token, None, None, &mut emitter));
             }
             assert!(
                 chunks.is_empty(),

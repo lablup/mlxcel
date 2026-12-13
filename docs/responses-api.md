@@ -564,8 +564,7 @@ malformed `context_management` (not an array, more than one entry, a `type`
 other than `compaction`, or a `compact_threshold` that is not an integer from
 1 to 100000000) returns 400 `invalid_request_error`.
 
-Not implemented: automatic compaction on `/v1/chat/completions` and
-`/v1/messages`.
+See [Chat Completions and Messages compaction](#chat-completions-and-messages-compaction) for those routes.
 
 ### `compaction_trigger`
 
@@ -589,6 +588,51 @@ full history in `input`, so `previous_response_id` and `conversation` return
 trigger, and `background: true` (the answer is synchronous). Nothing is stored,
 matching `POST /v1/responses/compact`, so `store` has no effect. A trigger in
 the input of `POST /v1/responses/compact` itself is a 400.
+
+### Chat Completions and Messages compaction
+
+The single-node server also compacts chat histories for
+`POST /v1/chat/completions` and `POST /v1/messages`. It counts the rendered
+prompt against the loaded model's effective per-request window. A chat
+history that leaves no room for output triggers compaction. Either route
+accepts the mlxcel request extension below to start earlier, once the input
+count reaches the threshold.
+
+```json
+{"context_management": [{"type": "compaction", "compact_threshold": 24000}]}
+```
+
+Omit the field or send `null` to compact only at the window limit. Send
+`"context_management": []` to bypass compaction and use the route's normal
+prompt admission. Messages accepts the same array as Chat Completions.
+The Responses-specific `compaction_trigger` input item is outside this
+extension. On Messages, Anthropic's own object-shaped `context_management`
+(the `edits` context editing beta) is ignored, as it was before compaction
+existed: it neither fails validation nor disables compaction.
+
+Compaction keeps the system instructions, the latest user turn and recent
+whole turns. It preserves tool-call/result groups and uses the same
+bounded folding as automatic Responses compaction. Each summary pass must
+fit the window, and there can be at most eight passes. A history with no safe
+split proceeds unchanged if it still fits. A latest turn that fills the
+window or a handoff that fails to reduce the prompt produces an HTTP error
+before the stream opens. Chat Completions reports `context_length_exceeded`
+for an unfit context. Messages reports an Anthropic `invalid_request_error`
+for the same condition.
+
+The compacted prompt belongs to that request. Every later request supplies
+its own messages. JSON and SSE carry the normal assistant reply and its
+usage. The summary completes before the first response byte. On the batch
+scheduler, the original generation checks the expanded media length during
+admission. A fitting request continues with its prepared media. When compaction
+is required, its search may resolve media again. Automatic media admission
+depends on batch-scheduler support. Summary generation and final dispatch reuse
+the prompts selected during compaction.
+
+After successful compaction, the route caps the output and reasoning budgets
+to fit the remaining window. Requests served without compaction use the
+route's normal output limits and context-shift behavior. Prompt-inspection
+and token-count endpoints count the supplied history.
 
 ## Tool choice enforcement
 

@@ -729,10 +729,11 @@ struct ServerArgs {
     /// Accepts the llama-server-style `--model-draft` spelling (primary) and
     /// the mlx-lm-style `--draft-model` spelling (alias, matches `mlxcel
     /// serve`) so commands copied between the two binaries work unchanged.
-    /// A target checkpoint that keeps its own MTP head (Inkling, a
+    /// A target checkpoint that keeps its own MTP head (Inkling, a Nemotron 3.5
+    /// Super VL `nemotron_h_omni` checkpoint, a
     /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
-    /// with `mtp.*` tensors, or a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
-    /// issue #2400) is
+    /// with `mtp.*` tensors, a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
+    /// issue #2400, or a Mellum checkpoint with `mtp.*` tensors) is
     /// passed again here, as the same directory as `--model`.
     ///
     /// Whether the singleton (B=1) speculative burst runs is decided by an
@@ -1002,6 +1003,10 @@ struct ServerArgs {
         env = "MLXCEL_ENABLE_VLM_PREFIX_CACHE"
     )]
     enable_vlm_prefix_cache: bool,
+
+    /// External prefix KV tier flags (`--external-prefix-*`, issue #3699).
+    #[command(flatten)]
+    external_prefix: mlxcel::distributed::external_prefix::config::ExternalPrefixArgs,
 
     /// Comma-separated list of allowed CORS origins (e.g.
     /// `https://app.example.com,https://admin.example.com`). When set,
@@ -1941,6 +1946,20 @@ struct ServerArgs {
         value_name = "BYTES"
     )]
     max_image_decode_alloc_bytes: u64,
+
+    /// Per-request budget for decoded video frames, in bytes (issue #3879).
+    ///
+    /// Summed over every clip in one request at the decoded size, after each
+    /// native-video family downscales frames larger than its processor uses.
+    /// A request over the budget is refused with a 400 before ffmpeg starts.
+    /// Also reads `MLXCEL_VIDEO_MAX_DECODE_BYTES`.
+    #[arg(
+        long = "max-video-decode-bytes",
+        env = "MLXCEL_VIDEO_MAX_DECODE_BYTES",
+        default_value_t = mlxcel::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
+        value_name = "BYTES"
+    )]
+    max_video_decode_bytes: u64,
 
     /// Enable experimental elastic pipeline-parallel repartitioning.
     ///
@@ -3292,6 +3311,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         max_image_width: args.max_image_width,
         max_image_height: args.max_image_height,
         max_image_decode_alloc_bytes: args.max_image_decode_alloc_bytes,
+        max_video_decode_bytes: args.max_video_decode_bytes,
         enable_elastic_pp: args.enable_elastic_pp,
         elastic_pp_drain_timeout: args.elastic_pp_drain_timeout,
         elastic_pp_pressure_fraction: args.elastic_pp_pressure_fraction,
@@ -3342,6 +3362,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
+        // external prefix KV tier (#3699); resolved in into_startup_config.
+        external_prefix: args.external_prefix,
         // CORS allow-list origins (#244); validated in into_startup_config.
         allowed_origins: args.allowed_origins,
         // Responses API in-memory store limits. clap reads the matching env
@@ -3560,6 +3582,25 @@ mod tests {
             "test argv should exercise legacy server-start mode"
         );
         cli.server
+    }
+
+    #[test]
+    fn max_video_decode_bytes_parses_with_a_4_gib_default() {
+        // Issue #3879: the per-request decoded-video budget.
+        let _lock = cli_env_lock();
+        let _env = ScopedEnv::unset(&["MLXCEL_VIDEO_MAX_DECODE_BYTES"]);
+        let defaults = parse_server_args(&["mlxcel-server"]);
+        assert_eq!(defaults.max_video_decode_bytes, 4 * 1024 * 1024 * 1024);
+        let args = parse_server_args(&["mlxcel-server", "--max-video-decode-bytes", "1048576"]);
+        assert_eq!(args.max_video_decode_bytes, 1_048_576);
+        {
+            let _env = ScopedEnv::set(&[("MLXCEL_VIDEO_MAX_DECODE_BYTES", "2048")]);
+            assert_eq!(
+                parse_server_args(&["mlxcel-server"]).max_video_decode_bytes,
+                2048
+            );
+        }
+        assert!(try_parse_cli(["mlxcel-server", "--max-video-decode-bytes", "-1"]).is_err());
     }
 
     #[test]

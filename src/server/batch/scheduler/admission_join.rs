@@ -102,14 +102,15 @@ impl BatchScheduler {
         let Some(la) = self.decode_lookahead.as_ref() else {
             return;
         };
-        let keep = self.admission_joins_pipeline()
-            && matches!(la.read, LookaheadRead::Graph(_))
-            && !self.should_preempt();
+        let graph = matches!(la.read, LookaheadRead::Graph(_));
+        let keep = graph && self.admission_joins_pipeline() && !self.should_preempt();
         if keep {
             self.settle_lookahead();
         } else {
             self.discard_lookahead();
-            self.batch_observability.record_admission_teardown();
+            if graph {
+                self.batch_observability.record_admission_teardown();
+            }
         }
     }
 
@@ -128,8 +129,8 @@ impl BatchScheduler {
         {
             return;
         }
-        let la = self.decode_lookahead.take().expect("checked above");
-        match self.read_lookahead(&la) {
+        let mut la = self.decode_lookahead.take().expect("checked above");
+        match self.read_lookahead(&mut la) {
             Ok(tokens) => {
                 self.decode_lookahead = Some(DecodeLookahead {
                     read: LookaheadRead::Graph(StepTokens::Host(tokens)),
@@ -153,12 +154,10 @@ impl BatchScheduler {
         if !self.admission_joins_pipeline()
             || !self.decode_graphs_armed()
             || !matches!(la.read, LookaheadRead::Graph(_))
-            || la.ids.len() >= seq_ids.len()
-            || !la.ids.iter().all(|id| seq_ids.contains(id))
         {
             return false;
         }
-        seq_ids.iter().filter(|id| !la.ids.contains(id)).all(|&id| {
+        admission_join_membership(&la.ids, seq_ids, |id| {
             self.active_batch
                 .get(id)
                 .is_some_and(|seq| !seq.state.is_finished() && !seq.generated_tokens.is_empty())
@@ -171,8 +170,12 @@ impl BatchScheduler {
     /// on step n+1's token unwinds `la`'s rows and runs the tick
     /// synchronously, as a stale lookahead does: only `la`'s rows hold a
     /// speculative append.
-    pub(super) fn pipelined_join_decode(&mut self, la: DecodeLookahead, seq_ids: &[SequenceId]) {
-        let toks = match self.read_lookahead(&la) {
+    pub(super) fn pipelined_join_decode(
+        &mut self,
+        mut la: DecodeLookahead,
+        seq_ids: &[SequenceId],
+    ) {
+        let toks = match self.read_lookahead(&mut la) {
             Ok(tokens) => tokens,
             Err(msg) => {
                 self.fail_lookahead_readback(la, None, &msg);
@@ -199,6 +202,7 @@ impl BatchScheduler {
             }
         }
         if finishing {
+            self.recycle_lookahead_tokens(true, toks);
             let failed = self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
             drop(la);
             let live = Self::without_failed(seq_ids, &failed);
@@ -212,6 +216,7 @@ impl BatchScheduler {
         let committed = la.ids.clone();
         drop(la);
         self.apply_fused_decode_tokens(&committed, &toks);
+        self.recycle_lookahead_tokens(true, toks);
         self.batch_observability.record_lookahead_step();
         self.batch_observability.record_admission_join();
         #[cfg(test)]
@@ -222,9 +227,69 @@ impl BatchScheduler {
     }
 }
 
+/// Both slices contain one id per batch row. Remove retained rows as we
+/// visit them and check readiness only for the newly admitted rows.
+fn admission_join_membership(
+    lookahead_ids: &[SequenceId],
+    seq_ids: &[SequenceId],
+    mut ready: impl FnMut(SequenceId) -> bool,
+) -> bool {
+    if lookahead_ids.len() >= seq_ids.len() {
+        return false;
+    }
+    let mut remaining: HashSet<SequenceId> = lookahead_ids.iter().copied().collect();
+    seq_ids.iter().all(|&id| remaining.remove(&id) || ready(id)) && remaining.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_teardowns_count_only_graph_lookaheads() {
+        let mut sched = super::super::request_memory_tests::scheduler();
+        sched.decode_graph_mode = mlxcel_core::step_graph::DecodeGraphMode::Replay;
+        sched.decode_graph_pipeline = true;
+        sched.admission_join = admission_join_from(Some("0"), sched.pipelined_graphs());
+
+        for (read, count) in [
+            (LookaheadRead::Lazy, 0),
+            (LookaheadRead::Graph(StepTokens::Host(Vec::new())), 1),
+        ] {
+            sched.decode_lookahead = Some(DecodeLookahead {
+                ids: Vec::new(),
+                tokens: UniquePtr::null(),
+                read,
+            });
+            sched.prepare_admission();
+            assert!(sched.decode_lookahead.is_none());
+            assert_eq!(
+                sched
+                    .batch_observability
+                    .snapshot()
+                    .decode_lookahead_admission_teardowns,
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn admission_join_checks_membership_at_256_rows() {
+        let mut rows: Vec<_> = (0..256).map(SequenceId::from_raw).collect();
+        let old = rows[..128].to_vec();
+        rows.reverse();
+
+        let mut checked = 0;
+        assert!(admission_join_membership(&old, &rows, |id| {
+            assert!(!old.contains(&id));
+            checked += 1;
+            true
+        }));
+        assert_eq!(checked, 128);
+        assert!(!admission_join_membership(&old, &rows, |id| id != rows[0]));
+        rows[255] = SequenceId::from_raw(256);
+        assert!(!admission_join_membership(&old, &rows, |_| true));
+    }
 
     #[test]
     fn admission_join_needs_pipelined_graphs_and_has_a_kill_switch() {

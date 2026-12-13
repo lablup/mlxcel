@@ -114,6 +114,7 @@ macro_rules! for_each_model_registration {
             Qwen35VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Qwen3.5 VLM does not support adapter loading") };
             Qwen35Moe => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Qwen35MoeVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Qwen3.5 VLM does not support adapter loading") };
+            SenseNovaLoopVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("SenseNova Loop (sensenova_loop) does not support adapter loading") };
             Qwen4ExpVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Qwen3.8-Flash-Next (qwen4_exp) does not support adapter loading") };
             Gemma => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::GemmaModel::load, args: models::gemma::ModelArgs, weight_builder: models::GemmaModel::from_weights, wrap: LoadedModel::Gemma } };
             Gear => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::GearModel::load, args: models::gear::ModelArgs, weight_builder: models::GearModel::from_weights, wrap: LoadedModel::Gear } };
@@ -156,6 +157,7 @@ macro_rules! for_each_model_registration {
             JinaVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Jina VLM cannot be loaded with LoRA adapters yet") };
             Glm4v => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("GLM-4V cannot be loaded with LoRA adapters yet") };
             Glm4vMoe => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("GLM-4V MoE cannot be loaded with LoRA adapters yet") };
+            Glm5NextVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("GLM-5 Next cannot be loaded with LoRA adapters yet") };
             GlmOcr => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("GLM-OCR cannot be loaded with LoRA adapters yet") };
             YoutuLLM => { kind: Text, directory: Nonstandard, weight: None, adapter: Some("Youtu-LLM does not support adapter loading; use load_model() instead") };
             YoutuVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Youtu-VL VLM does not support adapter loading; use load_model() instead") };

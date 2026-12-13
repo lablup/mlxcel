@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::burst_prefill_capture::SnapshotSource;
 use super::prompt_cache_adopt::PrefixAdoptOutcome;
 use super::*;
+use mlxcel_core::generate::ModelStateSnapshot;
 
 impl BatchScheduler {
     /// Maximum queued background warm-ups (issue #1144).
@@ -234,7 +236,20 @@ impl BatchScheduler {
                     // Recurrent families, and rotating families whose ring
                     // has wrapped, cannot drop the last token. A cold prefill
                     // is the only correct answer; a partial or duplicated
-                    // restore would silently change the output.
+                    // restore would silently change the output. Say so once
+                    // at INFO (#3898): a client replaying a prompt otherwise
+                    // sees `cached_tokens: 0` with no reason anywhere.
+                    static REPLAY_LOGGED: std::sync::Once = std::sync::Once::new();
+                    REPLAY_LOGGED.call_once(|| {
+                        tracing::info!(
+                            stored = snapshot_entry.tokens.len(),
+                            "prompt-cache: a request that repeats a stored prompt exactly is \
+                             prefilled cold (cached_tokens 0) on this model, because its \
+                             recurrent or wrapped sliding-window state cannot give back the \
+                             last prompt token; a request that extends a stored prompt still \
+                             reuses it (logged once per process)"
+                        );
+                    });
                     tracing::debug!(
                         matched = store_matched_len,
                         reuse_cap = matched_len,
@@ -706,6 +721,54 @@ impl BatchScheduler {
         encoded_span: usize,
         preserve: Option<&Arc<ModelSnapshotEntry>>,
     ) {
+        self.insert_state_snapshot(
+            seq_id,
+            ctx,
+            tokens,
+            origin,
+            encoded_span,
+            preserve,
+            SnapshotSource::Pool,
+        );
+    }
+
+    /// [`Self::insert_model_state_snapshot`] for a snapshot the caller
+    /// already captured from the sequence's layer state (`None` when the
+    /// capture produced nothing), with every gate and the store path
+    /// unchanged (issue #3922).
+    ///
+    /// Used by: `store_burst_prefill_capture`.
+    pub(super) fn insert_captured_state_snapshot(
+        &mut self,
+        seq_id: SequenceId,
+        ctx: &PromptCacheRequestContext,
+        tokens: Vec<i32>,
+        origin: SnapshotOrigin,
+        encoded_span: usize,
+        captured: Option<ModelStateSnapshot>,
+    ) {
+        self.insert_state_snapshot(
+            seq_id,
+            ctx,
+            tokens,
+            origin,
+            encoded_span,
+            None,
+            SnapshotSource::Captured(captured),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_state_snapshot(
+        &mut self,
+        seq_id: SequenceId,
+        ctx: &PromptCacheRequestContext,
+        tokens: Vec<i32>,
+        origin: SnapshotOrigin,
+        encoded_span: usize,
+        preserve: Option<&Arc<ModelSnapshotEntry>>,
+        source: SnapshotSource,
+    ) {
         let store = match self.prompt_cache.as_ref() {
             Some(s) => s.clone(),
             None => return,
@@ -736,12 +799,16 @@ impl BatchScheduler {
             );
             return;
         }
-        let snapshot = match state_snapshot::snapshot_sequence_state(
-            self.engine.model(),
-            self.engine.pool(),
-            seq_id,
-            tokens.len(),
-        ) {
+        let captured = match source {
+            SnapshotSource::Pool => state_snapshot::snapshot_sequence_state(
+                self.engine.model(),
+                self.engine.pool(),
+                seq_id,
+                tokens.len(),
+            ),
+            SnapshotSource::Captured(captured) => captured,
+        };
+        let snapshot = match captured {
             Some(s) if !s.is_empty() => s,
             Some(_) => {
                 tracing::debug!(
@@ -1151,7 +1218,10 @@ impl BatchScheduler {
     /// A `BatchedCold` cohort of two or more rows goes through
     /// `run_padded_batched_prefill`, which forwards every row in one pass and
     /// has no per-row split point, so those rows take no boundary snapshot and
-    /// their next turn misses. The same is true of the MTP speculative burst.
+    /// their next turn misses. The B=1 MTP slice on Mellum, Nemotron-H and
+    /// Qwen 3.5 captures the same state inside its drafter prefill and stores
+    /// it through [`Self::insert_captured_state_snapshot`] (issue #3922); the
+    /// other speculative bursts take no boundary snapshot.
     ///
     /// Left as a gap rather than fixed by marking boundary-eligible rows
     /// non-cold in `plan_prefill_cohorts`: that would route essentially every
@@ -1285,9 +1355,10 @@ impl BatchScheduler {
     /// system-prompt root and the periodic checkpoints (#2885 Part B), and the
     /// history boundary (#1143).
     ///
-    /// The classic plan, the paged reservation estimate and both Gemma 4 MTP
-    /// prefill mirrors take their splits from here, so all of them build the
-    /// prompt state from the same partition.
+    /// The classic plan, the paged reservation estimate and the MTP prefill
+    /// mirrors (Gemma 4, Mellum, and since #3922 Nemotron-H and Qwen 3.5) take
+    /// their splits from here, so all of them build the prompt state from the
+    /// same partition.
     pub(super) fn snapshot_splits(&self, seq: &SequenceInfo) -> PrefillSplits {
         let root = self.system_root_split(seq);
         let history = self.history_boundary_split(seq);
@@ -1366,7 +1437,8 @@ impl BatchScheduler {
     /// built from the same partition as the classic decode it must match byte
     /// for byte (#2160).
     ///
-    /// Used by: `prefill_plan_for`, `start_mtp_slice_b1`, the B=1 MTP burst.
+    /// Used by: `prefill_plan_for`, `start_mtp_slice_b1`, the B=1 MTP burst,
+    /// `burst_prefill_capture`.
     pub(super) fn history_boundary_split(&self, seq: &SequenceInfo) -> Option<usize> {
         if !self.engine.model().supports_snapshot_reuse()
             || !self.prompt_cache_active()
@@ -1556,6 +1628,13 @@ impl BatchScheduler {
             Some(s) => s.clone(),
             None => return,
         };
+
+        // External prefix tier (issue #3699): copy the prompt's full chunks to
+        // host staging while the sequence still owns its blocks. A no-op
+        // unless the tier is configured.
+        if backend == SequenceStateBackend::PagedKvCache && !paged_sliding {
+            self.publish_external_prefix(seq_id, &ctx, prompt_tokens);
+        }
 
         // Detach into the backend-appropriate variant.
         let kv_set: DetachedKvSet = match backend {

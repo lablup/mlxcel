@@ -44,8 +44,8 @@
 
 use cxx::UniquePtr;
 
+use super::step_rows::{grow_rows, prefix_rows, write_rows};
 use super::{KVCache, KVCacheMode, direct_prefill_cache_store_enabled};
-use crate::concatenate;
 use crate::dtype;
 use crate::ffi::{self, MlxArray};
 
@@ -128,41 +128,23 @@ pub struct QuantizedLatentRows {
     pub kpe: UniquePtr<MlxArray>,
 }
 
+/// Sequence axis of the rank-4 latent buffers.
+const SEQ_AXIS: usize = 2;
+
 /// Slice `[.., 0..len, ..]` of a rank-4 buffer along the sequence axis.
 fn seq_prefix(arr: &MlxArray, len: i32) -> UniquePtr<MlxArray> {
-    let s = ffi::array_shape(arr);
-    ffi::slice(arr, &[0, 0, 0, 0], &[s[0], s[1], len, s[3]])
+    prefix_rows(arr, SEQ_AXIS, len)
 }
 
 /// Extend `slot` so it has room for `extra` more rows shaped like `like`,
 /// keeping the first `prev` rows.
 fn grow_slot(slot: &mut Option<UniquePtr<MlxArray>>, like: &MlxArray, prev: i32, extra: i32) {
-    let s = ffi::array_shape(like);
-    let pad = ffi::zeros(&[s[0], s[1], extra, s[3]], ffi::array_dtype(like));
-    *slot = Some(match slot.as_ref() {
-        Some(existing) if prev > 0 => {
-            // Normalize to the live prefix first: the buffer can be longer
-            // than `prev` after a logical `trim` (issue #1209).
-            if ffi::array_shape(existing)[2] == prev {
-                concatenate(existing, &pad, 2)
-            } else {
-                concatenate(&seq_prefix(existing, prev), &pad, 2)
-            }
-        }
-        _ => pad,
-    });
+    grow_rows(slot, like, SEQ_AXIS, prev, extra);
 }
 
 /// Write `rows` into `slot` at sequence positions `[prev, live_len)`.
 fn write_slot(slot: &mut Option<UniquePtr<MlxArray>>, rows: &MlxArray, prev: i32, live_len: i32) {
-    let buf = slot.as_ref().expect("grown before the write");
-    let s = ffi::array_shape(buf);
-    *slot = Some(ffi::slice_update(
-        buf,
-        rows,
-        &[0, 0, prev, 0],
-        &[s[0], s[1], live_len, s[3]],
-    ));
+    write_rows(slot, rows, SEQ_AXIS, prev, live_len);
 }
 
 impl KVCache {

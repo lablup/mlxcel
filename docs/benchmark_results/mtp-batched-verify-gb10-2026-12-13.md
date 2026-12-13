@@ -1,0 +1,402 @@
+# Batched MTP verify for Mellum and Nemotron-H on GB10
+
+Issue #3878 asked whether the Mellum 2.1 and Nemotron 3.5 Super bundled MTP
+heads can decode faster than classic decode once the verify forward stops
+replaying `[bonus] ++ draft` one decode step per position. The answer on this
+host is no. A verify forward that is byte-identical to classic decode can batch
+only the norms and the routed experts' gathers, which lowers its cost by 2 to
+16 percent, and both pairings stay below classic decode. The batching that
+would pay (one weight read per block for the projections and the LM head) is
+not byte-identical here, and this record says which operation breaks it.
+
+**Update, issue #3912.** The operation that breaks it is the dense `matmul`,
+on both checkpoints: the Nemotron 3.5 Super NVFP4 pack keeps its Mamba,
+attention, latent, router and head projections in BF16, and only its experts
+are NVFP4. The first version of this record attributed the Nemotron-H
+divergence to MLX's `fp_qmv`; that kernel is row-identical. With a multi-row
+gemv that reproduces the one-row kernel's bytes, the fully batched plan is
+byte-identical on both checkpoints and the Nemotron-H drafter decodes faster
+than classic decode. See "After issue #3912" at the end; the sections before
+it are the #3878 measurements, with the attribution corrected.
+
+## Setup
+
+One NVIDIA GB10 (121 GiB unified memory, compute capability 12.1, driver
+580.178.04, kernel 7.0.0-1019-nvidia), mlxcel at the #3878 branch on top of
+`07af0f2df`, `test-fast` profile, `--features cuda`, compiled for `sm_121`.
+Three other build jobs shared the host during every run, so absolute tok/s
+moves by several percent between rounds; the null arm below measures that.
+
+- `JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP`, BF16: 28 layers (21 sliding,
+  window 1024, and 7 full), 64 experts with 8 routed per token, hidden 2304,
+  vocabulary 98304. Head block size 2.
+- `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (the nativ-community NVFP4
+  pack): Mamba-2, attention and latent MoE blocks, 512 experts with 22 routed
+  per token, hidden 4096, vocabulary 131072. Head block size 4.
+
+All measurements run under `gpu-lock`. Reproduce the surveys with the ignored
+tests in `src/models/mellum_mtp_verify_survey_tests.rs` and
+`src/models/nemotron_h_mtp_verify_survey_tests.rs` (their module docs list the
+environment variables).
+
+## Which sub-operations are row-identical
+
+Each sub-operation is run over a `[1, K, ..]` block and over its `K` rows one
+at a time, on the same activations, and the outputs are compared byte for
+byte, at `K` = 2, 3 and 4.
+
+| Sub-operation | Mellum (BF16) | Nemotron-H (BF16 projections, NVFP4 experts) |
+|---|---|---|
+| Embedding lookup | equal | equal |
+| RMS norms, final norm | equal | equal |
+| Gated Mamba norm, causal conv1d | n/a | equal |
+| RoPE (isolated, one offset) | equal | n/a |
+| Attention q/k/v/o projections | differ at every K | differ at every K |
+| Mamba `in_proj` / `out_proj` | n/a | differ at every K |
+| MoE latent projections | n/a | differ at every K |
+| MoE router gate | differs in 1 of 6 draws | scores differ at every K |
+| Routed experts (gather) | equal | equal |
+| Shared expert | n/a | equal |
+| LM head | differs at every K | differs at every K |
+
+The Mellum projections are dense `matmul` products; a row of an `M = K`
+product differs from the `M = 1` product in 5 to 885 bytes of a surveyed
+block's output. The Nemotron projections in this table are dense BF16
+`matmul` products as well (80 of 74240 bytes differ for a Mamba `in_proj`
+block of 2, 220 of 524288 for the LM head). On CUDA MLX multiplies one row
+with its own gemv kernel and several rows with cuBLASLt, and the two sum in
+different orders. The pack's NVFP4 products are the routed experts and the
+shared expert, which take `fp_gather_qmv` and `fp_qmv` and compare equal. Isolated RoPE compared equal at the one offset surveyed, but MLX's CUDA
+RoPE uses a different kernel for one row than for several and is known to
+round differently on occasion (#2191), so the byte-identical plan keeps it per
+row.
+
+## Probe verdicts per plan
+
+The block-versus-chain probe compares the verify forward under a plan with
+classic decode steps replayed on the same state, for every width in
+`2..=K`, with a rejected block rolled back in between.
+
+| Plan | Mellum, K = 2, 3, 4 | Nemotron-H, K = 2, 3, 4 |
+|---|---|---|
+| Decode-step chain | equal | equal |
+| Everything batched | differs at position 0 (89587 of 196608 logit bytes) | differs at position 0 (105186 of 262144) |
+| Everything but the router | differs at position 0 | differs at position 0 |
+| Norms and routed experts only | equal | equal |
+| Nothing batched (block control flow only) | equal | equal |
+
+The gate tries the first three block plans in that order and serves the first
+that is equal, so on this host both families run "norms and routed experts
+only".
+
+## Verify cost
+
+One verify forward of `K` rows after a 64-token prompt, in units of one
+classic decode step (medians of 9, interleaved arms).
+
+| Plan | Mellum K=2 | K=3 | K=4 | Nemotron-H K=2 | K=3 | K=4 |
+|---|---|---|---|---|---|---|
+| Decode-step chain | 1.69 | 2.39 | 3.35 | 2.01 | 3.07 | 4.03 |
+| Norms and routed experts only (byte-identical) | 1.66 | 2.23 | 2.80 | 1.79 | 2.65 | 3.42 |
+| Everything batched (not byte-identical) | 1.49 | 1.93 | 2.33 | 1.26 | 1.48 | 1.68 |
+
+The Nemotron-H chain evaluates after every step, the Mellum chain builds the
+whole block lazily, which is why the Mellum chain already costs less than `K`
+steps. On Nemotron-H the projections alone account for most of the gap: with
+only the projections batched the cost is 1.38, 1.66 and 2.03 steps.
+
+A round at Nemotron-H block 4 emits about 3.4 tokens (bonus plus 2.38 accepted
+drafts) and, going by the throughput below, pays the verify plus about 0.4 to
+0.5 steps for the three head steps and the round loop. At 3.42 steps of verify
+that is slower than classic decode; at 1.68 it would be about 1.5 times
+faster, which is the size of what the dense product's two kernels keep out of
+reach. At Mellum block 2 a round emits about 1.87 tokens and pays the
+verify plus about 0.4 steps, so even the fully batched, inexact verify (1.49
+steps) would not get above classic decode there: the routed experts dominate a
+Mellum step and two tokens route to two sets of experts.
+
+## Decode throughput
+
+`speculative_bench`, B = 1, temperature 0, three interleaved rounds of classic,
+drafter with the decode-step chain (`MLXCEL_MTP_VERIFY_BLOCK=0`), drafter with
+the block verify, and classic again as a null arm. tok/s:
+
+| Arm | Nemotron-H, block 4, 200 tokens | Mellum, block 2, 256 tokens |
+|---|---|---|
+| Classic | 13.7, 13.4, 13.3 | 44.4, 38.0, 40.7 |
+| Classic again (null arm) | 13.6, 13.3, 13.8 | 44.5, 41.0, 39.7 |
+| Drafter, decode-step chain | 10.1, 10.4, 10.3 | 40.1, 35.3, 33.2 |
+| Drafter, block verify | 11.4, 11.7, 11.7 | 41.3, 39.0, 37.8 |
+
+Nemotron-H: the block verify is 12 to 14 percent faster than the chain in
+every round (the null arm moves by at most 4 percent) and 12 to 17 percent
+slower than classic decode. Acceptance is identical in every drafter run
+(79.3 percent, 2.38 accepted drafts per round), as it must be when the verify
+logits are.
+
+The three Nemotron-H rounds above, and the sub-operation and cost surveys,
+ran on an intermediate build with the same verify forward and an earlier form
+of the probe. A fourth Nemotron-H round on the final build gave 13.2 classic,
+10.2 with the chain, 11.3 with the block verify and 13.2 for the null arm; the
+Mellum rounds are all on the final build.
+
+Mellum: the block verify is ahead of the chain in every round by 1.2 to 4.6
+tok/s, but the null arm moves by up to 3.0 tok/s on this loaded host, so only
+the direction is established. It is below classic decode in two rounds of
+three and within the null spread in the third. Acceptance is 88.9 percent in
+every drafter run.
+
+## Output identity
+
+`mlxcel generate --temp 0 -n 256 --show-reasoning`, classic against
+`--draft-model` set to the target:
+
+- Mellum, 15-token prompt: the generated text is byte-identical for classic,
+  the block verify at block 2 (119 of 137 drafts accepted, so 18 rejected
+  tails were rolled back), the decode-step chain, and the block verify at
+  block 4 (155 of 299 accepted).
+- Mellum, 2,563-token prompt, default settings: two classic runs differ from
+  each other, so identity cannot be decided (see the section on
+  reproducibility).
+- Mellum, 2,563-token prompt, `MLXCEL_SDPA_DETERMINISTIC=1`: three classic
+  runs are byte-identical to each other, and so are two runs with the block
+  verify at block 2 (114 of 142 drafts accepted, so 28 rejected drafts were
+  rolled back past the sliding window), the decode-step chain, and the block
+  verify at block 4 (142 of 340 accepted).
+- Nemotron-H, `Write a quicksort in Python.`: the generated text is
+  byte-identical for classic, the block verify at block 4 (179 of 231 drafts
+  accepted, so 52 rejected drafts were rolled back) and the decode-step chain.
+
+`mlxcel-server`, one `/v1/completions` request (160 tokens) and one
+`/v1/chat/completions` request (200 tokens) at temperature 0, a server without
+a drafter against one started with `--model-draft` set to the target and
+`MLXCEL_ENABLE_MTP_B1=1` (without it the adaptive policy declines the B = 1
+burst on this host and the requests run classic decode):
+
+- Mellum: both responses are identical; the chat request ran 109 rounds with
+  91 drafts accepted, the completion 80 rounds with 79 accepted.
+- Nemotron-H: both responses are identical; the chat request ran 63 rounds
+  with 137 of 187 drafts accepted, the completion 42 rounds with 118 of 124.
+
+The same server pair on the 2,563-token Mellum prompt (256 tokens per request)
+with `MLXCEL_SDPA_DETERMINISTIC=1`: two classic servers and the drafter server
+return identical `/v1/completions` and `/v1/chat/completions` responses, with
+142 and 141 rounds and 113 and 114 drafts accepted.
+
+## Default decode attention is not reproducible from 256 tokens of context
+
+While building the probe, draws with a long prompt declined at random for
+every verify mode, the decode-step chain included. The cause is not in the
+speculative path and not in this branch: it is the non-deterministic cuDNN
+one-row decode SDPA on CUDA (#2128), which #3898 (PR #3908) found behind the
+same symptom on Mellum (ten cold runs of one long prompt gave seven different
+replies) and which `MLXCEL_SDPA_DETERMINISTIC=1` turns off.
+
+`mellum_decode_reproducibility` prefills the same prompt on separate fresh
+states and runs four classic decode steps on each
+(`MellumModel::forward_with_caches`), comparing the logits of each step with a
+reference run. Five repeats per prompt length (two evaluated step by step, two
+built lazily, one inside the lookahead scope), counting the repeats in which
+any step differs:
+
+| Prompt tokens | 240 | 256 | 260 | 280 | 400 | 1000 | 1023 | 1500 |
+|---|---|---|---|---|---|---|---|---|
+| Default, repeats that differ, of 5 | 0 | 5 | 1 | 3 | 1 | 5 | 0 | 1 |
+| `MLXCEL_SDPA_DETERMINISTIC=1` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+By default every repeat is byte-identical below 256 tokens (also at 200), and
+from 256 on the difference appears in some runs and not in others, usually
+from the second or third step on. `MLXCEL_KV_INPLACE_WRITE=0` does not change
+it. A `mlxcel` binary built from the main tree on 2026-12-10, without any of
+this work, shows the same thing: two different texts in three classic runs of
+the 2,563-token prompt. With the switch on, every repeat at every length is
+byte-identical.
+
+What this means for the verify:
+
+- With `MLXCEL_SDPA_DETERMINISTIC=1` the block-versus-chain probe passes for
+  the decode-step chain and for the byte-identical plan at blocks 2 and 4 at
+  each of 18 prompt lengths: 16, 240 to 600, 1000, 1021 to 1025 (the rotating
+  cache's wrap point inside the block), 1032 and 1500. The same sweep without
+  the switch passed at every length up to 240 and failed at similar rates for
+  the plan and for the chain from 260 on, which was the reference moving.
+- With the switch, `mlxcel generate` and `mlxcel-server` output on the
+  2,563-token prompt is byte-identical between classic decode and the drafter
+  (see Output identity above and the server runs below).
+- The Mellum gate keeps 16-token draws, because the default attention cannot
+  serve as a reference for a longer one. At blocks 15 and 16 the probe's own
+  walk crosses 256 tokens, so the gate may decline MTP there by default.
+- Without the switch, temperature-0 output on a long prompt varies from run
+  to run with or without a drafter. The drafter does not add to that: its
+  verify logits are the decode chain's.
+- Past the window the block verify costs less than the chain: after an
+  1100-token prompt, 1.57 against 1.93 steps at block 2 and 2.74 against 3.76
+  at block 4.
+
+## What would change the result
+
+- A dense product over the block that keeps the one-row product's bytes
+  would let the Nemotron-H projections batch (1.68 instead of 3.42 steps at
+  block 4) and the Mellum projections and LM head too, although the Mellum
+  expert traffic limits the gain there. Issue #3912 added it; the next
+  section has the result.
+## After issue #3912
+
+Same host, driver and kernel as above, mlxcel at the #3912 branch on top of
+`53da2a7ec`, `test-fast` profile, `--features cuda`, compiled for `sm_121`.
+Other build jobs shared the host again; the null arms measure that.
+
+### What differs between one row and several
+
+The first version of this record blamed MLX's NVFP4 `fp_qmv` for the
+Nemotron-H divergence. Three checks say otherwise:
+
+- The pack's safetensors headers. Every Mamba `in_proj` / `out_proj`,
+  attention q/k/v/o, latent projection, router gate and the LM head is a
+  BF16 `[N, K]` tensor. The only packed (`U32` weight, `U8` scales) tensors
+  are the routed experts (`switch_mlp.fc1` / `fc2`) and the shared expert
+  (`shared_experts.up_proj` / `down_proj`). The loaded model agrees: the
+  survey's `KIND` lines report `dense` for `in_proj`, `q_proj`, the latent
+  projection and the LM head.
+- `fp_qmv_multirow_matches_per_row_bitwise`
+  (`src/lib/mlxcel-core/src/ffi_tests.rs`) passes on the unmodified kernel:
+  random NVFP4 weights at the shared expert's shapes (4096 to 5376 and 5376
+  to 4096, group 16, BF16 activations), 2 to 4 rows, with and without the
+  per-tensor scale. `fp_qmv` offsets each row inside one launch and picks
+  `n_per_thread` from `K` and the base pointers, so its rows are identical
+  by construction; the survey's "shared expert: equal" row says the same.
+- A dense product is not: `Matmul::eval_gpu` sends `M == 1` to MLX's
+  `gemv_single` kernel and `M > 1` to cuBLASLt
+  (`mlx/backend/cuda/matmul.cpp`), and the two sum in different orders.
+  `block_matmul_differs_from_single_row_matmul`
+  (`src/lib/mlxcel-core/src/gemv_rows_tests.rs`) pins that at the `in_proj`
+  shape.
+
+So no `fp_qmv` change was made. The fix is on the dense side.
+
+### A multi-row gemv with the one-row kernel's bytes
+
+`mlxcel_core::gemv_rows` (`src/lib/mlxcelverse/kernels/gemv_rows.cpp`) reads
+each weight row once for up to 16 input rows and gives every input row the
+arithmetic of `gemv_single`: the same elements per lane step (4, 2 or 1 from
+`K` and the pointers' alignment), the same ascending FMA walk per lane into
+an fp32 register, the same warp reduction, one cast to the output dtype. The
+decode step is untouched and keeps calling `matmul`. The verify forwards call
+it for batched dense projections, the router's gate product and the LM head
+(`block_projection` in `src/models/mtp_block_verify.rs`); a quantized layer
+keeps its own forward. `MLXCEL_GEMV_ROWS=0` turns it off.
+
+`gemv_rows_matches_single_row_matmul_bitwise` compares every row of a block
+with `matmul` of that row alone, at every dense projection shape of the two
+checkpoints (4096 to 18560, 8192 to 4096, 4096 to 4096 / 256 / 1024 / 512,
+1024 to 4096, 4096 to 131072, 2304 to 2304 / 64) in BF16 at 2 to 16 rows,
+and at widths that take each lane step in BF16, F16 and F32. Zero differing
+bytes.
+
+The sub-operation survey on the real checkpoints, block against rows, `K` =
+2, 3 and 4 (the `.matmul` lines are the layer's own forward over the block):
+
+| Sub-operation | Mellum | Nemotron-H |
+|---|---|---|
+| Attention q/k/v/o, through `gemv_rows` | equal | equal |
+| Attention `q_proj`, `matmul` | differs (5 to 15 bytes of a block) | differs (8 to 24) |
+| Mamba `in_proj` / `out_proj`, through `gemv_rows` | n/a | equal |
+| Mamba `in_proj`, `matmul` | n/a | differs (80 to 115) |
+| MoE latent projections, through `gemv_rows` | n/a | equal |
+| Router gate, through `gemv_rows` | equal | indices and scores equal |
+| Router gate, `matmul` | differs in 1 of 6 draws | scores differ at every K |
+| LM head, through `gemv_rows` | equal | equal |
+| LM head, `matmul` | differs (81 to 168) | differs (220 to 454) |
+| Routed experts and every other sub-operation of the first table | equal | equal |
+
+The kernel takes as long as cuBLASLt on these products (Nemotron-H LM head,
+4 rows: 5.11 ms against 5.26 ms; Mamba `in_proj`: 1.01 against 1.05), and a
+quarter of four one-row products (20.2 ms and 4.10 ms).
+
+### Probe verdicts and verify cost
+
+`MLXCEL_SDPA_DETERMINISTIC=1`. The probe compares a plan's verify forward
+with classic decode steps replayed on the same state.
+
+| Plan | Mellum, K = 2, 3, 4 | Nemotron-H, K = 2, 3, 4 |
+|---|---|---|
+| Everything batched | equal | equal |
+| Everything but the router | equal | equal |
+| Everything but RoPE and the router (new rung) | equal | equal |
+| Norms and routed experts only | equal | equal |
+
+The gate now serves "everything batched" on both checkpoints. One verify
+forward after a 64-token prompt, in classic decode steps (medians of 9,
+interleaved arms):
+
+| Plan | Mellum K=2 | K=3 | K=4 | Nemotron-H K=2 | K=3 | K=4 |
+|---|---|---|---|---|---|---|
+| Decode-step chain | 1.65 | 2.35 | 3.30 | 2.00 | 2.99 | 4.00 |
+| Norms and routed experts only (the plan before #3912) | 1.62 | 2.16 | 2.81 | 1.82 | 2.63 | 3.43 |
+| Everything batched (byte-identical) | 1.43 | 1.85 | 2.29 | 1.22 | 1.43 | 1.61 |
+
+### Decode throughput
+
+`speculative_bench`, B = 1, temperature 0, default attention, three
+interleaved rounds of five arms, one process per arm, the whole sweep under
+one `gpu-lock`: classic, drafter with the decode-step chain
+(`MLXCEL_MTP_VERIFY_BLOCK=0`), drafter with the plan before #3912
+(`MLXCEL_GEMV_ROWS=0`), drafter with the batched verify, and classic again
+as the null arm. tok/s per round:
+
+Nemotron 3.5 Super, block 4:
+
+| Arm | `Write a quicksort in Python.` (152 tokens) | Default bench prompt (101 tokens) |
+|---|---|---|
+| Classic | 13.5, 13.7, 13.5 | 13.5, 13.5, 13.3 |
+| Classic again (null arm) | 13.5, 13.5, 13.8 | 13.7, 13.2, 13.7 |
+| Drafter, decode-step chain | 10.3, 10.2, 10.2 | 8.1, 8.2, 7.8 |
+| Drafter, plan before #3912 | 11.7, 11.6, 11.6 | 8.8, 9.3, 8.8 |
+| Drafter, batched verify | 23.1, 22.4, 22.5 | 18.0, 17.5, 18.5 |
+
+The first prompt reproduces the #3878 rows above (acceptance 79.3 percent,
+2.38 accepted drafts per round; chain and the old plan land where they did).
+The batched verify is 1.64 to 1.71 times classic decode there, round by
+round, and 1.30 to 1.39 times on the default prompt, where acceptance is
+57.0 percent (1.71 accepted drafts per round). The null arm moves by at most
+0.4 tok/s. Acceptance is identical in every drafter run of a prompt.
+
+Mellum 2.1 12B, block 2, `Write a quicksort in Python.`, 256 tokens,
+acceptance 88.9 percent in every drafter run:
+
+| Arm | tok/s |
+|---|---|
+| Classic | 44.8, 46.6, 45.8 |
+| Classic again (null arm) | 46.2, 45.0, 46.4 |
+| Drafter, decode-step chain | 42.0, 41.3, 41.5 |
+| Drafter, plan before #3912 | 43.9, 43.0, 43.0 |
+| Drafter, batched verify | 46.5, 45.8, 46.6 |
+
+The batched verify is ahead of the old plan in every round by 2.6 to 3.6
+tok/s and level with classic decode: the difference to classic is inside
+the null arm's 1.6 tok/s. A block of 2 emits about 1.9 tokens for 1.43 steps
+of verify plus the head step and the round loop, and the routed experts,
+which two tokens route separately, still dominate a Mellum step.
+
+### Output identity
+
+`mlxcel generate --temp 0 -n 200 --show-reasoning` on the Nemotron 3.5 Super
+pack with `MLXCEL_SDPA_DETERMINISTIC=1`, generated text compared byte for
+byte (the timing and acceptance lines excluded):
+
+- `Write a quicksort in Python.`: classic, the batched verify at block 4
+  (137 of 187 drafts accepted in 63 rounds, so 50 rejected drafts were rolled
+  back) and the decode-step chain at block 4 are identical.
+- A 3,360-character prompt (six paragraphs of design notes and an
+  instruction): two classic runs and two runs of the batched verify at
+  block 4 (one with `--draft-block-size 4`, one at the CLI default, which
+  resolved to 4 here) are identical (140 of 179 drafts accepted in 60
+  rounds).
+
+The same on Mellum 2.1 12B with `-n 256`: classic, the batched verify at
+block 2 (119 of 137 drafts accepted) and at block 4 (155 of 299) are
+identical on the short prompt, and classic and block 2 (108 of 147) on the
+long one.
+
+Not run for #3912: `mlxcel-server` with `--model-draft`, Metal (the kernel
+is CUDA only), and CUDA parts other than sm_121.

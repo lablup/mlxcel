@@ -2163,6 +2163,15 @@ impl Linear {
         crate::runtime_lora::any_active(&self.runtime_loras)
     }
 
+    /// Whether [`Self::forward`] adds any LoRA term to the base product: a
+    /// selected named adapter, or an active server-managed term. A caller
+    /// that forms `x @ weight^T` itself (`gemv_rows::linear`) checks this
+    /// and leaves such a layer to its own forward.
+    #[must_use]
+    pub fn has_active_lora(&self) -> bool {
+        self.active_lora.get().is_some() || self.has_active_runtime_lora()
+    }
+
     /// Produce an independent handle that shares the same underlying MLX
     /// weight/bias buffers.
     ///

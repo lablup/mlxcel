@@ -39,14 +39,17 @@ use axum::{
 
 use crate::server::AppState;
 use crate::server::anthropic_translator::{
-    AnthropicTranslated, anthropic_request_to_chat, anthropic_stop_reason, apply_stop_sequences,
-    build_content_blocks, short_uuid, thinking_enabled,
+    AnthropicTranslated, anthropic_request_to_chat, anthropic_request_to_chat_with_groups,
+    anthropic_stop_reason, apply_stop_sequences, build_content_blocks, short_uuid,
+    thinking_enabled,
 };
-use crate::server::chat_request::{
-    prepare_chat_request_with_cache_and_video_allowlist, request_has_effective_input,
-};
+use crate::server::chat_request::{PreparedChatRequest, request_has_effective_input};
 use crate::server::config::ReasoningBudgetOverride;
 use crate::server::model_provider::{ChatWorkerGoneError, QueueFullError};
+use crate::server::qwen4_output_markers::{
+    ShapingText, ThinkControls, feed_with_provenance, stream_controls,
+};
+use crate::server::stream_session::PendingStream;
 use crate::server::streaming::sse_response;
 use crate::server::streaming_anthropic::{
     AnthropicBlockEmitter, AnthropicMessageStart, AnthropicToolStream,
@@ -215,14 +218,41 @@ pub async fn anthropic_messages(
     if let Some(response) = chat_unavailable_response(&state) {
         return response;
     }
-    let translated = anthropic_request_to_chat(&request);
+    let stream_owner = super::stream::request_stream_owner(&state, &headers);
+    let conversation_id = request
+        .stream
+        .then(|| super::stream::conversation_id_from_headers(&headers))
+        .flatten();
+    let pending_stream = conversation_id
+        .as_deref()
+        .map(|id| state.stream_sessions.reserve(id, stream_owner));
+
+    match PendingStream::run(
+        pending_stream.as_ref(),
+        anthropic_completion_request(&state, &headers, request, live, pending_stream.as_ref()),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => generation_error_to_response(error),
+    }
+}
+
+async fn anthropic_completion_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: AnthropicRequest,
+    live: std::sync::Arc<crate::server::LiveSettings>,
+    pending_stream: Option<&PendingStream<'_>>,
+) -> Response {
+    let (mut translated, conversation_groups) = anthropic_request_to_chat_with_groups(&request);
 
     // Refuse media parts the loaded checkpoint cannot consume, with b10621's
     // own `<kind> input is not supported` wording, before any referenced URL or
     // file is read (issue #1451). Rendered in the Anthropic error envelope this
     // route uses, so a client parsing it does not have to special-case one
     // rejection.
-    if let Some(rejection) = anthropic_media_rejection(&translated, &state) {
+    if let Some(rejection) = anthropic_media_rejection(&translated, state) {
         return media_rejection_response(rejection).into_response();
     }
 
@@ -252,7 +282,7 @@ pub async fn anthropic_messages(
     // Forced tool choice on a grammar-capable template (#1319): build the
     // constraint on the blocking pool before any generation work, in this
     // route's own error envelope.
-    let structured = match build_chat_constraint(&state, &translated.chat_request).await {
+    let structured = match build_chat_constraint(state, &translated.chat_request).await {
         Ok(structured) => structured,
         Err(err) => {
             return AnthropicErrorResponse::new(
@@ -279,7 +309,7 @@ pub async fn anthropic_messages(
         translated.chat_request.params.thinking_token_budget,
         translated.chat_request.params.thinking_budget,
     );
-    let budget_override =
+    let mut budget_override =
         match resolve_request_budget(raw_budget, live.reasoning_budget, effective_max_tokens) {
             Ok(effective) => ReasoningBudgetOverride::Explicit(effective),
             Err(err) => {
@@ -287,41 +317,89 @@ pub async fn anthropic_messages(
             }
         };
 
-    let include_thinking = thinking_enabled(&request);
-    let priority = parse_priority_header(&headers);
-
-    if request.stream {
-        // b10621 resumable streams (#1444): `X-Conversation-Id` attaches a
-        // replayable session, scoped to the presenting API key.
-        let resumable = super::chat::ResumableStreamContext {
-            conversation_id: super::stream::conversation_id_from_headers(&headers),
-            owner: super::stream::request_stream_owner(&state, &headers),
+    let (mut prepared, mut compacted_output_cap) =
+        match super::chat_compaction::prepare_chat_compaction(
+            state,
+            &live,
+            &mut translated.chat_request,
+            &mut budget_override,
+            Some(&conversation_groups),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return compaction_error_response(error),
         };
-        stream_messages(
+
+    let include_thinking = thinking_enabled(&request);
+    let priority = parse_priority_header(headers);
+    let mut retried_media = false;
+    loop {
+        let check = prepared.expanded_prompt_check.clone();
+        let response = if request.stream {
+            stream_messages(
+                state.clone(),
+                live.clone(),
+                &request,
+                &translated,
+                priority,
+                budget_override,
+                structured.clone(),
+                include_thinking,
+                compacted_output_cap,
+                prepared,
+                pending_stream,
+            )
+            .await
+        } else {
+            non_stream_messages(
+                state.clone(),
+                live.clone(),
+                &request,
+                &translated,
+                priority,
+                budget_override,
+                structured.clone(),
+                include_thinking,
+                compacted_output_cap,
+                prepared,
+            )
+        };
+        if retried_media || pending_stream.is_some_and(PendingStream::is_cancelled) {
+            return response;
+        }
+        let Some((check, before)) =
+            check.and_then(|check| check.compaction_tokens().map(|tokens| (check, tokens)))
+        else {
+            return response;
+        };
+        retried_media = true;
+        match super::chat_compaction::compact_media_overflow(
             state,
-            live,
-            request,
-            translated,
-            priority,
-            budget_override,
-            structured,
-            include_thinking,
-            resumable,
+            &live,
+            &mut translated.chat_request,
+            &mut budget_override,
+            Some(&conversation_groups),
+            &check,
+            before,
         )
         .await
-    } else {
-        non_stream_messages(
-            state,
-            live,
-            request,
-            translated,
-            priority,
-            budget_override,
-            structured,
-            include_thinking,
-        )
-        .await
+        {
+            Ok(result) => (prepared, compacted_output_cap) = result,
+            Err(error) => return compaction_error_response(error),
+        }
     }
+}
+
+fn compaction_error_response(err: crate::server::types::ErrorResponse) -> Response {
+    let error_type = match err.status {
+        StatusCode::SERVICE_UNAVAILABLE if err.error.error_type == "server_busy" => {
+            "overloaded_error"
+        }
+        status if status.is_client_error() => "invalid_request_error",
+        _ => "api_error",
+    };
+    AnthropicErrorResponse::new(err.status, err.error.message, error_type).into_response()
 }
 
 /// The scheduler stopped the sequence at the per-slot context bound rather
@@ -358,50 +436,21 @@ fn clamp_anthropic_max_tokens(
     true
 }
 
-async fn non_stream_messages(
+fn non_stream_messages(
     state: AppState,
     live: std::sync::Arc<crate::server::LiveSettings>,
-    request: AnthropicRequest,
-    translated: AnthropicTranslated,
+    request: &AnthropicRequest,
+    translated: &AnthropicTranslated,
     priority: crate::server::batch::RequestPriority,
     budget_override: ReasoningBudgetOverride,
     structured: Option<SharedConstraint>,
     include_thinking: bool,
+    compacted_output_cap: Option<bool>,
+    mut prepared: PreparedChatRequest,
 ) -> Response {
-    if !state.can_accept_request() {
-        return AnthropicErrorResponse::overloaded("All slots are busy. Please try again later.")
-            .into_response();
-    }
-
     let model_id = state.display_model_id().to_string();
-    let prompt_cache_enabled = state.prompt_cache.is_some();
-    // Reasoning re-injection for content-only history (#2110, #2118), as on
-    // `/v1/chat/completions`: only the render sees the filled copy; the cache
-    // context, tool parsing and the record read the translated request as the
-    // client sent it. An assistant `thinking` block maps to
-    // `Message.reasoning`, so client-sent thinking still wins.
     let echo_scope =
         crate::server::reasoning_echo::chat_scope(&state, &live, &translated.chat_request);
-    let render_request = crate::server::reasoning_echo::render_request(
-        &state,
-        echo_scope.as_ref(),
-        &translated.chat_request,
-    );
-    let mut prepared = match prepare_chat_request_with_cache_and_video_allowlist(
-        &state.chat_template,
-        &render_request,
-        live.chat_template_kwargs.as_ref(),
-        prompt_cache_enabled,
-        state.history_boundary_render(),
-        state.prefill_assistant(),
-        &state.thinking_markers,
-        &state.video_dir_allowlist,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(err) => return AnthropicErrorResponse::bad_request(err.to_string()).into_response(),
-    };
 
     // Loop-detection amplifier signal (issue #967): the Anthropic Messages
     // surface maps translated tool declarations into the chat request. The
@@ -417,24 +466,30 @@ async fn non_stream_messages(
         &live,
         amplified,
     );
-    let limited_by_context = clamp_anthropic_max_tokens(
-        &mut options.max_tokens,
-        state.config.max_kv_size,
-        state.config.context_shift,
-        prepared.carries_media(),
-        || {
-            super::prompt_inspection::count_text_prompt_tokens(
-                &state,
-                &prepared.prompt,
-                prepared.prompt_token_ids.as_deref(),
-            )
-            .ok()
-        },
-    );
+    let limited_by_context = compacted_output_cap.unwrap_or_else(|| {
+        clamp_anthropic_max_tokens(
+            &mut options.max_tokens,
+            state.config.max_kv_size,
+            state.config.context_shift,
+            prepared.carries_media(),
+            || {
+                super::prompt_inspection::count_text_prompt_tokens(
+                    &state,
+                    &prepared.prompt,
+                    prepared.prompt_token_ids.as_deref(),
+                )
+                .ok()
+            },
+        )
+    });
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
     options.image_soft_tokens = prepared.image_soft_tokens;
+    crate::server::model_provider::AdmissionNotification::install_expanded_check(
+        &mut options,
+        prepared.expanded_prompt_check.take(),
+    );
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3's XTML format, #1338) produced the
@@ -461,7 +516,10 @@ async fn non_stream_messages(
     options.prompt_cache_ctx = build_prompt_cache_request_context(
         &state,
         &live,
-        &translated.chat_request,
+        prepared
+            .render_request
+            .as_deref()
+            .unwrap_or(&translated.chat_request),
         &prepared.image_data,
         &prepared.audio_data,
         prepared.boundary_renders(),
@@ -507,11 +565,21 @@ async fn non_stream_messages(
     // Parse tool calls and recover the visible/reasoning split using the
     // shared chat helpers.
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let think_controls = ThinkControls::for_state(&state);
+    let shaping = ShapingText::new(
+        think_controls.as_ref(),
+        &state.tokenizer,
+        &result.generated_token_ids,
+        &result.text,
+        0,
+        result.stop_kind.word().is_some(),
+    );
     let truncated = parse_tools
-        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
-    let output = truncated.unwrap_or(&result.text);
-    let parsed_tools = if parse_tools {
+    let output = truncated.unwrap_or(&shaping.text);
+    let mut parsed_tools = if parse_tools {
+        let _scope = shaping.parse_scope();
         let mut parsed = tool_calls::parse_tool_calls_with_context(
             output,
             translated.chat_request.tools.as_deref(),
@@ -524,6 +592,18 @@ async fn non_stream_messages(
     } else {
         None
     };
+    let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
+        super::responses::split_reasoning(output, parsed_tools.as_ref(), primed_open_thinking)
+    } else {
+        split_visible_reasoning(output, parsed_tools.as_ref())
+    };
+    shaping.unmask_in_place(&mut visible_text);
+    if let Some(reasoning) = &mut reasoning_text {
+        shaping.unmask_in_place(reasoning);
+    }
+    if let Some(parsed) = &mut parsed_tools {
+        shaping.unmask_parsed(parsed);
+    }
     if let Some(parsed) = &parsed_tools
         && parsed.failed(&result.finish_reason)
     {
@@ -538,7 +618,6 @@ async fn non_stream_messages(
         .filter(|p| p.has_tool_calls())
         .map(|p| p.tool_calls.as_slice());
 
-    let (visible_text, reasoning_text) = split_visible_reasoning(output, parsed_tools.as_ref());
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
     // that defines it, as the streaming filter does.
     let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
@@ -610,52 +689,22 @@ async fn non_stream_messages(
 async fn stream_messages(
     state: AppState,
     live: std::sync::Arc<crate::server::LiveSettings>,
-    request: AnthropicRequest,
-    translated: AnthropicTranslated,
+    request: &AnthropicRequest,
+    translated: &AnthropicTranslated,
     priority: crate::server::batch::RequestPriority,
     budget_override: ReasoningBudgetOverride,
     structured: Option<SharedConstraint>,
     include_thinking: bool,
-    resumable: super::chat::ResumableStreamContext,
+    compacted_output_cap: Option<bool>,
+    mut prepared: PreparedChatRequest,
+    pending_stream: Option<&PendingStream<'_>>,
 ) -> Response {
-    if !state.can_accept_request() {
-        return AnthropicErrorResponse::overloaded("All slots are busy. Please try again later.")
-            .into_response();
-    }
-
     let model_id = state.display_model_id().to_string();
-    let prompt_cache_enabled = state.prompt_cache.is_some();
-    // Reasoning re-injection for content-only history (#2110, #2118), as on
-    // `/v1/chat/completions`: only the render sees the filled copy; the cache
-    // context, tool parsing and the record read the translated request as the
-    // client sent it. An assistant `thinking` block maps to
-    // `Message.reasoning`, so client-sent thinking still wins.
     let echo_scope =
         crate::server::reasoning_echo::chat_scope(&state, &live, &translated.chat_request);
-    let render_request = crate::server::reasoning_echo::render_request(
-        &state,
-        echo_scope.as_ref(),
-        &translated.chat_request,
-    );
-    let mut prepared = match prepare_chat_request_with_cache_and_video_allowlist(
-        &state.chat_template,
-        &render_request,
-        live.chat_template_kwargs.as_ref(),
-        prompt_cache_enabled,
-        state.history_boundary_render(),
-        state.prefill_assistant(),
-        &state.thinking_markers,
-        &state.video_dir_allowlist,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(err) => return AnthropicErrorResponse::bad_request(err.to_string()).into_response(),
-    };
 
-    // `message_start.usage.input_tokens` (issue #2337). A text-only prompt is
-    // counted here by the rule `/v1/messages/count_tokens` uses, which is the
-    // rule the generation tokenizes with, so the event can go out at once. A
+    // `message_start.usage.input_tokens` (issue #2337). A text-only prompt
+    // can be counted from the prepared generation prompt immediately. A
     // prompt with media is one placeholder per part until the worker expands
     // it, so its event waits for the worker's figure (see the task below) and
     // this local count is only the fallback for a backend that never reports
@@ -682,18 +731,24 @@ async fn stream_messages(
         &live,
         amplified,
     );
-    let limited_by_context = clamp_anthropic_max_tokens(
-        &mut options.max_tokens,
-        state.config.max_kv_size,
-        state.config.context_shift,
-        defer_message_start,
-        || local_prompt_tokens,
-    );
+    let limited_by_context = compacted_output_cap.unwrap_or_else(|| {
+        clamp_anthropic_max_tokens(
+            &mut options.max_tokens,
+            state.config.max_kv_size,
+            state.config.context_shift,
+            defer_message_start,
+            || local_prompt_tokens,
+        )
+    });
     let local_prompt_tokens = local_prompt_tokens.unwrap_or(0);
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
     options.image_soft_tokens = prepared.image_soft_tokens;
+    crate::server::model_provider::AdmissionNotification::install_expanded_check(
+        &mut options,
+        prepared.expanded_prompt_check.take(),
+    );
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3's XTML format, #1338) produced the
@@ -717,7 +772,10 @@ async fn stream_messages(
     options.prompt_cache_ctx = build_prompt_cache_request_context(
         &state,
         &live,
-        &translated.chat_request,
+        prepared
+            .render_request
+            .as_deref()
+            .unwrap_or(&translated.chat_request),
         &prepared.image_data,
         &prepared.audio_data,
         prepared.boundary_renders(),
@@ -730,11 +788,17 @@ async fn stream_messages(
 
     // b10621 resumable stream (#1444): tee the SSE frames into the
     // conversation's session when `X-Conversation-Id` was sent.
-    let session = resumable.conversation_id.as_deref().map(|cid| {
-        state
-            .stream_sessions
-            .create_or_replace(cid, resumable.owner.clone())
-    });
+    let session = match pending_stream {
+        Some(pending) => match pending.begin_attempt() {
+            Some(session) => Some(session),
+            None => {
+                return generation_error_to_response(anyhow::anyhow!(
+                    "stream request was superseded or cancelled"
+                ));
+            }
+        },
+        None => None,
+    };
     let (sender, stream, cancelled, keepalive) =
         anthropic_sse_channel_resumable(128, state.config.sse_ping_interval, session);
 
@@ -751,6 +815,9 @@ async fn stream_messages(
     let admission =
         crate::server::model_provider::AdmissionWaiter::arm(&mut options, cancelled.clone());
 
+    let echo_messages = (include_thinking && echo_scope.is_some())
+        .then(|| translated.chat_request.messages.clone());
+
     tokio::task::spawn_blocking(move || {
         let message_id = format!("msg_{}", short_uuid());
 
@@ -761,8 +828,8 @@ async fn stream_messages(
         // prefill report: on the batch scheduler every request that prefills
         // reports `PrefillStats` before its first token (the one-shot
         // first-token snapshot, plus a progress report per chunk of a chunked
-        // prefill), and its `prompt_tokens` is the expanded length that
-        // `usage` and `count_tokens` report. A backend that sends a token, a
+        // prefill), and its `prompt_tokens` is the expanded length reported
+        // in the generation usage. A backend that sends a token, a
         // completion or an error without that report gets the event first with
         // the best figure on hand: the local count before a token or an
         // error, the result's own count on completion.
@@ -791,6 +858,11 @@ async fn stream_messages(
             super::slots::slot_params_json(&options, true),
             Some(options.max_tokens as i64),
         );
+        let controls = stream_controls(
+            ThinkControls::for_state(&state).as_ref(),
+            options.stop_sequences.as_deref(),
+        );
+        let mut raw_controls = Vec::new();
         let mut full_raw = String::new();
         let mut stream_filter = if primed_open_thinking {
             StreamFilter::new_primed_open_thinking()
@@ -803,12 +875,12 @@ async fn stream_messages(
         });
         let mut emitter = AnthropicBlockEmitter::new();
         let mut visible_acc = String::new();
-        let record_thinking = include_thinking && echo_scope.is_some();
+        let record_thinking = echo_messages.is_some();
         let mut thinking_acc = String::new();
 
         let result = state
             .model_provider
-            .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+            .generate_streaming_with_meta_reserved_live(
                 prepared.prompt,
                 options,
                 prepared.image_data,
@@ -818,14 +890,41 @@ async fn stream_messages(
                 queue_reservation,
                 cancelled,
                 &live,
-                |token, _lp| {
+                |token, meta, lp| {
+                    if token.is_empty() && lp.is_none() {
+                        return;
+                    }
                     message_start.send(local_prompt_tokens);
                     slot.on_token(&token);
-                    full_raw.push_str(&token);
+                    if call_stream.is_some() {
+                        if let Some(range) = controls
+                            .as_ref()
+                            .and_then(|c| c.marker_range(&token, meta.token_id, full_raw.len()))
+                        {
+                            crate::server::qwen4_output_markers::append_structural_range(
+                                &mut raw_controls,
+                                range,
+                            );
+                        }
+                        full_raw.push_str(&token);
+                    }
                     // Keep content and reasoning messages ordered when one decoded
                     // fragment contains more than one Inkling message.
-                    for part in token.split_inclusive("<|end_message|>") {
-                        let emit = stream_filter.feed(part);
+                    let mut parts = token.split_inclusive("<|end_message|>").peekable();
+                    while let Some(part) = parts.next() {
+                        let emit = if parts.peek().is_some()
+                            && controls.is_some()
+                            && meta.token_id.is_some()
+                        {
+                            stream_filter.feed_literal(part)
+                        } else {
+                            feed_with_provenance(
+                                controls.as_ref(),
+                                &mut stream_filter,
+                                part,
+                                meta.token_id,
+                            )
+                        };
                         if include_thinking
                             && let Some(reasoning) = emit.reasoning.filter(|s| !s.is_empty())
                         {
@@ -842,7 +941,7 @@ async fn stream_messages(
                         }
                     }
                     if let Some(streamer) = &mut call_stream {
-                        streamer.feed(&token);
+                        streamer.feed(&token, controls.as_ref(), meta.token_id);
                     }
                 },
                 |stats| {
@@ -916,8 +1015,10 @@ async fn stream_messages(
         // An unclosed invoke at the generation limit is not a completed
         // call, even when its JSON body happened to be complete.
         let outcome = call_stream.map_or(Ok((false, false)), |streamer| {
+            let shaping =
+                ShapingText::from_control_ranges(controls.as_ref(), &full_raw, &raw_controls);
             streamer.finish(
-                &full_raw,
+                &shaping,
                 &result.finish_reason,
                 &message_id,
                 &sender,
@@ -967,7 +1068,7 @@ async fn stream_messages(
             crate::server::reasoning_echo::record_reply(
                 &state,
                 echo_scope.as_ref(),
-                &translated.chat_request.messages,
+                echo_messages.as_deref().unwrap_or_default(),
                 &visible_acc,
                 Some(&thinking_acc),
             );
@@ -986,7 +1087,16 @@ async fn stream_messages(
     });
 
     if let Err(error) = admission.wait().await {
+        if let Some(pending) = pending_stream {
+            pending.discard_attempt();
+        }
         return generation_error_to_response(error);
+    }
+
+    if pending_stream.is_some_and(|pending| !pending.install()) {
+        return generation_error_to_response(anyhow::anyhow!(
+            "stream request was superseded or cancelled"
+        ));
     }
 
     sse_response(stream, keepalive)
@@ -994,9 +1104,8 @@ async fn stream_messages(
 
 /// POST /v1/messages/count_tokens
 ///
-/// Renders the prompt through the chat template and returns the prompt token
-/// count, the figure `/v1/messages` reports as `usage.input_tokens` for the
-/// same body. Mirrors the upstream `anthropic_count_tokens_endpoint`.
+/// Counts prompt tokens for the submitted history. When `/v1/messages` compacts
+/// that history, its `usage.input_tokens` counts the final generation prompt.
 pub async fn anthropic_count_tokens(
     State(state): State<AppState>,
     request: Result<Json<AnthropicRequest>, JsonRejection>,

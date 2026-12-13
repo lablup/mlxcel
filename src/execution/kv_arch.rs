@@ -371,9 +371,13 @@ fn count_attention_layers(text: &Value, num_layers: u64) -> Option<u64> {
     // `(i + attn_layer_offset) % attn_layer_period == 0`.
     if let Some(period) = get_u64(text, &["attn_layer_period"]).filter(|p| *p > 0) {
         let offset = get_u64(text, &["attn_layer_offset"]).unwrap_or(0);
-        let n = (0..num_layers)
-            .filter(|i| (i + offset).is_multiple_of(period))
-            .count() as u64;
+        // Multiples of `period` in `[offset, offset + num_layers)`, in closed
+        // form: the layer count comes from an untrusted config.json and a
+        // walk over it would stall startup sizing.
+        let n = offset
+            .saturating_add(num_layers)
+            .div_ceil(period)
+            .saturating_sub(offset.div_ceil(period));
         return Some(n);
     }
     // Qwen3-Next: full attention when `(i + 1) % full_attention_interval == 0`,
@@ -384,9 +388,14 @@ fn count_attention_layers(text: &Value, num_layers: u64) -> Option<u64> {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|e| e.as_u64()).collect())
             .unwrap_or_default();
-        let n = (0..num_layers)
-            .filter(|i| (i + 1).is_multiple_of(interval) && !mlp_only.contains(i))
+        // `num_layers / interval` layers satisfy the interval; drop the
+        // listed MLP-only ones among them. Closed form for the same reason as
+        // above.
+        let excluded = mlp_only
+            .iter()
+            .filter(|i| **i < num_layers && (**i + 1).is_multiple_of(interval))
             .count() as u64;
+        let n = (num_layers / interval).saturating_sub(excluded);
         return Some(n);
     }
     None
@@ -624,6 +633,15 @@ fn classify(
     // pool and `ksize - 1` window, so its config carries no attention heads.
     if mt == "mamba" || mt == "mamba2" || mt == "falcon_mamba" || mt == "z1t" {
         return Some((Vec::new(), KvArchKind::PureSsm));
+    }
+
+    // GLM-5 Next keeps its sparse latent and pooled indexer keys in
+    // recurrent slots, not an MLA `KVCache`, so its `kv_lora_rank` must not
+    // reach the MLA branch below (issue #3880).
+    if glm5_next_arch::is_glm5_next(&mt)
+        && let Some(groups) = glm5_next_arch::groups(text)
+    {
+        return Some((groups, KvArchKind::Hybrid));
     }
 
     // 2. MLA / compressed KV (DeepSeek). `kv_lora_rank` is the tell. MLA sizes
@@ -1224,6 +1242,16 @@ fn estimate_kv_arch_inner(
             state as f64 / 1e6
         ));
     }
+    // GLM-5 Next's KDA layers hold a fixed per-sequence state (issue #3880).
+    if glm5_next_arch::is_glm5_next(&model_type.to_ascii_lowercase())
+        && let Some(state) = glm5_next_arch::fixed_state_bytes(&text).filter(|s| *s > 0)
+    {
+        total_bytes = total_bytes.saturating_add(state.saturating_mul(batch));
+        detail.push_str(&format!(
+            "; plus {:.1} MB KDA recurrent state per sequence",
+            state as f64 / 1e6
+        ));
+    }
     Some(KvArchEstimate {
         total_bytes,
         sliding_bytes,
@@ -1232,6 +1260,13 @@ fn estimate_kv_arch_inner(
         detail,
     })
 }
+
+#[path = "kv_arch_glm5_next.rs"]
+mod glm5_next_arch;
+
+#[cfg(test)]
+#[path = "kv_arch_glm5_next_tests.rs"]
+mod glm5_next_tests;
 
 #[cfg(test)]
 #[path = "kv_arch_latent_pair_tests.rs"]
@@ -1258,6 +1293,26 @@ mod tests {
 
     fn est(cfg: &Value, ctx: u64) -> KvArchEstimate {
         estimate_kv_arch_from_config(cfg, ctx, KVCacheMode::Fp16, 1).expect("estimate")
+    }
+
+    #[test]
+    fn sensenova_hostile_layer_counts_use_the_closed_form_hybrid_count() {
+        // The closed forms match the per-layer walk they replaced.
+        for (layers, period, offset) in [(0u64, 1u64, 0u64), (32, 4, 0), (33, 8, 4), (7, 3, 5)] {
+            let jamba = json!({"attn_layer_period": period, "attn_layer_offset": offset});
+            let walked = (0..layers)
+                .filter(|i| (i + offset).is_multiple_of(period))
+                .count() as u64;
+            assert_eq!(count_attention_layers(&jamba, layers), Some(walked));
+            let next = json!({"full_attention_interval": period, "mlp_only_layers": [3, 7, 7, 99]});
+            let walked = (0..layers)
+                .filter(|i| (i + 1).is_multiple_of(period) && ![3, 7, 99].contains(i))
+                .count() as u64;
+            assert_eq!(count_attention_layers(&next, layers), Some(walked));
+        }
+        // A hostile count returns at once instead of walking 2^40 layers.
+        let next = json!({"full_attention_interval": 4});
+        assert_eq!(count_attention_layers(&next, 1 << 40), Some(1 << 38));
     }
 
     #[test]

@@ -364,6 +364,7 @@ pub fn capture_error_is_fatal(err: &str) -> bool {
 /// One decode step captured as a CUDA graph.
 pub struct StepGraph {
     inner: UniquePtr<ffi::MlxStepGraph>,
+    output_bytes: usize,
 }
 
 impl std::fmt::Debug for StepGraph {
@@ -381,8 +382,12 @@ impl StepGraph {
     /// evaluated the ordinary way, unless [`capture_error_is_fatal`] holds
     /// for the error: the step must then fail.
     pub fn capture(output: &MlxArray, walk: StepWalk) -> Result<Self, String> {
+        let output_bytes = ffi::array_nbytes(output);
         ffi::step_graph_capture(output, &walk.inner)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                output_bytes,
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -408,8 +413,20 @@ impl StepGraph {
     /// launch the next step while this one runs; [`PendingTokens::wait`]
     /// reads the tokens. `Err` carries the CUDA error string.
     pub fn launch_async(&self) -> Result<PendingTokens, String> {
-        let inner = ffi::step_graph_launch_async(&self.inner).map_err(|e| e.to_string())?;
-        Ok(PendingTokens { inner })
+        let inner = ffi::step_graph_launch_async(&self.inner, false).map_err(|e| e.to_string())?;
+        Ok(PendingTokens {
+            inner,
+            output_bytes: self.output_bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn launch_with_record_failure(&self) -> Result<PendingTokens, String> {
+        let inner = ffi::step_graph_launch_async(&self.inner, true).map_err(|e| e.to_string())?;
+        Ok(PendingTokens {
+            inner,
+            output_bytes: self.output_bytes,
+        })
     }
 
     /// Wait for the last launch and read its output's bytes: one
@@ -457,6 +474,7 @@ impl StepGraph {
 /// not free the pinned slot under the copy.
 pub struct PendingTokens {
     inner: UniquePtr<ffi::MlxStepGraphRead>,
+    output_bytes: usize,
 }
 
 impl std::fmt::Debug for PendingTokens {
@@ -470,12 +488,27 @@ impl PendingTokens {
     /// carries the CUDA error string, or says that two later launches of the
     /// same graph reused the copy's slot before this read.
     pub fn wait(&self, rows: usize) -> Result<Vec<i32>, String> {
-        let mut bytes = vec![0u8; rows * 4];
-        ffi::step_graph_read_wait(&self.inner, &mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let mut out = Vec::new();
+        self.wait_into(rows, &mut out)?;
+        Ok(out)
+    }
+
+    /// Wait for the copy and overwrite the caller's token buffer.
+    pub fn wait_into(&self, rows: usize, out: &mut Vec<i32>) -> Result<(), String> {
+        let bytes = rows.checked_mul(4).ok_or("readback row count overflows")?;
+        if bytes > self.output_bytes {
+            // Let CUDA report the bounds error without allocating a destination.
+            out.clear();
+            return ffi::step_graph_read_wait(&self.inner, bytes, &mut [])
+                .map_err(|err| err.to_string());
+        }
+        out.try_reserve(rows.saturating_sub(out.len()))
+            .map_err(|err| err.to_string())?;
+        out.resize(rows, 0);
+        ffi::step_graph_read_wait(&self.inner, bytes, out).map_err(|err| {
+            out.clear();
+            err.to_string()
+        })
     }
 }
 

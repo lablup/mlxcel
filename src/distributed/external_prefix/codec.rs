@@ -14,7 +14,10 @@
 
 //! Version 1: dense full-attention FP16, one shard per global layer in ascending
 //! order. Each shard covers all KV heads and contains contiguous [K/V, token,
-//! head, head_dim] IEEE binary16 words in little endian, without pool padding.
+//! head, head_dim] 16-bit float words in little endian, without pool padding.
+//! The words are the pool's own element type, IEEE binary16 or bfloat16, copied
+//! bit for bit; the layout fingerprint names which (`identity::runtime_layout`),
+//! so the two never share a key.
 //! Magic includes the version. All numeric fields below are little endian.
 //! The scope hashes the identity domain (including its NUL) followed by the
 //! six length-prefixed fields in declaration order. The key hashes the key
@@ -207,6 +210,10 @@ impl ChunkSpec {
     }
     pub fn payload_bytes(&self) -> usize {
         self.payload_bytes
+    }
+    /// Size of one encoded shard: its header plus [`Self::payload_bytes`].
+    pub fn shard_object_bytes(&self) -> usize {
+        shard_header(self, 0).len() + self.payload_bytes
     }
 
     fn header(&self, magic: &[u8; 4]) -> Vec<u8> {

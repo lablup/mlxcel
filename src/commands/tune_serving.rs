@@ -303,7 +303,7 @@ async fn drive(
 }
 
 /// Start a server with `env`, warm it with one round of requests, and
-/// measure `--prompts` requests at `--concurrency`.
+/// measure `--prompts` requests at `--clients`.
 fn measure(
     rt: &tokio::runtime::Runtime,
     args: &TuneArgs,

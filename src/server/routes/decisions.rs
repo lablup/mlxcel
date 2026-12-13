@@ -190,7 +190,8 @@ async fn acquire_media(
                     crate::server::media::VIDEO_DIR_ALLOWLIST_ENV
                 ))
             })?;
-        videos.push(resolved.source);
+        // This resolution has not been shared with prompt counting.
+        videos.push(Arc::into_inner(resolved.source).expect("fresh video source"));
         if let Some(guard) = resolved.temp_guard {
             guards.push(guard);
         }

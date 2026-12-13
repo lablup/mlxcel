@@ -44,7 +44,7 @@ use crate::server::types::request::Tool;
 /// Shared by [`strip_thinking`], which removes them, and
 /// [`thinking_marker_pair`], which reports which one a generation used, so the
 /// two cannot disagree about what delimits a thinking block.
-pub(super) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
+pub(crate) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
     ("<think>", "</think>"),
     ("<|content_thinking|>", "<|end_message|>"),
     ("<|channel>", "<channel|>"),
@@ -586,6 +586,32 @@ pub(crate) fn parse_tool_calls_for_stream(
     (parsed, origins)
 }
 
+/// Split Qwen4's masked output into visible spans before scanning for Inkling
+/// frames. Inkling's preserved frame terminators cannot close Qwen4 reasoning.
+fn qwen4_inkling_spans(text: &str, primed: bool) -> Vec<(usize, &str)> {
+    let (open, close) = THINKING_MARKER_PAIRS[0];
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    match text.find(close) {
+        Some(end) if primed || text.find(open).is_none_or(|start| end < start) => {
+            pos = end + close.len();
+        }
+        None if primed => return spans,
+        _ => {}
+    }
+    while let Some(start) = text[pos..].find(open) {
+        let start = pos + start;
+        spans.push((pos, &text[pos..start]));
+        let body = start + open.len();
+        let Some(end) = text[body..].find(close) else {
+            return spans;
+        };
+        pos = body + end + close.len();
+    }
+    spans.push((pos, &text[pos..]));
+    spans
+}
+
 fn parse_with_origins(
     raw_output: &str,
     tools: Option<&[Tool]>,
@@ -595,10 +621,18 @@ fn parse_with_origins(
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
-    // close of a later call. The rest goes through the usual cleanup.
+    // close of a later call. Qwen4 can first exclude reasoning using its own
+    // control markers. The remaining text goes through the usual cleanup.
+    let mut qwen4_visible = None;
     if raw_output.contains(inkling::INVOKE) {
+        let qwen4 = crate::server::qwen4_output_markers::has_qwen4_parse_provenance();
+        let spans = if qwen4 {
+            qwen4_inkling_spans(raw_output, primed_open_thinking)
+        } else {
+            vec![(0, raw_output)]
+        };
         let names = tools.map(|tools| tools.iter().map(|t| t.function.name.as_str()).collect());
-        let (calls, rest, errors) = inkling::extract_calls(raw_output, |call, start| {
+        let (calls, rest, errors) = inkling::extract_calls(spans, |call, start| {
             if let Some(names) = &names {
                 let Some(name) = resolve_tool_name(&call.name, names) else {
                     return false;
@@ -620,10 +654,16 @@ fn parse_with_origins(
                 tools,
             );
         }
+        if qwen4 {
+            qwen4_visible = Some(rest);
+        }
     }
 
     // Strip thinking blocks first; an unclosed one keeps only a tail call.
-    let cleaned = strip_reasoning(raw_output, primed_open_thinking);
+    let cleaned = match qwen4_visible {
+        Some(visible) => strip_thinking(&visible),
+        None => strip_reasoning(raw_output, primed_open_thinking),
+    };
     let text = cleaned.trim();
 
     if text.is_empty() {

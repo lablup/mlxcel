@@ -30,7 +30,7 @@ use std::ops::Range;
 use super::types::ParsedToolCall;
 
 pub(super) const MESSAGE: &str = "<|message_model|>";
-pub(super) const END_MESSAGE: &str = "<|end_message|>";
+pub(crate) const END_MESSAGE: &str = "<|end_message|>";
 pub(super) const INVOKE: &str = "<|content_invoke_tool_json|>";
 /// Longest recipient (function name) accepted between `<|message_model|>`
 /// and the kind marker; the streaming filter holds a header this long.
@@ -112,6 +112,15 @@ fn invoke_messages(text: &str) -> Vec<InvokeMessage<'_>> {
     messages
 }
 
+/// Offsets where the parser recognizes the end of a framed invoke message.
+pub(crate) fn inkling_invoke_end_offsets(text: &str) -> Vec<usize> {
+    invoke_messages(text)
+        .into_iter()
+        .filter(|message| message.closed && message.body.is_some())
+        .map(|message| message.span.end - END_MESSAGE.len())
+        .collect()
+}
+
 /// `{"name": str, "args": object}`, with `args` defaulting to `{}`.
 fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
     let value: serde_json::Value = serde_json::from_str(body.trim())
@@ -148,36 +157,38 @@ pub(super) fn strip_invoke_messages(text: &str) -> String {
     out
 }
 
-/// The valid calls in `text`, in order, plus the text with every invoke
-/// message removed and the errors for rejected invokes.
-pub(super) fn extract_calls(
-    text: &str,
+/// Extract calls in order from visible spans, preserving original body offsets.
+/// Return the remaining visible text and any errors for rejected invokes.
+pub(super) fn extract_calls<'a>(
+    spans: impl IntoIterator<Item = (usize, &'a str)>,
     mut accept: impl FnMut(&mut ParsedToolCall, usize) -> bool,
 ) -> (Vec<ParsedToolCall>, String, Vec<String>) {
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    let mut rest = String::with_capacity(text.len());
-    let mut last = 0;
-    for message in invoke_messages(text) {
-        rest.push_str(&text[last..message.span.start]);
-        last = message.span.end;
-        let Some(body) = message.body else { continue };
-        if !message.closed {
-            errors.push("unterminated invoke message".into());
-            continue;
-        }
-        match parse_call(body) {
-            Ok(mut call) => {
-                if accept(&mut call, message.body_start) {
-                    calls.push(call);
-                } else {
-                    errors.push(format!("unknown tool {}", call.name));
-                }
+    let mut rest = String::new();
+    for (offset, text) in spans {
+        let mut last = 0;
+        for message in invoke_messages(text) {
+            rest.push_str(&text[last..message.span.start]);
+            last = message.span.end;
+            let Some(body) = message.body else { continue };
+            if !message.closed {
+                errors.push("unterminated invoke message".into());
+                continue;
             }
-            Err(error) => errors.push(error),
+            match parse_call(body) {
+                Ok(mut call) => {
+                    if accept(&mut call, offset + message.body_start) {
+                        calls.push(call);
+                    } else {
+                        errors.push(format!("unknown tool {}", call.name));
+                    }
+                }
+                Err(error) => errors.push(error),
+            }
         }
+        rest.push_str(&text[last..]);
     }
-    rest.push_str(&text[last..]);
     (calls, rest, errors)
 }
 
@@ -196,7 +207,7 @@ mod tests {
              {MESSAGE}f{INVOKE}{{\"name\":\"f\"}}{END_MESSAGE}\
              {MESSAGE}f{INVOKE}{{\"name\":\"f\"}}"
         );
-        let (calls, rest, errors) = extract_calls(&text, |call, _| call.name == "f");
+        let (calls, rest, errors) = extract_calls([(0, text.as_str())], |call, _| call.name == "f");
         assert_eq!(calls.len(), 1);
         assert_eq!(
             rest,

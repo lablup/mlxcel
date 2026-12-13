@@ -27,13 +27,14 @@ use axum::{
     extract::State,
     response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
 
 use super::chat::{
     build_generate_options_with_live, build_prompt_cache_request_context,
     is_prompt_primed_open_thinking,
 };
-use super::prompt_inspection::{count_prompt_tokens, count_text_prompt_tokens, render_chat_prompt};
+use super::prompt_inspection::{count_prompt_tokens, render_chat_prompt};
 use super::responses_compact_media::MediaCache;
 use crate::server::request_options::resolve_server_max_tokens_with_live;
 use crate::server::responses_compaction::{
@@ -184,6 +185,7 @@ async fn compact_core(
         // A summary cut at the requested budget is refused, not retried.
         retry_tokens: None,
         media: MediaCache::default(),
+        fitting_summary: Default::default(),
     };
     let outcome = compact_history(&backend, items, limits).await?;
 
@@ -357,8 +359,14 @@ fn stream_compaction_answer(
     response_id: String,
     created_at: f64,
 ) -> Response {
-    let (sender, stream, cancelled, keepalive) =
+    let (sender, stream, _, keepalive) =
         responses_sse_channel_resumable(8, state.config.sse_ping_interval, None);
+    let (stream_lifetime, mut disconnected) = tokio::sync::oneshot::channel::<()>();
+    let stream = stream.map(move |frame| {
+        // Keep the sender alive for exactly the lifetime of the response body.
+        let _lifetime = &stream_lifetime;
+        frame
+    });
     tokio::spawn(async move {
         let mut emitter = ResponseStreamEmitter::new();
         let frame = |status, completed_at| TriggerFrame {
@@ -385,12 +393,12 @@ fn stream_compaction_answer(
             },
         ];
         send_events(&sender, opening).await;
-        // A client that hung up before the summary pass gets none: the
-        // sender flips this token when the receiver is gone.
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let closing = match compact_core(&state, request.clone(), None).await {
+        let result = tokio::select! {
+            biased;
+            _ = &mut disconnected => return,
+            result = compact_core(&state, request.clone(), None) => result,
+        };
+        let closing = match result {
             Ok(answer) => {
                 log_trigger_answer(&answer, true);
                 let item = ResponseOutputItem::Compaction(answer.capsule.clone());
@@ -507,6 +515,12 @@ pub(crate) struct ResponsesCompactionBackend<'a> {
     pub retry_tokens: Option<usize>,
     /// Images read once for every render of this compaction.
     pub media: MediaCache,
+    pub fitting_summary: std::sync::Mutex<
+        Option<(
+            ChatCompletionRequest,
+            crate::server::chat_request::PreparedChatRequest,
+        )>,
+    >,
 }
 
 impl ResponsesCompactionBackend<'_> {
@@ -592,76 +606,128 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
     async fn count(&self, items: &[ResponseInputItem]) -> Result<usize, CompactionError> {
         let items = self.localized_items(items).await?;
         let chat = self.translate(&self.request_with(items))?;
-        let prepared = render_chat_prompt(self.state, self.live, chat)
-            .await
-            .map_err(CompactionError::Response)?;
-        count_prompt_tokens(self.state, self.live, prepared)
-            .await
-            .map_err(|err| CompactionError::Response(err.into_error_response()))
+        count_compaction_prompt(self.state, self.live, chat).await
     }
 
-    /// One summary generation; with a retry budget, a summary cut at
-    /// `summary_tokens` is generated once more with the retry budget (as
-    /// upstream's automatic compaction does), and the usage covers both.
     async fn summarize(&self, head: &[ResponseInputItem]) -> Result<SummaryPass, CompactionError> {
-        let chat = self.summary_request(head, self.summary_tokens).await?;
-        let first = generate_summary(self.state, self.live, chat).await?;
-        if !first.reached_budget {
-            return Ok(first.pass);
-        }
-        let Some(retry_tokens) = self.retry_budget() else {
-            return Err(CompactionError::SummaryFailed(format!(
-                "the summary reached max_output_tokens ({}) before it finished; raise \
-                 max_output_tokens. Original context preserved.",
-                first.max_tokens
-            )));
+        let fitting = self.fitting_summary.lock().unwrap().take();
+        let (chat, prepared) = if let Some(fitting) = fitting {
+            fitting
+        } else {
+            let (chat, prepared, fits) = self.prepare_summary(head).await?;
+            if !fits {
+                return Err(CompactionError::ContextLengthExceeded(
+                    "the summary prompt and output budget exceed the active context window; original context preserved".into(),
+                ));
+            }
+            (chat, prepared)
         };
-        tracing::info!(
-            summary_tokens = first.max_tokens,
-            retry_tokens,
-            "Responses compaction summary reached its budget; retrying once"
-        );
-        let chat = self.summary_request(head, retry_tokens).await?;
-        let retry = generate_summary(self.state, self.live, chat).await?;
-        if retry.reached_budget {
-            // The automatic budget follows the context window, not the
-            // client's `max_output_tokens`, so there is nothing to raise.
-            return Err(CompactionError::SummaryFailed(format!(
-                "the compaction summary reached its {}-token budget, and its {}-token retry, \
-                 before it finished; original context preserved",
-                first.max_tokens, retry.max_tokens
-            )));
-        }
-        let mut pass = retry.pass;
-        pass.prompt_tokens += first.pass.prompt_tokens;
-        pass.completion_tokens += first.pass.completion_tokens;
-        pass.cached_tokens += first.pass.cached_tokens;
-        Ok(pass)
+        summarize_with_retry(self.summary_tokens, self.retry_budget(), |budget| {
+            let mut chat = chat.clone();
+            chat.params.max_tokens = Some(budget);
+            generate_prepared_summary(self.state, self.live, chat, prepared.clone())
+        })
+        .await
     }
 
-    /// The headroom test [`generate_summary`] makes before it generates, on
-    /// the count path, so a media prompt is counted on the worker. It holds
-    /// room for the retry budget, so a retry never overflows the window.
     async fn summary_fits(&self, head: &[ResponseInputItem]) -> Result<bool, CompactionError> {
-        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
-        let chat = self.summary_request(head, budget).await?;
-        let max_tokens = resolve_server_max_tokens_with_live(
-            &self.state.config,
-            self.live,
-            chat.params.max_tokens,
-        );
-        let prepared = render_chat_prompt(self.state, self.live, chat)
-            .await
-            .map_err(CompactionError::Response)?;
-        let prompt_tokens = count_prompt_tokens(self.state, self.live, prepared)
-            .await
-            .map_err(|err| CompactionError::Response(err.into_error_response()))?;
-        Ok(prompt_tokens + max_tokens <= self.state.effective_context_size())
+        let (chat, prepared, fits) = self.prepare_summary(head).await?;
+        if fits {
+            *self.fitting_summary.lock().unwrap() = Some((chat, prepared));
+        }
+        Ok(fits)
     }
 }
 
+impl ResponsesCompactionBackend<'_> {
+    async fn prepare_summary(
+        &self,
+        head: &[ResponseInputItem],
+    ) -> Result<
+        (
+            ChatCompletionRequest,
+            crate::server::chat_request::PreparedChatRequest,
+            bool,
+        ),
+        CompactionError,
+    > {
+        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
+        let chat = self.summary_request(head, budget).await?;
+        let mut prepared = render_chat_prompt(self.state, self.live, chat.clone())
+            .await
+            .map_err(CompactionError::Response)?;
+        let count =
+            super::chat_compaction::count_prepared(self.state, self.live, &mut prepared).await?;
+        let max_tokens =
+            resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
+        // The Responses summary budget is relative to the model window. The
+        // worker checks how much KV the input actually needs at admission.
+        let fits = count.saturating_add(max_tokens) <= self.state.effective_context_size();
+        Ok((chat, prepared, fits))
+    }
+}
+
+/// Count the actual template and media expansion through the input-token path.
+///
+/// Used by: ResponsesCompactionBackend.
+async fn count_compaction_prompt(
+    state: &AppState,
+    live: &std::sync::Arc<LiveSettings>,
+    chat: ChatCompletionRequest,
+) -> Result<usize, CompactionError> {
+    let prepared = render_chat_prompt(state, live, chat)
+        .await
+        .map_err(CompactionError::Response)?;
+    count_prompt_tokens(state, live, prepared)
+        .await
+        .map_err(|err| CompactionError::Response(err.into_error_response()))
+}
+
+/// Retry a cut-off handoff once and account for both generations.
+///
+/// Used by: ResponsesCompactionBackend, ChatCompactionBackend.
+pub(super) async fn summarize_with_retry<F, Fut>(
+    summary_tokens: usize,
+    retry_tokens: Option<usize>,
+    generate: F,
+) -> Result<SummaryPass, CompactionError>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<SummaryGeneration, CompactionError>>,
+{
+    let first = generate(summary_tokens).await?;
+    if !first.reached_budget {
+        return Ok(first.pass);
+    }
+    let Some(retry_tokens) = retry_tokens else {
+        return Err(CompactionError::SummaryFailed(format!(
+            "the summary reached max_output_tokens ({}) before it finished; raise \
+             max_output_tokens. Original context preserved.",
+            first.max_tokens
+        )));
+    };
+    tracing::info!(
+        summary_tokens = first.max_tokens,
+        retry_tokens,
+        "Compaction summary reached its budget; retrying once"
+    );
+    let retry = generate(retry_tokens).await?;
+    if retry.reached_budget {
+        return Err(CompactionError::SummaryFailed(format!(
+            "the compaction summary reached its {}-token budget, and its {}-token retry, \
+             before it finished; original context preserved",
+            first.max_tokens, retry.max_tokens
+        )));
+    }
+    let mut pass = retry.pass;
+    pass.prompt_tokens += first.pass.prompt_tokens;
+    pass.completion_tokens += first.pass.completion_tokens;
+    pass.cached_tokens += first.pass.cached_tokens;
+    Ok(pass)
+}
+
 /// One summary generation and whether it stopped at its output budget.
-struct SummaryGeneration {
+pub(super) struct SummaryGeneration {
     pass: SummaryPass,
     /// Finished with `length`: the handoff is cut off and unusable.
     reached_budget: bool,
@@ -672,10 +738,13 @@ struct SummaryGeneration {
 /// One non-streaming generation through the provider call
 /// `non_stream_create_response` makes. It neither records a reasoning-echo
 /// reply nor stores a response: the pass is not a turn of the conversation.
-async fn generate_summary(
+///
+/// Used by: ResponsesCompactionBackend, ChatCompactionBackend.
+pub(super) async fn generate_prepared_summary(
     state: &AppState,
     live: &std::sync::Arc<LiveSettings>,
     chat: ChatCompletionRequest,
+    mut prepared: crate::server::chat_request::PreparedChatRequest,
 ) -> Result<SummaryGeneration, CompactionError> {
     if !state.can_accept_request() {
         return Err(CompactionError::Response(
@@ -684,32 +753,6 @@ async fn generate_summary(
     }
     let max_tokens =
         resolve_server_max_tokens_with_live(&state.config, live, chat.params.max_tokens);
-    let mut prepared = render_chat_prompt(state, live, chat.clone())
-        .await
-        .map_err(CompactionError::Response)?;
-    // A media prompt's length is known only on the worker; the scheduler's
-    // admission guard refuses it there with the exceed-context wording.
-    if !prepared.carries_media() {
-        let prompt_tokens = count_text_prompt_tokens(
-            state,
-            &prepared.prompt,
-            prepared.prompt_token_ids.as_deref(),
-        )
-        .map_err(|err| {
-            CompactionError::Response(ErrorResponse::new(
-                format!("Tokenization error: {err}"),
-                "invalid_request_error",
-            ))
-        })?;
-        let context = state.effective_context_size();
-        if prompt_tokens + max_tokens > context {
-            return Err(CompactionError::ContextLengthExceeded(format!(
-                "the summary request needs {prompt_tokens} prompt tokens plus {max_tokens} output \
-                 tokens, above the {context}-token context window; original context preserved"
-            )));
-        }
-    }
-
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
     let mut options = build_generate_options_with_live(&chat.params, &state.config, live, false);
@@ -735,34 +778,46 @@ async fn generate_summary(
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
     );
-    let result = state
-        .model_provider
-        .generate_with_media_and_videos_declared_live_with_prefill(
+    let provider = state.model_provider.clone();
+    let live = live.clone();
+    let cancellation = crate::server::model_provider::CancelOnDrop::default();
+    let cancelled = cancellation.token();
+    let result = tokio::task::spawn_blocking(move || {
+        let result = provider.generate_with_media_and_videos_declared_live_cancellable(
             prepared.prompt,
             options,
             prepared.image_data,
             prepared.audio_data,
             prepared.videos,
             prepared.media,
-            live,
+            &live,
+            cancelled,
             |stats| {
                 slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
             },
-        )
-        .map_err(|err| {
-            let response = super::generation_error_to_response(err);
-            if response.error.error_type == "exceed_context_size_error" {
-                CompactionError::ContextLengthExceeded(response.error.message)
-            } else {
-                CompactionError::Response(response)
-            }
-        })?;
-    slot.finish(
-        result.prompt_tokens,
-        result.cached_tokens,
-        result.completion_tokens,
-        &result.text,
-    );
+        )?;
+        slot.finish(
+            result.prompt_tokens,
+            result.cached_tokens,
+            result.completion_tokens,
+            &result.text,
+        );
+        Ok(result)
+    })
+    .await
+    .map_err(|err| {
+        CompactionError::Response(ErrorResponse::internal_server_error(format!(
+            "Compaction summary task failed: {err}"
+        )))
+    })?
+    .map_err(|err| {
+        let response = super::generation_error_to_response(err);
+        if response.error.error_type == "exceed_context_size_error" {
+            CompactionError::ContextLengthExceeded(response.error.message)
+        } else {
+            CompactionError::Response(response)
+        }
+    })?;
     state.metrics.record_request(
         result.prompt_tokens,
         result.completion_tokens,
@@ -776,6 +831,10 @@ async fn generate_summary(
         &result.generated_token_ids,
         &result.text,
         0,
+        matches!(
+            result.stop_kind,
+            crate::server::model_provider::StopKind::Word(_)
+        ),
     );
     let (mut text, _reasoning) =
         super::responses::split_reasoning(&shaping.text, None, primed_open_thinking);

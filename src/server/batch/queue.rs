@@ -93,6 +93,25 @@ impl PrefillQueue {
         Ok(())
     }
 
+    /// Push a sequence that was already admitted back onto its lane, past
+    /// the capacity bound.
+    ///
+    /// For a request that held its place outside the queue and must not be
+    /// answered "queue full" on its way back: one parked on an external
+    /// prefix restore (issue #3699). The scheduler counts such requests
+    /// against [`Self::max_size`] when it admits new ones, and at most
+    /// `--external-prefix-max-pending-reads` are parked, so the overshoot is
+    /// bounded by that limit.
+    ///
+    /// Used by: `server::batch::scheduler::external_prefix_restore`.
+    pub fn enqueue_readmitted(&mut self, seq: SequenceInfo) {
+        match seq.priority {
+            RequestPriority::High => self.high.push_back(seq),
+            RequestPriority::Normal => self.normal.push_back(seq),
+            RequestPriority::Low => self.low.push_back(seq),
+        }
+    }
+
     /// Push a sequence to the front of its priority lane.
     ///
     /// Used when the scheduler drains a prefill window optimistically but

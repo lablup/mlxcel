@@ -1009,6 +1009,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         max_image_width: args.max_image_width,
         max_image_height: args.max_image_height,
         max_image_decode_alloc_bytes: args.max_image_decode_alloc_bytes,
+        max_video_decode_bytes: args.max_video_decode_bytes,
         enable_elastic_pp: args.enable_elastic_pp,
         elastic_pp_drain_timeout: args.elastic_pp_drain_timeout,
         elastic_pp_pressure_fraction: args.elastic_pp_pressure_fraction,
@@ -1060,6 +1061,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
+        // external prefix KV tier (#3699); resolved in into_startup_config.
+        external_prefix: args.external_prefix,
         // CORS allow-list origins (#244); validated in into_startup_config.
         allowed_origins: args.allowed_origins,
         // Responses API in-memory store limits. clap reads the matching env

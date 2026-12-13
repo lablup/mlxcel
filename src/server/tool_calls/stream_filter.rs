@@ -278,6 +278,8 @@ enum DelimiterAction {
     ExitThinking,
     /// Enter tool call state — suppress content until exit.
     EnterToolCall,
+    /// Enter an Inkling invoke message with a recognized recipient header.
+    EnterInklingInvoke,
     /// Exit tool call state — resume content emission.
     ExitToolCall,
     /// A Muse `to=user<|message|>` (or recipient-less `<|start|>assistant<|message|>`)
@@ -474,13 +476,13 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     ("<ifm|think_faster>", DelimiterAction::EnterThinking),
     // Inkling reasoning span. The same end-message marker closes the
     // scratchpad before the model opens its answer message.
-    ("<|end_message|>", DelimiterAction::ExitThinking),
+    (inkling::END_MESSAGE, DelimiterAction::ExitThinking),
     ("<|content_thinking|>", DelimiterAction::EnterThinking),
     ("<|message_model|>", DelimiterAction::Strip),
     ("<|content_text|>", DelimiterAction::Strip),
     // Inkling tool call (#3228). A recipient between `<|message_model|>` and
-    // this marker is held and consumed by `scan_inkling_header`; the call's
-    // `<|end_message|>` returns to content through the row above.
+    // this marker is held and consumed by `scan_inkling_header`, which
+    // enables the framed terminator.
     (
         "<|content_invoke_tool_json|>",
         DelimiterAction::EnterToolCall,
@@ -612,6 +614,17 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     ("<|python_tag|>", DelimiterAction::EnterToolCall),
 ];
 
+/// Thinking spellings recognized by the chat stream filter.
+pub(crate) fn chat_thinking_delimiters() -> impl Iterator<Item = &'static str> {
+    CHAT_DELIMITERS.iter().filter_map(|&(marker, action)| {
+        matches!(
+            action,
+            DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
+        )
+        .then_some(marker)
+    })
+}
+
 /// Longest tool-call block, end marker and trailing whitespace included, that
 /// the filter holds back while it is undecided whether a block opened inside
 /// a reasoning block is the model's call or text it wrote while reasoning
@@ -681,6 +694,8 @@ enum FilterState {
     Thinking,
     /// Inside a tool call block — suppress all text.
     ToolCall,
+    /// Inside an Inkling invoke body, where only the message end can close it.
+    InklingInvoke,
 }
 
 /// Streaming content filter that strips model-specific structural tokens from
@@ -998,8 +1013,8 @@ impl StreamFilter {
     /// pieces, not from a thinking-marker control token (#3796).
     ///
     /// Behaves exactly like [`feed`](Self::feed) (one token position, the same
-    /// channel routing and tool-call matching), except that a `<think>` /
-    /// `</think>` this text spells, alone or together with neighbouring
+    /// channel routing and tool-call matching), except that a thinking
+    /// delimiter this text spells, alone or together with neighbouring
     /// literal fragments, does not switch channel: it is delivered as text in
     /// the current channel. Only a fragment fed through `feed` can open or
     /// close a thinking block. Used for Qwen4, whose reference tokenizer
@@ -1071,14 +1086,10 @@ impl StreamFilter {
     /// delimiter starting inside a literal span is text (#3796) and the search
     /// moves past it.
     fn find_delimiter(&self, delim: &str, action: DelimiterAction) -> Option<usize> {
-        // Only the Qwen-style markers a literal feed can describe: a control
-        // token produces `<think>` / `</think>`, and no other family's
-        // delimiter (`<|channel>`, `◁think▷`, ...) has a control id the
-        // caller tracks, so the non-streamed mask leaves those matching too.
         let thinking = matches!(
             action,
             DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
-        ) && matches!(delim, "<think>" | "</think>");
+        );
         if !thinking || self.literal_spans.is_empty() {
             return self.buffer.find(delim);
         }
@@ -1139,7 +1150,7 @@ impl StreamFilter {
                     acc.reasoning.push_str(&self.buffer);
                     acc.consumed_positions += self.drain_fragment_lengths(remaining);
                 }
-                FilterState::ToolCall => {
+                FilterState::ToolCall | FilterState::InklingInvoke => {
                     let positions = self.drain_fragment_lengths(remaining);
                     acc.suppress(positions);
                 }
@@ -1319,7 +1330,7 @@ impl StreamFilter {
                 acc.consumed_positions += self.drain_fragment_lengths(n);
                 self.buffer.drain(..n);
             }
-            FilterState::ToolCall => {
+            FilterState::ToolCall | FilterState::InklingInvoke => {
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);
@@ -1369,11 +1380,11 @@ impl StreamFilter {
             Some(true) => self.release_reasoning_tool(acc),
             None => {}
         }
-        let tool_action = matches!(
+        let tool_open = matches!(
             action,
-            DelimiterAction::EnterToolCall | DelimiterAction::ExitToolCall
+            DelimiterAction::EnterToolCall | DelimiterAction::EnterInklingInvoke
         );
-        if !tool_action
+        if !(tool_open || matches!(action, DelimiterAction::ExitToolCall))
             || self.state != FilterState::Thinking
             || self.harmony_active
             || self.muse_active
@@ -1382,7 +1393,7 @@ impl StreamFilter {
         {
             return false;
         }
-        if matches!(action, DelimiterAction::EnterToolCall) {
+        if tool_open {
             self.reasoning_tool = Some(ReasoningToolHold::default());
             self.hold_reasoning_tool_bytes(len, acc);
         } else {
@@ -1653,7 +1664,7 @@ impl StreamFilter {
             }
             _ => {}
         }
-        if before == FilterState::ToolCall {
+        if matches!(before, FilterState::ToolCall | FilterState::InklingInvoke) {
             self.hold_ws_after_call = true;
         }
     }
@@ -1665,6 +1676,18 @@ impl StreamFilter {
         &self,
         end_of_stream: bool,
     ) -> Option<(usize, usize, DelimiterAction)> {
+        if self.state == FilterState::InklingInvoke {
+            // Like the structural parser, close at the first end-message
+            // marker. The body is opaque and the end needs no control token.
+            return self.buffer.find(inkling::END_MESSAGE).map(|pos| {
+                (
+                    pos,
+                    inkling::END_MESSAGE.len(),
+                    DelimiterAction::ExitToolCall,
+                )
+            });
+        }
+
         let mut earliest: Option<(usize, usize, DelimiterAction)> = None;
 
         // Inside Harmony output only Harmony markers (and a Muse-style
@@ -1902,7 +1925,7 @@ impl StreamFilter {
     /// `<|message_model|>NAME<|content_invoke_tool_json|>` (#3228). The name
     /// is not content, so a `<|message_model|>` followed by recipient-shaped
     /// text is held until its kind marker arrives: an invoke marker makes the
-    /// whole header one `EnterToolCall` delimiter, and any other marker drops
+    /// whole header one `EnterInklingInvoke` delimiter, and any other marker drops
     /// the name with the header. Text that outgrows
     /// [`inkling::MAX_RECIPIENT_BYTES`], or is still open at end of stream, is
     /// not a header and streams as before (the fixed rows strip the marker).
@@ -1920,7 +1943,7 @@ impl StreamFilter {
                     return Some(MuseHeader::Delimiter(
                         pos,
                         inkling::MESSAGE.len() + len,
-                        DelimiterAction::EnterToolCall,
+                        DelimiterAction::EnterInklingInvoke,
                     ));
                 }
                 inkling::Header::Pending if !end_of_stream => {
@@ -2079,6 +2102,14 @@ impl StreamFilter {
             return 0;
         }
 
+        if self.state == FilterState::InklingInvoke {
+            let end = inkling::END_MESSAGE.as_bytes();
+            return (1..end.len())
+                .rev()
+                .find(|&len| buf.as_bytes().ends_with(&end[..len]))
+                .map_or(buf_len, |len| buf_len - len);
+        }
+
         if let Some(header) = self.unterminated_header_start() {
             return header;
         }
@@ -2155,6 +2186,7 @@ impl StreamFilter {
             DelimiterAction::EnterThinking => self.state = FilterState::Thinking,
             DelimiterAction::ExitThinking => self.state = FilterState::Content,
             DelimiterAction::EnterToolCall => self.state = FilterState::ToolCall,
+            DelimiterAction::EnterInklingInvoke => self.state = FilterState::InklingInvoke,
             DelimiterAction::ExitToolCall => {
                 self.atem_depth = 0;
                 self.atem_wrapper_depth = 0;
@@ -2367,6 +2399,59 @@ mod tests {
         assert_eq!(output.content.as_deref(), Some("Answer."));
         assert_eq!(output.thinking_open, Some("<|content_thinking|>"));
         assert_eq!(output.thinking_close, Some("<|end_message|>"));
+    }
+
+    #[test]
+    fn literal_inkling_frame_end_preserves_tail_like_nonstreaming_parse() {
+        use crate::server::qwen4_output_markers::LiteralThinkMask;
+        use crate::server::tool_calls::parse_tool_calls_with_context;
+
+        for argument in ["value", "</tool_call>"] {
+            let raw = format!(
+                r#"<|message_model|>example<|content_invoke_tool_json|>{{"name":"example","args":{{"text":"{argument}"}}}}<|end_message|>tail <|end_message|>"#
+            );
+            let (mask, masked) = LiteralThinkMask::mask(&raw, &[]).unwrap();
+            let mut parsed = parse_tool_calls_with_context(&masked, None, false);
+            mask.unmask_parsed(&mut parsed);
+            assert!(parsed.errors.is_empty());
+            assert_eq!(parsed.tool_calls.len(), 1);
+            assert_eq!(parsed.content, "tail <|end_message|>");
+
+            for chunk_size in [1, 7, raw.len()] {
+                let mut filter = StreamFilter::new();
+                let mut visible = String::new();
+                for chunk in raw.as_bytes().chunks(chunk_size) {
+                    let output = filter.feed_literal(std::str::from_utf8(chunk).unwrap());
+                    visible.push_str(output.content.as_deref().unwrap_or_default());
+                    assert!(output.reasoning.is_none());
+                    assert!(output.thinking_close.is_none());
+                }
+                visible.push_str(filter.flush().content.as_deref().unwrap_or_default());
+                assert_eq!(
+                    visible, parsed.content,
+                    "{argument}, chunk size {chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn literal_inkling_end_does_not_close_other_tool_blocks() {
+        for (input, expected) in [
+            (
+                "<|content_invoke_tool_json|>bare<|end_message|>hidden",
+                None,
+            ),
+            (
+                "<tool_call>body<|end_message|>hidden</tool_call>tail",
+                Some("tail"),
+            ),
+        ] {
+            let mut filter = StreamFilter::new();
+            let output = filter.feed_literal(input);
+            assert_eq!(output.content.as_deref(), expected);
+            assert_eq!(filter.flush().content, None);
+        }
     }
 
     #[test]

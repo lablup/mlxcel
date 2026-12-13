@@ -386,11 +386,14 @@ impl ToolLoop<'_> {
                     &round.raw,
                     &round.raw_controls,
                 );
-                let mut parsed = tool_calls::parse_tool_calls_with_context(
-                    &shaping.text,
-                    chat.tools.as_deref(),
-                    round.primed_open_thinking,
-                );
+                let mut parsed = {
+                    let _scope = shaping.parse_scope();
+                    tool_calls::parse_tool_calls_with_context(
+                        &shaping.text,
+                        chat.tools.as_deref(),
+                        round.primed_open_thinking,
+                    )
+                };
                 shaping.unmask_parsed(&mut parsed);
                 parsed.tool_calls
             } else {

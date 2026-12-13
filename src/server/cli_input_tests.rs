@@ -195,6 +195,7 @@ fn sample_input() -> ServerStartupInput {
         max_image_width: crate::server::DEFAULT_MAX_IMAGE_WIDTH,
         max_image_height: crate::server::DEFAULT_MAX_IMAGE_HEIGHT,
         max_image_decode_alloc_bytes: crate::server::DEFAULT_MAX_IMAGE_DECODE_ALLOC_BYTES,
+        max_video_decode_bytes: crate::server::DEFAULT_MAX_VIDEO_DECODE_BYTES,
         enable_elastic_pp: false,
         elastic_pp_drain_timeout: 120,
         elastic_pp_pressure_fraction: 0.92,
@@ -237,6 +238,8 @@ fn sample_input() -> ServerStartupInput {
         gpu_memory_utilization: None,
         // experimental VLM prefix-cache toggle off in tests (#124 step c).
         enable_vlm_prefix_cache: false,
+        // external prefix tier off in tests (#3699).
+        external_prefix: Default::default(),
         // CORS allow-list unset in tests (#244): permissive default.
         allowed_origins: Vec::new(),
         // Responses API store defaults.
@@ -469,6 +472,22 @@ fn into_startup_config_propagates_image_limits() {
     assert_eq!(startup.max_image_width, 4096);
     assert_eq!(startup.max_image_height, 2048);
     assert_eq!(startup.max_image_decode_alloc_bytes, 64 * 1024 * 1024);
+}
+
+#[test]
+fn into_startup_config_propagates_max_video_decode_bytes() {
+    // Issue #3879: the budget must reach `start_server`, which installs it.
+    let mut input = sample_input();
+    input.max_video_decode_bytes = 512 * 1024 * 1024;
+    let startup = input.into_startup_config().expect("valid startup input");
+    assert_eq!(startup.max_video_decode_bytes, 512 * 1024 * 1024);
+    let startup = sample_input()
+        .into_startup_config()
+        .expect("valid startup input");
+    assert_eq!(
+        startup.max_video_decode_bytes,
+        crate::server::DEFAULT_MAX_VIDEO_DECODE_BYTES
+    );
 }
 
 #[test]
@@ -3461,4 +3480,40 @@ fn max_queue_depth_defaults_to_the_slot_count_when_that_is_larger() {
     explicit.max_queue_depth = Some(16);
     let startup = explicit.into_startup_config().expect("valid input");
     assert_eq!(startup.max_queue_depth, 16);
+}
+
+#[test]
+fn budget_with_no_batch_warns_only_when_both_are_set() {
+    for (budget, no_batch, expected) in [
+        (Some(16), true, true),
+        (Some(16), false, false),
+        (None, true, false),
+    ] {
+        let mut input = sample_input();
+        input.max_num_batched_tokens = budget;
+        input.no_batch = no_batch;
+        let startup = input.into_startup_config().expect("valid startup flags");
+        assert_eq!(
+            startup.startup_notices.iter().any(|notice| notice.message ==
+                "warning: --max-num-batched-tokens is ignored with --no-batch: there is no batch scheduler to budget"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn budget_below_parallel_is_accepted_with_a_warning() {
+    let mut input = sample_input();
+    input.max_batch_size = Some(4);
+    input.max_num_batched_tokens = Some(3);
+    let startup = input
+        .into_startup_config()
+        .expect("valid budget below parallel");
+    assert_eq!(startup.max_num_batched_tokens, Some(3));
+    assert!(startup.startup_notices.iter().any(|notice| {
+        notice
+            .message
+            .contains("--max-num-batched-tokens 3 is below --parallel 4")
+            && notice.message.contains("runs decode only")
+    }));
 }

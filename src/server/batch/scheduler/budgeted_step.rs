@@ -34,7 +34,7 @@ use super::*;
 use crate::server::batch::tick_policy::{
     BudgetState, BudgetedStep, PlannedChunk, PrefillCandidate,
 };
-use mlxcel_core::prefill_plan::PrefillCaps;
+use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk};
 
 impl BatchScheduler {
     /// Whether the budgeted planner owns the tick.
@@ -68,20 +68,20 @@ impl BatchScheduler {
         }
     }
 
-    /// Log [`Self::budget_inactive_reason`] once per process. The worker
-    /// rebuilds its scheduler on every wake from idle sleep, so a per-build
-    /// warning would repeat.
-    pub(crate) fn warn_budget_inactive_once(&self) {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        if let Some(reason) = self.budget_inactive_reason() {
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    max_num_batched_tokens = self.max_num_batched_tokens,
-                    "--max-num-batched-tokens is not applied: {reason}; the scheduler keeps \
-                     the classic decode/prefill tick alternation"
-                );
-            });
+    /// Log [`Self::budget_inactive_reason`] once per worker, including across
+    /// scheduler rebuilds on idle-sleep wakes. Returns whether it logged.
+    pub(crate) fn warn_budget_inactive_once(&self) -> bool {
+        if let Some(reason) = self.budget_inactive_reason()
+            && !self.budget_inactive_warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                max_num_batched_tokens = self.max_num_batched_tokens,
+                "--max-num-batched-tokens is not applied: {reason}; the scheduler keeps \
+                 the classic decode/prefill tick alternation"
+            );
+            return true;
         }
+        false
     }
 
     /// Snapshot the state [`plan_budgeted_step`](super::super::tick_policy::plan_budgeted_step)
@@ -260,23 +260,31 @@ impl BatchScheduler {
     /// longer than the contended chunk runs and the continuation's own
     /// reservation (`reserve_prefill_chunk_blocks`) reclaims, preempts or
     /// fails as the classic tick's continuation does, so a parked prompt never
-    /// waits on the whole batch draining. The check counts unpadded positions;
-    /// a tile-padded piece can still need one more block, which that
-    /// reservation then reclaims.
-    fn fit_continuation_to_kv(&mut self, seq_id: SequenceId, len: usize) -> usize {
-        let fits = |s: &Self, n: usize| {
+    /// waits on the whole batch draining. The fit includes tile padding and
+    /// any snapshot-boundary follow-up that runs with the piece.
+    pub(super) fn fit_continuation_to_kv(&mut self, seq_id: SequenceId, len: usize) -> usize {
+        let blocks_needed = |s: &Self, n| {
+            let seq = s.chunked_prefill_seq.as_ref().expect("parked continuation");
+            debug_assert_eq!(seq.seq_id, seq_id);
+            let (_, padded_tokens) = s.chunked_prefill_write_lengths(seq, PrefillChunk::fixed(n));
             s.engine
                 .pool()
-                .free_paged_block_budget()
-                .is_none_or(|free| s.engine.pool().paged_blocks_to_append(seq_id, n) <= free)
+                .paged_blocks_to_append(seq_id, padded_tokens)
         };
-        if fits(self, len) {
+        let Some(free) = self.engine.pool().free_paged_block_budget() else {
+            return len;
+        };
+        let need = blocks_needed(self, len);
+        if need <= free || self.reclaim_chunk_blocks_without_preemption(need) {
             return len;
         }
-        let need = self.engine.pool().paged_blocks_to_append(seq_id, len);
-        self.reclaim_chunk_blocks_without_preemption(need);
+        let free = self
+            .engine
+            .pool()
+            .free_paged_block_budget()
+            .unwrap_or(usize::MAX);
         let mut fit = len;
-        while fit > 0 && !fits(self, fit) {
+        while fit > 0 && blocks_needed(self, fit) > free {
             fit /= 2;
         }
         if fit > 0 {

@@ -164,6 +164,8 @@ pub struct IncrementalToolCallStreamer {
     consumed_bytes: usize,
     inkling_body_start: usize,
     pending: String,
+    /// Absolute byte ranges of literal text that may still be buffered.
+    literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
     mode: Mode,
     /// No visible (non-thinking, non-whitespace) text seen yet.
     at_start: bool,
@@ -210,6 +212,7 @@ impl IncrementalToolCallStreamer {
             consumed_bytes: 0,
             inkling_body_start: 0,
             pending: String::new(),
+            literal_spans: std::collections::VecDeque::new(),
             mode,
             at_start: true,
             family: None,
@@ -259,7 +262,23 @@ impl IncrementalToolCallStreamer {
     /// streamer stops, and the end-of-generation emission sends every call
     /// from the authoritative parse.
     pub fn feed(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
-        self.contained(|st| st.feed_inner(fragment))
+        self.feed_with_literal_prefix(fragment, 0)
+    }
+
+    /// Feed text from ordinary tokens. Thinking markers starting in this text
+    /// leave the stream in its current mode, while tool-call matching is unchanged.
+    pub fn feed_literal(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
+        self.feed_with_literal_prefix(fragment, fragment.len())
+    }
+
+    /// Feed a fragment whose first `literal_len` bytes came from ordinary tokens.
+    /// The remaining bytes can start structural thinking markers.
+    pub fn feed_with_literal_prefix(
+        &mut self,
+        fragment: &str,
+        literal_len: usize,
+    ) -> Vec<ToolCallStreamEvent> {
+        self.contained(|st| st.feed_inner(fragment, literal_len.min(fragment.len())))
     }
 
     /// Run `step` and contain a panic it raises (see [`Self::feed`]).
@@ -284,6 +303,7 @@ impl IncrementalToolCallStreamer {
                 }
                 self.events.clear();
                 self.pending.clear();
+                self.literal_spans.clear();
                 self.mode = Mode::Done;
                 tracing::error!(
                     target: "mlxcel::tool_calls",
@@ -296,7 +316,15 @@ impl IncrementalToolCallStreamer {
         }
     }
 
-    fn feed_inner(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
+    fn feed_inner(&mut self, fragment: &str, literal_len: usize) -> Vec<ToolCallStreamEvent> {
+        if literal_len > 0 {
+            let start = self.consumed_bytes + self.pending.len();
+            let span = start..start + literal_len;
+            match self.literal_spans.back_mut() {
+                Some(last) if last.end == span.start => last.end = span.end,
+                _ => self.literal_spans.push_back(span),
+            }
+        }
         self.pending.push_str(fragment);
         let input = std::mem::take(&mut self.pending);
         let mut pos = 0usize;
@@ -331,17 +359,34 @@ impl IncrementalToolCallStreamer {
         if pos < input.len() {
             self.pending.push_str(&input[pos..]);
         }
+        while self
+            .literal_spans
+            .front()
+            .is_some_and(|span| span.end <= self.consumed_bytes)
+        {
+            self.literal_spans.pop_front();
+        }
         std::mem::take(&mut self.events)
+    }
+
+    fn is_literal_at(&self, pos: usize) -> bool {
+        let absolute = self.consumed_bytes + pos;
+        self.literal_spans
+            .iter()
+            .any(|span| span.contains(&absolute))
     }
 
     fn step(&mut self, mode: Mode, s: &str) -> (Mode, Progress) {
         match mode {
             Mode::Outer => self.step_outer(s),
-            Mode::Thinking { closes } => {
-                step_skip_to_any(s, &closes, Mode::Outer, |closes| Mode::Thinking { closes })
-            }
+            Mode::Thinking { closes } => step_skip_to_any(
+                s,
+                &closes,
+                |pos| !self.is_literal_at(pos),
+                |closes| Mode::Thinking { closes },
+            ),
             Mode::SkipUntil { marker } => {
-                step_skip_to_any(s, &[marker], Mode::Outer, |_| Mode::SkipUntil { marker })
+                step_skip_to_any(s, &[marker], |_| true, |_| Mode::SkipUntil { marker })
             }
             Mode::InklingHeader => match inkling::header(s) {
                 inkling::Header::Invoke(len) => {
@@ -424,7 +469,7 @@ impl IncrementalToolCallStreamer {
     fn step_outer(&mut self, s: &str) -> (Mode, Progress) {
         let bytes = s.as_bytes();
         let mut i = 0usize;
-        while i < bytes.len() {
+        'scan: while i < bytes.len() {
             let b = bytes[i];
             if b.is_ascii_whitespace() {
                 i += 1;
@@ -432,8 +477,16 @@ impl IncrementalToolCallStreamer {
             }
             let rest = &s[i..];
             let mut partial = false;
+            let literal = self.is_literal_at(i);
             for (open, close) in THINKING_MARKER_PAIRS {
                 match prefix_state(rest, open) {
+                    Prefix::Full if literal => {
+                        // In particular, a literal [THINK] is visible text
+                        // and must not start the bare JSON list parser.
+                        self.at_start = false;
+                        i += open.len();
+                        continue 'scan;
+                    }
                     Prefix::Full => {
                         // Charge preceding visible text, but not the thinking opener.
                         if i != 0 {
@@ -668,20 +721,24 @@ fn prefix_state(s: &str, marker: &str) -> Prefix {
     }
 }
 
-/// Skip to the earliest of `markers` and switch to `found`; otherwise consume
+/// Skip to the earliest eligible marker and return to `Outer`; otherwise consume
 /// everything except a tail that could still start a marker.
 fn step_skip_to_any(
     s: &str,
     markers: &[&'static str],
-    found: Mode,
+    eligible: impl Fn(usize) -> bool,
     stay: impl FnOnce(Vec<&'static str>) -> Mode,
 ) -> (Mode, Progress) {
     let earliest = markers
         .iter()
-        .filter_map(|m| s.find(m).map(|at| at + m.len()))
+        .filter_map(|m| {
+            s.match_indices(m)
+                .find(|&(at, _)| eligible(at))
+                .map(|(at, _)| at + m.len())
+        })
         .min();
     if let Some(end) = earliest {
-        return (found, Progress::Consumed(end));
+        return (Mode::Outer, Progress::Consumed(end));
     }
     let longest = markers.iter().map(|m| m.len()).max().unwrap_or(1);
     let mut keep_from = s.len().saturating_sub(longest - 1);
@@ -690,7 +747,7 @@ fn step_skip_to_any(
     }
     let keep_from = (keep_from..s.len())
         .filter(|&k| s.is_char_boundary(k))
-        .find(|&k| markers.iter().any(|m| m.starts_with(&s[k..])))
+        .find(|&k| eligible(k) && markers.iter().any(|m| m.starts_with(&s[k..])))
         .unwrap_or(s.len());
     (stay(markers.to_vec()), consumed_or_more(keep_from))
 }

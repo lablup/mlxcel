@@ -305,3 +305,38 @@ fn allowlist_from_env_skips_unparseable_entries() {
     // rejected rather than permitted as unchecked.
     assert_eq!(allow.decide("10.0.0.9:9009"), DecodeTargetDecision::Reject);
 }
+
+/// Fake-router tests start at the wire. Check that the production sender
+/// retains the token that released each emitted piece, not the position of a
+/// preceding empty event, with or without the optional logprob payload.
+#[test]
+fn result_drain_preserves_token_provenance_across_empty_pieces() {
+    use crate::server::model_provider::{GenerateEvent, TokenMeta};
+    use mlxcel_core::sampling::TokenLogprobData;
+
+    let meta = |id| TokenMeta {
+        token_id: Some(id),
+        ..TokenMeta::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    for event in [
+        GenerateEvent::Token(String::new(), meta(42)),
+        GenerateEvent::Token("<think>".into(), meta(248068)),
+        GenerateEvent::TokenWithLogprobs(
+            "</think>".into(),
+            meta(248069),
+            TokenLogprobData {
+                token_id: 248069,
+                logprob: -0.25,
+                top_alternatives: Vec::new(),
+            },
+        ),
+        GenerateEvent::Token("tail".into(), TokenMeta::default()),
+    ] {
+        tx.send(event).unwrap();
+    }
+
+    let drained = super::drain_generation_events(&rx);
+    assert_eq!(drained.tokens, ["<think>", "</think>", "tail"]);
+    assert_eq!(drained.token_ids, [248068, 248069, -1]);
+}

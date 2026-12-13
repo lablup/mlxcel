@@ -104,6 +104,8 @@ pub(crate) use completeness::missing_indexed_shards;
 pub use errors::map_hf_error;
 pub use filters::{is_wanted_file, repo_basename};
 pub(crate) use hf_cache_trust::trusted_hub_file_bytes;
+#[cfg(unix)]
+pub(crate) use hf_cache_trust::{RefusalKind, component_refusal};
 pub use model_format::{
     UnsupportedModelReference, classify_model_reference, ensure_mlx_model_reference,
     huggingface_repo_from_url, redact_url_userinfo,

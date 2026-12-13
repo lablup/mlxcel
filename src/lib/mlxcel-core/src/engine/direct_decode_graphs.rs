@@ -221,7 +221,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         match &step.graph {
             Some(StepTokens::Host(host)) => Ok(host.clone()),
             Some(StepTokens::Pending(read)) => match self.engine_mut().decode_graphs_mut() {
-                Some(graphs) => graphs.wait(read, 1),
+                Some(graphs) => graphs.wait(read, 1).map(<[i32]>::to_vec),
                 None => Err("decode graphs were dropped with a step in flight".to_string()),
             },
             None => try_tokens_to_host(&step.tokens),

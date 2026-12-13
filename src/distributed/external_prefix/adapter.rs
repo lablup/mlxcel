@@ -15,6 +15,15 @@
 //! Synchronous worker-side contract. Submissions own their host staging; no
 //! method borrows a device buffer, mutates a pool, or requires scheduler pins.
 //! The fake uses explicit monotonic ticks to make lease races reproducible.
+//!
+//! This trait is the integration boundary for every external store. The
+//! serving scheduler never calls it: [`super::worker`] owns one boxed adapter
+//! on its own thread and is the only caller, so an implementation may block
+//! on disk or network. The filesystem tier ([`super::fs_adapter`]) and the
+//! planned LMCache (#3700) and Mooncake Store (#3701) bridges implement this
+//! trait and are handed to [`super::worker::PrefixWorker::spawn`]; atomic
+//! TP/PP group restore (#3703) composes several lookups behind the same
+//! worker. `ttl` is in adapter ticks: seconds for the filesystem tier.
 
 use super::codec::{ChunkSpec, Digest, decode_shard, verify_manifest, verify_shard};
 use std::collections::HashMap;
@@ -41,6 +50,9 @@ pub enum StoreError {
     Incomplete,
     Conflict,
     Miss,
+    /// The backend failed for a reason unrelated to the request (I/O error,
+    /// disconnect). The caller degrades to local serving.
+    Io,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +125,11 @@ pub trait PrefixAdapter {
     fn cancel(&mut self, handle: Generation) {
         self.release(handle);
     }
+    /// Unpublish a chunk whose stored bytes failed verification, so the next
+    /// writer can repair it instead of converging on the damaged copy. A
+    /// store that cannot remove entries keeps the default; readers then miss
+    /// on that chunk until it expires.
+    fn discard(&mut self, _spec: &ChunkSpec) {}
 }
 
 struct Chunk {

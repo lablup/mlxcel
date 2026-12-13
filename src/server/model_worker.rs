@@ -260,6 +260,27 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+fn warn_budget_above_model_context_once(
+    warned: &AtomicBool,
+    budget: Option<usize>,
+    ctx_size: usize,
+    model_ctx: Option<usize>,
+    parallel: usize,
+) -> bool {
+    if ctx_size == 0
+        && let (Some(budget), Some(model_ctx)) = (budget, model_ctx)
+        && budget > model_ctx.saturating_mul(parallel)
+        && !warned.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            "warning: --max-num-batched-tokens {budget} exceeds the model context window \
+             ({model_ctx}) times --parallel ({parallel})"
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn spawn_model_worker_with_batch_config(
     model_path: PathBuf,
     adapter_path: Option<PathBuf>,
@@ -302,11 +323,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // installed would otherwise skew a second plan's free-memory read.
             let mut startup_memory_plan: Option<Option<crate::server::memory_plan::MemoryPlan>> =
                 None;
+            // The external prefix tier (issue #3699) is opened once per
+            // worker: a scheduler rebuilt on an idle-sleep wake reuses its I/O
+            // thread, staging budget and request-generation counter.
+            let mut external_prefix_runtime: Option<
+                Arc<crate::server::batch::scheduler::external_prefix::ExternalPrefixRuntime>,
+            > = None;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
             let context_shift_fallback_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let budget_inactive_warned = Arc::new(AtomicBool::new(false));
+            let budget_above_model_context_warned = AtomicBool::new(false);
             let swa_full_no_effect_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
@@ -762,9 +791,6 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         "Model does not support batched decode; restored the per-request KV cap from the original context budget after clamping max_batch_size to 1"
                     );
                 }
-                // The dispatch thread refuses an over-long text prompt before
-                // SSE headers against the bound this scheduler enforces (#2877).
-                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
                 if effective_max_batch_size == 1
                     && sched_config.max_batch_size > 1
                     && !sched_config.kv_unified
@@ -784,6 +810,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         "resolved post-load context and batch geometry after the model clamped decode width"
                     );
                 }
+
+                // The dispatch thread refuses an over-long text prompt before
+                // SSE headers against the bound this scheduler enforces (#2877).
+                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
 
                 tracing::info!(
                     "Starting BatchScheduler (max_batch_size={}, \
@@ -1016,6 +1046,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
+                if sched_config.context_size_total == 0
+                    && sched_config.max_num_batched_tokens.is_some()
+                    && !budget_above_model_context_warned.load(Ordering::Relaxed)
+                {
+                    warn_budget_above_model_context_once(
+                        &budget_above_model_context_warned,
+                        sched_config.max_num_batched_tokens,
+                        sched_config.context_size_total,
+                        crate::read_model_context_window(&model_path),
+                        sched_config.max_batch_size.max(1),
+                    );
+                }
+
                 // A model that prefills padded cohorts gets SGLang-sized prefill
                 // caps unless the operator set them (Gemma 4 sm_100 report,
                 // Step 81).
@@ -1069,6 +1112,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)
                 // plan each tick against --max-num-batched-tokens (#3670).
                 .with_max_num_batched_tokens(sched_config.max_num_batched_tokens)
+                .with_budget_inactive_warned(budget_inactive_warned.clone())
                 .with_token_bias(token_bias)
                 .with_xtc_newline_token_ids(xtc_newline_token_ids)
                 .with_reasoning_budget(sched_config.reasoning_budget, thinking_ids)
@@ -1130,6 +1174,50 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 );
                 // #3670: say once when a configured token budget cannot apply.
                 scheduler.warn_budget_inactive_once();
+
+                // External prefix tier (issue #3699). An operator who named a
+                // directory asked for the tier, so a model or configuration
+                // the v1 codec cannot represent is fatal to serving rather
+                // than a silent local-only server.
+                if let Some(config) = sched_config
+                    .prompt_cache
+                    .as_ref()
+                    .and_then(|store| store.external_prefix_config())
+                {
+                    // The disaggregated role loops drive the scheduler without
+                    // its run loop, which is what polls restores.
+                    if !matches!(
+                        sched_config.serving_mode,
+                        crate::distributed::disaggregated::ServingMode::Hybrid
+                            | crate::distributed::disaggregated::ServingMode::Router
+                    ) {
+                        chat_unavailable.store(true, Ordering::Release);
+                        tracing::error!(
+                            "--external-prefix-dir is not supported on a prefill-only or \
+                             decode-only node (--node-role)"
+                        );
+                        return;
+                    }
+                    let runtime = match external_prefix_runtime.clone() {
+                        Some(runtime) => runtime,
+                        None => match scheduler.open_external_prefix(
+                            config,
+                            &model_path,
+                            adapter_path.as_deref(),
+                        ) {
+                            Ok(runtime) => {
+                                external_prefix_runtime = Some(Arc::clone(&runtime));
+                                runtime
+                            }
+                            Err(message) => {
+                                chat_unavailable.store(true, Ordering::Release);
+                                tracing::error!("{message}");
+                                return;
+                            }
+                        },
+                    };
+                    scheduler = scheduler.with_external_prefix(Some(runtime));
+                }
 
                 // The request that woke this worker from idle sleep is prefilled by
                 // the scheduler it just rebuilt, not answered separately (#1440):
@@ -1700,7 +1788,6 @@ pub(crate) fn spawn_legacy_model_worker(
                         .store(model.supports_snapshot_reuse(), Ordering::Release);
                     paged_sliding_capable
                         .store(model.supports_paged_sliding_state(), Ordering::Release);
-                    loaded.store(true, Ordering::Release);
                     (model, tokenizer)
                 }
                 Err(err) => {
@@ -1723,6 +1810,7 @@ pub(crate) fn spawn_legacy_model_worker(
             let model = match model {
                 LoadedModel::DiffusionGemma(diffusion) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::diffusion_worker::run_diffusion_worker_loop(
                         &diffusion,
                         &tokenizer,
@@ -1738,6 +1826,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 // the engine step default applies (steps_override = None).
                 LoadedModel::Llada2Moe(llada2) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::diffusion_worker::run_llada2_worker_loop(
                         &llada2,
                         &tokenizer,
@@ -1756,6 +1845,7 @@ pub(crate) fn spawn_legacy_model_worker(
                         != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
                 {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     if let Err(err) = crate::server::diffusion_worker::validate_nld_worker_startup(
                         &nld,
                         nld_serve_mode(&nld, None),
@@ -1782,6 +1872,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 // seq2seq path has no serve-level flags to wire.
                 LoadedModel::Florence2VLM(florence2) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::florence2_worker::run_florence2_worker_loop(
                         &florence2, request_rx,
                     );
@@ -1789,6 +1880,7 @@ pub(crate) fn spawn_legacy_model_worker(
                 }
                 LoadedModel::NemotronParseVLM(parse_model) => {
                     single_stream_queue_admission.store(true, Ordering::Release);
+                    loaded.store(true, Ordering::Release);
                     crate::server::nemotron_parse_worker::run_nemotron_parse_worker_loop(
                         &parse_model,
                         request_rx,
@@ -1860,6 +1952,8 @@ pub(crate) fn spawn_legacy_model_worker(
                     false,
                 ),
             );
+            scheduler.publish_prompt_admission();
+            loaded.store(true, Ordering::Release);
             scheduler.serve();
         })
     })
@@ -3800,7 +3894,12 @@ fn prepare_request_video_embeddings(
     }
 
     if let LoadedModel::LlavaOnevisionVLM(onevision) = model {
-        let clips = decode_request_videos(videos, video_knobs)?;
+        let clips = crate::server::video_decode::decode_request_videos(
+            videos,
+            video_knobs,
+            &crate::server::media::request_video_decode_budget(),
+            video::FramePixelTarget::NONE,
+        )?;
         let stills = if images.is_empty() {
             Vec::new()
         } else {
@@ -3813,6 +3912,19 @@ fn prepare_request_video_embeddings(
             &clips,
         )
         .map(Some);
+    }
+
+    // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
+    // group's source timestamp, sharing the image placeholder id.
+    if let LoadedModel::Glm5NextVLM(glm) = model {
+        return prepare_glm5_next_video_embeddings(
+            glm,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            video_knobs,
+        );
     }
 
     // Kimi-VL / Kimi-VL 2.5 (kimi_k25) MoonViT 3D video path (issue #551).
@@ -3878,13 +3990,6 @@ fn prepare_request_video_embeddings(
         }
     };
 
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     // Decode each video honoring the per-video FPS override when supplied;
     // otherwise fall back to `multimodal::video::DEFAULT_FPS`.
     //
@@ -3913,29 +4018,19 @@ fn prepare_request_video_embeddings(
     }
     let effective_knobs = clamped_knobs;
 
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    let mut fps_per_video: Vec<f64> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = effective_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-        fps_per_video.push(fps);
-    }
-
-    let total_frames: usize = decoded_videos.iter().map(Vec::len).sum();
-    tracing::info!(
-        "video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        total_frames
-    );
+    // The Gemma 4 processor resizes every frame to its own fixed soft-token
+    // budget, so frames decode at source size; the request budget still bounds
+    // the total (#3879).
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        effective_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        video::FramePixelTarget::NONE,
+    )?;
+    let fps_per_video: Vec<f64> = videos
+        .iter()
+        .map(|resolved| resolved.fps.unwrap_or(video::DEFAULT_FPS))
+        .collect();
 
     // Optional companion images (e.g. user passes both image_url and video_url).
     let decoded_images: Vec<image::DynamicImage> = if images.is_empty() {
@@ -4102,6 +4197,62 @@ pub(crate) fn prepare_inkling_video_embeddings(
     Ok(Some(embeddings))
 }
 
+/// Decode `videos` with the GLM-5 Next reference frame picker
+/// ([`crate::vision::processors::glm5_next::Glm5NextProcessor::sample_video_frame_indices`])
+/// and build the merged image + video embeddings (issue #2403).
+fn prepare_glm5_next_video_embeddings(
+    glm: &crate::vision::Glm5NextVLModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::glm5_next_prompt::compute_glm5_next_media_embeddings;
+
+    let clips = crate::server::video_decode::decode_glm5_next_clips(
+        &glm.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
+    tracing::info!(
+        "GLM-5 Next video request: decoded {} video(s) ({} total frames after sampling)",
+        clips.len(),
+        clips.iter().map(|c| c.frames.len()).sum::<usize>()
+    );
+    let decoded_images = if images.is_empty() {
+        Vec::new()
+    } else {
+        decode_request_images(images)?
+    };
+    // A tokenizer failure on a timestamp would silently drop its tokens and
+    // shift the prompt away from the reference, so it fails the request.
+    let mut encode_error: Option<String> = None;
+    let prepared =
+        compute_glm5_next_media_embeddings(glm, prompt_tokens, &decoded_images, &clips, |text| {
+            match tokenizer.encode(text, false) {
+                Ok(ids) => ids.into_iter().map(|id| id as i32).collect(),
+                Err(err) => {
+                    encode_error.get_or_insert_with(|| format!("{text:?}: {err}"));
+                    Vec::new()
+                }
+            }
+        });
+    if let Some(err) = encode_error {
+        return Err(anyhow!(
+            "GLM-5 Next video request: failed to tokenize prompt text {err}"
+        ));
+    }
+    let (embeddings, stats) = prepared?;
+    tracing::info!(
+        image_tokens = stats.total_image_tokens,
+        video_tokens = stats.total_video_tokens,
+        "GLM-5 Next video request prepared"
+    );
+    Ok(Some(embeddings))
+}
+
 /// Resolve `videos` into Kimi-VL / Kimi-VL 2.5 (`kimi_k25`) MoonViT video
 /// embeddings (issue #551).
 ///
@@ -4120,40 +4271,17 @@ fn prepare_kimi_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     // Decode each video honouring the per-video FPS override when supplied;
     // otherwise fall back to `multimodal::video::DEFAULT_FPS` (2.0 fps). The
     // fd-backed source means ffmpeg reads the open file description the resolver
-    // already validated.
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = video_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-    }
-
-    let total_frames: usize = decoded_videos.iter().map(Vec::len).sum();
-    tracing::info!(
-        "Kimi-VL video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        total_frames
-    );
+    // already validated. Frames larger than MoonViT's token budget downscale
+    // while they decode (#3879).
+    let decoded_videos = crate::server::video_decode::decode_kimi_vl_videos(
+        &kimi.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
 
     // Optional companion images (e.g. user passes both image_url and video_url).
     let decoded_images: Vec<image::DynamicImage> = if images.is_empty() {
@@ -4186,37 +4314,13 @@ fn prepare_qwen_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
     let info = qwen.prompt_info();
-    let policy = video_knobs.apply_to(info.processor.video_sampling_policy());
-    let limits = video::VideoLimits::from_env();
-    let mut sampled_videos: Vec<video::SampledVideo> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(info.processor.video_default_fps);
-        let sampled = video::load_video_source_sampled_with_policy(
-            &resolved.source,
-            Some(fps),
-            video_knobs.num_frames,
-            policy,
-            &limits,
-        )
-        .map_err(|err| {
-            anyhow!(
-                "Failed to load Qwen-VL video {:?}: {}",
-                resolved.source.canonical_path(),
-                err
-            )
-        })?;
-        sampled_videos.push(sampled);
-    }
+    let sampled_videos = crate::server::video_decode::decode_qwen_vl_videos(
+        info.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+    )?;
 
     let total_frames: usize = sampled_videos
         .iter()
@@ -4383,62 +4487,15 @@ fn prepare_lfm3_vl_video_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
-    use crate::vision::processors::lfm3_vl::{
-        Lfm3VlProcessor, group_seconds, sample_frame_indices,
-    };
+    use crate::vision::processors::lfm3_vl::group_seconds;
 
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
-    let config = model.processor.video_config();
-    let limits = video::VideoLimits::from_env();
-    let min_frames = video_knobs
-        .min_frames
-        .unwrap_or(config.min_frames)
-        .max(config.min_frames);
-    let count_override = video_knobs.num_frames;
-
-    let mut sampled = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let target_fps = resolved.fps.unwrap_or(config.fps);
-        let canonical = resolved.source.canonical_path().to_path_buf();
-        let sampler = |total: usize, source_fps: f64| {
-            let result = match count_override {
-                Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
-                    total,
-                    count,
-                    min_frames,
-                    config.max_frames,
-                ),
-                None => sample_frame_indices(
-                    total,
-                    source_fps,
-                    target_fps,
-                    min_frames,
-                    config.max_frames,
-                ),
-            };
-            result.map_err(|message| video::VideoError::Extract {
-                path: canonical.clone(),
-                message,
-            })
-        };
-        let clip =
-            video::load_video_source_frames_at_with_fps(&resolved.source, &limits, None, sampler)
-                .map_err(|err| {
-                anyhow!(
-                    "Failed to load LFM3-VL video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        sampled.push(clip);
-    }
+    let sampled = crate::server::video_decode::decode_lfm3_clips(
+        &model.processor,
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        "LFM3-VL",
+    )?;
 
     // Images first, then videos, exactly like the reference merge order.
     let image_pixels = if images.is_empty() {
@@ -4525,9 +4582,7 @@ fn prepare_lfm3_omni_embeddings(
     audio_data: &[Vec<u8>],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    use crate::multimodal::video;
     use crate::vision::processors::lfm3_omni as omni_processor;
-    use crate::vision::processors::lfm3_vl::{Lfm3VlProcessor, sample_frame_indices};
 
     if audio_data.len() > 1 {
         anyhow::bail!("LFM3-Omni accepts one audio clip per prompt");
@@ -4570,59 +4625,13 @@ fn prepare_lfm3_omni_embeddings(
     let video_pixels = if videos.is_empty() {
         None
     } else {
-        if !video::ffmpeg_available() {
-            return Err(anyhow!(
-                "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-                 on macOS or `apt install ffmpeg` on Linux) and retry."
-            ));
-        }
-        let vl_config = omni.processor.vl().video_config();
-        let limits = video::VideoLimits::from_env();
-        let min_frames = video_knobs
-            .min_frames
-            .unwrap_or(vl_config.min_frames)
-            .max(vl_config.min_frames);
-        let count_override = video_knobs.num_frames;
-        let mut sampled = Vec::with_capacity(videos.len());
-        for resolved in videos.iter() {
-            let target_fps = resolved.fps.unwrap_or(vl_config.fps);
-            let canonical = resolved.source.canonical_path().to_path_buf();
-            let sampler = |total: usize, source_fps: f64| {
-                let result = match count_override {
-                    Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
-                        total,
-                        count,
-                        min_frames,
-                        vl_config.max_frames,
-                    ),
-                    None => sample_frame_indices(
-                        total,
-                        source_fps,
-                        target_fps,
-                        min_frames,
-                        vl_config.max_frames,
-                    ),
-                };
-                result.map_err(|message| video::VideoError::Extract {
-                    path: canonical.clone(),
-                    message,
-                })
-            };
-            let clip = video::load_video_source_frames_at_with_fps(
-                &resolved.source,
-                &limits,
-                None,
-                sampler,
-            )
-            .map_err(|error| {
-                anyhow!(
-                    "Failed to load LFM3-Omni video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    error
-                )
-            })?;
-            sampled.push(clip);
-        }
+        let sampled = crate::server::video_decode::decode_lfm3_clips(
+            omni.processor.vl(),
+            videos,
+            video_knobs,
+            &crate::server::media::request_video_decode_budget(),
+            "LFM3-Omni",
+        )?;
         let temporal_patch_size = omni.processor.temporal_patch_size();
         let timing: Vec<(Vec<usize>, f64)> = sampled
             .iter()
@@ -4728,7 +4737,12 @@ fn prepare_gemma4_unified_video_embeddings(
     image_soft_tokens: Option<usize>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    let decoded_videos = decode_request_videos(videos, video_knobs)?;
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        crate::multimodal::video::FramePixelTarget::NONE,
+    )?;
     // Optional companion images (e.g. user passes both image_url and video_url).
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
@@ -4740,50 +4754,6 @@ fn prepare_gemma4_unified_video_embeddings(
         unified.get_input_embeddings_with_video(&input_ids_arr, &processed_images, &video_frames);
 
     Ok(Some(embeddings))
-}
-
-/// Decode every resolved video into sampled frames, honoring the per-video FPS
-/// override when supplied; otherwise fall back to
-/// `multimodal::video::DEFAULT_FPS` (2.0 fps).
-///
-/// Every `ResolvedVideo` carries a [`crate::multimodal::video::VideoSource`]
-/// handle; on Unix that is fd-backed, so ffmpeg reads from the open file
-/// description the resolver already validated rather than re-opening the
-/// canonical path.
-fn decode_request_videos(
-    videos: &[crate::server::media::ResolvedVideo],
-    video_knobs: crate::multimodal::video::VideoFrameKnobs,
-) -> Result<Vec<Vec<image::DynamicImage>>> {
-    use crate::multimodal::video;
-
-    if !video::ffmpeg_available() {
-        return Err(anyhow!(
-            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
-             on macOS or `apt install ffmpeg` on Linux) and retry."
-        ));
-    }
-
-    let mut decoded_videos: Vec<Vec<image::DynamicImage>> = Vec::with_capacity(videos.len());
-    for resolved in videos.iter() {
-        let fps = resolved.fps.unwrap_or(video::DEFAULT_FPS);
-        let frames = video_knobs
-            .load_source(&resolved.source, Some(fps))
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to load video {:?}: {}",
-                    resolved.source.canonical_path(),
-                    err
-                )
-            })?;
-        decoded_videos.push(frames);
-    }
-
-    tracing::info!(
-        "Video request: decoded {} video(s) ({} total frames after sampling)",
-        decoded_videos.len(),
-        decoded_videos.iter().map(Vec::len).sum::<usize>()
-    );
-    Ok(decoded_videos)
 }
 
 /// Patchify every decoded frame and expand the prompt's video placeholders.
@@ -4867,7 +4837,12 @@ fn prepare_gemma4_unified_video_and_audio_embeddings(
     // combined path from being the cheaper way to buy that work.
     let audio_input = gemma4_unified_server_audio_features(unified, audio_data)?;
 
-    let decoded_videos = decode_request_videos(videos, video_knobs)?;
+    let decoded_videos = crate::server::video_decode::decode_request_videos(
+        videos,
+        video_knobs,
+        &crate::server::media::request_video_decode_budget(),
+        crate::multimodal::video::FramePixelTarget::NONE,
+    )?;
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
     let video_frames = gemma4_unified_server_video_frames(unified, prompt_tokens, &decoded_videos)?;

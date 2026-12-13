@@ -7,6 +7,7 @@
 #include "../../mlxcelverse/kernels/mla_absorbed_decode.h"
 #include "../../mlxcelverse/kernels/inkling2_kernels.h"
 #include "../../mlxcelverse/kernels/row_invariant_matvec.h"
+#include "../../mlxcelverse/kernels/gemv_rows.h"
 
 #include "mlx/primitives.h"
 // Backend-agnostic CUDA availability probe; non-CUDA builds link the stub.
@@ -2226,6 +2227,14 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     int32_t output_dtype) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::row_invariant_matvec(x.inner, w.inner, to_dtype(output_dtype)));
+}
+
+bool gemv_rows_available() {
+    return mlxcel::turbo::gemv_rows_available();
+}
+
+std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::gemv_rows(x.inner, w.inner));
 }
 
 // Compiled GeGLU: gelu(gate) * x
@@ -6224,7 +6233,9 @@ static bool gumbel_sample_applies(
 
 // Whether a stochastic draw takes the small-top-k kernel
 // (`sampling_topk.h`): `2 <= top_k <= 64` with any top-p / min-p, on a
-// backend with the port (CUDA), unless `MLXCEL_SAMPLING_TOPK` is off. With
+// backend with the port (CUDA), unless `MLXCEL_SAMPLING_TOPK` is off or
+// `MLXCEL_SAMPLING_REJECTION` is falsy (that switch promises the stock
+// `argpartition` chain bit for bit, which this kernel does not draw). With
 // top-k and top-p both active the kernel keeps the joint support, the
 // rejection kernel's and FlashInfer's (SGLang's), where the stock chain
 // renormalises over the top-k set first.
@@ -6234,6 +6245,9 @@ static bool sampling_topk_applies(
     int32_t top_k
 ) {
     static const bool env_enabled = [] {
+        if (!parse_sampling_rejection_env()) {
+            return false;
+        }
         const char* raw = std::getenv("MLXCEL_SAMPLING_TOPK");
         if (raw == nullptr) {
             return true;

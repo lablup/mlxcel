@@ -41,9 +41,13 @@ use mlxcel_core::drafter::{
     QWEN4_EXP_MTP_MODEL_TYPE, QWEN35_BASE_MODEL_TYPES, QWEN35_MTP_MODEL_TYPE,
     is_qwen4_exp_family_model_type, peek_drafter_model_type, resolve_drafter_kind,
 };
+use mlxcel_core::drafter::{MELLUM_MODEL_TYPE, MELLUM_MTP_MODEL_TYPE};
+use mlxcel_core::drafter::{NEMOTRON_H_MTP_MODEL_TYPE, is_nemotron_h_target_model_type};
 
 use crate::models::deepseek_v41_dspark::DeepseekV41DsparkDrafter;
 use crate::models::glm4_moe_lite_mtp_drafter::Glm4MoeLiteMtpDraftModel;
+use crate::models::mellum_mtp_drafter::MellumMtpDraftModel;
+use crate::models::nemotron_h_mtp_drafter::NemotronHMtpDraftModel;
 use crate::models::qwen3_5::{Qwen35Yarn, qwen35_yarn};
 use crate::models::qwen4_exp_mtp_drafter::Qwen4ExpMtpDraftModel;
 
@@ -84,6 +88,27 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
             }
             Some(QWEN35_MTP_MODEL_TYPE) => {
                 let model = load_qwen35_mtp(path)?;
+                return Ok((Box::new(model), resolved));
+            }
+            // The Mellum MTP head (issue #3263): a split `mellum_mtp`
+            // directory, or the `mellum` checkpoint passed again as its own
+            // drafter, whose bundled `mtp.*` tensors are loaded alone.
+            Some(MELLUM_MTP_MODEL_TYPE) => {
+                let model = MellumMtpDraftModel::from_path(path)?;
+                return Ok((Box::new(model), resolved));
+            }
+            Some(MELLUM_MODEL_TYPE) => {
+                let model = MellumMtpDraftModel::from_target_checkpoint(path)?;
+                return Ok((Box::new(model), resolved));
+            }
+            // The Nemotron-H head (issue #3260): a split directory, or the
+            // target checkpoint passed again as its own drafter.
+            Some(NEMOTRON_H_MTP_MODEL_TYPE) => {
+                let model = NemotronHMtpDraftModel::from_path(path)?;
+                return Ok((Box::new(model), resolved));
+            }
+            Some(mt) if is_nemotron_h_target_model_type(mt) => {
+                let model = NemotronHMtpDraftModel::from_target_checkpoint(path)?;
                 return Ok((Box::new(model), resolved));
             }
             // A dense Qwen 3.5 / 3.6 / 3.8 base checkpoint passed as its own
@@ -174,6 +199,41 @@ mod tests {
         assert!(
             !matches!(err, DrafterError::BinaryCrateDrafter { .. }),
             "the wrapper must build the Qwen4-Exp drafter itself: {err}"
+        );
+        assert!(err.to_string().contains("text_config"), "{err}");
+    }
+
+    #[test]
+    fn mellum_heads_route_to_the_binary_loader_not_the_core_refusal() {
+        // Issue #3263: both the split head and the target checkpoint passed
+        // as its own drafter are built here; an empty directory fails in the
+        // Mellum loader, not with core's refusal.
+        for config in [
+            r#"{"model_type": "mellum_mtp"}"#,
+            r#"{"model_type": "mellum", "num_nextn_predict_layers": 1}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.json"), config).unwrap();
+            let err = load_drafter(dir.path(), Some(DrafterKind::Mtp)).expect_err("no weights");
+            assert!(
+                !matches!(err, DrafterError::BinaryCrateDrafter { .. }),
+                "the wrapper must build the Mellum drafter itself: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nemotron_h_mtp_drafter_routes_to_the_binary_loader_not_the_core_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "nemotron_h_mtp"}"#,
+        )
+        .unwrap();
+        let err = load_drafter(dir.path(), None).expect_err("no text_config");
+        assert!(
+            !matches!(err, DrafterError::BinaryCrateDrafter { .. }),
+            "the wrapper must build the Nemotron-H drafter itself: {err}"
         );
         assert!(err.to_string().contains("text_config"), "{err}");
     }

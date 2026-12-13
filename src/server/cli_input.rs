@@ -369,6 +369,8 @@ pub struct ServerStartupInput {
     pub max_image_width: u32,
     pub max_image_height: u32,
     pub max_image_decode_alloc_bytes: u64,
+    /// Per-request decoded-video budget (`--max-video-decode-bytes`, #3879).
+    pub max_video_decode_bytes: u64,
 
     // Elastic pipeline-parallel repartitioning.
     /// Enable `--enable-elastic-pp`. Off by default.
@@ -608,6 +610,11 @@ pub struct ServerStartupInput {
     /// experimental VLM prompt-prefix cache sharing for multi-turn same-image
     /// conversations; forwarded verbatim to the scheduler.
     pub enable_vlm_prefix_cache: bool,
+
+    /// `--external-prefix-*` (issue #3699). All unset leaves the external
+    /// prefix KV tier off; resolved into
+    /// [`crate::server::prompt_cache::PromptCacheConfig::external_prefix`].
+    pub external_prefix: crate::distributed::external_prefix::config::ExternalPrefixArgs,
 
     /// `--allowed-origins` / `MLXCEL_ALLOWED_ORIGINS` (#244). Raw, comma-split
     /// origin strings captured at the CLI edge. Empty == unset == permissive.
@@ -934,6 +941,12 @@ impl ServerStartupInput {
             ));
         }
         if let Some(n) = max_num_batched_tokens {
+            if self.no_batch {
+                startup_notices.push(StartupNotice::warn(
+                    "warning: --max-num-batched-tokens is ignored with --no-batch: there is no batch scheduler to budget"
+                        .to_string(),
+                ));
+            }
             let parallel = max_batch_size.unwrap_or(self.n_parallel).max(1);
             if n < parallel {
                 startup_notices.push(StartupNotice::warn(format!(
@@ -1015,6 +1028,8 @@ impl ServerStartupInput {
         .map_err(|e| anyhow::anyhow!("--apc-hash: {e}"))?;
         let mut prompt_cache = prompt_cache;
         prompt_cache.ctx_checkpoint_flags = ctx_checkpoint_flags;
+        prompt_cache.external_prefix =
+            resolve_external_prefix(&self.external_prefix, prompt_cache_enabled)?;
 
         // Resolve the effective KV cache mode from split flags,
         // legacy shorthand, or the default (FP16).
@@ -1248,6 +1263,22 @@ impl ServerStartupInput {
             .map(crate::server::model_source::parse_model_aliases)
             .unwrap_or_default();
 
+        // External prefix tier (issue #3699): refuse here, as a command-line
+        // error, every unsupported combination that is known before the
+        // model loads. The model-family check runs in the worker after load.
+        if prompt_cache.external_prefix.is_some() {
+            anyhow::ensure!(
+                kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
+                    && !batch_kv_quant.is_enabled(),
+                "--external-prefix-dir requires the FP16 KV cache mode; remove the KV cache \
+                 quantization flags (resolved mode: {kv_cache_mode})"
+            );
+            anyhow::ensure!(
+                self.decode_storage_backend != Some(DecodeStorageBackend::Dense),
+                "--external-prefix-dir requires the paged decode storage backend; remove \
+                 --decode-storage-backend dense"
+            );
+        }
         Ok(ServerStartupConfig {
             reasoning_format: self.chat_compat.reasoning_format,
             reasoning_alias_field: self.reasoning_alias_field,
@@ -1424,6 +1455,7 @@ impl ServerStartupInput {
             max_image_width: self.max_image_width,
             max_image_height: self.max_image_height,
             max_image_decode_alloc_bytes: self.max_image_decode_alloc_bytes,
+            max_video_decode_bytes: self.max_video_decode_bytes,
             enable_elastic_pp: self.enable_elastic_pp,
             elastic_pp_drain_timeout: self.elastic_pp_drain_timeout,
             elastic_pp_pressure_fraction: self.elastic_pp_pressure_fraction,
@@ -2666,6 +2698,30 @@ pub(super) fn build_prompt_cache_config(
     }
 
     Ok(cfg)
+}
+
+/// Resolve the `--external-prefix-*` flags (issue #3699) and refuse the
+/// configurations that are wrong whatever model loads: the tier extends the
+/// prompt cache, and a chunk must be a whole number of paged KV blocks. The
+/// model-dependent requirements are checked by the worker once it has loaded.
+fn resolve_external_prefix(
+    args: &crate::distributed::external_prefix::config::ExternalPrefixArgs,
+    prompt_cache_enabled: bool,
+) -> anyhow::Result<Option<crate::distributed::external_prefix::config::ExternalPrefixConfig>> {
+    let Some(config) = args.resolve().map_err(|e| anyhow::anyhow!(e))? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        prompt_cache_enabled,
+        "--external-prefix-dir requires the prompt cache to be enabled"
+    );
+    let block = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
+    anyhow::ensure!(
+        config.chunk_tokens.is_multiple_of(block),
+        "--external-prefix-chunk-tokens {} is not a multiple of the paged KV block size {block}",
+        config.chunk_tokens
+    );
+    Ok(Some(config))
 }
 
 /// Return true when the current process argv explicitly contains a long flag.

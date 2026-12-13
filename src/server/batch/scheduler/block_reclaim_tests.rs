@@ -89,6 +89,9 @@ struct Harness {
     /// Blocks set aside for a parked chunked prefill, like
     /// `BatchScheduler::chunked_prefill_reserved_blocks`.
     reserved: usize,
+    /// Blocks set aside per external prefix restore in flight (issue #3699),
+    /// newest last, like `BatchScheduler::external_prefix_reserved_blocks`.
+    restores: Vec<usize>,
     /// Open sequences no request needs, like the scheduler's decode pad rows
     /// (#3667): each holds one block per layer.
     spare: Vec<SequenceId>,
@@ -115,6 +118,7 @@ impl Harness {
             queued: Vec::new(),
             dropped: Vec::new(),
             reserved: 0,
+            restores: Vec::new(),
             spare: Vec::new(),
         }
     }
@@ -226,7 +230,11 @@ impl PagedBlockReclaimer for Harness {
     }
 
     fn reserved_blocks(&self) -> usize {
-        self.reserved
+        self.reserved + self.restores.iter().sum::<usize>()
+    }
+
+    fn cancel_pending_restore(&mut self) -> bool {
+        self.restores.pop().is_some()
     }
 
     fn release_spare_blocks(&mut self) -> bool {
@@ -666,6 +674,47 @@ fn queued_adoptions_go_after_cold_prefixes_and_before_running_rows() {
         (1, 1, 0)
     );
     assert!(h.preempted.is_empty());
+}
+
+#[test]
+fn a_pending_restore_reservation_goes_after_cold_prefixes_and_before_adoptions() {
+    // Budget 12: two rows at a boundary (4 blocks), a cached prefix (2), a
+    // queued adoption (4) and 2 free blocks an external prefix restore has
+    // set aside (issue #3699). One boundary crossing needs 4: evicting the
+    // prefix gives 2, giving up the restore's reservation gives the rest, so
+    // the adoption is kept and no row is preempted.
+    let mut h = Harness::new(12);
+    let first = h.decoding(BLOCK);
+    let second = h.decoding(BLOCK);
+    h.cache_prefix(BLOCK, 1);
+    let queued = queued_adoption(&mut h, 2 * BLOCK);
+    h.restores.push(2);
+    assert_eq!(h.free_blocks(), Some(0));
+
+    let reservation = reserve_decode_blocks(&mut h, &[first, second], 1);
+    assert_eq!(reservation.run, vec![first, second]);
+    let outcome = reservation.reclaim.expect("reclaim ran");
+    assert_eq!(
+        (
+            outcome.evicted,
+            outcome.dropped_adoptions,
+            outcome.preempted
+        ),
+        (1, 0, 0)
+    );
+    assert!(h.restores.is_empty(), "the reservation was given up");
+    assert!(h.dropped.is_empty());
+    assert_eq!(h.queued, vec![queued]);
+}
+
+#[test]
+fn admission_never_gives_up_a_pending_restore_reservation() {
+    // Admission waits for the restore instead of cancelling it.
+    let mut h = Harness::new(6);
+    h.decoding(BLOCK);
+    h.restores.push(4);
+    assert!(!admit_with_watermark(&mut h, 2, 0, RequestPriority::Normal));
+    assert_eq!(h.restores, vec![4]);
 }
 
 #[test]

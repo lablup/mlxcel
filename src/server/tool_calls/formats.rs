@@ -1144,6 +1144,8 @@ fn extract_minimax_parameters(body: &str, fn_schema: Option<&serde_json::Value>)
 /// declaration says otherwise.
 // Used by: try_minimax_m2, try_qwen3_coder
 pub(super) fn coerce_xml_param(raw: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    let unmasked = crate::server::qwen4_output_markers::unmask_xml_param(raw);
+    let raw = unmasked.as_ref();
     let declared = schema.and_then(minimax_m3_schema_type);
     let keeps_raw_text =
         declared == Some(M3Type::Str) && !schema.is_some_and(schema_type_admits_null);

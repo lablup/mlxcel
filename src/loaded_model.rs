@@ -61,6 +61,10 @@ pub enum LoadedModel {
     Qwen35Moe(models::Qwen35Model),
     Qwen35MoeVLM(vision::Qwen35VLModel),
     Qwen4ExpVLM(vision::Qwen4ExpVLModel),
+    /// SenseNova-Loop (`sensenova_loop`, #3217): the Qwen 3.5 VLM wrapper
+    /// over a looped, mHC-routed text decoder. A variant of its own so every
+    /// MTP / DFlash / tensor-parallel arm keyed on `Qwen35VLM` leaves it out.
+    SenseNovaLoopVLM(vision::Qwen35VLModel),
     Qwen2Moe(models::Qwen2MoeModel),
     Gemma(models::GemmaModel),
     Gemma2(models::Gemma2Model),
@@ -186,6 +190,7 @@ pub enum LoadedModel {
     DeepSeekV41(models::DeepSeekV41Model),
     /// DeepSeek-V4.1 with the ViT tower and space-to-depth Aligner.
     DeepSeekV41VLM(vision::DeepSeekV41VlModel),
+    Glm5NextVLM(vision::Glm5NextVLModel),
     Xing40(models::Xing40Model),
     Dots1(models::Dots1Model),
     Cohere(models::CohereModel),
@@ -324,6 +329,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Qwen35Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Qwen35MoeVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Qwen4ExpVLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::SenseNovaLoopVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Qwen2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma2(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -416,6 +422,7 @@ macro_rules! delegate_language_model {
             LoadedModel::DeepSeekV4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DeepSeekV41(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DeepSeekV41VLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Glm5NextVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Xing40(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Dots1(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Cohere(inner) => LanguageModel::$method(inner, $($arg),*),

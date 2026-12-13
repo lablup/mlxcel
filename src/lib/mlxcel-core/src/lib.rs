@@ -1030,6 +1030,17 @@ mod ffi {
             output_dtype: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
+        /// one-row gemv dispatch in place).
+        /// Used by: `gemv_rows::available`.
+        fn gemv_rows_available() -> bool;
+
+        /// Dense `x [M, K] @ w [N, K]^T`, `M <= 16`, each row with the bytes
+        /// of the one-row `matmul` (#3912): see `gemv_rows::product`.
+        /// `-> Result` as above.
+        /// Used by: `gemv_rows::product`.
+        fn gemv_rows(x: &MlxArray, w: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+
         /// Compiled GeGLU activation: gelu(gate) * x — single fused kernel
         /// Used by: legacy/tests for precise GeGLU
         fn compiled_geglu_activation(gate: &MlxArray, x: &MlxArray) -> UniquePtr<MlxArray>;
@@ -2340,11 +2351,18 @@ mod ffi {
 
         /// Launch the captured graph and queue a copy of its output into a
         /// pinned slot behind it, without waiting.
-        fn step_graph_launch_async(graph: &MlxStepGraph) -> Result<UniquePtr<MlxStepGraphRead>>;
+        fn step_graph_launch_async(
+            graph: &MlxStepGraph,
+            fail_record_for_test: bool,
+        ) -> Result<UniquePtr<MlxStepGraphRead>>;
 
-        /// Wait for that copy and move the leading `out.len()` bytes into
+        /// Wait for that copy and move the leading `out.len()` tokens into
         /// `out`. Throws when a later launch reused the slot.
-        fn step_graph_read_wait(read: &MlxStepGraphRead, out: &mut [u8]) -> Result<()>;
+        fn step_graph_read_wait(
+            read: &MlxStepGraphRead,
+            bytes: usize,
+            out: &mut [i32],
+        ) -> Result<()>;
 
         /// Give the walked step's lazy arrays the captured step's buffers.
         fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;
@@ -5199,6 +5217,7 @@ pub mod layers;
 // Public so that `server` and `CachePool` consumers can import directly.
 pub mod batched_decode;
 pub mod cache;
+pub mod gemv_rows;
 pub mod row_invariant;
 
 // Pure-Rust wrappers around frequently used FFI entry points.

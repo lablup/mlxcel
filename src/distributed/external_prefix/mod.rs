@@ -15,10 +15,17 @@
 //! Portable, immutable full-attention prefix shards for matching logical layouts.
 //!
 //! These host-side operations neither allocate KV-pool blocks nor modify live
-//! sequences. Adoption by a serving scheduler is a separate operation.
+//! sequences. Adoption by a serving scheduler is a separate operation
+//! (`server::batch::scheduler::external_prefix`, issue #3699), which reaches
+//! a store only through [`worker::PrefixWorker`].
 
 pub mod adapter;
 pub mod codec;
+pub mod config;
+pub mod fs_adapter;
+pub mod identity;
+pub mod metrics;
+pub mod worker;
 
 use crate::server::prompt_cache::{BlockHashChain, PromptCacheKey};
 use anyhow::{Result, ensure};
@@ -71,10 +78,116 @@ pub fn next_chunk(
     )
 }
 
+/// The first `chunks` complete chunks of `prompt`, in order from the root:
+/// exactly what `chunks` successive [`next_chunk`] calls derive.
+///
+/// Each chunk's prompt key digests the whole prefix up to its end (the
+/// prefix length is hashed before the tokens, so digests cannot be extended
+/// incrementally). [`next_chunk`] also re-digests the parent's prefix to check
+/// the caller passed a matching parent; here every parent is the one just
+/// derived from the same prompt, so that check is skipped and each prefix is
+/// digested once. The scheduler derives chains on its own thread.
+pub fn chunk_chain(
+    identity: Identity<'_>,
+    layout: Layout,
+    mut prompt: PromptCacheKey<'_>,
+    apc: &BlockHashChain,
+    chunks: usize,
+) -> Result<Vec<ChunkSpec>> {
+    let chunk = layout.chunk_tokens as usize;
+    ensure!(
+        apc.block_size != 0 && apc.block_size == layout.block_tokens as usize,
+        "incompatible APC alignment"
+    );
+    let available = prompt.effective_prefix_len().min(apc.token_count);
+    ensure!(
+        chunk != 0
+            && chunk.is_multiple_of(apc.block_size)
+            && chunks
+                .checked_mul(chunk)
+                .is_some_and(|end| end <= available),
+        "incomplete chunk boundary"
+    );
+    let tokens = prompt.tokens;
+    let mut chain: Vec<ChunkSpec> = Vec::with_capacity(chunks);
+    for index in 0..chunks {
+        let (start, end) = (index * chunk, (index + 1) * chunk);
+        prompt.prefix_len = end;
+        let tip = apc
+            .get(end / apc.block_size - 1)
+            .ok_or_else(|| anyhow::anyhow!("missing APC block"))?;
+        let spec = ChunkSpec::new(
+            identity,
+            layout,
+            chain.last(),
+            &tokens[start..end],
+            *prompt.digest().as_bytes(),
+            *tip.as_bytes(),
+        )?;
+        chain.push(spec);
+    }
+    Ok(chain)
+}
+
+/// A 0700 temporary directory for tests: `tempfile::tempdir()` applies the
+/// umask, and under `umask 002` the store refuses the group-writable result.
+#[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().expect("temporary directory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::prompt_cache::{ApcHashAlgo, MultimodalDigest};
+
+    #[test]
+    fn chunk_chain_matches_successive_next_chunk_calls() {
+        let layout = codec::tests::layout();
+        let tokens: Vec<i32> = (0..9).map(|t| t * 7919 - 3).collect();
+        let mm = MultimodalDigest::empty();
+        let apc = BlockHashChain::compute_with_mm(&tokens, 1, ApcHashAlgo::Sha256, &mm);
+        let prompt = PromptCacheKey::new_full("", None, "template", None, mm, &tokens);
+        let mut expected: Vec<ChunkSpec> = Vec::new();
+        for _ in 0..4 {
+            let spec = next_chunk(
+                codec::tests::identity(),
+                layout,
+                expected.last(),
+                prompt,
+                &apc,
+            )
+            .unwrap();
+            expected.push(spec);
+        }
+        let chain = chunk_chain(codec::tests::identity(), layout, prompt, &apc, 4).unwrap();
+        let fields = |spec: &ChunkSpec| {
+            (
+                spec.key(),
+                spec.parent(),
+                spec.start(),
+                spec.prompt_key,
+                spec.apc_tip,
+            )
+        };
+        assert_eq!(
+            chain.iter().map(fields).collect::<Vec<_>>(),
+            expected.iter().map(fields).collect::<Vec<_>>()
+        );
+        assert!(
+            chunk_chain(codec::tests::identity(), layout, prompt, &apc, 0)
+                .unwrap()
+                .is_empty()
+        );
+        // The partial tail (token 8) is never a chunk.
+        assert!(chunk_chain(codec::tests::identity(), layout, prompt, &apc, 5).is_err());
+    }
 
     #[test]
     fn cannot_extend_another_requests_prefix() {

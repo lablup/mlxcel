@@ -360,8 +360,8 @@ pub(crate) fn chat_scope(
 ///
 /// Every chat-shaped route (`/v1/chat/completions`, and the translated
 /// `/v1/responses` and `/v1/messages` requests) renders this copy and keeps
-/// the unfilled request for the prompt-cache context, tool parsing and
-/// [`record_reply`], so a re-injected turn never changes a later turn's key.
+/// the submitted history for [`record_reply`], so filling or compacting a
+/// turn never changes a later turn's key.
 pub(crate) fn render_request<'r>(
     state: &super::AppState,
     scope: Option<&ReasoningEchoScope>,

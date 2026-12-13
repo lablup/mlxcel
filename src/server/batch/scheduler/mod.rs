@@ -218,6 +218,82 @@ fn vlm_prefix_sharing_allowed(
     enabled && is_multimodal && !has_videos && !requires_mode_restore
 }
 
+/// Why a multimodal request is prefilled without the prompt-prefix cache
+/// (issue #3898). Without a visible reason, an image request reporting
+/// `cached_tokens: 0` on every turn reads as a broken cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultimodalCacheBypass {
+    /// `--enable-vlm-prefix-cache` is off (the default).
+    SharingOff,
+    /// The request carries video, which the multimodal digest cannot key.
+    Video,
+    /// The family's per-sequence adapter mode cannot be restored on adopt.
+    ModeRestore,
+}
+
+impl MultimodalCacheBypass {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::SharingOff => {
+                "image and audio requests do not use the prompt-prefix cache unless the server \
+                 runs with --enable-vlm-prefix-cache (MLXCEL_ENABLE_VLM_PREFIX_CACHE)"
+            }
+            Self::Video => {
+                "video requests never use the prompt-prefix cache: the multimodal digest does \
+                 not cover frame bytes or per-clip timing"
+            }
+            Self::ModeRestore => {
+                "this model's multimodal requests never use the prompt-prefix cache: an adopted \
+                 prefix cannot restore its per-sequence speech or vision adapter mode"
+            }
+        }
+    }
+
+    /// Log the reason at INFO, once per process for each reason.
+    fn log_once(self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: [AtomicBool; 3] = [
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ];
+        let slot = match self {
+            Self::SharingOff => 0,
+            Self::Video => 1,
+            Self::ModeRestore => 2,
+        };
+        if !LOGGED[slot].swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "prompt-cache: multimodal request prefilled cold (cached_tokens 0): {} \
+                 (logged once per process)",
+                self.reason()
+            );
+        }
+    }
+}
+
+/// The reason a multimodal request bypasses the prompt-prefix cache, or `None`
+/// for a text-only request and for one [`vlm_prefix_sharing_allowed`] admits.
+#[inline]
+fn multimodal_cache_bypass(
+    enabled: bool,
+    is_multimodal: bool,
+    has_videos: bool,
+    requires_mode_restore: bool,
+) -> Option<MultimodalCacheBypass> {
+    if !is_multimodal {
+        None
+    } else if has_videos {
+        Some(MultimodalCacheBypass::Video)
+    } else if requires_mode_restore {
+        Some(MultimodalCacheBypass::ModeRestore)
+    } else if !enabled {
+        Some(MultimodalCacheBypass::SharingOff)
+    } else {
+        None
+    }
+}
+
 fn effective_decode_storage_backend(
     requested: DecodeStorageBackend,
     max_batch_size: usize,
@@ -458,6 +534,7 @@ pub struct BatchScheduler {
     /// [`super::tick_policy::plan_budgeted_step`]. `None` (the default on
     /// every backend) keeps `decide_tick` unchanged.
     max_num_batched_tokens: Option<usize>,
+    budget_inactive_warned: Arc<AtomicBool>,
 
     /// The budgeted step [`Self::decide_action`] planned for this tick, taken
     /// by the run loop's `BudgetedStep` arm (issue #3670).
@@ -726,10 +803,20 @@ pub struct BatchScheduler {
     /// removed from the map on finish / error.
     prompt_cache_seq_ctx: std::collections::HashMap<SequenceId, PromptCacheRequestContext>,
 
+    /// External prefix tier (issue #3699): the shared runtime and the
+    /// requests parked on a restore. `None` (the default) leaves every hook
+    /// a single untaken branch.
+    external_prefix: Option<external_prefix::ExternalPrefixState>,
+
     /// Sequences whose completion snapshot was taken at the prompt boundary
     /// when their prefill finished (issue #3040), so the finish stores no
     /// decode-written tail for them. Cleared at donate and at release.
     prompt_cache_prompt_end_stored: std::collections::HashSet<SequenceId>,
+
+    /// Speculative bursts whose slice-0 prefill stored a history-boundary
+    /// snapshot (issue #3922), so their finish does not log the boundary gap.
+    /// Cleared at release.
+    burst_boundary_captured: std::collections::HashSet<SequenceId>,
 
     /// Host-memory gate every prompt-cache snapshot and state-checkpoint
     /// growth step goes through (#2883 step 4). Production schedulers share
@@ -1199,9 +1286,14 @@ mod admission_watermark;
 mod block_reclaim;
 mod budgeted_step;
 mod burst_donation;
+mod burst_prefill_capture;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+pub(crate) mod external_prefix;
+mod external_prefix_attach;
+mod external_prefix_publish;
+mod external_prefix_restore;
 mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
@@ -1324,6 +1416,10 @@ mod scheduler_quantized_snapshot_tests;
 #[cfg(test)]
 #[path = "../scheduler_state_checkpoint_tests.rs"]
 mod scheduler_state_checkpoint_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_concurrent_capture_tests.rs"]
+mod scheduler_concurrent_capture_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_model_owned_pad_trim_tests.rs"]

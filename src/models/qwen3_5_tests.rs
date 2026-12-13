@@ -77,6 +77,7 @@ fn make_tiny_config() -> Qwen35Config {
         mlp_only_layers: vec![],
         output_gate_type: None,
         eos_token_id: None,
+        layer_types: None,
     }
 }
 

@@ -351,3 +351,56 @@ fn sanitize_refuses_a_mismatched_expert_plane() {
         "{err}"
     );
 }
+
+/// The bundled MTP head's tensors are not the target's: the target loader
+/// drops every `mtp.*` key so a checkpoint that ships the head loads as a plain
+/// target (issue #3263).
+#[test]
+fn sanitize_drops_mtp_tensors() {
+    let args = tiny_config(false);
+    let mut weights = tiny_weights(&args);
+    weights.insert("mtp.fc.weight".into(), zeros(&[8, 16]));
+    weights.insert(
+        "mtp.layers.0.mlp.experts.0.up_proj.weight".into(),
+        zeros(&[4, 8]),
+    );
+    MellumModel::sanitize(&mut weights, &args).expect("sanitize");
+    assert!(weights.keys().all(|k| !k.starts_with("mtp.")));
+    MellumModel::from_weights(&weights, &args).expect("loads as a plain target");
+}
+
+/// A tiny Mellum with non-degenerate weights and a 4-token sliding window, so
+/// a short prompt wraps the rotating ring.
+///
+/// Used by: `mellum::mellum_mtp_block_verify_tests`.
+pub(crate) fn tiny_random_wrapper() -> super::mellum::MellumWrapper {
+    let mut args = tiny_config(false);
+    args.sliding_window = 4;
+    let mut weights = tiny_weights(&args);
+    // Sorted: the map's iteration order differs between instances.
+    let mut names: Vec<String> = weights.keys().cloned().collect();
+    names.sort();
+    for (salt, name) in names.iter().enumerate() {
+        let shape = mlxcel_core::array_shape(&weights[name]);
+        let n: i32 = shape.iter().product();
+        let norm = name.ends_with("norm.weight");
+        let values: Vec<f32> = (0..n as usize)
+            .map(|i| {
+                let v = ((i * 31 + salt * 17) % 23) as f32 / 23.0 - 0.5;
+                if norm { 1.0 + 0.2 * v } else { 0.6 * v }
+            })
+            .collect();
+        weights.insert(name.clone(), mlxcel_core::from_slice_f32(&values, &shape));
+    }
+    MellumModel::sanitize(&mut weights, &args).expect("sanitize");
+    super::mellum::MellumWrapper::new(MellumModel::from_weights(&weights, &args).expect("build"))
+}
+
+pub(crate) fn logits_of(array: &mlxcel_core::MlxArray) -> Vec<f32> {
+    let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&array);
+    mlxcel_core::array_to_raw_bytes(&array)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes")))
+        .collect()
+}

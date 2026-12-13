@@ -110,6 +110,21 @@ they are reproduced below:
     SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
+SenseNova-Loop (mlx-vlm, SenseTime SenseNova)
+---------------------------------------------
+
+The SenseNova-Loop support in src/models/sensenova_loop.rs,
+src/models/qwen3_5_mhc.rs and src/models/qwen3_5_visits.rs (the looped
+execution plan and the mHC residual router over the Qwen 3.5 decoder) is
+translated from mlx-vlm's mlx_vlm/models/sensenova_loop (Blaizzy/mlx-vlm#2752),
+covered by the MIT notice in the mlx-lm, mlx-vlm, and mlx-audio section above,
+and from the reference modeling_sensenova_loop.py that ships with the
+sensenova/SenseNova-Loop-9B checkpoint, licensed under the Apache License,
+Version 2.0. That repository ships no NOTICE file. No model weights are part
+of this repository; the published checkpoint is licensed separately by its
+authors.
+
+
 Depth Pro 2 (mlx-vlm, Apple ml-depth-pro-2)
 -------------------------------------------
 

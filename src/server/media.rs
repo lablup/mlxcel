@@ -85,15 +85,16 @@ struct MediaAcquisitionCancelled {
 /// recommended; 65536 is typical for production deployments.
 ///
 /// `pub(crate)` because every consumer lives inside the `mlxcel` crate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedVideo {
     /// The video handle the worker thread feeds to ffmpeg/ffprobe. For
     /// `file://` and bare-local-path resolutions on Unix this is the
     /// fd-backed [`VideoSource::Fd`] variant; for data-URI / HTTP fetches
     /// the resolver materialises the bytes to a temp file and then opens
     /// that temp file as an fd. On non-Unix targets every variant collapses
-    /// to [`VideoSource::Path`].
-    pub(crate) source: VideoSource,
+    /// to [`VideoSource::Path`]. Counting and generation can share the
+    /// opened source without reopening the path.
+    pub(crate) source: std::sync::Arc<VideoSource>,
     /// Per-video FPS override from
     /// [`crate::server::types::request::VideoUrl::fps`].
     pub(crate) fps: Option<f64>,
@@ -516,6 +517,35 @@ pub(crate) fn current_image_input_limits() -> ImageInputLimits {
     }
 }
 
+/// Default per-request decoded-video budget (`--max-video-decode-bytes`,
+/// #3879): 4 GiB of decoded frames, measured after the decode-time downscale.
+pub const DEFAULT_MAX_VIDEO_DECODE_BYTES: u64 =
+    crate::multimodal::video::DEFAULT_MAX_REQUEST_VIDEO_DECODE_BYTES;
+
+/// Process-wide, like the image limits above: an operator setting resolved at
+/// startup and read by the model worker and the video-to-frames fallback,
+/// neither of which sees the CLI.
+static MAX_VIDEO_DECODE_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_MAX_VIDEO_DECODE_BYTES);
+
+/// Record the operator's `--max-video-decode-bytes`.
+pub(crate) fn configure_max_video_decode_bytes(bytes: u64) {
+    MAX_VIDEO_DECODE_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// The configured per-request decoded-video budget in bytes.
+#[must_use]
+pub(crate) fn current_max_video_decode_bytes() -> u64 {
+    MAX_VIDEO_DECODE_BYTES.load(Ordering::Relaxed)
+}
+
+/// A fresh decoded-video budget for one request, shared by every clip it
+/// carries. Every server video path takes its budget from here.
+#[must_use]
+pub(crate) fn request_video_decode_budget() -> crate::multimodal::video::VideoDecodeBudget {
+    let allowed = usize::try_from(current_max_video_decode_bytes()).unwrap_or(usize::MAX);
+    crate::multimodal::video::VideoDecodeBudget::for_server_request(allowed)
+}
+
 /// Reject a request before resolution when it declares more images than the
 /// configured per-request limit.
 pub(crate) fn validate_image_count(count: usize, limits: ImageInputLimits) -> Result<()> {
@@ -728,7 +758,7 @@ pub(crate) async fn resolve_video_url(
         let (path, guard) = decode_video_data_uri(url).await?;
         let source = open_video_source(&path, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: Some(guard),
         });
@@ -737,7 +767,7 @@ pub(crate) async fn resolve_video_url(
         let canonical = resolve_local_video_path(path, allowlist).await?;
         let source = open_video_source(&canonical, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: None,
         });
@@ -746,7 +776,7 @@ pub(crate) async fn resolve_video_url(
         let (path, guard) = fetch_remote_video(url).await?;
         let source = open_video_source(&path, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: Some(guard),
         });
@@ -754,7 +784,7 @@ pub(crate) async fn resolve_video_url(
     if let Some(canonical) = resolve_local_video_path(url, allowlist).await {
         let source = open_video_source(&canonical, url).await?;
         return Some(ResolvedVideo {
-            source,
+            source: source.into(),
             fps,
             temp_guard: None,
         });

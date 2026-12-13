@@ -336,8 +336,17 @@ impl<'a> AnthropicToolStream<'a> {
         }
     }
 
-    pub(crate) fn feed(&mut self, token: &str) {
-        for event in self.parser.feed(token) {
+    pub(crate) fn feed(
+        &mut self,
+        token: &str,
+        controls: Option<&crate::server::qwen4_output_markers::ThinkControls>,
+        token_id: Option<i32>,
+    ) {
+        let events = match controls {
+            Some(c) => c.feed_streamer(&mut self.parser, token, token_id),
+            None => self.parser.feed(token),
+        };
+        for event in events {
             if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
                 self.fragments.entry(index).or_default().push(delta);
             }
@@ -346,18 +355,25 @@ impl<'a> AnthropicToolStream<'a> {
 
     pub(crate) fn finish(
         mut self,
-        output: &str,
+        shaping: &crate::server::qwen4_output_markers::ShapingText<'_>,
         finish_reason: &str,
         message_id: &str,
         sender: &AnthropicStreamSender,
         emitter: &mut AnthropicBlockEmitter,
     ) -> Result<(bool, bool), String> {
+        let output = shaping.text.as_ref();
         let complete_prefix = tool_calls::inkling_output_at_limit(output, finish_reason);
-        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+        let _scope = shaping.parse_scope();
+        let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
             complete_prefix.unwrap_or(output),
             Some(self.tools),
             self.primed,
         );
+        shaping.unmask_parsed(&mut parsed);
+        let origins: Vec<_> = origins
+            .into_iter()
+            .map(|origin| shaping.raw_offset(origin))
+            .collect();
         if parsed.failed(finish_reason) {
             return Err(parsed.errors.into_iter().next().unwrap());
         }
@@ -550,10 +566,20 @@ mod tests {
             let mut emitter = AnthropicBlockEmitter::new();
             let mut stream = AnthropicToolStream::new(&tools, false, true);
             for character in raw.chars() {
-                stream.feed(&character.to_string());
+                stream.feed(&character.to_string(), None, None);
             }
             assert_eq!(
-                stream.finish(&raw, reason, "msg_test", &sender, &mut emitter),
+                stream.finish(
+                    &crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+                        None,
+                        &raw,
+                        &[]
+                    ),
+                    reason,
+                    "msg_test",
+                    &sender,
+                    &mut emitter
+                ),
                 Ok((expected_calls != 0, truncated))
             );
             drop(sender);
@@ -601,10 +627,20 @@ mod tests {
         let mut emitter = AnthropicBlockEmitter::new();
         let mut stream = AnthropicToolStream::new(&tools, false, true);
         for character in spaced_raw.chars() {
-            stream.feed(&character.to_string());
+            stream.feed(&character.to_string(), None, None);
         }
         assert_eq!(
-            stream.finish(spaced_raw, "stop", "msg_spaced", &sender, &mut emitter),
+            stream.finish(
+                &crate::server::qwen4_output_markers::ShapingText::from_control_ranges(
+                    None,
+                    spaced_raw,
+                    &[]
+                ),
+                "stop",
+                "msg_spaced",
+                &sender,
+                &mut emitter
+            ),
             Ok((true, false))
         );
         drop(sender);

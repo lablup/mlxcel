@@ -415,8 +415,11 @@ impl Drop for PrivateTempDir {
 /// accepts a root-owned sticky directory (`/tmp`); it is set only for a
 /// pass-through ancestor, never for a directory a name is looked up in or for
 /// a file.
+///
+/// Also used by the external prefix tier's directory check
+/// (`src/distributed/external_prefix/fs_io.rs`).
 #[cfg(unix)]
-pub(super) fn component_refusal(
+pub(crate) fn component_refusal(
     mode: u32,
     uid: u32,
     euid: u32,

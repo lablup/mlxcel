@@ -303,6 +303,15 @@ pub fn resolve_draft_block_size_detailed(
     {
         return from_checkpoint(n, "the GLM 4 MoE Lite MTP drafter's configured block size");
     }
+    // The Mellum MTP head (issue #3263) verifies by replaying decode steps,
+    // so it runs at its configured width (2) rather than the flat default.
+    if kind == DrafterKind::Mtp
+        && let Some(configured) =
+            mlxcel_core::drafter::peek_mellum_mtp_configured_block_size(model_path)
+        && let Ok(n) = u32::try_from(configured)
+    {
+        return from_checkpoint(n, "the Mellum MTP head's configured block size");
+    }
     // The DSpark drafter bundled with an Inkling 2 checkpoint (issue #3374)
     // runs at its trained block (one anchor and `block_size - 1` proposals,
     // 8 rows on both releases); it cannot serve a wider one.

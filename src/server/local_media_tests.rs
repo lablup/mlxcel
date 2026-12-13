@@ -87,7 +87,7 @@ fn videos_are_opened_by_path_at_the_requested_rate() {
     let videos = resolved_videos(&paths, 1.5);
     assert_eq!(videos.len(), 2);
     for (video, path) in videos.iter().zip(&paths) {
-        assert!(matches!(&video.source, VideoSource::Path(p) if p == path));
+        assert!(matches!(video.source.as_ref(), VideoSource::Path(p) if p == path));
         assert_eq!(video.fps, Some(1.5));
         assert!(video.temp_guard.is_none());
     }

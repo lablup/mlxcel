@@ -1154,7 +1154,7 @@ async fn extract_chat_video_paths_fd_survives_symlink_swap() {
     // is not exercised by this test (the test is `#[cfg(unix)]`).
     use crate::multimodal::video::VideoSource;
     assert!(
-        matches!(&resolved[0].source, VideoSource::Fd { .. }),
+        matches!(resolved[0].source.as_ref(), VideoSource::Fd { .. }),
         "Unix resolver must produce the fd-backed VideoSource variant"
     );
 
@@ -1180,7 +1180,7 @@ async fn extract_chat_video_paths_fd_survives_symlink_swap() {
     //
     // We extract the fd from the ResolvedVideo, dup it (so the resolver's
     // OwnedFd remains intact for its Drop), seek to 0, and read all bytes.
-    let raw_fd = match &resolved[0].source {
+    let raw_fd = match resolved[0].source.as_ref() {
         VideoSource::Fd { fd, .. } => fd,
         VideoSource::Path(_) => unreachable!("checked above"),
     };
@@ -1249,13 +1249,15 @@ async fn extract_chat_video_paths_fd_survives_unlink_after_resolution() {
         extract_chat_video_paths_with_allowlist(&request, std::slice::from_ref(&sandbox)).await;
     assert_eq!(resolved.len(), 1);
 
-    // Unlink the file. On Unix, the open file description in the
-    // resolver's OwnedFd keeps the inode alive until the fd is closed.
+    // Prompt preparation can clone the video for counting. The remaining
+    // copy must keep the inode alive after unlink and drop of the original.
+    let for_generation = resolved[0].clone();
+    drop(resolved);
     fs::remove_file(&original).unwrap();
     assert!(!original.exists(), "control: path must no longer resolve");
 
     use crate::multimodal::video::VideoSource;
-    let raw_fd = match &resolved[0].source {
+    let raw_fd = match for_generation.source.as_ref() {
         VideoSource::Fd { fd, .. } => fd,
         VideoSource::Path(_) => panic!("Unix resolver must produce fd variant"),
     };

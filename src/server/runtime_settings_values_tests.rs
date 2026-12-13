@@ -161,6 +161,7 @@ fn configured() -> ServerConfig {
             state_checkpoint_min_spacing_tokens: 0,
             checkpoint_interval_tokens: None,
             ctx_checkpoint_flags: Default::default(),
+            external_prefix: None,
         },
         batch_kv_quant: BatchKvQuantConfig {
             scheme: KvQuantScheme::TurboQuant,

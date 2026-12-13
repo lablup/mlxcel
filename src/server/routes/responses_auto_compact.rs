@@ -144,14 +144,14 @@ impl AutoCompaction {
 
 /// Summary output budget of an automatic pass: 1/8 of the context, between
 /// 256 and 1024 tokens (upstream's automatic budget).
-fn auto_summary_tokens(context_tokens: usize) -> usize {
+pub(super) fn auto_summary_tokens(context_tokens: usize) -> usize {
     (context_tokens / 8).clamp(256, 1024)
 }
 
 /// Budget of the one retry an automatic pass cut at `summary_tokens` gets:
 /// twice that, at most 1/4 of the context, and never below `summary_tokens`
 /// (upstream's automatic retry). Equal to `summary_tokens` means no retry.
-fn auto_retry_tokens(context_tokens: usize, summary_tokens: usize) -> usize {
+pub(super) fn auto_retry_tokens(context_tokens: usize, summary_tokens: usize) -> usize {
     (context_tokens / 4)
         .min(summary_tokens * 2)
         .max(summary_tokens)
@@ -214,6 +214,7 @@ pub(crate) async fn apply_auto_compaction(
         summary_tokens,
         retry_tokens: Some(auto_retry_tokens(context_tokens, summary_tokens)),
         media: MediaCache::default(),
+        fitting_summary: Default::default(),
     };
     let tokens_before = backend
         .count(&items)

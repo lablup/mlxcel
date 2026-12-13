@@ -566,7 +566,10 @@ pub(crate) fn drive_response_run(
                         .and_then(|c| c.marker_range(&token, meta.token_id, acc.len()))
                         && let Ok(mut ranges) = controls_clone.lock()
                     {
-                        ranges.push(range);
+                        crate::server::qwen4_output_markers::append_structural_range(
+                            &mut ranges,
+                            range,
+                        );
                     }
                     acc.push_str(&token);
                 }
@@ -691,7 +694,9 @@ pub(crate) fn drive_response_run(
                     && let Ok(mut tool_stream) = tool_stream.lock()
                     && let Ok(mut em) = emitter_for_callback.lock()
                 {
-                    for event in tool_stream.feed(&token, &mut em) {
+                    for event in
+                        tool_stream.feed(&token, think_controls.as_ref(), meta.token_id, &mut em)
+                    {
                         events.emit(&event);
                     }
                 }
@@ -885,11 +890,14 @@ pub(crate) fn drive_response_run(
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
     let mut masked_parsed = None;
     let (mut parsed_tools, origins) = if parse_tools {
-        let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
-            parse_text,
-            tools_for_parser.as_deref(),
-            primed_open_thinking,
-        );
+        let (mut parsed, origins) = {
+            let _scope = shaping.parse_scope();
+            tool_calls::parse_tool_calls_for_stream(
+                parse_text,
+                tools_for_parser.as_deref(),
+                primed_open_thinking,
+            )
+        };
         // The failed-status split below reads the masked parse with the
         // masked text; everything else gets the unmasked one.
         masked_parsed = shaping.mask.is_some().then(|| parsed.clone());

@@ -146,8 +146,12 @@ fn raw_messages_built() {
 #[cfg(not(test))]
 fn raw_messages_built() {}
 
+#[derive(Clone)]
 pub(crate) struct PreparedChatRequest {
     pub(crate) prompt: String,
+    /// Request used to render this prompt after compaction or reasoning-echo fill.
+    pub(crate) render_request: Option<Box<ChatCompletionRequest>>,
+    pub(crate) expanded_prompt_check: Option<super::model_provider::ExpandedPromptCheck>,
     /// Token ids a native (non-Jinja) chat renderer produced for this prompt
     /// (#1338).
     ///
@@ -300,7 +304,9 @@ fn reject_or_return_render_error(err: anyhow::Error) -> Result<anyhow::Error> {
     let Some(message) = template_rejection_message(&err).map(str::to_string) else {
         return Ok(err);
     };
-    tracing::info!("Chat template rejected the request: {message}");
+    if !in_effort_probe() {
+        tracing::info!("Chat template rejected the request: {message}");
+    }
     Err(err.context(format!(
         "the model's chat template rejected this request: {message}"
     )))
@@ -565,6 +571,8 @@ pub(crate) async fn expand_video_parts_to_frames(
     allowlist: &[PathBuf],
     cancel: &CancellationToken,
 ) -> std::result::Result<usize, VideoFramesError> {
+    // One budget for every clip of the request (#3879).
+    let budget = super::media::request_video_decode_budget();
     expand_video_parts_with(
         request,
         support,
@@ -572,7 +580,14 @@ pub(crate) async fn expand_video_parts_to_frames(
         model_id,
         cancel,
         move |video_url, max_frames| {
-            decode_video_part(video_url, settings, max_frames, allowlist, cancel)
+            decode_video_part(
+                video_url,
+                settings,
+                max_frames,
+                allowlist,
+                cancel,
+                budget.clone(),
+            )
         },
     )
     .await
@@ -701,6 +716,7 @@ async fn decode_video_part(
     max_frames: usize,
     allowlist: &[PathBuf],
     cancel: &CancellationToken,
+    budget: crate::multimodal::video::VideoDecodeBudget,
 ) -> std::result::Result<DecodedVideoPart, VideoFramesError> {
     if !crate::multimodal::video::ffmpeg_available() {
         return Err(VideoFramesError::Rejected(
@@ -733,6 +749,7 @@ async fn decode_video_part(
             settings.target_nframes,
             settings.min_frames,
             &cancel,
+            &budget,
         )
     })
     .await
@@ -763,16 +780,23 @@ fn decode_video_frames_blocking(
     target_nframes: Option<usize>,
     min_frames: Option<usize>,
     cancel: &CancellationToken,
+    budget: &crate::multimodal::video::VideoDecodeBudget,
 ) -> std::result::Result<Option<(Vec<Vec<u8>>, usize)>, crate::multimodal::video::VideoError> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    // The frames become still images that the image path resizes, so they
+    // decode at source size under the request's decoded-video budget (#3879).
     let (frames, sampled) = crate::multimodal::video::load_video_source_frames_fallback(
         source,
         fps,
         max_frames,
         target_nframes,
         min_frames,
+        crate::multimodal::video::DecodeControl::new(
+            budget,
+            crate::multimodal::video::FramePixelTarget::NONE,
+        ),
     )?;
     let kept = crate::multimodal::video::subsample_evenly(frames, max_frames);
     crate::multimodal::video::frames_to_png(&kept).map(|png| Some((png, sampled)))
@@ -839,14 +863,63 @@ fn apply_video_frame_expansion(
     }
 }
 
-/// Legacy wrapper preserved for tests and any callers outside the hot
-/// route path. Delegates to [`prepare_chat_request_with_cache`] with
-/// the cache-enabled flag set to `false`, matching earlier behavior.
-///
-/// Production HTTP handlers (see `src/server/routes/chat.rs`) use the
-/// `_with_cache` variant directly so they can honor the installed
-/// [`super::prompt_cache::PromptCacheStore`].
-#[allow(dead_code)]
+tokio::task_local! {
+    // Synthetic refusals are not client errors. Scope this to the probe
+    // future rather than changing the tracing subscriber for the request.
+    static EFFORT_PROBE: ();
+}
+
+/// True while [`probe_reasoning_effort_support`] is preparing a synthetic
+/// request: the rejection and render-fallback logs drop to `debug`, since no
+/// client sent that request.
+fn in_effort_probe() -> bool {
+    EFFORT_PROBE.try_with(|_| ()).is_ok()
+}
+
+pub(crate) struct ReasoningEffortSupport {
+    pub(crate) levels: Vec<&'static str>,
+    pub(crate) rejected: Vec<&'static str>,
+}
+
+/// Probe the request path, not the raw template: e.g. `none` disables thinking
+/// without setting a level, and some templates read `reasoning_strength`.
+pub(crate) async fn probe_reasoning_effort_support(
+    processor: &ChatTemplateProcessor,
+    server_default_kwargs: Option<&ChatTemplateKwargs>,
+) -> Option<ReasoningEffortSupport> {
+    const CANDIDATES: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let mut request: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"probe","messages":[{"role":"user","content":"hi"}]}"#)
+            .ok()?;
+    let prepare = async |request: &ChatCompletionRequest| {
+        let prepared = Box::pin(prepare_chat_request(
+            processor,
+            request,
+            server_default_kwargs,
+        ));
+        EFFORT_PROBE.scope((), prepared).await.map(drop)
+    };
+    // If even a plain user turn fails, no refusal can be attributed to effort.
+    prepare(&request).await.ok()?;
+    let mut levels = Vec::new();
+    let mut rejected = Vec::new();
+    for level in CANDIDATES {
+        request.reasoning_effort = Some(level.to_owned());
+        match prepare(&request).await {
+            Err(err) if template_rejection_message(&err).is_some() => rejected.push(level),
+            Err(err) => {
+                tracing::debug!(level, %err, "effort probe failed without a template rejection");
+                levels.push(level);
+            }
+            Ok(()) => levels.push(level),
+        }
+    }
+    Some(ReasoningEffortSupport { levels, rejected })
+}
+
+/// Prepare a request without prompt caching for capability probes and tests.
+/// Chat routes use [`prepare_chat_request_with_cache_and_video_allowlist`]
+/// to apply the server's cache and media settings.
 pub(crate) async fn prepare_chat_request(
     processor: &ChatTemplateProcessor,
     request: &ChatCompletionRequest,
@@ -1273,10 +1346,14 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // failure: fail the request instead of answering from a
                 // stripped prompt. See `reject_or_return_render_error`.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!(
-                    "Chat template render (raw) failed, using fallback: {:#}",
-                    err
-                );
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render (raw) fell back: {err:#}");
+                } else {
+                    tracing::warn!(
+                        "Chat template render (raw) failed, using fallback: {:#}",
+                        err
+                    );
+                }
                 // Security (H-1): use pre-stripped messages so that a
                 // template-breaking payload cannot bypass rolling-checkpoint
                 // stripping and leak prior <think> blocks to the model prompt.
@@ -1318,7 +1395,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // refused a caller-supplied value must not degrade to a
                 // fallback prompt.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render fell back: {err:#}");
+                } else {
+                    tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                }
                 // Security (H-1): use pre-stripped messages for the same reason.
                 (render_simple_fallback(&messages), None, None)
             }
@@ -1425,6 +1506,8 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     };
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt,
         prompt_token_ids: native_tokens,
         model_reasoning_effort,
@@ -1544,6 +1627,8 @@ fn prepare_kimi_k3_chat_request(
     let rendered = renderer.render(&request.messages, effective_tools, &options)?;
 
     Ok(PreparedChatRequest {
+        render_request: None,
+        expanded_prompt_check: None,
         prompt: rendered.text,
         prompt_token_ids: Some(rendered.ids),
         model_reasoning_effort: None,
@@ -2977,6 +3062,10 @@ mod reasoning_content_tests;
 #[cfg(test)]
 #[path = "chat_request_video_allowlist_tests.rs"]
 mod video_allowlist_tests;
+
+#[cfg(test)]
+#[path = "chat_request_effort_probe_log_tests.rs"]
+mod effort_probe_log_tests;
 
 #[cfg(test)]
 #[path = "chat_request_deepseek_v4_tests.rs"]
