@@ -225,10 +225,11 @@ fn passthrough_consumes_one_position_as_content() {
 fn in_process_chat_keeps_spelled_markers_as_text() {
     use crate::server::batch::BatchObservability;
     use crate::server::qwen4_route_tests::{
-        ANSWER, REASONING, post, scripted_qwen4_state, sse_json,
+        ANSWER, REASONING, post, real_call, scripted_qwen4_state, sse_json,
     };
 
-    let call = r#"<tool_call>{"name":"echo","arguments":{"text":"<think>"}}</tool_call>"#;
+    let call = real_call(r#"{"name":"echo","arguments":{"text":"<think>"}}"#);
+    let call = call.as_str();
     let request = json!({
         "model": "route-test-model",
         "messages": [{"role": "user", "content": "hi"}],
