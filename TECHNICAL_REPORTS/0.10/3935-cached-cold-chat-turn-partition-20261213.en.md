@@ -63,7 +63,7 @@ The bf16 logit spacing at this magnitude is 0.125, so the flip at token 11 is a 
 ### 2.4 Code Quality
 
 - **Tests**: two new tests in `src/server/batch/scheduler_chained_turn_partition_tests.rs`. Implementer: the `scheduler_prompt_cache_plan_tests`, `scheduler_chained_turn_partition_tests` and `planned_prefill` filters under gpu-lock with `--test-threads=1`, 18 passed; clippy `-D warnings` (lib and tests, cuda), `cargo fmt --check` and the three `scripts/ci` checks.
-- **Orchestrator gate**: TBD (orchestrator gate)
+- **Orchestrator gate**: passed on 4add44c9f (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 ignored), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 passed, 0 failed; contract checks and `cargo fmt --check` green
 - **Structure**: the new test module reuses `plan_scheduler` and `run_turn` from `scheduler_prompt_cache_plan_tests` (made `pub(super)`) and `prompt` / `test_store` from `scheduler_model_owned_cache_tests` rather than copying a scheduler harness.
 - **Technical Debt**: unchanged. The accepted difference is documented rather than removed (section 3.1).
 
@@ -223,7 +223,7 @@ The first commit's subject still carries "(WIP)" and its body says it was not ye
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] TBD (orchestrator gate)
+- [ ] passed on 4add44c9f (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 ignored), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 passed, 0 failed; contract checks and `cargo fmt --check` green
 
 ### Monitoring Required
 - Further reports of cached versus cold chat divergence: compare the `prefill piece` lines of both runs before investigating restore.
@@ -240,7 +240,7 @@ The first commit's subject still carries "(WIP)" and its body says it was not ye
 
 ### A. Test Results
 - Implementer: `scheduler_prompt_cache_plan_tests`, `scheduler_chained_turn_partition_tests` and `planned_prefill` filters under gpu-lock, `--test-threads=1`: 18 passed. clippy `-D warnings` (lib and tests, cuda), `cargo fmt --check`, three `scripts/ci` checks.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on 4add44c9f (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 ignored), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 passed, 0 failed; contract checks and `cargo fmt --check` green
 
 ### B. Performance Benchmarks
 - None run; no compute path changed. Output comparison: see 2.2.

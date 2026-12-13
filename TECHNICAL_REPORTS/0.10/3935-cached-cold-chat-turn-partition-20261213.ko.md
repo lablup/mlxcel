@@ -63,7 +63,7 @@ decode 루프와 prefill 연산은 바뀌지 않았다. 추가된 `tracing::debu
 ### 2.4 코드 품질
 
 - **테스트**: `src/server/batch/scheduler_chained_turn_partition_tests.rs`에 새 테스트 두 개. 구현자: `scheduler_prompt_cache_plan_tests`, `scheduler_chained_turn_partition_tests`, `planned_prefill` 필터를 gpu-lock과 `--test-threads=1`로 실행해 18 통과, clippy `-D warnings`(lib과 tests, cuda), `cargo fmt --check`, `scripts/ci` 검사 세 개.
-- **오케스트레이터 gate**: TBD (orchestrator gate)
+- **오케스트레이터 gate**: 4add44c9f에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 무시), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 통과, 0 실패, contract 검사와 `cargo fmt --check` 통과
 - **구조**: 새 테스트 모듈은 scheduler harness를 복사하지 않고 `scheduler_prompt_cache_plan_tests`의 `plan_scheduler`, `run_turn`(`pub(super)`로 변경)과 `scheduler_model_owned_cache_tests`의 `prompt`, `test_store`를 재사용한다.
 - **기술 부채**: 변화 없음. 받아들인 차이는 없애지 않고 문서로 남겼다(3.1절).
 
@@ -223,7 +223,7 @@ tiny 테스트에서 연쇄 턴의 chunk piece는 재개한 지점부터 이어�
 ## 8. 후속 조치
 
 ### 필수
-- [ ] TBD (orchestrator gate)
+- [ ] 4add44c9f에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 무시), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 통과, 0 실패, contract 검사와 `cargo fmt --check` 통과
 
 ### 모니터링 필요
 - cache 대 cold chat 발산이 다시 보고되면 restore를 조사하기 전에 두 실행의 `prefill piece` 줄을 비교한다.
@@ -240,7 +240,7 @@ tiny 테스트에서 연쇄 턴의 chunk piece는 재개한 지점부터 이어�
 
 ### A. 테스트 결과
 - 구현자: `scheduler_prompt_cache_plan_tests`, `scheduler_chained_turn_partition_tests`, `planned_prefill` 필터, gpu-lock, `--test-threads=1`: 18 통과. clippy `-D warnings`(lib과 tests, cuda), `cargo fmt --check`, `scripts/ci` 검사 세 개.
-- 오케스트레이터 gate: TBD (orchestrator gate)
+- 오케스트레이터 gate: 4add44c9f에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 scheduler_chained_turn_partition_tests 2, scheduler_prompt_cache_plan_tests 15, planned_prefill 1, prompt_cache 433 (17 무시), scheduler_whole_prompt_hit_tests 5, scheduler_completion_snapshot_tests 9 통과, 0 실패, contract 검사와 `cargo fmt --check` 통과
 
 ### B. 성능 벤치마크
 - 실행하지 않음. 연산 경로 변경 없음. 출력 비교는 2.2절 참고.
