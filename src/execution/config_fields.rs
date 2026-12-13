@@ -320,4 +320,24 @@ mod tests {
         let text_only = json!({ "n_layer": 4 });
         assert_eq!(get_u64(text_config(&text_only), LAYER_COUNT_KEYS), Some(4));
     }
+
+    #[test]
+    fn read_config_accepts_python_non_finite_numbers_and_reports_the_rest_as_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(read_config(dir.path()).is_none(), "missing file");
+
+        let write =
+            |text: &str| std::fs::write(dir.path().join("config.json"), text).expect("write");
+        write(r#"{"n_layer": 4, "time_step_limit": [0.0, Infinity], "eps": NaN}"#);
+        let config = read_config(dir.path()).expect("sanitized parse");
+        assert_eq!(get_u64(&config, LAYER_COUNT_KEYS), Some(4));
+
+        write("{not json");
+        assert!(read_config(dir.path()).is_none(), "invalid JSON");
+        assert!(read_sizing_config(dir.path()).is_none());
+
+        write(r#"{"n_layer": 4}"#);
+        let sizing = read_sizing_config(dir.path()).expect("plain config passes through");
+        assert_eq!(sizing, json!({"n_layer": 4}));
+    }
 }
