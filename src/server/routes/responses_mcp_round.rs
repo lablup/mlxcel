@@ -232,13 +232,16 @@ pub(super) struct RoundOutput {
 }
 
 /// Generate one model turn on the calling (blocking) thread, streaming its
-/// reasoning and message items through `events`.
+/// reasoning and message items through `events`. `parse_tools` says whether
+/// the turn's tool calls are parsed, so a bare `<function=` block is
+/// suppressed from the streamed message as the parse drops it (#3959).
 pub(super) fn run_round(
     state: &AppState,
     live: &LiveSettings,
     generation: PreparedGeneration,
     cancelled: CancellationToken,
     events: &mut LoopEvents<'_>,
+    parse_tools: bool,
 ) -> anyhow::Result<RoundOutput> {
     let PreparedGeneration {
         prepared,
@@ -265,7 +268,8 @@ pub(super) fn run_round(
     } else {
         StreamFilter::new()
     }
-    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+    .with_bare_function_calls(parse_tools);
 
     let result = state
         .model_provider

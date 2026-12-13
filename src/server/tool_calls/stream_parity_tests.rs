@@ -80,7 +80,10 @@ fn streamed_with(
     tools: Option<&[Tool]>,
     answer_wrapper: bool,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let mut filter = StreamFilter::new().with_answer_wrapper(answer_wrapper);
+    // The routes enable bare `<function=` calls when they parse tool calls.
+    let mut filter = StreamFilter::new()
+        .with_answer_wrapper(answer_wrapper)
+        .with_bare_function_calls(tools.is_some());
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut accumulated = String::new();
@@ -1221,12 +1224,8 @@ fn dsml_stray_block_close_is_dropped_streamed_and_non_streamed() {
 
 // -- #3951: prose around Qwen3-Coder XML calls --
 //
-// The wrapped shape (Qwen3.5/3.6/3.8, Qwen4 and Qwen3-Coder templates) only:
-// the stream filter has no `<function=` delimiter, so a bare
-// `<function=...</function>` block without the `<tool_call>` wrapper streams
-// as content while the non-streamed parse drops it. That gap predates #3951
-// and is left to the stream side; `qwen3_coder_content_tests` pins the
-// non-streamed content of the bare shape.
+// The wrapped shape (Qwen3.5/3.6/3.8, Qwen4 and Qwen3-Coder templates). The
+// bare shape without the `<tool_call>` wrapper is pinned under #3959 below.
 
 const QWEN_F: &str =
     "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>";
@@ -1343,5 +1342,249 @@ fn qwen3_coder_stray_wrapper_tags_agree_streamed_and_non_streamed() {
         let (content, _, calls) = assert_parity(&raw, Some(&tools));
         assert_eq!(content, want, "{raw:?}");
         assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
+
+// -- #3959: bare Qwen3-Coder `<function=` blocks --
+//
+// A request that parses tool calls turns a `<function=NAME>...</function>`
+// block without the `<tool_call>` wrapper into a call; the stream suppresses
+// exactly the bytes the final parse drops, and keeps the same prose.
+
+const BARE_F: &str = "<function=f>\n<parameter=x>\n1\n</parameter>\n</function>";
+const BARE_G: &str = "<function=g>\n</function>";
+
+#[test]
+fn bare_qwen3_coder_blocks_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        // A single block, and several.
+        (BARE_F.to_string(), "", 1),
+        (format!("{BARE_F}\n{BARE_G}"), "", 2),
+        // Prose before, between and after.
+        (
+            format!("Checking.\n{BARE_F}\nThen g.\n{BARE_G}\nDone, see above."),
+            "Checking.\n\nThen g.\n\nDone, see above.",
+            2,
+        ),
+        // Truncated: a block that never closes runs to the end, and so does
+        // a name cut off mid-generation.
+        (
+            "Before.\n<function=f>\n<parameter=x>\n1".to_string(),
+            "Before.",
+            1,
+        ),
+        ("Before. <function=read_fi".to_string(), "Before.", 0),
+        // Whitespace and a `</tool_call>` right after `</function>` belong
+        // to the block; a stray one elsewhere is dropped on both paths.
+        (format!("A\n{BARE_G}\n</tool_call>\nB"), "A\n\nB", 1),
+        (format!("A\n{BARE_G}\nB </tool_call> C"), "A\n\nB  C", 1),
+        // Wrapped and bare blocks in one reply.
+        (format!("A\n{QWEN_F}\nB\n{BARE_G}\nC"), "A\n\nB\n\nC", 2),
+        // Two functions in one wrapper stay one block.
+        (
+            "A\n<tool_call>\n<function=f>\n</function>\n<function=g>\n</function>\n</tool_call>\nB"
+                .to_string(),
+            "A\n\nB",
+            2,
+        ),
+        // A name that ends at `<` instead of `>` after a Qwen block, and as
+        // the first block, where Functionary v3.1 claims the reply.
+        (format!("{BARE_G}\n<function=f\n</function>\nok"), "ok", 2),
+        ("<function=g\n</function>\nok".to_string(), "ok", 0),
+        // Functionary v3.1 bodies: blocks through `</function>`, prose kept.
+        (
+            "A <function=f>{\"x\": 1}</function> B <function=g>{}</function> C".to_string(),
+            "A  B  C",
+            2,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
+
+/// Text that only mentions `<function=` streams as the final parse keeps it:
+/// a partial opener that turns out to be other text is released, a mention
+/// Functionary v3.1 claims runs to its `</function>` or the end, and after a
+/// Qwen3-Coder block a nameless opener is dropped with the prose around it
+/// kept.
+#[test]
+fn bare_function_mentions_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        (
+            "Use a <func tion here.".to_string(),
+            "Use a <func tion here.",
+            0,
+        ),
+        (
+            "Write <function> tags.".to_string(),
+            "Write <function> tags.",
+            0,
+        ),
+        ("Ends with <functio".to_string(), "Ends with <functio", 0),
+        ("Use <function=NAME> tags.".to_string(), "Use", 0),
+        ("A <function=> B".to_string(), "A", 0),
+        ("A <function=x> B </function> C".to_string(), "A  C", 0),
+        (format!("A\n{BARE_G}\nB <function=> C"), "A\n\nB  C", 1),
+        (
+            format!("A\n{BARE_G}\nB <function= > C <function=<x> D"),
+            "A\n\nB  C <x> D",
+            1,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
+
+/// A bare block after a closed reasoning block: the reasoning stays
+/// reasoning and the block is a call, as in the final parse.
+#[test]
+fn bare_block_after_a_reasoning_block_agrees_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let raw = format!("<think>Need f.</think>\n\nChecking.\n{BARE_F}\nDone.");
+    let (content, reasoning, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "Checking.\n\nDone.");
+    assert_eq!(reasoning, "Need f.");
+    assert_eq!(calls.map(|c| c.len()), Some(1));
+    let raw = format!("<think>Need g.</think>{BARE_G}");
+    let (content, reasoning, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "");
+    assert_eq!(reasoning, "Need g.");
+    assert_eq!(calls.map(|c| c.len()), Some(1));
+}
+
+/// Without tools nothing is parsed, so a bare block is text on both paths.
+#[test]
+fn bare_block_on_a_no_tools_request_stays_text() {
+    let raw = format!("Checking.\n{BARE_F}\nDone.");
+    let (content, _, _) = assert_parity(&raw, None);
+    assert_eq!(content, raw);
+}
+
+/// Past the call cap the stream stops where the final parse does. Fed whole
+/// and per character only: every two-piece split of a reply this long would
+/// be quadratic.
+#[test]
+fn bare_blocks_past_the_call_cap_agree_streamed_and_non_streamed() {
+    use crate::server::tool_calls::formats::QWEN3_CODER_MAX_CALLS;
+    let tools = [tool("g")];
+    let raw = format!(
+        "Intro.\n{}\nmiddle\n{BARE_G}\ntail",
+        format!("{BARE_G} x ").repeat(QWEN3_CODER_MAX_CALLS)
+    );
+    let expected = non_streamed(&raw, Some(&tools));
+    let chars: Vec<String> = raw.chars().map(String::from).collect();
+    let per_char: Vec<&str> = chars.iter().map(String::as_str).collect();
+    for pieces in [vec![raw.as_str()], per_char] {
+        let got = streamed(&pieces, Some(&tools));
+        assert_eq!(
+            got.0,
+            expected.0,
+            "content differs ({} pieces)",
+            pieces.len()
+        );
+        assert_eq!(got.2, expected.2);
+    }
+    assert!(
+        expected.0.ends_with("middle"),
+        "{:?}",
+        &expected.0[expected.0.len() - 20..]
+    );
+    assert_eq!(expected.2.map(|c| c.len()), Some(QWEN3_CODER_MAX_CALLS));
+}
+
+/// Openers that never decide are scanned within the hold bound, so a reply
+/// full of them stays linear however it is chunked.
+#[test]
+fn undecided_bare_openers_scan_in_linear_time() {
+    let tools = [tool("f")];
+    let raw = "<function=".repeat(100_000);
+    let started = std::time::Instant::now();
+    for pieces in [
+        vec![raw.as_str()],
+        vec![&raw[..raw.len() / 2], &raw[raw.len() / 2..]],
+    ] {
+        streamed(&pieces, Some(&tools));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A tool-call block of a family the dispatcher tries ahead of Functionary
+/// v3.1 claims the reply when it comes first, so a later bare block is text
+/// that parser keeps; a first `<tool_call>` that wraps a Functionary body
+/// hands later bare blocks to Functionary's extents.
+#[test]
+fn bare_blocks_after_a_claiming_call_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        // Hermes JSON in the first wrapper: the bare block stays text.
+        (
+            format!(
+                "<tool_call>\n{{\"name\": \"f\", \"arguments\": {{}}}}\n</tool_call>\nSee {BARE_G} done."
+            ),
+            format!("See {BARE_G} done."),
+            1,
+        ),
+        // Gemma 4 call first: the same.
+        (
+            format!("<|tool_call>call:f{{}}<tool_call|>\nSee {BARE_G} done."),
+            format!("See {BARE_G} done."),
+            1,
+        ),
+        // A wrapped Functionary body: a later nameless opener runs to the
+        // end, as Functionary drops an unterminated block.
+        (
+            "<tool_call>\n<function=f>{\"x\": 1}</function>\n</tool_call>\nA <function=> B"
+                .to_string(),
+            "A".to_string(),
+            1,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
+
+/// A DSML block ahead of a bare block claims the reply like Hermes and
+/// Gemma 4 do, so the bare block stays text on both paths.
+#[test]
+fn bare_blocks_after_a_dsml_call_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g"), tool("get_weather")];
+    let dsml = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    for raw in [
+        format!("{dsml}\nSee {BARE_G} done."),
+        format!("Intro.\n{dsml}\nSee {BARE_G} done."),
+    ] {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert!(content.contains(BARE_G), "{content:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}
+
+/// The first wrapper body decides which parser owns the reply even when it
+/// opens after prose or whitespace, and however the pieces split the peek.
+#[test]
+fn first_wrapper_body_decides_later_bare_blocks_under_every_chunking() {
+    let tools = [tool("f"), tool("g")];
+    let hermes = r#"<tool_call>{"name": "f", "arguments": {}}</tool_call>"#;
+    let cases = [
+        format!("Intro.\n{hermes}\n{BARE_G}\nTail."),
+        format!(
+            "<tool_call>\n\n  {{\"name\": \"f\", \"arguments\": {{}}}}\n</tool_call>\n{BARE_G}"
+        ),
+        format!("{QWEN_F}\n{hermes}\n{BARE_G}\nTail."),
+        format!("<tool_call>   \n  <function=f>\n</function>\n</tool_call>\n{BARE_G}\nTail."),
+    ];
+    for raw in cases {
+        assert_parity(&raw, Some(&tools));
     }
 }

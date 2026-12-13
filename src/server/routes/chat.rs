@@ -1711,7 +1711,9 @@ async fn stream_chat_completion(
             } else {
                 StreamFilter::new()
             }
-            .with_answer_wrapper(answer_wrapper),
+            .with_answer_wrapper(answer_wrapper)
+            // #3959: a bare `<function=` block is a call when tools are parsed.
+            .with_bare_function_calls(parse_tools),
             lp_buffer: std::collections::VecDeque::new(),
             thinking_echo: ThinkingDelimiterEcho::new(primed_close_marker.as_deref()),
             saw_content: false,

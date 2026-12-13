@@ -182,3 +182,24 @@ fn the_call_cap_keeps_the_prefix_and_the_parsed_calls() {
     assert!(r.content.starts_with("Intro."), "{:?}", r.content);
     assert_no_markup(&r.content);
 }
+
+#[test]
+fn prose_between_blocks_before_the_cap_is_kept_and_the_rest_dropped() {
+    use super::formats::QWEN3_CODER_MAX_CALLS;
+    let text = format!(
+        "Intro.\n{}tail {BARE_G} dropped",
+        format!("{BARE_G} x ").repeat(QWEN3_CODER_MAX_CALLS)
+    );
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.tool_calls.len(), QWEN3_CODER_MAX_CALLS);
+    assert!(r.content.starts_with("Intro."), "{:?}", r.content);
+    // The prose before the opener past the cap stays; that opener and
+    // everything after it do not.
+    assert!(
+        r.content.ends_with("x tail"),
+        "{:?}",
+        &r.content[r.content.len() - 20..]
+    );
+    assert!(!r.content.contains("dropped"));
+    assert_no_markup(&r.content);
+}
