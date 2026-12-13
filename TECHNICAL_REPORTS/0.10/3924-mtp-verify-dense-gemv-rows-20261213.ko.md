@@ -317,7 +317,7 @@ decode step: matmul (unchanged)
 ### A. 테스트 결과
 - PR 본문 기준, GB10: `fp_qmv_multirow`와 `gemv_rows` 7개 통과; `nemotron_h`, `mellum`, `mtp_block_verify`, `speculative_exactness` 필터 181개 통과, 8개 ignored, `gpu-lock` 하에서; clippy `-D warnings`(cuda), `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, kernel dtype-key와 port-dispatch 검사 통과.
 - CLI 바이트 동일성은 2.4와 같다.
-- main을 병합한 head의 최종 게이트: TBD (orchestrator gate)
+- main을 병합한 head의 최종 게이트: 91cbcea53에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): 커널 dtype-key, port-dispatch, NVRTC 헤더 검사 통과, clippy `-D warnings` (mlxcel과 mlxcel-core, lib와 tests) 경고 없음, mlxcel-core `fp_qmv_multirow gemv_rows qmv_multirow row_invariant` 15 통과와 mlxcel 1 통과, mlxcel 필터 nemotron_h, mellum, mtp_block_verify, speculative_exactness, mtp_prefill_capture, scheduler_burst_snapshot_tests, speculative_burst 274 통과, 0 실패, 8 무시 (`mtp_verify_subop` 필터는 lib 테스트와 일치하지 않음), contract 검사와 `cargo fmt --check` 통과
 - 병합 시 CI: 브랜치 실행은 의도적으로 취소; 병합은 로컬 실행 결과를 근거로 한다.
 
 ### B. 성능 벤치마크

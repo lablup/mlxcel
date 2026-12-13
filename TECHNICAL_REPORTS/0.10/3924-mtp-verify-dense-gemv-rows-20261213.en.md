@@ -317,7 +317,7 @@ None.
 ### A. Test Results
 - From the PR body, on GB10: `fp_qmv_multirow` and `gemv_rows` 7 passed; `nemotron_h`, `mellum`, `mtp_block_verify`, `speculative_exactness` filters 181 passed, 8 ignored, under `gpu-lock`; clippy `-D warnings` (cuda), `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, kernel dtype-key and port-dispatch checks clean.
 - CLI byte identity as in 2.4.
-- Final gate on the head merged with main: TBD (orchestrator gate)
+- Final gate on the head merged with main: passed on 91cbcea53 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): kernel dtype-key, port-dispatch and NVRTC header checks green; clippy `-D warnings` (mlxcel and mlxcel-core, lib and tests) clean; mlxcel-core `fp_qmv_multirow gemv_rows qmv_multirow row_invariant` 15 passed plus 1 in mlxcel; mlxcel filters nemotron_h, mellum, mtp_block_verify, speculative_exactness, mtp_prefill_capture, scheduler_burst_snapshot_tests, speculative_burst 274 passed, 0 failed, 8 ignored (the `mtp_verify_subop` filter matched no lib test); contract checks and `cargo fmt --check` green
 - CI at merge: branch runs cancelled by design; the merge gates on the local run.
 
 ### B. Performance Benchmarks
