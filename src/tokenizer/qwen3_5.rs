@@ -47,3 +47,7 @@ pub(crate) fn load_qwen3_5_tokenizer(dir: &Path) -> Result<MlxcelTokenizer> {
     tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), bytes.into()])));
     Ok(MlxcelTokenizer::HuggingFace(tokenizer))
 }
+
+#[cfg(test)]
+#[path = "qwen3_5_tests.rs"]
+mod tests;

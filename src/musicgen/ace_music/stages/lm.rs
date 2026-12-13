@@ -192,3 +192,7 @@ impl StageModel for StageLm {
             .ok_or_else(|| format!("drew position {index} outside the stage's vocabulary"))
     }
 }
+
+#[cfg(test)]
+#[path = "lm_tests.rs"]
+mod tests;
