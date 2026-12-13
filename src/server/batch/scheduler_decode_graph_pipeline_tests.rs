@@ -778,3 +778,100 @@ fn four_concurrent_multibyte_requests_stream_the_same_on_the_output_thread() {
         assert_eq!(got, want, "row {row} differs on the output thread");
     }
 }
+
+/// Warm a real two-row graph first. A fresh capture does not replay, so
+/// injecting before warm-up would not identify which prime consumed it.
+#[cfg(feature = "test-utils")]
+fn check_prime_failure(steady: bool) {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut sched = scheduler(&path, &arm);
+    sched.engine.pool_mut().set_paged_block_budget(Some(4096));
+    // The pool is allocated lazily. Before admission the entire budget is free.
+    let free = sched.engine.pool().paged_block_budget().unwrap();
+    let prompts = prompts(&sched.tokenizer, 2, arm.filler_words);
+    let rxs: Vec<_> = prompts
+        .iter()
+        .map(|prompt| enqueue(&mut sched, prompt, options(64)))
+        .collect();
+    for tick in 0..64 {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.prepare_admission();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
+            other => panic!("unexpected action {other:?} at tick {tick}"),
+        }
+        sched.finalize_completed();
+        if sched.decode_lookahead.as_ref().is_some_and(|la| {
+            la.ids.len() == 2
+                && matches!(
+                    la.read,
+                    super::super::graph_pipeline::LookaheadRead::Graph(
+                        mlxcel_core::engine::StepTokens::Pending(_)
+                    )
+                )
+        }) && sched
+            .decode_graph_stats()
+            .is_some_and(|s| s.pipelined_replays > 4)
+        {
+            break;
+        }
+    }
+    let ids = sched
+        .decode_lookahead
+        .as_ref()
+        .expect("pending prime")
+        .ids
+        .clone();
+    assert_eq!(ids.len(), 2);
+    assert!(sched.decode_graph_stats().unwrap().pipelined_replays > 4);
+    if !steady {
+        // Recreate the state at a post-prefill prime: committed KV only.
+        sched.discard_lookahead();
+    }
+    sched
+        .engine
+        .decode_graphs_mut()
+        .unwrap()
+        .fail_next_launch_for_test();
+    if steady {
+        sched.execute_decode_step(&ids);
+    } else {
+        sched.arm_decode_graphs(true);
+        sched.maybe_prime_lookahead(&ids);
+        sched.arm_decode_graphs(false);
+    }
+    assert!(!sched.engine.decode_graphs().unwrap().replaying());
+    assert!(sched.decode_lookahead.is_none());
+    for id in ids {
+        if let Some(seq) = sched.active_batch.get(id) {
+            let committed = seq.prompt_tokens.len() + seq.generated_tokens.len() - 1;
+            assert_eq!(kv_len(&mut sched, id), Some(committed as i32));
+        }
+    }
+    sched.finalize_completed();
+    assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+    for rx in rxs {
+        assert!(rx.try_iter().any(
+            |event| matches!(event, GenerateEvent::Error(msg) if msg.contains("inference backend"))
+        ));
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_graph_failure_in_the_steady_prime_fails_the_rows_and_unwinds() {
+    check_prime_failure(true);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_graph_failure_in_the_post_prefill_prime_fails_the_rows_and_unwinds() {
+    check_prime_failure(false);
+}
