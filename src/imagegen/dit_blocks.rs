@@ -115,15 +115,11 @@ pub enum BiasAdd {
     Fused,
 }
 
-/// `lin(x)` with its bias added as `mode` says. `Fused` reads the weight
-/// and bias directly, so runtime LoRA terms on `lin` (none of these image
-/// blocks carry any) would not apply on that path.
+/// `lin(x)` with its bias added as `mode` says.
 fn affine(lin: &Linear, x: &MlxArray, mode: BiasAdd) -> UniquePtr<MlxArray> {
-    match (&lin.bias, mode) {
-        (Some(bias), BiasAdd::Fused) => {
-            mlxcel_core::addmm(bias, x, &mlxcel_core::transpose(&lin.weight), 1.0, 1.0)
-        }
-        _ => lin.forward(x),
+    match mode {
+        BiasAdd::Fused => lin.forward_fused_bias(x),
+        BiasAdd::Separate => lin.forward(x),
     }
 }
 

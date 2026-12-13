@@ -29,6 +29,16 @@ pub const FLOAT64: i32 = 11;
 pub const BFLOAT16: i32 = 12;
 pub const COMPLEX64: i32 = 13;
 
+/// Whether `dtype` is a real floating point type MLX can compute with on the
+/// GPU. Float64 and complex are not.
+///
+/// Used by: `weights::quantize_matrices_in_place`, `Qwen35SequenceTower` and
+/// the ACE-Music DiT (checkpoint tensors and latents given by a caller)
+#[must_use]
+pub const fn is_float(dtype: i32) -> bool {
+    matches!(dtype, FLOAT16 | BFLOAT16 | FLOAT32)
+}
+
 /// Bytes per element for an MLX dtype code, or `None` for unknown codes.
 pub fn size_bytes(dtype: i32) -> Option<usize> {
     match dtype {

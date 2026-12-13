@@ -1049,6 +1049,12 @@ mod ffi {
         /// Used by: Gemma3 residual connections
         fn compiled_clip_residual(x: &MlxArray, y: &MlxArray) -> UniquePtr<MlxArray>;
 
+        /// Compiled Snake activation `x + gain * sin(alpha * x)^2`, computed in
+        /// f32 and returned in the dtype of `x`. `alpha` and `gain` broadcast
+        /// against `x` and must not enlarge it.
+        /// Used by: ACE-Music decoder (src/audio/snake.rs)
+        fn compiled_snake(x: &MlxArray, alpha: &MlxArray, gain: &MlxArray) -> UniquePtr<MlxArray>;
+
         /// Compiled softcap SDPA: Q@K^T * scale -> softcap -> mask -> softmax -> @V
         /// Used by: Gemma2 attention with logit softcapping
         unsafe fn compiled_softcap_sdpa(
@@ -5442,6 +5448,12 @@ mod cuda_oxide_fused_norm_exec_tests;
 #[cfg(all(test, mlxcel_cuda_oxide_fused_norm))]
 #[path = "cuda_oxide_fused_norm_fallback_tests.rs"]
 mod cuda_oxide_fused_norm_fallback_tests;
+
+// `RMSNorm::from_offset` (one f32 add, one final rounding) and
+// `Linear::forward_fused_bias` against the separate bias add.
+#[cfg(test)]
+#[path = "layers_offset_norm_tests.rs"]
+mod layers_offset_norm_tests;
 
 #[cfg(test)]
 #[path = "mamba1_scan_parity_tests.rs"]

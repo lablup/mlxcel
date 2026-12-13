@@ -696,6 +696,21 @@ pub fn array_to_vec_f32(arr: &MlxArray) -> Vec<f32> {
         .collect()
 }
 
+/// [`array_to_vec_f32`] that returns an MLX exception raised by the evaluation
+/// or the copy as an error instead of aborting the process.
+///
+/// Used by: Kokoro (`src/models/kokoro/ops.rs`), Qwen3-Omni code2wav
+/// (`src/audio/qwen3_omni_moe/code2wav_blocks.rs`), ACE-Music decoder
+/// (`src/musicgen/ace_music/decoder/mod.rs`).
+pub fn try_array_to_vec_f32(arr: &MlxArray) -> Result<Vec<f32>, String> {
+    let bytes = ffi::try_array_to_raw_bytes(&ffi::astype(arr, dtype::FLOAT32))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
 /// Create a causal attention mask with per-sequence left-padding support.
 ///
 /// Mirrors the Python `mlx_lm.models.base.create_causal_mask` with the
@@ -2104,6 +2119,16 @@ mod prefill_sliding_mask_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_array_to_vec_f32_casts_and_reads_row_major() {
+        let x = ffi::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.5], &[2, 3]);
+        // A transposed, half-precision view: not contiguous, not f32.
+        let view = ffi::transpose(&ffi::astype(&x, dtype::FLOAT16));
+        let want = [1.0, 4.0, 2.0, 5.0, 3.0, 6.5];
+        assert_eq!(try_array_to_vec_f32(&view).unwrap(), want);
+        assert_eq!(array_to_vec_f32(&ffi::contiguous(&view, false)), want);
+    }
 
     #[test]
     fn test_slice_axis_basic() {

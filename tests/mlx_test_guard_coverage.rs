@@ -416,6 +416,7 @@ const CPU_ONLY_AUDIO: &[&str] = &[
     "audio/lfm3_audio/config_tests.rs",
     "audio/lfm3_audio/features_tests.rs",
     "audio/nemotron_h_nano_omni/feature_extractor.rs",
+    "audio/overlap_chunks_tests.rs",
     "audio/phi4mm/config.rs",
     "audio/preprocessing_container.rs",
     "audio/preprocessing_resample.rs",

@@ -49,6 +49,12 @@ pub(crate) fn try_load_nonstandard_model_from_dir(
             super::load_pair_from_dir(path_str, models::Qwen35Model::load)
                 .map(LoadedModel::Qwen35Moe)?,
         ),
+        ModelType::AceMusicLM => Some(
+            super::load_pair_from_dir(path_str, |dir| {
+                models::ace_music_loop::load(Path::new(&dir), None)
+            })
+            .map(LoadedModel::AceMusicLM)?,
+        ),
         ModelType::Gemma3n => {
             Some(load_from_dir(path_str, models::Gemma3nModel::load).map(LoadedModel::Gemma3n)?)
         }

@@ -60,6 +60,14 @@ Stream-K is also what keeps a one-row decode fast: with a single query row, the 
 
 Barring stream-K costs more than leaving cuDNN for decode, so mlxcel's switch routes the one-row decode to `sdpa_vector` (its KV split reduces in a fixed order) and, as a precaution, bars stream-K engines on the remaining forward cuDNN graphs, where prefill throughput measured within noise; their reproducibility was not separately measured, and a graph with no buildable stream-K-off plan keeps the default selection with a one-time warning. The default stays fast and nondeterministic.
 
+### Re-measured 2026-12-13 (lablup/mlxcel#3928)
+
+The table above predates MLX pin `5a48f9cc` and times the whole generation. Re-measured on the decode loop alone, with a null arm, the vector route was 3 to 9 percent behind the stream-K engine at 7K to 16K keys on the two models with four query heads per KV head (Qwen3-4B, Llama-3.2-1B), 2 percent behind on Qwen3-4B at 3K keys, and inside the null arm's range elsewhere. mlxcel then gave `sdpa_vector`'s two-pass kernel a first pass that reads each key and value row once per KV head instead of once per query head and keeps four reads in flight per warp; it gives the same bits as the upstream pass. The measurements, the cuDNN candidates per shape and the recommendation on the default are in `docs/benchmark_results/cuda-sdpa-deterministic-decode-gb10-2026-12-13.md`. Three points from it belong in this report:
+
+- The head_dim 64 decode graph (32 query heads over 8 KV heads) also gets a stream-K engine first, `eng8_k40=0_k41=2_k24=2_k38=1_k27=0`, the same tag as the head_dim 128 graph, and its output is not repeatable either: 2 distinct outputs over 300 repeats of one call at 2826 keys in both processes that measured it. That is a candidate cause for the Llama-3.2-1B fixture above, whose cause was not established; on cuDNN 9.27 that fixture gave 3 distinct outputs over 5 fresh processes on the default path, with graphs on and with graphs off, and one output in both with the switch.
+- The head_dim 128 decode graph has exactly one stream-K-off candidate (`eng8_k40=2_k41=1_k24=1_k38=0_k27=0`); the head_dim 64 graph has three (`k40=3_k41=1`, `k40=3_k41=0`, `k40=2_k41=1`, all `k24=1_k38=0`). Each was repeatable over 300 calls at 2826 and 15653 keys, and none was faster than `sdpa_vector` at 15653 keys.
+- `sdpa_vector`'s first pass launches one block set per query head and reads the keys and values of `head_idx / gqa_factor`, so with grouped-query attention it reads every KV row `gqa_factor` times. A pass that serves a KV head's query heads from one read, in the same per-head order, is a drop-in with identical output.
+
 ## Suggested fix
 
 - MLX: offer a determinism option that keeps one-row decode off cuDNN (or off stream-K engines), for users who need reproducible greedy output, and document that the default cuDNN decode is not bitwise reproducible.

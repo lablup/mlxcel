@@ -476,7 +476,7 @@ impl BatchScheduler {
     /// Publish this scheduler's prompt admission capability before serving.
     pub(crate) fn publish_prompt_admission(&self) {
         self.batch_metrics
-            .publish_prompt_admission_bound(self.max_kv_size);
+            .publish_prompt_admission_bound(self.context_bound().max_kv_size);
     }
 
     /// Returns the configured maximum KV cache size (for tests).
@@ -817,6 +817,10 @@ impl BatchScheduler {
         // `profiling` forever, since the burst the policy waits to sample
         // never dispatches past `mtp_capable_target`.
         let mut exactness_veto: Option<MtpPolicySnapshot> = None;
+        // Whether the served block plan batches the verify's weight reads
+        // (issue #3929); read after the exactness gate has run at the served
+        // width, and fed to both the adaptive and the static B = 1 default.
+        let mut mtp_verify_batches_weight_reads = false;
         let mtp_dispatch = if let crate::server::SpeculativeDispatch::Mtp {
             draft_model_path,
             block_size,
@@ -844,12 +848,18 @@ impl BatchScheduler {
                     crate::models::speculative_exactness::decline_reason(*block_size),
                 ));
             }
+            mtp_verify_batches_weight_reads =
+                crate::server::batch::speculative_burst::mtp_verify_batches_weight_reads(
+                    self.engine.model(),
+                    block,
+                );
             self.mtp_policy = crate::server::batch::mtp_policy::MtpPolicy::initialize(
                 target_id,
                 drafter_id,
                 *block_size,
                 self.engine.model().supports_batching(),
-            );
+            )
+            .map(|policy| policy.with_verify_batches_weight_reads(mtp_verify_batches_weight_reads));
             true
         } else {
             false
@@ -908,6 +918,7 @@ impl BatchScheduler {
                     Some(
                         crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
                             self.engine.model().supports_batching(),
+                            mtp_verify_batches_weight_reads,
                         ),
                     ),
                 ),

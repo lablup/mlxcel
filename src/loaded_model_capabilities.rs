@@ -209,7 +209,40 @@ impl LoadedModel {
                 model.context_limit()
             );
         }
+        // The budget is not checked: generation stops at the limit, so only a
+        // prompt that leaves no room for a token is refused.
+        if let Some(limit) = self.position_limit() {
+            anyhow::ensure!(
+                prompt < limit,
+                "the prompt has {prompt} tokens, but this model runs at most {limit} tokens of \
+                 prompt and output together"
+            );
+        }
         Ok(())
+    }
+
+    /// The token positions a model with a fixed position table covers, prompt
+    /// and output together. Configured context sizes cannot raise it.
+    ///
+    /// Used by: [`Self::validate_generation_length`], [`Self::bounded_context`]
+    /// and the CLI's token budget.
+    #[must_use]
+    pub fn position_limit(&self) -> Option<usize> {
+        match self {
+            Self::AceMusicLM(model) => model.position_limit(),
+            _ => None,
+        }
+    }
+
+    /// The configured KV bound tightened to [`Self::position_limit`].
+    ///
+    /// Used by: the server worker and the batch scheduler.
+    #[must_use]
+    pub(crate) fn bounded_context(&self, configured: Option<usize>) -> Option<usize> {
+        match (configured, self.position_limit()) {
+            (Some(configured), Some(limit)) => Some(configured.min(limit)),
+            (configured, limit) => configured.or(limit),
+        }
     }
 
     /// Check if this model is a vision-language model.

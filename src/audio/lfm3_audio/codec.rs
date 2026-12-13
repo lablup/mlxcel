@@ -21,6 +21,7 @@
 //! window. The codec is loaded lazily on the first speech request.
 
 use super::config::CODEC_SAMPLE_RATE;
+use crate::audio::istft::{IstftConfig, istft};
 use crate::models::lfm3::{Lfm3Args, Lfm3Model};
 use mlxcel_core::layers::Linear;
 use mlxcel_core::weights::WeightMap;
@@ -209,15 +210,18 @@ impl LiquidCodec {
         let mag = mlxcel_core::exp(&log_mag);
         let real = mlxcel_core::multiply(&mag, &mlxcel_core::cos(&angle));
         let imag = mlxcel_core::multiply(&mag, &mlxcel_core::sin(&angle));
+        // The codec ships its own synthesis window and trims the frame overlap
+        // symmetrically ("same" padding).
+        let synthesis = IstftConfig {
+            n_fft: self.config.stft_n_fft,
+            hop: self.config.stft_hop_length,
+            window: &self.window,
+            clamp_to_window: false,
+        };
         let trim = (self.config.stft_n_fft - self.config.stft_hop_length) / 2;
-        let audio = crate::audio::nemotron_codec::stft::istft_windowed(
-            &real,
-            &imag,
-            self.config.stft_n_fft,
-            self.config.stft_hop_length,
-            &self.window,
-            trim,
-        )?;
+        let spectrum_frames = mlxcel_core::array_shape(&real)[1] as usize;
+        let full = synthesis.overlap_add_len(spectrum_frames)?;
+        let audio = istft(&real, &imag, &synthesis, trim..full - trim)?;
         let _ = batch;
         Ok(read_f32(&audio))
     }

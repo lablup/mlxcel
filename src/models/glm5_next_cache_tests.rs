@@ -14,13 +14,17 @@
 
 //! Step-grown sparse-layer buffers (issue #3880): the latent and pooled keys
 //! grow `LATENT_STEP` rows at a time instead of being copied every token, and
-//! decoding across a growth boundary still matches a one-shot prefill.
+//! decoding across a growth boundary still matches a one-shot prefill. The
+//! pooled keys are stored in the float32 the scoring reads them in (#3895).
 
+use mlxcel_core::dtype;
 use mlxcel_core::generate::LanguageModel;
 
 use super::attention::{LATENT_STEP, SparseCache, pool_step};
-use super::tests::{load_model, max_abs_diff, prompt_tokens, text_config, to_f32};
-use super::{LayerCache, SPARSE_FULL_SLOTS};
+use super::tests::{
+    load_model, max_abs_diff, prompt_tokens, sanitized_fixture_weights, text_config, to_f32,
+};
+use super::{Glm5NextModel, LayerCache, SPARSE_FULL_SLOTS};
 
 const TOLERANCE: f32 = 2e-3;
 /// Fixture vocabulary size (logit row width).
@@ -181,4 +185,64 @@ fn a_state_whose_offset_outruns_its_buffer_is_refused() {
     // The refused state keeps its tensors.
     let rec = state[1].as_recurrent().expect("recurrent");
     assert!(rec.get(SPARSE_FULL_SLOTS[0]).is_some(), "latent kept");
+}
+
+/// The fixture model with every weight cast to bf16, so its activations (and
+/// the keys the indexer pools) are bf16 like a released checkpoint's weights.
+fn load_bf16_model() -> Glm5NextModel {
+    let weights = sanitized_fixture_weights()
+        .into_iter()
+        .map(|(name, w)| (name, mlxcel_core::astype(&w, dtype::BFLOAT16)))
+        .collect();
+    Glm5NextModel::from_weights(&weights, &text_config()).expect("load bf16 model")
+}
+
+/// Issue #3895: scoring reads the pools in float32, so a bf16 buffer was cast
+/// whole on every decode token. Only the new pools are cast now.
+#[test]
+fn pooled_keys_are_stored_in_float32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
+    let model = load_bf16_model();
+    let kpool = text_config().index_kpool as i32;
+    // One pool short of the first buffer step, so the decode below crosses a
+    // growth of the pooled buffer as well as in-place appends.
+    let prompt = LATENT_STEP - 2 * kpool;
+    let tokens = long_tokens((prompt + 4 * kpool) as usize);
+    let mut state = model.make_layer_state().expect("layer state");
+    let mut consumed = 0;
+    let mut steps = vec![prompt];
+    steps.extend(std::iter::repeat_n(1, 4 * kpool as usize));
+    for step in steps {
+        let next = &tokens[consumed as usize..(consumed + step) as usize];
+        let ids = mlxcel_core::from_slice_i32(next, &[1, step]);
+        let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+        mlxcel_core::eval(
+            &model
+                .forward_layer_state(&request, &mut [&mut state])
+                .expect("forward"),
+        );
+        consumed += step;
+        let rec = state[1].as_recurrent().expect("recurrent");
+        let dtype_of = |slot: usize| {
+            rec.get(SPARSE_FULL_SLOTS[slot])
+                .map(mlxcel_core::array_dtype)
+        };
+        assert_eq!(dtype_of(0), Some(dtype::BFLOAT16), "latent at {consumed}");
+        assert_eq!(dtype_of(3), Some(dtype::FLOAT32), "pooled at {consumed}");
+        // The pending rows stay in the activation dtype.
+        if consumed % kpool != 0 {
+            assert_eq!(dtype_of(1), Some(dtype::BFLOAT16), "keys at {consumed}");
+            assert_eq!(dtype_of(2), Some(dtype::BFLOAT16), "gates at {consumed}");
+        }
+    }
+    let rec = state[1].as_recurrent().expect("recurrent");
+    let pooled = rec.get(SPARSE_FULL_SLOTS[3]).expect("pooled");
+    let capacity = mlxcel_core::array_shape(pooled)[1];
+    assert!(capacity > pool_step(kpool), "the buffer grew: {capacity}");
+    // Widened after the bf16 reduction, so scoring sees the values it did
+    // when the buffer itself was bf16.
+    let rounded = to_f32(&mlxcel_core::astype(pooled, dtype::BFLOAT16));
+    assert_eq!(to_f32(pooled), rounded, "pools keep their bf16 values");
+    assert!(rounded.iter().any(|v| *v != 0.0), "pools were written");
 }

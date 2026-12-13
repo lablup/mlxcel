@@ -74,8 +74,13 @@ fn istft_of_one_speech_frame_is_1920_samples() {
     let real = mlxcel_core::zeros(&[1, frames, bins], mlxcel_core::dtype::FLOAT32);
     let imag = mlxcel_core::zeros(&[1, frames, bins], mlxcel_core::dtype::FLOAT32);
     let window = vec![1.0f32; 1280];
-    let audio =
-        crate::audio::nemotron_codec::stft::istft_windowed(&real, &imag, 1280, 320, &window, 480)
-            .expect("istft");
+    let synthesis = IstftConfig {
+        n_fft: 1280,
+        hop: 320,
+        window: &window,
+        clamp_to_window: false,
+    };
+    let full = synthesis.overlap_add_len(6).expect("length");
+    let audio = istft(&real, &imag, &synthesis, 480..full - 480).expect("istft");
     assert_eq!(mlxcel_core::array_shape(&audio), vec![1, 1920]);
 }

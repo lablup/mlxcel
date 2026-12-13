@@ -145,6 +145,14 @@ impl BlockVerifyPlan {
             head: self.head && other.head,
         }
     }
+
+    /// Whether the plan reads each dense projection and the LM head once per
+    /// block rather than once per row: the half of the batching that lowers a
+    /// verify forward's cost below the decode chain's on a bandwidth-bound
+    /// backend (issue #3912). The B = 1 MTP default keys on it (issue #3929).
+    pub(crate) fn batches_weight_reads(self) -> bool {
+        self.projections && self.head
+    }
 }
 
 /// How one verify forward runs.
@@ -361,6 +369,16 @@ impl BlockVerifyWidths {
 
     /// The plan proven widths run under, once any width is proven.
     pub(crate) fn plan(&self) -> Option<BlockVerifyPlan> {
+        self.plan.get()
+    }
+
+    /// The plan a verify block of `width` rows runs under, or `None` when that
+    /// width runs the decode-step chain (not proven, or the block verify is
+    /// off through `MLXCEL_MTP_VERIFY_BLOCK=0`).
+    pub(crate) fn proven_plan(&self, width: usize) -> Option<BlockVerifyPlan> {
+        if !block_verify_enabled() || self.verdict(width) != BlockWidthVerdict::Proven {
+            return None;
+        }
         self.plan.get()
     }
 

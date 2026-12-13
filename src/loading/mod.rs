@@ -749,7 +749,13 @@ pub fn read_model_context_window(model_dir: &Path) -> Option<usize> {
     let config_path = resolve_model_dir(model_dir).join("config.json");
     let content = std::fs::read_to_string(&config_path).ok()?;
     let config: serde_json::Value = parse_model_config(&content).ok()?;
-    context_window_from_config(&config)
+    let declared = context_window_from_config(&config);
+    if models::ace_music_loop::is_ace_music_lm(&resolve_model_dir(model_dir), &config) {
+        // The loop's position table ends long before `max_position_embeddings`.
+        let limit = models::ace_music_loop::CONTEXT_POSITIONS;
+        return Some(declared.map_or(limit, |window| window.min(limit)));
+    }
+    declared
 }
 
 /// Pure extraction of the context window from a parsed `config.json` value.

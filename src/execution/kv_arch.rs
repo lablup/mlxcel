@@ -1039,7 +1039,8 @@ fn detail_line(groups: &[KvGroup], kind: KvArchKind) -> String {
 /// context / KV cache mode / batch. Returns `None` only when `config.json` is missing
 /// the basic architecture fields (the caller then reports KV as unavailable).
 ///
-/// Pure: reads `model_dir/config.json` only; no MLX state is touched.
+/// Pure: reads `model_dir/config.json`, plus one safetensors header when
+/// [`fill_dtype_from_weights`] needs it; no MLX state is touched.
 #[must_use]
 pub fn estimate_kv_arch(
     model_dir: &Path,
@@ -1047,15 +1048,19 @@ pub fn estimate_kv_arch(
     kv_mode: impl Into<KvSizing>,
     batch: u64,
 ) -> Option<KvArchEstimate> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    // Python's `json` writes `Infinity` / `NaN`, which serde rejects.
-    // Nemotron-H configs carry `time_step_limit: [0.0, Infinity]`
-    // (nvidia-nemotron-3-nano-30b-a3b-4bit among them), so without this the
-    // estimate is unavailable for them; the model loader sanitizes the same
-    // way (#2445).
-    let config_str = crate::models::sanitize_config_json(&config_str);
-    let config: Value = serde_json::from_str(&config_str).ok()?;
+    let config = crate::execution::config_fields::read_sizing_config(model_dir)?;
     estimate_kv_arch_from_config(&config, ctx_len, kv_mode.into(), batch)
+}
+
+/// Resolve a dtype the sizing needs but `config` does not declare from the
+/// weights in `model_dir` (issue #3895).
+///
+/// Only GLM-5 Next sizes its state by the checkpoint's dtype, so every other
+/// family returns without touching a weight file. A missing or unreadable
+/// header leaves `config` unchanged. Call this before handing a parsed
+/// config to the `*_from_config` estimators when the directory is known.
+pub(crate) fn fill_dtype_from_weights(config: &mut Value, model_dir: &Path) {
+    glm5_next_arch::fill_dtype_from_weights(config, model_dir);
 }
 
 /// [`estimate_kv_arch`] against an already-parsed config value. Split out for
@@ -1139,9 +1144,7 @@ pub fn estimate_sliding_kv_from_model_dir(
     kv_mode: impl Into<KvSizing>,
     batch: u64,
 ) -> Option<SlidingKvEstimate> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    let config_str = crate::models::sanitize_config_json(&config_str);
-    let config: Value = serde_json::from_str(&config_str).ok()?;
+    let config = crate::execution::config_fields::read_sizing_config(model_dir)?;
     estimate_sliding_kv_from_config(&config, ctx_len, kv_mode, batch)
 }
 

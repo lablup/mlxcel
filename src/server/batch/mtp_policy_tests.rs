@@ -382,6 +382,46 @@ fn ambiguous_profile_follows_static_default() {
     );
 }
 
+/// Issue #3929: on a compute-bound host a batch-capable target whose verify
+/// block batches its weight reads (Nemotron-H after #3912) resolves an
+/// ambiguous profile to ENABLE; the same profile without that plan still
+/// declines.
+#[test]
+fn ambiguous_profile_enables_with_batched_verify_off_apple() {
+    // A measured (probe-backed) ambiguous profile, the estimator CUDA
+    // settles through: 1.3 accepted drafts per round, a 36 ms round against
+    // a 20 ms classic step → 2.3 * 20 / 36 ≈ 1.28.
+    let measured_ambiguous = || {
+        let mut s = sample(10, 3, 0, 0.0, 36.0);
+        s.accepted_draft_tokens = 13;
+        s.probe_rounds = 2;
+        s.probe_ms = 40.0;
+        s
+    };
+    let batched = adaptive_policy_hw(true, false, true).with_verify_batches_weight_reads(true);
+    assert!(
+        batched.static_default(),
+        "batched verify enables statically"
+    );
+    let batched = drive(batched, measured_ambiguous(), PROFILE_SAMPLE_TARGET);
+    assert!(batched.is_settled());
+    assert!(
+        batched.should_attempt_b1(),
+        "ambiguous + batched verify → enable"
+    );
+
+    let rows = drive(
+        adaptive_policy_hw(true, false, true).with_verify_batches_weight_reads(false),
+        measured_ambiguous(),
+        PROFILE_SAMPLE_TARGET,
+    );
+    assert!(rows.is_settled());
+    assert!(
+        !rows.should_attempt_b1(),
+        "ambiguous + per-row verify → decline"
+    );
+}
+
 #[test]
 fn settles_only_after_enough_samples() {
     let mut policy = adaptive_policy(true, false);

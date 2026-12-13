@@ -177,6 +177,8 @@ impl TimestepGuidanceEmbeddings {
 
 /// `_timestep_embedding(t.astype(f32), dim)` with `flip_sin_to_cos=True`:
 /// `[cos(t * f), sin(t * f)]` for `f = exp(-ln(10000) * i / half)`.
+///
+/// Used by: FLUX.2 and the ACE-Music DiT.
 pub fn timestep_embedding(timesteps: &MlxArray, dim: i32) -> UniquePtr<MlxArray> {
     let half = dim / 2;
     let t = mlxcel_core::astype(timesteps, dtype::FLOAT32);
