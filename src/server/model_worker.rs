@@ -812,7 +812,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 }
 
                 // A fixed position table caps the slots the KV pool is sized for.
-                let effective_max_kv_size =
+                // `effective_max_kv_size` keeps the configured value: under
+                // --kv-unified it is the budget every slot shares, and one
+                // sequence's limit must not shrink that.
+                let slot_max_kv_size =
                     effective_max_kv_size.and_then(|max| model.bounded_context(Some(max)));
 
                 // The dispatch thread refuses an over-long text prompt before
@@ -981,7 +984,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             paged_geometry.as_deref(),
                             &sched_config,
                             effective_max_batch_size,
-                            effective_max_kv_size,
+                            slot_max_kv_size,
                             retained_rows,
                             pool_one_byte,
                         ) {
@@ -1022,7 +1025,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     model.num_layers(),
                     paged_block_size,
                     effective_max_batch_size.max(1) as u64,
-                    effective_max_kv_size.unwrap_or(0) as u64,
+                    slot_max_kv_size.unwrap_or(0) as u64,
                     pool_one_byte,
                     paged_block_budget,
                     paged_geometry.as_deref(),
@@ -1044,7 +1047,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             blocks,
                             paged_block_size,
                             effective_max_batch_size.max(1),
-                            effective_max_kv_size.unwrap_or(0),
+                            slot_max_kv_size.unwrap_or(0),
                             retained_rows,
                             pool_one_byte,
                         );
