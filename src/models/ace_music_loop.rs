@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use mlxcel_core::weights::{WeightMap, load_safetensors};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::models::layer_visits::LayerVisitPlan;
 use crate::models::loop_boundary::{LoopBoundary, LoopBoundaryParams};
@@ -60,13 +61,31 @@ const INITIAL_STATE_SEED: u64 = 42;
 /// The width the pinned rows below belong to.
 const PINNED_WIDTH: usize = 2048;
 
-/// The first bf16 bit patterns of four rows of the table Python mlx generates
-/// for [`PINNED_WIDTH`]. A generated table must reproduce them.
-const PINNED_ROWS: [(i32, [u16; 6]); 4] = [
-    (0, [48214, 48309, 48120, 15384, 47487, 15482]),
-    (1, [48275, 47766, 15508, 15426, 48095, 15411]),
-    (12_345, [15652, 48008, 48049, 48327, 48205, 15559]),
-    (24_575, [15336, 48388, 48088, 48054, 15458, 48259]),
+/// Position and SHA-256 of the little-endian bf16 bytes of four whole rows of
+/// the table Python mlx generates for [`PINNED_WIDTH`]. A generated table must
+/// reproduce them.
+///
+/// The whole table is not pinned: MLX's CPU and Metal backends round 43 of its
+/// 50,331,648 values differently (by at most two steps), so one digest over it
+/// would refuse a correct table on another backend. These rows are equal on
+/// both.
+const PINNED_ROWS: [(i32, &str); 4] = [
+    (
+        0,
+        "4dc6a64a19afe757211461a85f936fc34a34e2608396e9c81deafa0be7697c6a",
+    ),
+    (
+        1,
+        "a223765484f77fb1ddcc1e52f176ff3ac657e3159c5eb97a76fd447bf694c513",
+    ),
+    (
+        12_345,
+        "63000b4a1ae1fa8f89baed905b15ba2114c5440239805178e2bc0936e24471f3",
+    ),
+    (
+        24_575,
+        "9f96ea3dca795741d4cd12ea6055a6e050f2f50fb59e99be2efa7d74cc1e6e5b",
+    ),
 ];
 
 const LOOP_DIR: &str = "loop";
@@ -400,14 +419,10 @@ fn generated_initial_state(width: i32) -> UniquePtr<MlxArray> {
 /// `Err` when a generated table differs from [`PINNED_ROWS`], which means this
 /// build's random generator is not the one the checkpoint was trained with.
 fn check_pinned_rows(table: &MlxArray) -> Result<(), String> {
-    for (row, expected) in &PINNED_ROWS {
-        let columns = expected.len() as i32;
-        let start = mlxcel_core::slice(table, &[*row, 0], &[*row + 1, columns]);
-        let found: Vec<u16> =
-            mlxcel_core::array_to_raw_bytes(&mlxcel_core::view(&start, dtype::UINT16))
-                .chunks_exact(2)
-                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-                .collect();
+    for (row, expected) in PINNED_ROWS {
+        let values = mlxcel_core::slice(table, &[row, 0], &[row + 1, i32::MAX]);
+        let digest = Sha256::digest(mlxcel_core::array_to_raw_bytes(&values));
+        let found: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         if found != expected {
             return Err(err(format!(
                 "the generated initial state differs from the reference at position {row}; \

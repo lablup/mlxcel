@@ -19,7 +19,6 @@ use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::test_support::{Checkpoint, HIDDEN};
 use super::*;
@@ -171,23 +170,30 @@ fn missing_and_misshapen_loop_tensors_are_load_errors() {
 }
 
 /// The whole table against Python mlx 0.32.5: the SHA-256 of its little-endian
-/// bf16 bytes, then a changed row.
+/// bf16 bytes, then one changed value in each pinned row.
 #[test]
 fn the_generated_initial_state_matches_the_reference_bit_for_bit() {
     let _guard = mlx_test_guard();
     let table = generated_initial_state(PINNED_WIDTH as i32);
-    let digest = Sha256::digest(mlxcel_core::array_to_raw_bytes(&table));
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(
-        hex,
-        "fb1206de1b000a20659ecacfc5b4292b7cfb27107796d793a4f4e6fe817410f7"
-    );
+    // The reference ran on Metal; other backends round a few values apart.
+    if mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Metal {
+        let digest = Sha256::digest(mlxcel_core::array_to_raw_bytes(&table));
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "fb1206de1b000a20659ecacfc5b4292b7cfb27107796d793a4f4e6fe817410f7"
+        );
+    }
     check_pinned_rows(&table).expect("pinned rows");
 
-    let row = bf16(0.5, &[1, PINNED_WIDTH as i32]);
-    let changed = mlxcel_core::slice_update(&table, &row, &[1, 0], &[2, PINNED_WIDTH as i32]);
-    let error = check_pinned_rows(&changed).expect_err("a changed row");
-    assert!(error.contains("position 1;"), "{error}");
+    let width = PINNED_WIDTH as i32;
+    for ((row, _), column) in PINNED_ROWS.into_iter().zip([0, 6, 1000, width - 1]) {
+        let value = bf16(0.5, &[1, 1]);
+        let changed =
+            mlxcel_core::slice_update(&table, &value, &[row, column], &[row + 1, column + 1]);
+        let error = check_pinned_rows(&changed).expect_err("a changed row");
+        assert!(error.contains(&format!("position {row};")), "{error}");
+    }
 }
 
 #[test]
@@ -263,6 +269,31 @@ fn the_context_window_and_the_weight_estimate_include_the_loop() {
     assert!(bytes > table, "{bytes}");
     std::fs::remove_dir_all(dir.path().join("loop")).expect("remove loop");
     assert_eq!(resident_bytes(dir.path()), 0);
+}
+
+/// The prompt check and the generation bound every CLI and server run goes
+/// through, at the last position that fits and the first that does not.
+#[test]
+fn a_run_past_the_last_position_is_refused_or_bounded() {
+    let _guard = mlx_test_guard();
+    let dir = Checkpoint::new().write();
+    let model = crate::LoadedModel::AceMusicLM(load(dir.path(), None).expect("load").0);
+    let limit = CONTEXT_POSITIONS;
+    model
+        .validate_generation_length(limit - 1, 1_000)
+        .expect("room for one token");
+    let error = model
+        .validate_generation_length(limit, 1)
+        .expect_err("no room")
+        .to_string();
+    assert!(error.contains("at most 24576 tokens"), "{error}");
+    for (configured, bound) in [
+        (None, limit),
+        (Some(4_096), 4_096),
+        (Some(limit * 2), limit),
+    ] {
+        assert_eq!(model.bounded_context(configured), Some(bound));
+    }
 }
 
 #[test]

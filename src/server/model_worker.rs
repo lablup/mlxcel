@@ -811,6 +811,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     );
                 }
 
+                // A fixed position table caps the slots the KV pool is sized for.
+                let effective_max_kv_size =
+                    effective_max_kv_size.and_then(|max| model.bounded_context(Some(max)));
+
                 // The dispatch thread refuses an over-long text prompt before
                 // SSE headers against the bound this scheduler enforces (#2877).
                 batch_metrics
@@ -1331,6 +1335,10 @@ fn run_startup_memory_plan(
     let profile_tokens = sched_config
         .max_batch_prefill_tokens
         .map_or(chunk, |cap| cap.clamp(1, chunk));
+    // A chunk override can exceed the positions a model has.
+    let profile_tokens = model
+        .position_limit()
+        .map_or(profile_tokens, |limit| profile_tokens.min(limit));
     let plan = memory_plan::plan_worker_memory(
         model,
         memory_plan::WorkerPlanRequest {
