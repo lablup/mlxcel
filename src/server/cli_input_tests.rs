@@ -3041,6 +3041,30 @@ fn a_model_source_keeps_the_two_model_shape() {
 }
 
 #[test]
+fn music_model_without_a_model_source_selects_music_only_serving() {
+    let mut input = image_only_input();
+    input.image_model_path = None;
+    input.music_model_path = Some(PathBuf::from("models/a-song-model"));
+    input.music_request_timeout_secs = 7;
+    let startup = input.into_startup_config().expect("resolves");
+    assert_eq!(
+        startup.embedding_serving_mode,
+        crate::server::config::EmbeddingServingMode::MusicOnly
+    );
+    assert_eq!(startup.music_request_timeout_secs, 7);
+    assert!(startup.music_model_path.is_some());
+
+    let mut input = image_only_input();
+    input.music_model_path = Some(PathBuf::from("models/a-song-model"));
+    let Err(error) = input.into_startup_config() else {
+        panic!("two side models need a chat model");
+    };
+    let message = error.to_string();
+    assert!(message.contains("--image-model"), "{message}");
+    assert!(message.contains("--music-model"), "{message}");
+}
+
+#[test]
 fn image_only_names_each_conflicting_flag() {
     type Mutator = fn(&mut ServerStartupInput);
     let cases: [(&str, Mutator); 7] = [

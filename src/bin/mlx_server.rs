@@ -5016,6 +5016,32 @@ mod tests {
     }
 
     #[test]
+    fn music_flags_reach_the_startup_input() {
+        let _lock = cli_env_lock();
+        let music_model = std::env::temp_dir().to_string_lossy().into_owned();
+        let args = parse_server_args(&[
+            "mlxcel-server",
+            "--music-model",
+            music_model.as_str(),
+            "--music-lm-variant",
+            "small",
+            "--music-loop-depth",
+            "1",
+            "--music-request-timeout-secs",
+            "7",
+        ]);
+        let input = build_startup_input(args).expect("music-only input resolves");
+        assert!(input.model_path.as_os_str().is_empty());
+        assert!(input.music_model_path.is_some());
+        assert_eq!(
+            input.music_load_options.lm_variant.as_deref(),
+            Some("small")
+        );
+        assert_eq!(input.music_load_options.loop_depth, Some(1));
+        assert_eq!(input.music_request_timeout_secs, 7);
+    }
+
+    #[test]
     fn neither_model_nor_image_model_names_both_ways_to_start() {
         let _lock = cli_env_lock();
         let args = parse_server_args(&["mlxcel-server"]);

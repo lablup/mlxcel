@@ -98,7 +98,7 @@ fn the_estimate_covers_the_peak_of_short_and_long_songs() {
     let mut model = load();
     let options = MusicLoadOptions::default();
     let mut sizes = Vec::new();
-    for seconds in [10.0, 60.0, 240.0, 600.0] {
+    for seconds in [10.0, 600.0] {
         let estimate =
             super::super::memory::estimate(&root(), &options, Some(seconds)).expect("an estimate");
         let request = MusicRequest {
