@@ -181,6 +181,7 @@ fn spawn_server(binary: &Path, model: &Path, port: u16) -> Server {
     if std::env::var_os("MLXCEL_SDPA_DETERMINISTIC").is_none() {
         command.env("MLXCEL_SDPA_DETERMINISTIC", "1");
     }
+    kill_with_parent(&mut command);
     let child = command.spawn().expect("spawn mlxcel-server");
     Server {
         child,
@@ -188,6 +189,37 @@ fn spawn_server(binary: &Path, model: &Path, port: u16) -> Server {
         _dir: dir,
     }
 }
+
+/// `Drop` does not run when the test process is SIGKILLed (a CI timeout, a
+/// killed `gpu-lock run`), which would leave a server holding the checkpoint's
+/// GPU memory on a shared box. On Linux the kernel sends the server SIGKILL
+/// when the thread that spawned it exits; libtest runs each test on its own
+/// thread, which lives as long as the test does.
+#[cfg(target_os = "linux")]
+fn kill_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: the closure runs in the forked child before exec and calls only
+    // async-signal-safe functions (`prctl`, `getppid`, `_exit`); it allocates
+    // nothing and touches no locks.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died between fork and prctl, in which case
+            // no signal will come.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_with_parent(_command: &mut Command) {}
 
 fn server_log(server: &Server) -> String {
     std::fs::read_to_string(&server.log).unwrap_or_default()
