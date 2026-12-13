@@ -285,8 +285,8 @@ verify:
 - GB10에서 `gpu-lock` 아래 `--test-threads=1`로 실행한 lib 테스트: `nemotron_h` 114, `mellum` 29, `mtp_block_verify` 7, `speculative_exactness` 28 통과.
 - 두 family 모두 실체크포인트 probe가 블록 경로에서 통과 (plan: norm과 routed expert).
 - CLI와 서버 바이트 동일성은 2.4와 같음.
-- 병합 head의 최종 clippy와 테스트 게이트: TBD (orchestrator gate)
-- 병합 시점의 CI 상태: TBD (orchestrator gate)
+- main을 병합한 head의 최종 게이트: clippy `-D warnings`(lib, tests), `cargo fmt --check`, `scripts/ci` 검사 네 개 통과; 테스트 모두 통과: `mellum` 33 (3 ignored), `nemotron_h` 117 (4 ignored), `mtp_block_verify` 7, `speculative_exactness` 28 (1 ignored), `drafter_loader` 5, `speculative_burst` 75, `speculative_args` 24, `mlxcel-core drafter::` 360 (2 ignored).
+- 병합 시점 CI: 브랜치 실행은 의도적으로 취소했고, 병합은 위 로컬 게이트를 기준으로 한다.
 
 ### B. 성능 벤치마크
 2.2와 `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md` 참고. 단일 호스트이며 빌드 작업 3개와 공유했으므로 방향만 나타낸다.

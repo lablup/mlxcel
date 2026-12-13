@@ -285,8 +285,8 @@ None.
 - Lib tests on GB10 under `gpu-lock`, `--test-threads=1`: `nemotron_h` 114, `mellum` 29, `mtp_block_verify` 7, `speculative_exactness` 28 passed.
 - Real-checkpoint probes pass on the block path for both families (plan: norms and routed experts).
 - CLI and server byte identity as in 2.4.
-- Final clippy and test gate on the merged head: TBD (orchestrator gate)
-- CI status at merge: TBD (orchestrator gate)
+- Final gate on the head merged with main: clippy `-D warnings` (lib and tests), `cargo fmt --check` and the four `scripts/ci` checks clean; tests all pass: `mellum` 33 (3 ignored), `nemotron_h` 117 (4 ignored), `mtp_block_verify` 7, `speculative_exactness` 28 (1 ignored), `drafter_loader` 5, `speculative_burst` 75, `speculative_args` 24, `mlxcel-core drafter::` 360 (2 ignored).
+- CI at merge: branch runs cancelled by design; the merge gates on the local run above.
 
 ### B. Performance Benchmarks
 See 2.2 and `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`. Single host, shared with three build jobs; direction only.
