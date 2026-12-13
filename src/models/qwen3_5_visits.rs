@@ -29,7 +29,7 @@
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{Qwen35DecoderLayer, Qwen35Model};
+use super::{Qwen35AttentionVariant, Qwen35DecoderLayer, Qwen35Model};
 use crate::models::layer_visits::LayerVisitPlan;
 use crate::models::loop_boundary::LoopBoundary;
 
@@ -45,6 +45,10 @@ pub(crate) struct LoopInstall<'a> {
     pub boundary: Option<LoopBoundary>,
     /// Why the speculative paths do not run on this model.
     pub speculative_refusal: &'static str,
+    /// Run the GatedDeltaNet decay gate and recurrent state in float32 on
+    /// every backend. Off, Metal rounds both to the activation dtype at every
+    /// call, which is what plain Qwen 3.5 does.
+    pub preserve_delta_precision: bool,
 }
 
 impl Qwen35Model {
@@ -191,6 +195,11 @@ impl Qwen35Model {
         self.execution_plan = install.visits.plan.clone();
         self.boundary = install.boundary;
         self.speculative_refusal = install.speculative_refusal;
+        for layer in &mut self.layers {
+            if let Qwen35AttentionVariant::Linear(delta) = &mut layer.attention {
+                delta.preserve_precision = install.preserve_delta_precision;
+            }
+        }
         self.looped = self.compute_looped();
         let fa_visit = self.visit_layers().position(|layer| !layer.is_linear);
         self.fa_visit = fa_visit;

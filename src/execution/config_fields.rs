@@ -106,6 +106,13 @@ pub(crate) fn read_config(model_dir: &Path) -> Option<Value> {
     serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 
+/// Text-config key a [`read_sizing_config`] view sets to `"float32"` when the
+/// family stores its GatedDeltaNet state in float32. Published configs do not
+/// have it.
+///
+/// Used by: `models::ace_music_loop`, `server::prompt_cache::snapshot_sizing`.
+pub(crate) const LINEAR_STATE_DTYPE_KEY: &str = "linear_state_dtype";
+
 /// [`read_config`] for code that sizes per-layer state. A checkpoint whose
 /// loop is declared outside `config.json` comes back with one decoder layer
 /// per visit (#3938).

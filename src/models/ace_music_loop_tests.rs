@@ -19,7 +19,9 @@ use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use super::initial_state::{PINNED_ROWS, check_pinned_rows, generated_initial_state};
 use super::test_support::{Checkpoint, HIDDEN};
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;

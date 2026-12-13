@@ -338,7 +338,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_BONSAI_STEP0",
     )),
     ("test-only: checkpoint directory and flash_loop.py reference logits of "
-     "the ignored real-checkpoint test in ace_music_loop_parity_tests.rs", (
+     "the ignored real-checkpoint tests in ace_music_loop_real_tests.rs", (
         "MLXCEL_ACE_MUSIC_LM_DIR",
         "MLXCEL_ACE_MUSIC_LM_REFERENCE",
     )),

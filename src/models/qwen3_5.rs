@@ -29,9 +29,9 @@ use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
 use crate::models::gated_delta::{
-    GATED_DELTA_SLOTS, GatedDeltaCache, HybridLayerCache, QK_L2NORM_EPS, RMSNormGated,
-    fresh_gated_delta_layer_state, gated_delta_into_layer_state, gated_delta_update,
-    gated_delta_update_chain_parity, normalize_qk,
+    GATED_DELTA_SLOTS, GatedDeltaCache, GatedDeltaOptions, HybridLayerCache, QK_L2NORM_EPS,
+    RMSNormGated, fresh_gated_delta_layer_state, gated_delta_into_layer_state,
+    gated_delta_update_chain_parity, gated_delta_update_with_options, normalize_qk,
 };
 use crate::models::loop_boundary::LoopBoundary;
 use crate::models::model_owned::KvCacheLayerModes;
@@ -881,6 +881,10 @@ pub(crate) struct Qwen35GatedDeltaNet {
     a_log: UniquePtr<MlxArray>,
     norm: RMSNormGated,
     out_proj: UnifiedLinear,
+    /// [`GatedDeltaOptions::preserve_precision`] of [`Self::forward`]. Off
+    /// unless an installed loop asks for it
+    /// ([`LoopInstall::preserve_delta_precision`]).
+    preserve_precision: bool,
 }
 
 #[cfg(test)]
@@ -1068,7 +1072,7 @@ impl Qwen35GatedDeltaNet {
         let (q, k) = normalize_qk(&q, &k, inv_scale, QK_L2NORM_EPS);
 
         // Run gated delta update (use guarded_mask which is None if batch dims mismatch)
-        let (out, new_state) = gated_delta_update(
+        let (out, new_state) = gated_delta_update_with_options(
             &q,
             &k,
             &v,
@@ -1078,6 +1082,10 @@ impl Qwen35GatedDeltaNet {
             &self.dt_bias,
             state.as_deref(),
             guarded_mask,
+            GatedDeltaOptions {
+                preserve_precision: self.preserve_precision,
+                ..GatedDeltaOptions::default()
+            },
         );
 
         // Update cache state
@@ -1477,6 +1485,7 @@ impl Qwen35GatedDeltaNet {
             a_log,
             norm: RMSNormGated::new(norm_weight, config.rms_norm_eps),
             out_proj,
+            preserve_precision: false,
         })
     }
 }

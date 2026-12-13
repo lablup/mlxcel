@@ -15,7 +15,7 @@
 //! Outputs of the ACE-Music language model against ACE-Music's own
 //! `flash_loop.py`, and of its forward paths against each other.
 
-use mlxcel_core::cache::{LayerState, LayerStateForward, SequenceId};
+use mlxcel_core::cache::{KVCacheMode, LayerState, LayerStateForward, SequenceId};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::weights::{WeightMap, load_safetensors};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
@@ -23,34 +23,39 @@ use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use super::test_support::{Checkpoint, VOCAB, fixture, max_error, values};
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
+use crate::server::prompt_cache::recommend_model_snapshot_capacity;
+use crate::server::prompt_cache::state_snapshot::StatePolicy;
 
-/// How the fixture's decoder weights are held, and the largest errors allowed.
+/// How the fixture's decoder weights are held, and the largest error allowed
+/// against the reference and between two ways of running the same tokens.
 ///
-/// float32 shows structural differences. bf16 is what the release uses; there
-/// the Qwen 3.5 layers round differently in the two runtimes, already before
-/// the loop, by steps of 1/16 at this fixture's logit range.
+/// float32 shows structural differences. bf16 is what the release uses, and
+/// there the Metal runs reproduce the reference exactly (0 on an M3 Ultra).
+/// One bf16 step at this fixture's logit range is allowed, because another GPU
+/// generation may pick other matmul kernels. It still catches a decay gate or
+/// recurrent state rounded to bf16, which moves the logits by 3 to 7 steps.
 struct Precision {
     kind: i32,
     /// Prefix of this precision's tensors in `expected.safetensors`.
     prefix: &'static str,
-    /// Against the reference.
-    reference: f32,
-    /// Between two ways of running the same tokens.
-    paths: f32,
+    limit: f32,
+    /// [`Self::limit`] without the Metal gated-delta kernel: the ops fallback
+    /// orders the same arithmetic differently.
+    fallback_limit: f32,
 }
 
 const PRECISIONS: [Precision; 2] = [
     Precision {
         kind: dtype::FLOAT32,
         prefix: "f32_",
-        reference: 2e-5,
-        paths: 2e-5,
+        limit: 2e-5,
+        fallback_limit: 2e-5,
     },
     Precision {
         kind: dtype::BFLOAT16,
         prefix: "",
-        reference: 0.75,
-        paths: 0.75,
+        limit: 0.0625,
+        fallback_limit: 0.75,
     },
 ];
 
@@ -63,8 +68,13 @@ fn load_fixture(precision: &Precision, depth: usize) -> Qwen35Model {
     .0
 }
 
-/// Fail when `error` is above `limit`, printing it either way.
-fn check(what: &str, precision: &Precision, error: f32, limit: f32) {
+/// Fail when `error` is above the limit, printing it either way.
+fn check(what: &str, precision: &Precision, error: f32) {
+    let limit = if mlxcel_core::gated_delta_kernel_available() {
+        precision.limit
+    } else {
+        precision.fallback_limit
+    };
     println!("{}{what}: max error {error}", precision.prefix);
     assert!(
         error <= limit,
@@ -77,25 +87,42 @@ fn expected() -> WeightMap {
     load_safetensors(fixture("expected.safetensors")).expect("expected")
 }
 
-fn token_ids(expected: &WeightMap) -> Vec<i32> {
-    mlxcel_core::array_to_raw_bytes(&expected["tokens"])
+pub(super) fn int_values(tensor: &MlxArray) -> Vec<i32> {
+    mlxcel_core::array_to_raw_bytes(tensor)
         .chunks_exact(4)
         .map(|bytes| i32::from_le_bytes(bytes.try_into().expect("4 bytes")))
         .collect()
+}
+
+pub(super) fn token_ids(expected: &WeightMap) -> Vec<i32> {
+    int_values(&expected["tokens"])
 }
 
 fn input(tokens: &[i32], rows: usize) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_i32(tokens, &[rows as i32, (tokens.len() / rows) as i32])
 }
 
-/// One forward through the server's layer-state entry: every position's logits.
-fn step(model: &Qwen35Model, rows: &mut [&mut [LayerState]], tokens: &[i32]) -> Vec<f32> {
+/// One forward through the server's layer-state entry.
+pub(super) fn forward(
+    model: &Qwen35Model,
+    rows: &mut [&mut [LayerState]],
+    tokens: &[i32],
+) -> UniquePtr<MlxArray> {
     let ids: Vec<SequenceId> = (0..rows.len() as u64)
         .map(|row| SequenceId::from_raw(39_380 + row))
         .collect();
     let input = input(tokens, rows.len());
     let request = LayerStateForward::tokens(&input).with_seq_ids(Some(&ids));
-    values(&model.forward_layer_state(&request, rows).expect("forward"))
+    model.forward_layer_state(&request, rows).expect("forward")
+}
+
+/// [`forward`], read back: every position's logits.
+pub(super) fn step(
+    model: &Qwen35Model,
+    rows: &mut [&mut [LayerState]],
+    tokens: &[i32],
+) -> Vec<f32> {
+    values(&forward(model, rows, tokens))
 }
 
 #[test]
@@ -120,16 +147,11 @@ fn every_visit_and_the_logits_match_the_reference_at_each_depth() {
             println!("before the loop: {:?}", &errors[..8]);
             let worst = errors.iter().copied().fold(0.0, f32::max);
             let what = format!("depth {depth} hidden states");
-            check(&what, precision, worst, precision.reference);
+            check(&what, precision, worst);
             let mut state = model.make_layer_state().expect("state");
             let logits = step(&model, &mut [&mut state], &tokens);
             let error = max_error(&logits, &reference(format!("logits_{depth}")));
-            check(
-                &format!("depth {depth} logits"),
-                precision,
-                error,
-                precision.reference,
-            );
+            check(&format!("depth {depth} logits"), precision, error);
         }
     }
 }
@@ -147,7 +169,7 @@ fn additive_injection_does_not_match_the_orthogonal_reference() {
     let logits = step(&model, &mut [&mut state], &token_ids(&expected));
     let error = max_error(&logits, &values(&expected["f32_logits_2"]));
     println!("additive injection: max error {error}");
-    assert!(error > 100.0 * PRECISIONS[0].reference, "{error}");
+    assert!(error > 100.0 * PRECISIONS[0].limit, "{error}");
 }
 
 #[test]
@@ -190,16 +212,11 @@ fn single_token_decode_matches_the_reference_and_the_prefill() {
         let whole = run(&[12]);
         for pieces in [&[8][..], &[3, 5], &[1], &[7, 1, 4]] {
             let error = max_error(&run(pieces), &whole);
-            check(
-                &format!("pieces {pieces:?}"),
-                precision,
-                error,
-                precision.paths,
-            );
+            check(&format!("pieces {pieces:?}"), precision, error);
         }
         let reference = values(&expected[&format!("{}decode_logits_2", precision.prefix)]);
         let error = max_error(&run(&[8])[8 * VOCAB..], &reference);
-        check("decode", precision, error, precision.reference);
+        check("decode", precision, error);
     }
 }
 
@@ -224,12 +241,7 @@ fn rows_at_different_positions_decode_together_as_they_do_alone() {
             for (row, state) in alone.iter_mut().enumerate() {
                 let expected = step(&model, &mut [state], &[tokens[row]]);
                 let error = max_error(&together[row * VOCAB..(row + 1) * VOCAB], &expected);
-                check(
-                    &format!("batched row {row}"),
-                    precision,
-                    error,
-                    precision.paths,
-                );
+                check(&format!("batched row {row}"), precision, error);
             }
         }
     }
@@ -251,14 +263,89 @@ fn a_batched_prefill_matches_the_rows_run_alone() {
                 &together[row * alone.len()..(row + 1) * alone.len()],
                 &alone,
             );
-            check(
-                &format!("prefill row {row}"),
-                precision,
-                error,
-                precision.paths,
-            );
+            check(&format!("prefill row {row}"), precision, error);
         }
     }
+}
+
+/// The recurrent state of every linear visit stays float32 while activations
+/// are bf16, as in the reference, on every path that writes or moves it: a
+/// bf16 state loses a little per token and drifts over a song.
+#[test]
+fn the_recurrent_state_stays_float32_on_every_path() {
+    let _guard = mlx_test_guard();
+    let model = load_fixture(&PRECISIONS[1], 2);
+    let check_state = |path: &str, state: &[LayerState]| {
+        let kinds: Vec<i32> = state
+            .iter()
+            .filter_map(|layer| match layer {
+                LayerState::Recurrent(state) => state.get("state_cache"),
+                _ => None,
+            })
+            .map(mlxcel_core::array_dtype)
+            .collect();
+        assert_eq!(kinds, vec![dtype::FLOAT32; 24], "{path}");
+    };
+    let fresh = || model.make_layer_state().expect("state");
+    let prompt = [3, 7, 1, 12, 5];
+
+    let [mut first, mut second] = [fresh(), fresh()];
+    step(&model, &mut [&mut first], &prompt);
+    check_state("prefill", &first);
+    step(&model, &mut [&mut first], &[9, 2, 14]);
+    check_state("chunked prefill", &first);
+    step(&model, &mut [&mut first], &[6]);
+    check_state("decode", &first);
+    step(&model, &mut [&mut second], &prompt);
+    step(&model, &mut [&mut first, &mut second], &[8, 11]);
+    check_state("batched decode, row 0", &first);
+    check_state("batched decode, row 1", &second);
+    let [mut row_0, mut row_1] = [fresh(), fresh()];
+    step(
+        &model,
+        &mut [&mut row_0, &mut row_1],
+        &[prompt, prompt].concat(),
+    );
+    check_state("batched prefill, row 0", &row_0);
+    check_state("batched prefill, row 1", &row_1);
+
+    let policy = StatePolicy::new(
+        model.layer_state_snapshot_spec().expect("spec"),
+        model.layer_state_kinds().expect("kinds"),
+    );
+    let snapshot = policy
+        .snapshot(&second, prompt.len() + 1)
+        .expect("snapshot")
+        .expect("donated");
+    let mut restored = policy.restore(fresh(), &snapshot).expect("restore");
+    check_state("restored snapshot", &restored);
+    for token in [2, 15, 4] {
+        assert_eq!(
+            step(&model, &mut [&mut restored], &[token]),
+            step(&model, &mut [&mut second], &[token]),
+            "a restored sequence continues as the original"
+        );
+    }
+
+    // The snapshot sizing counts the bytes a sequence really holds.
+    let held: usize = second
+        .iter()
+        .filter_map(|layer| match layer {
+            LayerState::Recurrent(state) => Some(state),
+            _ => None,
+        })
+        .flat_map(|state| ["conv_state", "state_cache"].map(|slot| state.get(slot)))
+        .map(|tensor| mlxcel_core::array_nbytes(tensor.expect("a filled slot")))
+        .sum();
+    let sized = recommend_model_snapshot_capacity(
+        Checkpoint::new().write().path(),
+        1024,
+        1,
+        1,
+        KVCacheMode::Fp16,
+    )
+    .expect("estimate");
+    assert_eq!(sized.fixed_state_bytes, held);
 }
 
 /// The boundary reads the position before the first visit, so a forward whose
@@ -275,69 +362,4 @@ fn positions_past_the_table_are_an_error() {
         .err()
         .expect("refused");
     assert!(error.contains("24576 tokens"), "{error}");
-}
-
-/// Limits of the real-checkpoint comparison: the mean absolute logit error, the
-/// share of positions with the same best token, and how far apart the reference
-/// may score the two tokens where they differ (8 bf16 steps at |x| < 16).
-const REAL_MEAN_ERROR: f64 = 0.05;
-const REAL_ARGMAX_SHARE: f64 = 0.9;
-const REAL_ARGMAX_GAP: f32 = 0.5;
-
-/// The released 8-bit checkpoint, teacher-forced over a prompt, a plan and
-/// music tokens. Write the reference with
-/// `generate_ace_music_loop_fixture.py --checkpoint <dir> --output <file>`, then
-/// set `MLXCEL_ACE_MUSIC_LM_DIR` and `MLXCEL_ACE_MUSIC_LM_REFERENCE`.
-#[test]
-#[ignore = "needs the ACE-Music checkpoint and MLXCEL_ACE_MUSIC_LM_DIR / _REFERENCE"]
-fn real_checkpoint_logits_match_the_reference() {
-    let _guard = mlx_test_guard();
-    let path = |name: &str| std::path::PathBuf::from(std::env::var(name).expect(name));
-    let expected = load_safetensors(path("MLXCEL_ACE_MUSIC_LM_REFERENCE")).expect("reference");
-    let dir = path("MLXCEL_ACE_MUSIC_LM_DIR");
-    let tokens = token_ids(&expected);
-    for depth in [2, 1, 3] {
-        let (model, _) = load(&dir, Some(depth)).expect("load");
-        let reference = &expected[&format!("logits_{depth}")];
-        let shape = mlxcel_core::array_shape(reference);
-        let (positions, vocab) = (shape[0] as usize, shape[1] as usize);
-        let mut state = model.make_layer_state().expect("state");
-        let logits = step(&model, &mut [&mut state], &tokens);
-        let logits = &logits[(tokens.len() - positions) * vocab..];
-        let reference = values(reference);
-
-        // Where the two disagree, how far below its own best token the
-        // reference scores ours.
-        let argmax = |row: &[f32]| {
-            (0..vocab)
-                .max_by(|&a, &b| row[a].total_cmp(&row[b]))
-                .expect("a vocabulary")
-        };
-        let gaps: Vec<f32> = logits
-            .chunks_exact(vocab)
-            .zip(reference.chunks_exact(vocab))
-            .map(|(ours, theirs)| (argmax(ours), argmax(theirs), theirs))
-            .filter(|(ours, best, _)| ours != best)
-            .map(|(ours, best, row)| row[best] - row[ours])
-            .collect();
-        let agree = positions - gaps.len();
-        let gap = gaps.iter().copied().fold(0.0, f32::max);
-        let worst = max_error(logits, &reference);
-        let total: f64 = logits
-            .iter()
-            .zip(&reference)
-            .map(|(a, b)| f64::from((a - b).abs()))
-            .sum();
-        let mean = total / logits.len() as f64;
-        println!(
-            "depth {depth}: {positions} positions, max error {worst}, mean error {mean:.6}, \
-             argmax agreement {agree}/{positions}, largest gap at a disagreement {gap}"
-        );
-        assert!(gap <= REAL_ARGMAX_GAP, "depth {depth}: gap {gap}");
-        assert!(mean <= REAL_MEAN_ERROR, "depth {depth}: mean error {mean}");
-        assert!(
-            agree as f64 >= REAL_ARGMAX_SHARE * positions as f64,
-            "depth {depth}: argmax agreement {agree}/{positions}"
-        );
-    }
 }

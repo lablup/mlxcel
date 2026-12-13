@@ -38,8 +38,7 @@ on mlx-lm, with that checkout on `PYTHONPATH`:
 With `--checkpoint <ACE-Music-V1-Flash>/lm --output <file>` it instead writes the
 teacher-forced reference logits of a released checkpoint, which are too large to
 commit: a prompt in ACE-Music's format, a plan, and music tokens the model wrote
-itself. The ignored test `real_checkpoint_logits_match_the_reference` reads that
-file.
+itself. The ignored `real_checkpoint_*` tests read that file (about 700 MB).
 """
 
 from __future__ import annotations
@@ -196,10 +195,16 @@ language: en
 </think>"""
 LYRICS = "[Verse]\nMorning light on the harbour wall\nI hear the gulls before they call\n\n[Chorus]\nCarry me home"
 MUSIC_TOKENS, SHORT = 256, 64
+LONG_TOKENS, CHUNK = 6000, 512
 
 
 def write_real_reference(checkpoint, output):
-    """Logits of every position at depth 2, of the last `SHORT` at depths 1 and 3."""
+    """Logits of every position at depth 2, of the last `SHORT` at depths 1 and 3.
+
+    `long_tokens` continues the same song to `LONG_TOKENS` music tokens, and
+    `long_logits` holds its logits over the music ids at depth 2, from a prefill
+    in pieces of `CHUNK`. Errors in the recurrent state only show at that length.
+    """
     from acemusic.lm import contract
     from mlx_lm.utils import load_tokenizer
 
@@ -214,22 +219,29 @@ def write_real_reference(checkpoint, output):
     cache = model.make_cache()
     key = mx.random.key(3938)
     pending = mx.array([ids])
-    for _ in range(MUSIC_TOKENS):
+    for _ in range(LONG_TOKENS):
         logits = model(pending, cache=cache)[0, -1, first : last + 1].astype(mx.float32)
         key, step = mx.random.split(key)
         token = first + mx.random.categorical(logits, key=step).item()
         ids.append(token)
         pending = mx.array([[token]])
 
-    tokens = mx.array(ids, dtype=mx.int32)
-    expected = {"tokens": tokens}
+    tokens = mx.array(ids[: prompt + MUSIC_TOKENS], dtype=mx.int32)
+    expected = {"tokens": tokens, "long_tokens": mx.array(ids, dtype=mx.int32)}
+    cache = model.make_cache()
+    long_logits = []
+    for start in range(0, len(ids), CHUNK):
+        piece = model(mx.array([ids[start : start + CHUNK]]), cache=cache)
+        long_logits.append(piece[0, :, first : last + 1])
+        mx.eval(long_logits)
+    expected["long_logits"] = mx.concatenate(long_logits)
     for depth in (1, 2, 3):
         model = load(checkpoint, depth)
         logits = model(tokens[None], cache=model.make_cache())[0]
         expected[f"logits_{depth}"] = logits if depth == 2 else logits[-SHORT:]
         mx.eval(expected)
     mx.save_safetensors(str(output), expected)
-    print(f"mlx {mx.__version__}: {prompt} prompt and {MUSIC_TOKENS} music tokens ({first} to {last})")
+    print(f"mlx {mx.__version__}: {prompt} prompt and {LONG_TOKENS} music tokens ({first} to {last})")
 
 
 def main():

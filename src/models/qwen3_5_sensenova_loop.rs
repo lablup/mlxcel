@@ -55,6 +55,7 @@ impl Qwen35Model {
             visits: &plan.visits,
             boundary: None,
             speculative_refusal: SENSENOVA_SPECULATIVE_REFUSAL,
+            preserve_delta_precision: false,
         })
     }
 }

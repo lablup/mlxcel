@@ -33,15 +33,19 @@
 use std::path::{Path, PathBuf};
 
 use mlxcel_core::weights::{WeightMap, load_safetensors};
-use mlxcel_core::{MlxArray, UniquePtr, dtype};
+use mlxcel_core::{MlxArray, dtype};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
+use crate::execution::config_fields::LINEAR_STATE_DTYPE_KEY;
 use crate::models::layer_visits::LayerVisitPlan;
 use crate::models::loop_boundary::{LoopBoundary, LoopBoundaryParams};
 use crate::models::qwen3_5::{
     LoopInstall, MAX_ERROR_VALUE_CHARS, Qwen35Config, Qwen35Model, truncate_for_error,
 };
+
+#[path = "ace_music_loop_initial_state.rs"]
+mod initial_state;
+use initial_state::{PINNED_WIDTH, initial_state};
 
 /// Physical layers before, inside and after the looped core.
 const LAYOUT: [usize; 3] = [8, 8, 8];
@@ -54,39 +58,6 @@ const DEFAULT_DEPTH: usize = 2;
 
 /// Most core passes the checkpoint supports.
 const MAX_DEPTH: usize = 3;
-
-/// Seed of the generated initial-state table.
-const INITIAL_STATE_SEED: u64 = 42;
-
-/// The width the pinned rows below belong to.
-const PINNED_WIDTH: usize = 2048;
-
-/// Position and SHA-256 of the little-endian bf16 bytes of four whole rows of
-/// the table Python mlx generates for [`PINNED_WIDTH`]. A generated table must
-/// reproduce them.
-///
-/// The whole table is not pinned: MLX's CPU and Metal backends round 43 of its
-/// 50,331,648 values differently (by at most two steps), so one digest over it
-/// would refuse a correct table on another backend. These rows are equal on
-/// both.
-const PINNED_ROWS: [(i32, &str); 4] = [
-    (
-        0,
-        "4dc6a64a19afe757211461a85f936fc34a34e2608396e9c81deafa0be7697c6a",
-    ),
-    (
-        1,
-        "a223765484f77fb1ddcc1e52f176ff3ac657e3159c5eb97a76fd447bf694c513",
-    ),
-    (
-        12_345,
-        "63000b4a1ae1fa8f89baed905b15ba2114c5440239805178e2bc0936e24471f3",
-    ),
-    (
-        24_575,
-        "9f96ea3dca795741d4cd12ea6055a6e050f2f50fb59e99be2efa7d74cc1e6e5b",
-    ),
-];
 
 const LOOP_DIR: &str = "loop";
 const LOOP_CONFIG: &str = "config.json";
@@ -300,6 +271,9 @@ pub(crate) fn load(
         visits: &visits,
         boundary: Some(boundary),
         speculative_refusal: ACE_MUSIC_SPECULATIVE_REFUSAL,
+        // The reference keeps both in float32. Rounding them to bf16 drifts by
+        // an amount that grows over the thousands of tokens of a song.
+        preserve_delta_precision: true,
     })?;
     tracing::info!(
         "[ACE-Music] loop depth {depth}: {} visits over {} layers",
@@ -373,68 +347,9 @@ fn load_boundary(
     LoopBoundary::new(params, hidden).map_err(err)
 }
 
-/// The state the first core entry starts from, one row per token position:
-/// the checkpoint's own table when it ships one, else the generated one.
-fn initial_state(loop_dir: &Path, width: i32) -> Result<UniquePtr<MlxArray>, String> {
-    let path = loop_dir.join(LOOP_INITIAL_STATE);
-    if path.is_file() {
-        let mut weights = load_safetensors(&path).map_err(err)?;
-        let table = weights
-            .remove("initial_state")
-            .ok_or_else(|| err(format!("{} has no tensor initial_state", path.display())))?;
-        let shape = mlxcel_core::array_shape(&table);
-        let expected = [CONTEXT_POSITIONS as i32, width];
-        if shape != expected {
-            return Err(err(format!(
-                "initial_state has shape {shape:?}, expected {expected:?}"
-            )));
-        }
-        if mlxcel_core::array_dtype(&table) != dtype::BFLOAT16 {
-            return Err(err("initial_state must be bfloat16"));
-        }
-        return Ok(table);
-    }
-    if width != PINNED_WIDTH as i32 {
-        return Err(err(format!(
-            "{LOOP_DIR}/{LOOP_INITIAL_STATE} is missing, and a generated initial state can only \
-             be checked for hidden size {PINNED_WIDTH}, found {width}"
-        )));
-    }
-    let table = generated_initial_state(width);
-    check_pinned_rows(&table)?;
-    Ok(table)
-}
-
-/// `normal(key 42) / sqrt(width)` in bf16. The division is not replaced by a
-/// multiplication with the reciprocal, which rounds some entries differently.
-fn generated_initial_state(width: i32) -> UniquePtr<MlxArray> {
-    let key = mlxcel_core::random_key(INITIAL_STATE_SEED);
-    let shape = [CONTEXT_POSITIONS as i32, width];
-    // SAFETY: `key` is a live array for the whole call, which only reads it.
-    let normal = unsafe { mlxcel_core::random_normal(&shape, dtype::BFLOAT16, &*key) };
-    let root = mlxcel_core::full_f32(&[1], f64::from(width).sqrt() as f32, dtype::BFLOAT16);
-    mlxcel_core::divide(&normal, &root)
-}
-
-/// `Err` when a generated table differs from [`PINNED_ROWS`], which means this
-/// build's random generator is not the one the checkpoint was trained with.
-fn check_pinned_rows(table: &MlxArray) -> Result<(), String> {
-    for (row, expected) in PINNED_ROWS {
-        let values = mlxcel_core::slice(table, &[row, 0], &[row + 1, i32::MAX]);
-        let digest = Sha256::digest(mlxcel_core::array_to_raw_bytes(&values));
-        let found: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        if found != expected {
-            return Err(err(format!(
-                "the generated initial state differs from the reference at position {row}; \
-                 provide {LOOP_DIR}/{LOOP_INITIAL_STATE}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// `config` as code that sizes per-layer state should see it: one decoder
-/// layer per visit at the checkpoint's own depth. Any other model's config,
+/// layer per visit at the checkpoint's own depth, with float32 recurrent state.
+/// Any other model's config,
 /// and a loop the loader would refuse, comes back unchanged.
 ///
 /// Used by: `execution::config_fields::read_sizing_config`.
@@ -446,7 +361,11 @@ pub(crate) fn sizing_config(model_dir: &Path, mut config: Value) -> Value {
         .and_then(|loop_config| resolve_depth(None, &loop_config))
         .and_then(|depth| visit_plan(text_section(&config), depth))
         .ok()
-        .and_then(|visits| visits.kv_config_view(text_section(&config)));
+        .and_then(|visits| visits.kv_config_view(text_section(&config)))
+        .map(|mut view| {
+            view[LINEAR_STATE_DTYPE_KEY] = Value::from("float32");
+            view
+        });
     match (view, config.get_mut("text_config")) {
         (Some(view), Some(text)) => *text = view,
         (Some(view), None) => return view,
@@ -511,3 +430,7 @@ mod tests;
 #[cfg(test)]
 #[path = "ace_music_loop_parity_tests.rs"]
 mod parity_tests;
+
+#[cfg(test)]
+#[path = "ace_music_loop_real_tests.rs"]
+mod real_tests;
