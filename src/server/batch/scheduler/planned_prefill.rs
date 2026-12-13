@@ -255,6 +255,19 @@ impl BatchScheduler {
                 "KV cache budget exhausted: no free blocks in the {total}-block KV cache budget to continue the chunked prefill"
             )));
         }
+        // One line per forward, so two runs of the same prompt can be compared
+        // piece by piece: a cached and a cold run agree bit for bit only when
+        // they forward the same ranges (#3930).
+        tracing::debug!(
+            seq_id = %seq.seq_id,
+            start = piece.range.start,
+            end = piece.range.end,
+            padded_len = piece.padded_len,
+            prompt_len = seq.prompt_tokens.len(),
+            adopted = plan.adopted(),
+            boundary_split = plan.ends_at_boundary(piece),
+            "prefill piece"
+        );
         #[cfg(test)]
         self.prefill_forward_lengths.push(piece.len());
         // The engine runs the piece: forward, then (for a non-terminal piece)
