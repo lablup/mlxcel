@@ -26,10 +26,11 @@
 //! - the six route and stream variants of each condition are identical;
 //! - quoted `<think>` / `</think>` text the model writes stays literal (in the
 //!   reasoning for effort high, in the body for effort off);
-//! - a quoted `<tool_call>` example in the reasoning stays literal and produces
-//!   no tool call (see [`BODY_TOOL_CALL_TEXT_IS_PARSED`] for the body);
-//! - a real `get_weather` call is reported exactly once, with body text kept
-//!   beside it, on every route.
+//! - a quoted `<tool_call>` example in the reasoning stays literal and is not
+//!   reported as a tool call (see [`BODY_TOOL_CALL_TEXT_IS_PARSED`] for the body);
+//! - a real `get_weather` call is reported exactly once, with a string `city`
+//!   argument and body text kept beside it, on every route;
+//! - no reply hit the token limit (reported as a finding, not accepted).
 //!
 //! The model's wording is not fixed, so routes are compared with each other
 //! and with structural properties, never with stored strings.
@@ -98,8 +99,10 @@ const TOOL_PROMPT: &str = concat!(
 /// 248058 / 248059 a real call uses, is parsed as a real call on every route.
 /// While this holds, the quoted-marker check accepts calls whose `<tool_call>`
 /// text is gone from the body and reports each such reply as a known gap; the
-/// reasoning channel is checked strictly. Set it to `false` once body tool-call
-/// parsing follows token provenance, and the strict check applies everywhere.
+/// reasoning channel check only shows that the quoted example is still there,
+/// so a body-parsed call cannot be told apart from one made by an unclosed
+/// reasoning block. Set it to `false` once body tool-call parsing follows
+/// token provenance, and the strict check applies everywhere.
 const BODY_TOOL_CALL_TEXT_IS_PARSED: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +299,10 @@ fn variant_label(route: Route, stream: bool) -> String {
 fn check_structure(prompt: Prompt, effort: Effort, reply: &Reply) -> (Vec<String>, bool) {
     let mut failures = Vec::new();
     let mut known_gap = false;
+    if reply.truncated {
+        failures
+            .push("the reply hit the token limit; raise MLXCEL_QWEN4_E2E_MAX_TOKENS".to_string());
+    }
     match prompt {
         Prompt::QuotedMarkers => {
             // Effort off primes `<think></think>`, so everything the model
@@ -339,6 +346,13 @@ fn check_structure(prompt: Prompt, effort: Effort, reply: &Reply) -> (Vec<String
                     "expected exactly one get_weather call, got {:?}",
                     reply.calls
                 ));
+            }
+            for (name, args) in &reply.calls {
+                if !args["city"].is_string() {
+                    failures.push(format!(
+                        "tool call {name} has no string `city` argument: {args}"
+                    ));
+                }
             }
             if reply.body.trim().is_empty() {
                 failures.push("no body text beside the tool call".to_string());

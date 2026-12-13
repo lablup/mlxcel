@@ -31,6 +31,10 @@ pub struct Reply {
     pub body: String,
     pub reasoning: String,
     pub calls: Vec<(String, Value)>,
+    /// The route reported that the reply hit the token limit
+    /// (`finish_reason: "length"`, `status: "incomplete"` or
+    /// `response.incomplete`, `stop_reason: "max_tokens"`).
+    pub truncated: bool,
 }
 
 /// The three public chat routes.
@@ -206,6 +210,7 @@ fn chat(response: &Value) -> Reply {
         body: str_field(message, "content"),
         reasoning: str_field(message, "reasoning_content"),
         calls,
+        truncated: response["choices"][0]["finish_reason"] == "length",
     }
 }
 
@@ -214,6 +219,9 @@ fn chat_stream(raw: &str) -> Reply {
     let mut calls: BTreeMap<u64, (String, String)> = BTreeMap::new();
     for event in sse_events(raw) {
         assert!(event.get("error").is_none(), "Chat stream error: {event}");
+        if event["choices"][0]["finish_reason"] == "length" {
+            reply.truncated = true;
+        }
         let delta = &event["choices"][0]["delta"];
         reply
             .body
@@ -238,6 +246,7 @@ fn chat_stream(raw: &str) -> Reply {
 
 fn responses(response: &Value) -> Reply {
     let mut reply = empty();
+    reply.truncated = response["status"] == "incomplete";
     for item in response["output"]
         .as_array()
         .expect("Responses output array")
@@ -304,6 +313,7 @@ fn responses_stream(raw: &str) -> Reply {
                     "Responses stream error: {event}"
                 );
                 completed = true;
+                reply.truncated |= kind == "response.incomplete";
             }
             _ => {}
         }
@@ -315,6 +325,7 @@ fn responses_stream(raw: &str) -> Reply {
 
 fn messages(response: &Value) -> Reply {
     let mut reply = empty();
+    reply.truncated = response["stop_reason"] == "max_tokens";
     for block in response["content"]
         .as_array()
         .expect("Messages content array")
@@ -363,6 +374,9 @@ fn messages_stream(raw: &str) -> Reply {
                     _ => {}
                 }
             }
+            "message_delta" => {
+                reply.truncated |= event["delta"]["stop_reason"] == "max_tokens";
+            }
             "message_stop" => stopped = true,
             "error" => panic!("Messages stream error: {event}"),
             _ => {}
@@ -398,5 +412,6 @@ fn empty() -> Reply {
         body: String::new(),
         reasoning: String::new(),
         calls: Vec::new(),
+        truncated: false,
     }
 }
