@@ -1049,6 +1049,12 @@ mod ffi {
         /// Used by: Gemma3 residual connections
         fn compiled_clip_residual(x: &MlxArray, y: &MlxArray) -> UniquePtr<MlxArray>;
 
+        /// Compiled Snake activation `x + gain * sin(alpha * x)^2`, computed in
+        /// f32 and returned in the dtype of `x`. `alpha` and `gain` broadcast
+        /// against `x` and must not enlarge it.
+        /// Used by: ACE-Music decoder (src/audio/snake.rs)
+        fn compiled_snake(x: &MlxArray, alpha: &MlxArray, gain: &MlxArray) -> UniquePtr<MlxArray>;
+
         /// Compiled softcap SDPA: Q@K^T * scale -> softcap -> mask -> softmax -> @V
         /// Used by: Gemma2 attention with logit softcapping
         unsafe fn compiled_softcap_sdpa(

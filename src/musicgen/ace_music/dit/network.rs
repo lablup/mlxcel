@@ -18,7 +18,7 @@
 use anyhow::{Context, Result, bail};
 use mlxcel_core::layers::Linear;
 use mlxcel_core::utils::concatenate;
-use mlxcel_core::weights::WeightMap;
+use mlxcel_core::weights::{WeightMap, take_float_tensor};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use crate::imagegen::flux2::embeddings::timestep_embedding;
@@ -36,29 +36,13 @@ const TIMESTEP_DIM: i32 = 256;
 /// index 0 marks the frames in between.
 const FRAMES_PER_MARK: i32 = 5;
 
-/// Take `name` out of `weights`, checking its shape and that it is floating
-/// point. `-1` accepts any length.
+/// [`take_float_tensor`] with this module's error type.
 pub(super) fn take(
     weights: &mut WeightMap,
     name: &str,
     shape: &[i32],
 ) -> Result<UniquePtr<MlxArray>> {
-    let value = weights
-        .remove(name)
-        .with_context(|| format!("missing tensor {name}"))?;
-    let found = mlxcel_core::array_shape(&value);
-    let matches = found.len() == shape.len()
-        && found
-            .iter()
-            .zip(shape)
-            .all(|(f, s)| if *s == -1 { *f > 0 } else { f == s });
-    if !matches {
-        bail!("tensor {name} has shape {found:?}, expected {shape:?} (-1 is any length)");
-    }
-    if !dtype::is_float(mlxcel_core::array_dtype(&value)) {
-        bail!("tensor {name} is not floating point");
-    }
-    Ok(value)
+    take_float_tensor(weights, name, shape).map_err(anyhow::Error::msg)
 }
 
 /// A projection with a bias.

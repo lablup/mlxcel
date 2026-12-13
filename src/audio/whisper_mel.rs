@@ -50,7 +50,10 @@ pub const WHISPER_N_FRAMES: usize = WHISPER_N_SAMPLES / WHISPER_HOP_LENGTH;
 ///
 /// This matches the window used by the reference front-end (the periodic form,
 /// denominator `n`, identical to the window built inline by the sibling USM
-/// extractor). Shared with the LFM3-Audio log-mel front end.
+/// extractor). Computed in f64 and stored as f32.
+///
+/// Used by: the Whisper and LFM3-Audio log-mel front ends, Nemotron VoiceChat
+/// codec, ACE-Music decoder.
 pub(crate) fn periodic_hann(n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()) as f32)

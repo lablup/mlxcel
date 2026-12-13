@@ -970,7 +970,7 @@ implementation IBM publishes under the Apache License, Version 2.0
 (https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2). No
 reference source file is copied or redistributed here.
 
-ACE-Music V1 Flash
+ACE-Music-V1-Flash
 ------------------
 
 The diffusion transformer and its prompts in src/musicgen/ace_music/, the
@@ -982,3 +982,15 @@ acemusic/lm/conditions.py in ACE-Music-V1-Flash
 (https://github.com/ACE-Music/ACE-Music-V1-Flash, commit d51f48d9), licensed
 under the Apache License, Version 2.0. No upstream source file is copied or
 redistributed here, and no model weights are part of this repository.
+
+The audio decoder under src/musicgen/ace_music/decoder/ and its fixture
+generator under tests/fixtures/ace_music_decoder/ are derived from the MLX
+backend of ACE-Music-V1-Flash
+(https://github.com/ACE-Music/ACE-Music-V1-Flash, commit d51f48d9,
+acemusic/backend/mlx/audio_decoder.py and istft.py), licensed under the
+Apache License, Version 2.0. The decoder is in turn the spectral decoder of
+EAR_VAE2 (https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2), Copyright
+2026 Epsilon Acoustic Revolution Lab, licensed under the Apache License,
+Version 2.0. The ACE-Music source repository ships no NOTICE file, so there is
+no notice text to carry forward under Section 4(d). The model weights have
+their own license and are not part of this repository.

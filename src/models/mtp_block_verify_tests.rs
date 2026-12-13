@@ -76,3 +76,37 @@ fn the_ladder_runs_from_most_to_least_batched() {
     assert!(row_rope.projections && row_rope.head && row_rope.norms && row_rope.mlp);
     assert!(!row_rope.rope && !row_rope.router);
 }
+
+/// Issue #3929: the B = 1 MTP default keys on whether the proven plan reads
+/// the dense projections and the LM head once per block. Every rung down to
+/// `ROW_ROPE` does; `ROW_PROJECTIONS` and the row-by-row control flow do not,
+/// and an unproven width has no plan at all.
+#[test]
+fn proven_plan_reports_whether_the_block_batches_weight_reads() {
+    assert!(BlockVerifyPlan::BATCHED.batches_weight_reads());
+    assert!(BlockVerifyPlan::ROW_ROUTER.batches_weight_reads());
+    assert!(BlockVerifyPlan::ROW_ROPE.batches_weight_reads());
+    assert!(!BlockVerifyPlan::ROW_PROJECTIONS.batches_weight_reads());
+    assert!(!BlockVerifyPlan::ROWS.batches_weight_reads());
+
+    let widths = BlockVerifyWidths::default();
+    assert_eq!(widths.proven_plan(4), None, "nothing proven yet");
+    widths.prove(4, BlockVerifyPlan::BATCHED);
+    widths.decline(8);
+    if block_verify_enabled() {
+        assert_eq!(widths.proven_plan(2), Some(BlockVerifyPlan::BATCHED));
+        assert_eq!(widths.proven_plan(4), Some(BlockVerifyPlan::BATCHED));
+    } else {
+        assert_eq!(widths.proven_plan(4), None, "MLXCEL_MTP_VERIFY_BLOCK=0");
+    }
+    assert_eq!(widths.proven_plan(1), None);
+    assert_eq!(widths.proven_plan(8), None, "declined width runs the chain");
+    // A narrower plan proven later (for example with MLXCEL_GEMV_ROWS=0)
+    // takes the batched weight reads away from every proven width.
+    widths.prove(4, BlockVerifyPlan::ROW_PROJECTIONS);
+    assert!(
+        !widths
+            .proven_plan(4)
+            .is_some_and(BlockVerifyPlan::batches_weight_reads)
+    );
+}

@@ -107,6 +107,9 @@ pub struct MoeSpec {
 pub struct RaonMoe {
     /// `[hidden, num_experts]` float32 (the router runs in float32).
     router_t: UniquePtr<MlxArray>,
+    /// The same plane row-major, `[num_experts, hidden]`, for the
+    /// row-invariant matvec kernel (issue #3469 precondition 1).
+    router: UniquePtr<MlxArray>,
     /// `[num_experts]` float32.
     correction_bias: Option<UniquePtr<MlxArray>>,
     switch_mlp: SwitchGLU,
@@ -139,8 +142,8 @@ impl RaonMoe {
                 spec.num_experts, spec.hidden_size
             ));
         }
-        let router_t = mlxcel_core::astype(gate, dtype::FLOAT32);
-        let router_t = mlxcel_core::contiguous(&mlxcel_core::swap_axes(&router_t, 0, 1), false);
+        let router = mlxcel_core::contiguous(&mlxcel_core::astype(gate, dtype::FLOAT32), false);
+        let router_t = mlxcel_core::contiguous(&mlxcel_core::swap_axes(&router, 0, 1), false);
         let correction_bias = weights
             .get(&format!("{prefix}.gate.e_score_correction_bias"))
             .map(|b| mlxcel_core::reshape(&mlxcel_core::astype(b, dtype::FLOAT32), &[-1]));
@@ -195,6 +198,7 @@ impl RaonMoe {
 
         Ok(Self {
             router_t,
+            router,
             correction_bias,
             switch_mlp,
             shared_experts,
@@ -250,10 +254,15 @@ impl RaonMoe {
 
     /// `(top-k expert ids [N, k], float32 routing weights [N, k])` for `x_flat` `[N, D]`.
     pub fn route(&self, x_flat: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let logits = mlxcel_core::row_invariant::per_row(
-            &mlxcel_core::astype(x_flat, dtype::FLOAT32),
-            |x| mlxcel_core::matmul(x, &self.router_t),
-        );
+        let x_flat = mlxcel_core::astype(x_flat, dtype::FLOAT32);
+        // With the row-invariant kernel on, every row's router logits come
+        // from one product over this layer's plane, in the same summation
+        // order as a decode step (issue #3469 precondition 1).
+        let logits = if mlxcel_core::row_invariant::kernel_enabled() {
+            mlxcel_core::row_invariant::dense(&x_flat, &self.router)
+        } else {
+            mlxcel_core::row_invariant::per_row(&x_flat, |x| mlxcel_core::matmul(x, &self.router_t))
+        };
         let scores = mlxcel_core::sigmoid(&logits);
         let selection = match &self.correction_bias {
             Some(bias) => mlxcel_core::add(&scores, bias),

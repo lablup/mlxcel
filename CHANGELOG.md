@@ -4,6 +4,71 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.10.0-beta.2] - 2026-12-13
+
+### New Features
+
+- Added image and video input for GLM-5 Next (#3867).
+- Added SenseNova-Loop-9B support, including its 4-bit checkpoint (#3866, #3906).
+- Added speculative decoding with the MTP heads bundled in Mellum and Nemotron-H checkpoints (#3868, #3869).
+- Added automatic history compaction for overflowing Chat Completions and Anthropic Messages requests, with `context_management: []` to disable it per request (#3875).
+- Added support for the Codex `compaction_trigger` input on the Responses API (#3833).
+- Added an optional disk-backed prompt-prefix cache that survives local eviction and server restarts, enabled with `--external-prefix-dir` (#3870).
+- Added supported and rejected reasoning-effort values to `/props` (#3888).
+
+### Improvements
+
+- Reduced repeated KV reads in deterministic CUDA attention decoding (#3949).
+- Enabled single-request MTP decoding by default for eligible Nemotron-H models on CUDA after batching verification projections and the output head (#3924, #3936).
+- Reduced MTP drafter prefill memory use for Mellum and Nemotron-H by processing prompts in chunks (#3905).
+- Added chat history reuse during single-request MTP prefill for Mellum, Nemotron-H and Qwen 3.5 (#3923).
+- Reduced GLM-5 Next sparse-layer cache reallocations during decoding (#3883).
+- Kept sorted block-float MoE prefill on the tiled kernel on GB10 (#3847).
+
+### Bug Fixes
+
+- Preserved wide-head attention precision during CUDA prefill and selected cuDNN on GB10 (#3890).
+- Fixed model path selection and decode-window throughput reporting in speculative benchmarks (#3892).
+- Rejected incomplete prompt-cache benchmark replays (#3891).
+- Prevented long-memory gated-delta decay factors from rounding to one during CUDA prefill (#3945).
+- Preserved literal thinking markers in Qwen4 replies across serving routes (#3845, #3874).
+- Fixed prompt-cache matching for complete entries ending between block boundaries (#3915).
+- Corrected snapshot memory estimates for Nemotron-H and Mellum (#3908).
+- Accounted for padded KV writes when scheduling CUDA continuations under a token budget (#3876).
+- Bounded decoded video frame bytes across server video routes (#3882).
+- Fixed video frame selection with FFmpeg 9 (#3896).
+- Kept GLM-5.2 shared indexer layers with their producer when splitting pipeline stages (#3826).
+- Fixed Falcon-H1 loading on XLA for mlx-lm conversions with folded muP multipliers (#3828).
+- Honored per-projection quantization in GraniteMoE exports (#3849).
+- Replaced a process abort with an error for unsupported half-precision MoE expert planes on CPU (#3842).
+- Fixed Python sampling argument routing for the installed OpenAI SDK (#3864).
+- Preserved distinct logprob entries for completion tokens containing partial UTF-8 sequences (#3838).
+
+### CI/CD Improvements
+
+- Limited the dense GEMM byte-identity test to Metal builds (#3841).
+
+### Technical Details
+
+- Documented the prefill chunk boundaries that changed cached Gemma 4 replies on GB10 and how to isolate CUDA graph replay during diagnosis (#3873, #3893).
+- Added a Qwen4 quantization recipe and a loader warning for mixer settings associated with quality loss (#3844).
+- Added real-checkpoint checks for Granite Docling output and Qwen4 reply token handling (#3865, #3932).
+- Changed the logit-trace comparison tool to reject misaligned coordinates (#3872).
+
+### Dependencies
+
+- Updated serde_json to 1.0.157 (#3887).
+- Updated the Rust dependencies sha2, blake3 and jiff (#3831).
+- Updated the project website to Next.js 16.5.0 (#3832).
+
+### Breaking Changes
+
+None
+
+### Known Issues
+
+- Batched DFlash2 drafting for concurrent Raon-1 mini requests remained disabled after two-row verification on M3 Ultra exceeded the performance threshold (#3469, #3689).
+
 ## [v0.10.0-beta.1] - 2026-12-06
 
 ### Breaking Changes
@@ -2057,6 +2122,7 @@ Initial public release of mlxcel.
 - GitHub Actions release workflow for macOS ARM64
 - Profile mode for prefill/decode timing analysis
 
+[v0.10.0-beta.2]: https://github.com/lablup/mlxcel/compare/v0.10.0-beta.1...v0.10.0-beta.2
 [v0.10.0-beta.1]: https://github.com/lablup/mlxcel/compare/v0.9.0...v0.10.0-beta.1
 [v0.9.0]: https://github.com/lablup/mlxcel/compare/v0.8.1...v0.9.0
 [v0.8.1]: https://github.com/lablup/mlxcel/compare/v0.8.0...v0.8.1

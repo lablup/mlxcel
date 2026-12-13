@@ -216,35 +216,23 @@ pub(crate) fn gated_delta_into_layer_state(
 /// Compute gating values from A_log, a, and dt_bias.
 /// g = exp(-exp(A_log.astype(float32)) * softplus(a + dt_bias))
 ///
-/// Upstream Python casts the result back to a.dtype; here we keep float32
-/// so the ops-path state accumulation stays in higher precision (the Python
-/// Metal kernel path uses float32 state internally for the same reason).
+/// The gate is float32 on every backend. Upstream promotion makes the bf16
+/// softplus term float32 when it meets the float32 `exp(A_log)`, but mlxcel's
+/// CUDA build types bf16 with f32 as bf16 (`overlays/cuda/mlx/dtype.cpp`), so
+/// the term is cast explicitly, as the #2087/#2093 contract asks. On Metal
+/// this is the cast MLX inserts itself, so the graph there is unchanged.
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3 (through
-/// [`compute_g_lower_bounded`] with `lower_bound = None`)
+/// A bf16 gate is wrong in the regime that matters most: near 1 its step is
+/// 2^-8, so a long-memory head's `0.9995` becomes `1.0` (no decay at all),
+/// and the error compounds through every token of the recurrence. On CUDA
+/// this moved the chunked prefill's output 4 to 13% (relative L2) from a
+/// float32 gate on SenseNova-Loop-9B and flipped a confident token in its
+/// 4-bit trace (issue #3931). The result also stays float32 rather than
+/// being cast back to `a.dtype`, so the state accumulation stays float32.
+///
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3 and OlmoHybrid
+/// (through [`compute_g_lower_bounded`] with `lower_bound = None`)
 pub fn compute_g(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> UniquePtr<MlxArray> {
-    let a_plus_dt = mlxcel_core::add(a, dt_bias);
-    let sp = softplus(&a_plus_dt);
-    // Cast a_log to float32 before exp() for numerical precision
-    let a_log_f32 = mlxcel_core::astype(a_log, dtype::FLOAT32);
-    let exp_a_log = mlxcel_core::exp(&a_log_f32);
-    let neg_product = mlxcel_core::negative(&mlxcel_core::multiply(&exp_a_log, &sp));
-    // Keep result in float32 (no cast back to input dtype)
-    mlxcel_core::exp(&neg_product)
-}
-
-/// [`compute_g`] with the softplus term promoted to float32 before it meets
-/// the float32 `exp(A_log)`, as upstream promotion does on every backend.
-///
-/// mlxcel's CUDA build patches bf16 with f32 to give bf16
-/// (`overlays/cuda/mlx/dtype.cpp`), so [`compute_g`] returns a bf16 gate there
-/// for bf16 activations. The explicit cast is exact and is the cast MLX
-/// inserts itself on Metal, so this is bit-identical to [`compute_g`] there.
-/// Only the precise (Qwen4-Exp) policy uses it; the other models keep
-/// [`compute_g`] unchanged (issue #2739).
-///
-/// Used by: [`gated_delta_update_precise`]
-fn compute_g_float32(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> UniquePtr<MlxArray> {
     let a_plus_dt = mlxcel_core::add(a, dt_bias);
     let sp = mlxcel_core::astype(&softplus(&a_plus_dt), dtype::FLOAT32);
     let a_log_f32 = mlxcel_core::astype(a_log, dtype::FLOAT32);
@@ -1122,7 +1110,7 @@ pub fn gated_delta_update_precise(
     mask: Option<&MlxArray>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     let beta = mlxcel_core::sigmoid(b);
-    let g = compute_g_float32(a_log, a, dt_bias);
+    let g = compute_g(a_log, a, dt_bias);
     gated_delta_ops_with_parity(q, k, v, &g, &beta, state, mask, false, true)
 }
 
@@ -1391,3 +1379,7 @@ mod tests;
 #[cfg(test)]
 #[path = "gated_delta_normalize_qk_tests.rs"]
 mod normalize_qk_tests;
+
+#[cfg(test)]
+#[path = "gated_delta_gate_precision_tests.rs"]
+mod gate_precision_tests;

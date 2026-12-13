@@ -16,4 +16,5 @@
 //! names, constants, prompts) around shared components.
 
 pub mod condition;
+pub mod decoder;
 pub mod dit;

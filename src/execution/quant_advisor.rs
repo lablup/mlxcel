@@ -307,7 +307,8 @@ pub fn estimate_kv_cache_bytes_from_path(
 ) -> Option<u64> {
     let config_path = model_path.join("config.json");
     let config_str = std::fs::read_to_string(&config_path).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&config_str).ok()?;
+    let mut config: serde_json::Value = serde_json::from_str(&config_str).ok()?;
+    crate::execution::kv_arch::fill_dtype_from_weights(&mut config, model_path);
     estimate_kv_cache_bytes_from_config(&config, ctx_len, kv_mode)
 }
 
