@@ -277,7 +277,7 @@ arm마다 새 `mlxcel generate --temp 0` 프로세스 5개, 생성 텍스트의 
 - 스위치를 켠 상태에서 픽스처마다 새 프로세스 5개가 다섯 픽스처 모두에서 출력 1가지를 냈다(2.4의 표).
 - A/B 12개 셀과 5라운드 모두에서 grouped pass와 upstream pass가 float16과 bfloat16 체크포인트에서 같은 텍스트를 출력했다.
 - 두 테스트 타깃에 대한 Clippy `-D warnings`, `cargo fmt --check`, `scripts/ci` 검사 세 개, 벤치마크 데이터 검사 두 개 통과.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on 448991500 code (base eeeadb5bf; GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` (lib and tests) clean; `cuda_sdpa_determinism` 7 passed with the grouped pass and 7 passed with `MLXCEL_SDPA_VECTOR_GQA=0`; lib filters sdpa 5, attention_mask 11, mellum 34, qwen3:: 13 passed, 0 failed, 6 ignored; contract checks (incl. kernel dtype-key, port-dispatch, NVRTC headers, benchmark raw-log and CSV schema) and `cargo fmt --check` green
 
 ### B. 성능 벤치마크
 설정: mlxcel `85a9a7f0e`에 변경을 더함, `--profile test-fast --features cuda`, MLX pin `5a48f9cc`, NVIDIA GB10 (sm_121, `MLX_CUDA_ARCHITECTURES=121`), kernel 7.0.0-1019-nvidia, driver 580.178.04, CUDA 13.0, cuDNN 9.27.0, 공유 호스트, 모든 GPU 실행은 `gpu-lock` 아래. 전체 표는 2절과 기록에 있다.

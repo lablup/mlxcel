@@ -277,7 +277,7 @@ None.
 - Five fresh processes per fixture under the switch gave one output on all five fixtures (table in 2.4).
 - In all 12 A/B cells and 5 rounds the grouped and upstream passes printed the same text, on float16 and bfloat16 checkpoints.
 - Clippy `-D warnings` on the two test targets, `cargo fmt --check`, the three `scripts/ci` checks and the two benchmark-data checks clean.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on 448991500 code (base eeeadb5bf; GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` (lib and tests) clean; `cuda_sdpa_determinism` 7 passed with the grouped pass and 7 passed with `MLXCEL_SDPA_VECTOR_GQA=0`; lib filters sdpa 5, attention_mask 11, mellum 34, qwen3:: 13 passed, 0 failed, 6 ignored; contract checks (incl. kernel dtype-key, port-dispatch, NVRTC headers, benchmark raw-log and CSV schema) and `cargo fmt --check` green
 
 ### B. Performance Benchmarks
 Setup: mlxcel `85a9a7f0e` plus the change, `--profile test-fast --features cuda`, MLX pin `5a48f9cc`, NVIDIA GB10 (sm_121, `MLX_CUDA_ARCHITECTURES=121`), kernel 7.0.0-1019-nvidia, driver 580.178.04, CUDA 13.0, cuDNN 9.27.0, shared host, every GPU run under `gpu-lock`. Full tables in section 2 and in the record.
