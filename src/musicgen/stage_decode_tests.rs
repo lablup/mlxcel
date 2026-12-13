@@ -65,7 +65,12 @@ impl StageModel for Script {
         self.context
     }
 
-    fn start(&mut self, prompt: &[i32]) -> Result<(), String> {
+    fn start<E: From<String>>(
+        &mut self,
+        prompt: &[i32],
+        mut before_evaluation: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        before_evaluation()?;
         assert!(!prompt.is_empty() && prompt.len() < self.context);
         self.sequence = prompt.to_vec();
         Ok(())

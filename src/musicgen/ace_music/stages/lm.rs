@@ -38,6 +38,8 @@ pub(super) struct StageLm {
     hidden: Option<UniquePtr<MlxArray>>,
     fed: usize,
     context: usize,
+    /// Rows of the embedding table.
+    rows: i32,
 }
 
 struct Heads {
@@ -53,6 +55,10 @@ impl StageLm {
             .position_limit()
             .ok_or("the loop has no position limit")?;
         let table = model.tied_head_table()?;
+        let rows = mlxcel_core::array_shape(table.weight())
+            .first()
+            .copied()
+            .unwrap_or(0);
         let token = |id: i32| id..id + 1;
         let [end_of_text, turn_end] = ids.stops;
         let heads = Heads {
@@ -76,11 +82,28 @@ impl StageLm {
             hidden: None,
             fed: 0,
             context,
+            rows,
         })
+    }
+
+    /// Give back the sequence's memory, which grows with every token. The
+    /// model stays loaded.
+    pub(super) fn release(&mut self) {
+        self.state = Vec::new();
+        self.hidden = None;
+        mlxcel_core::clear_memory_cache();
     }
 
     /// Run `tokens` and keep the last one's hidden state.
     fn advance(&mut self, tokens: &[i32]) -> Result<(), String> {
+        // MLX does not check a gather, and a request's text can name any token
+        // of a tokenizer that has more of them than the table has rows.
+        if let Some(token) = tokens.iter().find(|token| !(0..self.rows).contains(*token)) {
+            return Err(format!(
+                "token {token} is outside the model's table of {} rows",
+                self.rows
+            ));
+        }
         let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
         let last = tokens.len().checked_sub(1);
         self.hidden = None;
@@ -149,17 +172,22 @@ impl StageModel for StageLm {
         self.context
     }
 
-    fn start(&mut self, prompt: &[i32]) -> Result<(), String> {
+    fn start<E: From<String>>(
+        &mut self,
+        prompt: &[i32],
+        mut before_evaluation: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         self.state = self
             .model
             .make_layer_state()
-            .ok_or("the model keeps no layer state")?;
+            .ok_or_else(|| "the model keeps no layer state".to_string())?;
         self.fed = 0;
         let chunk = match mlxcel_core::prefill_plan::prefill_chunk_len() {
             0 => prompt.len().max(1),
             chunk => chunk,
         };
         for tokens in prompt.chunks(chunk) {
+            before_evaluation()?;
             self.advance(tokens)?;
             if let Some(hidden) = &self.hidden {
                 mlxcel_core::try_eval(hidden).map_err(|error| error.to_string())?;

@@ -85,7 +85,9 @@ impl StageSampling {
         // SAFETY: `key` is a live array for the whole call.
         let noise = unsafe { mlxcel_core::random_gumbel(&shape, dtype::FLOAT32, &*key) };
         let scores = mlxcel_core::add(&mlxcel_core::log(&probs), &noise);
-        let index = mlxcel_core::argmax(&scores, -1, true);
+        // Cast before the evaluation below, which then settles both values read
+        // here: one wait for the device per token.
+        let index = mlxcel_core::astype(&mlxcel_core::argmax(&scores, -1, true), dtype::INT32);
         let chosen = mlxcel_core::take_along_axis(&probs, &index, -1);
         mlxcel_core::try_eval(&chosen).map_err(|error| error.to_string())?;
         let probability = mlxcel_core::item_f32(&chosen);
@@ -93,7 +95,6 @@ impl StageSampling {
         if !probability.is_finite() || probability <= 0.0 {
             return Err("the model's scores give no token to draw".to_string());
         }
-        let index = mlxcel_core::astype(&index, dtype::INT32);
         usize::try_from(mlxcel_core::item_i32(&index)).map_err(|error| error.to_string())
     }
 }
@@ -113,7 +114,13 @@ pub(crate) trait StageModel {
     fn context(&self) -> usize;
 
     /// Start a new sequence with `prompt`, which holds at least one token.
-    fn start(&mut self, prompt: &[i32]) -> Result<(), String>;
+    /// `before_evaluation` runs ahead of every piece a long prompt is run in,
+    /// and an error from it ends the call and is returned.
+    fn start<E: From<String>>(
+        &mut self,
+        prompt: &[i32],
+        before_evaluation: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E>;
 
     /// Append `token` to the sequence.
     fn feed(&mut self, token: i32) -> Result<(), String>;
@@ -162,9 +169,9 @@ impl<V: Copy> Stage<'_, V> {
     /// Continue the stage's tokens `ids` until it ends.
     ///
     /// Samples at most `limit - ids.len()` tokens, whatever the model writes.
-    /// `before_evaluation` runs ahead of the prefill and of every further
-    /// token with the number of tokens the stage holds; an error from it ends
-    /// the stage and is returned, which is how a caller cancels.
+    /// `before_evaluation` runs ahead of every piece of the prefill and of
+    /// every further token with the number of tokens the stage holds; an error
+    /// from it ends the stage and is returned, which is how a caller cancels.
     pub(crate) fn decode<M, E>(
         &self,
         model: &mut M,
@@ -187,8 +194,10 @@ impl<V: Copy> Stage<'_, V> {
         if ids.len() >= limit {
             return Ok(StageEnd::Length);
         }
-        before_evaluation(ids.len())?;
-        model.start(&[self.prompt, ids.as_slice()].concat())?;
+        let held = ids.len();
+        model.start(&[self.prompt, ids.as_slice()].concat(), || {
+            before_evaluation(held)
+        })?;
         loop {
             let draw = Draw {
                 seed: self.seed,

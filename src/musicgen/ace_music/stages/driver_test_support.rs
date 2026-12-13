@@ -87,7 +87,12 @@ impl StageModel for Scripted {
         self.context
     }
 
-    fn start(&mut self, prompt: &[i32]) -> Result<(), String> {
+    fn start<E: From<String>>(
+        &mut self,
+        prompt: &[i32],
+        mut before_evaluation: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        before_evaluation()?;
         self.sequence = prompt.to_vec();
         self.pass = Some(self.passes.pop_front().expect("another pass"));
         self.written = 0;

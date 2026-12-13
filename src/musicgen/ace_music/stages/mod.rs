@@ -158,6 +158,7 @@ impl AceMusicLm {
     /// The same request and seed give the same song. As in the DiT,
     /// `before_evaluation` runs ahead of each model evaluation, and an error
     /// from it ends the call and is returned, which is how a caller cancels.
+    /// The song's caches are given back however the call ends.
     ///
     /// # Errors
     ///
@@ -171,13 +172,15 @@ impl AceMusicLm {
     ) -> Result<Song, StageError> {
         let request = request::Prepared::new(request)?;
         let ids = self.tokenizer.ids().clone();
-        driver::write_song(
+        let song = driver::write_song(
             &mut self.model,
             &self.tokenizer,
             &ids,
             &request,
             &mut before_evaluation,
-        )
+        );
+        self.model.release();
+        song
     }
 }
 

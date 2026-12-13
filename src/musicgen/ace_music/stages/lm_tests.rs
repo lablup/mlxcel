@@ -94,13 +94,13 @@ fn a_stage_scores_its_tokens_like_the_full_head() {
         }
     };
     let prompt = [5, 9, 2, 40, 7];
-    lm.start(&prompt).expect("prefill");
+    lm.start(&prompt, || Ok::<_, String>(())).expect("prefill");
     check(&lm, &prompt, 0.0);
     lm.feed(FIRST_MUSIC + 77).expect("feed");
     // One prefill and a cached step round bf16 differently.
     check(&lm, &[5, 9, 2, 40, 7, FIRST_MUSIC + 77], 0.1);
     // A new sequence keeps nothing of the last one.
-    lm.start(&prompt).expect("prefill");
+    lm.start(&prompt, || Ok::<_, String>(())).expect("prefill");
     check(&lm, &prompt, 0.0);
 }
 
@@ -108,7 +108,8 @@ fn a_stage_scores_its_tokens_like_the_full_head() {
 fn a_stage_draws_only_its_own_tokens() {
     let _guard = mlx_test_guard();
     let mut lm = stage_lm();
-    lm.start(&[5, 9, 2]).expect("prefill");
+    lm.start(&[5, 9, 2], || Ok::<_, String>(()))
+        .expect("prefill");
     for stage in STAGES {
         let allowed = vocabulary(stage);
         for position in 0..24 {
@@ -132,4 +133,41 @@ fn the_window_is_translated_to_score_positions() {
     let history = [FIRST_MUSIC, FIRST_MUSIC + 5, 3, 52];
     let positions = lm.positions(SongStage::Music, &rule, &history);
     assert_eq!(positions, [7, -1, 1]);
+}
+
+/// A tokenizer can have more tokens than the table has rows, and a request's
+/// text can name them.
+#[test]
+fn a_token_without_a_row_is_refused() {
+    let _guard = mlx_test_guard();
+    let mut lm = stage_lm();
+    for token in [FIRST_MUSIC + MUSIC_CODES, -1] {
+        let error = lm
+            .start(&[5, token], || Ok::<_, String>(()))
+            .expect_err("no such row");
+        assert!(error.contains("outside the model's table"), "{error}");
+    }
+}
+
+/// A caller can cancel between the pieces of a long prefill, and the sequence
+/// can be given back at any time.
+#[test]
+fn a_long_prefill_asks_before_every_piece() {
+    let _guard = mlx_test_guard();
+    let mut lm = stage_lm();
+    let chunk = mlxcel_core::prefill_plan::prefill_chunk_len();
+    let prompt = vec![5; 2 * chunk + 1];
+    let mut asked = 0;
+    let error = lm.start(&prompt, || {
+        asked += 1;
+        if asked == 3 {
+            return Err("cancelled".to_string());
+        }
+        Ok(())
+    });
+    assert_eq!(error, Err("cancelled".to_string()));
+    assert_eq!(asked, 3);
+    lm.release();
+    assert!(lm.state.is_empty() && lm.hidden.is_none());
+    lm.start(&[5, 9], || Ok::<_, String>(())).expect("prefill");
 }

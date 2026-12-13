@@ -72,7 +72,9 @@ fn compare(lm: &mut AceMusicLm, stage: SongStage, name: &str, expected: &WeightM
     let (kept, probs) = (ints(get("kept")), floats(get("probs")));
     let width = kept.len() / ids.len();
     let rule = sampling(stage);
-    lm.model.start(&prefix).expect("prefill");
+    lm.model
+        .start(&prefix, || Ok::<_, String>(()))
+        .expect("prefill");
     let logit = floats(&lm.model.stage_scores(stage))
         .iter()
         .zip(&floats(get("logits")))
