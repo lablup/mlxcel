@@ -200,7 +200,7 @@ Media is validated before it is fetched, so a refused medium costs no download. 
 |------|-------------|---------|--------|
 | `--decision-model <path or repo-id>` | `MLXCEL_DECISION_MODEL` | unset | A decision checkpoint served on `/v1/decisions` next to the chat model in `-m`, resolved and auto-downloaded like `-m`. The flag wins over the variable. A load failure, including a checkpoint that is not a decision model, is a startup error. |
 
-The worker shares the `--embedding-queue-depth` (default 8) and `--embedding-request-timeout-secs` (default 120) bounds with the embedding and rerank workers. Both `mlxcel-server` and `mlxcel serve` take the flag. Image-only serving (`--image-model` without `-m`) refuses it.
+The worker shares the `--embedding-queue-depth` (default 8) and `--embedding-request-timeout-secs` (default 120) bounds with the embedding and rerank workers. Both `mlxcel-server` and `mlxcel serve` take the flag. Image-only and music-only serving (`--image-model` or `--music-model` without `-m`) refuse it.
 
 ```bash
 mlxcel-server -m models/qwen3.5-4b-4bit --decision-model <decision checkpoint> --port 8080

@@ -140,6 +140,8 @@ The server's default timeout of 1,800 s is more than six times what the longest 
 
 The models stay loaded between songs.
 
+**Whole-song mode holds the reply in memory.** The server builds the whole WAV before it sends the first byte, so a finished reply stays in memory until the client has read it: 115 MB for a 600 s song (600 s at 48 kHz, two channels, 16 bits), 11.5 MB for 60 s. While the WAV is encoded, the 230 MB of 32-bit samples it comes from exist too, for a moment. This is separate from the model memory above and counts once for each reply that is waiting to be read, so many slow clients can hold many songs. The queue limit does not cover it, because a request leaves the queue when its song starts. Streaming the audio while it is decoded would remove this limit; the whole-song mode does not.
+
 ## Code
 
 | Module | Content |

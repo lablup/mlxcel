@@ -193,3 +193,7 @@ pub trait MusicGenerationModel {
         control: MusicControl<'_>,
     ) -> Result<MusicOutput, MusicError>;
 }
+
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod tests;

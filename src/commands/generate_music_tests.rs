@@ -181,6 +181,58 @@ fn a_bad_checkpoint_output_or_estimate_fails_before_the_model_loads() {
 }
 
 #[test]
+fn every_error_names_an_option_the_command_has() {
+    use clap::CommandFactory;
+    let command = Cli::command();
+    for field in [
+        MusicField::Prompt,
+        MusicField::Lyrics,
+        MusicField::Duration,
+        MusicField::Bpm,
+        MusicField::Key,
+        MusicField::TimeSignature,
+        MusicField::Language,
+        MusicField::Score,
+        MusicField::Steps,
+    ] {
+        let option = option_name(field);
+        let long = option.strip_prefix("--").expect("a long option");
+        assert!(
+            command
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(long)),
+            "{option} is not an option of the command"
+        );
+        let error = invalid(InvalidMusicRequest::new(field, "r")).to_string();
+        assert_eq!(error, format!("invalid {option}: r"));
+    }
+}
+
+#[test]
+fn the_language_model_and_loop_depth_reach_the_checkpoint_check() {
+    // Reports what it was asked for, without a model.
+    const ASKED: MusicFamily = MusicFamily {
+        check_checkpoint: |_, options| {
+            bail!(
+                "asked for {:?} at {:?}",
+                options.lm_variant,
+                options.loop_depth
+            )
+        },
+        ..UNLOADABLE
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::write(dir.path().join("config.json"), r#"{"stub": 1}"#).expect("write");
+    let mut args = parse(&["--lm-variant", "lm-mlx-4bit", "--loop-depth", "3"]).expect("parse");
+    args.model = dir.path().to_path_buf();
+    let error = run_generate_music_with(args, &[ASKED]).expect_err("must be refused");
+    assert_eq!(
+        error.to_string(),
+        r#"asked for Some("lm-mlx-4bit") at Some(3)"#
+    );
+}
+
+#[test]
 fn the_report_holds_what_was_made() {
     let music = GeneratedMusic {
         output: MusicOutput {

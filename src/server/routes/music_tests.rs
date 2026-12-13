@@ -27,9 +27,10 @@ use tower::ServiceExt;
 
 use super::NO_MUSIC_MODEL_MESSAGE;
 use crate::models::embedding_test_support::mlx_test_guard;
-use crate::musicgen::testing::{STUB, stub_checkpoint};
+use crate::musicgen::testing::{STUB, StubModel, stub_checkpoint};
 use crate::musicgen::{
-    FAMILIES, GeneratedMusic, InvalidMusicRequest, MusicFamily, MusicLoadOptions, MusicRequest,
+    FAMILIES, GeneratedMusic, InvalidMusicRequest, MusicControl, MusicError, MusicFamily,
+    MusicGenerationModel, MusicLoadOptions, MusicOutput, MusicProgress, MusicRequest,
     validate_request,
 };
 use crate::server::audio_model::AudioModelError;
@@ -345,6 +346,129 @@ async fn a_client_that_leaves_cancels_its_song() {
     assert_eq!(recorder.cancelled.load(Ordering::SeqCst), 0);
     handle.abort();
     wait(|recorder| recorder.cancelled.load(Ordering::SeqCst) == 1).await;
+}
+
+/// Songs the slow family began and ended; the prompt `wait` runs until it is
+/// cancelled, any other makes the stub's song.
+static WAIT_BEGAN: AtomicUsize = AtomicUsize::new(0);
+static WAIT_ENDED: AtomicUsize = AtomicUsize::new(0);
+
+struct Slow;
+
+impl MusicGenerationModel for Slow {
+    fn generate(
+        &mut self,
+        request: &MusicRequest,
+        control: MusicControl<'_>,
+    ) -> Result<MusicOutput, MusicError> {
+        if request.prompt != "wait" {
+            return StubModel::default().generate(request, control);
+        }
+        WAIT_BEGAN.fetch_add(1, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        loop {
+            let progress = MusicProgress {
+                stage: "wait",
+                index: 0,
+            };
+            if let Err(cancelled) = control(progress) {
+                WAIT_ENDED.fetch_add(1, Ordering::SeqCst);
+                return Err(cancelled.into());
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "not cancelled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+const SLOW: MusicFamily = MusicFamily {
+    load: |_, _| Ok(Box::new(Slow)),
+    ..STUB
+};
+
+/// The real worker behind the route, with `queue` places and `timeout`.
+fn slow_worker(queue: usize, timeout: Duration) -> Arc<dyn MusicModelProvider> {
+    static FAMILY: &[MusicFamily] = &[SLOW];
+    let dir = stub_checkpoint();
+    let options = MusicLoadOptions::default();
+    let provider =
+        MusicWorkerProvider::load_from(dir.path(), options, ID.into(), queue, timeout, FAMILY);
+    Arc::new(provider.expect("the stub loads"))
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..4000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("waited too long for {what}");
+}
+
+#[tokio::test]
+async fn a_slow_song_times_out_and_a_full_queue_is_refused() {
+    let _guard = mlx_test_guard();
+    let wait = json!({"prompt": "wait"});
+    let ended = WAIT_ENDED.load(Ordering::SeqCst);
+    // The timeout answers 504 and stops the song; the next song is made.
+    let provider = slow_worker(2, Duration::from_millis(200));
+    let (status, kind, _) = error(app(provider.clone()), wait.clone()).await;
+    assert_eq!(
+        (status, kind.as_str()),
+        (StatusCode::GATEWAY_TIMEOUT, "server_timeout")
+    );
+    until("the song to stop", || {
+        WAIT_ENDED.load(Ordering::SeqCst) == ended + 1
+    })
+    .await;
+    let song = json!({"prompt": "a song", "seed": 3});
+    let mut status = StatusCode::GATEWAY_TIMEOUT;
+    for _ in 0..50 {
+        // A loaded machine may let the short timeout pass again.
+        status = post(app(provider.clone()), song.clone()).await.0;
+        if status == StatusCode::OK {
+            break;
+        }
+    }
+    assert_eq!(status, StatusCode::OK);
+
+    // One song runs and one waits: a third request is refused, and the
+    // one that waits never starts once its client has left.
+    let provider = slow_worker(1, Duration::from_secs(30));
+    let began = WAIT_BEGAN.load(Ordering::SeqCst);
+    let ended = WAIT_ENDED.load(Ordering::SeqCst);
+    let running = tokio::spawn(post(app(provider.clone()), wait.clone()));
+    until("the first song to start", || {
+        WAIT_BEGAN.load(Ordering::SeqCst) == began + 1
+    })
+    .await;
+    let waiting = tokio::spawn(post(app(provider.clone()), wait.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, _, message) = error(app(provider.clone()), song.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{message}");
+    assert!(!waiting.is_finished(), "the second request must wait");
+
+    waiting.abort();
+    running.abort();
+    until("the first song to stop", || {
+        WAIT_ENDED.load(Ordering::SeqCst) == ended + 1
+    })
+    .await;
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..50 {
+        status = post(app(provider.clone()), song.clone()).await.0;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        WAIT_BEGAN.load(Ordering::SeqCst),
+        began + 1,
+        "the waiting song never began"
+    );
 }
 
 #[tokio::test]
