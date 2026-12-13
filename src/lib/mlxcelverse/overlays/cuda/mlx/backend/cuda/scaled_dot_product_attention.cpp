@@ -30,7 +30,10 @@
 //
 // 3. #2128, opt-in determinism: MLXCEL_SDPA_DETERMINISTIC=1 keeps the one-row
 //    decode step off cuDNN and bars stream-K engines on the other forward
-//    graphs (see sdpa_deterministic()).
+//    graphs (see sdpa_deterministic()). #3928 added two measurement aids that
+//    only act with the switch on: MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1
+//    keeps decode on cuDNN with stream-K barred, and MLXCEL_SDPA_PLAN_SKIP=N
+//    walks the stream-K-off candidates.
 //
 // Neither 1 nor 2 touches the one-row decode step: below 256 cache positions it
 // takes the vector kernel, and from 256 positions, k and v being slices of a
@@ -201,9 +204,38 @@ inline bool is_kv_cache_slice(const array& kv) {
 // 0.87x to 1.01x. So with the switch on, decode takes `sdpa_vector`, and every
 // other forward cuDNN SDPA graph bars stream-K engines where a stream-K-off
 // one builds (a precaution: those graphs were not separately measured).
+//
+// #3928 re-measured this on the decode loop with a null arm after
+// `sdpa_vector` gained a grouped-query first pass: the switch is inside the
+// null arm's range in 10 of 12 cells, 1.8 percent behind in one (Qwen3-4B at
+// 3K keys) and ahead in one. It stays off by default; the record and the
+// reasons are in
+// docs/benchmark_results/cuda-sdpa-deterministic-decode-gb10-2026-12-13.md.
 inline bool sdpa_deterministic() {
   static bool on = config::get("MLXCEL_SDPA_DETERMINISTIC", 0) != 0;
   return on;
+}
+
+// mlxcel (#3928), measurement arm: with the switch on,
+// MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1 keeps the one-row decode on cuDNN
+// and bars stream-K there too, instead of moving it to `sdpa_vector`. It is
+// the "cuDNN, stream-K barred" column of the throughput tables, and it was
+// slower than the vector route wherever it was measured: head_dim 128 has one
+// stream-K-off candidate, head_dim 64 has three, and none came near the
+// stream-K engine at 15.6K keys.
+inline bool sdpa_deterministic_keeps_cudnn_decode() {
+  static bool on =
+      config::get("MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE", 0) != 0;
+  return on;
+}
+
+// mlxcel (#3928), diagnostic: with the switch on, additionally bar the first N
+// stream-K-off candidates in the heuristics' order, to time and hash the ones
+// behind the first. MLXCEL_SDPA_PLAN_DEBUG=1 prints the candidate tags and the
+// tag each graph was built with.
+inline int sdpa_plan_skip() {
+  static int skip = config::get("MLXCEL_SDPA_PLAN_SKIP", 0);
+  return skip;
 }
 
 bool use_cudnn_for_decoding(
@@ -214,7 +246,7 @@ bool use_cudnn_for_decoding(
   if (q.shape(2) != 1) {
     return false;
   }
-  if (sdpa_deterministic()) {
+  if (sdpa_deterministic() && !sdpa_deterministic_keeps_cudnn_decode()) {
     return false;
   }
   if (has_arr_mask) {
@@ -609,12 +641,24 @@ bool deselect_stream_k_engines(DnnGraph& graph) {
   std::vector<std::string> barred;
   bool unnamed = false;
   int64_t n = graph.get_execution_plan_count();
+  int skip = sdpa_plan_skip();
   for (int64_t i = 0; i < n; ++i) {
     std::string tag;
     graph.get_plan_name_at_index(i, tag);
+    if (sdpa_plan_debug()) {
+      fprintf(
+          stderr,
+          "[mlxcel-sdpa] candidate %lld/%lld %s\n",
+          static_cast<long long>(i),
+          static_cast<long long>(n),
+          tag.c_str());
+    }
     if (tag.empty() || tag.rfind("INVALID", 0) == 0) {
       unnamed = true;
     } else if (engine_uses_stream_k(tag)) {
+      barred.push_back(tag);
+    } else if (skip > 0) {
+      --skip;
       barred.push_back(tag);
     }
   }
@@ -625,11 +669,24 @@ bool deselect_stream_k_engines(DnnGraph& graph) {
     return false;
   }
   if (static_cast<int64_t>(barred.size()) == n) {
-    warn_stream_k_kept("every candidate uses stream-K");
+    warn_stream_k_kept(
+        sdpa_plan_skip() > 0
+            ? "MLXCEL_SDPA_PLAN_SKIP barred every stream-K-off candidate"
+            : "every candidate uses stream-K");
     return false;
   }
   graph.deselect_engines(barred);
   return true;
+}
+
+// MLXCEL_SDPA_PLAN_DEBUG: name the engine a forward graph was built with.
+void debug_print_built_plan(DnnGraph& graph) {
+  if (!sdpa_plan_debug()) {
+    return;
+  }
+  std::string tag;
+  graph.get_plan_name(tag);
+  fprintf(stderr, "[mlxcel-sdpa] built %s\n", tag.c_str());
 }
 
 DnnGraph build_sdpa_graph_with(
@@ -694,9 +751,11 @@ DnnGraph build_sdpa_graph_with(
     if (graph.build().is_bad()) {
       throw StreamKOffUnbuildable();
     }
+    debug_print_built_plan(graph);
     return graph;
   }
   CHECK_CUDNN_ERROR(graph.build());
+  debug_print_built_plan(graph);
   return graph;
 }
 

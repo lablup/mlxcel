@@ -1,0 +1,131 @@
+series,model,prompt,arm,round,prompt_tokens,tokens,prefill_tok_s,decode_ms,tok_s,sha,env
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det,0,67,800,166.17,3333.03,239.72,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,0,67,800,177.47,3748.46,213.15,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default,0,67,800,163.83,3294.27,242.54,4c861d3f793c14fe,
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,0,67,800,253.08,3610.9,221.27,7ce1fc72c3704366,MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,1,67,800,257.2,3592.8,222.39,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default,1,67,800,252.34,3158.87,252.94,4c861d3f793c14fe,
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,1,67,800,244.06,3576.73,223.39,7ce1fc72c3704366,MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det,1,67,800,245.82,3100.9,257.67,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default,2,67,800,265.26,3191.31,250.37,8b3e0fbdeea4757e,
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,2,67,800,249.08,3672.84,217.54,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det,2,67,800,234.24,3194.43,250.12,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,2,67,800,257.29,3580.21,223.17,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,3,67,800,247.39,3628.84,220.18,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det,3,67,800,267.31,3097.41,257.96,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,3,67,800,260.78,3548.45,225.17,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default,3,67,800,260.35,3163.56,252.56,de286da20ce2965d,
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det,4,67,800,265.45,3139.81,254.47,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,4,67,800,267.87,3561.54,224.34,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default,4,67,800,264.93,3174.18,251.72,4c861d3f793c14fe,
+final,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,4,67,706,263.79,3232.8,218.08,5c69c5bc3f33d149,MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det,0,3041,400,7912.94,1749.34,228.09,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,0,3041,400,7930.13,2004.35,199.07,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,default,0,3041,400,8073.44,1767.33,225.76,dcddee0c2a56e16c,
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,1,3041,400,8036.94,2000.5,199.45,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,default,1,3041,400,8100.35,1756.32,227.18,dcddee0c2a56e16c,
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det,1,3041,400,8144.19,1732.75,230.27,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,c3k.txt,default,2,3041,400,8228.48,1757.26,227.06,dcddee0c2a56e16c,
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det,2,3041,400,8240.92,1741.22,229.15,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,2,3041,400,7819.34,1961.31,203.43,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det,3,3041,400,7568.01,1772.37,225.12,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,3,3041,400,7817.72,1963.23,203.24,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,default,3,3041,400,8006.21,1772.31,225.13,dcddee0c2a56e16c,
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,4,3041,400,8141.68,2006.03,198.9,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+final,llama-3.2-1b-instruct-4bit,c3k.txt,default,4,3041,400,8161.19,1769.96,225.43,dcddee0c2a56e16c,
+final,llama-3.2-1b-instruct-4bit,c3k.txt,det,4,3041,400,8176.87,1751.92,227.75,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,0,2505,600,795.52,13225.84,45.29,d181af611d4317d0,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,0,2505,600,1054.82,13905.31,43.08,4066187430090ecc,
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,1,2505,600,676.9,13152.8,45.54,d181af611d4317d0,
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,1,2505,600,975.6,13116.25,45.67,d181af611d4317d0,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,2,2505,600,1101.04,13152.16,45.54,d181af611d4317d0,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,2,2505,600,1133.95,12909.9,46.4,e8853465b4f7bedb,
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,3,2505,600,1028.9,12898.52,46.44,7a664d895c13bdef,
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,3,2505,600,701.45,13568.62,44.15,d181af611d4317d0,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,4,2505,600,1094.04,13181.85,45.44,d181af611d4317d0,MLXCEL_SDPA_DETERMINISTIC=1
+final,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,4,2505,600,1140.76,12833.83,46.67,7a664d895c13bdef,
+final,qwen3-1.7b-4bit,c3k.txt,det,0,3090,400,5015.73,3163.91,126.11,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-1.7b-4bit,c3k.txt,default,0,3090,400,4384.48,3229.88,123.53,00914f2e5c074908,
+final,qwen3-1.7b-4bit,c3k.txt,default,1,3090,400,5385.17,3937.16,101.34,87efaeab3c785e0f,
+final,qwen3-1.7b-4bit,c3k.txt,det,1,3090,400,5518.92,2958.01,134.89,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-1.7b-4bit,c3k.txt,det,2,3090,400,5805.5,2873.02,138.88,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-1.7b-4bit,c3k.txt,default,2,3090,400,5831.66,2876.14,138.73,87efaeab3c785e0f,
+final,qwen3-1.7b-4bit,c3k.txt,default,3,3090,400,5447.31,4394.03,90.8,87efaeab3c785e0f,
+final,qwen3-1.7b-4bit,c3k.txt,det,3,3090,400,4209.92,3188.34,125.14,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-1.7b-4bit,c3k.txt,det,4,3090,400,4295.86,3103.97,128.55,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-1.7b-4bit,c3k.txt,default,4,3090,400,4912.87,4449.57,89.67,87efaeab3c785e0f,
+final,qwen3-4b-4bit,c3k.txt,det,0,3090,400,2995.58,5985.41,66.66,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-4b-4bit,c3k.txt,default,0,3090,400,3498.15,5874.92,67.92,92cbfd482b632b56,
+final,qwen3-4b-4bit,c3k.txt,default,1,3090,400,3613.88,5820.33,68.55,e41e926713255d03,
+final,qwen3-4b-4bit,c3k.txt,det,1,3090,400,3632.84,5894.87,67.69,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-4b-4bit,c3k.txt,det,2,3090,400,3660.51,5855.3,68.14,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-4b-4bit,c3k.txt,default,2,3090,400,3707.87,5733.69,69.59,92cbfd482b632b56,
+final,qwen3-4b-4bit,c3k.txt,default,3,3090,400,3732.1,5776.42,69.07,888b6b20cc22dc89,
+final,qwen3-4b-4bit,c3k.txt,det,3,3090,400,3215.88,6541.89,60.99,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-4b-4bit,c3k.txt,det,4,3090,400,3490.55,5993.17,66.58,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+final,qwen3-4b-4bit,c3k.txt,default,4,3090,400,3434.93,5951.48,67.04,92cbfd482b632b56,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det,0,67,800,247.33,3117.66,256.28,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,0,67,800,252.47,3572.41,223.66,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default,0,67,800,260.4,3154.61,253.28,7ce1fc72c3704366,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,0,67,800,252.81,3735.17,213.91,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,1,67,800,256.02,3575.1,223.49,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default,1,67,706,261.47,2778.24,253.76,5c69c5bc3f33d149,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,1,67,800,268.74,3655.89,218.55,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det,1,67,800,267.83,3158.05,253.0,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default,2,67,800,260.22,3197.54,249.88,3c913cd359dbe5bf,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,2,67,800,251.42,3615.98,220.96,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det,2,67,800,266.71,3083.36,259.13,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,2,67,800,252.49,3594.73,222.27,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,3,67,800,248.31,3681.01,217.06,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det,3,67,800,253.41,3073.54,259.96,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,3,67,800,255.32,3574.75,223.51,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default,3,67,800,231.17,3225.01,247.75,4c861d3f793c14fe,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det,4,67,800,253.56,3173.81,251.75,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,det-nographs,4,67,800,252.95,3591.17,222.49,4c861d3f793c14fe,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default,4,67,800,267.14,3125.07,255.67,8b3e0fbdeea4757e,
+before-read-ahead,llama-3.2-1b-instruct-4bit,llama2174.txt,default-nographs,4,67,800,255.11,3615.03,221.02,4c861d3f793c14fe,MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det,0,3041,400,7920.33,1737.1,229.69,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,0,3041,400,7983.77,1996.08,199.89,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,default,0,3041,400,8052.97,1742.78,228.94,dcddee0c2a56e16c,
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,1,3041,400,8087.63,1986.27,200.88,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,default,1,3041,400,7881.73,1746.81,228.42,dcddee0c2a56e16c,
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det,1,3041,400,8083.4,1730.9,230.52,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,default,2,3041,400,8169.28,1747.73,228.3,dcddee0c2a56e16c,
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det,2,3041,400,8262.4,1730.06,230.63,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,2,3041,400,7916.29,2000.24,199.48,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det,3,3041,400,8099.73,1730.07,230.63,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,3,3041,400,8112.34,2003.56,199.15,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,default,3,3041,400,8239.62,1735.11,229.96,dcddee0c2a56e16c,
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det-nographs,4,3041,400,8191.3,1988.46,200.66,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1 MLX_USE_CUDA_GRAPHS=0
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,default,4,3041,400,7828.32,1772.62,225.09,dcddee0c2a56e16c,
+before-read-ahead,llama-3.2-1b-instruct-4bit,c3k.txt,det,4,3041,400,7852.57,1738.68,229.48,dcddee0c2a56e16c,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,0,2505,256,377.47,6168.74,41.34,2825d165cfb75c50,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,0,2505,256,604.71,6095.55,41.83,2825d165cfb75c50,
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,1,2505,256,960.26,5566.63,45.81,2825d165cfb75c50,
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,1,2505,256,1057.96,5609.94,45.46,2825d165cfb75c50,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,2,2505,256,1112.8,5589.88,45.62,2825d165cfb75c50,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,2,2505,256,1128.07,5502.52,46.34,2825d165cfb75c50,
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,3,2505,256,1091.84,5507.9,46.3,2825d165cfb75c50,
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,3,2505,256,1090.87,5648.88,45.14,2825d165cfb75c50,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,det,4,2505,256,1133.07,5622.76,45.35,2825d165cfb75c50,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,Mellum2.1-12B-A2.5B-Thinking-MTP,mellum.txt,default,4,2505,256,1087.43,5533.35,46.08,2825d165cfb75c50,
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,det,0,3090,400,6093.84,2928.21,136.26,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,default,0,3090,400,5834.61,2901.29,137.53,87efaeab3c785e0f,
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,default,1,3090,400,5805.62,2913.76,136.94,87efaeab3c785e0f,
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,det,1,3090,400,5857.57,2921.32,136.58,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,det,2,3090,400,6111.79,2924.15,136.45,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,default,2,3090,400,5717.75,2897.4,137.71,87efaeab3c785e0f,
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,default,3,3090,400,5863.85,2906.11,137.3,87efaeab3c785e0f,
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,det,3,3090,400,6057.77,2915.6,136.85,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,det,4,3090,400,5757.75,2921.57,136.57,87efaeab3c785e0f,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-1.7b-4bit,c3k.txt,default,4,3090,400,5977.84,2918.56,136.71,00914f2e5c074908,
+before-read-ahead,qwen3-4b-4bit,c3k.txt,det,0,3090,400,3803.08,5808.99,68.69,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-4b-4bit,c3k.txt,default,0,3090,400,3762.97,5755.01,69.33,92cbfd482b632b56,
+before-read-ahead,qwen3-4b-4bit,c3k.txt,default,1,3090,400,3724.77,5810.51,68.67,92cbfd482b632b56,
+before-read-ahead,qwen3-4b-4bit,c3k.txt,det,1,3090,400,3836.7,5862.24,68.06,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-4b-4bit,c3k.txt,det,2,3090,400,3807.88,5819.46,68.56,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-4b-4bit,c3k.txt,default,2,3090,400,3858.55,5804.39,68.74,92cbfd482b632b56,
+before-read-ahead,qwen3-4b-4bit,c3k.txt,default,3,3090,400,3760.67,5850.04,68.2,92cbfd482b632b56,
+before-read-ahead,qwen3-4b-4bit,c3k.txt,det,3,3090,400,3736.16,5836.07,68.37,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-4b-4bit,c3k.txt,det,4,3090,400,3786.17,5832.19,68.41,92cbfd482b632b56,MLXCEL_SDPA_DETERMINISTIC=1
+before-read-ahead,qwen3-4b-4bit,c3k.txt,default,4,3090,400,3791.1,5805.38,68.73,92cbfd482b632b56,
