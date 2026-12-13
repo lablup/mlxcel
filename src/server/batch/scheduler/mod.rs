@@ -1409,6 +1409,10 @@ mod scheduler_quantized_snapshot_tests;
 mod scheduler_state_checkpoint_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_concurrent_capture_tests.rs"]
+mod scheduler_concurrent_capture_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_model_owned_pad_trim_tests.rs"]
 mod scheduler_model_owned_pad_trim_tests;
 
