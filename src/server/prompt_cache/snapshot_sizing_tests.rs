@@ -992,3 +992,148 @@ fn every_qwen4_exp_family_model_type_is_sized_as_qwen4_exp() {
         );
     }
 }
+
+/// A Nemotron Omni wrapper config (Nemotron 3.5 Super VL ships
+/// `nemotron_h_omni`, Nano Omni `NemotronH_Nano_Omni_Reasoning_V3`): the
+/// decoder lives under `llm_config`, not `text_config` (issue #3898).
+fn nemotron_omni_config(model_type: &str) -> Value {
+    json!({
+        "model_type": model_type,
+        "architectures": ["NemotronH_Omni_Reasoning_V3"],
+        "llm_config": {
+            "model_type": "nemotron_h",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "mamba_num_heads": 128,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "conv_kernel": 4,
+            "expand": 2,
+            "max_position_embeddings": 1_048_576,
+            "mamba_ssm_cache_dtype": "float32",
+            "layers_block_type": super_vl_block_types()
+        },
+        "vision_config": {"model_type": "radio"}
+    })
+}
+
+/// Nemotron 3.5 Super VL's 88 decoder blocks: 40 Mamba-2, 8 attention and
+/// 40 MoE (their order does not change the sizing).
+fn super_vl_block_types() -> Vec<&'static str> {
+    let mut types = vec!["mamba"; 40];
+    types.extend(["attention"; 8]);
+    types.extend(["moe"; 40]);
+    types
+}
+
+#[test]
+fn nemotron_h_snapshot_counts_its_mamba_state() {
+    let decoder = nemotron_omni_config("nemotron_h_omni")["llm_config"].clone();
+    let rec = recommend_model_snapshot_capacity_from_config(
+        &decoder,
+        0,
+        PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+        None,
+        KVCacheMode::Fp16,
+    )
+    .unwrap();
+    // 40 Mamba layers x (float32 SSM 128 x 64 x 128 + bf16 conv
+    // (8192 + 2 x 8 x 128) x 3). On GB10 the Super VL pack's entries measured
+    // 173.7 MB on average at 489 to 609 tokens: this state plus about 8 KiB
+    // of attention KV per token.
+    assert_eq!(rec.fixed_state_bytes, 40 * (4_194_304 + 61_440));
+    assert_eq!(
+        rec.entry_bytes,
+        rec.kv_bytes_at_representative_tokens + rec.fixed_state_bytes
+    );
+    assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
+}
+
+#[test]
+fn nemotron_omni_wrapper_is_sized_from_its_llm_config() {
+    for model_type in [
+        "nemotron_h_omni",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "nemotron_h_nano_omni",
+    ] {
+        let wrapper = nemotron_omni_config(model_type);
+        let rec = recommend_model_snapshot_capacity_from_config(
+            &wrapper,
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .unwrap_or_else(|| panic!("{model_type}: the wrapper got no model-aware snapshot raise"));
+        let decoder = recommend_model_snapshot_capacity_from_config(
+            &wrapper["llm_config"],
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .expect("the bare decoder is model-aware");
+        assert_eq!(rec.entry_bytes, decoder.entry_bytes, "{model_type}");
+        assert_eq!(rec.capacity_bytes, decoder.capacity_bytes, "{model_type}");
+        assert_eq!(rec.architecture, decoder.architecture, "{model_type}");
+        assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
+    }
+}
+
+#[test]
+fn llm_config_is_not_unwrapped_for_other_families() {
+    // `llm_config` means something else elsewhere; only the Nemotron Omni
+    // wrapper (and OXR, through the shared helper) is read through it.
+    let mut other = nemotron_omni_config("nemotron_h_omni");
+    other["model_type"] = json!("some_other_vlm");
+    assert!(
+        recommend_model_snapshot_capacity_from_config(
+            &other,
+            0,
+            PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+            None,
+            KVCacheMode::Fp16,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn mellum_snapshot_store_is_sized_for_a_full_kv_entry() {
+    // Mellum keeps a scheduler-owned KV state and reuses it only through
+    // snapshots, like the other attention-only snapshot families (#3898).
+    let mut layer_types = Vec::new();
+    for _ in 0..7 {
+        layer_types.extend([
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ]);
+    }
+    let cfg = json!({
+        "model_type": "mellum",
+        "hidden_size": 2304,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "sliding_window": 1024,
+        "layer_types": layer_types,
+        "max_position_embeddings": 131_072
+    });
+    let rec = recommend_model_snapshot_capacity_from_config(
+        &cfg,
+        0,
+        PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES,
+        None,
+        KVCacheMode::Fp16,
+    )
+    .expect("Mellum gets a model-aware snapshot raise");
+    // Unwindowed: 28 layers x 8192 tokens x 4 KV heads x 128 x (K + V) x fp16.
+    assert_eq!(rec.entry_bytes, 28 * 8192 * 4 * 128 * 2 * 2);
+    assert!(rec.capacity_bytes > PromptCacheConfig::DEFAULT_SNAPSHOT_CAPACITY_BYTES);
+}

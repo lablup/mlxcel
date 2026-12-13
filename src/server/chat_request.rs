@@ -304,7 +304,9 @@ fn reject_or_return_render_error(err: anyhow::Error) -> Result<anyhow::Error> {
     let Some(message) = template_rejection_message(&err).map(str::to_string) else {
         return Ok(err);
     };
-    tracing::info!("Chat template rejected the request: {message}");
+    if !in_effort_probe() {
+        tracing::info!("Chat template rejected the request: {message}");
+    }
     Err(err.context(format!(
         "the model's chat template rejected this request: {message}"
     )))
@@ -861,14 +863,63 @@ fn apply_video_frame_expansion(
     }
 }
 
-/// Legacy wrapper preserved for tests and any callers outside the hot
-/// route path. Delegates to [`prepare_chat_request_with_cache`] with
-/// the cache-enabled flag set to `false`, matching earlier behavior.
-///
-/// Production HTTP handlers (see `src/server/routes/chat.rs`) use the
-/// `_with_cache` variant directly so they can honor the installed
-/// [`super::prompt_cache::PromptCacheStore`].
-#[allow(dead_code)]
+tokio::task_local! {
+    // Synthetic refusals are not client errors. Scope this to the probe
+    // future rather than changing the tracing subscriber for the request.
+    static EFFORT_PROBE: ();
+}
+
+/// True while [`probe_reasoning_effort_support`] is preparing a synthetic
+/// request: the rejection and render-fallback logs drop to `debug`, since no
+/// client sent that request.
+fn in_effort_probe() -> bool {
+    EFFORT_PROBE.try_with(|_| ()).is_ok()
+}
+
+pub(crate) struct ReasoningEffortSupport {
+    pub(crate) levels: Vec<&'static str>,
+    pub(crate) rejected: Vec<&'static str>,
+}
+
+/// Probe the request path, not the raw template: e.g. `none` disables thinking
+/// without setting a level, and some templates read `reasoning_strength`.
+pub(crate) async fn probe_reasoning_effort_support(
+    processor: &ChatTemplateProcessor,
+    server_default_kwargs: Option<&ChatTemplateKwargs>,
+) -> Option<ReasoningEffortSupport> {
+    const CANDIDATES: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let mut request: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"probe","messages":[{"role":"user","content":"hi"}]}"#)
+            .ok()?;
+    let prepare = async |request: &ChatCompletionRequest| {
+        let prepared = Box::pin(prepare_chat_request(
+            processor,
+            request,
+            server_default_kwargs,
+        ));
+        EFFORT_PROBE.scope((), prepared).await.map(drop)
+    };
+    // If even a plain user turn fails, no refusal can be attributed to effort.
+    prepare(&request).await.ok()?;
+    let mut levels = Vec::new();
+    let mut rejected = Vec::new();
+    for level in CANDIDATES {
+        request.reasoning_effort = Some(level.to_owned());
+        match prepare(&request).await {
+            Err(err) if template_rejection_message(&err).is_some() => rejected.push(level),
+            Err(err) => {
+                tracing::debug!(level, %err, "effort probe failed without a template rejection");
+                levels.push(level);
+            }
+            Ok(()) => levels.push(level),
+        }
+    }
+    Some(ReasoningEffortSupport { levels, rejected })
+}
+
+/// Prepare a request without prompt caching for capability probes and tests.
+/// Chat routes use [`prepare_chat_request_with_cache_and_video_allowlist`]
+/// to apply the server's cache and media settings.
 pub(crate) async fn prepare_chat_request(
     processor: &ChatTemplateProcessor,
     request: &ChatCompletionRequest,
@@ -1295,10 +1346,14 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // failure: fail the request instead of answering from a
                 // stripped prompt. See `reject_or_return_render_error`.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!(
-                    "Chat template render (raw) failed, using fallback: {:#}",
-                    err
-                );
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render (raw) fell back: {err:#}");
+                } else {
+                    tracing::warn!(
+                        "Chat template render (raw) failed, using fallback: {:#}",
+                        err
+                    );
+                }
                 // Security (H-1): use pre-stripped messages so that a
                 // template-breaking payload cannot bypass rolling-checkpoint
                 // stripping and leak prior <think> blocks to the model prompt.
@@ -1340,7 +1395,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
                 // refused a caller-supplied value must not degrade to a
                 // fallback prompt.
                 let err = reject_or_return_render_error(err)?;
-                tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                if in_effort_probe() {
+                    tracing::debug!("Effort probe render fell back: {err:#}");
+                } else {
+                    tracing::warn!("Chat template render failed, using fallback: {:#}", err);
+                }
                 // Security (H-1): use pre-stripped messages for the same reason.
                 (render_simple_fallback(&messages), None, None)
             }
@@ -3003,6 +3062,10 @@ mod reasoning_content_tests;
 #[cfg(test)]
 #[path = "chat_request_video_allowlist_tests.rs"]
 mod video_allowlist_tests;
+
+#[cfg(test)]
+#[path = "chat_request_effort_probe_log_tests.rs"]
+mod effort_probe_log_tests;
 
 #[cfg(test)]
 #[path = "chat_request_deepseek_v4_tests.rs"]

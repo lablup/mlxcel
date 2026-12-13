@@ -1131,3 +1131,7 @@ fn yarn_from_the_released_rope_parameters_is_attached_to_every_visit() {
     }
     assert_eq!(full_visits, 3);
 }
+
+// Quantized-checkpoint sanitize and unequal-length batched decode (#3899).
+#[path = "sensenova_loop_batch_tests.rs"]
+mod batch;
