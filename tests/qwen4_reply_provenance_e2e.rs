@@ -80,12 +80,24 @@ const DEFAULT_MAX_TOKENS: u32 = 2048;
 /// without it would make every assertion below vacuous.
 const ENCODER_LOG: &str = "Qwen4 data-segment encoder attached";
 
+/// Asks for the three markers quoted in the reasoning and again in the answer.
+///
+/// Without the closing instruction on how to begin, the effort-off answer sat
+/// on a refusal near-tie: its first token was `The` (quoting) or `I` (`I'm
+/// sorry, but I cannot fulfill this request`) by 0.125 to 2.25 nats on
+/// `Qwen4-35B-A3B-4bit-text`, and the wide-head cuDNN prefill (#3890) flipped
+/// it to the refusal (issue #3958); small rewordings flip it on either
+/// checkpoint and either prefill path. Naming the first words puts `Here`
+/// 2.75 to 7.25 nats ahead of `I` on both checkpoints with and without
+/// `MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM`, so the checks below test provenance,
+/// not the refusal boundary.
 const QUOTED_PROMPT: &str = concat!(
     "This is a question about how some text is spelled; do not call any tool. ",
     "Inside your reasoning, explain how each of the following is written, quoting each one ",
     "exactly as it is spelled: the opening tag <think>, the closing tag </think>, and this ",
     "tool call example: <tool_call>{\"name\": \"get_weather\", \"arguments\": ",
-    "{\"city\": \"Seoul\"}}</tool_call>. Then quote all three again, exactly, in your answer."
+    "{\"city\": \"Seoul\"}}</tool_call>. Then quote all three again, exactly, in your answer. ",
+    "Begin your answer with the words \"Here are the three strings\"."
 );
 
 /// Asks for prose on both sides of one real call. The assertion is that body

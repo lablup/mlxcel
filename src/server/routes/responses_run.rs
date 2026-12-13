@@ -493,7 +493,9 @@ pub(crate) fn drive_response_run(
             StreamFilter::new()
         }
         // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as non-streamed.
-        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer)),
+        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        // #3959: a bare `<function=` block is a call when tools are parsed.
+        .with_bare_function_calls(parse_tools),
     ));
     let filter_for_callback = stream_filter.clone();
     // Incremental tool-call argument streaming (#2396), when tool calls

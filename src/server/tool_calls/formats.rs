@@ -1242,56 +1242,92 @@ pub(super) const QWEN3_CODER_MAX_PARAMS_PER_CALL: usize = 1024;
 ///
 /// The surrounding `<tool_call>` wrapper is not required: scanning for
 /// `<function=` naturally skips it, matching Qwen3-Coder variants that omit it.
+/// Text outside the call blocks (before, between and after them) is kept as
+/// `content`, trimmed once at the end, so whitespace-only gaps contribute
+/// nothing unless visible text follows them, as on the stream.
 ///
 /// `tools` supplies the per-function JSON schema each parameter value is typed
 /// by, exactly as in [`try_minimax_m2`]: a `string`-typed parameter keeps its
 /// raw text rather than being guessed into a number or a boolean.
 pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
+    const WRAP_CLOSE: &str = "</tool_call>";
     let fn_open = "<function=";
     let fn_close = "</function>";
 
-    let fn_pos = text.find(fn_open)?;
+    let mut search = text.find(fn_open)?;
 
-    // Capture any prose before the first tool call. Prefer the `<tool_call>`
-    // wrapper boundary when it precedes `<function=` so the wrapper tag itself
-    // never leaks into the user-visible content.
-    let boundary = match text.find("<tool_call>") {
-        Some(tc) if tc < fn_pos => tc,
-        _ => fn_pos,
+    // Prose before, between and after the call blocks is content, as the
+    // stream delivers it (#3951). A bare block runs from `<function=`
+    // through `</function>` and a directly following `</tool_call>`. A block
+    // opened by a `<tool_call>` wrapper runs through the next `</tool_call>`
+    // (or the end of the text), as the stream suppresses it, so neither
+    // wrapper tag nor anything inside it (a nameless opener's body, a
+    // second function, stray text after `</function>`) leaks into content.
+    // Between and after blocks, wrapper tags outside any call are dropped
+    // as the stream drops them (`push_qwen_prose`).
+    let wrap_end = |from: usize| {
+        text[from..]
+            .find(WRAP_CLOSE)
+            .map_or(text.len(), |close| from + close + WRAP_CLOSE.len())
     };
-    let content = text[..boundary].trim().to_string();
-
+    let mut content = String::new();
+    let mut prose = 0;
+    let mut capped = false;
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    let mut remaining = &text[fn_pos..];
 
-    while let Some(start) = remaining.find(fn_open) {
+    while let Some(rel) = text[search..].find(fn_open) {
+        let start = search + rel;
         if calls.len() + errors.len() >= QWEN3_CODER_MAX_CALLS {
+            // Past the cap the rest of the text is dropped from the opener
+            // on, which is where the stream filter stops emitting too.
+            if start >= prose {
+                push_qwen_prose(&mut content, &text[prose..start]);
+            }
+            capped = true;
             break;
         }
+        // An opener inside an earlier block's wrapper (`start < prose`) has
+        // no prose in front of it and no wrapper of its own.
+        let wrapped = start >= prose && push_qwen_prose(&mut content, &text[prose..start]);
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
-        let Some((function_name, consumed)) = match_qwen_name(&remaining[name_start..]) else {
+        let Some((function_name, consumed)) = match_qwen_name(&text[name_start..]) else {
             errors.push("missing or incomplete function name".to_string());
-            remaining = &remaining[name_start..];
+            // The unmatchable name (a truncated one runs to the end of the
+            // text) is markup, not prose, and so is the rest of a wrapped
+            // block; the scan for the next opener still resumes right after
+            // `<function=`.
+            prose = if wrapped {
+                wrap_end(name_start)
+            } else {
+                prose.max(name_start + qwen_nameless_run(&text[name_start..]))
+            };
+            search = name_start;
             continue;
         };
 
         let body_start = name_start + consumed;
-        let body = match remaining[body_start..].find(fn_close) {
-            Some(end_offset) => {
-                let b = &remaining[body_start..body_start + end_offset];
-                remaining = &remaining[body_start + end_offset + fn_close.len()..];
-                b
-            }
-            None => {
-                // No closing </function>: take the rest as the body.
-                let b = &remaining[body_start..];
-                remaining = "";
-                b
-            }
+        let (body, mut end) = match text[body_start..].find(fn_close) {
+            Some(offset) => (
+                &text[body_start..body_start + offset],
+                body_start + offset + fn_close.len(),
+            ),
+            // No closing </function>: take the rest as the body.
+            None => (&text[body_start..], text.len()),
         };
+        let after = text[end..].trim_start();
+        let closed = after.starts_with(WRAP_CLOSE);
+        if closed {
+            end = text.len() - after.len() + WRAP_CLOSE.len();
+        }
+        prose = if wrapped && !closed {
+            wrap_end(end)
+        } else {
+            prose.max(end)
+        };
+        search = end;
 
         if !function_name.is_empty() {
             let fn_schema = minimax_m3_function_schema(tools, &function_name);
@@ -1303,14 +1339,83 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             });
         }
     }
+    if !capped {
+        push_qwen_prose(&mut content, &text[prose..]);
+    }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Qwen3Coder),
         tool_calls: calls,
-        content,
+        content: content.trim().to_string(),
         reasoning_content: None,
         errors,
     })
+}
+
+/// Bytes after `<function=` that a nameless (unmatchable) bare opener spans:
+/// leading whitespace, the run up to the next whitespace, `<` or `>`, and
+/// one `>` right after it. The final parse drops them as markup, and the
+/// stream filter drops the same bytes (`StreamFilter`, #3959).
+pub(super) fn qwen_nameless_run(rest: &str) -> usize {
+    let lead = rest.len() - rest.trim_start().len();
+    let run = rest[lead..]
+        .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+        .map_or(rest.len(), |end| lead + end);
+    run + usize::from(rest[run..].starts_with('>'))
+}
+
+/// [`match_qwen_name`] on `s` once no later text can change its result, or
+/// `None` while it can: the name (after leading whitespace) has not reached
+/// its terminator yet, or a quoted name has not reached its `<` or `>`.
+/// Shared by the incremental streamer and the stream filter, so both decide
+/// a name where the final parse would.
+pub(super) fn decide_qwen_name(s: &str) -> Option<Option<(String, usize)>> {
+    let rest = s.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let decidable = if rest.starts_with('"') || rest.starts_with('\'') {
+        rest.contains(['<', '>'])
+    } else {
+        rest.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
+    };
+    decidable.then(|| match_qwen_name(s))
+}
+
+/// Append the prose of `gap`, text outside every Qwen3-Coder call block, to
+/// `content`, dropping what the stream filter suppresses there: a stray
+/// `</tool_call>` and a `<tool_call>...</tool_call>` block that holds no
+/// `<function=` call. Returns whether `gap` ends inside an unclosed
+/// `<tool_call>`, which then wraps the opener that follows `gap` (or, after
+/// the last call, runs to the end of the text as the stream's unclosed
+/// tool-call block does). One pass over the `<` bytes of `gap`, so a reply
+/// full of stray wrapper tags stays linear.
+fn push_qwen_prose(content: &mut String, gap: &str) -> bool {
+    const WRAP_OPEN: &str = "<tool_call>";
+    const WRAP_CLOSE: &str = "</tool_call>";
+    let mut emit = 0;
+    let mut at = 0;
+    while let Some(rel) = gap[at..].find('<') {
+        let pos = at + rel;
+        let tail = &gap[pos..];
+        if tail.starts_with(WRAP_CLOSE) {
+            content.push_str(&gap[emit..pos]);
+            at = pos + WRAP_CLOSE.len();
+            emit = at;
+        } else if tail.starts_with(WRAP_OPEN) {
+            content.push_str(&gap[emit..pos]);
+            let body = pos + WRAP_OPEN.len();
+            let Some(close) = gap[body..].find(WRAP_CLOSE) else {
+                return true;
+            };
+            at = body + close + WRAP_CLOSE.len();
+            emit = at;
+        } else {
+            at = pos + 1;
+        }
+    }
+    content.push_str(&gap[emit..]);
+    false
 }
 
 /// Parse all `<parameter=key>value</parameter>` tags inside a Qwen3-Coder

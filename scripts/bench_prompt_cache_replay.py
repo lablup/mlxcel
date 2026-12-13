@@ -43,6 +43,13 @@ chunk boundaries. Compare hashes only between runs with the same format.
 Failed or incomplete streams and a reference that still reports a cache hit
 after reset invalidate the replay rather than count as matches.
 
+The server's next-turn warm-up (#1144) never runs for a request that carries
+tools, because the chat route skips it for any request that parses tool calls,
+so the default workload measures the history-boundary resume without it.
+--no-tools drops the tool list, which lets the warm-up run, and --turn-gap
+gives it an idle scheduler between requests; compare a --no-tools run with
+MLXCEL_DISABLE_CACHE_WARMUP=1 on and off to see the warm-up's effect.
+
 Usage:
   scripts/bench_prompt_cache_replay.py --port 8080 --label root-on --out r.json --verify
 
@@ -151,16 +158,17 @@ def get_json(url):
         return json.load(r)
 
 
-def stream(base, messages, max_tokens):
+def stream(base, messages, max_tokens, tools=True):
     body = {
         "model": "m",
         "messages": messages,
-        "tools": TOOLS,
         "max_tokens": max_tokens,
         "temperature": 0,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if tools:
+        body["tools"] = TOOLS
     t0 = time.perf_counter()
     ttft = None
     content = []
@@ -236,7 +244,19 @@ def main():
         action="store_true",
         help="append the model's own reply to the history instead of a scripted one, as a real client does",
     )
+    ap.add_argument(
+        "--no-tools",
+        action="store_true",
+        help="send no tool list, so the server's next-turn warm-up (#1144) can run",
+    )
+    ap.add_argument(
+        "--turn-gap",
+        type=float,
+        default=0.0,
+        help="seconds to wait after each request, so a queued warm-up runs on an idle scheduler",
+    )
     a = ap.parse_args()
+    tools = not a.no_tools
 
     base = f"http://127.0.0.1:{a.port}"
     if not 1 <= a.edit_target < a.edit_turn <= 10:
@@ -247,7 +267,9 @@ def main():
     requests = []
     rows = []
     for req in build_workload(pathlib.Path(a.repo), a.system_tokens, a.turn_tokens, a.edit_turn, a.edit_target, live):
-        r = stream(base, req["messages"], a.max_tokens)
+        r = stream(base, req["messages"], a.max_tokens, tools)
+        if a.turn_gap > 0:
+            time.sleep(a.turn_gap)
         if live is not None:
             live[f"{req['session']}{req['turn']}"] = r["content"]
         r.update(session=req["session"], turn=req["turn"], edited=req["edited"])
@@ -260,7 +282,12 @@ def main():
     if a.verify:
         for req, row in zip(requests, rows):
             post(base + "/v1/cache/reset", {}).read()
-            cold = stream(base, req["messages"], a.max_tokens)
+            cold = stream(base, req["messages"], a.max_tokens, tools)
+            # A cold request queues a warm-up too; let it finish before the
+            # next reset, or it lands in the cleared store and the next
+            # reference adopts it.
+            if a.turn_gap > 0:
+                time.sleep(a.turn_gap)
             turn = f"{row['session']}{row['turn']}"
             if cold["cached_tokens"]:
                 raise ValueError(f"{turn}: reference reported {cold['cached_tokens']} cached tokens after reset")
@@ -273,6 +300,7 @@ def main():
         "label": a.label,
         "sha_format": "completion-v2",
         "live_replies": a.live_replies,
+        "tools": tools,
         "requests": len(rows),
         "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in rows),
         "cached_tokens": sum(r["cached_tokens"] or 0 for r in rows),

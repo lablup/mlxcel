@@ -109,10 +109,8 @@ async fn text_beside_a_real_call_is_kept_on_every_route() {
             let (reply, raw) = reply(&answer, route, stream, &[]).await;
             assert_eq!(reply.calls.len(), 1, "{label}: {:?}", reply.calls);
             assert!(reply.body.contains("Calling now."), "{label}: {reply:?}");
-            // The non-streamed Qwen3-Coder parse keeps only the prose before
-            // the first call (`formats::try_qwen3_coder`); neither released
-            // Qwen4 build writes prose after a call (#3933), so only the
-            // Chat and Responses streams are held to the text that follows.
+            // Every variant keeps the prose after the call too (#3951).
+            assert!(reply.body.contains("Waiting for it."), "{label}: {reply:?}");
             if let Some(after) = normalize::text_after_call(route, stream, &raw) {
                 assert_eq!(after.trim(), "Waiting for it.", "{label}");
             }
@@ -146,6 +144,10 @@ const OTHER_FAMILY_CALLS: &[&str] = &[
     r#"<invoke name="get_weather"><parameter name="city">Seoul</parameter></invoke>"#,
     r#"<|tool_call_start|>[get_weather(city="Seoul")]<|tool_call_end|>"#,
     r#"<|tool_call>call:get_weather{city:<|"|>Seoul<|"|>}<tool_call|>"#,
+    // A bare Qwen3-Coder block, which the stream filter otherwise treats as
+    // a call (#3959): spelled outside a structural block, it is text.
+    "Written out: <function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n</function> ends it.",
+    "<function=get_weather>\n<parameter=city>\nSeoul",
     concat!(
         "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0",
         r#"<|tool_call_argument_begin|>{"city": "Seoul"}<|tool_call_end|>"#,
@@ -171,15 +173,19 @@ async fn other_family_call_grammars_stay_text_on_every_route() {
 /// Spelled Harmony and Muse headers. They carry no call under Qwen4
 /// provenance, and the stream filter's Harmony header scanner must treat a
 /// spelled `<|channel|>` as the literal text it is, so the streamed body
-/// equals the non-streamed one on every route (#3933 follow-up). Muse
-/// boundary, Inkling and ATEM markup, and a Harmony header behind a spelled
-/// `<|start|>assistant`, are not listed: the shared non-streamed
-/// parsers strip those spellings for every family, so they need a
-/// non-streamed mask of their own before the two bodies can agree.
+/// equals the non-streamed one on every route (#3933 follow-up). A Muse
+/// boundary header, ATEM and Inkling markup, and a Harmony header behind a
+/// spelled `<|start|>assistant` are masked in the non-streamed parse and
+/// skipped by the stream filter, so they agree too (#3951).
 const OTHER_FAMILY_HEADERS: &[&str] = &[
     "Say <|channel|>final<|message|>hello<|end|> to them.",
     "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\": \"Seoul\"}<|call|>",
     "<|start|>assistant to=functions.get_weather<|message|>{\"city\": \"Seoul\"}<|eom|>",
+    "to=functions.get_weather<|message|>{\"city\": \"Seoul\"}",
+    "Use <atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seoul</atem:parameter></atem:invoke> here.",
+    "Say <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\": \"get_weather\", \"args\": {\"city\": \"Seoul\"}}<|end_message|> now.",
+    "Say <|message_model|>hello<|end_message|> to them.",
+    "<|start|>assistant<|channel|>final<|message|>Hello there.<|end|>",
 ];
 
 #[tokio::test]
@@ -201,4 +207,35 @@ async fn other_family_headers_stream_the_same_body_as_the_final_parse() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// Control-id `<tool_call>` / `</tool_call>` outside a call block, beside a
+/// real call. The stream drops them, and so does the non-streamed body,
+/// which keeps the prose around the call (#3951); a call opened after the
+/// last one runs to the end of the reply on both paths.
+#[tokio::test]
+async fn control_wrapper_tags_outside_a_call_never_reach_the_body() {
+    use super::{REAL_CLOSE, REAL_OPEN};
+    let call = real_call(REAL_BODY);
+    let cases = [
+        (
+            format!("A {call} after {REAL_CLOSE} tail"),
+            "A  after  tail",
+        ),
+        (format!("A {REAL_CLOSE} B {call} C"), "A  B  C"),
+        (
+            format!("A {call} B {REAL_CLOSE}{REAL_CLOSE} C {REAL_OPEN} D"),
+            "A  B  C",
+        ),
+    ];
+    for (answer, want) in &cases {
+        for route in Route::ALL {
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let (reply, _) = reply(answer, route, stream, &[]).await;
+                assert_eq!(reply.body, *want, "{label}");
+                assert_eq!(reply.calls.len(), 1, "{label}: {:?}", reply.calls);
+            }
+        }
+    }
 }
