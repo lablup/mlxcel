@@ -15,14 +15,15 @@
 //! Configuration, load errors, sizing and refusals of the ACE-Music language
 //! model. Outputs are checked in `ace_music_loop_parity_tests.rs`.
 
-use mlxcel_core::cache::KVCacheMode;
+use mlxcel_core::cache::{KVCacheMode, LayerState, LayerStateForward};
+use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::initial_state::{PINNED_ROWS, check_pinned_rows, generated_initial_state};
-use super::test_support::{Checkpoint, HIDDEN};
+use super::test_support::{Checkpoint, HIDDEN, values};
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::{ModelType, get_model_type};
@@ -326,4 +327,69 @@ fn unquantized_weights_stay_bf16() {
     for (name, tensor) in &weights {
         assert_eq!(mlxcel_core::array_dtype(tensor), dtype::BFLOAT16, "{name}");
     }
+}
+
+/// The hidden-state entry is the forward without its head: the tied table
+/// turns it into the same logits, over the same state.
+#[test]
+fn hidden_states_project_to_the_logits_of_the_forward() {
+    let _guard = mlx_test_guard();
+    let (model, _) = load(Checkpoint::new().write().path(), None).expect("load");
+    let table = model.tied_head_table().expect("a tied head");
+    let tokens = |ids: &[i32]| mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+    let mut hidden_state = model.make_layer_state().expect("state");
+    let mut logits_state = model.make_layer_state().expect("state");
+    for (ids, last) in [
+        (&[5, 9, 2, 40, 7][..], None),
+        (&[3, 1, 8][..], Some(2)),
+        (&[11][..], Some(0)),
+        (&[12][..], None),
+    ] {
+        let input = tokens(ids);
+        let hidden = model
+            .forward_layer_state_hidden(&input, &mut hidden_state, last)
+            .expect("hidden");
+        let rows = if last.is_some() { 1 } else { ids.len() as i32 };
+        assert_eq!(mlxcel_core::array_shape(&hidden), [1, rows, HIDDEN]);
+        let request = LayerStateForward::tokens(&input).with_last_pos(last);
+        let logits = model
+            .forward_layer_state(&request, &mut [logits_state.as_mut_slice()])
+            .expect("logits");
+        assert_eq!(values(&table.as_linear(&hidden)), values(&logits));
+    }
+}
+
+/// Every refusal comes before a cache moves.
+#[test]
+fn hidden_states_refuse_bad_input_before_any_cache_moves() {
+    let _guard = mlx_test_guard();
+    let (model, _) = load(Checkpoint::new().write().path(), None).expect("load");
+    let mut state = model.make_layer_state().expect("state");
+    let offsets = |state: &[LayerState]| state.iter().map(LayerState::offset).collect::<Vec<_>>();
+    let input = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
+    model
+        .forward_layer_state_hidden(&input, &mut state, None)
+        .expect("hidden");
+    let before = offsets(&state);
+    let long = mlxcel_core::zeros(&[1, CONTEXT_POSITIONS as i32 - 2], dtype::INT32);
+    let two_rows = mlxcel_core::zeros(&[2, 3], dtype::INT32);
+    let empty = mlxcel_core::zeros(&[1, 0], dtype::INT32);
+    for (input, last, expected) in [
+        (&long, None, "24576"),
+        (&two_rows, None, "not one row"),
+        (&empty, None, "not one row"),
+        (&input, Some(3), "position 3 of 3"),
+    ] {
+        let error = model
+            .forward_layer_state_hidden(input, &mut state, last)
+            .err()
+            .expect("refused");
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(offsets(&state), before);
+    }
+    let error = model
+        .forward_layer_state_hidden(&input, &mut state[1..], None)
+        .err()
+        .expect("refused");
+    assert!(error.contains("layers of state"), "{error}");
 }
