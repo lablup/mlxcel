@@ -13,16 +13,13 @@
 // limitations under the License.
 //
 // Standalone NVFP4 matrix-vector microbenchmark used to design the tensor-core
-// decode kernel in the CUDA overlay of mlx/backend/cuda/quantized/qmm/fp_qmv.cu
-// (see docs/benchmark_results/Gemma4_sm100_Optimization_Report.md). It runs the
-// Gemma 4 31B decode shapes on random NVFP4 weights, rotating eight weight
-// copies so every launch streams from HBM, and checks each variant against an
-// fp64 host reference.
+// decode kernel in the CUDA overlay of mlx/backend/cuda/quantized/qmm/fp_qmv.cu.
+// It runs the Gemma 4 31B decode shapes on random NVFP4 weights, rotating
+// eight weight copies so every launch streams from HBM, and checks each
+// variant against an fp64 host reference.
 //
 //   nvcc -O3 -std=c++17 -gencode arch=compute_100a,code=sm_100a \
 //       -o fp4_gemv_bench fp4_gemv_bench.cu && ./fp4_gemv_bench
-//
-// Variant names match the run ids in Gemma4_sm100_Optimization_Runs.csv.
 
 // Standalone NVFP4 GEMV microbenchmark: y[n] = sum_k x[k] * fp4(w[n,k]) * e4m3(s[n,k/16])
 // Layout matches MLX native nvfp4: w uint32 [N, K/8] (nibble 0 = bits 0..3),

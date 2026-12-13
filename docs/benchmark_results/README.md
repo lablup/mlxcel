@@ -26,7 +26,6 @@ Reports keep their own measured versions, workload definitions and caveats. They
 
 These remain standalone because their reports leave a substantive measurement gate unfilled. This list describes the evidence in the records, not the current GitHub issue status.
 
-- [Gemma 4 31B NVFP4 on sm_100 (B200), optimization report](Gemma4_sm100_Optimization_Report.md) and [per-run data](Gemma4_sm100_Optimization_Runs.csv): running record of the B200 work; decode 51.7 to 83.1 tok/s and pp512 prefill 2920 to 4491 tok/s against the shipped default (release build). Later steps are still open.
 - [IREE v3.14.0 pin re-qualification, gfx1151](xla-iree-3.14-requalification-gfx1151-2026-12-03.md): paired old/new gates on `local-task` and `hip` all pass, but batched Llama-3.2-1B throughput on `hip` falls 17% at v3.14.0, traced to slower capacity-256 prefill matmuls from the new compiler with unchanged lowering configs (#3429). Metal and CUDA were not run.
 - [MLA absorbed decode](mla-absorbed-decode-m1ultra-2026-08-02.md): real-checkpoint token parity was not available; default-on is not justified by synthetic memory savings.
 - [Scheduler-owned sequence state, decode rate on GB10](scheduler-owned-state-decode-gb10-2026-11-23.md): main against the #3254 branch for Gemma 3 and Qwen 3.5 with a null arm; no cell shows a decode regression. Gemma 3 at `B = 4` was 2% to 4% below main on a loaded host and is at or above main (+3% to +6%) on a quiet one.
