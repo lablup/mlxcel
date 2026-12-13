@@ -162,8 +162,9 @@ pub(crate) struct AudioWorker {
     ///
     /// The timeout frees the caller's blocking `spawn_blocking` thread and
     /// returns a structured error; it does NOT cancel the in-flight MLX work on
-    /// the worker for speech (a single worker can only safely process one request
-    /// at a time); a music request is cancelled. When the worker eventually finishes, its reply send fails silently
+    /// the worker for speech (a single worker can only safely process one
+    /// request at a time); a music request is cancelled. When the worker
+    /// eventually finishes, its reply send fails silently
     /// because the reply receiver was already dropped. This is intentional and
     /// matches the issue: a stuck request frees its thread instead of hanging.
     request_timeout: Duration,
@@ -452,7 +453,7 @@ fn worker_loop<E, L>(
 /// Run one engine call under a panic boundary, then synchronize this thread's
 /// MLX stream, returning the call's `Result` or a recovered-panic error.
 ///
-/// `label` names the direction ("transcription", "synthesis", ...) for the log and
+/// `label` names the work ("transcription", "synthesis", ...) for the log and
 /// fallback message; it never carries request input. The happy path forwards
 /// the engine's `Ok`/`Err` unchanged, so non-panicking behavior is identical to
 /// calling the engine directly. On a caught panic the payload string (if any) is
