@@ -1094,6 +1094,15 @@ impl StreamFilter {
             .any(|span| span.contains(&absolute))
     }
 
+    /// Whether a header opener at `pos` is literal text under Qwen4 tool-call
+    /// provenance (#3933). Only ordinary pieces are literal there, and Qwen4
+    /// has no path that emits Harmony, Muse, Inkling or ATEM headers, so a
+    /// spelled one is text on the stream exactly as in the non-streamed body.
+    /// Always false for every other family.
+    fn is_literal_header_at(&self, pos: usize) -> bool {
+        self.literal_tool_calls && !self.literal_spans.is_empty() && self.is_literal_at(pos)
+    }
+
     /// The first buffered occurrence of `delim` that can act. A thinking
     /// delimiter starting inside a literal span is text (#3796) and the search
     /// moves past it, as is a Qwen tool-call delimiter when
@@ -1826,6 +1835,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_CHANNEL) {
             let channel = from + rel;
+            if self.is_literal_header_at(channel) {
+                from = channel + HARMONY_CHANNEL.len();
+                continue;
+            }
             let (start, role) = self.harmony_role_header(channel);
             let header_from = channel + HARMONY_CHANNEL.len();
             let tail = &self.buffer[header_from..];
@@ -1930,6 +1943,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_ASSISTANT) {
             let pos = from + rel;
+            if self.is_literal_header_at(pos) {
+                from = pos + HARMONY_ASSISTANT.len();
+                continue;
+            }
             let tail = &self.buffer[pos + HARMONY_ASSISTANT.len()..];
             let (suffix, rest) = tail.split_at(tail.find("<|").unwrap_or(tail.len()));
             if suffix.starts_with(char::is_whitespace)

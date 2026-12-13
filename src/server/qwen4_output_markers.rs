@@ -40,7 +40,9 @@
 //! real `<tool_call>` block is text too, and so is every other family's call
 //! grammar (`[TOOL_CALLS]`, `<|python_tag|>`, bare JSON, pythonic lists, ...),
 //! which the parser, the stream filter and the incremental streamer stop
-//! recognizing for such a reply. Otherwise, and for requests that
+//! recognizing for such a reply. The stream filter's Harmony header scanner
+//! skips a `<|channel|>` spelled in literal text for the same reason, so a
+//! streamed body keeps what the non-streamed body keeps. Otherwise, and for requests that
 //! fall back to marker matching (see [`stream_controls`], router frames
 //! without ids, token events without an id), tool-call markers keep their
 //! text matching. `<|im_end|>` arrives as text pieces too (it is never cut:

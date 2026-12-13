@@ -167,3 +167,38 @@ async fn other_family_call_grammars_stay_text_on_every_route() {
         }
     }
 }
+
+/// Spelled Harmony and Muse headers. They carry no call under Qwen4
+/// provenance, and the stream filter's Harmony header scanner must treat a
+/// spelled `<|channel|>` as the literal text it is, so the streamed body
+/// equals the non-streamed one on every route (#3933 follow-up). Muse
+/// boundary, Inkling and ATEM markup, and a Harmony header behind a spelled
+/// `<|start|>assistant`, are not listed: the shared non-streamed
+/// parsers strip those spellings for every family, so they need a
+/// non-streamed mask of their own before the two bodies can agree.
+const OTHER_FAMILY_HEADERS: &[&str] = &[
+    "Say <|channel|>final<|message|>hello<|end|> to them.",
+    "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\": \"Seoul\"}<|call|>",
+    "<|start|>assistant to=functions.get_weather<|message|>{\"city\": \"Seoul\"}<|eom|>",
+];
+
+#[tokio::test]
+async fn other_family_headers_stream_the_same_body_as_the_final_parse() {
+    let mut mismatches = Vec::new();
+    for &answer in OTHER_FAMILY_HEADERS {
+        for route in Route::ALL {
+            let mut bodies = Vec::new();
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let (reply, raw) = reply(answer, route, stream, &[]).await;
+                assert!(reply.calls.is_empty(), "{label}: {:?}", reply.calls);
+                assert_no_tool_finish(&raw, &label);
+                bodies.push(reply.body);
+            }
+            if bodies[0] != bodies[1] {
+                mismatches.push(format!("{route:?} {answer:?}: {bodies:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}

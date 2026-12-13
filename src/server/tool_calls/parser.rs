@@ -1374,6 +1374,26 @@ mod tests {
         assert_eq!(result, "content");
     }
 
+    /// #3933: the Qwen4 provenance carve-out in `clean_content_markers` must
+    /// leave every other family unchanged, so without provenance each
+    /// family's unparsed call block is still dropped from the content.
+    #[test]
+    fn clean_content_markers_still_drops_every_family_tool_block_without_provenance() {
+        assert!(!crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance());
+        assert_eq!(
+            clean_content_markers(r#"a <tool_call>{"name": "f"}</tool_call> b"#),
+            "a  b"
+        );
+        assert_eq!(
+            clean_content_markers(r#"a <|python_tag|>{"name": "f", "parameters": {}}"#),
+            "a"
+        );
+        assert_eq!(
+            clean_content_markers("a <|tool_call>call:f{}<tool_call|> b"),
+            "a call:f{} b"
+        );
+    }
+
     /// #1743 security review: the outer per-turn `<|close|>message<|sep|>`
     /// closer reaches `message.content` on the non-thinking non-streaming
     /// path (no `<|open|>` / `<|close|>` / `<|sep|>` bare-marker sweep runs
