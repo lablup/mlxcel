@@ -34,7 +34,7 @@ use crate::musicgen::registry::MusicLoadOptions;
 const DIT: &str = "dit";
 const DECODER: &str = "decoder";
 /// Score-matrix budget of the DiT's attention, in MiB. A 600 s song peaks at
-/// 9.8 GiB with it and at 15.4 GiB with Metal's default of 512, at the same
+/// 9.8 GiB with it and at 15.4 GiB with Metal's default of 256, at the same
 /// speed and with the same samples.
 const DIT_ATTENTION_MIB: usize = 64;
 
