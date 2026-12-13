@@ -227,7 +227,7 @@ gated_delta_update_precise -> compute_g
 - PR 본문 기준, GB10에서 `--include-ignored --test-threads=1`: 새 `gate_precision` 테스트 2개는 이전 `compute_g`에서 실패하고(gate dtype bf16; prefill 3.25e-2) 수정 후 통과한다(3.6e-3). `models::gated_delta` 26/28, `models::qwen3_5` 79/80, 그리고 `kimi_k3` 36, `sensenova` 36, `qwen3_next` 20, `kimi_linear` 23, `qwen4_exp::parity` 22, `olmo_hybrid` 15, `bailing_moe_v3` 24, `raon` 65 전부 통과. 세 실패(`gated_delta_step_output_shape_and_dtype`, `gated_delta_ops_single_token_output_shape`, `long_probe_draw_sees_the_verify_rope_hazard_and_passes_with_the_fix`)는 이전 코드에서도 똑같이 재현된다.
 - `SenseNova-Loop-9B-4bit`의 `mlxcel-server`(thinking off, temperature 0): 이미지와 텍스트 응답 정상; 동시 요청 두 개가 같은 요청을 순차 실행한 결과와 동일.
 - clippy `-D warnings`(lib, tests), `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py` 통과.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: fe7942c64에서 통과 (main 병합 head, GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 gate_precision 2, gated_delta 20, qwen3_5 62, qwen3_next 26, kimi_linear 25, kimi_k3 120, sensenova 36, qwen4_exp 284, olmo_hybrid 16, bailing_moe_v3 25, raon 75 통과 (합계 691), 0 실패, 36 무시 (`--include-ignored`에서 실패하는 무시 테스트 3개는 구현자 확인 기준 변경 전에도 같은 방식으로 실패), contract 검사와 `cargo fmt --check` 통과
 
 ### B. 성능 벤치마크
 측정하지 않음. 변경은 gated-delta layer 호출마다 elementwise cast 하나를 추가한다.

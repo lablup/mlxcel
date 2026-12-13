@@ -227,7 +227,7 @@ The branch also carries a merge of main (`fe7942c64`), not described here.
 - From the PR body, on GB10 with `--include-ignored --test-threads=1`: the 2 new `gate_precision` tests fail on the previous `compute_g` (gate dtype bf16; prefill 3.25e-2) and pass after (3.6e-3). `models::gated_delta` 26/28, `models::qwen3_5` 79/80, and all of `kimi_k3` 36, `sensenova` 36, `qwen3_next` 20, `kimi_linear` 23, `qwen4_exp::parity` 22, `olmo_hybrid` 15, `bailing_moe_v3` 24, `raon` 65 pass. The three failures (`gated_delta_step_output_shape_and_dtype`, `gated_delta_ops_single_token_output_shape`, `long_probe_draw_sees_the_verify_rope_hazard_and_passes_with_the_fix`) reproduce identically on the previous code.
 - `mlxcel-server` on `SenseNova-Loop-9B-4bit` (thinking off, temperature 0): image and text replies coherent; two concurrent requests identical to the same requests run sequentially.
 - clippy `-D warnings` (lib and tests), `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py` clean.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on fe7942c64 (head merged with main; GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters gate_precision 2, gated_delta 20, qwen3_5 62, qwen3_next 26, kimi_linear 25, kimi_k3 120, sensenova 36, qwen4_exp 284, olmo_hybrid 16, bailing_moe_v3 25, raon 75 passed (691 total), 0 failed, 36 ignored (the three ignored tests that fail under `--include-ignored` fail the same way before this change, per the implementer); contract checks and `cargo fmt --check` green
 
 ### B. Performance Benchmarks
 Not measured. The change adds one elementwise cast per gated-delta layer call.
