@@ -227,8 +227,8 @@ pub(crate) fn gated_delta_into_layer_state(
 /// 4-bit trace (issue #3931). The result also stays float32 rather than
 /// being cast back to `a.dtype`, so the state accumulation stays float32.
 ///
-/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3 (through
-/// [`compute_g_lower_bounded`] with `lower_bound = None`)
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3 and OlmoHybrid
+/// (through [`compute_g_lower_bounded`] with `lower_bound = None`)
 pub fn compute_g(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> UniquePtr<MlxArray> {
     let a_plus_dt = mlxcel_core::add(a, dt_bias);
     let sp = mlxcel_core::astype(&softplus(&a_plus_dt), dtype::FLOAT32);
