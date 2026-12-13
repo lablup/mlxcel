@@ -5989,20 +5989,26 @@ fn attention_dispatch(
 /// (masked scores, softmax), so the live attention transient is a multiple of
 /// this value. The default is per backend ([`DEFAULT_CUDA_CHUNK_BUDGET_MB`],
 /// [`DEFAULT_METAL_CHUNK_BUDGET_MB`]) because that multiple is not.
+///
+/// A model whose sequences need less holds a
+/// [`AttentionChunkBudget`](crate::attention_budget::AttentionChunkBudget);
+/// the environment variable wins over it.
 fn attention_chunk_budget_bytes() -> usize {
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let default = if cfg!(feature = "cuda") {
-            DEFAULT_CUDA_CHUNK_BUDGET_MB
-        } else {
-            DEFAULT_METAL_CHUNK_BUDGET_MB
-        };
+    static EXPLICIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         std::env::var("MLXCEL_ATTENTION_CHUNK_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(default)
-            .saturating_mul(1024 * 1024)
-    })
+    });
+    let default = if cfg!(feature = "cuda") {
+        DEFAULT_CUDA_CHUNK_BUDGET_MB
+    } else {
+        DEFAULT_METAL_CHUNK_BUDGET_MB
+    };
+    explicit
+        .or_else(crate::attention_budget::scoped_mib)
+        .unwrap_or(default)
+        .saturating_mul(1024 * 1024)
 }
 
 /// CUDA's default chunk budget (MiB). 1024 keeps the live multiple to a few

@@ -214,11 +214,20 @@ fn read_safetensors_header(path: &Path) -> Option<serde_json::Map<String, serde_
 }
 
 fn read_safetensors_header_bytes(path: &Path) -> Option<u64> {
+    safetensors_bytes_where(path, |_| true)
+}
+
+/// Bytes of the tensors of one safetensors file whose name `keep` accepts,
+/// from the header alone. `None` when the header cannot be read.
+///
+/// Used by: the footprint functions here and the ACE-Music memory estimate,
+/// whose parts are held at different precisions.
+pub fn safetensors_bytes_where(path: &Path, mut keep: impl FnMut(&str) -> bool) -> Option<u64> {
     let obj = read_safetensors_header(path)?;
     let mut total: u64 = 0;
     for (key, meta) in &obj {
         // The special "__metadata__" key is not a tensor entry.
-        if key == "__metadata__" {
+        if key == "__metadata__" || !keep(key) {
             continue;
         }
         let dtype = meta.get("dtype").and_then(|v| v.as_str())?;
