@@ -204,7 +204,9 @@ fn sizing_config(config: &Value) -> &Value {
 
 fn read_config(model_dir: &Path) -> Option<Value> {
     let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    serde_json::from_str(&config_str).ok()
+    let mut config = serde_json::from_str(&config_str).ok()?;
+    crate::execution::kv_arch::fill_dtype_from_weights(&mut config, model_dir);
+    Some(config)
 }
 
 /// Memory left once the model itself is resident, the budget both stores
