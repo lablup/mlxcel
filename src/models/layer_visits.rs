@@ -70,9 +70,9 @@ impl LayerVisitPlan {
             "num_hidden_layers".to_string(),
             Value::from(self.plan.len()),
         );
-        object.remove("full_attention_interval");
         object.remove("layer_types");
-        // The hybrid classifier counts `*` as an attention layer.
+        // The hybrid classifier counts `*` as an attention layer, and reads
+        // this before `full_attention_interval`.
         let pattern: String = self
             .visit_is_linear
             .iter()

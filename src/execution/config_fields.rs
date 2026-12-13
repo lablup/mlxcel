@@ -32,6 +32,7 @@
 //! therefore cannot change what an already-resolving config resolves to.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -93,6 +94,29 @@ pub(crate) fn nested_text_config(config: &Value) -> Option<&Value> {
             .then(|| config.get("llm_config"))
             .flatten()
     })
+}
+
+/// `model_dir/config.json`, parsed. `None` when it is missing or invalid.
+///
+/// Python's `json` writes `Infinity` / `NaN`, which serde rejects (Nemotron-H
+/// configs carry `time_step_limit: [0.0, Infinity]`), so the text is sanitized
+/// the way the model loaders sanitize it (#2445).
+pub(crate) fn read_config(model_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
+}
+
+/// [`read_config`] for code that sizes per-layer state. A checkpoint whose
+/// loop is declared outside `config.json` comes back with one decoder layer
+/// per visit (#3938).
+///
+/// Used by: `execution::kv_arch`, `execution::memory_estimate`,
+/// `execution::quant_advisor`, `server::prompt_cache::snapshot_sizing`.
+pub(crate) fn read_sizing_config(model_dir: &Path) -> Option<Value> {
+    let config = read_config(model_dir)?;
+    Some(crate::models::ace_music_loop::sizing_config(
+        model_dir, config,
+    ))
 }
 
 /// The decoder section the KV cache rules and the KV sizing read.

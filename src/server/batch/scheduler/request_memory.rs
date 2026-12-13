@@ -102,10 +102,11 @@ impl BatchScheduler {
             .map(|p| p.padded_len as u64)
             .max()
             .unwrap_or(0);
-        let stop_context = if self.context_retention.context_shift {
+        let bound = self.context_bound();
+        let stop_context = if bound.context_shift {
             None
         } else {
-            self.max_kv_size.map(|n| n as u64)
+            bound.max_kv_size.map(|n| n as u64)
         };
         let retained = request_memory::retained_tokens(
             seq.prompt_tokens.len() as u64,

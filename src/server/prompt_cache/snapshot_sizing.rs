@@ -203,8 +203,7 @@ fn sizing_config(config: &Value) -> &Value {
 }
 
 fn read_config(model_dir: &Path) -> Option<Value> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    serde_json::from_str(&config_str).ok()
+    crate::execution::config_fields::read_sizing_config(model_dir)
 }
 
 /// Memory left once the model itself is resident, the budget both stores
@@ -770,7 +769,14 @@ fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
     let loop_plan = crate::models::sensenova_loop::is_sensenova_loop_config(config)
         .then(|| crate::models::sensenova_loop::parse_loop_plan(config).ok())
         .flatten();
+    let spelled = text_config(config)
+        .get("hybrid_override_pattern")
+        .and_then(Value::as_str);
     match loop_plan {
+        // A visit view spells out every visit, `M` for a linear one.
+        None if let Some(pattern) = spelled => {
+            pattern.chars().filter(|kind| *kind == 'M').count() as u64
+        }
         Some(plan) => plan
             .visit_is_linear
             .iter()

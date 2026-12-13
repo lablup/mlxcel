@@ -2452,6 +2452,12 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     let is_decider2 = parsed_config
         .as_ref()
         .is_some_and(|c| c.get("model_type").and_then(|m| m.as_str()) == Some("decider2"));
+    // ACE-Music's loop constants and initial state are bf16, and its reference
+    // runs the decoder in bf16, so an unquantized checkpoint stays bf16 too
+    // (#3938).
+    let is_ace_music = parsed_config
+        .as_ref()
+        .is_some_and(|c| crate::models::ace_music_loop::is_ace_music_lm(model_dir, c));
 
     let mut weights = if is_gemma4 {
         load_gemma4_text_weights(model_dir)?
@@ -2593,6 +2599,7 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
         && !is_nanochat
         && !is_limite
         && !is_decider2
+        && !is_ace_music
     {
         let had_bf16 = if per_tensor_fp8 {
             convert_bf16_weights_with_keep(&mut weights, crate::models::is_per_tensor_fp8_sidecar)

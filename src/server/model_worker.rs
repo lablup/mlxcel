@@ -813,7 +813,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 
                 // The dispatch thread refuses an over-long text prompt before
                 // SSE headers against the bound this scheduler enforces (#2877).
-                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
+                batch_metrics
+                    .publish_prompt_admission_bound(model.bounded_context(effective_max_kv_size));
 
                 tracing::info!(
                     "Starting BatchScheduler (max_batch_size={}, \

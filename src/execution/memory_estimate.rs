@@ -906,7 +906,8 @@ fn resolve_weight_bytes(model_dir: &Path) -> (u64, WeightsSource) {
         return (external.resident_bytes(), WeightsSource::ExactSafetensors);
     }
     if let Some(b) = weight_footprint_bytes(model_dir) {
-        return (b, WeightsSource::ExactSafetensors);
+        let looped = crate::models::ace_music_loop::resident_bytes(model_dir);
+        return (b.saturating_add(looped), WeightsSource::ExactSafetensors);
     }
     if let Some(b_gib) = estimate_model_params_billions(model_dir) {
         // Analytical estimate is in billions of parameters; convert to
@@ -1119,9 +1120,7 @@ pub fn kv_cache_params_from_path(
     int8_kv: bool,
     batch: u64,
 ) -> Option<KvCacheParams> {
-    let config_path = model_dir.join("config.json");
-    let config_str = std::fs::read_to_string(&config_path).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&config_str).ok()?;
+    let config = config_fields::read_sizing_config(model_dir)?;
     let text_cfg = config_fields::text_config(&config);
 
     let num_layers = config_fields::get_u64(text_cfg, config_fields::LAYER_COUNT_KEYS)?;
@@ -1232,6 +1231,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Qwen35MoeVLM => "qwen3_5_moe_vlm",
         ModelType::Qwen4ExpVLM => "qwen4_exp_vlm",
         ModelType::SenseNovaLoopVLM => "sensenova_loop_vlm",
+        ModelType::AceMusicLM => "ace_music_lm",
         ModelType::Gemma => "gemma",
         ModelType::Gemma2 => "gemma2",
         ModelType::Gemma3 => "gemma3",

@@ -81,6 +81,26 @@ impl Qwen35Model {
         h
     }
 
+    /// The hidden state after every visit of one uncached forward, for parity
+    /// tests against a reference that records the same.
+    #[cfg(test)]
+    pub(crate) fn visit_states(&self, input_ids: &MlxArray) -> Vec<UniquePtr<MlxArray>> {
+        let mut caches = self.make_internal_caches();
+        let mut states = Vec::new();
+        // One row and no mask: the attention layers apply MLX's causal mode.
+        self.run_visits(
+            self.embed_tokens.forward(input_ids),
+            caches.len(),
+            || vec![0],
+            |visit, layer, h| {
+                let out = layer.forward(h, None, &mut caches[visit], None);
+                states.push(mlxcel_core::copy(&out));
+                out
+            },
+        );
+        states
+    }
+
     /// The hard limit on token positions, when the installed loop has one.
     ///
     /// Used by: `LoadedModel::position_limit` and the over-limit refusals.

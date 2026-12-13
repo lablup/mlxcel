@@ -125,6 +125,17 @@ of this repository; the published checkpoint is licensed separately by its
 authors.
 
 
+ACE-Music language model (ACE-Music)
+------------------------------------
+
+The looped language model in src/models/ace_music_loop.rs and the state
+injection in src/models/loop_boundary.rs are translated from
+acemusic/lm/flash_loop.py and acemusic/lm/loop_config.py of ACE-Music (commit
+d51f48d9), licensed under the Apache License, Version 2.0. That repository
+ships no NOTICE file. No model weights are part of this repository; the
+published checkpoint is licensed separately by its authors.
+
+
 Depth Pro 2 (mlx-vlm, Apple ml-depth-pro-2)
 -------------------------------------------
 

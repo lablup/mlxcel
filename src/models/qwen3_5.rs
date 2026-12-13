@@ -2714,7 +2714,16 @@ impl Qwen35Model {
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, Qwen35Config), String> {
+        crate::models::ace_music_loop::refuse_plain_load(model_dir.as_ref())?;
         Self::load_impl(model_dir.as_ref(), None)
+    }
+
+    /// [`Self::load`] for a loader that installs a looped plan on the result
+    /// ([`Self::install_visits`]): until it does, each layer runs once.
+    ///
+    /// Used by: `ace_music_loop::load`
+    pub(crate) fn load_physical_layers(model_dir: &Path) -> Result<(Self, Qwen35Config), String> {
+        Self::load_impl(model_dir, None)
     }
 
     /// Load an exported text backbone: a checkpoint saved from the inner
@@ -2736,6 +2745,7 @@ impl Qwen35Model {
         model_dir: P,
         extra_quantization: Option<&serde_json::Value>,
     ) -> Result<(Self, Qwen35Config), String> {
+        crate::models::ace_music_loop::refuse_plain_load(model_dir.as_ref())?;
         Self::load_impl(
             model_dir.as_ref(),
             Some(TextBackbone {
@@ -4304,6 +4314,7 @@ impl Qwen35StageModel {
         filter: &LayerFilter,
         stage_index: usize,
     ) -> Result<Self, String> {
+        crate::models::ace_music_loop::refuse_plain_load(model_dir)?;
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
@@ -5709,3 +5720,4 @@ mod qwen3_5_prefill_memory_tests;
 
 #[path = "qwen3_5_visits.rs"]
 mod qwen3_5_visits;
+pub(crate) use qwen3_5_visits::LoopInstall;

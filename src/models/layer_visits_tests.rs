@@ -53,7 +53,6 @@ fn the_kv_view_declares_visits() {
     let view = plan.kv_config_view(&text).expect("view");
     assert_eq!(view["num_hidden_layers"], 20);
     assert_eq!(view["hidden_size"], 8);
-    assert!(view.get("full_attention_interval").is_none());
     assert!(view.get("layer_types").is_none());
     assert_eq!(view["hybrid_override_pattern"], "MMM*MMM*MMM*MMM*MMM*");
     assert!(plan.kv_config_view(&json!("text")).is_none());
