@@ -36,7 +36,8 @@
 //! forward the same pieces from the same KV state are bitwise identical, so a
 //! hit whose adopted prefix ends on a split point of the cold plan reproduces
 //! the cold run exactly ([`PrefillPlan::reproduces`]). `docs/CONTINUOUS_BATCHING.md`
-//! records the measured divergence of a hit that does not. An operator who
+//! records the measured divergence of a hit that does not, including a chained
+//! chat turn that adopts the previous turn's boundary (#3930). An operator who
 //! needs the unsplit shape of a snapshot family's cold prefill sets
 //! `MLXCEL_DISABLE_BOUNDARY_SNAPSHOT=1`.
 

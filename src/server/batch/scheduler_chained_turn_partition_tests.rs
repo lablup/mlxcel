@@ -29,7 +29,6 @@
 
 use super::scheduler_model_owned_cache_tests::{prompt, test_store};
 use super::scheduler_prompt_cache_plan_tests::{plan_scheduler, run_turn};
-use super::*;
 use std::ops::Range;
 
 /// Turn 1's history (the rendering without its generation prompt).
