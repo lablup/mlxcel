@@ -202,7 +202,15 @@ async fn wait_for_health(client: &reqwest::Client, base: &str, server: &mut Serv
                 server_log(server)
             );
         }
-        if let Ok(response) = client.get(format!("{base}/v1/models")).send().await
+        // The client has no default timeout, so a server that accepts the
+        // connection but never answers would otherwise hold this probe, and
+        // the deadline above, forever.
+        let probe = client
+            .get(format!("{base}/v1/models"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        if let Ok(response) = probe
             && response.status().is_success()
         {
             return;
