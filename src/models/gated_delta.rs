@@ -1064,7 +1064,8 @@ pub fn gated_delta_update(
 /// the values it used before, so their graphs and numerics do not move.
 ///
 /// Used by: OlmoHybrid (`beta_scale = 2.0` when `linear_allow_neg_eigval`,
-/// `preserve_precision = true`), [`gated_delta_update`],
+/// `preserve_precision = true`), Qwen3.5 (`preserve_precision` for a loop that
+/// asks for it), [`gated_delta_update`],
 /// [`gated_delta_update_with_lower_bound`]
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_with_options(

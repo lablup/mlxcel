@@ -87,6 +87,11 @@ fn shared_budget_enforcement_stays_wired_into_scheduler_paths() {
         "model worker must install the resolved unified context window as the shared scheduler budget"
     );
     assert!(
+        worker.contains("letslot_max_kv_size=effective_max_kv_size")
+            && !worker.contains("leteffective_max_kv_size=effective_max_kv_size"),
+        "a model's per-sequence position limit must size the slots, not shrink the shared budget"
+    );
+    assert!(
         worker.contains("batch_metrics.publish_runtime_context_geometry("),
         "a post-load non-batching clamp must publish its restored whole-window geometry"
     );

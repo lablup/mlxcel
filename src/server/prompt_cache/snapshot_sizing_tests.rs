@@ -286,6 +286,65 @@ fn sensenova_loop_sizes_snapshots_by_visit() {
     assert_eq!(state_checkpoint_bytes(&looped), plain_checkpoint / 24 * 42);
 }
 
+/// A family that keeps the GatedDeltaNet state in float32 says so through
+/// `linear_state_dtype`; only the recurrent state doubles, not the convolution
+/// windows, and a config without the key keeps the two-byte estimate.
+#[test]
+fn a_float32_state_marker_widens_only_the_recurrent_state() {
+    let text = |dtype: Option<&str>| {
+        let mut text = json!({
+            "model_type": "qwen3_5_text",
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4
+        });
+        if let Some(dtype) = dtype {
+            text[LINEAR_STATE_DTYPE_KEY] = json!(dtype);
+        }
+        json!({"model_type": "qwen3_5", "text_config": text})
+    };
+    // Three linear layers. State: 2 * 8 * 8 elements. Window: 3 rows of
+    // (2 * 1 * 8 + 2 * 8) values at two bytes.
+    let (state, window) = (2 * 8 * 8, 3 * (2 * 8 + 2 * 8) * 2);
+    assert_eq!(
+        qwen3_next_fixed_state_bytes(&text(None)),
+        3 * (state * 2 + window)
+    );
+    assert_eq!(
+        qwen3_next_fixed_state_bytes(&text(Some("float32"))),
+        3 * (state * 4 + window)
+    );
+    assert_eq!(
+        qwen3_next_fixed_state_bytes(&text(Some("bfloat16"))),
+        qwen3_next_fixed_state_bytes(&text(None))
+    );
+}
+
+/// A visit view spells every visit out in `hybrid_override_pattern`; the
+/// linear count is its `M` characters, whatever the layer count says.
+#[test]
+fn a_spelled_visit_pattern_sets_the_linear_state_count() {
+    let mut config = json!({
+        "model_type": "qwen3_5",
+        "text_config": {"hybrid_override_pattern": "MMM*MMM*MMM*"}
+    });
+    assert_eq!(linear_state_count(&config, 4, 4), 9);
+    config["text_config"]["hybrid_override_pattern"] = json!("*");
+    assert_eq!(linear_state_count(&config, 4, 4), 0);
+    config["text_config"]
+        .as_object_mut()
+        .expect("object")
+        .remove("hybrid_override_pattern");
+    assert_eq!(linear_state_count(&config, 4, 4), 3);
+}
+
 /// Sizing reads the untrusted `config.json` at startup: a SenseNova-Loop
 /// config with a hostile loop count or layer count must size promptly (the
 /// plan is refused and the closed-form linear count applies), not loop over

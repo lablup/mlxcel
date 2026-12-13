@@ -188,6 +188,8 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // runtime, and the server refuses tensor parallelism for it at
         // startup (#3217). This arm only keeps the dispatch table total.
         ModelType::SenseNovaLoopVLM => "sensenova_loop",
+        // Refused at startup for the same reason (#3938).
+        ModelType::AceMusicLM => "ace_music_lm",
         ModelType::Gemma | ModelType::PaliGemmaVLM => "gemma",
         ModelType::Gemma2 => "gemma2",
         ModelType::Gemma3 | ModelType::Gemma3VLM => "gemma3",

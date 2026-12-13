@@ -160,6 +160,7 @@ pub(crate) fn parse_optional_eos_token_ids(value: &Option<serde_json::Value>) ->
 }
 
 // Model implementations (mlxcel-core based)
+pub(crate) mod ace_music_loop;
 pub mod afmoe;
 pub mod apertus;
 pub mod arcee;
@@ -276,6 +277,7 @@ pub mod laguna;
 pub mod laguna_layers;
 pub mod laguna_sanitize;
 pub mod laguna_speculative;
+pub mod layer_visits;
 pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
@@ -292,6 +294,8 @@ pub mod llama_nemotron_vl_embedding;
 pub(crate) mod llama_nemotron_vl_tiling;
 pub mod longcat_flash_ngram;
 pub mod longcat_flash_sparse;
+pub(crate) mod loop_boundary;
+pub mod looped_runtime;
 pub mod mamba;
 pub mod mamba2;
 pub mod mellum;
@@ -659,6 +663,7 @@ pub enum ModelType {
     Qwen35MoeVLM,      // Qwen 3.5 MoE VLM
     Qwen4ExpVLM,       // Qwen3.8-Flash-Next (qwen4_exp): QSA + hyper-connections + n-gram PLE + MoE
     SenseNovaLoopVLM,  // SenseNova-Loop (sensenova_loop): looped Qwen 3.5 decoder + mHC
+    AceMusicLM,        // ACE-Music language model (qwen3_5 + loop/): looped Qwen 3.5 decoder
     Gemma,             // Gemma 1
     Gemma2,            // Gemma 2
     Gemma3,            // Gemma 3 (text-only)
@@ -1053,6 +1058,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen35MoeVLM,
     ModelType::Qwen4ExpVLM,
     ModelType::SenseNovaLoopVLM,
+    ModelType::AceMusicLM,
     ModelType::Gemma,
     ModelType::Gemma2,
     ModelType::Gemma3,
@@ -1373,6 +1379,7 @@ impl ModelType {
                 "SenseNova-Loop VLM (looped Qwen 3.5 decoder + mHC routing)",
                 "Qwen VLM",
             ),
+            ModelType::AceMusicLM => ("ACE-Music language model (looped Qwen 3.5)", "Qwen"),
 
             // ----- Gemma (text) -----
             ModelType::Gemma => ("Gemma 1", "Gemma"),
@@ -1894,6 +1901,7 @@ mod metadata_tests {
             Qwen35MoeVLM,
             Qwen4ExpVLM,
             SenseNovaLoopVLM,
+            AceMusicLM,
             Gemma,
             Gemma2,
             Gemma3,

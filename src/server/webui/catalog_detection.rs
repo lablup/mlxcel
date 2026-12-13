@@ -111,6 +111,12 @@ impl ModelDetectionProbes for BoundedCatalogDetectionProbes {
                 .any(|prefix| key.starts_with(prefix))
         }))
     }
+
+    fn has_ace_music_loop(&self, model_path: &Path) -> bool {
+        crate::models::ace_music_loop::LOOP_MARKERS
+            .iter()
+            .any(|marker| rooted_regular_file_exists(model_path, marker))
+    }
 }
 
 fn bounded_weight_prefix(model_path: &Path, prefix: &str) -> anyhow::Result<bool> {

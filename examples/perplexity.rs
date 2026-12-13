@@ -91,6 +91,13 @@ fn main() -> Result<()> {
         .map(|ids| ids.into_iter().take(1).map(|t| t as i32).collect())
         .unwrap_or_default();
 
+    if let Some(limit) = model.position_limit() {
+        anyhow::ensure!(
+            chunk_tokens.saturating_add(bos_prefix.len()) <= limit,
+            "CHUNK_TOKENS {chunk_tokens} does not fit the {limit} positions this model has"
+        );
+    }
+
     let mut total_nll = 0.0f64;
     let mut total_tok = 0usize;
 

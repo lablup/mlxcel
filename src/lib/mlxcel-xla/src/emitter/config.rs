@@ -2200,6 +2200,7 @@ impl Config {
     pub fn from_json(model_dir: &std::path::Path) -> Result<Self, String> {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        refuse_looped_qwen3_5(model_dir, &s)?;
         let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
         if let Some(layout) = config.validate_recurrent_checkpoint(model_dir)? {
             super::falcon_h1_config::adopt_checkpoint_layout(&mut config, layout)
@@ -2420,9 +2421,46 @@ impl Config {
     }
 }
 
+/// `Err` for a `qwen3_5` checkpoint with a `loop/` directory beside its weights
+/// (the ACE-Music language model, #3938). Its `config.json` does not mention
+/// the loop, so this backend would run the layers once each.
+fn refuse_looped_qwen3_5(model_dir: &std::path::Path, config_json: &str) -> Result<(), String> {
+    let looped = ["config.json", "weights.safetensors"]
+        .iter()
+        .any(|file| model_dir.join("loop").join(file).is_file());
+    if !looped {
+        return Ok(());
+    }
+    let model_type = serde_json::from_str::<serde_json::Value>(config_json)
+        .ok()
+        .and_then(|config| config.get("model_type")?.as_str().map(str::to_owned));
+    match model_type.as_deref() {
+        Some("qwen3_5" | "qwen3_5_text") => Err(format!(
+            "{}: the XLA backend does not support the ACE-Music looped language model; use the \
+             MLX backend",
+            model_dir.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_qwen3_5_directory_with_a_loop_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = r#"{"model_type":"qwen3_5"}"#;
+        assert_eq!(refuse_looped_qwen3_5(dir.path(), config), Ok(()));
+        std::fs::write(dir.path().join("config.json"), config).expect("config.json");
+        std::fs::create_dir(dir.path().join("loop")).expect("loop dir");
+        std::fs::write(dir.path().join("loop/config.json"), "{}").expect("loop config");
+        let error = Config::from_json(dir.path()).expect_err("refused");
+        assert!(error.contains("ACE-Music"), "{error}");
+        let other = r#"{"model_type":"llama"}"#;
+        assert_eq!(refuse_looped_qwen3_5(dir.path(), other), Ok(()));
+    }
 
     /// issue #2889: the native ROCm GEMV kernel hardcodes the 4-bit /
     /// group-64 packing, so any other quantization keeps the f16 path.

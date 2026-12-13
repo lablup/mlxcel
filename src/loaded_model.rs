@@ -65,6 +65,10 @@ pub enum LoadedModel {
     /// over a looped, mHC-routed text decoder. A variant of its own so every
     /// MTP / DFlash / tensor-parallel arm keyed on `Qwen35VLM` leaves it out.
     SenseNovaLoopVLM(vision::Qwen35VLModel),
+    /// ACE-Music's language model (#3938): the Qwen 3.5 text decoder with a
+    /// looped plan installed. Its own variant so the speculative arms matched
+    /// on `Qwen35` never take it.
+    AceMusicLM(models::Qwen35Model),
     Qwen2Moe(models::Qwen2MoeModel),
     Gemma(models::GemmaModel),
     Gemma2(models::Gemma2Model),
@@ -330,6 +334,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Qwen35MoeVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Qwen4ExpVLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::SenseNovaLoopVLM(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::AceMusicLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Qwen2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma2(inner) => LanguageModel::$method(inner, $($arg),*),

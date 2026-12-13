@@ -3280,3 +3280,36 @@ fn glm5_3_flash_config_detects_glm5_next_with_native_video() {
         (64, 4)
     );
 }
+
+/// ACE-Music (#3938): its language model declares `qwen3_5` and differs from a
+/// plain Qwen 3.5 checkpoint only by the `loop/config.json` beside the
+/// weights. Loading it as plain Qwen 3.5 runs the 24 physical layers once
+/// each and produces wrong output without an error.
+#[test]
+fn qwen3_5_directory_with_a_loop_config_is_not_plain_qwen3_5() {
+    let dir = tempfile::tempdir().expect("model dir");
+    fs::create_dir(dir.path().join("loop")).expect("loop dir");
+    fs::write(
+        dir.path().join("loop/config.json"),
+        r#"{"layout": [8, 8, 8], "depth": 2, "injection": "orthoinj", "ortho_eps": 1e-6}"#,
+    )
+    .expect("loop config");
+    // No vision tensor, as released: this is what routes it to the text model.
+    fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map": {"language_model.model.norm.weight": "model.safetensors"}}"#,
+    )
+    .expect("index");
+    for config in [
+        // The released shape: a vision_config and no vision tensors.
+        json!({"model_type": "qwen3_5", "vision_config": {"depth": 24},
+            "text_config": {"model_type": "qwen3_5_text", "num_hidden_layers": 24}}),
+        json!({"model_type": "qwen3_5", "num_hidden_layers": 24}),
+        json!({"model_type": "qwen3_5_text", "num_hidden_layers": 24}),
+    ] {
+        fs::write(dir.path().join("config.json"), config.to_string()).expect("config");
+        let detected = super::get_model_type(dir.path()).expect("detected");
+        assert_ne!(detected, ModelType::Qwen35, "{config}");
+        assert_ne!(detected, ModelType::Qwen35VLM, "{config}");
+    }
+}

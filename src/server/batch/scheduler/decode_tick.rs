@@ -54,10 +54,14 @@ pub(super) fn injected_lookahead_read_failure() -> Result<(), String> {
 impl BatchScheduler {
     /// The scheduler's KV bound and context-shift setting, as the shared
     /// finish step's context-bound stop (#1472) reads them.
+    ///
+    /// A model with a fixed position table tightens the bound, and shifting
+    /// cannot move past it, because trimming does not lower token positions.
     pub(super) fn context_bound(&self) -> ContextBound {
+        let model = self.engine.model();
         ContextBound {
-            max_kv_size: self.max_kv_size,
-            context_shift: self.context_retention.context_shift,
+            max_kv_size: model.bounded_context(self.max_kv_size),
+            context_shift: self.context_retention.context_shift && model.position_limit().is_none(),
         }
     }
 

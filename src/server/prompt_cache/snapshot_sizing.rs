@@ -26,7 +26,8 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::execution::config_fields::{
-    HEAD_DIM_KEYS, HIDDEN_SIZE_KEYS, LAYER_COUNT_KEYS, NUM_HEADS_KEYS, get_u64, text_config,
+    HEAD_DIM_KEYS, HIDDEN_SIZE_KEYS, LAYER_COUNT_KEYS, LINEAR_STATE_DTYPE_KEY, NUM_HEADS_KEYS,
+    get_u64, text_config,
 };
 use crate::execution::kv_arch::{
     KvArchKind, KvSizing, estimate_kv_arch_from_config, estimate_kv_arch_unwindowed_from_config,
@@ -203,10 +204,7 @@ fn sizing_config(config: &Value) -> &Value {
 }
 
 fn read_config(model_dir: &Path) -> Option<Value> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    let mut config = serde_json::from_str(&config_str).ok()?;
-    crate::execution::kv_arch::fill_dtype_from_weights(&mut config, model_dir);
-    Some(config)
+    crate::execution::config_fields::read_sizing_config(model_dir)
 }
 
 /// Memory left once the model itself is resident, the budget both stores
@@ -587,34 +585,7 @@ fn checkpoint_budget(
 /// stored dtype (float32), the convolution windows and, for `qwen4_exp`, the
 /// PLE window. The attention KV and the QSA index are not part of it.
 fn state_checkpoint_bytes(config: &Value) -> usize {
-    qwen3_next_checkpoint_bytes(config).saturating_add(qwen4_exp_state_bytes(config, 0))
-}
-
-/// [`qwen3_next_fixed_state_bytes`] with the state at float32, which is how
-/// the GatedDeltaNet kernels keep it, and the windows at the stream dtype.
-fn qwen3_next_checkpoint_bytes(config: &Value) -> usize {
-    let bf16 = qwen3_next_fixed_state_bytes(config);
-    if bf16 == 0 {
-        return 0;
-    }
-    let text = text_config(config);
-    let num_layers = get_u64(text, LAYER_COUNT_KEYS).unwrap_or(0);
-    let interval = get_u64(text, &["full_attention_interval"])
-        .filter(|v| *v > 0)
-        .unwrap_or(1);
-    let linear_layers = linear_state_count(config, num_layers, interval);
-    let key_head_dim = get_u64(text, &["linear_key_head_dim"])
-        .or_else(|| get_u64(text, HEAD_DIM_KEYS))
-        .unwrap_or(128);
-    let value_head_dim = get_u64(text, &["linear_value_head_dim"]).unwrap_or(key_head_dim);
-    let value_heads = get_u64(text, &["linear_num_value_heads"]).unwrap_or(64);
-    // The bf16 estimate counted the state at two bytes per element; add the
-    // other two.
-    let state_elems = value_heads
-        .saturating_mul(value_head_dim)
-        .saturating_mul(key_head_dim);
-    let extra = state_elems.saturating_mul(2).saturating_mul(linear_layers);
-    bf16.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX))
+    qwen3_next_state_bytes(config, FLOAT32_BYTES).saturating_add(qwen4_exp_state_bytes(config, 0))
 }
 
 /// The per-entry state a family carries besides its attention KV.
@@ -772,7 +743,14 @@ fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
     let loop_plan = crate::models::sensenova_loop::is_sensenova_loop_config(config)
         .then(|| crate::models::sensenova_loop::parse_loop_plan(config).ok())
         .flatten();
+    let spelled = text_config(config)
+        .get("hybrid_override_pattern")
+        .and_then(Value::as_str);
     match loop_plan {
+        // A visit view spells out every visit, `M` for a linear one.
+        None if let Some(pattern) = spelled => {
+            pattern.chars().filter(|kind| *kind == 'M').count() as u64
+        }
         Some(plan) => plan
             .visit_is_linear
             .iter()
@@ -784,7 +762,22 @@ fn linear_state_count(config: &Value, num_layers: u64, interval: u64) -> u64 {
     }
 }
 
+/// Bytes per element of a float32 recurrent state.
+const FLOAT32_BYTES: u64 = 4;
+
+/// The GatedDeltaNet state a snapshot of the Qwen3-Next and Qwen 3.5 families
+/// is budgeted for: two bytes per element, unless the family stores float32.
 fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
+    let float32 = text_config(config)
+        .get(LINEAR_STATE_DTYPE_KEY)
+        .and_then(Value::as_str)
+        == Some("float32");
+    qwen3_next_state_bytes(config, if float32 { FLOAT32_BYTES } else { 2 })
+}
+
+/// The GatedDeltaNet state of every linear layer at `state_width` bytes per
+/// element, plus the convolution windows at two (the bf16 activation dtype).
+fn qwen3_next_state_bytes(config: &Value, state_width: u64) -> usize {
     let text = text_config(config);
     if !model_types(config)
         .iter()
@@ -821,7 +814,9 @@ fn qwen3_next_fixed_state_bytes(config: &Value) -> usize {
     let conv_elems = conv_kernel_dim
         .saturating_sub(1)
         .saturating_mul(key_dim.saturating_mul(2).saturating_add(value_dim));
-    let bytes_per_layer = state_elems.saturating_add(conv_elems).saturating_mul(2);
+    let bytes_per_layer = state_elems
+        .saturating_mul(state_width)
+        .saturating_add(conv_elems.saturating_mul(2));
     usize::try_from(bytes_per_layer.saturating_mul(linear_layers)).unwrap_or(usize::MAX)
 }
 
