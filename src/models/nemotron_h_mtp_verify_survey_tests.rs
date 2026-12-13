@@ -24,6 +24,9 @@
 //! `MTP_VERIFY_SURVEY_WIDTHS` (default `2,3,4`) picks the block widths. The
 //! first Mamba, attention and MoE layer are surveyed, plus the head. Every
 //! verdict is one `SUBOP` line (see [`crate::models::mtp_verify_subop_survey`]).
+//! A projection is surveyed through `block_projection`, the call the verify
+//! forward makes; its `.matmul` twin is the layer's own forward over the
+//! block, and a `KIND` line says whether the layer is dense or quantized.
 //!
 //! `nemotron_h_block_verify_probe_and_cost` then runs the family's own
 //! block-versus-chain probe for every plan in `MTP_VERIFY_SURVEY_PLANS`
@@ -37,13 +40,26 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{BlockType, NemotronHMixer, NemotronHModel, NemotronLayerCache};
 use crate::LoadedModel;
-use crate::models::mtp_block_verify::MtpVerifyMode;
+use crate::models::mtp_block_verify::{MtpVerifyMode, block_dense, block_projection};
 use crate::models::mtp_verify_subop_survey::{
     SubopVerdict, env_list, median_of, plans_from_env, row_of, survey, survey_with,
 };
 use crate::models::speculative_exactness_draws as draws;
 
 const REPS: usize = 9;
+
+/// One `KIND` line: whether a surveyed projection is dense or quantized. The
+/// `.matmul` verdicts are the layer's own forward over the block, which for a
+/// dense layer is `matmul` (cuBLASLt at several rows on CUDA); the plain ones
+/// go through `block_projection`, as the verify forward does (issue #3912).
+fn kind(name: &str, linear: &mlxcel_core::layers::UnifiedLinear) {
+    let kind = if linear.is_quantized() {
+        "quantized"
+    } else {
+        "dense"
+    };
+    println!("KIND\t{name}\t{kind}");
+}
 
 fn eval(array: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
     mlxcel_core::eval(&array);
@@ -87,18 +103,26 @@ fn survey_layer(model: &NemotronHModel, index: usize, x: &MlxArray, out: &mut Ve
     let normed = eval(layer.norm.forward(x));
     match &layer.mixer {
         NemotronHMixer::Attention(attn) => {
+            kind(&tag("attn.q_proj"), &attn.q_proj);
+            push(survey(
+                &tag("attn.q_proj.matmul"),
+                &normed,
+                1,
+                REPS,
+                |x, _| attn.q_proj.forward(x),
+            ));
             push(survey(&tag("attn.q_proj"), &normed, 1, REPS, |x, _| {
-                attn.q_proj.forward(x)
+                block_projection(&attn.q_proj, x)
             }));
             push(survey(&tag("attn.k_proj"), &normed, 1, REPS, |x, _| {
-                attn.k_proj.forward(x)
+                block_projection(&attn.k_proj, x)
             }));
             push(survey(&tag("attn.v_proj"), &normed, 1, REPS, |x, _| {
-                attn.v_proj.forward(x)
+                block_projection(&attn.v_proj, x)
             }));
             let attn_like = eval(attn.q_proj.forward(&normed));
             push(survey(&tag("attn.o_proj"), &attn_like, 1, REPS, |x, _| {
-                attn.o_proj.forward(x)
+                block_projection(&attn.o_proj, x)
             }));
         }
         NemotronHMixer::MLP(mlp) => {
@@ -107,17 +131,26 @@ fn survey_layer(model: &NemotronHModel, index: usize, x: &MlxArray, out: &mut Ve
         NemotronHMixer::MoE(moe) => {
             push(survey(&tag("moe"), &normed, 1, REPS, |x, _| moe.forward(x)));
             let flat = eval(mlxcel_core::reshape(&normed, &[rows, hidden]));
+            let gate = |x: &MlxArray| moe.gate.select(&block_dense(x, &moe.gate.weight));
             push(survey(&tag("moe.gate.indices"), &flat, 0, REPS, |x, _| {
-                moe.gate.forward(x).0
+                gate(x).0
             }));
             push(survey(&tag("moe.gate.scores"), &flat, 0, REPS, |x, _| {
-                moe.gate.forward(x).1
+                gate(x).1
             }));
+            push(survey(
+                &tag("moe.gate.scores.matmul"),
+                &flat,
+                0,
+                REPS,
+                |x, _| moe.gate.forward(x).1,
+            ));
             let indices = eval(moe.gate.forward(&flat).0);
             let expert_input = match &moe.fc1_latent_proj {
                 Some(fc1) => {
+                    kind(&tag("moe.latent_in"), fc1);
                     push(survey(&tag("moe.latent_in"), &flat, 0, REPS, |x, _| {
-                        fc1.forward(x)
+                        block_projection(fc1, x)
                     }));
                     eval(fc1.forward(&flat))
                 }
@@ -141,7 +174,7 @@ fn survey_layer(model: &NemotronHModel, index: usize, x: &MlxArray, out: &mut Ve
                     &expert_input,
                     0,
                     REPS,
-                    |x, _| fc2.forward(x),
+                    |x, _| block_projection(fc2, x),
                 ));
             }
             if let Some(shared) = &moe.shared_experts {
@@ -151,8 +184,16 @@ fn survey_layer(model: &NemotronHModel, index: usize, x: &MlxArray, out: &mut Ve
             }
         }
         NemotronHMixer::Mamba(mamba) => {
+            kind(&tag("mamba.in_proj"), &mamba.in_proj);
+            push(survey(
+                &tag("mamba.in_proj.matmul"),
+                &normed,
+                1,
+                REPS,
+                |x, _| mamba.in_proj.forward(x),
+            ));
             push(survey(&tag("mamba.in_proj"), &normed, 1, REPS, |x, _| {
-                mamba.in_proj.forward(x)
+                block_projection(&mamba.in_proj, x)
             }));
             let projected = eval(mamba.in_proj.forward(&normed));
             let inter = mamba.intermediate_size as i32;
@@ -205,7 +246,7 @@ fn survey_layer(model: &NemotronHModel, index: usize, x: &MlxArray, out: &mut Ve
                 &normed_y,
                 1,
                 REPS,
-                |x, _| mamba.out_proj.forward(x),
+                |x, _| block_projection(&mamba.out_proj, x),
             ));
         }
     }
@@ -335,7 +376,15 @@ fn subops_block_versus_rows(model: &NemotronHModel) {
         println!("{}", verdict.line());
         verdicts.push(verdict);
         let normed = eval(model.norm_f.forward(&last));
-        let verdict = survey("lm_head", &normed, 1, REPS, |x, _| model.lm_head.forward(x));
+        kind("lm_head", &model.lm_head);
+        let verdict = survey("lm_head.matmul", &normed, 1, REPS, |x, _| {
+            model.lm_head.forward(x)
+        });
+        println!("{}", verdict.line());
+        verdicts.push(verdict);
+        let verdict = survey("lm_head", &normed, 1, REPS, |x, _| {
+            block_projection(&model.lm_head, x)
+        });
         println!("{}", verdict.line());
         verdicts.push(verdict);
     }

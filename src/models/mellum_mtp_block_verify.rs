@@ -36,7 +36,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{Attention, DecoderLayer, MLPType, MellumModel, SparseMoeBlock};
 use crate::models::mtp_block_verify::{
-    BlockVerifyPlan, batched_projection, block_or_rows, by_row_groups, rows_of,
+    BlockVerifyPlan, block_or_rows, block_projection, block_tied_head, by_row_groups, rows_of,
 };
 use crate::models::switch_layers::fused_moe_enabled;
 
@@ -77,7 +77,7 @@ impl Attention {
         let (b, rows) = (shape[0], shape[1]);
         let project = |linear: &mlxcel_core::layers::UnifiedLinear, input: &MlxArray| {
             if plan.projections {
-                batched_projection(linear.forward(input))
+                block_projection(linear, input)
             } else {
                 by_row_groups(input, 1, 1, |row, _| linear.forward(row))
             }
@@ -157,7 +157,11 @@ impl SparseMoeBlock {
             return per_row();
         }
         let x_flat = mlxcel_core::reshape(x, &[rows, hidden]);
-        let logits = block_or_rows(plan.router, &x_flat, 0, |x, _| self.gate.forward(x));
+        let logits = if plan.router {
+            block_projection(&self.gate, &x_flat)
+        } else {
+            by_row_groups(&x_flat, 0, 1, |x, _| self.gate.forward(x))
+        };
         let (topk, scores) = self.route(&logits);
         // A decode step on quantized experts takes the fused expert kernel,
         // which has no multi-row form: such a layer runs whole, per row.
@@ -235,7 +239,14 @@ impl MellumModel {
             h = layer.forward_verify_block(&h, cache, plan);
         }
         let normed = block_or_rows(plan.norms, &h, 1, |h, _| self.norm.forward(h));
-        let logits = block_or_rows(plan.head, &normed, 1, |h, _| self.project_normed(h));
+        let logits = if plan.head {
+            match &self.lm_head {
+                Some(head) => block_projection(head, &normed),
+                None => block_tied_head(&self.embed_tokens, &normed),
+            }
+        } else {
+            by_row_groups(&normed, 1, 1, |h, _| self.project_normed(h))
+        };
         (logits, normed)
     }
 }

@@ -5513,3 +5513,82 @@ fn test_fast_rope_single_row_matches_offsets_batch_bitwise_on_cuda() {
         "elements where the batched rotation differs from the single-row one"
     );
 }
+
+/// [#3912] A row of an `M = K` NVFP4 product has the bytes of the `M = 1`
+/// product, at the shapes of the Nemotron 3.5 Super NVFP4 pack's shared
+/// expert (4096 -> 5376 and 5376 -> 4096, group 16, bf16 activations) and
+/// over the widths an MTP verify block has. On CUDA both calls take MLX's
+/// `fp_qmv`, whose per-row code and launch choice (`n_per_thread`) do not
+/// depend on the row count; this pins that, for the block verify's batched
+/// expert and shared-expert products. With and without the pack's per-tensor
+/// `weight_scale_2`, in the `[rows, K]` and `[1, rows, K]` layouts.
+#[cfg(feature = "cuda")]
+#[test]
+fn fp_qmv_multirow_matches_per_row_bitwise() {
+    if !backend_runs_native_nvfp4("fp_qmv_multirow_matches_per_row_bitwise") {
+        return;
+    }
+    random_seed(3912);
+    let (group_size, bits, mode) = (16, 4, "nvfp4");
+    let global_scale = scale_scalar(0.731);
+    for &(k, n) in &[(4096, 5376), (5376, 4096)] {
+        let (w, s) = random_block_float_weight(n, k, group_size, bits, mode);
+        for scaled in [false, true] {
+            let product = |input: &MlxArray| {
+                let scale_ptr = if scaled {
+                    global_scale.as_ref().unwrap() as *const MlxArray
+                } else {
+                    std::ptr::null()
+                };
+                let out = unsafe {
+                    quantized_linear_forward_global_scale(
+                        input,
+                        &w,
+                        &s,
+                        std::ptr::null(),
+                        scale_ptr,
+                        std::ptr::null(),
+                        group_size,
+                        bits,
+                        mode,
+                    )
+                };
+                eval(&out);
+                out
+            };
+            for rows in 2..=4i32 {
+                for lead in [false, true] {
+                    let shape: Vec<i32> = if lead {
+                        vec![1, rows, k]
+                    } else {
+                        vec![rows, k]
+                    };
+                    let x_f32 = unsafe { random_normal(&shape, dtype::FLOAT32, std::ptr::null()) };
+                    let x = astype(&x_f32, dtype::BFLOAT16);
+                    eval(&x);
+                    let block = array_to_raw_bytes(&product(&x));
+                    let row_nbytes = block.len() / rows as usize;
+                    for j in 0..rows {
+                        let xj = if lead {
+                            slice(&x, &[0, j, 0], &[1, j + 1, k])
+                        } else {
+                            slice(&x, &[j, 0], &[j + 1, k])
+                        };
+                        // The decode step's input is its own buffer, not a
+                        // view into the block.
+                        let xj = contiguous(&xj, false);
+                        eval(&xj);
+                        let one = array_to_raw_bytes(&product(&xj));
+                        let j = j as usize;
+                        assert_eq!(
+                            one.as_slice(),
+                            &block[j * row_nbytes..(j + 1) * row_nbytes],
+                            "row {j} of {shape:?} -> {n} nvfp4 (global scale: {scaled}) \
+                             diverged from the single-row fp_qmv"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

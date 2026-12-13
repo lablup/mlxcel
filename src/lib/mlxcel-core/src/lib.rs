@@ -1016,6 +1016,17 @@ mod ffi {
             output_dtype: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
+        /// one-row gemv dispatch in place).
+        /// Used by: `gemv_rows::available`.
+        fn gemv_rows_available() -> bool;
+
+        /// Dense `x [M, K] @ w [N, K]^T`, `M <= 16`, each row with the bytes
+        /// of the one-row `matmul` (#3912): see `gemv_rows::product`.
+        /// `-> Result` as above.
+        /// Used by: `gemv_rows::product`.
+        fn gemv_rows(x: &MlxArray, w: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+
         /// Compiled GeGLU activation: gelu(gate) * x — single fused kernel
         /// Used by: legacy/tests for precise GeGLU
         fn compiled_geglu_activation(gate: &MlxArray, x: &MlxArray) -> UniquePtr<MlxArray>;
@@ -4928,6 +4939,7 @@ pub mod layers;
 // Public so that `server` and `CachePool` consumers can import directly.
 pub mod batched_decode;
 pub mod cache;
+pub mod gemv_rows;
 pub mod row_invariant;
 
 // Pure-Rust wrappers around frequently used FFI entry points.
