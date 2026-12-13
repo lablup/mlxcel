@@ -64,7 +64,7 @@ A `--no-cache-prompt` classic server matched turns 1 and 3 but differed on turn 
 ### 2.4 Code Quality
 
 - **Tests**: five new tests and one extended (section 7). Implementer scoped suites under `gpu-lock` with `--test-threads=1`: 117 passed, 0 failed, 3 ignored (need a real checkpoint). Implementer also ran clippy `-D warnings` (lib and tests, cuda), `cargo fmt --check` and the three `scripts/ci` checks.
-- **Orchestrator gate (clippy plus scoped tests)**: TBD (orchestrator gate)
+- **Orchestrator gate (clippy plus scoped tests)**: passed on 10379ebf9 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; 12 scoped filters (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 passed, 0 failed, 20 ignored; contract checks and `cargo fmt --check` green
 - **Structure**: the segmenting lives in one helper (`run_prefill_segments`) shared by the three adapters, so each adapter only supplies its per-segment forward and its way of reaching the borrowed state. The insert path gained a `SnapshotSource` parameter instead of a second copy of its gates.
 - **Technical Debt**: the B>1 batched burst, the legacy burst and Gemma 4 remain uncovered (section 8).
 
@@ -228,7 +228,7 @@ New tests: `chat_turn_after_a_burst_adopts_the_boundary_snapshot` in `scheduler_
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] Orchestrator gate (clippy plus scoped tests): TBD (orchestrator gate)
+- [x] Orchestrator gate (clippy plus scoped tests): passed on 10379ebf9 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; 12 scoped filters (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 passed, 0 failed, 20 ignored; contract checks and `cargo fmt --check` green
 
 ### Monitoring Required
 - `cached_tokens` on chat turns 2+ of speculative servers on Nemotron-H and Qwen 3.5; the INFO gap line should no longer appear for B=1 slices on covered families.
@@ -246,7 +246,7 @@ New tests: `chat_turn_after_a_burst_adopts_the_boundary_snapshot` in `scheduler_
 
 ### A. Test Results
 - Implementer: scoped suites under `gpu-lock`, `--test-threads=1`: 117 passed, 0 failed, 3 ignored; clippy `-D warnings` (lib and tests, cuda), `cargo fmt --check`, three `scripts/ci` checks.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on 10379ebf9 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; 12 scoped filters (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 passed, 0 failed, 20 ignored; contract checks and `cargo fmt --check` green
 
 ### B. Performance Benchmarks
 - Adoption and output comparison: see 2.2. No throughput or TTFT benchmark was run.

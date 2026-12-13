@@ -64,7 +64,7 @@ GB10, `Mellum2.1-12B-A2.5B-Thinking-MTP`, `--model-draft`는 자기 자신, `MLX
 ### 2.4 코드 품질
 
 - **테스트**: 새 테스트 5개, 확장 1개(7절). 구현자의 범위 테스트(`gpu-lock`, `--test-threads=1`): 117 통과, 0 실패, 3 무시(실제 체크포인트 필요). 구현자는 clippy `-D warnings`(lib와 tests, cuda), `cargo fmt --check`, `scripts/ci` 검사 세 가지도 실행했다.
-- **오케스트레이터 gate (clippy와 범위 테스트)**: TBD (orchestrator gate)
+- **오케스트레이터 gate (clippy와 범위 테스트)**: 10379ebf9에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 범위 필터 12개 (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 통과, 0 실패, 20 무시, contract 검사와 `cargo fmt --check` 통과
 - **구조**: segment 분할은 세 adapter가 공유하는 helper 하나(`run_prefill_segments`)에 있어서, 각 adapter는 segment별 forward와 빌린 상태에 접근하는 방법만 제공한다. insert 경로는 gate를 복제하는 대신 `SnapshotSource` 매개변수를 받는다.
 - **기술 부채**: B>1 batched burst, legacy burst, Gemma 4는 아직 대상이 아니다(8절).
 
@@ -228,7 +228,7 @@ INFO 로그 생략은 "캡처를 시도했다"가 아니라 store의 insert 카�
 ## 8. 후속 조치
 
 ### 필수
-- [ ] 오케스트레이터 gate (clippy와 범위 테스트): TBD (orchestrator gate)
+- [x] 오케스트레이터 gate (clippy와 범위 테스트): 10379ebf9에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 범위 필터 12개 (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 통과, 0 실패, 20 무시, contract 검사와 `cargo fmt --check` 통과
 
 ### 모니터링 필요
 - Nemotron-H와 Qwen 3.5 speculative 서버의 chat 2턴 이후 `cached_tokens`. 대상 계열의 B=1 slice에서는 INFO 공백 로그가 더 이상 나타나지 않아야 한다.
@@ -246,7 +246,7 @@ INFO 로그 생략은 "캡처를 시도했다"가 아니라 store의 insert 카�
 
 ### A. 테스트 결과
 - 구현자: 범위 테스트(`gpu-lock`, `--test-threads=1`) 117 통과, 0 실패, 3 무시. clippy `-D warnings`(lib와 tests, cuda), `cargo fmt --check`, `scripts/ci` 검사 세 가지.
-- 오케스트레이터 gate: TBD (orchestrator gate)
+- 오케스트레이터 gate: 10379ebf9에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 범위 필터 12개 (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 통과, 0 실패, 20 무시, contract 검사와 `cargo fmt --check` 통과
 
 ### B. 성능 벤치마크
 - adopt와 출력 비교: 2.2절 참조. 처리량이나 TTFT 벤치마크는 실행하지 않았다.
