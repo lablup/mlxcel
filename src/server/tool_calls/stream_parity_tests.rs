@@ -1515,3 +1515,41 @@ fn undecided_bare_openers_scan_in_linear_time() {
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+/// A tool-call block of a family the dispatcher tries ahead of Functionary
+/// v3.1 claims the reply when it comes first, so a later bare block is text
+/// that parser keeps; a first `<tool_call>` that wraps a Functionary body
+/// hands later bare blocks to Functionary's extents.
+#[test]
+fn bare_blocks_after_a_claiming_call_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        // Hermes JSON in the first wrapper: the bare block stays text.
+        (
+            format!(
+                "<tool_call>\n{{\"name\": \"f\", \"arguments\": {{}}}}\n</tool_call>\nSee {BARE_G} done."
+            ),
+            format!("See {BARE_G} done."),
+            1,
+        ),
+        // Gemma 4 call first: the same.
+        (
+            format!("<|tool_call>call:f{{}}<tool_call|>\nSee {BARE_G} done."),
+            format!("See {BARE_G} done."),
+            1,
+        ),
+        // A wrapped Functionary body: a later nameless opener runs to the
+        // end, as Functionary drops an unterminated block.
+        (
+            "<tool_call>\n<function=f>{\"x\": 1}</function>\n</tool_call>\nA <function=> B"
+                .to_string(),
+            "A".to_string(),
+            1,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}

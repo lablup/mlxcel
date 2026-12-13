@@ -841,9 +841,9 @@ pub struct StreamFilter {
     bare_capped: bool,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
-    /// A `<tool_call>` block was opened, so the reply's first `<function=`
-    /// sat inside a wrapper: the reply is Qwen3-Coder's.
-    saw_tool_call_wrapper: bool,
+    /// The first `<tool_call>` block opened before any bare opener was
+    /// decided: its body decides which parser claims the reply.
+    wrapper_peek: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -992,7 +992,7 @@ impl StreamFilter {
             bare_close_pending: false,
             bare_capped: false,
             bare_family: None,
-            saw_tool_call_wrapper: false,
+            wrapper_peek: false,
         }
     }
 
@@ -1338,6 +1338,12 @@ impl StreamFilter {
             if self.buffer.is_empty() {
                 break;
             }
+            if self.wrapper_peek
+                && self.state == FilterState::ToolCall
+                && self.peek_wrapper_body(end_of_stream)
+            {
+                break;
+            }
             if self.bare_close_pending && self.state == FilterState::Content {
                 match self.bare_close_step(end_of_stream, &mut acc) {
                     BareClose::Hold => break,
@@ -1370,14 +1376,13 @@ impl StreamFilter {
                     // action alone does not name (#1470).
                     let matched: Option<(&'static str, &'static str)> =
                         canonical_thinking_pair(&self.buffer[..delim_len]);
-                    if matches!(action, DelimiterAction::EnterToolCall)
-                        && &self.buffer[..delim_len] == "<tool_call>"
-                    {
-                        self.saw_tool_call_wrapper = true;
-                    }
+                    let marker = bare::classify_marker(&self.buffer[..delim_len], action);
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied && before == FilterState::Content {
+                        self.note_bare_marker(marker);
+                    }
                     self.after_transition(before, applied, action, &mut acc);
                     if let Some((open, close)) = matched {
                         // Only a real transition counts: a delimiter the ATEM

@@ -39,6 +39,13 @@
 //! Functionary v3.1: every opener starts a block through `</function>`, or
 //! through the end of the stream when it never closes.
 //!
+//! A tool-call block of a family the dispatcher tries ahead of Functionary
+//! v3.1 (a `<tool_call>` whose body is not `<function=`, Gemma 4, MiniMax,
+//! Kimi, DSML, ATEM, Inkling, ...) claims the reply when it comes before any
+//! bare opener, so later bare blocks stay text, as that parser keeps them. A
+//! first `<tool_call>` wrapping `<function=` decides between the two parsers
+//! by its own body, the way `try_functionary_v31` reads the first opener.
+//!
 //! An opener is held until both decisions can be made, for at most
 //! [`MAX_HEADER_HOLD`] bytes; past that it is released as text. A request
 //! that does not parse tool calls keeps a bare block verbatim on both paths,
@@ -54,13 +61,47 @@ use super::{DelimiterAction, Drained, FilterState, MAX_HEADER_HOLD, StreamFilter
 
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
+const WRAP_OPEN: &str = "<tool_call>";
 const WRAP_CLOSE: &str = "</tool_call>";
+
+/// Tool-call openers of the families the dispatcher tries after
+/// Qwen3-Coder (Pythonic, Llama 3.x): their blocks never decide a reply
+/// that also holds a bare `<function=` block.
+const LATER_FAMILY_OPENERS: [&str; 2] = ["<|tool_call_start|>", "<|python_tag|>"];
 
 /// The parser that claims a reply's bare blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BareFamily {
     Qwen3Coder,
     Functionary,
+    /// A parser ahead of both claims the reply: bare blocks are text.
+    Foreign,
+}
+
+/// How a structural marker matched in content bears on bare blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BareMarker {
+    /// A `<tool_call>` wrapper, decided by its body.
+    Wrapper,
+    /// A block of a family the dispatcher tries ahead of Functionary v3.1.
+    Foreign,
+}
+
+/// Classify the delimiter `marker` matched with `action`.
+pub(super) fn classify_marker(marker: &str, action: DelimiterAction) -> Option<BareMarker> {
+    match action {
+        DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(BareMarker::Wrapper),
+        DelimiterAction::EnterToolCall if LATER_FAMILY_OPENERS.contains(&marker) => None,
+        DelimiterAction::EnterToolCall
+        | DelimiterAction::EnterInklingInvoke
+        | DelimiterAction::EnterAtemBlock
+        | DelimiterAction::EnterMuseToolCall => Some(BareMarker::Foreign),
+        // Kimi K3 XTML: `try_kimi_k3` owns a reply that carries its markers.
+        _ if marker.starts_with("<|open|>") || marker.starts_with("<|close|>") => {
+            Some(BareMarker::Foreign)
+        }
+        _ => None,
+    }
 }
 
 /// Whether `try_functionary_v31` declines a reply whose first `<function=`
@@ -131,6 +172,7 @@ impl StreamFilter {
         self.bare_function_calls
             && !self.literal_tool_calls
             && !self.bare_capped
+            && self.bare_family != Some(BareFamily::Foreign)
             && self.state == FilterState::Content
             && !self.harmony_active
             && self.reasoning_tool.is_none()
@@ -157,8 +199,8 @@ impl StreamFilter {
                 head(rest, 2 * MAX_HEADER_HOLD)
             };
             let family = match self.bare_family {
+                Some(BareFamily::Foreign) => return None,
                 Some(family) => Some(family),
-                None if self.saw_tool_call_wrapper => Some(BareFamily::Qwen3Coder),
                 None => functionary_declines(rest, end_of_stream).map(|declines| {
                     if declines {
                         BareFamily::Qwen3Coder
@@ -191,7 +233,7 @@ impl StreamFilter {
                         ),
                     })
                 }
-                None => None,
+                Some(BareFamily::Foreign) | None => None,
             };
             match decided {
                 Some((action, len)) => return Some(BareOpener::Delimiter(pos, len, action)),
@@ -204,6 +246,61 @@ impl StreamFilter {
             }
         }
         None
+    }
+
+    /// Record a structural marker matched in content before any bare opener
+    /// was decided.
+    pub(super) fn note_bare_marker(&mut self, marker: Option<BareMarker>) {
+        if !self.bare_function_calls
+            || self.literal_tool_calls
+            || self.bare_family.is_some()
+            || self.wrapper_peek
+        {
+            return;
+        }
+        match marker {
+            Some(BareMarker::Wrapper) => {
+                self.wrapper_peek = self.state == FilterState::ToolCall;
+            }
+            Some(BareMarker::Foreign) => self.bare_family = Some(BareFamily::Foreign),
+            None => {}
+        }
+    }
+
+    /// Decide the reply's parser from the body of its first `<tool_call>`,
+    /// as the dispatcher does: `try_hermes` (or GLM-4.7, MiniMax M2) claims a
+    /// body that is not `<function=`, and a `<function=` body goes to
+    /// Functionary v3.1 or Qwen3-Coder by [`functionary_declines`]. Returns
+    /// whether to hold the (suppressed) buffer for more text, at most
+    /// `2 * MAX_HEADER_HOLD` bytes; past that the reply is Qwen3-Coder's.
+    pub(super) fn peek_wrapper_body(&mut self, end_of_stream: bool) -> bool {
+        let body = self.buffer.trim_start();
+        let decided = if let Some(rest) = body.strip_prefix(FUNCTION_OPEN) {
+            let rest = if end_of_stream {
+                rest
+            } else {
+                head(rest, 2 * MAX_HEADER_HOLD)
+            };
+            functionary_declines(rest, end_of_stream).map(|declines| {
+                if declines {
+                    BareFamily::Qwen3Coder
+                } else {
+                    BareFamily::Functionary
+                }
+            })
+        } else if end_of_stream || !FUNCTION_OPEN.starts_with(body) {
+            Some(BareFamily::Foreign)
+        } else {
+            None
+        };
+        match decided {
+            None if self.buffer.len() <= 2 * MAX_HEADER_HOLD => true,
+            decided => {
+                self.bare_family = Some(decided.unwrap_or(BareFamily::Qwen3Coder));
+                self.wrapper_peek = false;
+                false
+            }
+        }
     }
 
     /// Inside a bare block only `</function>` ends it.
