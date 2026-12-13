@@ -18,50 +18,45 @@
 //! the classic forward does not provide: a prefill that keeps the post
 //! `norm_f` hidden of every prompt position, a verify forward over the
 //! `[bonus] ++ draft` block that records the Mamba-2 state after every
-//! position, the rollback to any accepted length, and the exactness probe
-//! behind the shared
-//! [`mtp_exactness_gate`](crate::models::speculative_exactness::mtp_exactness_gate).
+//! position, and the rollback to any accepted length. The exactness probe
+//! and the gate behind
+//! [`mtp_exactness_gate`](crate::models::speculative_exactness::mtp_exactness_gate)
+//! live in `nemotron_h_mtp_probe`.
 //!
-//! ## Why the verify forward runs one position at a time
+//! ## How the verify forward runs
 //!
 //! The temperature-0 contract is that a verify block emits the logits the
 //! same number of single-token decode steps would. A Nemotron-H Mamba mixer
 //! does not use the same arithmetic at `T = 1` and at `T > 1`: one token takes
-//! the fused single-step kernel ([`super::NemotronHMamba2Mixer`]'s
-//! `forward_fused` / `ssm_step_kernel`), a longer input takes the chunked SSD
-//! scan, and the two do not agree bit for bit. Every quantized projection adds
-//! its own `M = 1` versus `M = K` kernel split on top. So the verify forward
-//! issues exactly the calls classic decode issues, one `[1, 1]` input after
-//! another through [`NemotronHModel::hidden_layer_stack`], and is equal to the
-//! chain by construction rather than by measurement.
+//! the single-step kernel ([`super::NemotronHMamba2Mixer`]'s `forward_fused` /
+//! `ssm_step_kernel`), a longer input takes the chunked SSD scan, and the two
+//! do not agree bit for bit. So a plain multi-token forward is not a verify
+//! forward. Two forwards are:
 //!
-//! That choice is also what makes the rollback capture free: the conv window
-//! and the SSM state after position `i` are the Mamba cache entries between
-//! step `i` and step `i + 1` (upstream's `_mamba_update_timewise` state
-//! history), and handing them back is a handle copy.
+//! - the **chain** ([`MtpVerifyMode::Chain`]) issues exactly the calls
+//!   classic decode issues, one `[1, 1]` input after another through
+//!   [`NemotronHModel::hidden_layer_stack`], and is equal to the decode chain
+//!   by construction;
+//! - the **block** ([`MtpVerifyMode::Block`], issue #3878) keeps the Mamba
+//!   convolution and SSM step, the KV appends and the attention call on that
+//!   per-position path and runs over the whole block the stateless
+//!   sub-operations its plan names (see `nemotron_h_mtp_block_verify`). A
+//!   sub-operation may be batched only where MLX dispatches the same
+//!   arithmetic at `M = K` as at `M = 1`, which the probe measures per width,
+//!   most batched plan first. A width with no byte-identical plan, a
+//!   one-token verify and `MLXCEL_MTP_VERIFY_BLOCK=0` take the chain.
 //!
-//! The cost is that the target runs `block` decode steps per round whether or
-//! not the drafts are accepted, so this pairing does not make decode faster
-//! than classic decode; it makes the bundled head usable and exact. Batching
-//! a sub-operation across the block is a follow-up, and each one has to keep
-//! [`NemotronHModel::probe_block_chain_exactness`] equal on a real checkpoint.
+//! Either way the rollback capture is free: the conv window and the SSM state
+//! after position `i` are the Mamba cache entries between step `i` and step
+//! `i + 1` (upstream's `_mamba_update_timewise` state history), and handing
+//! them back is a handle copy.
 
 use mlxcel_core::cache::LayerState;
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{LentNemotronCaches, NemotronHModel, NemotronLayerCache, NemotronMambaCache};
-use crate::models::speculative_exactness::{
-    BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
-};
-use crate::models::speculative_exactness_draws as draws;
-
-/// Prompt length of one exactness draw.
-const PROBE_PROMPT_LEN: usize = 16;
-/// Independent (prompt, block) draws one probe run compares.
-const PROBE_DRAWS: usize = 2;
-/// Verify blocks walked per draw, so a rollback-free block feeds the next.
-const PROBE_BLOCKS_PER_DRAW: usize = 2;
+use crate::models::mtp_block_verify::MtpVerifyMode;
 
 /// The Mamba-2 state of one verify block, for
 /// [`NemotronHModel::rollback_speculative_cache_for_sequence`].
@@ -82,7 +77,7 @@ pub(crate) struct NemotronVerifyOutput {
     pub(crate) capture: NemotronSpeculativeCapture,
 }
 
-fn clone_mamba_state(cache: &NemotronMambaCache) -> NemotronMambaCache {
+pub(super) fn clone_mamba_state(cache: &NemotronMambaCache) -> NemotronMambaCache {
     NemotronMambaCache {
         conv_state: cache.conv_state.as_ref().map(|a| mlxcel_core::copy(a)),
         ssm_state: cache.ssm_state.as_ref().map(|a| mlxcel_core::copy(a)),
@@ -162,9 +157,27 @@ impl NemotronHModel {
         })
     }
 
-    /// Verify forward over `tokens` (`[bonus] ++ draft`), one decode step per
-    /// position (see the module docs), recording the Mamba state after each.
-    fn forward_speculative(
+    /// Verify forward over `tokens` (`[bonus] ++ draft`) in `mode` (see the
+    /// module docs), recording the Mamba state after every position.
+    ///
+    /// Used by: [`Self::forward_speculative_with_mode`], the exactness probe
+    /// (`nemotron_h_mtp_probe`), which runs on throwaway caches.
+    pub(super) fn forward_speculative(
+        &self,
+        tokens: &[i32],
+        caches: &mut [NemotronLayerCache],
+        mode: MtpVerifyMode,
+    ) -> NemotronVerifyOutput {
+        match mode {
+            MtpVerifyMode::Block(plan) if tokens.len() >= 2 => {
+                self.forward_speculative_block(tokens, caches, plan)
+            }
+            _ => self.forward_speculative_chain(tokens, caches),
+        }
+    }
+
+    /// The verify forward as one decode step per position.
+    fn forward_speculative_chain(
         &self,
         tokens: &[i32],
         caches: &mut [NemotronLayerCache],
@@ -211,7 +224,9 @@ impl NemotronHModel {
         }
     }
 
-    /// Sequence-routed verify forward.
+    /// Sequence-routed verify forward, as one block where
+    /// [`Self::mtp_verify_mode`] has proven the width and as single-token
+    /// decode steps otherwise.
     ///
     /// Used by: `NemotronHMtpTargetAdapter::verify_forward`.
     pub(crate) fn forward_speculative_for_sequence(
@@ -219,17 +234,35 @@ impl NemotronHModel {
         tokens: &[i32],
         state: Option<&mut [LayerState]>,
     ) -> Result<NemotronVerifyOutput, String> {
+        // Decided before the state is borrowed: a first use of a width runs
+        // the exactness probe, on caches of its own.
+        let mode = self.mtp_verify_mode(tokens.len());
+        self.forward_speculative_with_mode(tokens, state, mode)
+    }
+
+    /// [`Self::forward_speculative_for_sequence`] in an explicit `mode`.
+    ///
+    /// Used by: [`Self::forward_speculative_for_sequence`], the block verify
+    /// tests.
+    pub(crate) fn forward_speculative_with_mode(
+        &self,
+        tokens: &[i32],
+        state: Option<&mut [LayerState]>,
+        mode: MtpVerifyMode,
+    ) -> Result<NemotronVerifyOutput, String> {
         if tokens.is_empty() {
             return Err("Nemotron-H MTP verify: empty block".to_string());
         }
-        self.with_speculative_caches(state, |caches| self.forward_speculative(tokens, caches))
+        self.with_speculative_caches(state, |caches| {
+            self.forward_speculative(tokens, caches, mode)
+        })
     }
 
     /// Rewind `caches` to the first `keep` positions of the block `capture`
     /// describes: every Mamba layer gets the conv window and SSM state it
     /// held after position `keep`, every attention cache drops the
     /// `block_len - keep` rows the rejected positions wrote.
-    fn rollback_speculative(
+    pub(super) fn rollback_speculative(
         caches: &mut [NemotronLayerCache],
         capture: &NemotronSpeculativeCapture,
         keep: usize,
@@ -322,94 +355,5 @@ impl NemotronHModel {
     /// Vocabulary width the config declares.
     pub(crate) fn vocab_size(&self) -> usize {
         self.config.vocab_size
-    }
-
-    /// Whether MTP may engage on this checkpoint at `block_size`.
-    ///
-    /// There is no static kernel prerequisite: the verify forward is the
-    /// decode chain (see the module docs), so the answer is the measured
-    /// [`Self::probe_block_chain_exactness`], memoized per (model, block
-    /// width) through [`mtp_exactness_gate`], which also owns the decline
-    /// log and the `MLXCEL_MTP_ALLOW_INEXACT` override.
-    ///
-    /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate, `speculative_bench`.
-    pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
-        let key = ProbeKey {
-            block_size: block_size as u32,
-            hidden_size: self.config.hidden_size as u32,
-            num_hidden_layers: self.layers.len() as u32,
-        };
-        mtp_exactness_gate(key, || self.probe_block_chain_exactness(block_size))
-    }
-
-    /// Measure, on this loaded checkpoint, whether verify blocks of
-    /// `block_size` produce byte-identical logits to the single-token decode
-    /// chain, with every other block rejected and rolled back first. Both
-    /// arms run on throwaway caches, so no sequence state is touched.
-    ///
-    /// Used by: [`Self::mtp_exactness_allows`].
-    pub fn probe_block_chain_exactness(&self, block_size: usize) -> BlockChainExactness {
-        if block_size < 2 {
-            return BlockChainExactness::NotRun("block width below 2 drafts nothing");
-        }
-        let vocab = self.vocab_size();
-        if vocab < 2 {
-            return BlockChainExactness::NotRun("degenerate vocabulary");
-        }
-        let lengths = draws::prompt_lengths(PROBE_PROMPT_LEN, PROBE_DRAWS, None);
-        draws::run_draws(&lengths, |draw, prompt_len| {
-            let prompt = draws::prompt_tokens(draw, prompt_len, vocab);
-            let walk = draws::block_tokens(draw, block_size * PROBE_BLOCKS_PER_DRAW, vocab);
-
-            let mut chain_caches = NemotronHModel::make_caches(self);
-            let _ = self.last_logits_with_caches(
-                &draws::as_input(&prompt),
-                &mut chain_caches,
-                prompt.len() - 1,
-            );
-            let mut chain_positions = Vec::with_capacity(walk.len());
-            for token in &walk {
-                let logits =
-                    self.forward_with_caches(&draws::as_input(&[*token]), &mut chain_caches);
-                chain_positions.push(draws::position_bytes(&logits, 0));
-            }
-
-            let mut block_caches = NemotronHModel::make_caches(self);
-            let _ = self.last_logits_with_caches(
-                &draws::as_input(&prompt),
-                &mut block_caches,
-                prompt.len() - 1,
-            );
-            let mut block_positions = Vec::with_capacity(walk.len());
-            for (round, block) in walk.chunks(block_size).enumerate() {
-                // Odd rounds reject every draft first: the block is verified
-                // with a wrong tail, rolled back to the bonus, and the real
-                // tail is verified from there, so the rollback is part of
-                // what the comparison clears.
-                if round % 2 == 1 && block.len() > 1 {
-                    let mut wrong = block.to_vec();
-                    for token in &mut wrong[1..] {
-                        *token = (*token + 1) % vocab as i32;
-                    }
-                    let rejected = self.forward_speculative(&wrong, &mut block_caches);
-                    block_positions.push(draws::position_bytes(&rejected.logits, 0));
-                    if Self::rollback_speculative(&mut block_caches, &rejected.capture, 1).is_err()
-                    {
-                        return BlockChainExactness::NotRun("the probe's rollback failed");
-                    }
-                    let out = self.forward_speculative(&block[1..], &mut block_caches);
-                    for index in 0..block.len() - 1 {
-                        block_positions.push(draws::position_bytes(&out.logits, index as i32));
-                    }
-                    continue;
-                }
-                let out = self.forward_speculative(block, &mut block_caches);
-                for index in 0..block.len() {
-                    block_positions.push(draws::position_bytes(&out.logits, index as i32));
-                }
-            }
-            compare_block_against_chain(&block_positions, &chain_positions)
-        })
     }
 }

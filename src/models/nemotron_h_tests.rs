@@ -2052,14 +2052,20 @@ fn raw_bytes(a: &MlxArray) -> Vec<u8> {
     mlxcel_core::array_to_raw_bytes(a)
 }
 
-/// Issue #3260: after a 4-token verify forward, rolling back to `n` kept
-/// positions (`0..=4`) leaves every Mamba conv window, SSM state and KV
+/// Issues #3260, #3878: after a 4-token verify forward, rolling back to `n`
+/// kept positions (`0..=4`) leaves every Mamba conv window, SSM state and KV
 /// offset where a plain forward over the first `n` tokens leaves them, and
-/// the next decode step emits the single-token chain's logits byte for byte.
-/// Run on the fallback slot (offline CLI) and on pool-owned layer state
-/// (server).
+/// the next decode step emits the single-token chain's logits. Run for the
+/// decode-step chain and for the block forward, on the fallback slot (offline
+/// CLI) and on pool-owned layer state (server).
+///
+/// The chain, and the block forward with every sub-operation per row, are
+/// held to the chain's bytes. The fully batched block is held to a tolerance:
+/// which kernels a tiny f32 model dispatches at `M = 4` says nothing about a
+/// real checkpoint, whose byte-identity is the exactness probe's to measure.
 #[test]
 fn mamba_rollback_matches_shorter_forward() {
+    use crate::models::mtp_block_verify::{BlockVerifyPlan, MtpVerifyMode};
     use mlxcel_core::cache::LayerState;
     use mlxcel_core::generate::LanguageModel;
     use mlxcel_core::prefill_plan::PrefillChunk;
@@ -2069,8 +2075,23 @@ fn mamba_rollback_matches_shorter_forward() {
     let block = [4, 5, 6, 7];
     let next = [9];
     let ids = |tokens: &[i32]| mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+    let same_logits = |got: &MlxArray, want: &MlxArray, exact: bool, what: &str| {
+        if exact {
+            assert_eq!(raw_bytes(got), raw_bytes(want), "{what}");
+        } else {
+            let delta = max_abs_diff(got, want);
+            assert!(delta <= 1e-4, "{what}: {delta}");
+        }
+    };
 
-    for pooled in [false, true] {
+    for (mode, exact, pooled) in [
+        (MtpVerifyMode::Chain, true, false),
+        (MtpVerifyMode::Chain, true, true),
+        (MtpVerifyMode::Block(BlockVerifyPlan::ROWS), true, false),
+        (MtpVerifyMode::Block(BlockVerifyPlan::ROWS), true, true),
+        (MtpVerifyMode::Block(BlockVerifyPlan::BATCHED), false, false),
+        (MtpVerifyMode::Block(BlockVerifyPlan::BATCHED), false, true),
+    ] {
         for keep in 0..=block.len() {
             // Speculative arm: prefill, verify the whole block, roll back.
             model.reset_runtime_state();
@@ -2085,7 +2106,7 @@ fn mamba_rollback_matches_shorter_forward() {
                 .unwrap();
             assert_eq!(mlxcel_core::array_shape(&prompt_hidden), vec![1, 3, 8]);
             let out = model
-                .forward_speculative_for_sequence(&block, pool.as_deref_mut())
+                .forward_speculative_with_mode(&block, pool.as_deref_mut(), mode)
                 .unwrap();
             assert_eq!(mlxcel_core::array_shape(&out.logits), vec![1, 4, 16]);
             assert_eq!(mlxcel_core::array_shape(&out.hidden), vec![1, 4, 8]);
@@ -2113,9 +2134,7 @@ fn mamba_rollback_matches_shorter_forward() {
             let _ = model.last_logits_with_caches(&ids(&prompt), &mut chain, prompt.len() - 1);
             let mut chain_logits = Vec::new();
             for token in &block[..keep] {
-                chain_logits.push(raw_bytes(
-                    &model.forward_with_caches(&ids(&[*token]), &mut chain),
-                ));
+                chain_logits.push(model.forward_with_caches(&ids(&[*token]), &mut chain));
             }
             for (index, expected) in chain_logits.iter().enumerate() {
                 let row = mlxcel_core::slice(
@@ -2123,10 +2142,11 @@ fn mamba_rollback_matches_shorter_forward() {
                     &[0, index as i32, 0],
                     &[1, index as i32 + 1, 16],
                 );
-                assert_eq!(
-                    &raw_bytes(&row),
+                same_logits(
+                    &row,
                     expected,
-                    "verify row {index} is the chain's"
+                    exact,
+                    &format!("{mode:?}: verify row {index} is the chain's"),
                 );
             }
 
@@ -2162,17 +2182,16 @@ fn mamba_rollback_matches_shorter_forward() {
                             _ => panic!("layer {index}: cache kinds differ"),
                         }
                     }
-                    (
-                        raw_bytes(&model.forward_with_caches(&ids(&next), caches)),
-                        compared,
-                    )
+                    (model.forward_with_caches(&ids(&next), caches), compared)
                 })
                 .unwrap();
             assert_eq!(compared, 2, "one Mamba layer, two states");
-            let chain_next = raw_bytes(&model.forward_with_caches(&ids(&next), &mut chain));
-            assert_eq!(
-                next_logits, chain_next,
-                "decode after keeping {keep} (pooled: {pooled}) is the chain's"
+            let chain_next = model.forward_with_caches(&ids(&next), &mut chain);
+            same_logits(
+                &next_logits,
+                &chain_next,
+                exact,
+                &format!("{mode:?}: decode after keeping {keep} (pooled: {pooled}) is the chain's"),
             );
         }
     }
@@ -2181,7 +2200,11 @@ fn mamba_rollback_matches_shorter_forward() {
     // a zero-filled one: the mixer dispatches on whether a state exists.
     model.reset_runtime_state();
     let out = model
-        .forward_speculative_for_sequence(&block[..2], None)
+        .forward_speculative_with_mode(
+            &block[..2],
+            None,
+            MtpVerifyMode::Block(BlockVerifyPlan::ROWS),
+        )
         .unwrap();
     model
         .rollback_speculative_cache_for_sequence(None, &out.capture, 0)
@@ -2200,10 +2223,15 @@ fn mamba_rollback_matches_shorter_forward() {
             .is_err(),
         "keeping more than the block is refused"
     );
-    assert!(
-        model.probe_block_chain_exactness(3).is_equal(),
-        "the verify block is the decode chain"
-    );
+    for mode in [
+        MtpVerifyMode::Chain,
+        MtpVerifyMode::Block(BlockVerifyPlan::ROWS),
+    ] {
+        assert!(
+            model.probe_block_chain_exactness(3, mode).is_equal(),
+            "{mode:?}: the verify block is the decode chain"
+        );
+    }
 }
 
 /// Issue #3260: an MLX-layout NVFP4 plane's `weight_scale_2` moves under the

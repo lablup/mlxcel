@@ -661,17 +661,42 @@ impl NemotronHMamba2Mixer {
         }
 
         let projected = self.in_proj.forward(hidden_states);
+        let (y, gate) = self.conv_ssm(&projected, cache);
+        self.project_out(&y, &gate)
+    }
 
+    /// Whether a single-token step on this mixer may take the fused C++
+    /// forward ([`Self::forward_fused`]) once its cache holds a state: the
+    /// static half of [`Self::forward`]'s dispatch.
+    ///
+    /// Used by: the batched MTP verify (`nemotron_h_mtp_block_verify`), which
+    /// cannot split a fused step into its projections.
+    fn decode_step_may_fuse(&self) -> bool {
+        mlxcel_core::ssm_kernel_available()
+            && is_affine_quantized(&self.in_proj)
+            && is_affine_quantized(&self.out_proj)
+    }
+
+    /// The stateful middle of the unfused forward: the causal convolution
+    /// and the SSM step over `projected` (`in_proj`'s output, `[B, T, P]`),
+    /// advancing `cache`. Returns `(y [B, T, intermediate], gate)`.
+    ///
+    /// Used by: [`Self::forward`], the batched MTP verify.
+    fn conv_ssm(
+        &self,
+        projected: &MlxArray,
+        mut cache: Option<&mut NemotronMambaCache>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         // Split: gate, conv_input, dt
-        let gate = slice_axis(&projected, -1, 0, self.intermediate_size as i32);
+        let gate = slice_axis(projected, -1, 0, self.intermediate_size as i32);
         let conv_input = slice_axis(
-            &projected,
+            projected,
             -1,
             self.intermediate_size as i32,
             (self.intermediate_size + self.conv_dim) as i32,
         );
         let dt = slice_axis(
-            &projected,
+            projected,
             -1,
             (self.intermediate_size + self.conv_dim) as i32,
             -1,
@@ -765,11 +790,20 @@ impl NemotronHMamba2Mixer {
 
         // Reshape y back to [batch, seq, intermediate_size]
         let y = mlxcel_core::reshape(&y, &[batch, seq_len, self.intermediate_size as i32]);
+        (y, gate)
+    }
 
-        // Apply gated norm and output projection
-        let y_normed = self.norm.forward(&y, Some(&gate));
+    /// The gated norm and the output projection of the unfused forward.
+    fn project_out(&self, y: &MlxArray, gate: &MlxArray) -> UniquePtr<MlxArray> {
+        let y_normed = self.norm.forward(y, Some(gate));
         let result = self.out_proj.forward(&y_normed);
+        self.settle_output(result)
+    }
 
+    /// The unfused forward's clean-dtype boundary.
+    ///
+    /// Used by: [`Self::project_out`], the batched MTP verify.
+    fn settle_output(&self, result: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
         // Materialize at a clean dtype boundary ONLY where MLX dispatches its
         // NAx GEMM kernels: on M5 Max those kernels can fuse the lazy
         // float32/float16 SSM graph into NaN within one Metal command buffer.
@@ -1442,6 +1476,50 @@ impl NemotronHMoE {
         }
     }
 
+    /// Whether [`Self::forward`] takes the fused MoE kernel
+    /// (`fused_moe_forward`) on this layer: the condition its dispatch
+    /// checks, for a caller that has to know without running it.
+    ///
+    /// Used by: the batched MTP verify (`nemotron_h_mtp_block_verify`), which
+    /// can split only the unfused forward into its sub-operations.
+    fn takes_fused_kernel(&self) -> bool {
+        let fc1 = self.switch_mlp.fc1.quantized_parts();
+        let fc2 = self.switch_mlp.fc2.quantized_parts();
+        !self.has_latent_proj()
+            && mlxcel_core::moe_down_kernel_available()
+            && matches!(
+                (fc1, fc2),
+                (Some(fc1), Some(fc2))
+                    if fc1.mode == "affine"
+                        && fc2.mode == "affine"
+                        && fc1.bits == fc2.bits
+                        && fc1.group_size == fc2.group_size
+            )
+    }
+
+    /// The routed experts' outputs `y` (`[tokens, top_k, d]`) weighted by
+    /// their routing `scores` and summed, in `out_dtype`.
+    ///
+    /// Used by: [`Self::forward_nonfused`], the batched MTP verify.
+    fn combine_experts(
+        &self,
+        y: &MlxArray,
+        scores: &MlxArray,
+        out_dtype: i32,
+    ) -> UniquePtr<MlxArray> {
+        let mut scores_shape = mlxcel_core::array_shape(scores);
+        scores_shape.push(1);
+        let scores_exp = mlxcel_core::reshape(scores, &scores_shape);
+        // Cast scores to y's dtype to avoid mixed float32×float16 multiply
+        // which produces NaN on M5 Max (Metal GPU Family 4) NAx kernel.
+        let scores_cast = mlxcel_core::astype(&scores_exp, mlxcel_core::array_dtype(y));
+        let weighted = mlxcel_core::multiply(y, &scores_cast);
+        let summed = mlxcel_core::sum_axis(&weighted, -2, false);
+
+        // Cast back to input dtype (matching Python: .astype(y.dtype))
+        mlxcel_core::astype(&summed, out_dtype)
+    }
+
     /// Non-fused MoE forward with latent projection support.
     /// CRITICAL: shared expert uses original residuals (not latent-projected input).
     fn forward_nonfused(&self, x_flat: &MlxArray) -> UniquePtr<MlxArray> {
@@ -1459,17 +1537,7 @@ impl NemotronHMoE {
         };
 
         let y = self.switch_mlp.forward(expert_input, &indices);
-        let mut scores_shape = mlxcel_core::array_shape(&scores);
-        scores_shape.push(1);
-        let scores_exp = mlxcel_core::reshape(&scores, &scores_shape);
-        // Cast scores to y's dtype to avoid mixed float32×float16 multiply
-        // which produces NaN on M5 Max (Metal GPU Family 4) NAx kernel.
-        let scores_cast = mlxcel_core::astype(&scores_exp, mlxcel_core::array_dtype(&y));
-        let weighted = mlxcel_core::multiply(&y, &scores_cast);
-        let summed = mlxcel_core::sum_axis(&weighted, -2, false);
-
-        // Cast back to input dtype (matching Python: .astype(y.dtype))
-        let mut result = mlxcel_core::astype(&summed, mlxcel_core::array_dtype(x_flat));
+        let mut result = self.combine_experts(&y, &scores, mlxcel_core::array_dtype(x_flat));
 
         // Project back from latent to hidden dim
         if let Some(ref fc2) = self.fc2_latent_proj {
@@ -1989,6 +2057,8 @@ pub struct NemotronHModel {
     block_types: Vec<BlockType>,
     /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
     fallback: RefCell<Vec<NemotronLayerCache>>,
+    /// MTP verify widths proven to run as one block (issue #3878).
+    mtp_block_widths: crate::models::mtp_block_verify::BlockVerifyWidths,
     /// Opaque C++ handle for full-model decode (0 = not registered).
     /// When non-zero, `forward_with_caches` uses `nemotron_decode_step`
     /// for single-token decode instead of the Rust per-layer loop.
@@ -2950,6 +3020,7 @@ impl NemotronHModel {
             lm_head,
             block_types,
             fallback: RefCell::new(internal_caches),
+            mtp_block_widths: Default::default(),
             c_handle: 0,
         };
 
@@ -3478,10 +3549,22 @@ impl LanguageModel for NemotronHModel {
     }
 }
 
+#[path = "nemotron_h_mtp_block_verify.rs"]
+mod mtp_block_verify;
 #[path = "nemotron_h_mtp_hooks.rs"]
 mod mtp_hooks;
+#[path = "nemotron_h_mtp_probe.rs"]
+mod mtp_probe;
 pub(crate) use mtp_hooks::NemotronSpeculativeCapture;
 
 #[cfg(test)]
 #[path = "nemotron_h_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "nemotron_h_mtp_verify_survey_tests.rs"]
+mod mtp_verify_survey_tests;
+
+#[cfg(test)]
+#[path = "nemotron_h_mtp_block_verify_tests.rs"]
+mod mtp_block_verify_tests;

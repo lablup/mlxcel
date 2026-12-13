@@ -54,8 +54,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+#[path = "mellum_mtp_block_verify.rs"]
+mod mellum_mtp_block_verify;
+#[cfg(test)]
+#[path = "mellum_mtp_block_verify_tests.rs"]
+mod mellum_mtp_block_verify_tests;
 #[path = "mellum_mtp_hooks.rs"]
 mod mellum_mtp_hooks;
+#[path = "mellum_mtp_probe.rs"]
+mod mellum_mtp_probe;
+#[cfg(test)]
+#[path = "mellum_mtp_verify_survey_tests.rs"]
+mod mellum_mtp_verify_survey_tests;
 
 const FULL_ATTENTION: &str = "full_attention";
 const SLIDING_ATTENTION: &str = "sliding_attention";
@@ -554,27 +564,8 @@ impl SparseMoeBlock {
             mlxcel_core::copy(x)
         };
 
-        // Router logits -> softmax routing probabilities. Use the precise
-        // (f32-accumulation) softmax to match upstream mellum.py, which routes
-        // with `mx.softmax(..., precise=True)` for router stability (same as olmoe).
         let logits = self.gate.forward(&x_flat);
-        let gates = mlxcel_core::softmax_precise(&logits, -1);
-
-        // Top-k selection via argpartition (top-k of logits == top-k of softmax).
-        let k = self.num_experts_per_tok as i32;
-        let n_experts = mlxcel_core::array_shape(&logits)[1];
-        let kth = n_experts - k;
-        let indices = mlxcel_core::argpartition(&logits, kth, -1);
-        let indices_shape = mlxcel_core::array_shape(&indices);
-        let topk_indices =
-            mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
-
-        // Gather scores and normalize.
-        let mut scores = mlxcel_core::take_along_axis(&gates, &topk_indices, -1);
-        if self.norm_topk_prob {
-            let sum = mlxcel_core::sum_axis(&scores, -1, true);
-            scores = mlxcel_core::divide(&scores, &sum);
-        }
+        let (topk_indices, scores) = self.route(&logits);
 
         // Single-token decode: try the fused MoE expert kernel, fall back to the
         // gather path for any unsupported config (e.g. non-quantized weights).
@@ -588,10 +579,7 @@ impl SparseMoeBlock {
             };
             match fused {
                 Some(out) => out,
-                None => {
-                    let expert_out = self.switch_mlp.forward(&x_flat, &topk_indices);
-                    moe_weighted_sum(&expert_out, &scores, mlxcel_core::array_dtype(&x_flat))
-                }
+                None => self.gather_experts(&x_flat, &topk_indices, &scores),
             }
         };
 
@@ -600,6 +588,49 @@ impl SparseMoeBlock {
         } else {
             result
         }
+    }
+
+    /// The top-k expert ids and their routing weights for router `logits`
+    /// (`[tokens, experts]`).
+    ///
+    /// Used by: [`Self::forward`], the batched MTP verify
+    /// (`mellum_mtp_block_verify`).
+    pub(super) fn route(&self, logits: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        // Router logits -> softmax routing probabilities. Use the precise
+        // (f32-accumulation) softmax to match upstream mellum.py, which routes
+        // with `mx.softmax(..., precise=True)` for router stability (same as olmoe).
+        let gates = mlxcel_core::softmax_precise(logits, -1);
+
+        // Top-k selection via argpartition (top-k of logits == top-k of softmax).
+        let k = self.num_experts_per_tok as i32;
+        let n_experts = mlxcel_core::array_shape(logits)[1];
+        let kth = n_experts - k;
+        let indices = mlxcel_core::argpartition(logits, kth, -1);
+        let indices_shape = mlxcel_core::array_shape(&indices);
+        let topk_indices =
+            mlxcel_core::slice(&indices, &[0, kth], &[indices_shape[0], indices_shape[1]]);
+
+        // Gather scores and normalize.
+        let mut scores = mlxcel_core::take_along_axis(&gates, &topk_indices, -1);
+        if self.norm_topk_prob {
+            let sum = mlxcel_core::sum_axis(&scores, -1, true);
+            scores = mlxcel_core::divide(&scores, &sum);
+        }
+        (topk_indices, scores)
+    }
+
+    /// The routed experts over `x_flat` (`[tokens, hidden]`) through the
+    /// gather path, weighted by `scores` and summed.
+    ///
+    /// Used by: [`Self::forward`], the batched MTP verify.
+    pub(super) fn gather_experts(
+        &self,
+        x_flat: &MlxArray,
+        topk_indices: &MlxArray,
+        scores: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        let expert_out = self.switch_mlp.forward(x_flat, topk_indices);
+        moe_weighted_sum(&expert_out, scores, mlxcel_core::array_dtype(x_flat))
     }
 
     pub fn from_weights(
@@ -1240,6 +1271,8 @@ pub struct MellumWrapper {
     model: MellumModel,
     fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
+    /// MTP verify widths proven to run as one block (issue #3878).
+    mtp_block_widths: crate::models::mtp_block_verify::BlockVerifyWidths,
 }
 
 impl MellumWrapper {
@@ -1249,6 +1282,7 @@ impl MellumWrapper {
             model,
             fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
+            mtp_block_widths: Default::default(),
         }
     }
 

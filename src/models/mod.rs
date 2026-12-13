@@ -319,6 +319,9 @@ pub mod molmo2;
 pub mod molmo_point;
 pub mod moondream2;
 pub mod moondream3;
+pub(crate) mod mtp_block_verify;
+#[cfg(test)]
+pub(crate) mod mtp_verify_subop_survey;
 pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
