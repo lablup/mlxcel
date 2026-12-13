@@ -94,33 +94,59 @@ fn write_llama_config(dir: &Path) {
 #[test]
 fn gemma4_31b_slabs_follow_each_layer_kind() {
     let geometry = gemma4_31b(true);
-    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0, 0, 0);
     for (layer, rows) in geometry.iter().zip(&slabs) {
         match layer.kind {
-            PagedLayerKind::Sliding { .. } => assert_eq!(*rows, (32 + 2) * 32),
+            PagedLayerKind::Sliding { .. } => assert_eq!(*rows, (32 + 3) * 32),
             PagedLayerKind::Full => assert_eq!(*rows, 256 * 32),
             PagedLayerKind::NoStorage => unreachable!(),
         }
     }
-    // Hand calculation: 50 sliding layers x 32 sequences x (1024 + 64) tokens
+    // Hand calculation: 50 sliding layers x 32 sequences x (1024 + 96) tokens
     // x 16 KiB per token-layer, plus 10 full layers x 32 x 8192 tokens x
     // 8 KiB (K and V both stored: 4 heads x 512 x 2 bytes x 2). About 28.5 GB
     // + 21.5 GB, against the ~257 GB a uniform full-attention slab asked for.
-    let hand = 50.0 * 32.0 * 1088.0 * 16384.0 + 10.0 * 32.0 * 8192.0 * 8192.0;
+    let hand = 50.0 * 32.0 * 1120.0 * 16384.0 + 10.0 * 32.0 * 8192.0 * 8192.0;
     let got = paged_slab_bytes(&geometry, &slabs, BLOCK, false) as f64;
     assert!((got - hand).abs() / hand < 0.01, "{got} vs {hand}");
     assert!(got < 60.0e9, "{got}");
     assert_eq!(
         describe_layer_slabs(Some(&geometry), &slabs),
-        "50 sliding layers x 1088 blocks, 10 full layers x 8192 blocks"
+        "50 sliding layers x 1120 blocks, 10 full layers x 8192 blocks"
     );
+}
+
+/// A sliding layer is written a whole prefill piece before its window trims
+/// it. Sized for the window alone, 4 sequences prefilling 2048-token pieces
+/// over a 1024 window spilled into a second slab on a B200 and decode left
+/// the fused paged kernels (30 ms per token against 7).
+#[test]
+fn sliding_slabs_hold_the_window_plus_a_prefill_piece() {
+    let geometry = gemma4_31b(true);
+    let piece = 2048;
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, 4, CTX, 0, piece, 0);
+    let window_only = planned_layer_slab_blocks(&geometry, BLOCK, 4, CTX, 0, 0, 0);
+    for ((layer, rows), before) in geometry.iter().zip(&slabs).zip(&window_only) {
+        match layer.kind {
+            PagedLayerKind::Sliding { window } => {
+                assert_eq!(*rows, ((window + piece) / BLOCK + 3) * 4);
+                assert!(*rows * BLOCK >= 4 * (window + piece));
+                assert!(*before * BLOCK < 4 * (window + piece));
+            }
+            PagedLayerKind::Full => assert_eq!(rows, before),
+            PagedLayerKind::NoStorage => unreachable!(),
+        }
+    }
+    // A context shorter than window + piece bounds the slab by the context.
+    let short = planned_layer_slab_blocks(&geometry, BLOCK, 4, 1536, 0, piece, 0);
+    assert_eq!(short[0], (1536 / BLOCK + 3) * 4);
 }
 
 #[test]
 fn ring_sliding_layers_are_reserved_outside_the_pool() {
     // `MLXCEL_PAGED_SLIDING=0`: sliding layers live in dense ring caches.
     let geometry = gemma4_31b(false);
-    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0, 0, 0);
     let pool = paged_slab_bytes(&geometry, &slabs, BLOCK, false);
     assert_eq!(pool, 10 * 32 * 8192 * 8192);
     assert_eq!(
@@ -168,9 +194,35 @@ fn prompt_cache_rows_are_added_to_every_pooled_layer() {
     let row: u64 = (50 * 16384 + 10 * 8192) * 32;
     let retained = prompt_cache_retained_rows(&geometry, BLOCK, false, 10 * row + 5);
     assert_eq!(retained, 10);
-    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, retained);
-    assert_eq!(slabs[0], 1088 + 10);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, retained, 0, 0);
+    assert_eq!(slabs[0], 1120 + 10);
     assert_eq!(slabs[5], 8192 + 10);
+}
+
+/// With the prompt cache on, a live sequence keeps the sliding blocks that
+/// leave its window pinned for donation, up to the store's capacity across
+/// the open sequences. Unplanned, those pins pushed a sliding layer into a
+/// second slab once a few long prompts had run (B200, Gemma 4 31B, 4096-token
+/// prompts at 4 concurrent requests).
+#[test]
+fn sliding_slabs_hold_the_blocks_live_sequences_pin_for_the_prompt_cache() {
+    let geometry = gemma4_31b(true);
+    let capacity: u64 = 2 << 30;
+    let live = prompt_cache_live_retired_rows(&geometry, BLOCK, false, capacity);
+    // 50 sliding layers x 32 tokens x 16 KiB per token-layer = 25 MiB a row.
+    assert_eq!(live, (capacity / (50 * 32 * 16384)) as usize);
+    assert!(live > prompt_cache_retained_rows(&geometry, BLOCK, false, capacity));
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0, 0, live);
+    assert_eq!(slabs[0], 1120 + live);
+    assert_eq!(slabs[5], 8192, "full layers retire nothing");
+    assert_eq!(
+        prompt_cache_live_retired_rows(&geometry, BLOCK, false, 0),
+        0
+    );
+    assert_eq!(
+        prompt_cache_live_retired_rows(&gemma4_31b(false), BLOCK, false, capacity),
+        0
+    );
 }
 
 #[test]
@@ -183,7 +235,7 @@ fn slabs_are_scaled_down_to_the_block_budget() {
         paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
     let want = paged_slab_bytes(
         &geometry,
-        &planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0),
+        &planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0, 0, 0),
         BLOCK,
         false,
     );
@@ -198,11 +250,47 @@ fn slabs_are_scaled_down_to_the_block_budget() {
         Some(half_budget),
         Some(&geometry),
         0,
+        0,
+        0,
     )
     .unwrap();
     let got = paged_slab_bytes(&geometry, &slabs, BLOCK, false);
     assert!(got <= want / 2 + per_block, "{got} > {}", want / 2);
-    assert!(slabs[5] < 8192 && slabs[0] < 1088);
+    // Half the bytes is less than the sliding slabs alone (28.5 of 50 GB), so
+    // every layer shrinks together.
+    assert!(slabs[5] < 8192 && slabs[0] < 1120);
+    let sliding_only: Vec<usize> = geometry
+        .iter()
+        .zip(&planned_layer_slab_blocks(
+            &geometry, BLOCK, BATCH, CTX, 0, 0, 0,
+        ))
+        .map(|(layer, rows)| match layer.kind {
+            PagedLayerKind::Full => 0,
+            _ => *rows,
+        })
+        .collect();
+    // A budget the sliding slabs fit in takes the rows from the full layers
+    // only: a sliding layer below its window spills into a second slab
+    // whatever the context, a full layer just holds less context.
+    let sliding_bytes = paged_slab_bytes(&geometry, &sliding_only, BLOCK, false);
+    let budget = usize::try_from((sliding_bytes + (want - sliding_bytes) / 2) / per_block).unwrap();
+    let slabs = resolve_paged_layer_slab_blocks(
+        tmp.path(),
+        60,
+        BLOCK,
+        BATCH,
+        CTX,
+        false,
+        Some(budget),
+        Some(&geometry),
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(slabs[0], 1120);
+    assert!(slabs[5] < 8192 && slabs[5] >= 8192 / 2 - 1, "{}", slabs[5]);
+    assert!(paged_slab_bytes(&geometry, &slabs, BLOCK, false) <= budget as u64 * per_block);
 }
 
 /// A model without geometry (`None`) keeps the pre-#3664 block budget and
@@ -231,7 +319,7 @@ fn no_geometry_keeps_the_uniform_budget_and_slab() {
         Some(100)
     );
     assert_eq!(
-        resolve_paged_layer_slab_blocks(tmp.path(), 32, 32, 4, 8192, false, None, None, 0),
+        resolve_paged_layer_slab_blocks(tmp.path(), 32, 32, 4, 8192, false, None, None, 0, 0, 0),
         Some(vec![8192 / 32 * 4; 32])
     );
     // A benchmark override still applies uniformly even with geometry.
@@ -246,6 +334,8 @@ fn no_geometry_keeps_the_uniform_budget_and_slab() {
             false,
             None,
             Some(&gemma4_31b(true)),
+            0,
+            0,
             0
         ),
         Some(vec![64; 60])
@@ -280,7 +370,7 @@ fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
     assert_eq!(budget(false), Some(1000));
     assert_eq!(budget(true), Some(2000));
 
-    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0, 0, 0);
     assert_eq!(
         paged_slab_bytes(&geometry, &slabs, BLOCK, true) * 2,
         paged_slab_bytes(&geometry, &slabs, BLOCK, false)
