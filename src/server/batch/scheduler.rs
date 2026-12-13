@@ -280,6 +280,13 @@ impl BatchScheduler {
         // are split.
         // The classic idle-tick chunk the session's prefill mirrors (#3052).
         let prefill_chunk = self.speculative_prefill_chunk();
+        // The history-boundary snapshot classic prefill would store (#3922),
+        // copied by the target adapters that take a capture. Built before the
+        // pool is borrowed; stored once the adapter has released it.
+        let mut burst_capture = self.burst_prefill_capture(&seq);
+        let prefill_capture = burst_capture
+            .as_ref()
+            .map(super::burst_prefill_capture::BurstPrefillCapture::as_prefill_capture);
         let (model, pool) = self.engine.parts_mut();
         let started = match model {
             LoadedModel::Gemma4(_)
@@ -383,7 +390,9 @@ impl BatchScheduler {
                         seq.seq_id,
                         pool.layer_state_mut(seq.seq_id),
                     )
-                    .with_prefill_start_offset(prefill_start_offset);
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -406,7 +415,9 @@ impl BatchScheduler {
                         seq.seq_id,
                         pool.layer_state_mut(seq.seq_id),
                     )
-                    .with_prefill_start_offset(prefill_start_offset);
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -458,7 +469,9 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(prefill_chunk);
+                    .with_prefill_chunk_size(prefill_chunk)
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -482,7 +495,9 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(prefill_chunk);
+                    .with_prefill_chunk_size(prefill_chunk)
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -533,7 +548,8 @@ impl BatchScheduler {
                     )
                     .with_prefill_start_offset(prefill_start_offset)
                     .with_prefill_chunk_size(prefill_chunk)
-                    .with_prefill_boundary(prefill_boundary);
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -600,6 +616,11 @@ impl BatchScheduler {
         };
         match started {
             Ok(job) => {
+                // Before the slice can finish: a request done within slice 0
+                // drops its prompt-cache context in the finalize below.
+                if let Some(capture) = burst_capture.take() {
+                    self.store_burst_prefill_capture(capture);
+                }
                 if job.finished() {
                     // The request completed within slice 0 (EOS on the
                     // first bonus, max_tokens == 1, or a degenerate

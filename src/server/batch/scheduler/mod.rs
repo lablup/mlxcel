@@ -810,6 +810,11 @@ pub struct BatchScheduler {
     /// decode-written tail for them. Cleared at donate and at release.
     prompt_cache_prompt_end_stored: std::collections::HashSet<SequenceId>,
 
+    /// Speculative bursts whose slice-0 prefill stored a history-boundary
+    /// snapshot (issue #3922), so their finish does not log the boundary gap.
+    /// Cleared at release.
+    burst_boundary_captured: std::collections::HashSet<SequenceId>,
+
     /// Host-memory gate every prompt-cache snapshot and state-checkpoint
     /// growth step goes through (#2883 step 4). Production schedulers share
     /// one process-wide gate over `host_statistics64`. Unit-test schedulers
@@ -1278,6 +1283,7 @@ mod admission_watermark;
 mod block_reclaim;
 mod budgeted_step;
 mod burst_donation;
+mod burst_prefill_capture;
 mod config;
 mod decode_graphs;
 mod decode_tick;

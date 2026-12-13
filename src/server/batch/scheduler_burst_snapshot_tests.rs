@@ -199,7 +199,8 @@ fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
 /// snapshot cannot be truncated (recurrent state or a wrapped sliding ring) and
 /// whose history boundary lies strictly inside the prompt (issue #3909). A raw
 /// completion (no boundary), a truncatable or dense-KV family, a paged sliding
-/// family, and a boundary the prompt does not start with stay silent.
+/// family, a burst whose prefill stored the boundary snapshot (issue #3922),
+/// and a boundary the prompt does not start with stay silent.
 #[test]
 fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     use super::burst_donation::burst_misses_history_boundary;
@@ -209,14 +210,18 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     assert!(burst_misses_history_boundary(
         true,
         false,
+        false,
         Some(&history),
         &prompt
     ));
     // Raw completion: no history boundary.
-    assert!(!burst_misses_history_boundary(true, false, None, &prompt));
+    assert!(!burst_misses_history_boundary(
+        true, false, false, None, &prompt
+    ));
     // Dense-KV family, or a snapshot state that can be cut back (Mellum
     // below its window): the end-of-generation entry is restored truncated.
     assert!(!burst_misses_history_boundary(
+        false,
         false,
         false,
         Some(&history),
@@ -226,6 +231,7 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     assert!(!burst_misses_history_boundary(
         true,
         true,
+        false,
         Some(&history),
         &prompt
     ));
@@ -233,13 +239,23 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     assert!(!burst_misses_history_boundary(
         true,
         false,
+        false,
         Some(&prompt),
         &prompt
     ));
     assert!(!burst_misses_history_boundary(
         true,
         false,
+        false,
         Some(&[]),
+        &prompt
+    ));
+    // The burst's own prefill stored the boundary snapshot (issue #3922).
+    assert!(!burst_misses_history_boundary(
+        true,
+        false,
+        true,
+        Some(&history),
         &prompt
     ));
     // A history the prompt does not start with is not this prompt's boundary.
@@ -248,7 +264,135 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     assert!(!burst_misses_history_boundary(
         true,
         false,
+        false,
         Some(&other),
         &prompt
     ));
+}
+
+/// A scheduler serving the tiny Mellum (a 4-token sliding window, so any
+/// longer prompt wraps the rotating ring and no snapshot of it can be
+/// truncated) with its bundled MTP head as the drafter, the B=1 burst forced
+/// on, and the prompt cache installed.
+fn mellum_burst_scheduler(
+    store: Arc<PromptCacheStore>,
+    drafter: &std::path::Path,
+) -> BatchScheduler {
+    use crate::server::batch::mtp_policy::{MtpPolicy, PolicyKey, PolicyStore};
+    use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ServerConfig};
+    use crate::server::state::BatchMetrics;
+    use crate::tokenizer::MlxcelTokenizer;
+
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper()),
+        MlxcelTokenizer::stub(),
+        Vec::new(),
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        ServerConfig::default().max_batch_prefill,
+        DecodeStorageBackend::Dense,
+    )
+    .with_prompt_cache(Some(store))
+    .with_speculative_dispatch(crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: drafter.to_path_buf(),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    });
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    // Force the B=1 verdict without touching the process environment.
+    sched.mtp_policy = Some(MtpPolicy::from_parts(
+        PolicyKey::new("tiny-mellum".into(), "tiny-mellum".into(), "test".into(), 2),
+        sched.engine.model().supports_batching(),
+        false,
+        true,
+        Some(true),
+        PolicyStore::with_dir(None),
+    ));
+    sched
+}
+
+/// Run one chat request to completion, speculative rounds included.
+fn run_mellum_chat(
+    sched: &mut BatchScheduler,
+    prompt_tokens: &[i32],
+    history: &[i32],
+) -> crate::server::model_provider::GenerationResult {
+    let (tx, rx) = mpsc::channel();
+    let mut opts = options();
+    opts.ignore_eos = true;
+    opts.max_tokens = 4;
+    let mut ctx = cache_ctx();
+    ctx.history_prefix_tokens = Some(history.to_vec());
+    opts.prompt_cache_ctx = Some(ctx);
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(prompt_tokens.to_vec()),
+        opts,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    for _ in 0..64 {
+        match rx.try_recv() {
+            Ok(GenerateEvent::Done(result)) => return result,
+            Ok(GenerateEvent::Error(err)) => panic!("unexpected generation error: {err}"),
+            Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("response channel closed"),
+        }
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => sched.execute_prefill(id),
+            BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
+            BatchSchedulerAction::SpeculativeRound => sched.execute_speculative_slice_round(),
+            BatchSchedulerAction::Idle => {}
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+    }
+    panic!("the request did not finish");
+}
+
+/// A B=1 MTP burst on a target whose state cannot be truncated stores the
+/// history-boundary snapshot during its prefill, and the next chat turn
+/// adopts it (issue #3922). Before, the burst stored only its
+/// end-of-generation snapshot, whose wrapped sliding ring cannot be cut back
+/// to the boundary, so the next turn prefilled cold.
+#[test]
+fn chat_turn_after_a_burst_adopts_the_boundary_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    crate::models::mellum_mtp_drafter::tests::write_target_checkpoint(dir.path(), 1);
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    // The history (10 tokens) is longer than the 4-token window.
+    let turn1 = prompt(16);
+    let history = &turn1[..10];
+    let first = run_mellum_chat(&mut sched, &turn1, history);
+    assert!(
+        first.speculative.is_some(),
+        "turn 1 must run as an MTP burst, not classic decode"
+    );
+    assert_eq!(first.cached_tokens, 0);
+
+    // The next chat turn re-renders the conversation: it shares the history
+    // with turn 1 and nothing after it.
+    let mut turn2 = history.to_vec();
+    turn2.extend([5, 4, 3, 2, 1, 0, 5, 4]);
+    let second = run_mellum_chat(&mut sched, &turn2, history);
+    assert_eq!(
+        second.cached_tokens,
+        history.len(),
+        "turn 2 resumes from the boundary snapshot turn 1's burst stored"
+    );
 }

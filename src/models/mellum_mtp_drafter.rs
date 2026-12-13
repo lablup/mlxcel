@@ -603,4 +603,4 @@ fn check_head_shapes(weights: &WeightMap, hidden: usize) -> Result<(), String> {
 
 #[cfg(test)]
 #[path = "mellum_mtp_drafter_tests.rs"]
-mod tests;
+pub(crate) mod tests;

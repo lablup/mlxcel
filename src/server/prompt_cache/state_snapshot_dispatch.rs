@@ -80,24 +80,65 @@ pub(crate) fn snapshot_sequence_state<M: LanguageModel + ?Sized>(
     seq_id: SequenceId,
     token_len: usize,
 ) -> Option<ModelStateSnapshot> {
-    let policy = match policy_of(model) {
-        Ok(Some(policy)) => policy,
-        Ok(None) => return model.snapshot_sequence_state(seq_id, token_len),
-        Err(_) => return None,
-    };
-    if !model.can_snapshot_sequence(seq_id) {
-        return None;
+    match policy_of(model) {
+        Ok(Some(policy)) => LayerStateCapture::for_policy(model, policy, seq_id)?
+            .snapshot(pool.layer_state(seq_id)?, token_len),
+        Ok(None) => model.snapshot_sequence_state(seq_id, token_len),
+        Err(_) => None,
     }
-    match policy.snapshot(pool.layer_state(seq_id)?, token_len) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            tracing::warn!(
-                error,
-                seq_id = %seq_id,
-                family = policy.spec.family,
-                "prompt-cache snapshot donation skipped"
-            );
-            None
+}
+
+/// The snapshot capture of one scheduler-owned sequence, detached from the
+/// pool (issue #3922).
+///
+/// [`snapshot_sequence_state`] reads the state from the sequence's pool entry.
+/// The MTP drafter prefill holds that state borrowed out of the pool for the
+/// whole slice, so it captures through this instead: built from the model
+/// before the pool is borrowed, then applied to the borrowed layers at the
+/// point the prefill reaches a snapshot boundary. Both produce the same
+/// snapshot for the same layers.
+#[derive(Debug, Clone)]
+pub(crate) struct LayerStateCapture {
+    policy: StatePolicy,
+    seq_id: SequenceId,
+}
+
+impl LayerStateCapture {
+    /// The capture for `seq_id`, or `None` when the model keeps its own
+    /// snapshot hooks (no scheduler-owned state), has no snapshot encoding,
+    /// or declines to snapshot this sequence.
+    pub(crate) fn new<M: LanguageModel + ?Sized>(model: &M, seq_id: SequenceId) -> Option<Self> {
+        Self::for_policy(model, policy_of(model).ok()??, seq_id)
+    }
+
+    fn for_policy<M: LanguageModel + ?Sized>(
+        model: &M,
+        policy: StatePolicy,
+        seq_id: SequenceId,
+    ) -> Option<Self> {
+        model
+            .can_snapshot_sequence(seq_id)
+            .then_some(Self { policy, seq_id })
+    }
+
+    /// Capture `layers` at `token_len` tokens. A snapshot the encoders refuse
+    /// is logged and skipped.
+    pub(crate) fn snapshot(
+        &self,
+        layers: &[LayerState],
+        token_len: usize,
+    ) -> Option<ModelStateSnapshot> {
+        match self.policy.snapshot(layers, token_len) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(
+                    error,
+                    seq_id = %self.seq_id,
+                    family = self.policy.spec.family,
+                    "prompt-cache snapshot donation skipped"
+                );
+                None
+            }
         }
     }
 }

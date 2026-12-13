@@ -133,6 +133,12 @@ impl BatchScheduler {
     /// window) cannot be truncated, so that turn reports `cached_tokens: 0`.
     /// Raw completion chains, whose next prompt extends `prompt + reply`,
     /// still reuse it.
+    ///
+    /// A B=1 slice on a target whose prefill takes a capture (Mellum,
+    /// Nemotron-H, Qwen 3.5) stores the boundary snapshot during its prefill
+    /// (issue #3922) and is recorded in `burst_boundary_captured`, so it does
+    /// not log. The B>1 batched burst, the legacy run-to-completion burst and
+    /// the other drafter targets still can.
     fn log_burst_boundary_gap_once(&self, seq_id: SequenceId, prompt_tokens: &[i32]) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -152,6 +158,7 @@ impl BatchScheduler {
         if burst_misses_history_boundary(
             self.engine.model().supports_snapshot_reuse() && untruncatable,
             self.paged_sliding_family(),
+            self.burst_boundary_captured.contains(&seq_id),
             history,
             prompt_tokens,
         ) && !LOGGED.swap(true, Ordering::Relaxed)
@@ -184,10 +191,12 @@ fn blocks_snapshot_truncation(layer: &LayerState) -> bool {
 /// resume from (issue #3909): an untruncatable snapshot state
 /// (`untruncatable_snapshot`: a snapshot family whose state holds recurrent
 /// layers or a wrapped sliding ring), not a paged sliding family (which anchors on its pool blocks),
-/// and a chat history boundary strictly inside the prompt.
+/// no boundary snapshot stored by the burst's own prefill (`boundary_captured`,
+/// issue #3922), and a chat history boundary strictly inside the prompt.
 pub(crate) fn burst_misses_history_boundary(
     untruncatable_snapshot: bool,
     paged_sliding: bool,
+    boundary_captured: bool,
     history_prefix: Option<&[i32]>,
     prompt_tokens: &[i32],
 ) -> bool {
@@ -196,6 +205,7 @@ pub(crate) fn burst_misses_history_boundary(
     };
     untruncatable_snapshot
         && !paged_sliding
+        && !boundary_captured
         && !history.is_empty()
         && history.len() < prompt_tokens.len()
         && prompt_tokens[..history.len()] == *history
