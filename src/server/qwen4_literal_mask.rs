@@ -23,8 +23,8 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use super::{
-    FUNCTION_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, ThinkControls, control_marker_ranges,
-    exact_control_ranges, thinking_spellings,
+    FOREIGN_HEADER_SPELLINGS, FUNCTION_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, ThinkControls,
+    control_marker_ranges, exact_control_ranges, thinking_spellings,
 };
 use crate::server::tool_calls::types::ToolCallParseResult;
 use crate::server::tool_calls::{INKLING_END_MESSAGE, inkling_invoke_end_offsets};
@@ -86,7 +86,9 @@ impl LiteralThinkMask {
 
     /// [`Self::mask`], also masking the tool-call markers `text` spells
     /// outside `controls` when `tool_calls` is set (#3933), together with
-    /// every `<function=` header outside a structural `<tool_call>` block.
+    /// every `<function=` header outside a structural `<tool_call>` block and
+    /// every other family's header markup (`FOREIGN_HEADER_SPELLINGS`, #3951),
+    /// which the shared parsers would otherwise strip or route.
     pub(crate) fn mask_with(
         text: &str,
         controls: &[Range<usize>],
@@ -102,19 +104,22 @@ impl LiteralThinkMask {
                 .is_some_and(|range| range.contains(&pos))
         };
         // This spelling also terminates Inkling invokes. Keep only the ends
-        // recognized as part of framed invokes by the tool-call parser.
-        let inkling_ends = if text.contains(INKLING_END_MESSAGE) {
+        // recognized as part of framed invokes by the tool-call parser. With
+        // tool-call provenance no Inkling invoke is parsed, so every spelled
+        // end is text.
+        let inkling_ends = if !tool_calls && text.contains(INKLING_END_MESSAGE) {
             inkling_invoke_end_offsets(text)
         } else {
             Vec::new()
         };
-        let tool_markers: &[&str] = if tool_calls {
-            &[TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+        let (tool_markers, headers): (&[&str], &[&str]) = if tool_calls {
+            (&[TOOL_CALL_OPEN, TOOL_CALL_CLOSE], FOREIGN_HEADER_SPELLINGS)
         } else {
-            &[]
+            (&[], &[])
         };
         let mut literal: Vec<usize> = thinking_spellings()
             .chain(tool_markers.iter().copied())
+            .chain(headers.iter().copied())
             .flat_map(|marker| text.match_indices(marker))
             .filter(|(pos, marker)| {
                 !structural(*pos)

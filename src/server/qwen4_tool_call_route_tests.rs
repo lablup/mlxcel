@@ -109,10 +109,8 @@ async fn text_beside_a_real_call_is_kept_on_every_route() {
             let (reply, raw) = reply(&answer, route, stream, &[]).await;
             assert_eq!(reply.calls.len(), 1, "{label}: {:?}", reply.calls);
             assert!(reply.body.contains("Calling now."), "{label}: {reply:?}");
-            // The non-streamed Qwen3-Coder parse keeps only the prose before
-            // the first call (`formats::try_qwen3_coder`); neither released
-            // Qwen4 build writes prose after a call (#3933), so only the
-            // Chat and Responses streams are held to the text that follows.
+            // Every variant keeps the prose after the call too (#3951).
+            assert!(reply.body.contains("Waiting for it."), "{label}: {reply:?}");
             if let Some(after) = normalize::text_after_call(route, stream, &raw) {
                 assert_eq!(after.trim(), "Waiting for it.", "{label}");
             }
@@ -171,15 +169,19 @@ async fn other_family_call_grammars_stay_text_on_every_route() {
 /// Spelled Harmony and Muse headers. They carry no call under Qwen4
 /// provenance, and the stream filter's Harmony header scanner must treat a
 /// spelled `<|channel|>` as the literal text it is, so the streamed body
-/// equals the non-streamed one on every route (#3933 follow-up). Muse
-/// boundary, Inkling and ATEM markup, and a Harmony header behind a spelled
-/// `<|start|>assistant`, are not listed: the shared non-streamed
-/// parsers strip those spellings for every family, so they need a
-/// non-streamed mask of their own before the two bodies can agree.
+/// equals the non-streamed one on every route (#3933 follow-up). A Muse
+/// boundary header, ATEM and Inkling markup, and a Harmony header behind a
+/// spelled `<|start|>assistant` are masked in the non-streamed parse and
+/// skipped by the stream filter, so they agree too (#3951).
 const OTHER_FAMILY_HEADERS: &[&str] = &[
     "Say <|channel|>final<|message|>hello<|end|> to them.",
     "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\": \"Seoul\"}<|call|>",
     "<|start|>assistant to=functions.get_weather<|message|>{\"city\": \"Seoul\"}<|eom|>",
+    "to=functions.get_weather<|message|>{\"city\": \"Seoul\"}",
+    "Use <atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seoul</atem:parameter></atem:invoke> here.",
+    "Say <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\": \"get_weather\", \"args\": {\"city\": \"Seoul\"}}<|end_message|> now.",
+    "Say <|message_model|>hello<|end_message|> to them.",
+    "<|start|>assistant<|channel|>final<|message|>Hello there.<|end|>",
 ];
 
 #[tokio::test]
