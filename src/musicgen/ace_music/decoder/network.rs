@@ -39,7 +39,12 @@ impl Loader {
 
     /// The evaluated tensor `name`, which must have `shape`.
     fn take(&mut self, name: &str, shape: &[usize]) -> Result<UniquePtr<MlxArray>, String> {
-        let stored = take_float_tensor(&mut self.weights, name, shape)
+        let shape: Vec<i32> = shape
+            .iter()
+            .map(|&d| i32::try_from(d))
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("decoder weights: {name} shape {shape:?} exceeds i32 range"))?;
+        let stored = take_float_tensor(&mut self.weights, name, &shape)
             .map_err(|e| format!("decoder weights: {e}"))?;
         let value = mlxcel_core::astype(&stored, self.dtype);
         mlxcel_core::try_eval(&value)

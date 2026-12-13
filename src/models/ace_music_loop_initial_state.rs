@@ -17,7 +17,7 @@
 
 use std::path::Path;
 
-use mlxcel_core::weights::load_safetensors;
+use mlxcel_core::weights::{load_safetensors, take_float_tensor};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use sha2::{Digest, Sha256};
 
@@ -62,16 +62,9 @@ pub(super) fn initial_state(loop_dir: &Path, width: i32) -> Result<UniquePtr<Mlx
     let path = loop_dir.join(LOOP_INITIAL_STATE);
     if path.is_file() {
         let mut weights = load_safetensors(&path).map_err(err)?;
-        let table = weights
-            .remove("initial_state")
-            .ok_or_else(|| err(format!("{} has no tensor initial_state", path.display())))?;
-        let shape = mlxcel_core::array_shape(&table);
-        let expected = [CONTEXT_POSITIONS as i32, width];
-        if shape != expected {
-            return Err(err(format!(
-                "initial_state has shape {shape:?}, expected {expected:?}"
-            )));
-        }
+        let shape = [CONTEXT_POSITIONS as i32, width];
+        let table = take_float_tensor(&mut weights, "initial_state", &shape)
+            .map_err(|error| err(format!("{LOOP_DIR}/{LOOP_INITIAL_STATE}: {error}")))?;
         if mlxcel_core::array_dtype(&table) != dtype::BFLOAT16 {
             return Err(err("initial_state must be bfloat16"));
         }

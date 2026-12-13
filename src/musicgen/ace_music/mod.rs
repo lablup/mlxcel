@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! ACE-Music-V1-Flash.
+//! ACE-Music V1 Flash: what is specific to this checkpoint (config, tensor
+//! names, constants, prompts) around shared components.
 
+pub mod condition;
 pub mod decoder;
+pub mod dit;

@@ -984,6 +984,16 @@ reference source file is copied or redistributed here.
 ACE-Music-V1-Flash
 ------------------
 
+The diffusion transformer and its prompts in src/musicgen/ace_music/, the
+solver and guidance in src/diffusion/ and the full-sequence Gated Delta Net
+wiring in src/models/gated_delta_sequence.rs and
+src/models/qwen3_5_sequence_tower.rs are ported from
+acemusic/backend/mlx/dit.py, acemusic/solver.py and
+acemusic/lm/conditions.py in ACE-Music-V1-Flash
+(https://github.com/ACE-Music/ACE-Music-V1-Flash, commit d51f48d9), licensed
+under the Apache License, Version 2.0. No upstream source file is copied or
+redistributed here, and no model weights are part of this repository.
+
 The audio decoder under src/musicgen/ace_music/decoder/ and its fixture
 generator under tests/fixtures/ace_music_decoder/ are derived from the MLX
 backend of ACE-Music-V1-Flash

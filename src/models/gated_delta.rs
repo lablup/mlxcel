@@ -22,6 +22,9 @@
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gated_delta.py
 
+#[path = "gated_delta_sequence.rs"]
+pub mod sequence;
+
 use mlxcel_core::utils::{silu, softplus, stack_arrays};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
@@ -1280,7 +1283,8 @@ pub(crate) fn scaled_fast_rms_norm_no_weight(
 /// `l2norm(x) = x / sqrt(sum(x^2) + 1e-6)`. Passed as `eps` to
 /// [`normalize_qk`].
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid,
+/// GatedDeltaSequence
 pub const QK_L2NORM_EPS: f32 = 1e-6;
 
 /// The `rms_norm` eps that makes `inv_scale * rms_norm(x)` equal the
@@ -1304,7 +1308,8 @@ pub(crate) fn normalize_qk_rms_eps(inv_scale: f32, eps: f32) -> f32 {
 /// `rms_norm` makes it `head_k_dim` times too large, which shows on rows whose
 /// `sum(x^2)` is near the eps.
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, BailingMoeV3, OlmoHybrid,
+/// GatedDeltaSequence
 pub fn normalize_qk(
     q: &MlxArray,
     k: &MlxArray,
@@ -1321,7 +1326,8 @@ pub fn normalize_qk(
 /// RMSNorm with optional SwiGLU gating (for GatedDeltaNet output).
 /// Gating: silu(gate) * rms_norm(x)
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, OlmoHybrid
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, OlmoHybrid,
+/// GatedDeltaSequence
 pub struct RMSNormGated {
     weight: UniquePtr<MlxArray>,
     eps: f32,

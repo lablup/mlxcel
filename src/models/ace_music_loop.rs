@@ -32,8 +32,8 @@
 
 use std::path::{Path, PathBuf};
 
-use mlxcel_core::weights::{WeightMap, load_safetensors};
-use mlxcel_core::{MlxArray, dtype};
+use mlxcel_core::dtype;
+use mlxcel_core::weights::{load_safetensors, take_float_tensor};
 use serde_json::Value;
 
 use crate::execution::config_fields::LINEAR_STATE_DTYPE_KEY;
@@ -283,28 +283,6 @@ pub(crate) fn load(
     Ok((model, config))
 }
 
-/// A floating-point tensor of the loop files with the expected shape.
-fn loop_tensor<'a>(
-    weights: &'a WeightMap,
-    name: &str,
-    shape: &[i32],
-) -> Result<&'a MlxArray, String> {
-    let tensor = weights
-        .get(name)
-        .ok_or_else(|| err(format!("{LOOP_DIR}/{LOOP_WEIGHTS} has no tensor {name}")))?;
-    let found = mlxcel_core::array_shape(tensor);
-    if found != shape {
-        return Err(err(format!(
-            "{name} has shape {found:?}, expected {shape:?}"
-        )));
-    }
-    let kind = mlxcel_core::array_dtype(tensor);
-    if ![dtype::BFLOAT16, dtype::FLOAT16, dtype::FLOAT32].contains(&kind) {
-        return Err(err(format!("{name} is not a floating-point tensor")));
-    }
-    Ok(tensor)
-}
-
 /// Build the boundary from `loop/weights.safetensors`: the step and decay
 /// vectors are derived in float32 and, like the projection, held in bf16.
 fn load_boundary(
@@ -318,16 +296,20 @@ fn load_boundary(
     if !path.is_file() {
         return Err(err(format!("{} is missing", path.display())));
     }
-    let weights = load_safetensors(&path).map_err(err)?;
-    let projection = loop_tensor(&weights, "projection.weight", &[width, width])?;
-    let dt_bias = loop_tensor(&weights, "dt_bias", &[width])?;
-    let log_a = loop_tensor(&weights, "log_a", &[width])?;
+    let mut weights = load_safetensors(&path).map_err(err)?;
+    let mut take = |name: &str, shape: &[i32]| {
+        take_float_tensor(&mut weights, name, shape)
+            .map_err(|error| err(format!("{LOOP_DIR}/{LOOP_WEIGHTS}: {error}")))
+    };
+    let projection = take("projection.weight", &[width, width])?;
+    let dt_bias = take("dt_bias", &[width])?;
+    let log_a = take("log_a", &[width])?;
 
-    let step = mlxcel_core::softplus(&mlxcel_core::astype(dt_bias, dtype::FLOAT32));
-    let rate = mlxcel_core::exp(&mlxcel_core::astype(log_a, dtype::FLOAT32));
+    let step = mlxcel_core::softplus(&mlxcel_core::astype(&dt_bias, dtype::FLOAT32));
+    let rate = mlxcel_core::exp(&mlxcel_core::astype(&log_a, dtype::FLOAT32));
     let decay = mlxcel_core::exp(&mlxcel_core::multiply(&mlxcel_core::negative(&step), &rate));
     let params = LoopBoundaryParams {
-        projection: mlxcel_core::astype(projection, dtype::BFLOAT16),
+        projection: mlxcel_core::astype(&projection, dtype::BFLOAT16),
         scale: mlxcel_core::astype(&step, dtype::BFLOAT16),
         decay: mlxcel_core::astype(&decay, dtype::BFLOAT16),
         initial: initial_state(loop_dir, width)?,

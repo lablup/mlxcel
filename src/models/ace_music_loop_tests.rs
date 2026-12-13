@@ -138,14 +138,14 @@ fn missing_and_misshapen_loop_tensors_are_load_errors() {
     let _guard = mlx_test_guard();
     let cases: [(&str, fn(&mut Checkpoint)); 8] = [
         ("weights.safetensors is missing", |c| c.loop_weights.clear()),
-        ("no tensor log_a", |c| {
+        ("tensor log_a is missing", |c| {
             c.loop_weights.remove("log_a");
         }),
         ("projection.weight has shape", |c| {
             let wrong = bf16(0.0, &[HIDDEN, HIDDEN + 1]);
             c.loop_weights.insert("projection.weight".into(), wrong);
         }),
-        ("dt_bias is not a floating-point", |c| {
+        ("dt_bias is not floating point", |c| {
             let wrong = mlxcel_core::zeros(&[HIDDEN], dtype::INT32);
             c.loop_weights.insert("dt_bias".into(), wrong);
         }),
