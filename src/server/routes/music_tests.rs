@@ -272,6 +272,34 @@ async fn a_bad_request_is_refused_before_the_model_is_asked() {
 }
 
 #[tokio::test]
+async fn a_body_is_bounded_and_the_longest_score_fits() {
+    let recorder = Recorder::new(Some(|| AudioModelError::Cancelled));
+    let limit = crate::server::app::MUSIC_MAX_BODY_BYTES;
+    let score = "X:1\nK:C\nCDEF|";
+    let longest = format!("{score}{}", "z|".repeat((256 * 1024 - score.len()) / 2));
+    // As a client that escapes every character sends it.
+    let escaped: String = longest
+        .bytes()
+        .map(|byte| format!("\\u{byte:04x}"))
+        .collect();
+    for path in ["/v1/audio/music", "/audio/music"] {
+        let sent = |body: &str| send(app(recorder.clone()), request(Method::POST, path, body));
+        let padded = format!(r#"{{"prompt": "a", "lyrics": "{}"}}"#, " ".repeat(limit));
+        let (status, _, bytes) = sent(&padded).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let body: Value = serde_json::from_slice(&bytes).expect("a JSON error");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{path}");
+        assert!(recorder.requests.lock().expect("lock").is_empty());
+
+        let (status, ..) = sent(&format!(r#"{{"prompt": "a", "score": "{escaped}"}}"#)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let reached = recorder.requests.lock().expect("lock").pop();
+        let score = reached.expect("reached the model").score;
+        assert_eq!(score.as_deref(), Some(longest.as_str()), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn every_worker_error_has_its_status() {
     let cases: [(fn() -> AudioModelError, u16); 4] = [
         (|| AudioModelError::QueueFull, 503),

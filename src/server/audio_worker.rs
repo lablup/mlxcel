@@ -136,7 +136,7 @@ impl MusicJob {
 }
 
 /// The place of a music request in the command queue. The worker empties it
-/// when its turn comes; until then another request can take it over.
+/// when its turn comes; until then it can pass to another request.
 type MusicSlot = Mutex<Option<MusicJob>>;
 
 /// Lock state that a panic cannot leave half written.
@@ -350,8 +350,9 @@ impl AudioWorker {
     }
 
     /// [`Self::dispatch`] for music. When the queue is full, the request takes
-    /// the place of the oldest one that was cancelled while it waited: a song
-    /// can run for minutes, and clients that left must not keep others out.
+    /// the room of one that was cancelled while it waited: a song can run for
+    /// minutes, and clients that left must not keep others out. The requests
+    /// behind that one move up, so the new one is still the last in line.
     fn dispatch_music(&self, job: MusicJob) -> Result<(), AudioModelError> {
         let mut slots = lock(&self.music_slots);
         slots.retain(|slot| slot.strong_count() > 0);
@@ -364,15 +365,27 @@ impl AudioWorker {
             Err(refused) => refused,
         };
         if matches!(refused, AudioModelError::QueueFull) {
-            for taken in slots.iter().filter_map(Weak::upgrade) {
-                let mut waiting = lock(&taken);
-                if waiting.as_ref().is_some_and(|job| job.cancel.is_set()) {
-                    let left = std::mem::replace(&mut *waiting, lock(&slot).take());
-                    if let Some(left) = left {
-                        left.drop_unstarted();
-                    }
-                    return Ok(());
+            let queued: Vec<_> = slots.iter().filter_map(Weak::upgrade).collect();
+            // All held at once, so that the worker meets no gap while requests
+            // move. It holds one at a time and waits for nothing meanwhile. An
+            // empty slot is one it has taken.
+            let mut waiting: Vec<_> = queued
+                .iter()
+                .map(|slot| lock(slot))
+                .filter(|job| job.is_some())
+                .collect();
+            let left = waiting
+                .iter()
+                .position(|job| job.as_ref().is_some_and(|job| job.cancel.is_set()));
+            if let Some(left) = left {
+                let mut moving = lock(&slot).take();
+                for place in waiting[left..].iter_mut().rev() {
+                    std::mem::swap(&mut **place, &mut moving);
                 }
+                if let Some(left) = moving {
+                    left.drop_unstarted();
+                }
+                return Ok(());
             }
         }
         Err(refused)

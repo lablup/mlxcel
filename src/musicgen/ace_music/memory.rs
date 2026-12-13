@@ -69,7 +69,7 @@ pub(super) fn estimate(
 fn weights(checkpoint: &Checkpoint) -> Result<u64> {
     let lm = weight_footprint_bytes(&checkpoint.lm)
         .context("cannot read the size of the language model")?
-        + ace_music_loop::resident_bytes(&checkpoint.lm);
+        .saturating_add(ace_music_loop::resident_bytes(&checkpoint.lm));
     let file = checkpoint.dit.join("weights.safetensors");
     let is_encoder =
         |name: &str| name.starts_with("prompt_encoder.") || name.starts_with("lyrics_encoder.");
@@ -86,7 +86,11 @@ fn weights(checkpoint: &Checkpoint) -> Result<u64> {
     let decoder =
         safetensors_bytes_where(&checkpoint.decoder.join("weights.safetensors"), |_| true)
             .context("cannot read the size of the decoder")?;
-    Ok(lm + part(false)? + part(true)? * bits / 32 + decoder / 2)
+    // A header can declare any shape, and a wrapped sum would seem to fit.
+    Ok(lm
+        .saturating_add(part(false)?)
+        .saturating_add(part(true)?.saturating_mul(bits) / 32)
+        .saturating_add(decoder / 2))
 }
 
 /// The language model's state after `tokens`, one cache per layer visit.

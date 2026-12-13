@@ -220,6 +220,78 @@ fn a_request_takes_the_place_of_one_whose_client_left() {
 }
 
 #[test]
+fn a_late_request_does_not_pass_those_that_wait() {
+    let _guard = mlx_test_guard();
+    /// Notes the seeds of the songs it starts; the first runs until cancelled.
+    struct Notes(Arc<Mutex<Vec<u64>>>);
+    impl AudioEngine for Notes {
+        fn generate_music(
+            &mut self,
+            request: MusicRequest,
+            cancel: &MusicCancel,
+        ) -> Result<GeneratedMusic, AudioModelError> {
+            lock(&self.0).push(request.seed);
+            let started = std::time::Instant::now();
+            while request.seed == 0 && !cancel.is_set() {
+                assert!(started.elapsed() < Duration::from_secs(20), "not cancelled");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(AudioModelError::Cancelled)
+        }
+    }
+
+    let seeds: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let noted = Arc::clone(&seeds);
+    let worker = AudioWorker::spawn("music-test", 4, Duration::from_secs(30), move || {
+        Ok(Notes(noted))
+    })
+    .expect("spawn");
+    let send = |seed, cancelled: &Arc<AtomicBool>| {
+        let (respond, reply) = mpsc::channel();
+        let job = MusicJob {
+            request: MusicRequest::new("song", seed),
+            cancel: MusicCancel {
+                request: Arc::clone(cancelled),
+                worker: flag(),
+            },
+            respond,
+        };
+        worker.dispatch_music(job).map(|()| reply)
+    };
+    let (running, first_left, second_left, stays) = (flag(), flag(), flag(), flag());
+    let mut replies = vec![send(0, &running).expect("starts")];
+    wait_until("the first song starts", || lock(&seeds).len() == 1);
+    for (seed, cancelled) in [
+        (1, &first_left),
+        (2, &stays),
+        (3, &second_left),
+        (4, &stays),
+    ] {
+        replies.push(send(seed, cancelled).expect("waits"));
+    }
+    assert!(matches!(send(9, &stays), Err(AudioModelError::QueueFull)));
+
+    // Each one that left makes room for one request, at the end of the line.
+    first_left.store(true, Ordering::Release);
+    second_left.store(true, Ordering::Release);
+    replies.push(send(5, &stays).expect("the room of 1"));
+    replies.push(send(6, &stays).expect("the room of 3"));
+    assert!(matches!(send(9, &stays), Err(AudioModelError::QueueFull)));
+    assert_eq!(*lock(&seeds), [0], "the first song still runs");
+
+    running.store(true, Ordering::Release);
+    for reply in replies {
+        let result = reply
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a reply");
+        assert!(matches!(result, Err(AudioModelError::Cancelled)));
+        // One reply each.
+        assert!(reply.recv_timeout(Duration::from_secs(20)).is_err());
+    }
+    assert_eq!(*lock(&seeds), [0, 2, 4, 5, 6]);
+}
+
+#[test]
 fn shutting_down_cancels_a_running_song() {
     let _guard = mlx_test_guard();
     let (worker, started) = worker(1, Duration::from_secs(30));

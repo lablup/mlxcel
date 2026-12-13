@@ -86,6 +86,11 @@ pub(crate) fn is_public_endpoint(path: &str) -> bool {
 /// 2 MiB default because real audio uploads commonly exceed that threshold.
 const AUDIO_MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
+/// Body limit of the music route. The shared JSON limit leaves room for images
+/// and is over a gigabyte by default. A score of the longest allowed size with
+/// every byte written as a `\u` escape still fits.
+pub(crate) const MUSIC_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// Axum's default extractor body limit. Kept explicit so tests can assert that
 /// zero-image configurations do not accidentally lower ordinary JSON capacity.
 const AXUM_DEFAULT_BODY_LIMIT_BYTES: usize = 2_097_152;
@@ -274,6 +279,7 @@ fn reg(
 /// exactly this list, so a route bypassing the inventory would not exist.
 pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<RouteRegistration> {
     let audio_limit = DefaultBodyLimit::max(AUDIO_MAX_UPLOAD_BYTES);
+    let music_limit = DefaultBodyLimit::max(MUSIC_MAX_BODY_BYTES);
     let mut inventory = vec![
         // OpenAI API endpoints
         reg(
@@ -390,8 +396,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             Method::POST,
             post(routes::audio_speech).layer(audio_limit),
         ),
-        // JSON with at most some hundred KiB of score, so the default body limit.
-        reg("/v1/audio/music", Method::POST, post(routes::audio_music)),
+        reg(
+            "/v1/audio/music",
+            Method::POST,
+            post(routes::audio_music).layer(music_limit),
+        ),
         reg(
             "/v1/audio/transcriptions",
             Method::POST,
@@ -407,7 +416,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             Method::POST,
             post(routes::audio_speech).layer(audio_limit),
         ),
-        reg("/audio/music", Method::POST, post(routes::audio_music)),
+        reg(
+            "/audio/music",
+            Method::POST,
+            post(routes::audio_music).layer(music_limit),
+        ),
         reg(
             "/audio/transcriptions",
             Method::POST,

@@ -100,6 +100,24 @@ fn what_is_no_plain_mapping_is_refused() {
 }
 
 #[test]
+fn an_error_does_not_repeat_a_value() {
+    for source in [
+        "a: secret\twords",
+        "a: secret: words",
+        "a: 'secret words",
+        "a: \"secret \\q words\"",
+        "a: {secret words",
+        "secret words",
+        "a: secret words\n b: x",
+        "a: b\nsecret words\n",
+        "? secret words\n- a",
+    ] {
+        let error = parse(source).expect_err(source);
+        assert!(!error.contains("secret"), "{source:?}: {error}");
+    }
+}
+
+#[test]
 fn numbers_follow_yaml_when_plain_and_python_when_quoted() {
     let number = |text: &str, plain: bool| {
         Scalar {

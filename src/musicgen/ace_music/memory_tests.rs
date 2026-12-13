@@ -78,6 +78,22 @@ fn a_checkpoint_without_readable_weights_has_no_estimate() {
 }
 
 #[test]
+fn an_absurd_shape_makes_the_estimate_large_not_small() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let checkpoint = checkpoint(dir.path(), r#"{"quantization": {"bits": 8}}"#);
+    for name in ["prompt_encoder.a", "blocks.0.a"] {
+        let shape = [u64::MAX, u64::MAX];
+        let entry = serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [0, 0]});
+        let header = serde_json::json!({ (name): entry }).to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        std::fs::write(checkpoint.dit.join("weights.safetensors"), bytes).expect("write");
+        let held = weights(&checkpoint).expect("sized");
+        assert!(held >= u64::MAX / 32, "{name}: {held}");
+    }
+}
+
+#[test]
 fn the_estimate_follows_the_options_and_the_length() {
     let dir = tempfile::tempdir().expect("a directory");
     let root = dir.path();

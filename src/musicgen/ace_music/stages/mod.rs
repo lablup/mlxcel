@@ -169,7 +169,8 @@ impl AceMusicLm {
     /// `before_evaluation` runs ahead of each model evaluation, and an error
     /// from it ends the call and is returned, which is how a caller cancels.
     /// A long prefill is run in pieces and asked before each of them.
-    /// The song's caches are given back however the call ends.
+    /// The song's caches are given back however the call ends, a panic
+    /// included.
     ///
     /// # Errors
     ///
@@ -183,15 +184,23 @@ impl AceMusicLm {
     ) -> Result<Song, StageError> {
         let request = request::Prepared::new(request)?;
         let ids = self.tokenizer.ids().clone();
-        let song = driver::write_song(
-            &mut self.model,
+        let model = Released(&mut self.model);
+        driver::write_song(
+            &mut *model.0,
             &self.tokenizer,
             &ids,
             &request,
             &mut before_evaluation,
-        );
-        self.model.release();
-        song
+        )
+    }
+}
+
+/// Gives a song's memory back at the end of its scope.
+struct Released<'a>(&'a mut lm::StageLm);
+
+impl Drop for Released<'_> {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 

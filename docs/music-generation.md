@@ -107,12 +107,13 @@ The reply is `audio/wav`. `x-mlxcel-seed` holds the seed, and `x-mlxcel-music-to
 | Status | Reason |
 |--------|--------|
 | 400 | A field is missing, unknown or out of range. All of these are found before any model work, except lyrics whose language is not known after the plan. |
+| 413 | The body is larger than 2 MiB. |
 | 500 | The model failed. |
 | 501 | No music model is loaded. |
 | 503 | The queue is full, or the server is shutting down. |
 | 504 | The timeout passed. |
 
-Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation or decoder chunk, and a request that was still waiting never starts. When the queue is full, a new request takes the place of one that was cancelled while it waited. The log has one line for each, with the stage it stopped in.
+Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation or decoder chunk, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
 
 When the model's score is cut or left out, or a plan has to be written again, the song is still made. The command prints a warning after the song; the server writes it to its log and not to the reply.
 

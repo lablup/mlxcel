@@ -226,6 +226,17 @@ fn real_checkpoint_repeats_a_song_for_its_seed() {
     });
     assert_eq!(cancelled.expect_err("cancelled"), StageError::Cancelled);
     assert!(lm.model.is_released());
+    // A server recovers from a panic and keeps the model.
+    let mut asked = 0;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lm.write_song(&request(false), |_| {
+            asked += 1;
+            assert!(asked < 4, "a panic in the middle of a song");
+            Ok(())
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(lm.model.is_released());
     mlxcel_core::random_seed(1);
     let second = lm.write_song(&request(false), |_| Ok(())).expect("song");
     assert_eq!(second.plan, first.plan);
