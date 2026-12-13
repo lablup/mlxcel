@@ -30,7 +30,7 @@
 //! Both helpers are no-ops when the store has APC disabled — they are only
 //! invoked from the APC-on branch in `lookup_longest_prefix` and `apc_stats`.
 
-use super::block_hash::{ApcBlockHash, ApcHashAlgo, BlockHashChain};
+use super::block_hash::{ApcBlockHash, ApcHashAlgo, BlockHashChain, hash_block};
 
 /// Compute the number of leading tokens of the request that agree with the
 /// candidate entry's stored block-hash chain at block granularity.
@@ -91,6 +91,68 @@ pub(super) fn apc_consistent_prefix_len(
         .take_while(|(req, cand)| req == cand)
         .count();
     consistent_blocks * block_size
+}
+
+/// Extend a block-floored APC match to the whole candidate entry when the
+/// entry's partial tail block also agrees (issue #3909).
+///
+/// [`apc_consistent_prefix_len`] floors to a block boundary, so an entry
+/// whose length is not a multiple of `block_size` can never be matched in
+/// full, and callers that only accept whole-entry matches (multimodal
+/// requests, #124) always decline it. The stored chain already hashes the
+/// partial tail block, so the tail can be verified the same way as a full
+/// block: hash the request's `tokens[full_blocks * block_size..entry_len]`
+/// with the last full block's hash as parent and compare it with the
+/// entry's last hash.
+///
+/// Returns `entry_len` when all of these hold, otherwise `floored`
+/// unchanged:
+/// - `entry_len` is not block-aligned (an aligned entry is already covered
+///   by `floored`);
+/// - the trie match (`trie_matched`) covers the whole entry and the request
+///   holds at least `entry_len` tokens;
+/// - `floored` equals the entry's full-block length, i.e. every full block
+///   agreed;
+/// - the candidate chain has exactly one hash per (full or partial) block of
+///   the entry, so its last hash is the tail block's;
+/// - the recomputed tail hash equals that last hash.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apc_whole_entry_prefix_len(
+    request_tokens: &[i32],
+    entry_len: usize,
+    candidate_hashes: &[ApcBlockHash],
+    block_size: usize,
+    algo: ApcHashAlgo,
+    extra_hash: &[u8; 32],
+    trie_matched: usize,
+    floored: usize,
+) -> usize {
+    if block_size == 0
+        || entry_len.is_multiple_of(block_size)
+        || trie_matched < entry_len
+        || request_tokens.len() < entry_len
+    {
+        return floored;
+    }
+    let full_blocks = entry_len / block_size;
+    if floored != full_blocks * block_size || candidate_hashes.len() != full_blocks + 1 {
+        return floored;
+    }
+    let parent = match full_blocks.checked_sub(1) {
+        Some(last_full) => candidate_hashes[last_full],
+        None => ApcBlockHash::ZERO,
+    };
+    let tail = hash_block(
+        algo,
+        parent.as_bytes(),
+        &request_tokens[full_blocks * block_size..entry_len],
+        extra_hash,
+    );
+    if tail == candidate_hashes[full_blocks] {
+        entry_len
+    } else {
+        floored
+    }
 }
 
 /// Aggregate APC-specific statistics gathered by walking every live entry.
