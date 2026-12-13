@@ -79,7 +79,7 @@ Mellum2.1-12B-A2.5B-Thinking-MTP, `--model-draft`가 자기 자신을 가리키�
 ### 2.4 코드 품질 관점
 
 - **테스트**: 새 테스트 7개(7절). `gpu-lock` 아래 `--test-threads=1`로 구현자가 돌린 범위 한정 스위트: `apc_integration_tests` 14, `apc_lookup` 10, `scheduler_whole_prompt_hit_tests` 5, `scheduler_burst_snapshot_tests` 6, `scheduler_prompt_cache_tests` 31, `server::prompt_cache::store` 63, `scheduler_model_owned_cache_tests` 10, `scheduler_prompt_cache_metrics_tests` 7, `scheduler_completion_snapshot_tests` 9, `scheduler_paged_sliding_tests` 10. 구현자 측 추가 확인: clippy `-D warnings`(lib와 tests, cuda), `cargo fmt --check`, `check_used_by`, `check_env_var_docs`, `check_cross_repo_refs`.
-- **main과 병합한 브랜치의 orchestrator gate**: TBD (orchestrator gate).
+- **main과 병합한 브랜치의 orchestrator gate**: clippy `-D warnings`(lib, tests), `cargo fmt --check`, `scripts/ci` 검사 네 개 통과; 테스트 모두 통과: apc_integration_tests 14, apc_lookup 10, scheduler_whole_prompt_hit_tests 5, scheduler_burst_snapshot_tests 6, scheduler_prompt_cache_tests 31, server::prompt_cache::store 63, scheduler_model_owned_cache_tests 10, scheduler_prompt_cache_metrics_tests 7, scheduler_completion_snapshot_tests 9, scheduler_paged_sliding_tests 10, scheduler_concurrent_capture 2, snapshot_sizing 32, speculative_burst 75.
 - **기술 부채**: 변함없음. 항목 2의 정확한 분기는 후속 이슈로 등록된 알려진 한계다.
 
 ---
@@ -226,7 +226,7 @@ adopt 길이가 176에서 182로 움직이자 near-tie의 토큰 하나가 바�
 ## 8. 후속 조치
 
 ### 완료 필요
-- [ ] 병합된 브랜치의 orchestrator gate(clippy, 범위 한정 테스트, `scripts/ci` 검사): TBD (orchestrator gate).
+- [x] 병합된 브랜치의 orchestrator gate(clippy, 범위 한정 테스트, `scripts/ci` 검사): 통과.
 - [ ] 항목 2의 정확한 분기: 각 drafter target의 prefill 안에서 history boundary snapshot을 캡처하여 burst 뒤 다음 chat 턴이 이를 adopt하고, 출력이 cold 턴 및 classic decode와 바이트 단위로 같도록 한다(#1201). orchestrator가 후속 이슈로 등록.
 
 ### 모니터링 필요
@@ -243,7 +243,7 @@ adopt 길이가 176에서 182로 움직이자 near-tie의 토큰 하나가 바�
 
 ### A. 테스트 결과
 - 구현자의 범위 한정 스위트: 2.4절 참고.
-- Orchestrator gate: TBD (orchestrator gate).
+- Orchestrator gate: clippy `-D warnings`(lib, tests), `cargo fmt --check`, `scripts/ci` 검사 네 개 통과; 테스트 모두 통과: apc_integration_tests 14, apc_lookup 10, scheduler_whole_prompt_hit_tests 5, scheduler_burst_snapshot_tests 6, scheduler_prompt_cache_tests 31, server::prompt_cache::store 63, scheduler_model_owned_cache_tests 10, scheduler_prompt_cache_metrics_tests 7, scheduler_completion_snapshot_tests 9, scheduler_paged_sliding_tests 10, scheduler_concurrent_capture 2, snapshot_sizing 32, speculative_burst 75.
 
 ### B. 성능 벤치마크
 - adopt 및 출력 비교: 2.2절 참고. 처리량 벤치마크는 실행하지 않았고 decode 경로 코드는 바뀌지 않았다.

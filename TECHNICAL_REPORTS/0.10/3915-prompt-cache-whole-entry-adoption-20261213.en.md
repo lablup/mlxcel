@@ -79,7 +79,7 @@ Not rerun: Nemotron 3.5 Super VL NVFP4 (70 GB). Its pool state uses `LayerState:
 ### 2.4 Code Quality
 
 - **Tests**: seven new tests (section 7). Scoped suites under `gpu-lock` with `--test-threads=1` (implementer): `apc_integration_tests` 14, `apc_lookup` 10, `scheduler_whole_prompt_hit_tests` 5, `scheduler_burst_snapshot_tests` 6, `scheduler_prompt_cache_tests` 31, `server::prompt_cache::store` 63, `scheduler_model_owned_cache_tests` 10, `scheduler_prompt_cache_metrics_tests` 7, `scheduler_completion_snapshot_tests` 9, `scheduler_paged_sliding_tests` 10. Implementer-side also: clippy `-D warnings` (lib and tests, cuda), `cargo fmt --check`, `check_used_by`, `check_env_var_docs`, `check_cross_repo_refs`.
-- **Orchestrator gate on the branch merged with main**: TBD (orchestrator gate).
+- **Orchestrator gate on the branch merged with main**: clippy `-D warnings` (lib and tests), `cargo fmt --check` and the four `scripts/ci` checks clean; tests all pass: apc_integration_tests 14, apc_lookup 10, scheduler_whole_prompt_hit_tests 5, scheduler_burst_snapshot_tests 6, scheduler_prompt_cache_tests 31, server::prompt_cache::store 63, scheduler_model_owned_cache_tests 10, scheduler_prompt_cache_metrics_tests 7, scheduler_completion_snapshot_tests 9, scheduler_paged_sliding_tests 10, scheduler_concurrent_capture 2, snapshot_sizing 32, speculative_burst 75.
 - **Technical Debt**: unchanged. The exact branch of item 2 is a known limit filed as a follow-up.
 
 ---
@@ -226,7 +226,7 @@ New tests: `apc_whole_entry_match_covers_non_aligned_entry_tail` (35-token entry
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] Orchestrator gate on the merged branch (clippy, scoped tests, `scripts/ci` checks): TBD (orchestrator gate).
+- [x] Orchestrator gate on the merged branch (clippy, scoped tests, `scripts/ci` checks): passed.
 - [ ] Exact branch of item 2: capture a history-boundary snapshot inside each drafter target's prefill so the next chat turn after a burst adopts it, byte-identical to a cold turn and to classic decode (#1201). Filed as a follow-up issue by the orchestrator.
 
 ### Monitoring Required
@@ -243,7 +243,7 @@ New tests: `apc_whole_entry_match_covers_non_aligned_entry_tail` (35-token entry
 
 ### A. Test Results
 - Implementer scoped suites: see 2.4.
-- Orchestrator gate: TBD (orchestrator gate).
+- Orchestrator gate: clippy `-D warnings` (lib and tests), `cargo fmt --check` and the four `scripts/ci` checks clean; tests all pass: apc_integration_tests 14, apc_lookup 10, scheduler_whole_prompt_hit_tests 5, scheduler_burst_snapshot_tests 6, scheduler_prompt_cache_tests 31, server::prompt_cache::store 63, scheduler_model_owned_cache_tests 10, scheduler_prompt_cache_metrics_tests 7, scheduler_completion_snapshot_tests 9, scheduler_paged_sliding_tests 10, scheduler_concurrent_capture 2, snapshot_sizing 32, speculative_burst 75.
 
 ### B. Performance Benchmarks
 - Adoption and output comparisons: see 2.2. No throughput benchmark was run; no decode-path code changed.
