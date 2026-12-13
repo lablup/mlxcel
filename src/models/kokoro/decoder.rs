@@ -25,6 +25,8 @@
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use crate::audio::snake::{SnakeGain, snake as shared_snake};
+
 use super::blocks::{AdaIn1d, AdainResBlk1d, align_time};
 use super::ops;
 use super::stft::{self, NsfSource};
@@ -122,12 +124,12 @@ impl SnakeResBlock {
 ///
 /// A small epsilon guards the `1/alpha` term against a zero scale.
 fn snake(x: &UniquePtr<MlxArray>, alpha: &UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
-    let ax = ops::mul(x, alpha);
-    let s = ops::sin(&ax);
-    let s2 = ops::mul(&s, &s);
-    let one = ops::scalar(1.0);
-    let inv_alpha = ops::div(&one, &ops::add_scalar(alpha, 1e-9));
-    ops::add(x, &ops::mul(&inv_alpha, &s2))
+    let inv_alpha = ops::div(&ops::scalar(1.0), &ops::add_scalar(alpha, 1e-9));
+    shared_snake(
+        ops::r(x),
+        ops::r(alpha),
+        SnakeGain::Multiply(ops::r(&inv_alpha)),
+    )
 }
 
 /// The iSTFTNet generator (vocoder).
@@ -352,4 +354,42 @@ impl Decoder {
 /// Symmetric padding `(kernel*dilation - dilation) / 2` for a dilated conv.
 fn get_padding(kernel: i32, dilation: i32) -> i32 {
     (kernel * dilation - dilation) / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `snake` before it moved to the shared Snake.
+    fn old_snake(x: &UniquePtr<MlxArray>, alpha: &UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+        let ax = ops::mul(x, alpha);
+        let s = ops::sin(&ax);
+        let s2 = ops::mul(&s, &s);
+        let one = ops::scalar(1.0);
+        let inv_alpha = ops::div(&one, &ops::add_scalar(alpha, 1e-9));
+        ops::add(x, &ops::mul(&inv_alpha, &s2))
+    }
+
+    #[test]
+    fn snake_is_bit_identical_to_the_code_it_replaced() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let noise = |count: i32, scale: f32| -> Vec<f32> {
+            (0..count)
+                .map(|i| ((i * 7919 % 4001) as f32 / 2000.0 - 1.0) * scale)
+                .collect()
+        };
+        for dtype in [mlxcel_core::dtype::FLOAT32, mlxcel_core::dtype::FLOAT16] {
+            let array = |data: &[f32], shape: &[i32]| {
+                mlxcel_core::astype(&mlxcel_core::from_slice_f32(data, shape), dtype)
+            };
+            let alpha = array(&noise(64, 3.0), &[64, 1]);
+            let x = array(&noise(64 * 301, 6.0), &[64, 301]);
+            let (new, old) = (snake(&x, &alpha), old_snake(&x, &alpha));
+            assert_eq!(
+                mlxcel_core::try_array_to_raw_bytes(ops::r(&new)).unwrap(),
+                mlxcel_core::try_array_to_raw_bytes(ops::r(&old)).unwrap(),
+                "dtype {dtype}"
+            );
+        }
+    }
 }

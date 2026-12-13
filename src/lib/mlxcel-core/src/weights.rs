@@ -19,6 +19,7 @@
 //! the file mmap internally, eliminating the need for eager materialization and
 //! Rust-side mmap lifetime management.
 
+use crate::dtype;
 use crate::ffi;
 use crate::ffi::MlxArray;
 use cxx::UniquePtr;
@@ -974,6 +975,37 @@ where
     Ok(weights)
 }
 
+/// Remove the floating tensor `name`, which must have exactly `shape`.
+///
+/// A wrong shape would otherwise surface as an MLX exception while a graph is
+/// built, which aborts the process. The array is not evaluated.
+///
+/// # Errors
+///
+/// Names the tensor when it is missing, misshaped or not floating.
+///
+/// Used by: ACE-Music decoder.
+pub fn take_float_tensor(
+    weights: &mut WeightMap,
+    name: &str,
+    shape: &[usize],
+) -> Result<UniquePtr<MlxArray>, String> {
+    let value = weights
+        .remove(name)
+        .ok_or_else(|| format!("tensor {name} is missing"))?;
+    let found = ffi::array_shape(&value);
+    if !found.iter().map(|&d| d as usize).eq(shape.iter().copied()) {
+        return Err(format!(
+            "tensor {name} has shape {found:?}, expected {shape:?}"
+        ));
+    }
+    let found = ffi::array_dtype(&value);
+    if ![dtype::FLOAT32, dtype::FLOAT16, dtype::BFLOAT16].contains(&found) {
+        return Err(format!("tensor {name} is not a float tensor"));
+    }
+    Ok(value)
+}
+
 /// Get a weight from the weight map, with optional prefix
 pub fn get_weight<'a>(weights: &'a WeightMap, name: &str) -> Option<&'a UniquePtr<MlxArray>> {
     weights.get(name)
@@ -1002,6 +1034,28 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_float_tensor_checks_presence_shape_and_dtype() {
+        let mut weights = WeightMap::new();
+        for (name, dt) in [
+            ("a", dtype::FLOAT32),
+            ("b", dtype::BFLOAT16),
+            ("c", dtype::INT32),
+        ] {
+            weights.insert(name.to_string(), ffi::zeros(&[2, 3], dt));
+        }
+        let mut take = |name: &str, shape: &[usize]| {
+            take_float_tensor(&mut weights, name, shape).map(|t| ffi::array_dtype(&t))
+        };
+        assert_eq!(take("a", &[2, 3]), Ok(dtype::FLOAT32));
+        // Taken: a second request finds nothing.
+        assert_eq!(take("a", &[2, 3]).unwrap_err(), "tensor a is missing");
+        let error = take("b", &[3, 2]).unwrap_err();
+        assert_eq!(error, "tensor b has shape [2, 3], expected [3, 2]");
+        let error = take("c", &[2, 3]).unwrap_err();
+        assert_eq!(error, "tensor c is not a float tensor");
+    }
 
     #[test]
     fn test_extract_shards_from_index_json_basic() {
