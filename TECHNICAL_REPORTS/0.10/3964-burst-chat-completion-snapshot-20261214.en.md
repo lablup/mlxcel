@@ -184,7 +184,9 @@ None. No API, flag, or environment variable change on the server.
 In the issue's configuration the two warm-up arms are one measurement: the requests carry tools, so no warm-up runs (and with thinking on and 32 tokens the replies are empty, which also skips it). In the `--no-tools` rows the warm-up entry was adopted at boundary + 40 tokens. C3 differs only with the warm-up: it adopted 7,054 tokens (restored from the 7,014-token boundary) where the other arm adopted 7,014. Both are chained hits off the cold grid, consistent with #3930 but not attributed further.
 
 ### Orchestrator gate
-TBD (orchestrator gate)
+Orchestrator gate on bb7be1231 (main merged, GB10, gpu-lock, `--test-threads=1`): clippy `-D warnings` (lib and tests) clean; lib filters `server::batch::scheduler` 400 passed, `prompt_cache` 435, `burst` 102, `mtp_policy` 66, `model_provider` 90, `prompt_lookup` 41, 0 failed, every run exited cleanly; contract checks and fmt green.
+
+Nemotron-H live replay (orchestrator, fix branch only, n=1): `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` with its embedded MTP head as drafter (adaptive policy loaded a persisted Enable verdict, acceptance about 0.71), `MLXCEL_SDPA_DETERMINISTIC=1`, `--ctx-size 32768` (the checkpoint resolves to 4096 otherwise), `bench_prompt_cache_replay.py --verify` with tools: 16 requests, 124,710 of 178,282 prompt tokens reused, 9 of 16 identical to the cold reference (mismatches A3 to A7, A9, C3). The server inserted 32 snapshots, all `origin=Boundary`, and no end-of-generation entry. No unfixed-main arm ran, so the 9 of 16 is not compared against a baseline, and the mismatches are not attributed (the #3930 partition effect is the likely cause, unverified). The `--no-tools --turn-gap 3` arm, which exercises the warm-up, was stopped by host memory pressure before it produced results and was not rerun.
 
 ---
 

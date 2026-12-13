@@ -184,7 +184,9 @@ Batched burst에서는 `BurstContext::layer_state`가 `None`이다 (`src/server/
 이슈 설정에서는 두 warm-up arm이 같은 측정이다. 요청에 tool이 있어 warm-up이 돌지 않는다 (thinking on, 32 token에서는 reply가 비어 있어 그것만으로도 건너뛴다). `--no-tools` 행에서는 warm-up 항목이 경계 + 40 token에서 채택되었다. C3는 warm-up이 있을 때만 다르다. 7,014-token 경계에서 복원한 7,054 token을 채택했고, 다른 arm은 7,014를 채택했다. 둘 다 cold grid를 벗어난 연쇄 hit이며 #3930과 부합하지만 원인을 더 규명하지는 않았다.
 
 ### Orchestrator gate
-TBD (orchestrator gate)
+main을 병합한 bb7be1231에서의 오케스트레이터 게이트(GB10, gpu-lock, `--test-threads=1`): clippy `-D warnings`(lib, tests) 통과. lib 필터 `server::batch::scheduler` 400개, `prompt_cache` 435개, `burst` 102개, `mtp_policy` 66개, `model_provider` 90개, `prompt_lookup` 41개 통과, 실패 0, 모든 실행이 정상 종료. 정합성 검사와 fmt 통과.
+
+Nemotron-H 실서버 재생(오케스트레이터, 수정 브랜치만, n=1): `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, 내장 MTP 헤드를 드래프터로 사용(적응형 정책이 저장된 Enable 판정을 읽음, 수락률 약 0.71), `MLXCEL_SDPA_DETERMINISTIC=1`, `--ctx-size 32768`(지정하지 않으면 4096으로 잡힘), 도구를 포함한 `bench_prompt_cache_replay.py --verify`: 요청 16개, 프롬프트 토큰 178,282개 중 124,710개 재사용, 콜드 기준과 동일 9/16(불일치 A3~A7, A9, C3). 서버가 넣은 스냅샷 32개는 모두 `origin=Boundary`였고 생성 종료 시점 항목은 하나도 없었다. 수정 전 main 비교 실행이 없어 9/16을 기준선과 비교할 수 없고, 불일치 원인도 규명하지 않았다(#3930 분할 차이로 추정, 미검증). warm-up을 거치는 `--no-tools --turn-gap 3` 실행은 결과가 나오기 전에 호스트 메모리 부족으로 중단되었고 다시 돌리지 않았다.
 
 ---
 
