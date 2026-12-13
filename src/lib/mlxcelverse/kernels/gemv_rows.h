@@ -28,9 +28,10 @@
 // every input row the arithmetic `gemv_single` gives it. The decode step is
 // untouched: it keeps calling `matmul`. Where the one-row product is not
 // `gemv_single` but one of mlxcel's direct bf16/f16 layouts (CUDA overlay
-// `gemms/gemv.cu`, which sums in another order), the block runs that one-row
-// product row by row, so the bytes still match and only the shared weight
-// read is lost.
+// `gemms/gemv.cu`: `gemv_direct`, its one-row-per-CTA sm_100 form, or
+// `gemv_direct32`, each summing in its own order), a second kernel gives every
+// input row that layout's arithmetic instead, with several weight rows per
+// CTA so that each loaded input slice serves all of them.
 
 #include <mlx/array.h>
 

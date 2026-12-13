@@ -36,6 +36,15 @@
 //
 // `gemv_rows_matches_single_row_matmul_bitwise` (`gemv_rows_tests.rs`) pins
 // all of it against `matmul` at the Nemotron-H and Mellum projection shapes.
+//
+// mlxcel's CUDA overlay replaces `gemv_single` for most bf16/f16 shapes with
+// its direct layouts, which sum in another order. For those the second kernel
+// below (`GEMV_ROWS_DIRECT_CUDA_SOURCE`) follows the layout the one-row call
+// takes (`mlxcel_gemv_direct_plan` in the overlay): its thread count, its
+// slices per thread, its per-slice `dot8`, its warp butterfly and its
+// in-order sum of the warps' partials. `gemv_rows_tests.rs` reaches the
+// sm_100 one-row-per-CTA form and `tests/gemv_rows_direct_layouts.rs` the
+// two-row and 32-byte forms.
 
 #include "gemv_rows.h"
 
@@ -56,25 +65,46 @@
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 namespace mlx::core::cu {
 // Defined in the mlxcel overlay of MLX's CUDA gemms/gemv.cu.
-bool mlxcel_gemv_direct_layout(int K, Dtype dtype);
+int mlxcel_gemv_direct_plan(int N, int K, Dtype dtype, int* bs, int* kt);
 } // namespace mlx::core::cu
 #endif
 
 namespace mlxcel::turbo {
 namespace {
 
-// Whether the one-row product this kernel mirrors is not `gemv_single` but
-// one of mlxcel's direct layouts (CUDA overlay `gemms/gemv.cu`), which sum in
-// another order. Such a block is computed row by row through that one-row
-// path, which is the decode step's own call and so its bytes by construction.
-bool one_row_is_direct(int K, mlx::core::Dtype dtype) {
+// The layout the one-row product this kernel mirrors takes when it is not
+// `gemv_single` but one of mlxcel's direct bf16/f16 kernels (CUDA overlay
+// `gemms/gemv.cu`): 1 for `gemv_direct`, 2 for `gemv_direct32`, 0 otherwise.
+struct DirectPlan {
+    int kind = 0;
+    int bs = 0;
+    int kt = 0;
+};
+
+DirectPlan direct_plan(int N, int K, mlx::core::Dtype dtype) {
+    DirectPlan p;
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
-    return mlx::core::cu::mlxcel_gemv_direct_layout(K, dtype);
+    p.kind = mlx::core::cu::mlxcel_gemv_direct_plan(N, K, dtype, &p.bs, &p.kt);
 #else
+    (void)N;
     (void)K;
     (void)dtype;
-    return false;
 #endif
+    return p;
+}
+
+// Weight rows per CTA for the direct layouts: the most of 8, 4, 2 and 1
+// whose weight registers (16 bytes per slice) and accumulators fit the
+// register file at the plan's thread count, with room for addressing.
+int weight_rows_per_cta(const DirectPlan& plan, int rows) {
+    const int slices = plan.kt * (plan.kind == 2 ? 2 : 1);
+    for (int opb : {8, 4, 2}) {
+        const int regs = opb * slices * 4 + opb * rows + 40;
+        if (opb * slices <= 16 && regs <= 168 && regs * plan.bs <= 65536) {
+            return opb;
+        }
+    }
+    return 1;
 }
 
 constexpr int kRowsPerBlock = 8;
@@ -141,6 +171,214 @@ constexpr const char* GEMV_ROWS_CUDA_SOURCE = R"(
         if (lane == 0) out[(int64_t)r * N + row] = (T)sum;
     }
 )";
+
+// The direct layouts' per-row arithmetic (CUDA overlay `gemms/gemv.cu`,
+// `gemv_direct` and `gemv_direct32`), for `Rows` input rows at once: one CTA
+// per weight row, each thread loads its `KT` slices of that row once and
+// multiplies them into every input row. Per input row the sequence is the
+// one-row kernel's: `acc += dot8(w, x)` per slice in slice order (two per
+// 32-byte slice), the warp butterfly from 16 down to 1, then the warps'
+// partials added in warp order and cast once.
+constexpr const char* GEMV_ROWS_DIRECT_CUDA_HEADER = R"(
+namespace mlx::core::cu {
+
+__device__ __forceinline__ uint4 mlxcel_gr_load(const void* p) {
+  uint4 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(p));
+  return r;
+}
+
+__device__ __forceinline__ void mlxcel_gr_load32(const void* p, uint4& a, uint4& b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w),
+        "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+      : "l"(p));
+#else
+  a = mlxcel_gr_load(p);
+  b = mlxcel_gr_load(static_cast<const char*>(p) + 16);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <int BF16>
+__device__ __forceinline__ float mlxcel_gr_fma_pair(uint32_t a, uint32_t b, float c) {
+  float d;
+  if (BF16) {
+    asm("{ .reg .b16 a0, a1, b0, b1; .reg .f32 t;\n\t"
+        "mov.b32 {a0, a1}, %1;\n\t"
+        "mov.b32 {b0, b1}, %2;\n\t"
+        "fma.rn.f32.bf16 t, a0, b0, %3;\n\t"
+        "fma.rn.f32.bf16 %0, a1, b1, t; }"
+        : "=f"(d)
+        : "r"(a), "r"(b), "f"(c));
+  } else {
+    asm("{ .reg .b16 a0, a1, b0, b1; .reg .f32 t;\n\t"
+        "mov.b32 {a0, a1}, %1;\n\t"
+        "mov.b32 {b0, b1}, %2;\n\t"
+        "fma.rn.f32.f16 t, a0, b0, %3;\n\t"
+        "fma.rn.f32.f16 %0, a1, b1, t; }"
+        : "=f"(d)
+        : "r"(a), "r"(b), "f"(c));
+  }
+  return d;
+}
+#endif
+
+// A 16-byte slice through a vector load when the address allows it, else
+// through 16-bit loads. Only the load differs; the arithmetic on the slice
+// is the same either way.
+__device__ __forceinline__ uint4 mlxcel_gr_ldg16(const void* p) {
+  if ((reinterpret_cast<unsigned long long>(p) & 15) == 0) {
+    return __ldg(reinterpret_cast<const uint4*>(p));
+  }
+  const unsigned short* h = reinterpret_cast<const unsigned short*>(p);
+  uint32_t v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = uint32_t(__ldg(h + 2 * i)) | (uint32_t(__ldg(h + 2 * i + 1)) << 16);
+  }
+  return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+template <typename T, int BF16>
+__device__ __forceinline__ float mlxcel_gr_dot8(const uint4& a, const uint4& b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  float s = 0.0f;
+  s = mlxcel_gr_fma_pair<BF16>(a.x, b.x, s);
+  s = mlxcel_gr_fma_pair<BF16>(a.y, b.y, s);
+  s = mlxcel_gr_fma_pair<BF16>(a.z, b.z, s);
+  s = mlxcel_gr_fma_pair<BF16>(a.w, b.w, s);
+  return s;
+#else
+  const T* x = reinterpret_cast<const T*>(&a);
+  const T* y = reinterpret_cast<const T*>(&b);
+  float s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    s += static_cast<float>(x[i]) * static_cast<float>(y[i]);
+  }
+  return s;
+#endif
+}
+
+} // namespace mlx::core::cu
+)";
+
+// Template constants: `T`, `BF16` (1 for bfloat16), `Rows`, `BS` (threads),
+// `KT` (slices per thread), `W32` (1 for gemv_direct32's 32-byte slices) and
+// `OPB` (weight rows per CTA). A CTA takes `OPB` weight rows so that each
+// input slice it loads serves all of them: with one weight row per CTA the
+// input is read `Rows` times per weight row, which costs more than the
+// weight once `Rows` passes two.
+constexpr const char* GEMV_ROWS_DIRECT_CUDA_SOURCE = R"(
+    constexpr int warps = BS / 32;
+    constexpr int SL = W32 ? 16 : 8;
+    constexpr int NW = W32 ? 2 : 1;
+    __shared__ float partial[OPB][Rows][warps];
+    const int N = w_shape[0];
+    const int K = w_shape[1];
+    const int row0 = blockIdx.x * OPB;
+    const int tid = threadIdx.x;
+    // The streaming loads need 16-byte aligned rows; K is a multiple of 8,
+    // so every row is aligned when the first is.
+    const bool w16 = (reinterpret_cast<unsigned long long>(w) & 15) == 0;
+    uint4 wv[OPB][KT][NW];
+#pragma unroll
+    for (int o = 0; o < OPB; ++o) {
+        // A last CTA past N re-reads row N - 1 and writes nothing for it.
+        const int row = row0 + o < N ? row0 + o : N - 1;
+        const T* r = w + (int64_t)row * K;
+#pragma unroll
+        for (int t = 0; t < KT; ++t) {
+            const T* p = r + (t * BS + tid) * SL;
+            if (W32) {
+                if (w16) {
+                    mlxcel_gr_load32(p, wv[o][t][0], wv[o][t][NW - 1]);
+                } else {
+                    wv[o][t][0] = mlxcel_gr_ldg16(p);
+                    wv[o][t][NW - 1] = mlxcel_gr_ldg16(p + 8);
+                }
+            } else {
+                wv[o][t][0] = w16 ? mlxcel_gr_load(p) : mlxcel_gr_ldg16(p);
+            }
+        }
+    }
+    float acc[OPB][Rows];
+#pragma unroll
+    for (int o = 0; o < OPB; ++o) {
+#pragma unroll
+        for (int m = 0; m < Rows; ++m) acc[o][m] = 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < KT; ++t) {
+#pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            const T* xp = x + (int64_t)m * K + (t * BS + tid) * SL;
+            const uint4 x0 = mlxcel_gr_ldg16(xp);
+            const uint4 x1 = W32 ? mlxcel_gr_ldg16(xp + 8) : x0;
+#pragma unroll
+            for (int o = 0; o < OPB; ++o) {
+                acc[o][m] += mlxcel_gr_dot8<T, BF16>(wv[o][t][0], x0);
+                if (W32) acc[o][m] += mlxcel_gr_dot8<T, BF16>(wv[o][t][NW - 1], x1);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < OPB; ++o) {
+#pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            float a = acc[o][m];
+#pragma unroll
+            for (int s = 16; s > 0; s /= 2) {
+                a += __shfl_xor_sync(0xffffffffu, a, s);
+            }
+            if (tid % 32 == 0) partial[o][m][tid / 32] = a;
+        }
+    }
+    __syncthreads();
+    if (tid < OPB * Rows) {
+        const int o = tid / Rows;
+        const int m = tid % Rows;
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < warps; ++i) v += partial[o][m][i];
+        if (row0 + o < N) out[(int64_t)m * N + row0 + o] = (T)v;
+    }
+)";
+
+struct GemvRowsDirectKernelCuda {
+    std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+    std::once_flag once;
+
+    mlx::core::fast::CustomKernelFunction& get() {
+        std::call_once(once, [this] {
+            kernel = mlx::core::fast::cuda_kernel(
+                "mlxcel_gemv_rows_direct",
+                {"x", "w"},
+                {"out"},
+                GEMV_ROWS_DIRECT_CUDA_SOURCE,
+                GEMV_ROWS_DIRECT_CUDA_HEADER);
+        });
+        return *kernel;
+    }
+};
+
+const mlxcel::KernelPorts& gemv_rows_direct_ports() {
+    static const mlxcel::KernelPorts ports{
+        .metal = nullptr,
+        .cuda = +[]() -> mlx::core::fast::CustomKernelFunction& {
+            static GemvRowsDirectKernelCuda holder;
+            return holder.get();
+        },
+        .rocm = nullptr,
+    };
+    return ports;
+}
 
 struct GemvRowsKernelCuda {
     std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -212,14 +450,32 @@ mlx::core::array gemv_rows(const mlx::core::array& x, const mlx::core::array& w)
     const int M = x.shape(0);
     if (M < 1 || M > kGemvRowsMaxRows) fail("x must hold 1 to 16 rows");
     if (N < 1 || K < 1 || N > kMaxOutputs) fail("w is empty or has too many rows");
-    if (one_row_is_direct(K, x.dtype())) {
-        const array wt = transpose(w);
-        std::vector<array> rows;
-        rows.reserve(M);
-        for (int m = 0; m < M; ++m) {
-            rows.push_back(matmul(contiguous(slice(x, {m, 0}, {m + 1, K})), wt));
-        }
-        return concatenate(rows, 0);
+    const DirectPlan plan = direct_plan(N, K, x.dtype());
+    if (plan.kind != 0) {
+        // The one-row kernel's thread count, `opb` weight rows per CTA.
+        auto& direct = mlxcel::select_kernel_port(
+            "gemv_rows_direct", "per-row matmul", gemv_rows_direct_ports());
+        const int opb = weight_rows_per_cta(plan, M);
+        std::vector<std::pair<std::string, fast::TemplateArg>> template_args = {
+            {"T", x.dtype()},
+            {"BF16", x.dtype() == bfloat16 ? 1 : 0},
+            {"Rows", M},
+            {"BS", plan.bs},
+            {"KT", plan.kt},
+            {"W32", plan.kind == 2 ? 1 : 0},
+            {"OPB", opb},
+        };
+        auto outputs = direct(
+            {x, w},
+            {Shape{M, N}},
+            {x.dtype()},
+            std::make_tuple(plan.bs * ((N + opb - 1) / opb), 1, 1),
+            std::make_tuple(plan.bs, 1, 1),
+            template_args,
+            std::nullopt,
+            false,
+            {});
+        return std::move(outputs[0]);
     }
     auto& kernel =
         mlxcel::select_kernel_port("gemv_rows", "per-row matmul", gemv_rows_ports());

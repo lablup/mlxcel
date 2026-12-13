@@ -770,22 +770,40 @@ inline bool mma_rows_enabled() {
 
 } // namespace mlxcel_gemv
 
-// [mlxcel] Whether a one-row bf16/f16 product with K inputs takes one of the
-// direct layouts above on the default device (given 16-byte aligned
-// operands, as the allocator hands out) rather than `gemv_single`. The
-// multi-row `gemv_rows` kernel (`mlxcelverse/kernels/gemv_rows.cpp`)
-// reproduces `gemv_single` only, so it sends such products through this
-// one-row path row by row instead.
-bool mlxcel_gemv_direct_layout(int K, Dtype dtype) {
+// [mlxcel] The direct layout a one-row bf16/f16 product of an N x K weight
+// takes on the default device, given 16-byte aligned operands (as the
+// allocator hands out): 0 for `gemv_single`, 1 for `gemv_direct` and 2 for
+// `gemv_direct32`, with its threads per CTA in `bs` and slices per thread in
+// `kt`. The same choices, in the same order, as `gemv` below. The multi-row
+// `gemv_rows` kernel (`mlxcelverse/kernels/gemv_rows.cpp`) runs the same
+// per-row arithmetic for every input row from it.
+int mlxcel_gemv_direct_plan(int N, int K, Dtype dtype, int* bs, int* kt) {
   if ((dtype != bfloat16 && dtype != float16) || !mlxcel_gemv::enabled()) {
-    return false;
+    return 0;
   }
-  if (mlxcel_gemv::pick_row_layout(K).bs != 0 &&
-      mlxcel_gemv::row_layout_enabled() &&
-      device(mlx::core::Device::gpu).compute_capability_major() >= 10) {
-    return true;
+  const bool sm100 =
+      device(mlx::core::Device::gpu).compute_capability_major() >= 10;
+  const auto row_layout = mlxcel_gemv::pick_row_layout(K);
+  if (row_layout.bs != 0 && mlxcel_gemv::row_layout_enabled() && sm100) {
+    *bs = row_layout.bs;
+    *kt = row_layout.kt;
+    return 1;
   }
-  return mlxcel_gemv::pick_threads(K) != 0;
+  const int threads = mlxcel_gemv::pick_threads(K);
+  if (threads == 0) {
+    return 0;
+  }
+  const int opb =
+      (int64_t(N) * K >= (int64_t(1) << 21) && N % 2 == 0) ? 2 : 1;
+  const int kt32 = mlxcel_gemv::pick_kt32(K);
+  if (kt32 != 0 && opb == 2 && mlxcel_gemv::direct32_enabled() && sm100) {
+    *bs = 128;
+    *kt = kt32;
+    return 2;
+  }
+  *bs = threads;
+  *kt = K / (threads * 8);
+  return 1;
 }
 
 bool can_use_gemv(int M, int N, int K, bool a_transposed, bool b_transposed) {
