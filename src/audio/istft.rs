@@ -36,18 +36,6 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// divide by a nonzero value.
 const ENVELOPE_FLOOR: f32 = 1e-10;
 
-/// Periodic Hann window, computed in f64 and stored as f32.
-///
-/// Used by: Nemotron VoiceChat codec, ACE-Music decoder.
-pub(crate) fn hann_periodic(size: usize) -> Vec<f32> {
-    (0..size)
-        .map(|n| {
-            let phase = 2.0 * std::f64::consts::PI * n as f64 / size as f64;
-            (0.5 * (1.0 - phase.cos())) as f32
-        })
-        .collect()
-}
-
 /// Parameters of an inverse STFT.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IstftConfig<'a> {

@@ -23,7 +23,7 @@
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::audio::istft::hann_periodic;
+use crate::audio::whisper_mel::periodic_hann;
 
 fn dim(value: usize) -> Result<i32, String> {
     i32::try_from(value).map_err(|_| format!("codec stft: size {value} exceeds i32 range"))
@@ -60,7 +60,7 @@ pub(crate) fn spectrogram(
         &[i64::from(length), i64::from(hop), 1],
         0,
     );
-    let window = mlxcel_core::from_slice_f32(&hann_periodic(n_fft), &[n]);
+    let window = mlxcel_core::from_slice_f32(&periodic_hann(n_fft), &[n]);
     let spectrum = mlxcel_core::rfft(&mlxcel_core::multiply(&framed, &window), n, -1);
     Ok((
         mlxcel_core::real_part(&spectrum),

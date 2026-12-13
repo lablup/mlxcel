@@ -19,7 +19,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::cache::{CacheKey, CausalConv1dCache};
 use super::{CodecConfig, NemotronCodec, stft};
-use crate::audio::istft::{IstftConfig, hann_periodic, istft};
+use crate::audio::istft::{IstftConfig, istft};
+use crate::audio::whisper_mel::periodic_hann;
 
 fn small_config() -> CodecConfig {
     CodecConfig {
@@ -296,7 +297,7 @@ fn stft_istft_round_trip() {
     let x = mlxcel_core::from_slice_f32(&data, &[1, n as i32]);
     let (re, im) = stft::spectrogram(&x, 16, 4).unwrap();
     assert_eq!(mlxcel_core::array_shape(&re), vec![1, 24, 9]);
-    let window = hann_periodic(16);
+    let window = periodic_hann(16);
     let synthesis = IstftConfig {
         n_fft: 16,
         hop: 4,

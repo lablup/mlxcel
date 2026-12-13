@@ -32,16 +32,9 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::audio::snake::{SnakeGain, snake};
 
-/// Read an MLX array back into a host `Vec<f32>` (cast, materialize through
-/// the fallible FFI readback, parse little-endian).
+/// Read an MLX array back into a host `Vec<f32>` through the fallible readback.
 pub(super) fn to_vec_f32(a: &MlxArray) -> Result<Vec<f32>, String> {
-    let f = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
-    let bytes = mlxcel_core::try_array_to_raw_bytes(&f)
-        .map_err(|e| format!("code2wav eval failed: {e}"))?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|ch| f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]))
-        .collect())
+    mlxcel_core::utils::try_array_to_vec_f32(a).map_err(|e| format!("code2wav eval failed: {e}"))
 }
 
 pub(super) fn get_weight(weights: &WeightMap, key: &str) -> Result<UniquePtr<MlxArray>, String> {

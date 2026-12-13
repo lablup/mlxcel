@@ -28,6 +28,7 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/audio/wav_writer.rs` | `encode_wav_pcm16`: `f32` PCM samples to RIFF WAV bytes. |
 | `src/audio/istft.rs` | Shared inverse STFT with window-square normalization (Nemotron VoiceChat and LFM3-Audio codecs, ACE-Music decoder). |
 | `src/audio/snake.rs` | Shared Snake activation (Kokoro, Qwen3-Omni code2wav, ACE-Music decoder). |
+| `src/audio/direct_conv.rs` | Shared stride-1 2-D convolution that avoids MLX's Winograd route (ACE-Music decoder). |
 | `src/audio/overlap_chunks.rs` | Shared plan for decoding long frame sequences in overlapped chunks (ACE-Music decoder). |
 | `src/audio/whisper_mel.rs` | Log-mel front-end: STFT, Slaney mel filterbank, normalization, and 16 kHz resampler. |
 | `src/server/app.rs` | Route registration and `AUDIO_MAX_UPLOAD_BYTES` (25 MiB) body-limit layer. |

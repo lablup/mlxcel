@@ -53,7 +53,8 @@ pub use config::CodecConfig;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::audio::istft::{IstftConfig, hann_periodic, istft};
+use crate::audio::istft::{IstftConfig, istft};
+use crate::audio::whisper_mel::periodic_hann;
 use cache::CacheKey;
 use layers::scalar_like;
 use network::{AudioDecoder, AudioEncoder};
@@ -279,7 +280,7 @@ impl NemotronCodec {
             None => (real, imag),
         };
         // `ISTFTCache.istft(center=False, constrain_value_range=True)`.
-        let window = hann_periodic(cfg.n_fft);
+        let window = periodic_hann(cfg.n_fft);
         let synthesis = IstftConfig {
             n_fft: cfg.n_fft,
             hop: cfg.hop_length,

@@ -89,6 +89,60 @@ fn uses_the_documented_grid() {
     assert_eq!(chunks[1].keep, 111 * 1920..128 * 1920);
 }
 
+/// The plan written out as an eager loop over the list of chunk starts, the way
+/// the reference implementation states it.
+fn eager_plan(config: OverlapChunkConfig, total: usize, start: usize) -> Vec<OverlapChunk> {
+    let (chunk, spf) = (config.chunk_frames, config.samples_per_frame);
+    let mut starts: Vec<usize> = (0..(total + 1).saturating_sub(chunk))
+        .step_by(chunk - config.overlap_frames)
+        .collect();
+    if starts.last().is_none_or(|last| last + chunk != total) {
+        starts.push(total.saturating_sub(chunk));
+    }
+    let mut position = start;
+    let mut plan = Vec::new();
+    for (index, &first) in starts.iter().enumerate() {
+        let frames = first..total.min(first + chunk);
+        let mut end = frames.end * spf;
+        if index + 1 < starts.len() {
+            end -= config.overlap_frames / 2 * spf;
+        }
+        if end > position {
+            plan.push(OverlapChunk {
+                keep: position - first * spf..end - first * spf,
+                start_sample: position,
+                frames,
+            });
+            position = end;
+        }
+    }
+    plan
+}
+
+#[test]
+fn equals_the_eager_plan_for_every_small_geometry() {
+    for chunk_frames in 1..10 {
+        for overlap_frames in 0..chunk_frames {
+            let config = OverlapChunkConfig {
+                chunk_frames,
+                overlap_frames,
+                samples_per_frame: 2,
+            };
+            for total in 1..40 {
+                for start in 0..=total * 2 {
+                    let plan: Vec<_> = config.plan(total, start).unwrap().collect();
+                    let want = eager_plan(config, total, start);
+                    assert_eq!(plan, want, "{config:?} total {total} start {start}");
+                }
+            }
+        }
+    }
+    for total in 1..1000 {
+        let plan: Vec<_> = CONFIG.plan(total, 0).unwrap().collect();
+        assert_eq!(plan, eager_plan(CONFIG, total, 0), "total {total}");
+    }
+}
+
 #[test]
 fn a_start_sample_keeps_the_grid_and_skips_finished_chunks() {
     let full = check(CONFIG, 500, 0);

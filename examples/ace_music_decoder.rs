@@ -40,11 +40,7 @@ fn mb(bytes: u64) -> f64 {
 fn compare(pcm: &[f32], path: &str) -> Result<(), String> {
     let mut tensors = load_safetensors(Path::new(path))?;
     let reference = tensors.remove("pcm").ok_or("reference has no `pcm`")?;
-    let bytes = mlxcel_core::try_array_to_raw_bytes(&reference).map_err(|e| e.to_string())?;
-    let reference: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
+    let reference = mlxcel_core::utils::try_array_to_vec_f32(&reference)?;
     if reference.len() != pcm.len() {
         return Err(format!(
             "reference has {} samples, decoded {}",

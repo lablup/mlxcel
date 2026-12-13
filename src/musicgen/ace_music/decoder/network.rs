@@ -19,10 +19,11 @@
 //! Tensors are `[batch, time, frequency, channels]`.
 
 use mlxcel_core::layers::Linear;
-use mlxcel_core::weights::WeightMap;
+use mlxcel_core::weights::{WeightMap, take_float_tensor};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::config::{BASE_BINS, BASE_CHANNELS, BlockSpec, DecoderConfig, PRE_SPLIT, STREAM_BLOCKS};
+use crate::audio::direct_conv::DirectConv2d;
 use crate::audio::snake::snake_fused;
 
 /// Takes named tensors out of the checkpoint, checking shapes and casting.
@@ -38,26 +39,8 @@ impl Loader {
 
     /// The evaluated tensor `name`, which must have `shape`.
     fn take(&mut self, name: &str, shape: &[usize]) -> Result<UniquePtr<MlxArray>, String> {
-        let stored = self
-            .weights
-            .remove(name)
-            .ok_or_else(|| format!("decoder weight {name} is missing"))?;
-        let actual = mlxcel_core::array_shape(&stored);
-        if !actual.iter().map(|&d| d as usize).eq(shape.iter().copied()) {
-            return Err(format!(
-                "decoder weight {name} has shape {actual:?}, expected {shape:?}"
-            ));
-        }
-        let dtype = mlxcel_core::array_dtype(&stored);
-        if ![
-            mlxcel_core::dtype::FLOAT32,
-            mlxcel_core::dtype::FLOAT16,
-            mlxcel_core::dtype::BFLOAT16,
-        ]
-        .contains(&dtype)
-        {
-            return Err(format!("decoder weight {name} is not a float tensor"));
-        }
+        let stored = take_float_tensor(&mut self.weights, name, shape)
+            .map_err(|e| format!("decoder weights: {e}"))?;
         let value = mlxcel_core::astype(&stored, self.dtype);
         mlxcel_core::try_eval(&value)
             .map_err(|e| format!("decoder weight {name} failed to load: {e}"))?;
@@ -147,28 +130,15 @@ pub(super) struct UpsampleBlock {
     time_stride: i32,
     frequency_stride: i32,
     act: Activation,
-    /// Reversed along both kernel axes, see [`Self::conv1`].
-    conv1_weight: UniquePtr<MlxArray>,
-    conv1_bias: UniquePtr<MlxArray>,
+    /// 3x3, padding 1. In FP16 the default Winograd route of `conv2d` costs
+    /// about 8 dB of signal-to-noise ratio on the PCM and about 2 GB more peak
+    /// memory here, for about 13% less time (#3941).
+    conv1: DirectConv2d,
     transposed_weight: UniquePtr<MlxArray>,
     /// Padding of the transposed convolution per axis, `(kernel - stride) / 2`.
     padding: [i32; 2],
     transposed_bias: UniquePtr<MlxArray>,
     projection: Linear,
-}
-
-/// `[O, H, W, I]` kernel reversed along H and W, evaluated.
-fn reverse_kernel(weight: UniquePtr<MlxArray>) -> Result<UniquePtr<MlxArray>, String> {
-    let shape = mlxcel_core::array_shape(&weight);
-    let mut reversed = weight;
-    for axis in [1, 2] {
-        let order: Vec<i32> = (0..shape[axis as usize]).rev().collect();
-        let order = mlxcel_core::from_slice_i32(&order, &[order.len() as i32]);
-        reversed = mlxcel_core::take(&reversed, &order, axis);
-    }
-    let reversed = mlxcel_core::contiguous(&reversed, false);
-    eval(&reversed, "kernel reversal")?;
-    Ok(reversed)
 }
 
 /// Kernel length of a transposed convolution along one axis.
@@ -192,8 +162,12 @@ impl UpsampleBlock {
             time_stride: spec.time_stride as i32,
             frequency_stride: spec.frequency_stride as i32,
             act: Activation::per_bin(loader, &format!("{name}.act"), bins)?,
-            conv1_weight: reverse_kernel(conv1)?,
-            conv1_bias: loader.take(&format!("{name}.conv1.bias"), &[output])?,
+            conv1: DirectConv2d::new(
+                &conv1,
+                loader.take(&format!("{name}.conv1.bias"), &[output])?,
+                [1, 1],
+            )
+            .map_err(|e| format!("decoder {name}.conv1: {e}"))?,
             transposed_weight: loader.take(
                 &format!("{name}.transposed_conv.weight"),
                 &[output, kernel[0], kernel[1], output],
@@ -207,19 +181,6 @@ impl UpsampleBlock {
         })
     }
 
-    /// 3x3 convolution with padding 1.
-    ///
-    /// A stride-1 transposed convolution with the reversed kernel is the same
-    /// convolution, but MLX computes it directly, while `conv2d` would take
-    /// Winograd on these shapes. In FP16 Winograd costs about 8 dB of
-    /// signal-to-noise ratio on the PCM and about 2 GB more peak memory, for
-    /// about 15% less time (#3941). MLX's switch, `MLX_CONV_WINOGRAD`, is
-    /// process-wide and would change other models.
-    fn conv1(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = mlxcel_core::conv_transpose2d(x, &self.conv1_weight, 1, 1, 1, 1, 1, 1, 0, 0, 1);
-        mlxcel_core::add(&y, &self.conv1_bias)
-    }
-
     /// `[B, T, F, input]` to `[B, T * time_stride, F * frequency_stride, output]`.
     pub(super) fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
@@ -228,10 +189,10 @@ impl UpsampleBlock {
         // input resolution and is broadcast over the upsampled positions.
         let shortcut = mlxcel_core::add(&self.projection.forward(x), &self.transposed_bias);
         let y = self.act.forward(x);
-        let y = self.conv1(&y);
+        let y = self.conv1.forward(&y);
         let y = self.act.forward(&y);
         // Splitting this into one convolution per output phase, as upstream does,
-        // was 5% faster per song and raised peak memory by 1 GB (#3941).
+        // was 5% faster on 30 s and raised peak memory by 0.3 to 1.1 GB (#3941).
         let y = mlxcel_core::conv_transpose2d(
             &y,
             &self.transposed_weight,

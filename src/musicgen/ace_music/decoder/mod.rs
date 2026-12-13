@@ -36,8 +36,9 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 pub use config::{CHANNELS, DecoderConfig, SAMPLE_RATE};
 
-use crate::audio::istft::{IstftConfig, hann_periodic, istft};
+use crate::audio::istft::{IstftConfig, istft};
 use crate::audio::overlap_chunks::{OverlapChunk, OverlapChunks};
+use crate::audio::whisper_mel::periodic_hann;
 use network::{Loader, Network};
 
 /// A contiguous piece of decoded audio on the host.
@@ -73,7 +74,7 @@ impl AceMusicDecoder {
         let network = Network::load(&mut loader, &config)?;
         loader.finish()?;
         Ok(Self {
-            window: hann_periodic(config.fft_size),
+            window: periodic_hann(config.fft_size),
             config,
             network,
             dtype,
@@ -146,15 +147,12 @@ impl AceMusicDecoder {
             &[0, chunk.keep.start as i32],
             &[i32::from(CHANNELS), chunk.keep.end as i32],
         );
-        let interleaved = mlxcel_core::contiguous(&mlxcel_core::transpose(&kept), false);
-        let bytes = mlxcel_core::try_array_to_raw_bytes(&interleaved)
+        let interleaved = mlxcel_core::transpose(&kept);
+        let samples = mlxcel_core::utils::try_array_to_vec_f32(&interleaved)
             .map_err(|e| format!("decoder synthesis failed: {e}"))?;
         Ok(PcmPiece {
             start_sample: chunk.start_sample,
-            samples: bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
+            samples,
         })
     }
 

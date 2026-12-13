@@ -14,7 +14,8 @@
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{IstftConfig, hann_periodic, istft};
+use super::{IstftConfig, istft};
+use crate::audio::whisper_mel::periodic_hann;
 
 /// Deterministic values in `[-scale, scale)`.
 fn noise(shape: &[i32], scale: f32, seed: u32) -> UniquePtr<MlxArray> {
@@ -66,7 +67,7 @@ fn direct(re: &[f32], im: &[f32], frames: usize, cfg: &IstftConfig<'_>) -> Vec<f
 fn matches_a_direct_inverse_for_hops_that_do_and_do_not_divide_the_fft_size() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (n_fft, hop, frames) in [(16, 4, 5), (16, 5, 7), (24, 7, 1), (64, 10, 9), (16, 16, 3)] {
-        let window: Vec<f32> = hann_periodic(n_fft).iter().map(|w| w + 0.1).collect();
+        let window: Vec<f32> = periodic_hann(n_fft).iter().map(|w| w + 0.1).collect();
         let cfg = IstftConfig {
             n_fft,
             hop,
@@ -97,7 +98,7 @@ fn matches_a_direct_inverse_for_hops_that_do_and_do_not_divide_the_fft_size() {
 #[test]
 fn an_output_range_is_a_slice_of_the_full_output() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let window = hann_periodic(32);
+    let window = periodic_hann(32);
     let cfg = IstftConfig {
         n_fft: 32,
         hop: 6,
@@ -118,7 +119,7 @@ fn an_output_range_is_a_slice_of_the_full_output() {
 #[test]
 fn invalid_parameters_are_errors() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let window = hann_periodic(16);
+    let window = periodic_hann(16);
     let good = IstftConfig {
         n_fft: 16,
         hop: 4,
@@ -164,7 +165,7 @@ fn codec_parameters_are_bit_identical_to_the_replaced_functions() {
         for frames in [1, 2, 3, 4, 7, 24, 61] {
             // Nemotron VoiceChat: clamped frames, computed window, full output.
             // Large spectra make the clamp bite.
-            let window = hann_periodic(16);
+            let window = periodic_hann(16);
             let cfg = IstftConfig {
                 n_fft: 16,
                 hop: 4,
@@ -208,11 +209,31 @@ fn codec_parameters_are_bit_identical_to_the_replaced_functions() {
     assert_eq!(compared, 28);
 }
 
-/// Verbatim copies of `istft` and `istft_windowed` as they were in
-/// `nemotron_codec/stft.rs`, only renamed.
+#[test]
+fn the_codec_window_is_bit_identical_to_the_replaced_function() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for size in (1..=64).chain([1280, 4096]) {
+        let bits = |w: Vec<f32>| w.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let old = bits(reference::hann_periodic(size));
+        assert_eq!(bits(periodic_hann(size)), old, "size {size}");
+    }
+}
+
+/// Verbatim copies of `hann_periodic`, `istft` and `istft_windowed` as they
+/// were in `nemotron_codec/stft.rs`, the last two renamed.
 mod reference {
-    use super::super::hann_periodic;
     use mlxcel_core::{MlxArray, UniquePtr};
+
+    /// Periodic Hann window, computed in f64 and stored as f32 like
+    /// `hanning(n, periodic=True)`.
+    pub(super) fn hann_periodic(size: usize) -> Vec<f32> {
+        (0..size)
+            .map(|n| {
+                let phase = 2.0 * std::f64::consts::PI * n as f64 / size as f64;
+                (0.5 * (1.0 - phase.cos())) as f32
+            })
+            .collect()
+    }
 
     fn dim(value: usize) -> Result<i32, String> {
         i32::try_from(value).map_err(|_| format!("codec stft: size {value} exceeds i32 range"))

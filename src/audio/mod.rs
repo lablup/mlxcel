@@ -28,6 +28,7 @@
 
 mod attention;
 pub mod config;
+pub(crate) mod direct_conv;
 pub mod encoder;
 pub(crate) mod f32_weights;
 pub mod fastconformer;
