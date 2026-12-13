@@ -809,6 +809,10 @@ pub struct StreamFilter {
     /// channel switch. Empty for every caller that never feeds literally, so
     /// those keep the plain `find` path.
     literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
+    /// The Qwen `<tool_call>` / `</tool_call>` delimiters starting inside a
+    /// literal span are text too (#3933). Set by the Qwen4 controls when the
+    /// vocabulary has both as single control tokens.
+    literal_tool_calls: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -951,6 +955,7 @@ impl StreamFilter {
             reasoning_tool: None,
             fed_bytes: 0,
             literal_spans: std::collections::VecDeque::new(),
+            literal_tool_calls: false,
         }
     }
 
@@ -1062,6 +1067,13 @@ impl StreamFilter {
         self.drain_buffer()
     }
 
+    /// Treat `<tool_call>` / `</tool_call>` starting inside literal text as
+    /// text as well (#3933). Only the Qwen4 controls set it, and only when
+    /// both delimiters are control tokens of the vocabulary.
+    pub(crate) fn set_literal_tool_calls(&mut self, on: bool) {
+        self.literal_tool_calls = on;
+    }
+
     /// Drop literal spans that lie wholly before the buffer.
     fn forget_drained_literal_spans(&mut self) {
         let buffer_start = self.fed_bytes - self.buffer.len();
@@ -1082,15 +1094,35 @@ impl StreamFilter {
             .any(|span| span.contains(&absolute))
     }
 
+    /// Whether a header opener at `pos` is literal text under Qwen4 tool-call
+    /// provenance (#3933). Only ordinary pieces are literal there, and Qwen4
+    /// has no path that emits Harmony, Muse, Inkling or ATEM headers, so a
+    /// spelled one is text on the stream exactly as in the non-streamed body.
+    /// Always false for every other family.
+    fn is_literal_header_at(&self, pos: usize) -> bool {
+        self.literal_tool_calls && !self.literal_spans.is_empty() && self.is_literal_at(pos)
+    }
+
     /// The first buffered occurrence of `delim` that can act. A thinking
     /// delimiter starting inside a literal span is text (#3796) and the search
-    /// moves past it.
+    /// moves past it, as is a Qwen tool-call delimiter when
+    /// [`Self::set_literal_tool_calls`] is on (#3933).
     fn find_delimiter(&self, delim: &str, action: DelimiterAction) -> Option<usize> {
         let thinking = matches!(
             action,
             DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
         );
-        if !thinking || self.literal_spans.is_empty() {
+        // With Qwen4 tool-call provenance only the `<tool_call>` control id
+        // opens a call, so every family's call delimiter spelled in text
+        // (`[TOOL_CALLS]`, `<|python_tag|>`, ...) stays visible too.
+        let tool_call = self.literal_tool_calls
+            && matches!(
+                action,
+                DelimiterAction::EnterToolCall
+                    | DelimiterAction::ExitToolCall
+                    | DelimiterAction::EnterInklingInvoke
+            );
+        if !(thinking || tool_call) || self.literal_spans.is_empty() {
             return self.buffer.find(delim);
         }
         self.buffer
@@ -1803,6 +1835,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_CHANNEL) {
             let channel = from + rel;
+            if self.is_literal_header_at(channel) {
+                from = channel + HARMONY_CHANNEL.len();
+                continue;
+            }
             let (start, role) = self.harmony_role_header(channel);
             let header_from = channel + HARMONY_CHANNEL.len();
             let tail = &self.buffer[header_from..];
@@ -1907,6 +1943,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_ASSISTANT) {
             let pos = from + rel;
+            if self.is_literal_header_at(pos) {
+                from = pos + HARMONY_ASSISTANT.len();
+                continue;
+            }
             let tail = &self.buffer[pos + HARMONY_ASSISTANT.len()..];
             let (suffix, rest) = tail.split_at(tail.find("<|").unwrap_or(tail.len()));
             if suffix.starts_with(char::is_whitespace)
