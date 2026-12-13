@@ -359,7 +359,9 @@ the matched prefix blocks, so the stored entry survives for concurrent siblings
 and for deeper future matches, and any number of in-flight requests can share
 one stored prefix simultaneously. Partial matches adopt too: with Automatic
 Prefix Caching (APC, on by default) the match is verified per 16-token hash
-block, floored to the 32-token pool block boundary, and the borrower
+block (a request that extends a whole stored entry also verifies the entry's
+partial last block, so the match covers the entry even when its length is not
+a multiple of 16), floored to the 32-token pool block boundary, and the borrower
 re-prefills only its divergent suffix on fresh blocks (full shared blocks are
 never mutated; a shared partial tail forks copy-on-write). Cache entries are
 accounted at their REAL pool bytes, so `--prompt-cache-capacity-bytes`

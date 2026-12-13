@@ -194,3 +194,61 @@ fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
     );
     assert_eq!(burst_donation_key(14, 10, &generated, true), None);
 }
+
+/// The once-per-process INFO log fires only for a burst chat turn whose
+/// snapshot cannot be truncated (recurrent state) and whose history boundary
+/// lies strictly inside the prompt (issue #3909). A raw completion (no
+/// boundary), a truncatable or dense-KV family, a paged sliding family, and a
+/// boundary the prompt does not start with stay silent.
+#[test]
+fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
+    use super::burst_donation::burst_misses_history_boundary;
+    let prompt: Vec<i32> = (0..20).collect();
+    let history: Vec<i32> = (0..12).collect();
+
+    assert!(burst_misses_history_boundary(
+        true,
+        false,
+        Some(&history),
+        &prompt
+    ));
+    // Raw completion: no history boundary.
+    assert!(!burst_misses_history_boundary(true, false, None, &prompt));
+    // Dense-KV or attention-only snapshot family (Mellum): the
+    // end-of-generation entry is restored truncated to the shared prefix.
+    assert!(!burst_misses_history_boundary(
+        false,
+        false,
+        Some(&history),
+        &prompt
+    ));
+    // Paged sliding family anchors on its pool blocks.
+    assert!(!burst_misses_history_boundary(
+        true,
+        true,
+        Some(&history),
+        &prompt
+    ));
+    // Boundary at the prompt end or past it is no split.
+    assert!(!burst_misses_history_boundary(
+        true,
+        false,
+        Some(&prompt),
+        &prompt
+    ));
+    assert!(!burst_misses_history_boundary(
+        true,
+        false,
+        Some(&[]),
+        &prompt
+    ));
+    // A history the prompt does not start with is not this prompt's boundary.
+    let mut other = history.clone();
+    other[3] = 99;
+    assert!(!burst_misses_history_boundary(
+        true,
+        false,
+        Some(&other),
+        &prompt
+    ));
+}
