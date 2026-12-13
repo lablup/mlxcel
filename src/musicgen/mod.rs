@@ -15,3 +15,6 @@
 //! Music generation models.
 
 pub mod ace_music;
+mod python_text;
+mod stage_decode;
+mod yaml_fields;

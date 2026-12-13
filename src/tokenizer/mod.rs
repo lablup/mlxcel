@@ -15,6 +15,7 @@
 mod added_tokens;
 pub mod fim;
 pub mod pieces;
+mod qwen3_5;
 mod sp_added_vocab;
 mod spm_proto;
 mod thinking;
@@ -26,6 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub use fim::{FimToken, FimTokens, FimTriple};
+pub(crate) use qwen3_5::load_qwen3_5_tokenizer;
 pub use thinking::{THINK_EFFORT_VARIANTS, ThinkingMarkers, find_subseq, rfind_subseq};
 pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer, is_qwen4_model_type};
 

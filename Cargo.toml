@@ -176,6 +176,8 @@ mlxcel-xla = { path = "src/lib/mlxcel-xla", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
+# The YAML event parser under serde-saphyr, for field text and source spans.
+granit-parser = { version = "2.2", default-features = false }
 
 # Tensors & Models
 safetensors = "0.8.0"

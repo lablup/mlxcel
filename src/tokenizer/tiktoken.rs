@@ -38,6 +38,7 @@ use std::path::Path;
 mod bpe;
 #[path = "tiktoken_qwen4.rs"]
 mod qwen4;
+pub(super) use qwen4::QWEN4_PAT;
 
 pub use qwen4::is_qwen4_model_type;
 
