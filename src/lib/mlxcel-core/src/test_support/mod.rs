@@ -21,3 +21,4 @@
 pub(crate) mod env_lock;
 pub(crate) mod induction;
 pub(crate) mod kernel_ports;
+pub(crate) mod sampling_fixture;
