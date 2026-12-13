@@ -143,6 +143,10 @@ impl Raon1MiniModel {
     /// row-invariant products, per-position mixers, recorded RDA steps);
     /// `last_row` computes logits for the last row only, as plain prefill
     /// does.
+    ///
+    /// `input_ids` may carry several batch rows. Every row then shares the
+    /// steering alpha of the cache vector (`caches[0].alpha`), so a batched
+    /// window must not mix reasoning efforts (issue #3469).
     pub fn forward_speculative(
         &self,
         input_ids: &MlxArray,
@@ -158,7 +162,10 @@ impl Raon1MiniModel {
             "{tag}: one cache per layer"
         );
         let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape[0], 1, "{tag} speculative forward is B = 1");
+        assert!(
+            shape[0] >= 1,
+            "{tag} speculative forward needs at least one row"
+        );
         let l = shape[1];
         // Newest rows a prefill captures (the drafter window), when fewer
         // than the prompt.
