@@ -1083,3 +1083,25 @@ fn a_first_bare_block_functionary_claims_never_streams() {
         assert!(calls.is_empty(), "{text:?}: {calls:?}");
     }
 }
+
+/// A first `<tool_call>` whose body is not `<function=` gives the reply to
+/// `try_hermes` (or GLM-4.7 / MiniMax M2) in the final parse, even when its
+/// call is invalid or names an unknown tool, so a later Qwen3-Coder block,
+/// bare or wrapped, adds no call and must not stream one.
+#[test]
+fn a_first_non_function_wrapper_keeps_later_qwen_blocks_from_streaming() {
+    let qwen = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    for first in [
+        r#"<tool_call>{"name": "unknown_tool", "arguments": {}}</tool_call>"#,
+        "<tool_call>not json</tool_call>",
+    ] {
+        for later in [
+            qwen.to_string(),
+            format!("<tool_call>\n{qwen}\n</tool_call>"),
+        ] {
+            let text = format!("{first}\n{later}");
+            let calls = assert_streams_like_final(&text, None, false);
+            assert!(calls.is_empty(), "{text:?}: {calls:?}");
+        }
+    }
+}

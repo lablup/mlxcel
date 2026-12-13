@@ -186,6 +186,12 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// The reply's first `<tool_call>` body, read before any Qwen3-Coder
+    /// call, was not `<function=`: `try_hermes` (or GLM-4.7, MiniMax M2)
+    /// claims the reply in the final parse even when that call is invalid
+    /// or names an unknown tool, so no later Qwen3-Coder block, bare or
+    /// wrapped, can add a call (#3959).
+    hermes_reply: bool,
     /// Completed DSML invokes, before tool filtering and across all blocks.
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
@@ -228,6 +234,7 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            hermes_reply: false,
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             events: Vec::new(),
@@ -540,7 +547,11 @@ impl IncrementalToolCallStreamer {
             // A bare Qwen3-Coder `<function=` block, without the `<tool_call>`
             // wrapper, is a call to `try_qwen3_coder` too (#3959). Under Qwen4
             // provenance only a structural `<tool_call>` opens a call.
-            if b == b'<' && !self.literal_tool_calls && open_to(Family::Qwen3Coder) {
+            if b == b'<'
+                && !self.literal_tool_calls
+                && !self.hermes_reply
+                && open_to(Family::Qwen3Coder)
+            {
                 openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(Box::default())));
             }
             if b == b'<' && open_to(Family::Inkling) {
@@ -606,6 +617,10 @@ impl IncrementalToolCallStreamer {
         let skip = Mode::SkipUntil {
             marker: TOOL_CALL_CLOSE,
         };
+        let function_body = prefix_state(rest, qwen::FUNCTION_OPEN);
+        if function_body == Prefix::No && self.qwen_calls == 0 {
+            self.hermes_reply = true;
+        }
         if rest.starts_with('{') {
             if self.family.is_some_and(|f| f != Family::HermesJson) {
                 return (skip, Progress::Consumed(lead));
@@ -617,11 +632,15 @@ impl IncrementalToolCallStreamer {
             );
             return (Mode::Json(Box::new(state)), Progress::Consumed(lead));
         }
-        match prefix_state(rest, qwen::FUNCTION_OPEN) {
-            Prefix::Full if self.family.is_none_or(|f| f == Family::Qwen3Coder) => (
-                Mode::Qwen(Box::default()),
-                Progress::Consumed(lead + qwen::FUNCTION_OPEN.len()),
-            ),
+        match function_body {
+            Prefix::Full
+                if !self.hermes_reply && self.family.is_none_or(|f| f == Family::Qwen3Coder) =>
+            {
+                (
+                    Mode::Qwen(Box::default()),
+                    Progress::Consumed(lead + qwen::FUNCTION_OPEN.len()),
+                )
+            }
             Prefix::Partial => (Mode::HermesBody, consumed_or_more(lead)),
             _ => (skip, Progress::Consumed(lead)),
         }
