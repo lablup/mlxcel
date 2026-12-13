@@ -1,9 +1,9 @@
 // Copyright © 2023-2026 Apple Inc.
 //
-// CUDA patch: bf16 scalar/constant generation in normalization ops
+// CUDA patch: normalization precision and wide-head SDPA
 //
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/fast.cpp (three-way merged at each
-// pin bump; the two fallbacks below are the whole delta)
+// pin bump; the fallbacks below are the whole delta)
 //
 // Changes:
 //   - rms_norm() fallback: When out_type is bf16, compute in bf16 instead of
@@ -11,6 +11,8 @@
 //     avoiding type promotion and copy_v kernels in the computation graph.
 //   - layer_norm() fallback: Same pattern — use out_type for intermediate
 //     computation and epsilon scalar when out_type is bf16.
+//   - scaled_dot_product_attention() fallback: keep wide-head prefill scores
+//     in float32 through softmax and the value product (lablup/mlxcel#3824).
 //
 // This patch is CUDA-only -- applied via the overlay system in CMakeLists.txt
 // only when MLX_BUILD_CUDA is set. Metal builds use the unmodified upstream file.
@@ -1046,6 +1048,19 @@ array scaled_dot_product_attention(
       return array(
           std::move(out_shape), final_type, primitive, std::move(inputs));
     }
+  }
+  // At unit scale (Gemma 4), rounding QK^T to bf16 before softmax loses
+  // distinctions that a precise softmax cannot recover. Widen all numeric
+  // operands, including additive masks and sinks: CUDA promotes bf16 + f32
+  // back to bf16. Keep boolean masks boolean and the output type unchanged.
+  if (stream.device == Device::gpu && q.shape(2) > 1 && q.shape(-1) > 128 &&
+      (final_type == float16 || final_type == bfloat16)) {
+    for (auto& input : inputs) {
+      if (input.dtype() != bool_) {
+        input = astype(input, float32, stream);
+      }
+    }
+    return astype(fallback(inputs)[0], final_type, stream);
   }
   return fallback(std::move(inputs))[0];
 }
