@@ -108,7 +108,12 @@ pub(crate) const DECLINE_SPEEDUP_CEIL: f64 = 1.0;
 /// of the multirow-qmv verify kernel (issue #725). v2 verdicts on CUDA were
 /// settled against the pre-#725 per-row verify (and the sqrt(K) heuristic), so
 /// they are systematically stale in both directions and must re-profile.
-const HINT_VERSION: u32 = 3;
+/// v4: an ambiguous profile now resolves through a static default that
+/// enables a batch-capable target off Apple Silicon when its verify block
+/// batches its weight reads (issue #3929). v3 verdicts for Nemotron-H on
+/// CUDA were settled before that, and most of them before the batched
+/// verify of #3912 existed, so they say decline and must re-profile.
+const HINT_VERSION: u32 = 4;
 
 /// Subdirectory under the mlxcel cache root that holds per-pairing hints.
 const HINT_SUBDIR: &str = "mtp-policy";
@@ -1058,6 +1063,11 @@ pub(crate) struct MtpPolicy {
     /// [`super::speculative_burst::mtp_b1_default`] when a profiling window
     /// comes out ambiguous; see that function for the measurements behind it.
     wide_quantized_projections: bool,
+    /// Whether the target's verify block is proven to batch its dense
+    /// projections and LM head (issue #3912), the per-family half of the
+    /// static default (issue #3929); see
+    /// [`super::speculative_burst::mtp_verify_batches_weight_reads`].
+    verify_batches_weight_reads: bool,
     /// True on compute-bound (non-Apple-Silicon, e.g. CUDA / GB10) hardware,
     /// where a K-wide verify forward does not amortize to one classic decode
     /// forward. Drives the backend-specific verify-cost multiple (issue #638).
@@ -1145,6 +1155,7 @@ impl MtpPolicy {
             key,
             target_supports_batching,
             wide_quantized_projections,
+            verify_batches_weight_reads: false,
             compute_bound,
             state,
             store,
@@ -1181,6 +1192,16 @@ impl MtpPolicy {
         }
     }
 
+    /// Record whether the target's verify block batches its weight reads
+    /// (issue #3929), which the static default consults when a profile comes
+    /// out ambiguous. The scheduler sets it once at attach time, after the
+    /// exactness gate has proven the block plan.
+    #[must_use]
+    pub(crate) fn with_verify_batches_weight_reads(mut self, batched: bool) -> Self {
+        self.verify_batches_weight_reads = batched;
+        self
+    }
+
     /// The static per-hardware default ([`super::speculative_burst::mtp_b1_default`]
     /// with no env override) used to resolve an ambiguous profile.
     #[must_use]
@@ -1189,6 +1210,7 @@ impl MtpPolicy {
             None,
             self.target_supports_batching,
             self.wide_quantized_projections,
+            self.verify_batches_weight_reads,
         )
     }
 
