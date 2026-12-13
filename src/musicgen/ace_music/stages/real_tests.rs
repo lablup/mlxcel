@@ -26,7 +26,7 @@ use mlxcel_core::weights::{WeightMap, load_safetensors};
 use mlxcel_core::{MlxArray, dtype};
 
 use super::driver::sampling;
-use super::{AceMusicLm, FinishReason, Song, SongRequest, SongStage};
+use super::{AceMusicLm, FinishReason, Song, SongRequest, SongStage, StageError};
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::musicgen::stage_decode::StageModel;
 
@@ -212,6 +212,20 @@ fn real_checkpoint_repeats_a_song_for_its_seed() {
     describe(&first);
     check(&first, 12.0);
     assert_eq!(first.score, None);
+    // The sequence's caches are not kept after the call, which ends in a
+    // song or in a caller's cancellation alike.
+    assert!(lm.model.is_released());
+    let mut asked = 0;
+    let cancelled = lm.write_song(&request(false), |_| {
+        asked += 1;
+        if asked < 4 {
+            Ok(())
+        } else {
+            Err(StageError::Cancelled)
+        }
+    });
+    assert_eq!(cancelled.expect_err("cancelled"), StageError::Cancelled);
+    assert!(lm.model.is_released());
     mlxcel_core::random_seed(1);
     let second = lm.write_song(&request(false), |_| Ok(())).expect("song");
     assert_eq!(second.plan, first.plan);

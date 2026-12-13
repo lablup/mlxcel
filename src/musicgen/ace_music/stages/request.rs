@@ -37,7 +37,8 @@ const BPM: std::ops::RangeInclusive<f64> = 0.08..=300.0;
 /// What to write a song about. Values left `None` are the model's choice.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SongRequest {
-    /// The style, instruments and mood. Required.
+    /// The style, instruments and mood. Required. With the lyrics it must
+    /// leave room in the model's 24,576-token context for the plan.
     pub caption: String,
     /// Lyrics with `[Verse]`-style section tags; empty for an instrumental.
     pub lyrics: String,
@@ -46,18 +47,22 @@ pub struct SongRequest {
     pub use_abc: bool,
     /// An ABC score to play. It needs a `K:` header and a complete bar; what
     /// follows the last complete bar is dropped. Its key, metre and tempo are
-    /// used unless set below.
+    /// used unless set below. At most 256 KiB, and short enough that the
+    /// prompt, the plan's 1,024 tokens and some music fit the context;
+    /// anything longer is refused as `score` before the model runs.
     pub score: Option<String>,
     /// Seconds, at least 0.08; above 600 means 600. The song may be shorter.
     pub duration: Option<f64>,
     /// Quarter notes per minute, 0.08 to 300.
     pub bpm: Option<f64>,
-    /// As the plan spells it: `F# minor`, `B♭ major`.
+    /// As the plan spells it: `F# minor`, `B♭ major`. At most 64 characters,
+    /// on one line, without `<think>` or `</think>`.
     pub key_scale: Option<String>,
-    /// The metre as the plan gives it: its numerator.
+    /// The metre as the plan gives it: its numerator. The limits of
+    /// `key_scale` apply.
     pub time_signature: Option<String>,
     /// The language code of the lyrics, such as `en`. Needed when the plan
-    /// names none; ignored for lyrics without words.
+    /// names none; ignored for lyrics without words. At most 64 characters.
     pub vocal_language: Option<String>,
     pub seed: u64,
 }

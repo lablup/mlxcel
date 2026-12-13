@@ -94,6 +94,12 @@ impl StageLm {
         mlxcel_core::clear_memory_cache();
     }
 
+    /// Whether no sequence is held.
+    #[cfg(test)]
+    pub(super) fn is_released(&self) -> bool {
+        self.state.is_empty() && self.hidden.is_none()
+    }
+
     /// Run `tokens` and keep the last one's hidden state.
     fn advance(&mut self, tokens: &[i32]) -> Result<(), String> {
         // MLX does not check a gather, and a request's text can name any token

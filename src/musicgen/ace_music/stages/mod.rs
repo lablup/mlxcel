@@ -29,6 +29,14 @@
 //! - Lyrics whose language neither the request nor the plan names are an
 //!   error; upstream runs a classifier.
 //! - Equal seeds repeat a song here, but do not give upstream's song.
+//! - `SongRequest::use_abc` is off by default; upstream's `abc` is on.
+//! - A tempo read from a supplied score must lie in 0.08 to 300, like a
+//!   requested one.
+//! - A key, metre or language the plan could not hold as written, a supplied
+//!   score that cannot fit the context, and caption and lyrics that fill it
+//!   are refused as [`StageError::Request`] before the model runs.
+//!
+//! This is a library API. No command or server endpoint calls it yet.
 
 mod driver;
 mod language;
@@ -158,6 +166,7 @@ impl AceMusicLm {
     /// The same request and seed give the same song. As in the DiT,
     /// `before_evaluation` runs ahead of each model evaluation, and an error
     /// from it ends the call and is returned, which is how a caller cancels.
+    /// A long prefill is run in pieces and asked before each of them.
     /// The song's caches are given back however the call ends.
     ///
     /// # Errors

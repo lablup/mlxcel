@@ -152,6 +152,45 @@ fn the_context_ends_a_stage() {
     assert_eq!(run(&mut model, "", 100), (StageEnd::Length, String::new()));
 }
 
+/// A caller is asked before the prefill and before every fed token, with the
+/// tokens the stage holds, and its error ends the stage there.
+#[test]
+fn the_caller_is_asked_before_every_evaluation_and_can_end_the_stage() {
+    let decode = |model: &mut Script, fail_at: Option<usize>| {
+        let mut ids = Bytes.encode("ab").expect("ids");
+        let mut asked = Vec::new();
+        let result = Stage {
+            prompt: &[1, 2, 3],
+            vocabulary: (),
+            sampling: SAMPLING,
+            marker: None,
+            stop_tokens: &[],
+            limit: 5,
+            seed: 0,
+        }
+        .decode(model, &Bytes, &mut ids, |held| {
+            asked.push(held);
+            match fail_at {
+                Some(at) if at == held => Err("cancelled".to_string()),
+                _ => Ok(()),
+            }
+        });
+        (result, asked, ids.len())
+    };
+    let (result, asked, _) = decode(&mut Script::new("c"), None);
+    assert_eq!(result, Ok(StageEnd::Length));
+    assert_eq!(asked, [2, 3, 4]);
+    let mut model = Script::new("c");
+    let (result, asked, held) = decode(&mut model, Some(3));
+    assert_eq!(result, Err("cancelled".to_string()));
+    assert_eq!(asked, [2, 3]);
+    assert_eq!((held, model.sampled), (3, 1));
+    let mut model = Script::new("c");
+    let (result, asked, _) = decode(&mut model, Some(2));
+    assert_eq!(result, Err("cancelled".to_string()));
+    assert_eq!((asked, model.sampled), (vec![2], 0));
+}
+
 /// The same seed and position repeat a draw, and other draws in the process do
 /// not change it; frequencies follow the distribution.
 #[test]
