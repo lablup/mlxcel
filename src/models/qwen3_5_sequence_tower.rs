@@ -31,7 +31,7 @@
 
 use mlxcel_core::layers::RMSNorm;
 use mlxcel_core::weights::{WeightMap, quantize_matrices_in_place};
-use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use super::gated_delta::sequence::{GatedDeltaSequence, GatedDeltaSequenceConfig};
 use super::qwen3_5::Qwen35Config;
@@ -115,7 +115,7 @@ impl Qwen35SequenceTower {
         let norm = weights
             .remove(final_norm)
             .ok_or_else(|| format!("missing tensor {final_norm}"))?;
-        check_shape(final_norm, &norm, &[config.hidden_size as i32])?;
+        check_tensor(final_norm, &norm, &[config.hidden_size as i64])?;
         Ok(Self {
             layers,
             final_norm: RMSNorm::from_offset(&norm, config.rms_norm_eps),
@@ -207,8 +207,12 @@ impl Layer {
     }
 }
 
-/// Refuse what this stack has no code for, instead of dropping it.
-fn check_supported(config: &Qwen35Config) -> Result<(), String> {
+/// Refuse what this stack has no code for, instead of dropping it, and values
+/// that would divide by zero or make MLX throw in the middle of a forward pass.
+///
+/// [`Qwen35SequenceTower::from_weights`] runs this itself. A caller that
+/// derives other shapes from the config runs it first.
+pub(crate) fn check_supported(config: &Qwen35Config) -> Result<(), String> {
     config.validate_supported().map_err(|e| e.to_string())?;
     if config.num_experts > 0 {
         return Err(format!(
@@ -223,7 +227,8 @@ fn check_supported(config: &Qwen35Config) -> Result<(), String> {
     if config.num_attention_heads == 0 {
         return Err("sequence tower config num_attention_heads=0 is out of range".to_string());
     }
-    let head_dim = config.to_qwen3next_config().head_dim;
+    let next = config.to_qwen3next_config();
+    let head_dim = next.head_dim;
     for (name, value) in [
         ("num_hidden_layers", config.num_hidden_layers),
         ("hidden_size", config.hidden_size),
@@ -238,7 +243,8 @@ fn check_supported(config: &Qwen35Config) -> Result<(), String> {
         ("linear_conv_kernel_dim", config.linear_conv_kernel_dim),
         ("full_attention_interval", config.full_attention_interval),
     ] {
-        // The upper bound keeps every product below in i32.
+        // With the stored shapes, which are i32, the bound keeps every size
+        // derived from these in i32.
         if value == 0 || value > 1 << 16 {
             return Err(format!(
                 "sequence tower config {name}={value} is out of range"
@@ -260,6 +266,26 @@ fn check_supported(config: &Qwen35Config) -> Result<(), String> {
         if heads % kv != 0 {
             return Err(format!("{what}: {heads} and {kv}"));
         }
+    }
+    // `fast::rope` throws on these, through a bridge call that cannot return an
+    // error.
+    let rope_dims = config.rope_dims();
+    if rope_dims < 2 || rope_dims % 2 != 0 || rope_dims as usize > head_dim {
+        return Err(format!(
+            "sequence tower config rotates {rope_dims} of {head_dim} head dimensions \
+             (partial_rotary_factor); it must be a positive even number within the head"
+        ));
+    }
+    let (theta, eps) = (next.rope_theta, config.rms_norm_eps);
+    if !theta.is_finite() || theta <= 0.0 {
+        return Err(format!(
+            "sequence tower config rope_theta must be finite and positive, got {theta}"
+        ));
+    }
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(format!(
+            "sequence tower config rms_norm_eps must be finite and not negative, got {eps}"
+        ));
     }
     if config.yarn()?.is_some() {
         return Err("a sequence tower supports only the default RoPE, not yarn".to_string());
@@ -326,15 +352,7 @@ fn check_tensors(
         let tensor = tensors
             .get(name)
             .ok_or_else(|| format!("missing tensor {prefix}{name}"))?;
-        let found: Vec<i64> = mlxcel_core::array_shape(tensor)
-            .into_iter()
-            .map(i64::from)
-            .collect();
-        if found != *shape {
-            return Err(format!(
-                "tensor {prefix}{name} has shape {found:?}, expected {shape:?}"
-            ));
-        }
+        check_tensor(&format!("{prefix}{name}"), tensor, shape)?;
     }
     match tensors
         .keys()
@@ -346,15 +364,22 @@ fn check_tensors(
     }
 }
 
-fn check_shape(name: &str, tensor: &MlxArray, expected: &[i32]) -> Result<(), String> {
-    let found = mlxcel_core::array_shape(tensor);
-    if found == expected {
-        Ok(())
-    } else {
-        Err(format!(
+/// Check shape and dtype. An integer or complex weight would reach MLX
+/// operations that throw on it.
+fn check_tensor(name: &str, tensor: &MlxArray, expected: &[i64]) -> Result<(), String> {
+    let found: Vec<i64> = mlxcel_core::array_shape(tensor)
+        .into_iter()
+        .map(i64::from)
+        .collect();
+    if found != expected {
+        return Err(format!(
             "tensor {name} has shape {found:?}, expected {expected:?}"
-        ))
+        ));
     }
+    if !dtype::is_float(mlxcel_core::array_dtype(tensor)) {
+        return Err(format!("tensor {name} is not floating point"));
+    }
+    Ok(())
 }
 
 /// Move every `<prefix><name>` out of `weights`, keyed by `<name>`.

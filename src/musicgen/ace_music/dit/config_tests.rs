@@ -41,7 +41,7 @@ fn sampler_values_are_read() {
 
 #[test]
 fn unsupported_values_are_refused_by_name() {
-    let edits: [(&str, fn(&mut Value)); 8] = [
+    let edits: [(&str, fn(&mut Value)); 13] = [
         ("patch_size", |c| c["patch_size"] = json!(2)),
         ("guidance_mode", |c| {
             c["sampler"]["guidance_mode"] = json!("cfg");
@@ -59,6 +59,30 @@ fn unsupported_values_are_refused_by_name() {
         ("hidden_size", |c| c["tower"]["head_dim"] = json!(8)),
         ("linear attention", |c| {
             c["tower"]["linear_key_head_dim"] = json!(64);
+        }),
+        // Finite as a JSON number, not in float32.
+        ("shift", |c| c["sampler"]["shift"] = json!(1e39)),
+        ("apg_momentum", |c| {
+            c["sampler"]["apg_momentum"] = json!(-1e39);
+        }),
+        // Checked before the refiner reads them. The second one is zero heads
+        // in i32, which it would divide by.
+        (
+            "tower: sequence tower config full_attention_interval",
+            |c| {
+                c["tower"]["full_attention_interval"] = json!(0);
+            },
+        ),
+        ("tower: sequence tower config hidden_size", |c| {
+            let wide = 1u64 << 32;
+            c["tower"]["hidden_size"] = json!(wide);
+            c["tower"]["num_attention_heads"] = json!(wide);
+            c["tower"]["head_dim"] = json!(1);
+            c["tower"]["linear_num_key_heads"] = json!(wide);
+            c["tower"]["linear_key_head_dim"] = json!(1);
+        }),
+        ("text_tower: sequence tower config rotates", |c| {
+            c["text_tower"]["rope_parameters"] = json!({"partial_rotary_factor": 0.0});
         }),
     ];
     for (name, edit) in edits {

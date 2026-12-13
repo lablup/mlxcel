@@ -100,6 +100,14 @@ fn bad_requests_name_the_value() {
         (
             vec![0; 9],
             LatentRequest {
+                cfg_scale: 1e39,
+                ..whole
+            },
+            "cfg_scale must be finite in float32",
+        ),
+        (
+            vec![0; 9],
+            LatentRequest {
                 noise: Some(&six),
                 ..whole
             },

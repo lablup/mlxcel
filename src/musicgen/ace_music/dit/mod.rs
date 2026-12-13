@@ -64,7 +64,7 @@ pub use request::{
 
 use super::condition::{Condition, ConditionIds, ConditionTokenizer};
 use config::DitConfig;
-use network::{Inputs, Network, evaluate};
+use network::{Inputs, Network, evaluate, take};
 use request::Layout;
 
 /// One of the two causal text encoders with its own embedding table.
@@ -95,16 +95,8 @@ impl TextEncoder {
         .map_err(anyhow::Error::msg)?;
 
         let name = format!("{prefix}.embed_tokens.weight");
-        let table = weights
-            .remove(&name)
-            .with_context(|| format!("missing tensor {name}"))?;
-        let shape = mlxcel_core::array_shape(&table);
-        if shape.len() != 2 || shape[1] != config.hidden_size as i32 {
-            bail!(
-                "tensor {name} has shape {shape:?}, expected [vocabulary, {}]",
-                config.hidden_size
-            );
-        }
+        let table = take(weights, &name, &[-1, config.hidden_size as i32])?;
+        let vocab = mlxcel_core::array_shape(&table)[0];
         let mut table = WeightMap::from([("table.weight".to_string(), table)]);
         if precision != TextEncoderPrecision::Bf16 {
             quantize_matrices_in_place(&mut table, group_size, bits)
@@ -117,12 +109,17 @@ impl TextEncoder {
         Ok(Self {
             embedding,
             tower,
-            vocab: shape[0],
+            vocab,
         })
     }
 
     /// `[n, hidden]` states of `n` token ids.
     fn encode(&self, ids: &[i32]) -> Result<UniquePtr<MlxArray>> {
+        // The tokenizer file decides this. MLX throws on an empty sequence,
+        // which would end the process.
+        if ids.is_empty() {
+            bail!("the tokenizer turned a prompt of the condition into no tokens");
+        }
         if let Some(id) = ids.iter().find(|id| !(0..self.vocab).contains(*id)) {
             bail!(
                 "token id {id} is outside the text encoder's vocabulary of {}",
@@ -224,6 +221,8 @@ impl AceMusicDit {
         F: FnMut(VelocityPoint) -> Result<()>,
     {
         let layout = Layout::check(tokens, request, self.network.max_rows())?;
+        self.network
+            .check_condition(&condition.caption, &condition.lyrics)?;
         let grid = FlowMatchEulerDiscrete::static_shift(request.steps, self.config.shift as f32)?;
 
         let network = &self.network;
@@ -259,6 +258,7 @@ impl AceMusicDit {
 
         let latents = assemble(&result, reference.as_deref(), &layout);
         mlxcel_core::try_eval(&latents).context("failed to evaluate the latents")?;
+        check_finite(&latents, request.cfg_scale)?;
         Ok(latents)
     }
 }
@@ -294,6 +294,18 @@ impl Guidance {
         }
         Ok(out.guided)
     }
+}
+
+/// Refuse latents with a NaN or an infinity, which a decoder would turn into
+/// garbage without an error. A guidance scale far out of range, or such a value
+/// in the noise, the reference or the weights, leads there.
+fn check_finite(latents: &MlxArray, cfg_scale: f64) -> Result<()> {
+    let finite = mlxcel_core::all_all(&mlxcel_core::isfinite(latents));
+    mlxcel_core::try_eval(&finite).context("failed to check the latents")?;
+    if !mlxcel_core::item_bool(&finite) {
+        bail!("the DiT produced latents that are not finite (cfg_scale {cfg_scale})");
+    }
+    Ok(())
 }
 
 /// The float32 velocity, zero outside the song.

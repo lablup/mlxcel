@@ -36,8 +36,13 @@ const TIMESTEP_DIM: i32 = 256;
 /// index 0 marks the frames in between.
 const FRAMES_PER_MARK: i32 = 5;
 
-/// Take `name` out of `weights`, checking its shape. `-1` accepts any length.
-fn take(weights: &mut WeightMap, name: &str, shape: &[i32]) -> Result<UniquePtr<MlxArray>> {
+/// Take `name` out of `weights`, checking its shape and that it is floating
+/// point. `-1` accepts any length.
+pub(super) fn take(
+    weights: &mut WeightMap,
+    name: &str,
+    shape: &[i32],
+) -> Result<UniquePtr<MlxArray>> {
     let value = weights
         .remove(name)
         .with_context(|| format!("missing tensor {name}"))?;
@@ -49,6 +54,9 @@ fn take(weights: &mut WeightMap, name: &str, shape: &[i32]) -> Result<UniquePtr<
             .all(|(f, s)| if *s == -1 { *f > 0 } else { f == s });
     if !matches {
         bail!("tensor {name} has shape {found:?}, expected {shape:?} (-1 is any length)");
+    }
+    if !dtype::is_float(mlxcel_core::array_dtype(&value)) {
+        bail!("tensor {name} is not floating point");
     }
     Ok(value)
 }
@@ -92,6 +100,17 @@ fn native(x: &MlxArray) -> UniquePtr<MlxArray> {
 fn rows_of(x: &MlxArray, from: i32, to: i32) -> UniquePtr<MlxArray> {
     let width = mlxcel_core::array_shape(x)[1];
     mlxcel_core::slice(x, &[from, 0], &[to, width])
+}
+
+/// Audio rows a time embedding table of `entries` covers, its first entry being
+/// the one for frames without a mark.
+fn rows_covered(entries: i32) -> i32 {
+    entries.saturating_sub(1).saturating_mul(FRAMES_PER_MARK)
+}
+
+/// Copies of `length` rows that cover `rows`, both at least 1.
+fn copies_to_cover(rows: i32, length: i32) -> i32 {
+    (rows - 1) / length + 1
 }
 
 /// Evaluate arrays in order. An MLX failure (a truncated file, an allocation)
@@ -249,8 +268,20 @@ impl Network {
 
     /// Audio rows the time embedding table covers.
     pub fn max_rows(&self) -> usize {
-        let marks = mlxcel_core::array_shape(&self.time_table)[0] - 1;
-        usize::try_from(marks * FRAMES_PER_MARK).unwrap_or(0)
+        let entries = mlxcel_core::array_shape(&self.time_table)[0];
+        usize::try_from(rows_covered(entries)).unwrap_or(0)
+    }
+
+    /// Refuse a condition that another checkpoint encoded at another width.
+    pub fn check_condition(&self, caption: &MlxArray, lyrics: &MlxArray) -> Result<()> {
+        let width = mlxcel_core::array_shape(&self.null_caption)[1];
+        for (name, states) in [("caption", caption), ("lyrics", lyrics)] {
+            let found = mlxcel_core::array_shape(states)[1];
+            if found != width {
+                bail!("the encoded {name} has width {found}, this model needs {width}");
+            }
+        }
+        Ok(())
     }
 
     /// The text part of the sequence: caption, lyrics, vocal placeholder.
@@ -272,8 +303,7 @@ impl Network {
     pub fn inputs(&self, tokens: &[u32], layout: &Layout, text_len: i32) -> Result<Inputs> {
         let rows = layout.rows;
         let length = mlxcel_core::array_shape(&self.silence)[0];
-        let repeats = (rows + length - 1) / length;
-        let silence = mlxcel_core::tile(&self.silence, &[repeats, 1]);
+        let silence = mlxcel_core::tile(&self.silence, &[copies_to_cover(rows, length), 1]);
         let silence = rows_of(&silence, 0, rows);
 
         let per_row = |f: &dyn Fn(i32) -> i32| {
@@ -363,3 +393,7 @@ impl Network {
             .forward_fused_bias(&self.output_proj.forward_fused_bias(&hidden))
     }
 }
+
+#[cfg(test)]
+#[path = "network_tests.rs"]
+mod tests;

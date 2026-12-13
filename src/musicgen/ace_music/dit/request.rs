@@ -94,10 +94,7 @@ pub(super) struct Layout {
 
 fn check_latents(name: &str, x: &MlxArray) -> Result<i32> {
     let shape = mlxcel_core::array_shape(x);
-    let float = matches!(
-        mlxcel_core::array_dtype(x),
-        dtype::FLOAT32 | dtype::BFLOAT16 | dtype::FLOAT16
-    );
+    let float = dtype::is_float(mlxcel_core::array_dtype(x));
     if !float || shape.len() != 2 || shape[1] != LATENT_CHANNELS {
         bail!("{name} must be a float array of shape [frames, {LATENT_CHANNELS}], got {shape:?}");
     }
@@ -122,8 +119,12 @@ impl Layout {
         if !(1..=MAX_STEPS).contains(&request.steps) {
             bail!("steps must be in 1..={MAX_STEPS}, got {}", request.steps);
         }
-        if !request.cfg_scale.is_finite() {
-            bail!("cfg_scale must be finite, got {}", request.cfg_scale);
+        // Guidance runs in float32, where a finite f64 may not be.
+        if !(request.cfg_scale as f32).is_finite() {
+            bail!(
+                "cfg_scale must be finite in float32, got {}",
+                request.cfg_scale
+            );
         }
         let limit = match request.mode {
             // An odd song takes one row more than it has frames.

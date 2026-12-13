@@ -984,7 +984,6 @@ pub fn quantize_matrices_in_place(
 ) -> Result<(), String> {
     crate::layers::validate_affine_quantization_bits(bits)?;
     crate::layers::validate_affine_quantization_group_size(group_size)?;
-    use crate::dtype::{BFLOAT16, FLOAT16, FLOAT32};
     let mut names: Vec<String> = weights
         .iter()
         .filter(|(_, value)| ffi::array_ndim(value) == 2)
@@ -1004,7 +1003,7 @@ pub fn quantize_matrices_in_place(
         }
         // MLX throws on any other dtype, which would end the process.
         let dtype = ffi::array_dtype(&dense);
-        if ![BFLOAT16, FLOAT16, FLOAT32].contains(&dtype) {
+        if !crate::dtype::is_float(dtype) {
             return Err(format!(
                 "cannot quantize {key}: it is not a floating point tensor (dtype {dtype})"
             ));

@@ -263,6 +263,21 @@ fn load_names_a_missing_extra_or_misshapen_tensor() {
         w.remove("tower.norm.weight");
     });
     assert!(norm.contains("tower.norm.weight"), "{norm}");
+    // MLX throws on these in the forward pass, where no error can come back.
+    for (name, shape, dt) in [
+        (
+            "tower.layers.3.self_attn.q_proj.weight",
+            &[128, 64][..],
+            dtype::COMPLEX64,
+        ),
+        ("tower.layers.0.linear_attn.A_log", &[2], dtype::INT32),
+        ("tower.norm.weight", &[64], dtype::INT32),
+    ] {
+        let error = failure(&|w| {
+            w.insert(name.to_string(), mlxcel_core::zeros(shape, dt));
+        });
+        assert_eq!(error, format!("tensor {name} is not floating point"));
+    }
 }
 
 #[test]
@@ -291,6 +306,36 @@ fn unsupported_configs_are_refused() {
             .err()
             .unwrap();
         assert!(error.contains(what), "{what}: {error}");
+    }
+}
+
+/// `fast::rope` throws on a rotated width that is zero, odd or wider than the
+/// head, in the middle of a forward pass.
+#[test]
+fn config_numbers_mlx_cannot_run_are_refused() {
+    let refused = |edit: &dyn Fn(&mut Qwen35Config)| {
+        let mut config = tiny_config();
+        edit(&mut config);
+        check_supported(&config).unwrap_err()
+    };
+    let rope = |key: &'static str, value: f64| {
+        refused(&|c| {
+            c.rope_parameters.as_mut().unwrap()[key] = serde_json::json!(value);
+        })
+    };
+    check_supported(&tiny_config()).unwrap();
+    // Of 16 head dimensions: 0, 5, 18 and -4.
+    for factor in [0.0, 0.32, 1.125, -0.25] {
+        let error = rope("partial_rotary_factor", factor);
+        assert!(error.contains("partial_rotary_factor"), "{error}");
+    }
+    for theta in [0.0, 1e39] {
+        let error = rope("rope_theta", theta);
+        assert!(error.contains("rope_theta"), "{error}");
+    }
+    for eps in [-1.0, f32::INFINITY] {
+        let error = refused(&|c| c.rms_norm_eps = eps);
+        assert!(error.contains("rms_norm_eps"), "{error}");
     }
 }
 

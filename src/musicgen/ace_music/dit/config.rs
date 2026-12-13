@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::diffusion::guidance::ApgParams;
 use crate::models::qwen3_5::Qwen35Config;
+use crate::models::qwen3_5_sequence_tower::check_supported;
 use crate::models::qwen3_next::Quantization;
 
 use super::refiner::REFINED_LAYERS;
@@ -91,7 +92,13 @@ fn stack_config(mut value: Value, name: &str) -> Result<Qwen35Config> {
     for (key, default) in [("model_type", json!("qwen3_5")), ("vocab_size", json!(0))] {
         fields.entry(key).or_insert(default);
     }
-    serde_json::from_value(value).with_context(|| format!("invalid {name}"))
+    let config = serde_json::from_value(value).with_context(|| format!("invalid {name}"))?;
+    // Here and not only when the tower is built: the refiner, which loads
+    // first, already divides by these values.
+    check_supported(&config)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("invalid {name}"))?;
+    Ok(config)
 }
 
 impl DitConfig {
@@ -126,11 +133,13 @@ impl DitConfig {
             ("apg_eta", s.apg_eta, false),
             ("apg_norm_threshold", s.apg_norm_threshold, true),
         ] {
-            if !value.is_finite() || (positive && value <= 0.0) {
+            // They are used in float32, where a finite f64 may not be.
+            let used = value as f32;
+            if !used.is_finite() || (positive && used <= 0.0) {
                 let range = if positive {
-                    "finite and positive"
+                    "finite and positive in float32"
                 } else {
-                    "finite"
+                    "finite in float32"
                 };
                 bail!("sampler.{name} must be {range}, got {value}");
             }

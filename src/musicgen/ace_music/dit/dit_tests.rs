@@ -526,6 +526,87 @@ fn token_ids_outside_the_vocabulary_are_refused() {
     assert!(error.contains("50"), "{error}");
 }
 
+#[test]
+fn an_empty_token_sequence_is_refused() {
+    let _guard = mlx_test_guard();
+    let dit = model(TextEncoderPrecision::Bf16);
+    let mut ids = ids();
+    ids.lyrics.clear();
+    let error = dit.encode_ids(&ids).err().unwrap().to_string();
+    assert!(error.contains("no tokens"), "{error}");
+}
+
+#[test]
+fn network_and_embedding_tensors_must_be_floating_point() {
+    let _guard = mlx_test_guard();
+    for (name, shape) in [
+        ("model.target_proj.weight", &[64, 128][..]),
+        ("model.embeddings.mask_embed.weight", &[2, 64]),
+        ("prompt_encoder.embed_tokens.weight", &[50, 128]),
+    ] {
+        let mut weights = checkpoint();
+        weights.insert(
+            name.to_string(),
+            mlxcel_core::zeros(shape, dtype::COMPLEX64),
+        );
+        let config = tiny(|_| ()).unwrap();
+        let precision = TextEncoderPrecision::Bf16;
+        let error = AceMusicDit::from_weights(&mut weights, config, tokenizer(), precision)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("tensor {name} is not floating point")
+        );
+    }
+}
+
+/// A scale that fits float32 can still overflow the state, and the caller's own
+/// arrays may hold anything.
+#[test]
+fn latents_that_are_not_finite_are_an_error() {
+    let _guard = mlx_test_guard();
+    let (dit, tokens) = (model(TextEncoderPrecision::Bf16), tokens());
+    let condition = reference_condition(&refs());
+    let nan = mlxcel_core::full_f32(&[13, 128], f32::NAN, dtype::FLOAT32);
+    let plain = LatentRequest {
+        steps: 2,
+        ..LatentRequest::new(LatentMode::WholeSong, 0)
+    };
+    for request in [
+        LatentRequest {
+            cfg_scale: 3e38,
+            ..plain
+        },
+        LatentRequest {
+            noise: Some(&nan),
+            ..plain
+        },
+    ] {
+        let error = dit
+            .generate(&tokens, &condition, &request, |_| Ok(()))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("not finite"), "{error}");
+    }
+}
+
+#[test]
+fn a_condition_of_another_width_is_refused() {
+    let _guard = mlx_test_guard();
+    let dit = model(TextEncoderPrecision::Bf16);
+    let mut condition = reference_condition(&refs());
+    condition.lyrics = mlxcel_core::zeros(&[4, 64], dtype::BFLOAT16);
+    let request = LatentRequest::new(LatentMode::WholeSong, 0);
+    let error = dit
+        .generate(&tokens(), &condition, &request, |_| Ok(()))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("lyrics has width 64"), "{error}");
+}
+
 fn write_checkpoint(dir: &Path, weights: &WeightMap) {
     let arrays: Vec<(String, Vec<usize>, safetensors::Dtype, Vec<u8>)> = weights
         .iter()
