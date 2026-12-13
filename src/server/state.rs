@@ -795,7 +795,15 @@ pub(crate) fn attach_native_chat_renderer_for_model(
     if qwen4_tiktoken || model_dir.is_some_and(super::qwen4_chat_segments::model_uses_data_segments)
     {
         match super::qwen4_chat_segments::Qwen4SegmentEncoder::new(Arc::clone(&tokenizer)) {
-            Some(encoder) => chat_template.attach_qwen4_segments(Arc::new(encoder)),
+            Some(encoder) => {
+                // Operators and `tests/qwen4_reply_provenance_e2e.rs` read
+                // this line to confirm the control-id reply path is active.
+                tracing::info!(
+                    "Qwen4 data-segment encoder attached; message text is encoded as data and \
+                     only control ids delimit reasoning"
+                );
+                chat_template.attach_qwen4_segments(Arc::new(encoder));
+            }
             // A `tokenizer.json` without added vocabulary has no control
             // token a typed spelling could become, so the flat path is the
             // reference's there; any other backend cannot keep text as data.
