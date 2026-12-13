@@ -27,8 +27,9 @@
 //! What they do not claim: the concurrent request's own output is decoded at
 //! B=2, and a batched decode step is not guaranteed to reduce in the order of
 //! a B=1 step, so that output may differ from the solo run at a near tie.
-//! `docs/CONTINUOUS_BATCHING.md` ("Prompt-cache snapshots and batch shape")
-//! records that difference.
+//! `docs/CONTINUOUS_BATCHING.md` records that difference (the batch-shape
+//! paragraph under "One prefill plan, and when a prompt-cache hit reproduces
+//! a miss").
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
@@ -41,6 +42,8 @@ use crate::server::prompt_cache::{PromptCacheConfig, PromptCacheStore};
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 
 const VOCAB: usize = 8;
+/// Completion tokens of every long-prompt request.
+const MAX_TOKENS: usize = 6;
 /// The long prompt's history boundary; the rest is the generation scaffold.
 const BOUNDARY: usize = 14;
 
@@ -185,7 +188,7 @@ fn drive(sched: &mut BatchScheduler, pending: &mut [&mut Pending]) -> usize {
 /// Generated tokens with every step's full logprob row, bit for bit.
 fn trace(pending: &Pending) -> (Vec<i32>, Vec<Vec<(i32, u32)>>) {
     let result = pending.done.as_ref().expect("finished request");
-    let rows = result
+    let rows: Vec<Vec<(i32, u32)>> = result
         .logprobs
         .as_ref()
         .expect("logprobs requested")
@@ -200,7 +203,14 @@ fn trace(pending: &Pending) -> (Vec<i32>, Vec<Vec<(i32, u32)>>) {
             row
         })
         .collect();
-    (result.generated_token_ids.clone(), rows)
+    let tokens = result.generated_token_ids.clone();
+    assert_eq!(tokens.len(), MAX_TOKENS, "every requested token came back");
+    assert_eq!(rows.len(), MAX_TOKENS, "one logprob row per token");
+    assert!(
+        rows.iter().all(|row| row.len() == VOCAB),
+        "every logprob row covers the vocabulary"
+    );
+    (tokens, rows)
 }
 
 fn cached_tokens(pending: &Pending) -> usize {
@@ -241,7 +251,7 @@ fn solo_reference() -> (
 ) {
     let store = store();
     let mut sched = scheduler(store.clone());
-    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), 6);
+    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), MAX_TOKENS);
     drive(&mut sched, &mut [&mut long]);
     assert_eq!(cached_tokens(&long), 0, "the reference runs cold");
     (trace(&long), boundary_entry(&sched, &store))
@@ -261,9 +271,14 @@ fn a_boundary_snapshot_captured_beside_a_decoding_row_equals_the_solo_capture() 
         tick(&mut sched);
     }
     assert!(short.done.is_none() && sched.active_batch.len() == 1);
-    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), 6);
+    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), MAX_TOKENS);
     let widest = drive(&mut sched, &mut [&mut short, &mut long]);
     assert_eq!(widest, 2, "the two rows shared decode steps");
+    assert_eq!(
+        cached_tokens(&long),
+        0,
+        "the concurrent long request ran cold"
+    );
 
     let entry = boundary_entry(&sched, &store);
     entry.with_snapshot(|got| {
@@ -294,13 +309,18 @@ fn a_snapshot_captured_beside_a_decoding_row_restores_like_a_cold_solo_run() {
     for _ in 0..3 {
         tick(&mut sched);
     }
-    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), 6);
+    let mut long = submit(&mut sched, long_prompt(), Some(BOUNDARY), MAX_TOKENS);
     let widest = drive(&mut sched, &mut [&mut short, &mut long]);
     assert_eq!(widest, 2, "the two rows shared decode steps");
+    assert_eq!(
+        cached_tokens(&long),
+        0,
+        "the concurrent long request ran cold"
+    );
 
     // Sequential rerun on the same server: it restores the boundary captured
     // above and must decode exactly what the cold solo run decoded.
-    let mut again = submit(&mut sched, long_prompt(), Some(BOUNDARY), 6);
+    let mut again = submit(&mut sched, long_prompt(), Some(BOUNDARY), MAX_TOKENS);
     drive(&mut sched, &mut [&mut again]);
     assert_eq!(
         cached_tokens(&again),
