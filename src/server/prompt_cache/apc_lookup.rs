@@ -128,7 +128,7 @@ pub(super) fn apc_whole_entry_prefix_len(
     floored: usize,
 ) -> usize {
     if block_size == 0
-        || entry_len % block_size == 0
+        || entry_len.is_multiple_of(block_size)
         || trie_matched < entry_len
         || request_tokens.len() < entry_len
     {

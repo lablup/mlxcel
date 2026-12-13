@@ -196,10 +196,10 @@ fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
 }
 
 /// The once-per-process INFO log fires only for a burst chat turn whose
-/// snapshot cannot be truncated (recurrent state) and whose history boundary
-/// lies strictly inside the prompt (issue #3909). A raw completion (no
-/// boundary), a truncatable or dense-KV family, a paged sliding family, and a
-/// boundary the prompt does not start with stay silent.
+/// snapshot cannot be truncated (recurrent state or a wrapped sliding ring) and
+/// whose history boundary lies strictly inside the prompt (issue #3909). A raw
+/// completion (no boundary), a truncatable or dense-KV family, a paged sliding
+/// family, and a boundary the prompt does not start with stay silent.
 #[test]
 fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     use super::burst_donation::burst_misses_history_boundary;
@@ -214,8 +214,8 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     ));
     // Raw completion: no history boundary.
     assert!(!burst_misses_history_boundary(true, false, None, &prompt));
-    // Dense-KV or attention-only snapshot family (Mellum): the
-    // end-of-generation entry is restored truncated to the shared prefix.
+    // Dense-KV family, or a snapshot state that can be cut back (Mellum
+    // below its window): the end-of-generation entry is restored truncated.
     assert!(!burst_misses_history_boundary(
         false,
         false,

@@ -126,12 +126,13 @@ impl BatchScheduler {
     /// (#1143), and the next chat turn of a snapshot family resumes there. A
     /// burst runs its prefill inside the drafter target and stores only its
     /// end-of-generation entry, keyed by `prompt + reply`. The re-rendered next
-    /// turn does not extend that key (#3040). A family whose state is all
-    /// attention KV (Mellum) restores the entry truncated to the shared
-    /// prefix, but a recurrent state (Nemotron-H's Mamba layers, linear
-    /// attention) cannot be truncated, so that turn reports
-    /// `cached_tokens: 0`. Raw completion chains, whose next prompt extends
-    /// `prompt + reply`, still reuse it.
+    /// turn does not extend that key (#3040). A state whose layers can be cut
+    /// back (Mellum below its sliding window) restores the entry truncated to
+    /// the shared prefix, but a recurrent state (Nemotron-H's Mamba layers,
+    /// linear attention) or a wrapped sliding ring (Mellum past its 1024-token
+    /// window) cannot be truncated, so that turn reports `cached_tokens: 0`.
+    /// Raw completion chains, whose next prompt extends `prompt + reply`,
+    /// still reuse it.
     fn log_burst_boundary_gap_once(&self, seq_id: SequenceId, prompt_tokens: &[i32]) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -142,37 +143,39 @@ impl BatchScheduler {
             .prompt_cache_seq_ctx
             .get(&seq_id)
             .and_then(|ctx| ctx.history_prefix_tokens.as_deref());
-        let recurrent = self
+        let untruncatable = self
             .engine
             .pool()
             .get(seq_id)
             .and_then(|set| set.layer_state())
-            .is_some_and(|layers| layers.iter().any(holds_recurrent_state));
+            .is_some_and(|layers| layers.iter().any(blocks_snapshot_truncation));
         if burst_misses_history_boundary(
-            self.engine.model().supports_snapshot_reuse() && recurrent,
+            self.engine.model().supports_snapshot_reuse() && untruncatable,
             self.paged_sliding_family(),
             history,
             prompt_tokens,
         ) && !LOGGED.swap(true, Ordering::Relaxed)
         {
             tracing::info!(
-                "prompt-cache: a speculative (--model-draft) chat turn on a model with recurrent \
-                 state stores no history-boundary snapshot, only its end-of-generation entry, \
-                 which cannot be truncated to the next chat turn's prefix, so that turn prefills \
-                 cold (cached_tokens 0); raw completion chains still reuse it (logged once per \
-                 process)"
+                "prompt-cache: a speculative (--model-draft) chat turn stores no history-boundary \
+                 snapshot, only its end-of-generation entry, and this state (recurrent layers or \
+                 a wrapped sliding window) cannot be truncated to the next chat turn's prefix, so \
+                 that turn prefills cold (cached_tokens 0); raw completion chains still reuse it \
+                 (logged once per process)"
             );
         }
     }
 }
 
-/// Whether a layer's state summarizes every token consumed (recurrent,
-/// convolution or linear-attention state), which no snapshot restore can
-/// truncate to an earlier position.
-fn holds_recurrent_state(layer: &LayerState) -> bool {
+/// Whether a layer's state cannot be cut back to an earlier position, so a
+/// snapshot of it cannot be restored truncated: recurrent, convolution or
+/// linear-attention state summarizes every token consumed, and a sliding ring
+/// whose offset passed its window has overwritten the oldest rows.
+fn blocks_snapshot_truncation(layer: &LayerState) -> bool {
     match layer {
         LayerState::Recurrent(_) | LayerState::KvAndRecurrent { .. } => true,
-        LayerState::Composite(parts) => parts.iter().any(holds_recurrent_state),
+        LayerState::Rotating(ring) => ring.offset > ring.max_size,
+        LayerState::Composite(parts) => parts.iter().any(blocks_snapshot_truncation),
         _ => false,
     }
 }
@@ -180,7 +183,7 @@ fn holds_recurrent_state(layer: &LayerState) -> bool {
 /// Whether a finished burst's chat turn leaves the next turn nothing to
 /// resume from (issue #3909): an untruncatable snapshot state
 /// (`untruncatable_snapshot`: a snapshot family whose state holds recurrent
-/// layers), not a paged sliding family (which anchors on its pool blocks),
+/// layers or a wrapped sliding ring), not a paged sliding family (which anchors on its pool blocks),
 /// and a chat history boundary strictly inside the prompt.
 pub(crate) fn burst_misses_history_boundary(
     untruncatable_snapshot: bool,
