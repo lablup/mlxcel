@@ -956,6 +956,75 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
     weights.get(name).map(|w| ffi::copy(w))
 }
 
+/// Quantize every two-dimensional `<name>.weight` of `weights` in place with
+/// MLX's affine scheme, as `mlx.nn.quantize(module, group_size, bits)` does for
+/// a module that holds only `Linear` and `Embedding` layers besides its norms
+/// and convolutions. Each `<name>` becomes the `weight` / `scales` / `biases`
+/// triple [`crate::layers::UnifiedLinear`] and
+/// [`crate::layers::UnifiedEmbedding`] detect; every other tensor is left as it
+/// is.
+///
+/// Tensors are evaluated and replaced one at a time, so the peak is the
+/// quantized set plus a single dense tensor, not two copies of the model.
+///
+/// # Errors
+///
+/// Names the tensor when its last axis is not a multiple of `group_size`, or
+/// when `bits` / `group_size` is not a layout MLX can quantize to.
+///
+/// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
+/// it stays lazy, and leaves an indivisible or already packed tensor as it is.
+///
+/// Used by: `Qwen35SequenceTower` and the ACE-Music text embeddings, which
+/// quantize a BF16 checkpoint at load.
+pub fn quantize_matrices_in_place(
+    weights: &mut WeightMap,
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
+    crate::layers::validate_affine_quantization_bits(bits)?;
+    crate::layers::validate_affine_quantization_group_size(group_size)?;
+    let mut names: Vec<String> = weights
+        .iter()
+        .filter(|(_, value)| ffi::array_ndim(value) == 2)
+        .filter_map(|(key, _)| key.strip_suffix(".weight").map(str::to_string))
+        .collect();
+    names.sort();
+    for name in names {
+        let key = format!("{name}.weight");
+        let Some(dense) = weights.remove(&key) else {
+            continue;
+        };
+        let width = ffi::array_shape(&dense)[1];
+        if width % group_size != 0 {
+            return Err(format!(
+                "cannot quantize {key}: its width {width} is not a multiple of group size {group_size}"
+            ));
+        }
+        let packed = ffi::quantize_weights(&dense, group_size, bits);
+        let triple = [
+            (key, ffi::quantized_weights_w(&packed)),
+            (
+                format!("{name}.scales"),
+                ffi::quantized_weights_scales(&packed),
+            ),
+            (
+                format!("{name}.biases"),
+                ffi::quantized_weights_biases(&packed),
+            ),
+        ];
+        for (key, value) in triple {
+            ffi::try_eval(&value).map_err(|e| format!("failed to quantize {key}: {e}"))?;
+            weights.insert(key, value);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "weights_quantize_tests.rs"]
+mod quantize_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
