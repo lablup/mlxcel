@@ -975,7 +975,8 @@ where
     Ok(weights)
 }
 
-/// Remove the floating tensor `name`, which must have exactly `shape`.
+/// Remove the floating tensor `name`, which must have `shape`. `-1` accepts
+/// any nonzero length.
 ///
 /// A wrong shape would otherwise surface as an MLX exception while a graph is
 /// built, which aborts the process. The array is not evaluated.
@@ -984,24 +985,28 @@ where
 ///
 /// Names the tensor when it is missing, misshaped or not floating.
 ///
-/// Used by: ACE-Music decoder.
+/// Used by: ACE-Music decoder, ACE-Music DiT.
 pub fn take_float_tensor(
     weights: &mut WeightMap,
     name: &str,
-    shape: &[usize],
+    shape: &[i32],
 ) -> Result<UniquePtr<MlxArray>, String> {
     let value = weights
         .remove(name)
         .ok_or_else(|| format!("tensor {name} is missing"))?;
     let found = ffi::array_shape(&value);
-    if !found.iter().map(|&d| d as usize).eq(shape.iter().copied()) {
+    let matches = found.len() == shape.len()
+        && found
+            .iter()
+            .zip(shape)
+            .all(|(&f, &s)| if s == -1 { f > 0 } else { f == s });
+    if !matches {
         return Err(format!(
             "tensor {name} has shape {found:?}, expected {shape:?}"
         ));
     }
-    let found = ffi::array_dtype(&value);
-    if ![dtype::FLOAT32, dtype::FLOAT16, dtype::BFLOAT16].contains(&found) {
-        return Err(format!("tensor {name} is not a float tensor"));
+    if !dtype::is_float(ffi::array_dtype(&value)) {
+        return Err(format!("tensor {name} is not floating point"));
     }
     Ok(value)
 }
@@ -1031,6 +1036,83 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
     weights.get(name).map(|w| ffi::copy(w))
 }
 
+/// Quantize every two-dimensional `<name>.weight` of `weights` in place with
+/// MLX's affine scheme, as `mlx.nn.quantize(module, group_size, bits)` does for
+/// a module that holds only `Linear` and `Embedding` layers besides its norms
+/// and convolutions. Each `<name>` becomes the `weight` / `scales` / `biases`
+/// triple [`crate::layers::UnifiedLinear`] and
+/// [`crate::layers::UnifiedEmbedding`] detect; every other tensor is left as it
+/// is.
+///
+/// Tensors are evaluated and replaced one at a time, so the peak is the
+/// quantized set plus a single dense tensor, not two copies of the model.
+///
+/// # Errors
+///
+/// Names the tensor when its last axis is not a multiple of `group_size` or it
+/// is not floating point (an already packed one), or fails when `bits` /
+/// `group_size` is not a layout MLX can quantize to.
+///
+/// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
+/// it stays lazy, and leaves an indivisible or already packed tensor as it is.
+///
+/// Used by: `Qwen35SequenceTower` and the ACE-Music text embeddings, which
+/// quantize a BF16 checkpoint at load.
+pub fn quantize_matrices_in_place(
+    weights: &mut WeightMap,
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
+    crate::layers::validate_affine_quantization_bits(bits)?;
+    crate::layers::validate_affine_quantization_group_size(group_size)?;
+    let mut names: Vec<String> = weights
+        .iter()
+        .filter(|(_, value)| ffi::array_ndim(value) == 2)
+        .filter_map(|(key, _)| key.strip_suffix(".weight").map(str::to_string))
+        .collect();
+    names.sort();
+    for name in names {
+        let key = format!("{name}.weight");
+        let Some(dense) = weights.remove(&key) else {
+            continue;
+        };
+        let width = ffi::array_shape(&dense)[1];
+        if width % group_size != 0 {
+            return Err(format!(
+                "cannot quantize {key}: its width {width} is not a multiple of group size {group_size}"
+            ));
+        }
+        // MLX throws on any other dtype, which would end the process.
+        let dtype = ffi::array_dtype(&dense);
+        if !crate::dtype::is_float(dtype) {
+            return Err(format!(
+                "cannot quantize {key}: it is not a floating point tensor (dtype {dtype})"
+            ));
+        }
+        let packed = ffi::quantize_weights(&dense, group_size, bits);
+        let triple = [
+            (key, ffi::quantized_weights_w(&packed)),
+            (
+                format!("{name}.scales"),
+                ffi::quantized_weights_scales(&packed),
+            ),
+            (
+                format!("{name}.biases"),
+                ffi::quantized_weights_biases(&packed),
+            ),
+        ];
+        for (key, value) in triple {
+            ffi::try_eval(&value).map_err(|e| format!("failed to quantize {key}: {e}"))?;
+            weights.insert(key, value);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "weights_quantize_tests.rs"]
+mod quantize_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,19 +1124,23 @@ mod tests {
             ("a", dtype::FLOAT32),
             ("b", dtype::BFLOAT16),
             ("c", dtype::INT32),
+            ("d", dtype::FLOAT32),
         ] {
             weights.insert(name.to_string(), ffi::zeros(&[2, 3], dt));
         }
-        let mut take = |name: &str, shape: &[usize]| {
+        weights.insert("empty".to_string(), ffi::zeros(&[0, 3], dtype::FLOAT32));
+        let mut take = |name: &str, shape: &[i32]| {
             take_float_tensor(&mut weights, name, shape).map(|t| ffi::array_dtype(&t))
         };
         assert_eq!(take("a", &[2, 3]), Ok(dtype::FLOAT32));
         // Taken: a second request finds nothing.
         assert_eq!(take("a", &[2, 3]).unwrap_err(), "tensor a is missing");
+        assert_eq!(take("d", &[-1, 3]), Ok(dtype::FLOAT32));
+        assert!(take("empty", &[-1, 3]).is_err(), "-1 needs a row");
         let error = take("b", &[3, 2]).unwrap_err();
         assert_eq!(error, "tensor b has shape [2, 3], expected [3, 2]");
         let error = take("c", &[2, 3]).unwrap_err();
-        assert_eq!(error, "tensor c is not a float tensor");
+        assert_eq!(error, "tensor c is not floating point");
     }
 
     #[test]

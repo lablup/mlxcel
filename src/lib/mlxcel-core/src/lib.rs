@@ -5449,6 +5449,12 @@ mod cuda_oxide_fused_norm_exec_tests;
 #[path = "cuda_oxide_fused_norm_fallback_tests.rs"]
 mod cuda_oxide_fused_norm_fallback_tests;
 
+// `RMSNorm::from_offset` (one f32 add, one final rounding) and
+// `Linear::forward_fused_bias` against the separate bias add.
+#[cfg(test)]
+#[path = "layers_offset_norm_tests.rs"]
+mod layers_offset_norm_tests;
+
 #[cfg(test)]
 #[path = "mamba1_scan_parity_tests.rs"]
 mod mamba1_scan_parity_tests;

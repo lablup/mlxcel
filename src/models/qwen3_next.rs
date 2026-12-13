@@ -881,33 +881,64 @@ impl Qwen3NextAttention {
         self.o_proj.forward(&hidden)
     }
 
-    /// Hidden-state attention forward with an opt-in MTP target-verify path.
+    /// Treat the stored Q/K norm weights as offsets from one
+    /// ([`RMSNorm::from_offset`]): for checkpoints saved without the `+ 1`
+    /// shift, in place of a `sanitize_weights` pass over the weight map.
     ///
-    /// When `target_verify` is `true` and the query block spans more than one
-    /// position (`l > 1`), scaled-dot-product attention is computed **per
-    /// query position**: query `i` attends only to keys/values
-    /// `[.. prefix_len + i + 1]`, exactly as it would during single-token
-    /// decode. This is a faithful port of upstream's
-    /// `target_verify and L > 1` attention branch and guarantees the verify
-    /// logits match the per-token decode logits bit-for-bit modulo the
-    /// kernel's own reduction order, so the speculative walk's greedy argmax
-    /// agrees with the drafter-less greedy decode.
+    /// Used by: `Qwen35SequenceTower`
+    pub(crate) fn use_offset_qk_norms(&mut self) {
+        for norm in [&mut self.q_norm, &mut self.k_norm] {
+            *norm = RMSNorm::from_offset(&norm.weight, norm.eps);
+        }
+    }
+
+    /// Attention over a complete sequence at positions `0..L`, without a
+    /// cache. `mask` is an additive or boolean SDPA mask; `None` is causal.
     ///
-    /// When `target_verify` is `false`, the body is byte-identical to the
-    /// historical [`Self::forward_hidden_with_position_ids`] decode path.
-    pub(crate) fn forward_hidden_with_position_ids_verify(
+    /// Returns the projected output and the normalized, rotated queries as
+    /// `[B, L, num_heads, head_dim]`.
+    ///
+    /// Used by: `Qwen35SequenceTower`
+    pub(crate) fn forward_sequence(
         &self,
         x: &MlxArray,
-        cache: &mut KVCache,
         mask: Option<&MlxArray>,
-        position_ids: Option<&MlxArray>,
-        target_verify: bool,
-        row_valid_ends: Option<&[i32]>,
-    ) -> UniquePtr<MlxArray> {
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let shape = mlxcel_core::array_shape(x);
-        let b = shape[0];
-        let l = shape[1];
+        let (b, l) = (shape[0], shape[1]);
+        let (queries, keys, values, gate) = self.project_heads(x, b, l);
+        let queries = self.rope(&queries, 0);
+        let keys = self.rope(&keys, 0);
+        let attended = match mask {
+            Some(_) => {
+                mlxcel_core::layers::attention(&queries, &keys, &values, self.scale, mask, 0.0, 0)
+            }
+            None => mlxcel_core::causal_attention(&queries, &keys, &values, self.scale, 0.0, 0),
+        };
+        let output = mlxcel_core::transpose_axes(&attended, &[0, 2, 1, 3]);
+        let output = mlxcel_core::reshape(&output, &[b, l, -1]);
+        let output = mlxcel_core::multiply(&output, &mlxcel_core::sigmoid(&gate));
+        (
+            self.o_proj.forward(&output),
+            mlxcel_core::transpose_axes(&queries, &[0, 2, 1, 3]),
+        )
+    }
 
+    /// Queries and keys (normalized, before RoPE) and values, each
+    /// `[B, H, L, D]`, and the output gate `[B, L, H * D]` (before the
+    /// sigmoid).
+    #[allow(clippy::type_complexity)]
+    fn project_heads(
+        &self,
+        x: &MlxArray,
+        b: i32,
+        l: i32,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
         // Q projection with gating: [B, L, D] -> [B, L, 2 * num_heads * head_dim]
         let q_proj_output = self.q_proj.forward(x);
         let q_proj_reshaped = mlxcel_core::reshape(&q_proj_output, &[b, l, self.num_heads, -1]);
@@ -939,9 +970,40 @@ impl Qwen3NextAttention {
         let keys = self.k_norm.forward(&keys);
 
         // Transpose to [B, H, L, D]
-        let mut queries = mlxcel_core::transpose_axes(&queries, &[0, 2, 1, 3]);
-        let mut keys = mlxcel_core::transpose_axes(&keys, &[0, 2, 1, 3]);
+        let queries = mlxcel_core::transpose_axes(&queries, &[0, 2, 1, 3]);
+        let keys = mlxcel_core::transpose_axes(&keys, &[0, 2, 1, 3]);
         let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
+        (queries, keys, values, gate)
+    }
+
+    /// Hidden-state attention forward with an opt-in MTP target-verify path.
+    ///
+    /// When `target_verify` is `true` and the query block spans more than one
+    /// position (`l > 1`), scaled-dot-product attention is computed **per
+    /// query position**: query `i` attends only to keys/values
+    /// `[.. prefix_len + i + 1]`, exactly as it would during single-token
+    /// decode. This is a faithful port of upstream's
+    /// `target_verify and L > 1` attention branch and guarantees the verify
+    /// logits match the per-token decode logits bit-for-bit modulo the
+    /// kernel's own reduction order, so the speculative walk's greedy argmax
+    /// agrees with the drafter-less greedy decode.
+    ///
+    /// When `target_verify` is `false`, the body is byte-identical to the
+    /// historical [`Self::forward_hidden_with_position_ids`] decode path.
+    pub(crate) fn forward_hidden_with_position_ids_verify(
+        &self,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+        position_ids: Option<&MlxArray>,
+        target_verify: bool,
+        row_valid_ends: Option<&[i32]>,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let b = shape[0];
+        let l = shape[1];
+
+        let (mut queries, mut keys, values, gate) = self.project_heads(x, b, l);
 
         let offset = cache.offset;
 

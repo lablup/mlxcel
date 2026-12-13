@@ -71,9 +71,10 @@ BINARY_SNIFF_BYTES = 8000
 # 2,011,228-byte IDOL reference (#3232), and the 99,114-byte tiny GLM-5.2
 # IndexShare checkpoint (#2964), plus the 16,528 bytes the IDOL reference
 # grew by when it gained a Metal tanh-GELU table (#3797), and the
-# 996,492-byte tiny GLM-5 Next model and mlx-vlm reference (#2403), and the
-# 135,228-byte tiny ACE-Music audio decoder and its reference (#3941).
-TOTAL_BUDGET_BYTES = 53_765_628
+# 996,492-byte tiny GLM-5 Next model and mlx-vlm reference (#2403), the
+# 135,228-byte tiny ACE-Music audio decoder and its reference (#3941), and
+# the 132,446 bytes of ACE-Music DiT and sequence tower references (#3940).
+TOTAL_BUDGET_BYTES = 53_898_074
 
 
 @dataclasses.dataclass(frozen=True)
@@ -583,6 +584,25 @@ DECLARED = (
             "NaViT dynamic-resolution probe for the Kimi K3 vision tower. Its "
             "dimensions pick the tile grid under test, so it cannot be generated "
             "at an arbitrary size at run time."
+        ),
+    ),
+    Rule(
+        pattern="tests/fixtures/ace_music_dit/refs.safetensors",
+        max_bytes=120 * 1024,
+        why=(
+            "Upstream outputs of a tiny ACE-Music DiT (#3940): text encoders at "
+            "three precisions, one velocity evaluation and five sampled latents, "
+            "in BF16 and float32. The weights are a closed form the tests "
+            "regenerate, so only outputs are stored."
+        ),
+    ),
+    Rule(
+        pattern="tests/fixtures/qwen3_5_sequence_tower/refs.safetensors",
+        max_bytes=16 * 1024,
+        why=(
+            "Reference outputs of one full-sequence Gated Delta Net and one tiny "
+            "Qwen3.5-style tower, causal and bidirectional (#3940), written by "
+            "tests/fixtures/generate_ace_music_dit_fixtures.py."
         ),
     ),
     Rule(
