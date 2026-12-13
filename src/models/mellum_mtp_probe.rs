@@ -32,17 +32,17 @@
 //!
 //! A draw past the 1024-token sliding window would put the rotating cache's
 //! wrap point inside a verify block, but it cannot serve as a reference on
-//! every backend: on GB10 the classic decode loop itself is not reproducible
-//! with the BF16 checkpoint once the context reaches 256 tokens (repeat runs
-//! of the same prefill and four classic decode steps differ from each other,
-//! with no speculative code involved; see `mellum_decode_reproducibility`
-//! and `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`), so a
-//! long draw declines at random whatever the verify does. The wrap is
-//! covered where it can be decided: both verify forwards write every row as
-//! the decode step's own single-token append, and the tiny-model tests hold
-//! the block forward to the classic chain's bytes with the wrap point inside
-//! the block and past it. [`MellumWrapper::probe_block_chain_exactness_at`]
-//! probes any prompt length for a survey.
+//! every backend: on CUDA the default cuDNN one-row decode attention is not
+//! bit-reproducible once the context reaches 256 tokens (#2128, #3898;
+//! repeat runs of the same prefill and four classic decode steps differ from
+//! each other, see `mellum_decode_reproducibility` and
+//! `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`), so a long
+//! draw declines at random whatever the verify does. The wrap is covered
+//! where it can be decided: the tiny-model tests hold the block forward to
+//! the classic chain's bytes with the wrap point inside the block and past
+//! it, and with `MLXCEL_SDPA_DETERMINISTIC=1` the real checkpoint passes
+//! [`MellumWrapper::probe_block_chain_exactness_at`] at prompt lengths
+//! around and past the window.
 
 use mlxcel_core::cache::LayerState;
 

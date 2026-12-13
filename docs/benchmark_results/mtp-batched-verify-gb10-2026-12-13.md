@@ -144,8 +144,14 @@ every drafter run.
   the block verify at block 2 (119 of 137 drafts accepted, so 18 rejected
   tails were rolled back), the decode-step chain, and the block verify at
   block 4 (155 of 299 accepted).
-- Mellum, 2,563-token prompt: two classic runs differ from each other, so
-  identity cannot be decided there (see the section on reproducibility).
+- Mellum, 2,563-token prompt, default settings: two classic runs differ from
+  each other, so identity cannot be decided (see the section on
+  reproducibility).
+- Mellum, 2,563-token prompt, `MLXCEL_SDPA_DETERMINISTIC=1`: three classic
+  runs are byte-identical to each other, and so are two runs with the block
+  verify at block 2 (114 of 142 drafts accepted, so 28 rejected drafts were
+  rolled back past the sliding window), the decode-step chain, and the block
+  verify at block 4 (142 of 340 accepted).
 - Nemotron-H, `Write a quicksort in Python.`: the generated text is
   byte-identical for classic, the block verify at block 4 (179 of 231 drafts
   accepted, so 52 rejected drafts were rolled back) and the decode-step chain.
@@ -161,11 +167,19 @@ burst on this host and the requests run classic decode):
 - Nemotron-H: both responses are identical; the chat request ran 63 rounds
   with 137 of 187 drafts accepted, the completion 42 rounds with 118 of 124.
 
-## Classic decode is not reproducible from 256 tokens of context on Mellum
+The same server pair on the 2,563-token Mellum prompt (256 tokens per request)
+with `MLXCEL_SDPA_DETERMINISTIC=1`: two classic servers and the drafter server
+return identical `/v1/completions` and `/v1/chat/completions` responses, with
+142 and 141 rounds and 113 and 114 drafts accepted.
+
+## Default decode attention is not reproducible from 256 tokens of context
 
 While building the probe, draws with a long prompt declined at random for
 every verify mode, the decode-step chain included. The cause is not in the
-speculative path, and it is not new in this branch.
+speculative path and not in this branch: it is the non-deterministic cuDNN
+one-row decode SDPA on CUDA (#2128), which #3898 (PR #3908) found behind the
+same symptom on Mellum (ten cold runs of one long prompt gave seven different
+replies) and which `MLXCEL_SDPA_DETERMINISTIC=1` turns off.
 
 `mellum_decode_reproducibility` prefills the same prompt on separate fresh
 states and runs four classic decode steps on each
@@ -174,42 +188,39 @@ reference run. Five repeats per prompt length (two evaluated step by step, two
 built lazily, one inside the lookahead scope), counting the repeats in which
 any step differs:
 
-| Prompt tokens | 200 | 240 | 256 | 257 | 260 | 280 | 320 | 400 | 480 | 600 | 800 | 1000 | 1500 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Repeats that differ, of 5 | 0 | 0 | 5 | 0 | 1 | 3 | 0 | 1 | 0 | 0 | 0 | 5 | 1 |
+| Prompt tokens | 240 | 256 | 260 | 280 | 400 | 1000 | 1023 | 1500 |
+|---|---|---|---|---|---|---|---|---|
+| Default, repeats that differ, of 5 | 0 | 5 | 1 | 3 | 1 | 5 | 0 | 1 |
+| `MLXCEL_SDPA_DETERMINISTIC=1` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-Below 256 tokens every repeat is byte-identical. At 256, which is the KV
-cache's growth step, four of five repeats differ already at the first step
-(50760 of 196608 logit bytes) and all five by the second. Above it the
-difference appears in some runs and not in others, usually from the second or
-third step on. `MLXCEL_KV_INPLACE_WRITE=0` does not change it (checked at 1000
-and 1500 tokens).
+By default every repeat is byte-identical below 256 tokens (also at 200), and
+from 256 on the difference appears in some runs and not in others, usually
+from the second or third step on. `MLXCEL_KV_INPLACE_WRITE=0` does not change
+it. A `mlxcel` binary built from the main tree on 2026-12-10, without any of
+this work, shows the same thing: two different texts in three classic runs of
+the 2,563-token prompt. With the switch on, every repeat at every length is
+byte-identical.
 
-Two controls say this predates the branch:
+What this means for the verify:
 
-- A `mlxcel` binary built from the main tree on 2026-12-10, without any of this
-  work, generates two different texts in three classic runs of the 2,563-token
-  prompt, and the same text as the branch on the 15-token prompt.
-- The #3868 report already notes that two classic-server runs on its
-  1,828-token prompt differed from each other.
-
-Consequences for this change:
-
-- The block-versus-chain probe is only decidable below 256 tokens of context.
-  Over 30 prompt lengths from 20 to 600, the byte-identical plan and the
-  decode-step chain both pass at every length up to 240 (blocks 2 and 4) and
-  both fail at similar rates from 260 on (5 and 10 of 30 for the plan, 4 and
-  12 of 30 for the chain), which is the reference moving, not the verify.
-  The Mellum gate therefore uses 16-token draws. At blocks 15 and 16 the
-  probe's own walk crosses 256 tokens, so the gate may decline MTP there.
-- The rotating cache's wrap point inside a verify block is covered by the
-  tiny-model tests, which hold the block forward to the classic chain's bytes
-  with the wrap point inside the block and past it.
-- Past the window the block verify costs less than the chain, not more: after
-  an 1100-token prompt, 1.57 against 1.93 steps at block 2 and 2.74 against
-  3.76 at block 4.
-
-The root cause is not investigated here and deserves its own issue.
+- With `MLXCEL_SDPA_DETERMINISTIC=1` the block-versus-chain probe passes for
+  the decode-step chain and for the byte-identical plan at blocks 2 and 4 at
+  each of 18 prompt lengths: 16, 240 to 600, 1000, 1021 to 1025 (the rotating
+  cache's wrap point inside the block), 1032 and 1500. The same sweep without
+  the switch passed at every length up to 240 and failed at similar rates for
+  the plan and for the chain from 260 on, which was the reference moving.
+- With the switch, `mlxcel generate` and `mlxcel-server` output on the
+  2,563-token prompt is byte-identical between classic decode and the drafter
+  (see Output identity above and the server runs below).
+- The Mellum gate keeps 16-token draws, because the default attention cannot
+  serve as a reference for a longer one. At blocks 15 and 16 the probe's own
+  walk crosses 256 tokens, so the gate may decline MTP there by default.
+- Without the switch, temperature-0 output on a long prompt varies from run
+  to run with or without a drafter. The drafter does not add to that: its
+  verify logits are the decode chain's.
+- Past the window the block verify costs less than the chain: after an
+  1100-token prompt, 1.57 against 1.93 steps at block 2 and 2.74 against 3.76
+  at block 4.
 
 ## What would change the result
 
