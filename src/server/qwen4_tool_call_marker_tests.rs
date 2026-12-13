@@ -129,6 +129,37 @@ fn the_mask_hides_spelled_delimiters_and_stray_function_headers() {
     assert!(LiteralThinkMask::mask_with(QUOTED, &[], false).is_none());
 }
 
+/// Other families' header markup carries no call under Qwen4 provenance, so
+/// the non-streamed mask hides it from the shared parsers (#3951). Without
+/// provenance the parsers still see it.
+#[test]
+fn the_mask_hides_other_family_headers_only_with_tool_call_provenance() {
+    let spelled = [
+        "to=functions.f<|message|>{\"a\": 1}",
+        "Use <atem:invoke name=\"f\"><atem:parameter name=\"a\">1</atem:parameter></atem:invoke> here.",
+        "Say <|message_model|>hi<|end_message|> now.",
+    ];
+    for text in spelled {
+        let (mask, masked) = LiteralThinkMask::mask_with(text, &[], true).expect(text);
+        assert_eq!(mask.unmask(&masked), text);
+        for marker in ["<|message|>", "<|message_model|>", "<atem:", "</atem:"] {
+            assert_eq!(masked.matches(marker).count(), 0, "{marker} in {masked:?}");
+        }
+        let mut parsed = parse_tool_calls_with_context(&masked, None, false);
+        mask.unmask_parsed(&mut parsed);
+        assert!(parsed.tool_calls.is_empty(), "{text}");
+        assert_eq!(parsed.content, text);
+        // Thinking-only controls leave these headers to the parsers.
+        let plain = LiteralThinkMask::mask_with(text, &[], false)
+            .map_or_else(|| text.to_string(), |(_, masked)| masked);
+        let marker = ["<|message|>", "<|message_model|>", "<atem:"]
+            .into_iter()
+            .find(|m| text.contains(m))
+            .unwrap();
+        assert!(plain.contains(marker), "{text}");
+    }
+}
+
 #[test]
 fn shaping_masks_a_reply_that_only_spells_a_tool_call() {
     let controls = controls(true);

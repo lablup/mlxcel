@@ -172,3 +172,13 @@ fn a_wrapped_block_runs_through_its_tool_call_close() {
     let r = try_qwen3_coder("A\n<tool_call>\n<function=f>\n</function>\nB", None).unwrap();
     assert_eq!(r.content, "A");
 }
+
+#[test]
+fn the_call_cap_keeps_the_prefix_and_the_parsed_calls() {
+    use super::formats::QWEN3_CODER_MAX_CALLS;
+    let text = format!("Intro.\n{}", BARE_G.repeat(QWEN3_CODER_MAX_CALLS + 5));
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.tool_calls.len(), QWEN3_CODER_MAX_CALLS);
+    assert!(r.content.starts_with("Intro."), "{:?}", r.content);
+    assert_no_markup(&r.content);
+}
