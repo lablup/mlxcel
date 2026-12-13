@@ -49,7 +49,7 @@ use crate::models::kimi_linear::MultiLinear;
 mod sparse_cache;
 
 use sparse_cache::append;
-pub(crate) use sparse_cache::{LATENT_STEP, SparseCache, pool_step};
+pub(crate) use sparse_cache::{LATENT_STEP, POOLED_KEY_BYTES, SparseCache, pool_step};
 
 /// Query rows per gathered sparse-attention block.
 const SPARSE_QUERY_CHUNK: i32 = 64;
@@ -173,6 +173,9 @@ impl Glm5NextIndexer {
     }
 
     /// Compress `n` complete pools: `keys`, `gates` `[1, n * kpool, Dk]`.
+    ///
+    /// The pools are summed in the keys' dtype and returned in float32, the
+    /// dtype they are stored and scored in.
     fn compress_pools(&self, keys: &MlxArray, gates: &MlxArray) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(keys);
         let n = shape[1] / self.kpool;
@@ -182,12 +185,13 @@ impl Glm5NextIndexer {
         let logits = mlxcel_core::add(&logits, &self.compress_ape);
         let probs = mlxcel_core::softmax_precise(&logits, 2);
         let probs = mlxcel_core::astype(&probs, mlxcel_core::array_dtype(&keys));
-        mlxcel_core::sum_axis(&mlxcel_core::multiply(&probs, &keys), 2, false)
+        let pools = mlxcel_core::sum_axis(&mlxcel_core::multiply(&probs, &keys), 2, false);
+        mlxcel_core::astype(&pools, dtype::FLOAT32)
     }
 
     /// Fold this step's keys (positions `offset..offset + L`) into the pools.
-    /// Returns the valid pooled keys `[1, P, Dk]` (`None` before the first
-    /// complete pool) and their count `P`.
+    /// Returns the valid float32 pooled keys `[1, P, Dk]` (`None` before the
+    /// first complete pool) and their count `P`.
     fn update_pools(
         &self,
         x: &MlxArray,
@@ -285,8 +289,9 @@ impl Glm5NextIndexer {
             let weights = mlxcel_core::multiply_scalar(&weights, (self.n_heads as f32).powf(-0.5));
             // scores[l, p] = sum_h relu(q[l, h] . pool[p]) * w[l, h] * Dk^-0.5
             let qf = mlxcel_core::astype(&q, dtype::FLOAT32);
-            let kf = mlxcel_core::astype(pooled, dtype::FLOAT32);
-            let kf = mlxcel_core::expand_dims(&mlxcel_core::swap_axes(&kf, -1, -2), 1);
+            // The pools are stored in float32, so no cast of the whole
+            // history here (issue #3895).
+            let kf = mlxcel_core::expand_dims(&mlxcel_core::swap_axes(pooled, -1, -2), 1);
             let scores = mlxcel_core::relu(&mlxcel_core::matmul(&qf, &kf));
             let scale = mlxcel_core::multiply_scalar(&weights, (self.head_dim as f32).powf(-0.5));
             let scores = mlxcel_core::multiply(&scores, &mlxcel_core::expand_dims(&scale, -1));
