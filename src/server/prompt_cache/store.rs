@@ -1056,9 +1056,10 @@ impl PromptCacheStore {
     /// snapshot, the only entry a retry of the same turn can restore, so the
     /// retry prefilled from cold. The kept entry is chosen by token prefix and
     /// not by identity because the warm-up's restore source can be the
-    /// turn's `Completion` entry, which is in another chain (a chat turn
-    /// stores one with `MLXCEL_PROMPT_CACHE_DECODED_TAIL` on, and it is the
-    /// longest stored prefix of the warm-up target when the history render
+    /// turn's `Completion` entry, which is in another chain (a chat turn,
+    /// classic or speculative, stores one only with
+    /// `MLXCEL_PROMPT_CACHE_DECODED_TAIL` on since #3040 and #3934, and it is
+    /// the longest stored prefix of the warm-up target when the history render
     /// extends the sampled reply): the boundary snapshot to keep is then the
     /// one that entry extends.
     ///

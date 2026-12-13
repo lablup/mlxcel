@@ -27,9 +27,10 @@
 //! [`SnapshotOrigin::Boundary`].
 //!
 //! Covered: the Mellum, Nemotron-H and Qwen 3.5 targets
-//! ([`mtp_prefill_captures_snapshots`]). The end-of-generation donation is
-//! unchanged, as are the B>1 batched burst and the legacy run-to-completion
-//! burst (`MLXCEL_MTP_TICK_SLICE=0`), which still store no boundary snapshot.
+//! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst and the legacy
+//! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) still store no boundary
+//! snapshot. No burst chat turn with a boundary stores an end-of-generation
+//! entry (issue #3934); see `BatchScheduler::donate_finished_burst_cache`.
 
 use std::cell::RefCell;
 
