@@ -21,6 +21,9 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// buffer holds what `kv_arch` sizes for it.
 pub(crate) const LATENT_STEP: i32 = mlxcel_core::hardware::KV_CACHE_ALLOC_STEP as i32;
 
+/// Bytes of one stored pooled-key element (float32).
+pub(crate) const POOLED_KEY_BYTES: u64 = 4;
+
 /// Rows the pooled-key buffer grows by: one latent step's worth of pools.
 pub(crate) fn pool_step(kpool: i32) -> i32 {
     (LATENT_STEP / kpool.max(1)).max(1)
@@ -40,7 +43,10 @@ pub(crate) struct SparseCache {
     pub(crate) pool_key: Option<UniquePtr<MlxArray>>,
     /// `[1, r, Dk]` gate logits of the trailing incomplete pool.
     pub(crate) pool_gate: Option<UniquePtr<MlxArray>>,
-    /// `[1, capacity, Dk]` compressed pool keys.
+    /// `[1, capacity, Dk]` compressed pool keys, float32 whatever the
+    /// activation dtype is: the indexer scores every valid row in float32 on
+    /// each token, so only a new pool is cast (issue #3895). `kv_arch` sizes
+    /// the rows with [`POOLED_KEY_BYTES`].
     pub(crate) pooled: StepRows,
     pub(crate) has_pool: bool,
     pub(crate) offset: i32,

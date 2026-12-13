@@ -66,6 +66,13 @@ fn rename_prefix(key: &str) -> String {
     key.to_string()
 }
 
+/// Whether raw checkpoint tensor `key` is the text stack's final norm, in any
+/// layout [`sanitize_weights`] accepts. It is never quantized, and its dtype
+/// is the model's activation dtype (`Glm5NextModel::activation_dtype`).
+pub(crate) fn is_final_norm_key(key: &str) -> bool {
+    rename_prefix(key) == "model.norm.weight"
+}
+
 fn layer_index(key: &str) -> Option<usize> {
     key.strip_prefix("model.layers.")?
         .split('.')

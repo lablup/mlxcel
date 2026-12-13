@@ -10,7 +10,7 @@
 //
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/scaled_dot_product_attention.cpp
 //
-// Three mlxcel changes sit on top of upstream 5a48f9cc:
+// Four mlxcel changes sit on top of upstream 5a48f9cc:
 //
 // 1. #1820, the general fix: a small multi-row call carrying an array mask over
 //    a fixed-size KV cache is canonicalized the way upstream already
@@ -30,13 +30,18 @@
 //
 // 3. #2128, opt-in determinism: MLXCEL_SDPA_DETERMINISTIC=1 keeps the one-row
 //    decode step off cuDNN and bars stream-K engines on the other forward
-//    graphs (see sdpa_deterministic()).
+//    graphs (see sdpa_deterministic()). #3928 added two measurement aids that
+//    only act with the switch on: MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1
+//    keeps decode on cuDNN with stream-K barred, and MLXCEL_SDPA_PLAN_SKIP=N
+//    walks the stream-K-off candidates.
 //
 // Neither 1 nor 2 touches the one-row decode step: below 256 cache positions it
 // takes the vector kernel, and from 256 positions, k and v being slices of a
 // cache buffer whose extent is a multiple of 256, upstream's own
 // canonicalization sends it to cuDNN (use_cudnn_for_decoding) unless 3 is on.
-// Prefill keeps cuDNN unchanged (k_len == q_len, or more rows than the bound).
+//
+// 4. #3824: allow the measured GB10 bf16 multi-row prefill shapes at head
+//    widths 256 and 512. Unfused wide prefill uses f32 scores in fast.cpp.
 
 #include "mlx/backend/cuda/cudnn_utils.h"
 #include "mlx/backend/cuda/device.h"
@@ -201,9 +206,38 @@ inline bool is_kv_cache_slice(const array& kv) {
 // 0.87x to 1.01x. So with the switch on, decode takes `sdpa_vector`, and every
 // other forward cuDNN SDPA graph bars stream-K engines where a stream-K-off
 // one builds (a precaution: those graphs were not separately measured).
+//
+// #3928 re-measured this on the decode loop with a null arm after
+// `sdpa_vector` gained a grouped-query first pass: the switch is inside the
+// null arm's range in 10 of 12 cells, 1.8 percent behind in one (Qwen3-4B at
+// 3K keys) and ahead in one. It stays off by default; the record and the
+// reasons are in
+// docs/benchmark_results/cuda-sdpa-deterministic-decode-gb10-2026-12-13.md.
 inline bool sdpa_deterministic() {
   static bool on = config::get("MLXCEL_SDPA_DETERMINISTIC", 0) != 0;
   return on;
+}
+
+// mlxcel (#3928), measurement arm: with the switch on,
+// MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1 keeps the one-row decode on cuDNN
+// and bars stream-K there too, instead of moving it to `sdpa_vector`. It is
+// the "cuDNN, stream-K barred" column of the throughput tables, and it was
+// slower than the vector route wherever it was measured: head_dim 128 has one
+// stream-K-off candidate, head_dim 64 has three, and none came near the
+// stream-K engine at 15.6K keys.
+inline bool sdpa_deterministic_keeps_cudnn_decode() {
+  static bool on =
+      config::get("MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE", 0) != 0;
+  return on;
+}
+
+// mlxcel (#3928), diagnostic: with the switch on, additionally bar the first N
+// stream-K-off candidates in the heuristics' order, to time and hash the ones
+// behind the first. MLXCEL_SDPA_PLAN_DEBUG=1 prints the candidate tags and the
+// tag each graph was built with.
+inline int sdpa_plan_skip() {
+  static int skip = config::get("MLXCEL_SDPA_PLAN_SKIP", 0);
+  return skip;
 }
 
 bool use_cudnn_for_decoding(
@@ -214,7 +248,7 @@ bool use_cudnn_for_decoding(
   if (q.shape(2) != 1) {
     return false;
   }
-  if (sdpa_deterministic()) {
+  if (sdpa_deterministic() && !sdpa_deterministic_keeps_cudnn_decode()) {
     return false;
   }
   if (has_arr_mask) {
@@ -609,12 +643,24 @@ bool deselect_stream_k_engines(DnnGraph& graph) {
   std::vector<std::string> barred;
   bool unnamed = false;
   int64_t n = graph.get_execution_plan_count();
+  int skip = sdpa_plan_skip();
   for (int64_t i = 0; i < n; ++i) {
     std::string tag;
     graph.get_plan_name_at_index(i, tag);
+    if (sdpa_plan_debug()) {
+      fprintf(
+          stderr,
+          "[mlxcel-sdpa] candidate %lld/%lld %s\n",
+          static_cast<long long>(i),
+          static_cast<long long>(n),
+          tag.c_str());
+    }
     if (tag.empty() || tag.rfind("INVALID", 0) == 0) {
       unnamed = true;
     } else if (engine_uses_stream_k(tag)) {
+      barred.push_back(tag);
+    } else if (skip > 0) {
+      --skip;
       barred.push_back(tag);
     }
   }
@@ -625,11 +671,24 @@ bool deselect_stream_k_engines(DnnGraph& graph) {
     return false;
   }
   if (static_cast<int64_t>(barred.size()) == n) {
-    warn_stream_k_kept("every candidate uses stream-K");
+    warn_stream_k_kept(
+        sdpa_plan_skip() > 0
+            ? "MLXCEL_SDPA_PLAN_SKIP barred every stream-K-off candidate"
+            : "every candidate uses stream-K");
     return false;
   }
   graph.deselect_engines(barred);
   return true;
+}
+
+// MLXCEL_SDPA_PLAN_DEBUG: name the engine a forward graph was built with.
+void debug_print_built_plan(DnnGraph& graph) {
+  if (!sdpa_plan_debug()) {
+    return;
+  }
+  std::string tag;
+  graph.get_plan_name(tag);
+  fprintf(stderr, "[mlxcel-sdpa] built %s\n", tag.c_str());
 }
 
 DnnGraph build_sdpa_graph_with(
@@ -694,9 +753,11 @@ DnnGraph build_sdpa_graph_with(
     if (graph.build().is_bad()) {
       throw StreamKOffUnbuildable();
     }
+    debug_print_built_plan(graph);
     return graph;
   }
   CHECK_CUDNN_ERROR(graph.build());
+  debug_print_built_plan(graph);
   return graph;
 }
 
@@ -834,6 +895,7 @@ bool supports_sdpa_cudnn(
     bool has_arr_mask,
     bool do_causal,
     int window_size,
+    bool prefill_inference,
     Stream s) {
   bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
 
@@ -885,9 +947,20 @@ bool supports_sdpa_cudnn(
     }
   }
 
-  // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  // Only extend the 128 limit for measured GB10 prefill configurations.
+  // Keep all earlier guards, including the native window version floor.
+  if (q.shape(-1) > 128 || v.shape(-1) > 128) {
+    static const bool allow_wide =
+        config::get("MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM", 1) != 0;
+    const auto& device = cu::device(s.device);
+    return enabled && allow_wide && prefill_inference &&
+        device.compute_capability_major() == 12 &&
+        device.compute_capability_minor() == 1 && cudnnGetVersion() >= 91300 &&
+        q.dtype() == bfloat16 && q.shape(2) >= 4 && q.shape(2) == k.shape(2) &&
+        (do_causal || has_arr_mask) && (q.shape(-1) == 256 || q.shape(-1) == 512) &&
+        q.shape(-1) == v.shape(-1);
+  }
+  if (q.shape(-1) % 8 != 0 || v.shape(-1) % 8 != 0) {
     return false;
   }
 
@@ -1287,6 +1360,7 @@ std::tuple<bool, std::string> has_fused_kernel(
     bool do_causal,
     int window_size,
     bool output_logsumexp,
+    bool prefill_inference,
     Stream s) {
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU stream."};
@@ -1296,7 +1370,8 @@ std::tuple<bool, std::string> has_fused_kernel(
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
       (window_size <= 0 || q.shape(2) == 1);
-  if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, window_size, s) &&
+  if (!supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal, window_size, prefill_inference, s) &&
       !vector_ok) {
     std::ostringstream msg;
     msg << "neither the cuDNN attention nor the vector attention kernel "
@@ -1323,8 +1398,12 @@ bool ScaledDotProductAttention::use_fallback(
     bool output_logsumexp,
     bool force_fused,
     Stream s) {
+  // Training can request no statistics when the fast VJP is unavailable.
+  // Exclude it at graph construction; wide cuDNN also excludes the <4-row
+  // vector shapes, so eval cannot reroute a training vector op to cuDNN.
+  const bool prefill_inference = !is_training && !has_sinks && !output_logsumexp;
   auto [has_fused, reason] = has_fused_kernel(
-      q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s);
+      q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, prefill_inference, s);
   if (force_fused) {
     if (!has_fused) {
       std::ostringstream msg;
@@ -1378,7 +1457,8 @@ void ScaledDotProductAttention::eval_gpu(
   }
   int window_size = clip_window(q, k, window_size_);
 
-  if (supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal_, window_size, s)) {
+  if (supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal_, window_size, !has_sinks_ && !output_logsumexp_, s)) {
     if (sinks) {
       sinks = prepare_sdpa_sinks(*sinks, s);
     }
