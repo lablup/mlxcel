@@ -13,6 +13,12 @@
 // larger than the scalar pool's block (whether the buffer cache or the driver
 // served them), the device buffers moved to unified memory for a host read,
 // and the driver allocations behind both.
+// Modified by mlxcel: `clear_cache` is gated off once the process starts to
+// exit. An `atexit` handler closes the gate, waiting for a clear in flight,
+// before the CUDA runtime tears down, and a clear that still finds the runtime
+// unloading returns instead of throwing "driver shutting down". A detached
+// thread that cleared the cache while `main` returned used to abort the
+// process.
 
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/device.h"
@@ -31,10 +37,12 @@
 #include <fmt/format.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cassert>
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace mlx::core {
@@ -469,16 +477,63 @@ size_t CudaAllocator::set_cache_limit(size_t limit) {
   return limit;
 }
 
+namespace {
+
+// [mlxcel] Process-exit gate for `clear_cache`. The CUDA runtime tears itself
+// down while `exit` runs, and a detached thread that clears the cache then
+// either gets "driver shutting down" back or crashes inside libcudart. The
+// gate is closed by an `atexit` handler registered right after the allocator
+// is built, after the runtime has initialized, so it runs before the runtime's
+// teardown. Closing it waits for a clear already in flight; every later clear
+// returns without calling CUDA. Both objects are leaked so that they outlive
+// static destruction.
+std::mutex& exit_gate_mutex() {
+  static auto* m = new std::mutex();
+  return *m;
+}
+
+std::atomic<bool>& process_exiting() {
+  static auto* exiting = new std::atomic<bool>(false);
+  return *exiting;
+}
+
+void close_exit_gate() {
+  std::lock_guard lk(exit_gate_mutex());
+  process_exiting().store(true, std::memory_order_release);
+}
+
+} // namespace
+
 void CudaAllocator::clear_cache() {
+  // [mlxcel] Held for the whole clear: the exit handler cannot close the gate
+  // while a clear is calling CUDA, and no clear starts once it is closed. The
+  // driver reclaims every pool with the process, so skipping is lossless.
+  std::lock_guard exit_lk(exit_gate_mutex());
+  if (process_exiting().load(std::memory_order_acquire)) {
+    return;
+  }
   {
     std::lock_guard lk(mutex_);
     buffer_cache_.clear();
   }
   for (size_t i = 0; i < mem_pools_.size(); ++i) {
     if (mem_pools_[i]) {
-      cu::device(static_cast<int>(i)).make_current();
-      CHECK_CUDA_ERROR(cudaStreamSynchronize(free_streams_[i]));
-      CHECK_CUDA_ERROR(cudaMemPoolTrimTo(mem_pools_[i], 0));
+      try {
+        cu::device(static_cast<int>(i)).make_current();
+        CHECK_CUDA_ERROR(cudaStreamSynchronize(free_streams_[i]));
+        CHECK_CUDA_ERROR(cudaMemPoolTrimTo(mem_pools_[i], 0));
+      } catch (const std::runtime_error&) {
+        // [mlxcel] Fallback for a runtime that began unloading without the
+        // exit gate closing first: return instead of letting the exception
+        // reach a noexcept FFI caller and turn a clean exit into
+        // std::terminate.
+        int current = 0;
+        if (cudaGetDevice(&current) == cudaErrorCudartUnloading) {
+          cudaGetLastError();
+          return;
+        }
+        throw;
+      }
     }
   }
 }
@@ -490,7 +545,11 @@ CudaAllocator& allocator() {
     // By creating the |allocator_| on heap, the destructor of CudaAllocator
     // will not be called on exit and buffers in the cache will be leaked. This
     // can save some time at program exit.
-    return new CudaAllocator();
+    auto* allocator = new CudaAllocator();
+    // [mlxcel] The constructor initialized the CUDA runtime, so this handler
+    // runs before the runtime's own teardown at exit.
+    std::atexit(close_exit_gate);
+    return allocator;
   }();
   return *allocator_;
 }
