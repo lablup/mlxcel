@@ -625,6 +625,12 @@ export const modelStrings = [
     test_id: 'models-task-image-generation',
   },
   {
+    key: 'models.task.music_generation',
+    en: 'Music generation',
+    ko: '음악 생성',
+    test_id: 'models-task-music-generation',
+  },
+  {
     key: 'models.download.queued',
     en: 'Queued',
     ko: '대기 중',

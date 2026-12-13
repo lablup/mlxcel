@@ -45,6 +45,7 @@ pub mod nemotron_codec;
 pub mod nemotron_h_nano_omni;
 pub mod nemotron_mel;
 pub(crate) mod overlap_chunks;
+pub mod peak;
 pub mod phi4mm;
 pub mod preprocessing;
 pub mod qwen3_omni_moe;

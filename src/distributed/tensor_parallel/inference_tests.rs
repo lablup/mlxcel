@@ -14,7 +14,9 @@
 
 use std::fs;
 
-use super::{ensure_single_rank_runtime, resolve_model_shard_plan, shard_config_from_cli};
+use super::{
+    ensure_single_rank_runtime, read_model_config, resolve_model_shard_plan, shard_config_from_cli,
+};
 
 fn temp_model_dir(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("mlxcel-tp-{name}-{}", uuid::Uuid::new_v4()));
@@ -159,4 +161,16 @@ fn ensure_single_rank_runtime_rejects_multi_rank() {
     assert!(error.to_string().contains("tp_size=2"));
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_music_checkpoint_is_redirected_to_its_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    fs::write(&config, r#"{"model": "ace-music-v1-flash"}"#).unwrap();
+    let error = read_model_config(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("mlxcel generate-music"), "{error}");
+    // A configuration of no known kind is still left to the caller.
+    fs::write(&config, r#"{"model": 3}"#).unwrap();
+    read_model_config(dir.path()).unwrap();
 }

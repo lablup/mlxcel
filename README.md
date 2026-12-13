@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/lablup/mlxcel)](https://github.com/lablup/mlxcel/releases/latest)
 [![CI](https://github.com/lablup/mlxcel/actions/workflows/ci.yml/badge.svg)](https://github.com/lablup/mlxcel/actions/workflows/ci.yml)
 
-High-performance LLM, VLM, embedding, reranking, image generation, and audio inference for Apple Silicon and NVIDIA CUDA systems, with AMD ROCm support on Linux and Windows. The CLI and server are implemented in Rust and execute MLX SafeTensors checkpoints through native MLX C++ bindings, without Python in the request path or a checkpoint-conversion step.
+High-performance LLM, VLM, embedding, reranking, image and music generation, and audio inference for Apple Silicon and NVIDIA CUDA systems, with AMD ROCm support on Linux and Windows. The CLI and server are implemented in Rust and execute MLX SafeTensors checkpoints through native MLX C++ bindings, without Python in the request path or a checkpoint-conversion step.
 
 ## Overview
 
@@ -234,6 +234,19 @@ mlxcel-server --image-model models/flux2-klein --port 8080
 
 See [Image generation](docs/image-generation.md) for the registered families, per-family step and guidance defaults, the request schema, and the image-only mode.
 
+### Generate music
+
+`mlxcel generate-music` writes a song as a 48 kHz stereo WAV from a description and optional lyrics. Both server entry points serve the same model at `POST /v1/audio/music` behind `--music-model`.
+
+```bash
+mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \
+  -p "a warm instrumental jazz trio" --duration 60 -o trio.wav
+
+mlxcel-server --music-model mlx-community/ACE-Music-V1-Flash-8bit --port 8080
+```
+
+See [Music generation](docs/music-generation.md) for the options, the request schema, and the license of the weights.
+
 ### Manage downloaded models
 
 ```bash
@@ -389,6 +402,7 @@ Install with `pip install ./python`. See [Python client](docs/python-client.md) 
 - [OpenAI Responses API](docs/responses-api.md)
 - [Embeddings and reranking](docs/embeddings.md)
 - [Image generation](docs/image-generation.md)
+- [Music generation](docs/music-generation.md)
 - [Dense prediction maps and keypoints](docs/dense-prediction.md)
 - [Audio API](docs/audio-api.md)
 - [Nemotron VoiceChat (full-duplex speech)](docs/nemotron-voicechat.md)

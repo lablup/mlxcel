@@ -22,6 +22,8 @@
 //! breaks only YAML 1.1 has (U+0085, U+2028, U+2029) are refused everywhere,
 //! because a YAML 1.2 parser would read them as text.
 //!
+//! An error may reach a log, so it does not repeat a value.
+//!
 //! Used by: ACE-Music song stages
 
 use std::collections::HashMap;
@@ -162,7 +164,7 @@ fn scalar(text: String, style: ScalarStyle, tag: Option<&Tag>) -> Result<Scalar,
                 return Err(format!("{text:?} has no value here"));
             }
             if plain && text.contains('\t') {
-                return Err(format!("{text:?} needs quotes for its tab"));
+                return Err("a value with a tab needs quotes".to_string());
             }
         }
         Some("str") => plain = false,

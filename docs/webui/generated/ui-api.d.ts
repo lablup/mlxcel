@@ -21,7 +21,7 @@ export type OperationKind = "catalog_refresh" | "model_load" | "model_unload" | 
 
 export type CatalogSourceKind = "cache" | "models_dir" | "preset" | "single_model";
 
-export type TaskKind = "chat" | "completion" | "embedding" | "rerank" | "audio_transcription" | "audio_speech" | "vision_input" | "image_generation";
+export type TaskKind = "chat" | "completion" | "embedding" | "rerank" | "audio_transcription" | "audio_speech" | "vision_input" | "image_generation" | "music_generation";
 
 export type UiEventType = "snapshot" | "model_revision" | "operation" | "download_progress" | "runtime" | "settings" | "reset" | "gap" | "server_restart" | "heartbeat";
 

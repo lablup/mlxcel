@@ -566,7 +566,7 @@ fn audio_kind_not_loaded(kind: AudioModelKind) -> ErrorResponse {
 }
 
 /// Convert an [`AudioModelError`] into the matching HTTP error response.
-fn audio_model_error_response(err: AudioModelError) -> ErrorResponse {
+pub(super) fn audio_model_error_response(err: AudioModelError) -> ErrorResponse {
     match err {
         AudioModelError::KindNotLoaded(kind) => audio_kind_not_loaded(kind),
         AudioModelError::Inference(message) => {
@@ -581,6 +581,13 @@ fn audio_model_error_response(err: AudioModelError) -> ErrorResponse {
         // party that did not respond, distinct from a 503 admission rejection.
         AudioModelError::Timeout => {
             ErrorResponse::gateway_timeout("Audio request timed out. Please try again later.")
+        }
+        AudioModelError::InvalidMusic(error) => {
+            ErrorResponse::new(error.to_string(), "invalid_request_error")
+        }
+        // The client is gone, or the server is shutting down.
+        AudioModelError::Cancelled => {
+            ErrorResponse::service_unavailable("The request was cancelled.")
         }
     }
 }

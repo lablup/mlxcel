@@ -917,6 +917,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
     // report a missing key.
     if v["model_type"].is_null()
         && let Some(redirect) = crate::imagegen::image_checkpoint_redirect_error(model_path)
+            .or_else(|| crate::musicgen::music_checkpoint_redirect_error(model_path))
     {
         return Err(redirect);
     }

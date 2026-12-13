@@ -47,6 +47,7 @@
 //! The compatibility boundary these rules implement is recorded in
 //! `compat/llama-server/b10621/model-source.json`.
 
+use crate::server::config::EmbeddingServingMode;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -125,47 +126,59 @@ pub fn resolve_llama_model_source(args: &LlamaModelSourceArgs) -> Result<Resolve
         _ => Err(anyhow!(
             "--model/-m is required to start the server (set the LLAMA_ARG_MODEL \
              environment variable, pass -m <PATH_OR_REPO_ID>, pass --hf-repo \
-             <owner>/<name>, or pass --image-model <PATH_OR_REPO_ID> to serve image \
-             generation only)"
+             <owner>/<name>, or pass --image-model or --music-model <PATH_OR_REPO_ID> \
+             to serve image or music generation only)"
         )),
     }
 }
 
-/// Whether `--image-model` with no model source selects image-only serving.
+/// The serving mode `--image-model` or `--music-model` selects when it is the
+/// only model source; [`EmbeddingServingMode::Any`] when there is a chat model
+/// or neither flag.
 ///
-/// Both server binaries leave `model_path` empty when this returns `true`, so
-/// `start_server` can serve the image worker alone (#2825). `conflicts` lists
-/// the flags that name a second workload; a router selector would silently
-/// ignore the image model, and the embedding/reranking flags would leave the
-/// server restricted to a route this mode does not serve. Each entry is
-/// `(flag, was_given)`, so the error names the flags the operator actually
+/// Both server binaries leave `model_path` empty in these modes, so
+/// `start_server` can serve the side worker alone (#2825, #3942). `conflicts`
+/// lists the flags that name a second workload; a router selector would
+/// silently ignore the side model, and the embedding/reranking flags would
+/// leave the server restricted to a route this mode does not serve. Each entry
+/// is `(flag, was_given)`, so the error names the flags the operator actually
 /// typed.
 ///
 /// # Errors
 ///
-/// Returns an error naming every conflicting flag when `--image-model` is the
-/// only model source and one of them is present.
-pub fn resolve_image_only_mode(
+/// Returns an error naming every conflicting flag when a side model is the
+/// only model source and one of them is present, the other side model
+/// included.
+pub fn resolve_sole_model_mode(
     image_model_given: bool,
+    music_model_given: bool,
     has_model_source: bool,
     conflicts: &[(&str, bool)],
-) -> Result<bool> {
-    if !image_model_given || has_model_source {
-        return Ok(false);
+) -> Result<EmbeddingServingMode> {
+    if has_model_source {
+        return Ok(EmbeddingServingMode::Any);
     }
-    let named: Vec<&str> = conflicts
-        .iter()
+    let mode = match (image_model_given, music_model_given) {
+        (true, _) => EmbeddingServingMode::ImageOnly,
+        (false, true) => EmbeddingServingMode::MusicOnly,
+        (false, false) => return Ok(EmbeddingServingMode::Any),
+    };
+    let other = ("--music-model", image_model_given && music_model_given);
+    let named: Vec<&str> = std::iter::once(&other)
+        .chain(conflicts)
         .filter_map(|(flag, given)| given.then_some(*flag))
         .collect();
-    if !named.is_empty() {
+    if let Some(flag) = mode.flag()
+        && let Some(routes) = mode.sole_model_routes()
+        && !named.is_empty()
+    {
         let flags = named.join(", ");
         return Err(anyhow!(
-            "--image-model without -m serves only /v1/images/generations and \
-             /v1/images/edits, so it cannot be combined with {flags}. Pass -m <chat model> \
-             to serve both from one process, or drop {flags}."
+            "{flag} without -m serves only {routes}, so it cannot be combined with {flags}. Pass \
+             -m <chat model> to serve both from one process, or drop {flags}."
         ));
     }
-    Ok(true)
+    Ok(mode)
 }
 
 /// Validate a `--hf-repo` value and return the `owner/name` repo id.

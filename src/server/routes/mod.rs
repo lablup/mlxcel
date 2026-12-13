@@ -45,6 +45,7 @@ pub mod lora_adapters;
 pub mod metrics;
 pub mod models;
 pub mod mtp_policy;
+mod music;
 pub mod native_completion;
 pub mod prompt_inspection;
 pub mod props;
@@ -110,6 +111,7 @@ pub use lora_adapters::{get_lora_adapters, post_lora_adapters};
 pub use metrics::metrics;
 pub use models::list_models;
 pub use mtp_policy::mtp_policy;
+pub use music::audio_music;
 pub use native_completion::native_completion;
 pub use prompt_inspection::{apply_template, chat_input_tokens, responses_input_tokens};
 pub use props::{post_props, props};
@@ -124,18 +126,17 @@ pub use tokenize::tokenize;
 /// Explain a terminal generation-unavailable state without exposing worker or
 /// channel implementation details.
 pub(crate) fn chat_unavailable_message(state: &AppState) -> Option<String> {
-    // `--image-model` with no `-m` serves image generation alone (#2825).
+    // `--image-model` or `--music-model` with no `-m` is served alone (#2825).
     // Its own wording is used rather than the embedding-only sentence below,
     // because the remedy (add `-m`, or a second server) differs from dropping
     // a restriction flag.
-    if state.config.embedding_serving_mode == crate::server::config::EmbeddingServingMode::ImageOnly
-    {
-        return Some(
-            "This server was started with --image-model and no -m and serves only \
-             /v1/images/generations and /v1/images/edits; generation is disabled. Add -m <chat \
-             model> to serve generation from the same process, or start a second server."
-                .to_string(),
-        );
+    let mode = state.config.embedding_serving_mode;
+    if let (Some(flag), Some(routes)) = (mode.flag(), mode.sole_model_routes()) {
+        return Some(format!(
+            "This server was started with {flag} and no -m and serves only {routes}; generation \
+             is disabled. Add -m <chat model> to serve generation from the same process, or \
+             start a second server."
+        ));
     }
     // b10621's `--embeddings` / `--reranking` restrict the server to that
     // workload, so generation is refused even when a chat model is loaded next
@@ -213,7 +214,7 @@ pub(crate) fn chat_not_available(state: &AppState) -> Option<ErrorResponse> {
 }
 
 /// The same refusal, but only on a server started without a chat tokenizer:
-/// image-only serving (#2825) and a primary Kokoro TTS checkpoint.
+/// a sole side model (#2825, #3942) and a primary Kokoro TTS checkpoint.
 ///
 /// `/tokenize`, `/detokenize` and `/apply-template` are not generation routes,
 /// so they stay available in every other mode, including `-m --image-model`.
@@ -225,9 +226,8 @@ pub(crate) fn chat_not_available_without_tokenizer(state: &AppState) -> Option<E
         .audio_model
         .as_ref()
         .is_some_and(|audio| audio.supports(AudioModelKind::Tts));
-    if state.config.embedding_serving_mode == crate::server::config::EmbeddingServingMode::ImageOnly
-        || tts_only
-    {
+    let sole_model = state.config.embedding_serving_mode.sole_model_routes();
+    if sole_model.is_some() || tts_only {
         chat_not_available(state)
     } else {
         None

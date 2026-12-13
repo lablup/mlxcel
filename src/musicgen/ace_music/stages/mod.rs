@@ -25,7 +25,8 @@
 //! `NOTICE`. Known differences:
 //!
 //! - Plan fields are read as text (`language: no` stays `no`).
-//! - A prompt over 4,096 characters is cut, not refused.
+//! - A prompt over 4,096 characters is cut here, not refused; the family's
+//!   limits refuse it earlier.
 //! - Lyrics whose language neither the request nor the plan names are an
 //!   error; upstream runs a classifier.
 //! - Equal seeds repeat a song here, but do not give upstream's song.
@@ -36,7 +37,7 @@
 //!   score that cannot fit the context, and caption and lyrics that fill it
 //!   are refused as [`StageError::Request`] before the model runs.
 //!
-//! This is a library API. No command or server endpoint calls it yet.
+//! `musicgen::ace_music::model` runs it ahead of the DiT and the decoder.
 
 mod driver;
 mod language;
@@ -52,6 +53,7 @@ use std::time::Duration;
 
 pub use plan::PlanMetadata;
 pub use request::SongRequest;
+pub(super) use request::{BPM, MAX_DURATION_SECONDS, MAX_SCORE_BYTES, MIN_DURATION_SECONDS};
 
 use super::condition::Condition;
 
@@ -167,7 +169,8 @@ impl AceMusicLm {
     /// `before_evaluation` runs ahead of each model evaluation, and an error
     /// from it ends the call and is returned, which is how a caller cancels.
     /// A long prefill is run in pieces and asked before each of them.
-    /// The song's caches are given back however the call ends.
+    /// The song's caches are given back however the call ends, a panic
+    /// included.
     ///
     /// # Errors
     ///
@@ -181,15 +184,23 @@ impl AceMusicLm {
     ) -> Result<Song, StageError> {
         let request = request::Prepared::new(request)?;
         let ids = self.tokenizer.ids().clone();
-        let song = driver::write_song(
-            &mut self.model,
+        let model = Released(&mut self.model);
+        driver::write_song(
+            &mut *model.0,
             &self.tokenizer,
             &ids,
             &request,
             &mut before_evaluation,
-        );
-        self.model.release();
-        song
+        )
+    }
+}
+
+/// Gives a song's memory back at the end of its scope.
+struct Released<'a>(&'a mut lm::StageLm);
+
+impl Drop for Released<'_> {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 

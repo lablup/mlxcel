@@ -414,6 +414,7 @@ fn every_enum_variant_configs() -> Vec<ServerConfig> {
         EmbeddingServingMode::EmbeddingOnly,
         EmbeddingServingMode::RerankOnly,
         EmbeddingServingMode::ImageOnly,
+        EmbeddingServingMode::MusicOnly,
     });
     let preemption = every_variant!(PreemptionPolicy {
         PreemptionPolicy::LongestFirst,
