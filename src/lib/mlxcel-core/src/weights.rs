@@ -970,7 +970,8 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
 /// # Errors
 ///
 /// Names the tensor when its last axis is not a multiple of `group_size` or it
-/// is not floating point (an already packed one), or fails when `bits` / `group_size` is not a layout MLX can quantize to.
+/// is not floating point (an already packed one), or fails when `bits` /
+/// `group_size` is not a layout MLX can quantize to.
 ///
 /// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
 /// it stays lazy, and leaves an indivisible or already packed tensor as it is.
