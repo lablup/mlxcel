@@ -2355,6 +2355,36 @@ std::unique_ptr<MlxArray> compiled_clip_residual(
     return std::make_unique<MlxArray>(std::move(result[0]));
 }
 
+// Compiled Snake activation: x + gain * sin(alpha * x)^2.
+//
+// Fusing it lets a half-precision input be computed in f32 and rounded once on
+// the way out, without f32 copies of the feature map.
+// Used by: ACE-Music decoder (src/audio/snake.rs)
+namespace {
+    static CompiledArrayFn get_compiled_snake() {
+        auto fn = [](const std::vector<array>& inputs) -> std::vector<array> {
+            auto x = mlx::core::astype(inputs[0], mlx::core::float32);
+            auto alpha = mlx::core::astype(inputs[1], mlx::core::float32);
+            auto gain = mlx::core::astype(inputs[2], mlx::core::float32);
+            auto wave = mlx::core::sin(mlx::core::multiply(x, alpha));
+            auto scaled = mlx::core::multiply(mlx::core::square(wave), gain);
+            return {mlx::core::astype(
+                mlx::core::add(x, scaled), inputs[0].dtype())};
+        };
+        return compile_shapeless_audited("compiled_snake", fn);
+    }
+}
+
+std::unique_ptr<MlxArray> compiled_snake(
+    const MlxArray& x,
+    const MlxArray& alpha,
+    const MlxArray& gain
+) {
+    static auto compiled_fn = get_compiled_snake();
+    auto result = compiled_fn({x.inner, alpha.inner, gain.inner});
+    return std::make_unique<MlxArray>(std::move(result[0]));
+}
+
 // Compiled softcap SDPA: Q@K^T * scale -> softcap -> mask -> softmax -> @V.
 // Used by: Gemma2 attention with logit softcapping
 //

@@ -91,7 +91,7 @@ impl CodecConfig {
 
     /// Reject configurations the port cannot run.
     ///
-    /// The overlap-add in [`super::stft`] relies on `n_fft % hop_length == 0`,
+    /// The spectrogram padding and the streaming overlap assume `n_fft % hop_length == 0`,
     /// which holds for the released codec (16 / 4).
     pub fn validate(&self) -> Result<(), String> {
         if self.channel_multipliers.is_empty()

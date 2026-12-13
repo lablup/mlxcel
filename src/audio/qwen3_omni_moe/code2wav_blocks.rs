@@ -30,6 +30,8 @@ use mlxcel_core::layers::{LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use crate::audio::snake::{SnakeGain, snake};
+
 /// Read an MLX array back into a host `Vec<f32>` (cast, materialize through
 /// the fallible FFI readback, parse little-endian).
 pub(super) fn to_vec_f32(a: &MlxArray) -> Result<Vec<f32>, String> {
@@ -73,11 +75,7 @@ impl SnakeBeta {
     }
 
     pub(super) fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let ax = mlxcel_core::multiply(x, &self.exp_alpha);
-        let s = mlxcel_core::sin(&ax);
-        let s2 = mlxcel_core::multiply(&s, &s);
-        let frac = mlxcel_core::divide(&s2, &self.denom);
-        mlxcel_core::add(x, &frac)
+        snake(x, &self.exp_alpha, SnakeGain::Divide(&self.denom))
     }
 }
 
@@ -327,6 +325,8 @@ impl DecoderBlock {
 
 #[cfg(test)]
 mod tests {
+    use mlxcel_core::{MlxArray, UniquePtr};
+
     #[test]
     fn causal_conv_padding_arithmetic() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -370,6 +370,46 @@ mod tests {
                 (y[i] - expected).abs() < 1e-5,
                 "snake({xi}) = {} expected {expected}",
                 y[i]
+            );
+        }
+    }
+
+    /// `SnakeBeta::forward` before it moved to the shared Snake.
+    fn old_snake_beta(snake: &super::SnakeBeta, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let ax = mlxcel_core::multiply(x, &snake.exp_alpha);
+        let s = mlxcel_core::sin(&ax);
+        let s2 = mlxcel_core::multiply(&s, &s);
+        let frac = mlxcel_core::divide(&s2, &snake.denom);
+        mlxcel_core::add(x, &frac)
+    }
+
+    #[test]
+    fn snake_beta_is_bit_identical_to_the_code_it_replaced() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let noise = |count: i32, scale: f32| -> Vec<f32> {
+            (0..count)
+                .map(|i| ((i * 7919 % 4001) as f32 / 2000.0 - 1.0) * scale)
+                .collect()
+        };
+        for dtype in [
+            mlxcel_core::dtype::FLOAT32,
+            mlxcel_core::dtype::FLOAT16,
+            mlxcel_core::dtype::BFLOAT16,
+        ] {
+            let array = |data: &[f32], shape: &[i32]| {
+                mlxcel_core::astype(&mlxcel_core::from_slice_f32(data, shape), dtype)
+            };
+            let mut weights = mlxcel_core::weights::WeightMap::new();
+            weights.insert("act.alpha".to_string(), array(&noise(48, 1.5), &[48]));
+            weights.insert("act.beta".to_string(), array(&noise(48, -1.2), &[48]));
+            let snake = super::SnakeBeta::from_weights(&weights, "act").unwrap();
+            let x = array(&noise(2 * 37 * 48, 5.0), &[2, 37, 48]);
+            let (new, old) = (snake.forward(&x), old_snake_beta(&snake, &x));
+            assert_eq!(mlxcel_core::array_dtype(&new), dtype);
+            assert_eq!(
+                mlxcel_core::try_array_to_raw_bytes(&new).unwrap(),
+                mlxcel_core::try_array_to_raw_bytes(&old).unwrap(),
+                "dtype {dtype}"
             );
         }
     }

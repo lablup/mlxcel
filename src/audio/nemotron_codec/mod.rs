@@ -42,7 +42,7 @@ mod config;
 mod layers;
 mod network;
 mod prvq;
-pub(crate) mod stft;
+mod stft;
 
 #[cfg(test)]
 mod codec_tests;
@@ -53,6 +53,7 @@ pub use config::CodecConfig;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use crate::audio::istft::{IstftConfig, hann_periodic, istft};
 use cache::CacheKey;
 use layers::scalar_like;
 use network::{AudioDecoder, AudioEncoder};
@@ -277,7 +278,17 @@ impl NemotronCodec {
             }
             None => (real, imag),
         };
-        let waveform = stft::istft(&real, &imag, cfg.n_fft, cfg.hop_length)?;
+        // `ISTFTCache.istft(center=False, constrain_value_range=True)`.
+        let window = hann_periodic(cfg.n_fft);
+        let synthesis = IstftConfig {
+            n_fft: cfg.n_fft,
+            hop: cfg.hop_length,
+            window: &window,
+            clamp_to_window: true,
+        };
+        let spectrum_frames = mlxcel_core::array_shape(&real)[1] as usize;
+        let samples = 0..synthesis.overlap_add_len(spectrum_frames)?;
+        let waveform = istft(&real, &imag, &synthesis, samples)?;
 
         let length = mlxcel_core::array_shape(&waveform)[1];
         let pad_left = ((cfg.n_fft - cfg.hop_length) / 2) as i32;

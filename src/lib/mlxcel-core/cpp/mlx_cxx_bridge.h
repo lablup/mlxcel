@@ -837,6 +837,15 @@ std::unique_ptr<MlxArray> compiled_clip_residual(
     const MlxArray& y
 );
 
+// Compiled Snake activation: x + gain * sin(alpha * x)^2, computed in f32 and
+// returned in x's dtype; alpha and gain broadcast against x.
+// Used by: ACE-Music decoder (src/audio/snake.rs)
+std::unique_ptr<MlxArray> compiled_snake(
+    const MlxArray& x,
+    const MlxArray& alpha,
+    const MlxArray& gain
+);
+
 // Compiled softcap SDPA: Q@K^T * scale -> softcap -> mask -> softmax -> @V
 // Used by: Gemma2 attention with logit softcapping
 std::unique_ptr<MlxArray> compiled_softcap_sdpa(
