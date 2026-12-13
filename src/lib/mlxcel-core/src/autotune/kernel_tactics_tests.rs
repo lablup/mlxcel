@@ -171,3 +171,39 @@ fn ring_entries_change_the_launch_plan_the_launcher_takes() {
     assert_eq!(plan(2, 1)[0], 2);
     clear_tactics();
 }
+
+#[test]
+fn affine_layout_entries_validate_and_key_by_the_weight_shape() {
+    assert_eq!(affine_qmv_geometry(2560, 9728), Some((160 << 10) | 76));
+    assert_eq!(affine_qmv_geometry(151_936, 2560), Some((9496 << 10) | 20));
+    assert_eq!(
+        affine_qmv_geometry(2560, 100),
+        None,
+        "K not a multiple of 128"
+    );
+    assert_eq!(
+        affine_qmv_geometry(2568, 2560),
+        None,
+        "N not a multiple of 16"
+    );
+    assert_eq!(
+        affine_qmv_geometry(16, 128 << 10),
+        None,
+        "K / 128 does not fit"
+    );
+    let g = affine_qmv_geometry(2560, 9728).unwrap();
+    for v in AFFINE_QMV_LAYOUTS {
+        assert!(
+            KernelTactic::new(KernelOp::AffineQmvLayout, g, 1, v)
+                .validate()
+                .is_ok()
+        );
+    }
+    for v in [0, 1, 16, 85, 163, 322] {
+        assert!(
+            KernelTactic::new(KernelOp::AffineQmvLayout, g, 1, v)
+                .validate()
+                .is_err()
+        );
+    }
+}

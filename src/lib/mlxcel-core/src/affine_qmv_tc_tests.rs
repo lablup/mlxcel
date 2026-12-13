@@ -129,3 +129,67 @@ fn affine_qmv_tc_rows_do_not_depend_on_the_row_count() {
         }
     }
 }
+
+/// A tuned table entry (`mlxcel tune --kernels`, op `affine_qmv_layout`)
+/// changes the layout a launch takes and its output, keeps the output within
+/// one rounding step, and serves every row count from the one-row entry, so a
+/// row stays independent of the batch under a tuned layout too.
+#[test]
+fn affine_qmv_tc_table_entries_change_the_layout_for_every_row_count() {
+    use crate::autotune::kernel_tactics::{
+        KernelOp, affine_qmv_geometry, clear_tactics, set_tactic,
+    };
+    use crate::autotune::ops::kernel_tactic_ops::affine_layouts;
+    if !on_sm100() || std::env::var_os("MLXCEL_AFFINE_QMV_TC_CONFIG").is_some() {
+        return;
+    }
+    clear_tactics();
+    random_seed(3903);
+    let (n, k) = (256, 2560);
+    let g = affine_qmv_geometry(n as usize, k as usize).unwrap();
+    let [rule, now, geometry, _] = affine_layouts(n as usize, k as usize).unwrap();
+    assert_eq!(
+        geometry as u32, g,
+        "Rust and the launcher key the shape alike"
+    );
+    assert_eq!(now, rule);
+    let tuned = if rule == 41 { 81 } else { 41 };
+    let (w, s, b) = weight(n, k, 64, dtype::BFLOAT16);
+    // SAFETY: a null key draws from the global generator.
+    let x = unsafe { random_normal(&[64, k], dtype::FLOAT32, std::ptr::null()) };
+    let x = astype(&x, dtype::BFLOAT16);
+    eval(&x);
+    let by_rule = qmm(&x, &w, &s, &b, 64);
+    assert!(set_tactic(KernelOp::AffineQmvLayout, g, 1, tuned));
+    assert_eq!(affine_layouts(n as usize, k as usize).unwrap()[1], tuned);
+    let full = qmm(&x, &w, &s, &b, 64);
+    let full_bytes = array_to_raw_bytes(&full);
+    assert_ne!(
+        full_bytes,
+        array_to_raw_bytes(&by_rule),
+        "a {}-warp layout sums in another order than the rule's",
+        tuned / 10
+    );
+    let (fa, fb) = (
+        astype(&full, dtype::FLOAT32),
+        astype(&by_rule, dtype::FLOAT32),
+    );
+    let mag = item_f32(&max_all(&abs(&fb)));
+    assert!(item_bool(&allclose(
+        &fa,
+        &fb,
+        1.0 / 128.0,
+        f64::from(mag) * 1e-4
+    )));
+    let row_bytes = full_bytes.len() / 64;
+    for &rows in &[1, 8, 9, 33] {
+        let part = array_to_raw_bytes(&qmm(&slice(&x, &[0, 0], &[rows, k]), &w, &s, &b, 64));
+        assert_eq!(
+            &part[..rows as usize * row_bytes],
+            &full_bytes[..rows as usize * row_bytes],
+            "{rows} rows under the tuned layout"
+        );
+    }
+    clear_tactics();
+    assert_eq!(affine_layouts(n as usize, k as usize).unwrap()[1], rule);
+}

@@ -17,7 +17,8 @@
 //! checkpoint's tuning profile (`docs/tuning-profiles.md`).
 //!
 //! Only `config.json` is read; the micro-benchmarks run on synthetic operands
-//! of the model's head counts, head dims and hidden width.
+//! of the model's head counts, head dims, hidden width and (for an affine
+//! 4-bit checkpoint) its dense projection shapes.
 
 use std::path::Path;
 
@@ -25,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use mlxcel_core::autotune::ProfileConfig;
 use mlxcel_core::autotune::catalog::{DeviceSignature, ModelSignature};
 use mlxcel_core::autotune::ops::kernel_tactic_ops::{
-    AttnGeometry, KernelTuneRow, KernelTuneSpec, tune_kernels,
+    AffineShape, AttnGeometry, KernelTuneRow, KernelTuneSpec, tune_kernels,
 };
 use serde_json::Value;
 
@@ -69,6 +70,59 @@ pub(crate) fn kernel_shapes(config: &Value) -> Result<(Vec<AttnGeometry>, Option
     let gemma = model_type.starts_with("gemma");
     let v_norm = model_type.starts_with("gemma4");
     Ok((attention, gemma.then_some(hidden), v_norm))
+}
+
+/// Dense projection shapes of an affine 4-bit checkpoint (q, k/v, o,
+/// gate/up, down, the vocabulary projection), the weights the affine
+/// tensor-core matrix-vector kernel runs at decode; empty for any other
+/// quantization. Expert weights (`gather_qmm`) are not among them.
+#[must_use]
+pub(crate) fn affine_shapes(config: &Value) -> Vec<AffineShape> {
+    let quant = config
+        .get("quantization")
+        .or_else(|| config.get("quantization_config"));
+    let Some(quant) = quant else {
+        return Vec::new();
+    };
+    let bits = quant.get("bits").and_then(Value::as_u64);
+    let mode = quant
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("affine");
+    let group = quant
+        .get("group_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(64) as usize;
+    if bits != Some(4) || mode != "affine" {
+        return Vec::new();
+    }
+    let text = config.get("text_config").unwrap_or(config);
+    let get = |k: &str| {
+        text.get(k)
+            .or_else(|| config.get(k))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+    };
+    let (Some(hidden), Some(hq)) = (get("hidden_size"), get("num_attention_heads")) else {
+        return Vec::new();
+    };
+    let hkv = get("num_key_value_heads").unwrap_or(hq);
+    let dim = get("head_dim").unwrap_or(hidden / hq.max(1));
+    let mut dims = vec![(hq * dim, hidden), (hkv * dim, hidden), (hidden, hq * dim)];
+    if let Some(inter) = get("intermediate_size") {
+        dims.extend([(inter, hidden), (hidden, inter)]);
+    }
+    if let Some(vocab) = get("vocab_size") {
+        dims.push((vocab, hidden));
+    }
+    let mut out: Vec<AffineShape> = Vec::new();
+    for (n, k) in dims {
+        let s = AffineShape { n, k, group };
+        if n > 0 && k > 0 && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// Decode row buckets: powers of two up to `max_rows` (rounded up).
@@ -139,6 +193,7 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let spec = KernelTuneSpec {
         attention,
         norm_width,
+        affine: affine_shapes(&config),
         v_norm,
         decode_rows: decode_buckets(args.parallel),
         prefill_rows: vec![512, 2048],
@@ -150,7 +205,7 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
         profile: cfg,
     };
     println!(
-        "kernel tune: {} on {} ({}), attention {:?}, norm width {:?}, rows {:?} + prefill {:?}, context {}{}",
+        "kernel tune: {} on {} ({}), attention {:?}, norm width {:?}, affine 4-bit {:?}, rows {:?} + prefill {:?}, context {}{}",
         model.display(),
         device.name,
         device.arch.as_deref().unwrap_or("?"),
@@ -159,6 +214,10 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
             .map(|g| format!("q{}/kv{}x{}", g.hq, g.hkv, g.dim))
             .collect::<Vec<_>>(),
         spec.norm_width,
+        spec.affine
+            .iter()
+            .map(|a| format!("{}x{}/g{}", a.n, a.k, a.group))
+            .collect::<Vec<_>>(),
         spec.decode_rows,
         spec.prefill_rows,
         spec.context,

@@ -45,6 +45,13 @@ uint64_t counted_input_elements(
 // Defined in the allocator.cpp overlay (lablup/mlxcel#3667).
 void mlxcel_unified_alloc_stats(uint64_t* out);
 } // namespace mlx::core::cu
+// Defined in the mlxcel overlay of MLX's CUDA qmm/qmv.cu.
+namespace mlx::core {
+int affine_qmv_tc_max_rows();
+int affine_qmv_tc_rule(uint32_t N, uint32_t K);
+int affine_qmv_tc_config(uint32_t N, uint32_t K);
+int affine_qmv_tc_geometry(uint32_t N, uint32_t K);
+}  // namespace mlx::core
 #endif
 
 namespace mlx_cxx {
@@ -476,6 +483,25 @@ void kernel_tactic_clear() {
 
 int32_t paged_split_sm_count() {
     return mlxcel::turbo::paged_split_sm_count();
+}
+
+
+bool affine_qmv_tc_layouts(uint32_t n, uint32_t k, rust::Slice<int32_t> out) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    if (out.size() < 4 || n == 0 || k == 0) {
+        return false;
+    }
+    out[0] = ::mlx::core::affine_qmv_tc_rule(n, k);
+    out[1] = ::mlx::core::affine_qmv_tc_config(n, k);
+    out[2] = ::mlx::core::affine_qmv_tc_geometry(n, k);
+    out[3] = ::mlx::core::affine_qmv_tc_max_rows();
+    return true;
+#else
+    (void)n;
+    (void)k;
+    (void)out;
+    return false;
+#endif
 }
 
 bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out) {

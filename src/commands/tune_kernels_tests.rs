@@ -118,3 +118,52 @@ fn ring_candidates_stay_inside_what_the_launcher_accepts() {
         );
     }
 }
+
+#[test]
+fn affine_4bit_checkpoints_list_their_dense_projection_shapes() {
+    // Qwen3-4B-4bit's config.
+    let cfg = json!({"model_type": "qwen3", "hidden_size": 2560,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+        "intermediate_size": 9728, "vocab_size": 151936,
+        "quantization": {"group_size": 64, "bits": 4}});
+    let dims: Vec<(usize, usize, usize)> = affine_shapes(&cfg)
+        .iter()
+        .map(|s| (s.n, s.k, s.group))
+        .collect();
+    assert_eq!(
+        dims,
+        vec![
+            (4096, 2560, 64),
+            (1024, 2560, 64),
+            (2560, 4096, 64),
+            (9728, 2560, 64),
+            (2560, 9728, 64),
+            (151936, 2560, 64),
+        ]
+    );
+    // NVFP4, 8-bit and unquantized checkpoints never reach the kernel.
+    let nvfp4 = json!({"hidden_size": 2560, "num_attention_heads": 32,
+        "quantization": {"group_size": 16, "bits": 4, "mode": "nvfp4"}});
+    assert!(affine_shapes(&nvfp4).is_empty());
+    let q8 = json!({"hidden_size": 2560, "num_attention_heads": 32,
+        "quantization": {"group_size": 64, "bits": 8}});
+    assert!(affine_shapes(&q8).is_empty());
+    assert!(affine_shapes(&json!({"hidden_size": 2560, "num_attention_heads": 32})).is_empty());
+}
+
+#[test]
+fn affine_layout_candidates_leave_out_layouts_the_launcher_would_replace() {
+    use mlxcel_core::autotune::ops::kernel_tactic_ops::affine_layout_candidates;
+    // 2560 inputs = 20 steps: nv 3 does not divide it.
+    assert_eq!(
+        affine_layout_candidates(2560),
+        vec![21, 22, 41, 42, 81, 82, 84, 161, 162, 321]
+    );
+    // 9728 inputs = 76 steps.
+    assert!(!affine_layout_candidates(9728).contains(&83));
+    // An odd step count keeps only the one-step layouts.
+    assert_eq!(
+        affine_layout_candidates(128 * 19),
+        vec![21, 41, 81, 161, 321]
+    );
+}

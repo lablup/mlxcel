@@ -34,6 +34,8 @@
 // end of the file, a tensor-core 4-bit affine matrix-vector kernel for 1 to 64
 // rows on compute capability 10.x, which `QuantizedMatmul::eval_gpu` tries
 // before qmv, multirow qmv and qmm_sm80 (see its comment for the contract).
+// Its block layout reads the in-tree kernel tactic table (`mlxcel tune
+// --kernels`, Step 106) through a weak reference, so libmlx still links alone.
 
 #include "mlx/backend/cuda/device/cute_dequant.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -45,7 +47,16 @@
 #include <cuda_fp16.h>
 #include <cooperative_groups/reduce.h>
 
+#include <cstdint>
 #include <cstdlib>
+
+// [mlxcel] The in-tree kernel tactic table
+// (`src/lib/mlxcelverse/kernels/kernel_tactics.h`), linked into mlxcel-core.
+// Weak, so a libmlx linked without it reads a null address and keeps the rule.
+namespace mlxcel::tactics {
+enum class Op : int;
+__attribute__((weak)) int kernel_tactic(Op op, int geometry, std::int64_t rows);
+} // namespace mlxcel::tactics
 #include <string>
 
 namespace mlx::core {
@@ -1616,23 +1627,54 @@ int affine_qmv_tc_max_rows() {
 //
 // So eight warps once the grid has 512 or more blocks of 16 rows, sixteen
 // below that, where too few blocks leave SMs idle unless each splits K wider.
-int affine_qmv_tc_config(uint32_t N, uint32_t K) {
-  static const int forced = [] {
-    const char* e = std::getenv("MLXCEL_AFFINE_QMV_TC_CONFIG");
-    int v = e ? std::atoi(e) : 0;
-    return (v == 21 || v == 22 || v == 41 || v == 42 || v == 81 || v == 82 ||
-            v == 83 || v == 84 || v == 161 || v == 162 || v == 321)
-        ? v
-        : 0;
-  }();
-  if (forced != 0) {
-    return forced;
-  }
+bool affine_qmv_tc_layout_valid(int v) {
+  return v == 21 || v == 22 || v == 41 || v == 42 || v == 81 || v == 82 ||
+      v == 83 || v == 84 || v == 161 || v == 162 || v == 321;
+}
+
+// [mlxcel] The built-in layout rule alone, without the override and the
+// tactic table; `mlxcel tune --kernels` takes it as its default.
+int affine_qmv_tc_rule(uint32_t N, uint32_t K) {
   const uint32_t steps = K / cu::aqmv_k_step;
   if (N / cu::aqmv_rows >= 512) {
     return 81;
   }
   return steps % 2 == 0 ? 162 : 161;
+}
+
+// Key of a weight shape in the tactic table (op `AffineQmvLayout`):
+// `((N / 16) << 10) | (K / 128)`, or -1 when the shape does not fit.
+int affine_qmv_tc_geometry(uint32_t N, uint32_t K) {
+  const uint32_t n = N / cu::aqmv_rows;
+  const uint32_t k = K / cu::aqmv_k_step;
+  if (k >= (1u << 10) || n >= (1u << 21)) {
+    return -1;
+  }
+  return int((n << 10) | k);
+}
+
+int affine_qmv_tc_config(uint32_t N, uint32_t K) {
+  static const int forced = [] {
+    const char* e = std::getenv("MLXCEL_AFFINE_QMV_TC_CONFIG");
+    int v = e ? std::atoi(e) : 0;
+    return affine_qmv_tc_layout_valid(v) ? v : 0;
+  }();
+  if (forced != 0) {
+    return forced;
+  }
+  // The table is looked up at one row for every row count, so a shape keeps
+  // one layout and a row's sum stays independent of the batch.
+  if (&mlxcel::tactics::kernel_tactic != nullptr) {
+    const int g = affine_qmv_tc_geometry(N, K);
+    if (g >= 0) {
+      const int v = mlxcel::tactics::kernel_tactic(
+          static_cast<mlxcel::tactics::Op>(6), g, 1); // Op::AffineQmvLayout
+      if (affine_qmv_tc_layout_valid(v)) {
+        return v;
+      }
+    }
+  }
+  return affine_qmv_tc_rule(N, K);
 }
 
 template <typename T, int warps, int nv>

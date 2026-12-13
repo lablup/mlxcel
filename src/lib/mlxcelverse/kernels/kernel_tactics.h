@@ -53,7 +53,13 @@ enum class Op : int {
     // Fused Gemma norms: lane layout (1) or a thread per vector (0).
     // geometry = hidden width.
     GemmaNormLane = 5,
-    Count = 6,
+    // Affine 4-bit tensor-core matrix-vector kernel (`affine_qmv_tc` in the
+    // CUDA overlay's qmm/qmv.cu): block layout as 10 * warps + steps per
+    // load. geometry = ((N / 16) << 10) | (K / 128). Read at one row for
+    // every row count, so the layout, and with it a row's sum, does not
+    // depend on the batch. The overlay names this value (6) directly.
+    AffineQmvLayout = 6,
+    Count = 7,
 };
 
 constexpr int kTacticGeometries = 8;

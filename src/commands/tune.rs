@@ -158,8 +158,8 @@ pub(crate) struct TuneArgs {
     pub(crate) serving: bool,
 
     /// Measure per-row-bucket launch tactics of the in-tree CUDA kernels
-    /// (head norm blocks, FP8 paged decode ring launch, Gemma norm layout)
-    /// for `-m`'s shapes, up to `--parallel` decode rows, and write them into
+    /// (head norm blocks, FP8 paged decode ring launch, Gemma norm layout,
+    /// affine 4-bit matrix-vector block layout) for `-m`'s shapes, up to `--parallel` decode rows, and write them into
     /// the tuning profile. Reads only `config.json`.
     #[arg(long)]
     pub(crate) kernels: bool,

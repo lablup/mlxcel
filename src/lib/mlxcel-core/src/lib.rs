@@ -2112,6 +2112,13 @@ mod ffi {
         fn kernel_tactic_clear();
         /// SM count the paged split decode sizes its grid by (132 when unknown).
         fn paged_split_sm_count() -> i32;
+        /// The affine 4-bit tensor-core kernel's block layout for an N x K
+        /// weight (CUDA overlay `qmm/qmv.cu`): its built-in rule, the layout a
+        /// launch takes now (after the override and the tactic table), the
+        /// shape's table geometry (-1 when it does not fit) and the row
+        /// ceiling (0 when disabled). False on other backends or when `out`
+        /// is shorter than 4.
+        fn affine_qmv_tc_layouts(n: u32, k: u32, out: &mut [i32]) -> bool;
         /// The FP8 ring launch a paged split decode of `b` rows would take
         /// (after env overrides and the tactic table): heads per CTA, splits,
         /// narrow, three warps, quad. False when `out` is shorter than 5.

@@ -49,16 +49,21 @@ pub enum KernelOp {
     PagedRingW3,
     /// Fused Gemma norms: lane layout (1) or a thread per vector (0).
     GemmaNormLane,
+    /// Affine 4-bit tensor-core matrix-vector kernel: block layout as
+    /// `10 * warps + steps per load`, one value per weight shape (entries use
+    /// row bucket 1 and serve every row count).
+    AffineQmvLayout,
 }
 
 impl KernelOp {
-    pub const ALL: [KernelOp; 6] = [
+    pub const ALL: [KernelOp; 7] = [
         KernelOp::HeadNormRopeHpb,
         KernelOp::PagedRingGroup,
         KernelOp::PagedRingSplits,
         KernelOp::PagedRingNarrow,
         KernelOp::PagedRingW3,
         KernelOp::GemmaNormLane,
+        KernelOp::AffineQmvLayout,
     ];
 
     /// The op's index in the C++ table (`mlxcel::tactics::Op`).
@@ -71,6 +76,7 @@ impl KernelOp {
             KernelOp::PagedRingNarrow => 3,
             KernelOp::PagedRingW3 => 4,
             KernelOp::GemmaNormLane => 5,
+            KernelOp::AffineQmvLayout => 6,
         }
     }
 
@@ -84,6 +90,7 @@ impl KernelOp {
             KernelOp::PagedRingNarrow => "paged_ring_narrow",
             KernelOp::PagedRingW3 => "paged_ring_w3",
             KernelOp::GemmaNormLane => "gemma_norm_lane",
+            KernelOp::AffineQmvLayout => "affine_qmv_layout",
         }
     }
 
@@ -102,8 +109,25 @@ impl KernelOp {
             KernelOp::PagedRingNarrow | KernelOp::PagedRingW3 | KernelOp::GemmaNormLane => {
                 matches!(value, 0 | 1)
             }
+            KernelOp::AffineQmvLayout => AFFINE_QMV_LAYOUTS.contains(&value),
         }
     }
+}
+
+/// Block layouts of the affine 4-bit tensor-core kernel, `10 * warps + steps
+/// per load` (`affine_qmv_tc_layout_valid` in the CUDA overlay's qmm/qmv.cu).
+pub const AFFINE_QMV_LAYOUTS: [i32; 11] = [21, 22, 41, 42, 81, 82, 83, 84, 161, 162, 321];
+
+/// Geometry key of an N x K weight for [`KernelOp::AffineQmvLayout`]:
+/// `((N / 16) << 10) | (K / 128)`, the key the CUDA launcher builds. None when
+/// the kernel cannot take the shape or the key does not fit.
+#[must_use]
+pub fn affine_qmv_geometry(n: usize, k: usize) -> Option<u32> {
+    if n == 0 || k == 0 || !n.is_multiple_of(16) || !k.is_multiple_of(128) {
+        return None;
+    }
+    let (bn, bk) = (n / 16, k / 128);
+    (bk < 1 << 10 && bn < 1 << 21).then_some(((bn as u32) << 10) | bk as u32)
 }
 
 /// Geometry key of a launch that depends on a head count and a head dim

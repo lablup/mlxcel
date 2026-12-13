@@ -3069,6 +3069,7 @@ bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value
 int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows);
 void kernel_tactic_clear();
 int32_t paged_split_sm_count();
+bool affine_qmv_tc_layouts(uint32_t n, uint32_t k, rust::Slice<int32_t> out);
 bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out);
 
 // Per-head RMSNorm plus RoPE for batched decode (CUDA only), see

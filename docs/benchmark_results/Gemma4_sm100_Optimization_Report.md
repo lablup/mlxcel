@@ -2119,6 +2119,50 @@ The kernel is closer to the weights than the kernels it replaces, and the revert
 
 Validation: `affine_qmv_tc_tests` checks the product against the dequantized weight multiplied in f32 (three shapes covering both layouts and an odd step count, groups 32/64/128, bf16 and f16, 1 to 64 rows) and checks that rows 1 to 33 of a product equal the same rows of a 64-row product, byte for byte. Making the layout depend on the row count fails the second test; that negative control also failed the first, which exposed that a forced two-step layout dropped K's last step when the step count was odd (now it falls back to one step; the module passes under forced layouts 42, 84 and 162). The existing `qmv_` (10) and `quantized` (72) tests pass; Qwen3-4B and Gemma 3 4B generate correctly.
 
+## Step 106: the affine kernel's block layout in the kernel tuner
+
+Step 105 fixed `affine_qmv_tc`'s block layout by a shape rule measured on Qwen3-4B. The layout now reads the Step 104 tactic table as op `affine_qmv_layout`, keyed by the weight shape (`(N / 16) << 10 | K / 128`), and `mlxcel tune --kernels` measures it at each dense projection shape of an affine 4-bit checkpoint (q, k/v, o, gate/up, down, vocabulary), read from `config.json`. The overlay reaches the table, which lives in mlxcel-core, through a weak reference, so libmlx still links without it. `MLXCEL_AFFINE_QMV_TC_CONFIG` still wins over a table entry.
+
+Two choices keep the Step 105 contracts:
+
+- One layout per shape for every row count. The launcher reads the entry at one row for any count from 1 to 64, so a row's result still does not depend on how many rows ride with it. The tuner times a candidate over the whole decode bucket set at once (one launch at each of 1, 2, 4, ..., 64 rows per sample).
+- Every layout sums the same fp32 products in another order, so no candidate is bit-identical to the rule, and the Step 104 gate would drop them all. For this op the gate is one bf16 rounding step instead: each output within 2^-7 relative of the rule's, plus 1e-4 of the largest output. The other ops keep the bit-identical gate.
+
+Tuner on Qwen3-4B 4-bit, B200 (sum of one launch at each of 1 to 64 rows, us):
+
+| Shape (N x K) | Rule | Rule, second capture | Tuned | Layout |
+|---|---|---|---|---|
+| q 4096 x 2560 | 76.13 (16x2) | 76.56 | 67.70 | 8x4 |
+| k/v 1024 x 2560 | 49.12 (16x2) | 48.75 | kept | 16x2 |
+| o 2560 x 4096 | 94.23 (16x2) | 94.87 | 85.03 | 8x4 |
+| gate/up 9728 x 2560 | 143.60 (8x1) | 143.57 | 120.91 | 4x1 |
+| down 2560 x 9728 | 172.99 (16x2) | 172.83 | 163.98 | 8x1 |
+| vocabulary 151936 x 2560 | 1449.33 (8x1) | 1448.76 | 1101.99 | 2x1 |
+
+The vocabulary projection gains most (24%, 9496 blocks of 16 rows); the Step 105 rule was measured on the layer shapes only. The head-norm cells keep the rule, as in Step 104.
+
+Serving with the tuned profile (`MLXCEL_TUNING_PROFILE`, server log `5 kernel tactics set`) against profiles off, Qwen3-4B, 512 x 128, release build, two alternating rounds:
+
+| Concurrency | Rule tok/s | Tuned tok/s | Rule TPOT ms | Tuned TPOT ms |
+|---|---|---|---|---|
+| 1 | 310.7, 311.3 | 312.8, 312.1 | 2.87, 2.87 | 2.85, 2.85 |
+| 8 | 1552.4, 1521.1 | 1431.9, 1553.1 | 3.63, 3.70 | 3.60, 3.59 |
+| 16 | 1936.9, 1939.6 | 2001.9, 1981.7 | 5.54, 5.54 | 5.33, 5.33 |
+
+TPOT drops in every pair (c=16 -3.8%, c=8 -2%, c=1 -0.7%). The 1431.9 at c=8 is a throughput outlier with a lower TPOT than both rule rounds: output throughput also counts prefill and queueing.
+
+Teacher-forced trace (Qwen3-4B, 1024 positions; `examples/logit_trace.rs` now applies a profile named in `MLXCEL_TUNING_PROFILE`, and none otherwise):
+
+| Arm | top-1 disagreements with float32 | on decided positions | largest gap at a disagreement |
+|---|---|---|---|
+| tuned layouts, 1 row | 16 / 1024 | 0 / 393 | 0.076 |
+| tuned layouts, 4 rows | 16 / 1024 (same trace as 1 row) | 0 / 393 | 0.076 |
+| rule layouts (Step 105), 4 rows | 15 / 1024 | 0 / 393 | 0.154 |
+
+The tuned arm differs from the rule arm at 8 positions, none decided, so the trace reaches the table; a rerun of the rule arm is identical to Step 105's.
+
+Validation: `affine_qmv_tc_table_entries_change_the_layout_for_every_row_count` sets an entry and checks that the launcher takes it, that the output changes and stays within one rounding step, and that rows 1 to 33 under the entry equal a 64-row product byte for byte; with the launcher's table lookup stubbed it fails. Tests for the shape key, the allowed values, the shapes read from `config.json` (Qwen3-4B; NVFP4 and 8-bit list none) and the candidate filter pass, as do the Step 104 tactic tests and the Step 105 kernel tests.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2232,6 +2276,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | cuDNN plan builds for new prefill cohort sizes | done, Step 101: folded prefill attention in power-of-two row pieces, no plan builds after the first cohort, c=64 2953 to 2996 tok/s |
 | Shared-code reach of Gemma 4 kernels | done, Step 102: fused q/k norm + RoPE in `forward_split_attention` (Qwen 3, Qwen 3 MoE), Gemma sandwich norms in Gemma 2/3, bit-identical; W4A4 autotuner env renamed |
 | Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | done, Step 105: `affine_qmv_tc` for 1 to 64 rows; Qwen3-4B serving c=1 +37%, c=8 2.6x, c=16 1.9x; Gemma 3 4B bound elsewhere (open) |
+| `affine_qmv_tc` block layout per device and shape | done, Step 106: tactic table op `affine_qmv_layout`, tuned by `mlxcel tune --kernels`; Qwen3-4B TPOT -3.8% at c=16 |
 | Tuning profiles and `mlxcel tune --serving` (per device and checkpoint, catalog sources) | done, Step 103: Gemma 4 B200 search keeps the defaults (no knob above 1.5%); built-in catalog entry recorded |
 | Kernel tactics per device (heads per block, GQA group, splits, ring width by row bucket) and `mlxcel tune --kernels` | done, Step 104: B200 rules already best for Gemma 4 (no exact entry; one numeric entry at 0.15%); four micro-benchmark corrections recorded |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |

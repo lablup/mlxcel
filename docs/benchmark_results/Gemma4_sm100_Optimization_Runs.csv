@@ -762,3 +762,7 @@ s105-04,2026-12-13,105-affine-qmv-tc,serving,gemma-3-4b-it-4bit affine_qmv_tc,te
 s105-05,2026-12-13,105-affine-qmv-tc,micro,affine_qmv_tc gate/up 9728x2560 1 row,test-fast,on,nsys kernel,kernel time,10.0,us,"qmv 22.3 us"
 s105-06,2026-12-13,105-affine-qmv-tc,micro,affine_qmv_tc down 2560x9728 8 rows,test-fast,on,nsys kernel,kernel time,21.8,us,"qmm_sm80 228.5 us"
 s105-07,2026-12-13,105-affine-qmv-tc,numerics,Qwen3-4B logit trace vs float32,test-fast,on,8x128 teacher-forced,decided disagreements,0,count,"top-1 15/1024 vs stock 19/1024"
+s106-01,2026-12-13,106-affine-layout-tuner,micro,mlxcel tune --kernels affine_qmv_layout vocab 151936x2560,release,off,rows 1-64 summed,kernel time,1101.99,us,"rule 8x1 1449.33 us; tuned 2x1"
+s106-02,2026-12-13,106-affine-layout-tuner,serving,Qwen3-4B-4bit tuned profile (5 affine layouts),release,on,512x128 c=16,mean TPOT,5.33,ms,"rule 5.54 ms (-3.8%); tok/s 1991.8 vs 1938.3"
+s106-03,2026-12-13,106-affine-layout-tuner,serving,Qwen3-4B-4bit tuned profile (5 affine layouts),release,on,512x128 c=8,mean TPOT,3.60,ms,"rule 3.67 ms (-2%)"
+s106-04,2026-12-13,106-affine-layout-tuner,numerics,Qwen3-4B logit trace vs float32 (tuned layouts),test-fast,on,8x128 teacher-forced,decided disagreements,0,count,"top-1 16/1024 vs rule 15/1024; 1 row == 4 rows"

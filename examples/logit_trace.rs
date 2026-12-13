@@ -273,6 +273,17 @@ fn main() -> Result<()> {
     // something unrelated" without making the trace large; anything past the
     // cut is reported as `>k`, which is already the interesting verdict.
     let topk: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
+    // A trace runs without tuning profiles unless one is named explicitly, so
+    // a tuned table (`mlxcel tune --kernels`) can be traced as its own arm.
+    if std::env::var_os(mlxcel_core::autotune::catalog::TUNING_PROFILE_ENV)
+        .is_some_and(|v| v != "off")
+    {
+        for line in mlxcel_core::autotune::catalog::apply_tuning_profile(Some(
+            std::path::Path::new(model_dir),
+        )) {
+            eprintln!("{line}");
+        }
+    }
     // Context to establish before the traced forward, so forward width and
     // context length can be varied independently.
     let prefill: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);

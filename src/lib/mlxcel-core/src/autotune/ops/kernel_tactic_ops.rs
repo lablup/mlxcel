@@ -26,10 +26,15 @@
 //! A candidate whose output is not bit-identical to the default's (a
 //! different split count changes the reduction order) is left out unless
 //! [`KernelTuneSpec::include_numeric`] is set, so by default a tuned table
-//! changes speed and never the numbers.
+//! changes speed and never the numbers. The one exception is the affine 4-bit
+//! tensor-core kernel's block layout: every layout sums the same products in
+//! fp32 in another order, so a layout is admitted when each output is within
+//! one rounding step of the rule's ([`Admission::Rounding`]).
 
 use crate::autotune::bucket::{ShapeBucket, round_up_pow2};
-use crate::autotune::kernel_tactics::{KernelOp, KernelTactic, geometry, set_tactic};
+use crate::autotune::kernel_tactics::{
+    AFFINE_QMV_LAYOUTS, KernelOp, KernelTactic, affine_qmv_geometry, geometry, set_tactic,
+};
 use crate::autotune::profile::{ProfileConfig, profile};
 use crate::autotune::tactic::{Tactic, TunableOp, TuneError};
 use crate::step_graph::{self, StepGraph, StepWalk};
@@ -50,6 +55,24 @@ pub struct AttnGeometry {
     pub dim: usize,
 }
 
+/// One affine 4-bit quantized weight: `n` outputs, `k` inputs, its group size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffineShape {
+    pub n: usize,
+    pub k: usize,
+    pub group: usize,
+}
+
+/// What a candidate's output must match to be timed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Bit-identical to the default's.
+    Exact,
+    /// Within one bf16 rounding step of the default's: the same fp32 sums in
+    /// another order, each rounded once to the output type.
+    Rounding,
+}
+
 /// What to tune.
 #[derive(Debug, Clone)]
 pub struct KernelTuneSpec {
@@ -57,6 +80,8 @@ pub struct KernelTuneSpec {
     pub attention: Vec<AttnGeometry>,
     /// Hidden width of the fused Gemma norms, when the model uses them.
     pub norm_width: Option<usize>,
+    /// Affine 4-bit weight shapes the tensor-core matrix-vector kernel runs.
+    pub affine: Vec<AffineShape>,
     /// Whether the head norm also normalizes values (Gemma 4).
     pub v_norm: bool,
     /// Decode row counts (one token per row).
@@ -201,6 +226,20 @@ fn eval_outputs(o: &Outputs) {
     }
 }
 
+/// Every element of `a` within one bf16 rounding step (2^-7 relative) of `b`,
+/// plus 1e-4 of `b`'s largest magnitude for sums that cancel to near zero.
+fn rounding_only(a: &Outputs, b: &Outputs) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let (x, y) = (
+                ffi::astype(x, dtype::FLOAT32),
+                ffi::astype(y, dtype::FLOAT32),
+            );
+            let mag = ffi::item_f32(&ffi::max_all(&ffi::abs(&y)));
+            ffi::item_bool(&ffi::allclose(&x, &y, 1.0 / 128.0, f64::from(mag) * 1e-4))
+        })
+}
+
 fn bit_identical(a: &Outputs, b: &Outputs) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -221,6 +260,7 @@ fn run_cell(
     apply: &dyn Fn(&Tactic),
     launch: &dyn Fn() -> Option<Outputs>,
     check: &dyn Fn() -> Option<Outputs>,
+    admission: Admission,
     spec: &KernelTuneSpec,
 ) -> Option<(KernelTuneRow, Option<Tactic>)> {
     // `check` is what a candidate must reproduce bit for bit; `launch` is
@@ -238,7 +278,11 @@ fn run_cell(
         apply(&c);
         let Some(out) = check() else { continue };
         eval_outputs(&out);
-        if spec.include_numeric || bit_identical(&out, &reference) {
+        let admitted = match admission {
+            Admission::Exact => bit_identical(&out, &reference),
+            Admission::Rounding => rounding_only(&out, &reference),
+        };
+        if spec.include_numeric || admitted {
             kept.push(c);
         } else {
             numeric_excluded += 1;
@@ -412,6 +456,7 @@ fn tune_head_norm(
         &apply,
         &launch,
         &launch,
+        Admission::Exact,
         spec,
     )?;
     if let Some(t) = best {
@@ -465,6 +510,7 @@ fn tune_gemma_norm(
         &apply,
         &launch,
         &launch,
+        Admission::Exact,
         spec,
     )?;
     if let Some(t) = best {
@@ -472,6 +518,121 @@ fn tune_gemma_norm(
             KernelOp::GemmaNormLane,
             g,
             bucket,
+            t.param(0)? as i32,
+        ));
+        apply(&t);
+    }
+    Some(row)
+}
+
+/// The affine 4-bit layouts a weight of `k` inputs can take: a step count
+/// that `nv` does not divide falls back to the one-step layout of the same
+/// warp count in the launcher, so those are left out as duplicates.
+#[must_use]
+pub fn affine_layout_candidates(k: usize) -> Vec<i32> {
+    let steps = k / 128;
+    AFFINE_QMV_LAYOUTS
+        .into_iter()
+        .filter(|v| steps > 0 && steps.is_multiple_of((v % 10) as usize))
+        .collect()
+}
+
+/// The launcher's layouts for an N x K weight: (rule, current, geometry,
+/// row ceiling), or None off CUDA.
+#[must_use]
+pub fn affine_layouts(n: usize, k: usize) -> Option<[i32; 4]> {
+    let mut out = [0i32; 4];
+    ffi::affine_qmv_tc_layouts(n as u32, k as u32, &mut out).then_some(out)
+}
+
+/// One affine weight shape: a single layout serves every row count (the
+/// launcher reads its entry at one row), so a candidate is timed over the
+/// whole decode row set at once, one launch of each row count per sample.
+fn tune_affine_qmv(
+    shape: AffineShape,
+    spec: &KernelTuneSpec,
+    out: &mut Vec<KernelTactic>,
+) -> Option<KernelTuneRow> {
+    let g = affine_qmv_geometry(shape.n, shape.k)?;
+    let [rule, _, _, max_rows] = affine_layouts(shape.n, shape.k)?;
+    let rows: Vec<usize> = spec
+        .decode_rows
+        .iter()
+        .copied()
+        .filter(|&r| r >= 1 && r <= max_rows.max(0) as usize)
+        .collect();
+    if rows.is_empty() || !matches!(shape.group, 32 | 64 | 128) {
+        return None;
+    }
+    let wf = random_bf16(&[shape.n as i32, shape.k as i32], 31);
+    let wf = ffi::multiply(&wf, &ffi::full_f32(&[1], 0.02, dtype::BFLOAT16));
+    let q = ffi::quantize_weights_with_mode(&wf, shape.group as i32, 4, "affine");
+    let (w, scales) = (
+        ffi::quantized_weights_w(&q),
+        ffi::quantized_weights_scales(&q),
+    );
+    if !ffi::quantized_weights_has_biases(&q) {
+        return None;
+    }
+    let biases = ffi::quantized_weights_biases(&q);
+    for a in [&w, &scales, &biases] {
+        crate::eval(a);
+    }
+    let xs: Vec<_> = rows
+        .iter()
+        .map(|&r| random_bf16(&[r as i32, shape.k as i32], 32 + r as u64))
+        .collect();
+    let apply = |t: &Tactic| {
+        set_tactic(
+            KernelOp::AffineQmvLayout,
+            g,
+            1,
+            t.param(0).unwrap_or(-1) as i32,
+        );
+    };
+    let launch = || -> Option<Outputs> {
+        Some(
+            xs.iter()
+                .map(|x| {
+                    // SAFETY: every array outlives the call; `biases` is valid.
+                    unsafe {
+                        ffi::quantized_matmul(
+                            x,
+                            &w,
+                            &scales,
+                            &*biases as *const MlxArray,
+                            true,
+                            shape.group as i32,
+                            4,
+                            "affine",
+                        )
+                    }
+                })
+                .collect(),
+        )
+    };
+    let layout = |v: i32| Tactic::new(format!("{}x{}", v / 10, v % 10), vec![i64::from(v)]);
+    let candidates = affine_layout_candidates(shape.k)
+        .into_iter()
+        .map(layout)
+        .collect();
+    let (row, best) = run_cell(
+        KernelOp::AffineQmvLayout.name(),
+        format!("n{}k{}", shape.n, shape.k),
+        *rows.last()?,
+        candidates,
+        layout(rule),
+        &apply,
+        &launch,
+        &launch,
+        Admission::Rounding,
+        spec,
+    )?;
+    if let Some(t) = best {
+        out.push(KernelTactic::new(
+            KernelOp::AffineQmvLayout,
+            g,
+            1,
             t.param(0)? as i32,
         ));
         apply(&t);
@@ -665,6 +826,7 @@ fn tune_paged_ring(
         &apply,
         &launch,
         &check,
+        Admission::Exact,
         spec,
     )?;
     if let Some(t) = best {
@@ -708,6 +870,16 @@ pub fn tune_kernels(
             if let Some(row) = tune_paged_ring(g, r, spec, &mut out) {
                 report(&row);
             }
+        }
+    }
+    let mut seen_affine = Vec::new();
+    for &a in &spec.affine {
+        if seen_affine.contains(&(a.n, a.k)) {
+            continue;
+        }
+        seen_affine.push((a.n, a.k));
+        if let Some(row) = tune_affine_qmv(a, spec, &mut out) {
+            report(&row);
         }
     }
     if let Some(w) = spec.norm_width {
