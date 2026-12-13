@@ -204,3 +204,34 @@ async fn other_family_headers_stream_the_same_body_as_the_final_parse() {
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+/// Control-id `<tool_call>` / `</tool_call>` outside a call block, beside a
+/// real call. The stream drops them, and so does the non-streamed body,
+/// which keeps the prose around the call (#3951); a call opened after the
+/// last one runs to the end of the reply on both paths.
+#[tokio::test]
+async fn control_wrapper_tags_outside_a_call_never_reach_the_body() {
+    use super::{REAL_CLOSE, REAL_OPEN};
+    let call = real_call(REAL_BODY);
+    let cases = [
+        (
+            format!("A {call} after {REAL_CLOSE} tail"),
+            "A  after  tail",
+        ),
+        (format!("A {REAL_CLOSE} B {call} C"), "A  B  C"),
+        (
+            format!("A {call} B {REAL_CLOSE}{REAL_CLOSE} C {REAL_OPEN} D"),
+            "A  B  C",
+        ),
+    ];
+    for (answer, want) in &cases {
+        for route in Route::ALL {
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let (reply, _) = reply(answer, route, stream, &[]).await;
+                assert_eq!(reply.body, *want, "{label}");
+                assert_eq!(reply.calls.len(), 1, "{label}: {:?}", reply.calls);
+            }
+        }
+    }
+}

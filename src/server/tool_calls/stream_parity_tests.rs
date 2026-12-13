@@ -1320,3 +1320,28 @@ fn qwen3_coder_wrapped_block_extent_agrees_streamed_and_non_streamed() {
         assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
     }
 }
+
+/// Wrapper tags outside every call block are delimiters the stream drops: a
+/// stray `</tool_call>`, a closed `<tool_call>` holding no function and a
+/// `<tool_call>` opened after the last call never reach `content` on either
+/// path.
+#[test]
+fn qwen3_coder_stray_wrapper_tags_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        (format!("A </tool_call> B\n{QWEN_F}\nC"), "A  B\n\nC", 1),
+        (format!("A\n{QWEN_F}\nB </tool_call> C"), "A\n\nB  C", 1),
+        (format!("A\n{QWEN_F}\nB\n<tool_call>\n"), "A\n\nB", 1),
+        (format!("A\n{QWEN_F}\nB <tool_call> D"), "A\n\nB", 1),
+        (
+            format!("A\n{QWEN_F}\nB <tool_call>junk</tool_call> C\n{QWEN_G}\nD"),
+            "A\n\nB  C\n\nD",
+            2,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}

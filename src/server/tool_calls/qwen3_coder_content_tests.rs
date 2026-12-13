@@ -97,12 +97,52 @@ fn nameless_opener_between_calls_keeps_surrounding_prose() {
 }
 
 #[test]
-fn a_tool_call_close_not_right_after_the_function_stays_prose() {
-    // Only a `</tool_call>` directly after `</function>` (whitespace aside)
-    // belongs to the block.
+fn a_stray_tool_call_close_is_dropped_from_prose() {
+    // A `</tool_call>` outside any block is a delimiter the stream filter
+    // drops, so it never reaches content, wherever it sits.
     let text = "<function=f>\n</function>\nok </tool_call>";
     let r = try_qwen3_coder(text, None).unwrap();
-    assert_eq!(r.content, "ok </tool_call>");
+    assert_eq!(r.content, "ok");
+    let text = format!("A </tool_call> B\n{WRAPPED_F}\nC </tool_call></tool_call> D");
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content, "A  B\n\nC  D");
+    assert_no_markup(&r.content);
+    assert_eq!(r.tool_calls.len(), 1);
+}
+
+#[test]
+fn a_tool_call_opened_after_the_last_call_stays_out_of_prose() {
+    // A wrapper opened after the last call (a reply cut off before the
+    // next `<function=`) runs to the end of the text, as on the stream.
+    let text = format!("A\n{WRAPPED_F}\nB\n<tool_call>\n");
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB");
+    let text = format!("A\n{WRAPPED_F}\nB <tool_call> secret");
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB");
+    assert_no_markup(&r.content);
+}
+
+#[test]
+fn a_wrapper_without_a_function_between_calls_is_not_prose() {
+    // A closed `<tool_call>` holding no `<function=` is suppressed by the
+    // stream; prose on both sides of it is kept.
+    let text = format!("A\n{WRAPPED_F}\nB <tool_call>junk</tool_call> C\n{WRAPPED_G}\nD");
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB  C\n\nD");
+    assert_no_markup(&r.content);
+    assert_eq!(r.tool_calls.len(), 2);
+}
+
+#[test]
+fn many_stray_wrapper_tags_scan_in_linear_time() {
+    // Prose full of stray wrapper tags is scanned once.
+    let noise = "</tool_call>x".repeat(200_000);
+    let text = format!("{WRAPPED_F}\n{noise}");
+    let started = std::time::Instant::now();
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content.len(), 200_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
 #[test]

@@ -1250,7 +1250,6 @@ pub(super) const QWEN3_CODER_MAX_PARAMS_PER_CALL: usize = 1024;
 /// by, exactly as in [`try_minimax_m2`]: a `string`-typed parameter keeps its
 /// raw text rather than being guessed into a number or a boolean.
 pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
-    const WRAP_OPEN: &str = "<tool_call>";
     const WRAP_CLOSE: &str = "</tool_call>";
     let fn_open = "<function=";
     let fn_close = "</function>";
@@ -1264,6 +1263,8 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
     // (or the end of the text), as the stream suppresses it, so neither
     // wrapper tag nor anything inside it (a nameless opener's body, a
     // second function, stray text after `</function>`) leaks into content.
+    // Between and after blocks, wrapper tags outside any call are dropped
+    // as the stream drops them (`push_qwen_prose`).
     let wrap_end = |from: usize| {
         text[from..]
             .find(WRAP_CLOSE)
@@ -1283,13 +1284,7 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
         let start = search + rel;
         // An opener inside an earlier block's wrapper (`start < prose`) has
         // no prose in front of it and no wrapper of its own.
-        let wrapped = start >= prose && {
-            let block_start = text[prose..start]
-                .find(WRAP_OPEN)
-                .map_or(start, |wrap| prose + wrap);
-            content.push_str(&text[prose..block_start]);
-            block_start < start
-        };
+        let wrapped = start >= prose && push_qwen_prose(&mut content, &text[prose..start]);
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
@@ -1345,7 +1340,7 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
         }
     }
     if !capped {
-        content.push_str(&text[prose..]);
+        push_qwen_prose(&mut content, &text[prose..]);
     }
 
     Some(ToolCallParseResult {
@@ -1355,6 +1350,42 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
         reasoning_content: None,
         errors,
     })
+}
+
+/// Append the prose of `gap`, text outside every Qwen3-Coder call block, to
+/// `content`, dropping what the stream filter suppresses there: a stray
+/// `</tool_call>` and a `<tool_call>...</tool_call>` block that holds no
+/// `<function=` call. Returns whether `gap` ends inside an unclosed
+/// `<tool_call>`, which then wraps the opener that follows `gap` (or, after
+/// the last call, runs to the end of the text as the stream's unclosed
+/// tool-call block does). One pass over the `<` bytes of `gap`, so a reply
+/// full of stray wrapper tags stays linear.
+fn push_qwen_prose(content: &mut String, gap: &str) -> bool {
+    const WRAP_OPEN: &str = "<tool_call>";
+    const WRAP_CLOSE: &str = "</tool_call>";
+    let mut emit = 0;
+    let mut at = 0;
+    while let Some(rel) = gap[at..].find('<') {
+        let pos = at + rel;
+        let tail = &gap[pos..];
+        if tail.starts_with(WRAP_CLOSE) {
+            content.push_str(&gap[emit..pos]);
+            at = pos + WRAP_CLOSE.len();
+            emit = at;
+        } else if tail.starts_with(WRAP_OPEN) {
+            content.push_str(&gap[emit..pos]);
+            let body = pos + WRAP_OPEN.len();
+            let Some(close) = gap[body..].find(WRAP_CLOSE) else {
+                return true;
+            };
+            at = body + close + WRAP_CLOSE.len();
+            emit = at;
+        } else {
+            at = pos + 1;
+        }
+    }
+    content.push_str(&gap[emit..]);
+    false
 }
 
 /// Parse all `<parameter=key>value</parameter>` tags inside a Qwen3-Coder
