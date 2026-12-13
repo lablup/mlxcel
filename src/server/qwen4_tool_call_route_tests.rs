@@ -144,6 +144,10 @@ const OTHER_FAMILY_CALLS: &[&str] = &[
     r#"<invoke name="get_weather"><parameter name="city">Seoul</parameter></invoke>"#,
     r#"<|tool_call_start|>[get_weather(city="Seoul")]<|tool_call_end|>"#,
     r#"<|tool_call>call:get_weather{city:<|"|>Seoul<|"|>}<tool_call|>"#,
+    // A bare Qwen3-Coder block, which the stream filter otherwise treats as
+    // a call (#3959): spelled outside a structural block, it is text.
+    "Written out: <function=get_weather>\n<parameter=city>\nSeoul\n</parameter>\n</function> ends it.",
+    "<function=get_weather>\n<parameter=city>\nSeoul",
     concat!(
         "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0",
         r#"<|tool_call_argument_begin|>{"city": "Seoul"}<|tool_call_end|>"#,

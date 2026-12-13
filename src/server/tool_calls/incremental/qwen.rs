@@ -28,8 +28,8 @@
 use std::collections::HashSet;
 
 use super::super::formats::{
-    QWEN3_CODER_MAX_CALLS, QWEN3_CODER_MAX_PARAMS_PER_CALL, coerce_xml_param, kv_param_schema,
-    match_qwen_name, minimax_m3_function_schema, xml_param_keeps_raw_string,
+    QWEN3_CODER_MAX_CALLS, QWEN3_CODER_MAX_PARAMS_PER_CALL, coerce_xml_param, decide_qwen_name,
+    kv_param_schema, minimax_m3_function_schema, xml_param_keeps_raw_string,
 };
 use super::{
     CallCtx, Family, IncrementalToolCallStreamer, MAX_HELD_BYTES, MAX_NAME_BYTES, Mode, Prefix,
@@ -83,7 +83,7 @@ pub(super) fn step_qwen(
 ) -> (Mode, Progress) {
     match std::mem::take(&mut state.phase) {
         Phase::FunctionName => {
-            let Some(decided) = decide_name(s) else {
+            let Some(decided) = decide_qwen_name(s) else {
                 return undecided(state, Phase::FunctionName, s);
             };
             let Some((name, consumed)) = decided else {
@@ -106,18 +106,22 @@ pub(super) fn step_qwen(
                 // Functionary v3.1 (`<function=f>{json}`) claims this call
                 // ahead of Qwen3-Coder in the final dispatcher.
                 Some(b'{') => (Mode::Done, Progress::Consumed(s.len())),
-                Some(_) => {
-                    state.ctx.gate_open = true;
-                    st.try_start(&mut state.ctx);
-                    st.emit_args(&mut state.ctx, "{");
-                    state.phase = Phase::Body;
-                    (Mode::Qwen(state), Progress::Consumed(lead))
-                }
+                // It also claims the whole reply when the first call's body
+                // is not Qwen XML, wrapped or bare (#3959).
+                Some(_) if st.qwen_calls == 1 => match first_body(&s[lead..]) {
+                    Prefix::Full => start_body(st, state, lead),
+                    Prefix::Partial => {
+                        state.phase = Phase::BodyPeek;
+                        (Mode::Qwen(state), consumed_or_more(lead))
+                    }
+                    Prefix::No => (Mode::Done, Progress::Consumed(s.len())),
+                },
+                Some(_) => start_body(st, state, lead),
             }
         }
         Phase::Body => step_body(st, state, s),
         Phase::ParamName => {
-            let Some(decided) = decide_name(s) else {
+            let Some(decided) = decide_qwen_name(s) else {
                 return undecided(state, Phase::ParamName, s);
             };
             let Some((key, consumed)) = decided else {
@@ -162,20 +166,31 @@ pub(super) fn step_qwen(
     }
 }
 
-/// `match_qwen_name` on `s` once its answer can no longer change: `None`
-/// while more text could still extend or terminate the name, otherwise the
-/// final parser's own result.
-fn decide_name(s: &str) -> Option<Option<(String, usize)>> {
-    let rest = s.trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-    let decidable = if rest.starts_with('"') || rest.starts_with('\'') {
-        rest.contains(['<', '>'])
+/// How a reply's first call body relates to the Qwen XML bodies
+/// (`<parameter=` or `</function>`) that keep Functionary v3.1 from
+/// claiming it.
+fn first_body(body: &str) -> Prefix {
+    let states = [PARAM_OPEN, FUNCTION_CLOSE].map(|open| prefix_state(body, open));
+    if states.contains(&Prefix::Full) {
+        Prefix::Full
+    } else if states.contains(&Prefix::Partial) {
+        Prefix::Partial
     } else {
-        rest.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
-    };
-    decidable.then(|| match_qwen_name(s))
+        Prefix::No
+    }
+}
+
+/// Open the call's argument object and start reading its parameters.
+fn start_body(
+    st: &mut IncrementalToolCallStreamer,
+    mut state: Box<QwenState>,
+    lead: usize,
+) -> (Mode, Progress) {
+    state.ctx.gate_open = true;
+    st.try_start(&mut state.ctx);
+    st.emit_args(&mut state.ctx, "{");
+    state.phase = Phase::Body;
+    (Mode::Qwen(state), Progress::Consumed(lead))
 }
 
 fn undecided(mut state: Box<QwenState>, phase: Phase, s: &str) -> (Mode, Progress) {

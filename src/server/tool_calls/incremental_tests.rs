@@ -1050,3 +1050,36 @@ fn dsml_repeat_after_argument_cap_keeps_the_call_index() {
         assert_eq!(plan.calls[0].streamed, Some(0));
     }
 }
+
+/// A bare Qwen3-Coder block, without the `<tool_call>` wrapper, streams like
+/// a wrapped one, and so does a second function inside one wrapper (#3959).
+#[test]
+fn bare_qwen3_coder_blocks_stream_like_the_final_parse() {
+    let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    let calls = assert_streams_like_final(&format!("Checking.\n{bare}\nDone."), None, false);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[&0].arguments, r#"{"city":"Paris"}"#);
+
+    let text =
+        format!("{bare}\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>");
+    let calls = assert_streams_like_final(&text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[&1].name, "get_time");
+
+    let text = "<tool_call>\n<function=get_weather>\n</function>\n<function=get_time>\n</function>\n</tool_call>";
+    let calls = assert_streams_like_final(text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+}
+
+/// A first call whose body is not Qwen XML belongs to Functionary v3.1 in
+/// the final parse, so nothing streams for it.
+#[test]
+fn a_first_bare_block_functionary_claims_never_streams() {
+    for text in [
+        "<function=get_weather>\nhello\n</function>",
+        "Use <function=get_weather> tags.",
+    ] {
+        let calls = assert_streams_like_final(text, None, false);
+        assert!(calls.is_empty(), "{text:?}: {calls:?}");
+    }
+}

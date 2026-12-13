@@ -533,9 +533,15 @@ impl IncrementalToolCallStreamer {
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
             let open_to = |f: Family| self.family.is_none_or(|locked| locked == f);
-            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(4);
+            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(5);
             if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
                 openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
+            }
+            // A bare Qwen3-Coder `<function=` block, without the `<tool_call>`
+            // wrapper, is a call to `try_qwen3_coder` too (#3959). Under Qwen4
+            // provenance only a structural `<tool_call>` opens a call.
+            if b == b'<' && !self.literal_tool_calls && open_to(Family::Qwen3Coder) {
+                openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(Box::default())));
             }
             if b == b'<' && open_to(Family::Inkling) {
                 openers.push((inkling::MESSAGE, Mode::InklingHeader));

@@ -643,6 +643,9 @@ async fn responses_completed_output_matches_the_streamed_items() {
 #[path = "deepseek_v4_generation_route_tests.rs"]
 mod deepseek_v4_generation_route_tests;
 
+#[path = "bare_function_route_tests.rs"]
+mod bare_function_route_tests;
+
 /// The non-streaming body and the streaming `message_delta` of one Anthropic
 /// request against scripted generations ending as `finish_reason`/`stop_kind`.
 async fn anthropic_outcomes(

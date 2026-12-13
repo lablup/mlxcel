@@ -1277,11 +1277,16 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
     let mut errors = Vec::new();
 
     while let Some(rel) = text[search..].find(fn_open) {
+        let start = search + rel;
         if calls.len() + errors.len() >= QWEN3_CODER_MAX_CALLS {
+            // Past the cap the rest of the text is dropped from the opener
+            // on, which is where the stream filter stops emitting too.
+            if start >= prose {
+                push_qwen_prose(&mut content, &text[prose..start]);
+            }
             capped = true;
             break;
         }
-        let start = search + rel;
         // An opener inside an earlier block's wrapper (`start < prose`) has
         // no prose in front of it and no wrapper of its own.
         let wrapped = start >= prose && push_qwen_prose(&mut content, &text[prose..start]);
@@ -1297,12 +1302,7 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             prose = if wrapped {
                 wrap_end(name_start)
             } else {
-                let rest = &text[name_start..];
-                let lead = rest.len() - rest.trim_start().len();
-                let run = rest[lead..]
-                    .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
-                    .map_or(rest.len(), |end| lead + end);
-                prose.max(name_start + run + usize::from(rest[run..].starts_with('>')))
+                prose.max(name_start + qwen_nameless_run(&text[name_start..]))
             };
             search = name_start;
             continue;
@@ -1350,6 +1350,36 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
         reasoning_content: None,
         errors,
     })
+}
+
+/// Bytes after `<function=` that a nameless (unmatchable) bare opener spans:
+/// leading whitespace, the run up to the next whitespace, `<` or `>`, and
+/// one `>` right after it. The final parse drops them as markup, and the
+/// stream filter drops the same bytes (`StreamFilter`, #3959).
+pub(super) fn qwen_nameless_run(rest: &str) -> usize {
+    let lead = rest.len() - rest.trim_start().len();
+    let run = rest[lead..]
+        .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+        .map_or(rest.len(), |end| lead + end);
+    run + usize::from(rest[run..].starts_with('>'))
+}
+
+/// [`match_qwen_name`] on `s` once no later text can change its result, or
+/// `None` while it can: the name (after leading whitespace) has not reached
+/// its terminator yet, or a quoted name has not reached its `<` or `>`.
+/// Shared by the incremental streamer and the stream filter, so both decide
+/// a name where the final parse would.
+pub(super) fn decide_qwen_name(s: &str) -> Option<Option<(String, usize)>> {
+    let rest = s.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let decidable = if rest.starts_with('"') || rest.starts_with('\'') {
+        rest.contains(['<', '>'])
+    } else {
+        rest.contains(|c: char| c.is_whitespace() || c == '<' || c == '>')
+    };
+    decidable.then(|| match_qwen_name(s))
 }
 
 /// Append the prose of `gap`, text outside every Qwen3-Coder call block, to
