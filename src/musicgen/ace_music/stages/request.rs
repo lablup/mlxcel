@@ -16,7 +16,7 @@
 
 use super::StageError;
 use super::language::first_code;
-use super::plan::{Given, PlanField};
+use super::plan::{Given, PlanField, holds_marker};
 use super::prompt::UserPrompt;
 use super::score::{ScoreValues, complete_bars};
 use crate::musicgen::python_text::{general_15, is_line_break, strip};
@@ -25,6 +25,13 @@ use crate::musicgen::yaml_fields;
 const MIN_DURATION_SECONDS: f64 = 0.08;
 pub(super) const MAX_DURATION_SECONDS: f64 = 600.0;
 const CODES_PER_SECOND: f64 = 25.0;
+/// Several times what fits the model's context, where ABC takes 1.3 bytes a
+/// token. The driver checks the tokens; this keeps a huge text from getting
+/// that far.
+const MAX_SCORE_BYTES: usize = 256 * 1024;
+/// Longest key, metre or language, in characters. A longer one would use up
+/// the plan's token limit.
+const MAX_VALUE_CHARACTERS: usize = 64;
 const BPM: std::ops::RangeInclusive<f64> = 0.08..=300.0;
 
 /// What to write a song about. Values left `None` are the model's choice.
@@ -82,6 +89,15 @@ impl Prepared {
         let lyrics = strip(&request.lyrics);
         let score = match request.score.as_deref().map(strip) {
             None | Some("") => None,
+            Some(score) if score.len() > MAX_SCORE_BYTES => {
+                return Err(StageError::request(
+                    "score",
+                    format!(
+                        "{} bytes are more than the {MAX_SCORE_BYTES} allowed",
+                        score.len()
+                    ),
+                ));
+            }
             Some(score) => {
                 let score = format!("{score}\n");
                 let complete = complete_bars(&score).ok_or_else(|| {
@@ -160,8 +176,19 @@ fn check_duration(seconds: f64) -> Result<f64, StageError> {
     Ok(seconds.min(MAX_DURATION_SECONDS))
 }
 
+fn check_length(name: &'static str, value: &str) -> Result<(), StageError> {
+    if value.chars().nth(MAX_VALUE_CHARACTERS).is_some() {
+        return Err(StageError::request(
+            name,
+            format!("it is longer than {MAX_VALUE_CHARACTERS} characters"),
+        ));
+    }
+    Ok(())
+}
+
 /// A value the model is held to must read back from the plan as written.
 fn check_plan_value(name: &'static str, field: PlanField, value: &str) -> Result<(), StageError> {
+    check_length(name, value)?;
     let line = format!("{}: {value}", field.name());
     let read_back = || {
         let fields = yaml_fields::parse(&line).ok()?;
@@ -170,7 +197,7 @@ fn check_plan_value(name: &'static str, field: PlanField, value: &str) -> Result
             _ => None,
         }
     };
-    if value.contains(is_line_break) || read_back() != Some(true) {
+    if value.contains(is_line_break) || holds_marker(value) || read_back() != Some(true) {
         return Err(StageError::request(
             name,
             format!("{value:?} cannot be written as a plan value"),
@@ -183,6 +210,7 @@ fn vocal_language(requested: Option<&str>) -> Result<Option<String>, StageError>
     let Some(requested) = requested.map(strip).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
+    check_length("vocal_language", requested)?;
     if first_code(requested) != Some(requested) || requested.contains(char::is_whitespace) {
         return Err(StageError::request(
             "vocal_language",

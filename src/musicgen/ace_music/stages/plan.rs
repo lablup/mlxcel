@@ -71,6 +71,12 @@ pub(super) fn opening(bpm: &str) -> String {
     format!("{OPEN}\nbpm: {bpm}\n")
 }
 
+/// Whether `text` holds a marker, which would end a plan early or be removed
+/// from it.
+pub(super) fn holds_marker(text: &str) -> bool {
+    text.contains(OPEN) || text.contains(CLOSE)
+}
+
 /// The plan through its closing marker; `None` while it is open.
 pub(super) fn closed(text: &str) -> Option<&str> {
     text.find(CLOSE).map(|at| &text[..at + CLOSE.len()])

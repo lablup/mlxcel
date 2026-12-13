@@ -35,6 +35,8 @@ use crate::musicgen::stage_decode::{Stage, StageEnd, StageModel, StageSampling, 
 const SCORE_OPEN: &str = "\n<abc>\n";
 const SCORE_CLOSE: &str = "</abc>";
 
+/// Most tokens a plan may take.
+const PLAN_LIMIT: usize = 1024;
 const PLAN_ATTEMPTS: u64 = 5;
 /// Added to the seed for every further plan attempt.
 const PLAN_SEED_STRIDE: u64 = 1_000_003;
@@ -96,7 +98,8 @@ where
         warnings: Vec::new(),
     };
     let chat = request.user.chat(request.use_abc);
-    let plan = run.plan(&chat)?;
+    let prompt = run.plan_prompt(&chat)?;
+    let plan = run.plan(&prompt)?;
     // Asked before the long stages: the plan is final now.
     let vocal_language = language::resolve(
         &request.lyrics,
@@ -161,7 +164,7 @@ where
     ) -> Result<StageEnd, StageError> {
         let none = [];
         let (marker, stop_tokens, limit): (_, &[i32], _) = match stage {
-            SongStage::Plan => (Some(CLOSE), &self.ids.stops, 1024),
+            SongStage::Plan => (Some(CLOSE), &self.ids.stops, PLAN_LIMIT),
             SongStage::Score => (Some(SCORE_CLOSE), &none, 8192),
             SongStage::Music => (None, &self.ids.stops, self.request.music_limit),
         };
@@ -210,15 +213,44 @@ where
         self.codec.decode(tokens).map_err(StageError::Generation)
     }
 
-    /// A plan that closes, parses and holds every given value.
-    fn plan(&mut self, chat: &str) -> Result<Plan, StageError> {
+    /// The plan stage's prompt. A request whose own text fills the context is
+    /// refused here, before the model runs.
+    fn plan_prompt(&self, chat: &str) -> Result<Vec<i32>, StageError> {
+        let (request, context) = (self.request, self.model.context());
         let prompt = self.encode(chat)?;
+        if prompt.len() >= context {
+            let longer = request.lyrics.len() > request.caption.len();
+            return Err(StageError::request(
+                if longer { "lyrics" } else { "caption" },
+                format!(
+                    "the prompt takes {} tokens and the model has {context}",
+                    prompt.len()
+                ),
+            ));
+        }
+        if let Some(score) = &request.score {
+            let taken = self.encode(&format!("{chat}{}", given_score(score)))?.len();
+            if taken + PLAN_LIMIT >= context {
+                return Err(StageError::request(
+                    "score",
+                    format!(
+                        "the prompt takes {taken} tokens with it; with up to {PLAN_LIMIT} for the \
+                         plan, the model's {context} leave no room for music"
+                    ),
+                ));
+            }
+        }
+        Ok(prompt)
+    }
+
+    /// A plan that closes, parses and holds every given value.
+    fn plan(&mut self, prompt: &[i32]) -> Result<Plan, StageError> {
         let mut cost = Cost::default();
         let mut attempt = 0;
         loop {
             let offset = attempt * PLAN_SEED_STRIDE;
             let seed = self.request.seed.wrapping_add(offset);
-            let reason = match self.plan_attempt(&prompt, seed, &mut cost)? {
+            let reason = match self.plan_attempt(prompt, seed, &mut cost)? {
                 Ok(plan) => {
                     self.report(SongStage::Plan, StageEnd::Marker, cost);
                     return Ok(plan);
@@ -277,7 +309,7 @@ where
                 tokens: 0,
                 elapsed: Duration::ZERO,
             });
-            let prefix = format!("{chat}{plan}{SCORE_OPEN}{score}\n{SCORE_CLOSE}\n\n");
+            let prefix = format!("{chat}{plan}{}", given_score(score));
             return Ok((prefix, Some(format!("{score}\n"))));
         }
         if !self.request.use_abc {
@@ -336,6 +368,11 @@ where
             })
             .collect()
     }
+}
+
+/// What a supplied score, which ends with a bar, adds to the music prompt.
+fn given_score(score: &str) -> String {
+    format!("{SCORE_OPEN}{score}\n{SCORE_CLOSE}\n\n")
 }
 
 /// Parse a closed plan and settle its duration: the requested one, or the

@@ -143,6 +143,11 @@ fn unusable_values_are_refused_by_field() {
     ] {
         assert_eq!(refused(&request), field);
     }
+    let huge = SongRequest {
+        score: Some(format!("K:C\n{}", "CDEF|".repeat(60_000))),
+        ..request()
+    };
+    assert_eq!(refused(&huge), "score");
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.079] {
         let duration = SongRequest {
             duration: Some(value),
@@ -164,6 +169,9 @@ fn unusable_values_are_refused_by_field() {
         "\"C",
         "- C",
         "C\u{0}",
+        "C</think>",
+        "<think>C",
+        &"C".repeat(65),
     ] {
         let key = SongRequest {
             key_scale: text(value),
@@ -176,7 +184,8 @@ fn unusable_values_are_refused_by_field() {
         };
         assert_eq!(refused(&metre), "time_signature", "{value:?}");
     }
-    for value in ["unknown", "zxx", "N/A", "en,ko", "en ko", "en\nko"] {
+    let long = "e".repeat(65);
+    for value in ["unknown", "zxx", "N/A", "en,ko", "en ko", "en\nko", &long] {
         let language = SongRequest {
             vocal_language: text(value),
             ..request()

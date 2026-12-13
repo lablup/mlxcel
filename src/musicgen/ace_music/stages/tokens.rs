@@ -40,7 +40,10 @@ impl TokenIds {
             lookup(token).ok_or_else(|| format!("the tokenizer has no {token} token"))
         };
         let first_music = find("<|00000|>")?;
-        for code in [0, 1, 17, 1024, MUSIC_CODES - 1] {
+        if first_music.checked_add(MUSIC_CODES).is_none() {
+            return Err(format!("the music tokens start too high, at {first_music}"));
+        }
+        for code in 0..MUSIC_CODES {
             let token = format!("<|{code:05}|>");
             if find(&token)? != first_music + code {
                 return Err(format!(

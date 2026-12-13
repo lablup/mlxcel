@@ -382,6 +382,43 @@ fn the_context_limit_ends_the_music_or_leaves_no_room() {
     assert!(error.to_string().contains("no room for music"), "{error}");
 }
 
+/// Text of the request's own that leaves no room is refused by field name
+/// before the model runs.
+#[test]
+fn a_request_that_fills_the_context_is_refused_before_the_plan() {
+    let supplied = |bars: usize| SongRequest {
+        score: Some(format!("K:C\n{}", "CDEF|".repeat(bars))),
+        ..request()
+    };
+    // Everything but the score's bars, and the plan's 1,024 tokens.
+    let rest = chat(true).len() + "\n<abc>\nK:C\n\n</abc>\n\n".len() + 1024;
+    let most = (24_576 - 1 - rest) / 5;
+    let mut model = Scripted::new(&[]);
+    let error = run(&mut model, &supplied(most + 1)).expect_err("no room");
+    assert!(
+        matches!(error, StageError::Request { field: "score", .. }),
+        "{error}"
+    );
+    assert!(model.starts.is_empty());
+    // One bar less gets as far as the model.
+    let mut model = Scripted::new(&[Pass::Fails]);
+    run(&mut model, &supplied(most)).expect_err("failed");
+    assert_eq!(model.starts.len(), 1);
+
+    for (caption, field) in [("calm", "lyrics"), ("a longer caption", "caption")] {
+        let mut model = Scripted::new(&[]);
+        model.context = 100;
+        let request = SongRequest {
+            caption: caption.to_string(),
+            ..request()
+        };
+        match run(&mut model, &request).expect_err("no room") {
+            StageError::Request { field: named, .. } => assert_eq!(named, field),
+            other => panic!("{other}"),
+        }
+    }
+}
+
 #[test]
 fn a_song_without_music_is_an_error() {
     let mut model = Scripted::new(&[Pass::Text(PLAN), Pass::Codes(&[])]);
@@ -448,6 +485,23 @@ fn token_layouts_the_stages_cannot_use_are_refused() {
             .expect_err("a gap")
             .contains("consecutive")
     );
+    let swapped = |token: &str| {
+        lookup(token).map(|id| match id {
+            610 => 611,
+            611 => 610,
+            id => id,
+        })
+    };
+    assert!(
+        TokenIds::read(swapped)
+            .expect_err("two codes swapped")
+            .contains("consecutive")
+    );
+    let high = |token: &str| match token {
+        "<|00000|>" => Some(i32::MAX),
+        _ => lookup(token),
+    };
+    assert!(TokenIds::read(high).expect_err("too high").contains("high"));
     let missing = |token: &str| lookup(token).filter(|&id| id != 102);
     assert!(
         TokenIds::read(missing)
