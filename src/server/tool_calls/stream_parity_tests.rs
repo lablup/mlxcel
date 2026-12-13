@@ -1553,3 +1553,38 @@ fn bare_blocks_after_a_claiming_call_agree_streamed_and_non_streamed() {
         assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
     }
 }
+
+/// A DSML block ahead of a bare block claims the reply like Hermes and
+/// Gemma 4 do, so the bare block stays text on both paths.
+#[test]
+fn bare_blocks_after_a_dsml_call_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g"), tool("get_weather")];
+    let dsml = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    for raw in [
+        format!("{dsml}\nSee {BARE_G} done."),
+        format!("Intro.\n{dsml}\nSee {BARE_G} done."),
+    ] {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert!(content.contains(BARE_G), "{content:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}
+
+/// The first wrapper body decides which parser owns the reply even when it
+/// opens after prose or whitespace, and however the pieces split the peek.
+#[test]
+fn first_wrapper_body_decides_later_bare_blocks_under_every_chunking() {
+    let tools = [tool("f"), tool("g")];
+    let hermes = r#"<tool_call>{"name": "f", "arguments": {}}</tool_call>"#;
+    let cases = [
+        format!("Intro.\n{hermes}\n{BARE_G}\nTail."),
+        format!(
+            "<tool_call>\n\n  {{\"name\": \"f\", \"arguments\": {{}}}}\n</tool_call>\n{BARE_G}"
+        ),
+        format!("{QWEN_F}\n{hermes}\n{BARE_G}\nTail."),
+        format!("<tool_call>   \n  <function=f>\n</function>\n</tool_call>\n{BARE_G}\nTail."),
+    ];
+    for raw in cases {
+        assert_parity(&raw, Some(&tools));
+    }
+}

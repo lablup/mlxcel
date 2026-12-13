@@ -1105,3 +1105,34 @@ fn a_first_non_function_wrapper_keeps_later_qwen_blocks_from_streaming() {
         }
     }
 }
+
+/// Under Qwen4 tool-call provenance a spelled bare `<function=` block is
+/// literal text, not a call, so the streamer opens nothing for it, while a
+/// structural `<tool_call>` wrapper in the same reply still streams.
+#[test]
+fn provenance_keeps_a_bare_function_block_from_streaming() {
+    let tools = tools();
+    let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    for pieces in chunkings(bare) {
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        streamer.set_literal_tool_calls(true);
+        let mut events = Vec::new();
+        for piece in &pieces {
+            events.extend(streamer.feed(piece));
+        }
+        assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+    }
+    // Without provenance the same text streams one call.
+    assert_eq!(assert_streams_like_final(bare, None, false).len(), 1);
+}
+
+/// A hermes-claimed reply streams no later Qwen block, and a Qwen3-Coder
+/// call that came first keeps streaming later bare blocks.
+#[test]
+fn a_qwen_first_reply_keeps_streaming_later_bare_blocks() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    let text = format!("<tool_call>\n<function=get_weather>\n</function>\n</tool_call>\n{bare}");
+    let calls = assert_streams_like_final(&text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[&1].name, "get_time");
+}
