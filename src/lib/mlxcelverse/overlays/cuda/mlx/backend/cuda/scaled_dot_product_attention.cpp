@@ -221,10 +221,10 @@ inline bool sdpa_deterministic() {
 // mlxcel (#3928), measurement arm: with the switch on,
 // MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1 keeps the one-row decode on cuDNN
 // and bars stream-K there too, instead of moving it to `sdpa_vector`. It is
-// the "cuDNN, stream-K barred" column of the throughput tables, and it was
-// slower than the vector route wherever it was measured: head_dim 128 has one
-// stream-K-off candidate, head_dim 64 has three, and none came near the
-// stream-K engine at 15.6K keys.
+// the "cuDNN, stream-K barred" column. It lost to the vector route in every
+// end-to-end measurement and at op level at 15.6K keys. At 2.8K keys on
+// 32/4/128, one stream-K-off engine won at op level (100 vs 148 us). That
+// case was not measured end to end.
 inline bool sdpa_deterministic_keeps_cudnn_decode() {
   static bool on =
       config::get("MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE", 0) != 0;
