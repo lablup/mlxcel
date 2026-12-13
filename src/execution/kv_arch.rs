@@ -1039,7 +1039,8 @@ fn detail_line(groups: &[KvGroup], kind: KvArchKind) -> String {
 /// context / KV cache mode / batch. Returns `None` only when `config.json` is missing
 /// the basic architecture fields (the caller then reports KV as unavailable).
 ///
-/// Pure: reads `model_dir/config.json` only; no MLX state is touched.
+/// Pure: reads `model_dir/config.json`, plus one safetensors header when
+/// [`fill_dtype_from_weights`] needs it; no MLX state is touched.
 #[must_use]
 pub fn estimate_kv_arch(
     model_dir: &Path,
@@ -1049,6 +1050,17 @@ pub fn estimate_kv_arch(
 ) -> Option<KvArchEstimate> {
     let config = crate::execution::config_fields::read_sizing_config(model_dir)?;
     estimate_kv_arch_from_config(&config, ctx_len, kv_mode.into(), batch)
+}
+
+/// Resolve a dtype the sizing needs but `config` does not declare from the
+/// weights in `model_dir` (issue #3895).
+///
+/// Only GLM-5 Next sizes its state by the checkpoint's dtype, so every other
+/// family returns without touching a weight file. A missing or unreadable
+/// header leaves `config` unchanged. Call this before handing a parsed
+/// config to the `*_from_config` estimators when the directory is known.
+pub(crate) fn fill_dtype_from_weights(config: &mut Value, model_dir: &Path) {
+    glm5_next_arch::fill_dtype_from_weights(config, model_dir);
 }
 
 /// [`estimate_kv_arch`] against an already-parsed config value. Split out for

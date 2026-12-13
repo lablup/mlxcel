@@ -115,12 +115,14 @@ pub(crate) const LINEAR_STATE_DTYPE_KEY: &str = "linear_state_dtype";
 
 /// [`read_config`] for code that sizes per-layer state. A checkpoint whose
 /// loop is declared outside `config.json` comes back with one decoder layer
-/// per visit (#3938).
+/// per visit (#3938), and one that declares no dtype with its weights' dtype
+/// when the family's sizing depends on it (#3895).
 ///
 /// Used by: `execution::kv_arch`, `execution::memory_estimate`,
 /// `execution::quant_advisor`, `server::prompt_cache::snapshot_sizing`.
 pub(crate) fn read_sizing_config(model_dir: &Path) -> Option<Value> {
-    let config = read_config(model_dir)?;
+    let mut config = read_config(model_dir)?;
+    crate::execution::kv_arch::fill_dtype_from_weights(&mut config, model_dir);
     Some(crate::models::ace_music_loop::sizing_config(
         model_dir, config,
     ))
