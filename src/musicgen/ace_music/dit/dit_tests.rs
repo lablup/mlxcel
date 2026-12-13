@@ -170,6 +170,9 @@ fn one_evaluation_matches_the_reference_in_both_modes() {
     let condition = reference_condition(&refs);
     let net = &dit.network;
     let text = net.text(&condition.caption, &condition.lyrics);
+    let error = rel_rms(&values(&text), &values(&refs["text.whole_odd"]));
+    let floor = json()["bf16_floor"]["text.whole_odd"].as_f64().unwrap();
+    assert!(error < floor, "projected text: {error} vs {floor}");
     for (name, mode) in [
         ("whole_odd", LatentMode::WholeSong),
         (
@@ -361,6 +364,138 @@ fn seeded_noise_matches_the_reference() {
         8,
         "seed 7",
     );
+}
+
+/// The rows past the song, which the parity bounds are too wide to check: one
+/// row of an odd song is attended and starts at silence, the rest of a window
+/// is left out everywhere, and neither gets a velocity.
+#[test]
+fn rows_past_the_song_are_set_up_per_mode() {
+    let _guard = mlx_test_guard();
+    let dit = model(TextEncoderPrecision::Bf16);
+    let tokens = tokens();
+    let window = LatentMode::Window {
+        reference: None,
+        redo: 0,
+    };
+    for (mode, rows, attended) in [(LatentMode::WholeSong, 14, 14), (window, 768, 13)] {
+        let noise = det("noise", &[13, 128], 1.0, 0.0);
+        let request = LatentRequest {
+            noise: Some(&noise),
+            ..LatentRequest::new(mode, 0)
+        };
+        let layout = Layout::check(&tokens, &request, 900).unwrap();
+        let inputs = dit.network.inputs(&tokens, &layout, 19).unwrap();
+        let ones = |count: usize| -> Vec<f32> {
+            (0..rows).map(|i| f32::from(u8::from(i < count))).collect()
+        };
+        assert_eq!(values(&inputs.attended), ones(attended));
+        assert_eq!(values(&inputs.song), ones(13));
+        // Nineteen positions of text and one of time come before the audio.
+        let valid = 20 + attended;
+        let order = (0..20 + rows).map(|i| if i < valid { valid - 1 - i } else { i });
+        assert_eq!(
+            values(&inputs.reverse),
+            order.map(|i| i as f32).collect::<Vec<_>>()
+        );
+        let open = values(&inputs.attention)
+            .iter()
+            .map(|v| *v == 0.0)
+            .collect::<Vec<_>>();
+        assert_eq!(open, (0..20 + rows).map(|i| i < valid).collect::<Vec<_>>());
+
+        let start = initial_noise(&request, &layout, &inputs);
+        let padding = values(&frames_of(&start, 13, rows as i32));
+        if attended == rows {
+            assert_eq!(padding, values(&frames_of(&inputs.silence, 13, 14)));
+        } else {
+            assert!(padding.iter().all(|v| *v == 0.0));
+        }
+        let velocity = mlxcel_core::full_f32(&[rows as i32, 128], 3.0, dtype::BFLOAT16);
+        let velocity = values(&song_velocity(&velocity, &inputs.song));
+        assert!(velocity[..13 * 128].iter().all(|v| *v == 3.0));
+        assert!(velocity[13 * 128..].iter().all(|v| *v == 0.0));
+    }
+}
+
+/// Time 1 is noise and time 0 is the reference.
+#[test]
+fn locked_rows_follow_the_flow_line_of_the_reference() {
+    let _guard = mlx_test_guard();
+    let full = |rows: i32, v: f32| mlxcel_core::full_f32(&[rows, 128], v, dtype::FLOAT32);
+    let x = pin_locked(&full(5, 7.0), &full(3, 2.0), &full(5, 10.0), 2, 0.25);
+    assert_eq!(
+        values(&mlxcel_core::slice(&x, &[0, 0], &[5, 1])),
+        [4.0, 4.0, 7.0, 7.0, 7.0]
+    );
+}
+
+/// One interval by hand: locked rows are the noise at time 1 and halfway to the
+/// reference at the midpoint. Exact, because these few rows move the tiny
+/// model's result by less than the parity bounds.
+#[test]
+fn every_evaluation_sees_the_locked_rows_at_its_own_time() {
+    let _guard = mlx_test_guard();
+    use mlxcel_core::{multiply_scalar, subtract};
+    let (dit, tokens) = (model(TextEncoderPrecision::Bf16), tokens());
+    let condition = reference_condition(&refs());
+    let (reference, noise) = (
+        det("reference", &[6, 128], 1.0, 0.0),
+        det("noise", &[768, 128], 1.0, 0.0),
+    );
+    let mode = LatentMode::Window {
+        reference: Some(&reference),
+        redo: 0,
+    };
+    let request = LatentRequest {
+        noise: Some(&noise),
+        steps: 1,
+        ..LatentRequest::new(mode, 0)
+    };
+    let got = dit
+        .generate(&tokens, &condition, &request, |_| Ok(()))
+        .unwrap();
+
+    let net = &dit.network;
+    let layout = Layout::check(&tokens, &request, 900).unwrap();
+    let inputs = net.inputs(&tokens, &layout, 19).unwrap();
+    let text = net.text(&condition.caption, &condition.lyrics);
+    let velocity =
+        |x: &MlxArray, time| song_velocity(&net.velocity(x, &inputs, &text, time), &inputs.song);
+    let middle = subtract(&noise, &multiply_scalar(&velocity(&noise, 1.0), 0.5));
+    let halfway = multiply_scalar(&mlxcel_core::add(&reference, &frames_of(&noise, 0, 6)), 0.5);
+    let middle = concatenate(&halfway, &frames_of(&middle, 6, 768), 0);
+    let end = subtract(&noise, &velocity(&middle, 0.5));
+    let error = rel_rms(
+        &values(&frames_of(&got, 6, 13)),
+        &values(&frames_of(&end, 6, 13)),
+    );
+    assert!(error < 1e-4, "{error}");
+}
+
+/// The midpoint is off the grid: it reads the momentum and must not move it.
+#[test]
+fn a_midpoint_evaluation_leaves_the_momentum_alone() {
+    let _guard = mlx_test_guard();
+    let native = |name: &str| mlxcel_core::astype(&det(name, &[4, 128], 1.0, 0.0), dtype::BFLOAT16);
+    let pairs = [0, 1, 2].map(|i| (native(&format!("c{i}")), native(&format!("u{i}"))));
+    let song = mlxcel_core::full_f32(&[4, 1], 1.0, dtype::FLOAT32);
+    let params = tiny(|_| ()).unwrap().guidance(3.0);
+    let run = |steps: &[(usize, bool)]| -> Vec<Vec<f32>> {
+        let mut guidance = Guidance::new(params, 4);
+        steps
+            .iter()
+            .map(|(i, midpoint)| {
+                let (cond, uncond) = &pairs[*i];
+                values(&guidance.combine(cond, uncond, &song, *midpoint).unwrap())
+            })
+            .collect()
+    };
+    let with_midpoint = run(&[(0, false), (1, true), (2, false)]);
+    assert_eq!(with_midpoint[2], run(&[(0, false), (2, false)])[1]);
+    // Both later evaluations do read the momentum of the first.
+    assert_ne!(with_midpoint[1], run(&[(1, true)])[0]);
+    assert_ne!(with_midpoint[2], run(&[(2, false)])[0]);
 }
 
 #[test]
