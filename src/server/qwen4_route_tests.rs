@@ -27,12 +27,29 @@ use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig
 pub(super) const REASONING: &str = "a <think> b </think> c";
 pub(super) const ANSWER: &str = "x <think> y </think> z <|im_end|> w";
 const CLOSE: u32 = 100;
+/// The `<tool_call>` / `</tool_call>` control ids of the synthetic vocabulary.
+const TOOL_OPEN: u32 = 101;
+const TOOL_CLOSE: u32 = 102;
+/// Written into a scripted answer where the model emits the `<tool_call>`
+/// control id; every other byte of the answer is an ordinary piece.
+pub(super) const REAL_OPEN: char = '\u{1}';
+/// Written into a scripted answer where the model emits `</tool_call>`.
+pub(super) const REAL_CLOSE: char = '\u{2}';
+
+/// `body` framed by the real `<tool_call>` / `</tool_call>` control ids.
+pub(super) fn real_call(body: &str) -> String {
+    format!("{REAL_OPEN}{body}{REAL_CLOSE}")
+}
 
 pub(super) fn scripted_qwen4_state(answer_suffix: &str) -> AppState {
     scripted_state(&format!("{ANSWER}{answer_suffix}"), true, &[])
 }
 
-fn scripted_state(answer: &str, close_reasoning: bool, default_stops: &[&str]) -> AppState {
+pub(super) fn scripted_state(
+    answer: &str,
+    close_reasoning: bool,
+    default_stops: &[&str],
+) -> AppState {
     let dir = tempfile::tempdir().unwrap();
     let vocab: String = std::iter::once(b'\n')
         .chain(b' '..=b'~')
@@ -56,7 +73,9 @@ fn scripted_state(answer: &str, close_reasoning: bool, default_stops: &[&str]) -
                 "97": {"content": "<|im_start|>", "special": true},
                 "98": {"content": "<|im_end|>", "special": true},
                 "99": {"content": "<think>", "special": true},
-                "100": {"content": "</think>", "special": true}
+                "100": {"content": "</think>", "special": true},
+                "101": {"content": "<tool_call>", "special": false},
+                "102": {"content": "</tool_call>", "special": false}
             }
         })
         .to_string(),
@@ -70,7 +89,17 @@ fn scripted_state(answer: &str, close_reasoning: bool, default_stops: &[&str]) -
     let mut ids = ordinary_ids(REASONING);
     if close_reasoning {
         ids.push(CLOSE);
-        ids.extend(ordinary_ids(answer));
+        let mut rest = answer;
+        while let Some(at) = rest.find([REAL_OPEN, REAL_CLOSE]) {
+            ids.extend(ordinary_ids(&rest[..at]));
+            ids.push(if rest[at..].starts_with(REAL_OPEN) {
+                TOOL_OPEN
+            } else {
+                TOOL_CLOSE
+            });
+            rest = &rest[at + 1..];
+        }
+        ids.extend(ordinary_ids(rest));
     }
 
     let (options_tx, _options_rx) = mpsc::channel();
@@ -246,12 +275,12 @@ async fn anthropic_effective_stop_fallback_matches_chat_stream() {
 
 #[tokio::test]
 async fn chat_stream_xml_enum_argument_deltas_match_nonstream() {
-    let answer = concat!(
-        "<tool_call><function=example>",
+    let answer = real_call(concat!(
+        "<function=example>",
         "<parameter=p><think></parameter>",
         r#"<parameter=q>["<think>"]</parameter>"#,
-        "</function></tool_call>"
-    );
+        "</function>"
+    ));
     let mut request = json!({
         "model": "route-test-model",
         "messages": [{"role": "user", "content": "Call example"}],
@@ -271,7 +300,7 @@ async fn chat_stream_xml_enum_argument_deltas_match_nonstream() {
         }]
     });
     let path = "/v1/chat/completions";
-    let body = post(scripted_state(answer, true, &[]), path, &request).await;
+    let body = post(scripted_state(&answer, true, &[]), path, &request).await;
     let response: Value = serde_json::from_str(&body).unwrap();
     let calls = response["choices"][0]["message"]["tool_calls"]
         .as_array()
@@ -287,7 +316,7 @@ async fn chat_stream_xml_enum_argument_deltas_match_nonstream() {
     );
 
     request["stream"] = json!(true);
-    let body = post(scripted_state(answer, true, &[]), path, &request).await;
+    let body = post(scripted_state(&answer, true, &[]), path, &request).await;
     let mut streamed_arguments = String::new();
     let mut finished_with_tool_calls = false;
     for event in sse_json(&body) {
@@ -306,3 +335,6 @@ async fn chat_stream_xml_enum_argument_deltas_match_nonstream() {
     assert!(finished_with_tool_calls, "{body}");
     assert_eq!(streamed_arguments, arguments);
 }
+
+#[path = "qwen4_tool_call_route_tests.rs"]
+mod tool_call_route_tests;

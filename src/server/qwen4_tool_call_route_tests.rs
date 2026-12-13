@@ -1,0 +1,136 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Qwen4 tool-call delimiters follow token provenance on every route (#3933).
+//!
+//! The scripted model writes its answer after a real `</think>`. A
+//! `<tool_call>` spelled with ordinary pieces is text; only the control ids
+//! (`REAL_OPEN` / `REAL_CLOSE` in the script) open and close a call. Each
+//! reply is normalized by the real-checkpoint e2e test's own normalizer, so
+//! the streamed variants are assembled from their deltas only.
+
+use serde_json::json;
+
+use super::{REASONING, post, real_call, scripted_state};
+
+#[allow(dead_code)]
+#[path = "../../tests/qwen4_reply_provenance/normalize.rs"]
+mod normalize;
+
+use normalize::{Effort, Reply, Route, normalize, request_body};
+
+/// A Hermes call quoted in prose, as the real checkpoint writes it.
+const QUOTED_JSON: &str = concat!(
+    "Example: <tool_call>{\"name\": \"get_weather\", \"arguments\": ",
+    "{\"city\": \"Seoul\"}}</tool_call> is how a call looks."
+);
+
+/// The Qwen4 template's own XML call body, quoted in prose.
+const QUOTED_XML: &str = concat!(
+    "Written out: <tool_call>\n<function=get_weather>\n<parameter=city>\nSeoul\n",
+    "</parameter>\n</function>\n</tool_call> ends the example."
+);
+
+/// A real call whose argument spells `</tool_call>` with ordinary pieces.
+const REAL_BODY: &str = concat!(
+    "<function=get_weather>\n<parameter=city>\nParis </tool_call> Nord\n",
+    "</parameter>\n</function>\n"
+);
+
+async fn reply(answer: &str, route: Route, stream: bool, stops: &[&str]) -> (Reply, String) {
+    let body = request_body(route, "weather?", Effort::High, stream, 2048);
+    let raw = post(scripted_state(answer, true, stops), route.path(), &body).await;
+    (normalize(route, stream, &raw), raw)
+}
+
+/// No route reports a tool-call finish for the reply in `raw`.
+fn assert_no_tool_finish(raw: &str, label: &str) {
+    for finish in [
+        r#""finish_reason":"tool_calls""#,
+        r#""stop_reason":"tool_use""#,
+        r#""type":"function_call""#,
+    ] {
+        assert!(!raw.contains(finish), "{label}: {finish} in {raw}");
+    }
+}
+
+#[tokio::test]
+async fn spelled_tool_calls_stay_text_on_every_route() {
+    for answer in [QUOTED_JSON, QUOTED_XML] {
+        for route in Route::ALL {
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let (reply, raw) = reply(answer, route, stream, &[]).await;
+                assert_eq!(reply.reasoning, REASONING, "{label}");
+                assert_eq!(reply.body, answer, "{label}");
+                assert!(reply.calls.is_empty(), "{label}: {:?}", reply.calls);
+                assert!(!reply.truncated, "{label}");
+                assert_no_tool_finish(&raw, &label);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_real_call_beside_a_quoted_one_is_the_only_call() {
+    let answer = format!("{QUOTED_JSON}\n\n{}", real_call(REAL_BODY));
+    let expected = vec![(
+        "get_weather".to_string(),
+        json!({"city": "Paris </tool_call> Nord"}),
+    )];
+    for route in Route::ALL {
+        for stream in [false, true] {
+            let label = format!("{route:?} stream={stream}");
+            let (reply, _) = reply(&answer, route, stream, &[]).await;
+            assert_eq!(reply.calls, expected, "{label}");
+            assert_eq!(reply.body.trim(), QUOTED_JSON, "{label}");
+            assert_eq!(reply.reasoning, REASONING, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_beside_a_real_call_is_kept_on_every_route() {
+    let answer = format!("Calling now. {} Waiting for it.", real_call(REAL_BODY));
+    for route in Route::ALL {
+        for stream in [false, true] {
+            let label = format!("{route:?} stream={stream}");
+            let (reply, raw) = reply(&answer, route, stream, &[]).await;
+            assert_eq!(reply.calls.len(), 1, "{label}: {:?}", reply.calls);
+            assert!(reply.body.contains("Calling now."), "{label}: {reply:?}");
+            // The non-streamed Qwen3-Coder parse keeps only the prose before
+            // the first call (`formats::try_qwen3_coder`); neither released
+            // Qwen4 build writes prose after a call (#3933), so only the
+            // Chat and Responses streams are held to the text that follows.
+            if let Some(after) = normalize::text_after_call(route, stream, &raw) {
+                assert_eq!(after.trim(), "Waiting for it.", "{label}");
+            }
+        }
+    }
+}
+
+/// A stop string with an angle bracket drops the controls for a streamed
+/// request (`stream_controls`), so its delimiters keep text matching: the
+/// quoted call is parsed, as before #3933.
+#[tokio::test]
+async fn an_angle_bracket_stop_string_keeps_text_matching_when_streamed() {
+    let stops = ["</answer>"];
+    for route in Route::ALL {
+        let label = format!("{route:?}");
+        let (reply, _) = reply(QUOTED_JSON, route, true, &stops).await;
+        let names: Vec<&str> = reply.calls.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["get_weather"], "{label}: {reply:?}");
+        assert_eq!(reply.calls[0].1, json!({"city": "Seoul"}), "{label}");
+    }
+}

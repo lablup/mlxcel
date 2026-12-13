@@ -15,8 +15,9 @@
 //! Qwen4 reply provenance on real weights (issue #3902, checking #3874).
 //!
 //! #3874 makes a Qwen4 reply treat only the control ids `<think>` (248068),
-//! `</think>` (248069) and `<|im_end|>` (248046) as structure; the same
-//! markers written with ordinary vocabulary pieces stay text. The in-tree
+//! `</think>` (248069) and `<|im_end|>` (248046) as structure, and #3933 adds
+//! `<tool_call>` (248058) / `</tool_call>` (248059); the same markers written
+//! with ordinary vocabulary pieces stay text. The in-tree
 //! tests drive a synthetic tokenizer, so this test boots the real
 //! `mlxcel-server` on a Qwen4 checkpoint and sends one matrix per prompt:
 //! three routes (Chat Completions, Responses, Anthropic Messages) x streamed
@@ -26,10 +27,13 @@
 //! - the six route and stream variants of each condition are identical;
 //! - quoted `<think>` / `</think>` text the model writes stays literal (in the
 //!   reasoning for effort high, in the body for effort off);
-//! - a quoted `<tool_call>` example in the reasoning stays literal and is not
-//!   reported as a tool call (see [`BODY_TOOL_CALL_TEXT_IS_PARSED`] for the body);
+//! - a quoted `<tool_call>` example stays literal and is not reported as a
+//!   tool call, in the reasoning and in the body (see
+//!   [`BODY_TOOL_CALL_TEXT_IS_PARSED`]);
 //! - a real `get_weather` call is reported exactly once, with a string `city`
-//!   argument and body text kept beside it, on every route;
+//!   argument and body text kept beside it, on every route, and any text the
+//!   Chat or Responses stream delivers after the call is in every variant's
+//!   body;
 //! - no reply hit the token limit (reported as a finding, not accepted).
 //!
 //! The model's wording is not fixed, so routes are compared with each other
@@ -38,7 +42,9 @@
 //! The server runs with `--no-cache-prompt`, so every request prefills the
 //! same partition (a prompt-cache hit is a different partition, see
 //! `docs/CONTINUOUS_BATCHING.md`), and with `MLXCEL_SDPA_DETERMINISTIC=1`,
-//! which CUDA greedy parity needs.
+//! which CUDA greedy parity needs. It binds `--port 0` and reads the bound
+//! address from its own startup log, so no other process can take the port
+//! between a reservation and the bind.
 //!
 //! ```text
 //! cargo build --release --features cuda --bin mlxcel-server
@@ -60,13 +66,12 @@ mod common;
 mod normalize;
 
 use std::fs::File;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{repo_model_dir, resolve_repo_binary};
-use normalize::{Effort, Reply, Route, normalize, request_body};
+use normalize::{Effort, Reply, Route, normalize, request_body, text_after_call};
 
 const DEFAULT_MAX_TOKENS: u32 = 2048;
 
@@ -83,27 +88,27 @@ const QUOTED_PROMPT: &str = concat!(
     "{\"city\": \"Seoul\"}}</tool_call>. Then quote all three again, exactly, in your answer."
 );
 
-/// Asks for prose on both sides of one real call. `Qwen4-35B-A3B-4bit-text`
-/// ends its turn (`<|im_end|>`) right after `</tool_call>` whatever the prompt
-/// asks, so on that build the prose comes before the call; the assertion is
-/// that body text beside a real call survives every route.
+/// Asks for prose on both sides of one real call. The assertion is that body
+/// text beside a real call survives every route, and that text the Chat or
+/// Responses stream delivers after the call is in every variant's body. `Qwen4-35B-A3B-4bit-text` and
+/// `Qwen4-35B-A3B-oQ4e-mtp` both end their turn (`<|im_end|>`) right after
+/// `</tool_call>` whatever the prompt asks, so on those builds the prose comes
+/// before the call and the after-call check has nothing to require; the test
+/// prints which case it saw.
 const TOOL_PROMPT: &str = concat!(
     "First say in one sentence what you are about to do, then call get_weather for Seoul, ",
     "and after the call add one more sentence saying what you are waiting for."
 );
 
-/// Tool-call delimiters are still matched as text in the body
-/// (`docs/supported-models.md`, Qwen4 "Tokenizer and chat"): a
-/// `<tool_call>{...}</tool_call>` the model quotes in its answer with ordinary
-/// vocabulary pieces (` <`, `tool`, `_call`, `>`), not with the control ids
-/// 248058 / 248059 a real call uses, is parsed as a real call on every route.
-/// While this holds, the quoted-marker check accepts calls whose `<tool_call>`
-/// text is gone from the body and reports each such reply as a known gap; the
-/// reasoning channel check only shows that the quoted example is still there,
-/// so a body-parsed call cannot be told apart from one made by an unclosed
-/// reasoning block. Set it to `false` once body tool-call parsing follows
-/// token provenance, and the strict check applies everywhere.
-const BODY_TOOL_CALL_TEXT_IS_PARSED: bool = true;
+/// Whether a `<tool_call>{...}</tool_call>` the model quotes in its answer
+/// with ordinary vocabulary pieces (` <`, `tool`, `_call`, `>`), not with the
+/// control ids 248058 / 248059 a real call uses, is parsed as a real call.
+/// It was until #3933 moved the Qwen4 tool-call delimiters to token
+/// provenance (`docs/supported-models.md`, Qwen4 "Tokenizer and chat"). While
+/// `true`, the quoted-marker check accepts calls whose `<tool_call>` text is
+/// gone from the body and reports each such reply as a known gap; `false`
+/// applies the strict check everywhere.
+const BODY_TOOL_CALL_TEXT_IS_PARSED: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Prompt {
@@ -163,12 +168,14 @@ fn model_path(value: &str) -> PathBuf {
     repo_model_dir(value)
 }
 
-fn reserve_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
+/// Logged by the server once its listener is bound, followed by the bound
+/// `http://host:port` address (`server::startup::log_endpoints`).
+const LISTEN_LOG: &str = "Starting mlxcel server on ";
 
-fn spawn_server(binary: &Path, model: &Path, port: u16) -> Server {
+/// The server binds `--port 0`, so the kernel picks a free port at bind time
+/// and the server announces it; a port reserved here and released before the
+/// spawn could be taken by another process in between.
+fn spawn_server(binary: &Path, model: &Path) -> Server {
     let dir = tempfile::tempdir().expect("server log dir");
     let log = dir.path().join("server.log");
     let out = File::create(&log).expect("server log file");
@@ -176,7 +183,7 @@ fn spawn_server(binary: &Path, model: &Path, port: u16) -> Server {
     let mut command = Command::new(binary);
     command
         .args(["--model", &model.to_string_lossy()])
-        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(["--host", "127.0.0.1", "--port", "0"])
         .args(["--parallel", "1", "--no-cache-prompt"])
         .env("RUST_LOG", "info")
         .stdout(Stdio::from(out))
@@ -228,7 +235,25 @@ fn server_log(server: &Server) -> String {
     std::fs::read_to_string(&server.log).unwrap_or_default()
 }
 
-async fn wait_for_health(client: &reqwest::Client, base: &str, server: &mut Server) {
+/// The base URL the server announced for its bound listener, once it has.
+fn announced_base(log: &str) -> Option<String> {
+    let line = log.lines().find_map(|line| {
+        line.split_once(LISTEN_LOG)
+            .map(|(_, address)| address.trim().to_string())
+    })?;
+    // Strip any ANSI colour codes a log formatter appended.
+    let address: String = line
+        .split('\u{1b}')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    address.starts_with("http://").then_some(address)
+}
+
+/// Wait for the server to announce its address and answer `/v1/models`, and
+/// return the base URL.
+async fn wait_for_health(client: &reqwest::Client, server: &mut Server) -> String {
     let deadline = Instant::now() + Duration::from_secs(1200);
     while Instant::now() < deadline {
         if let Some(status) = server.child.try_wait().expect("poll mlxcel-server") {
@@ -237,6 +262,10 @@ async fn wait_for_health(client: &reqwest::Client, base: &str, server: &mut Serv
                 server_log(server)
             );
         }
+        let Some(base) = announced_base(&server_log(server)) else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        };
         // The client has no default timeout, so a server that accepts the
         // connection but never answers would otherwise hold this probe, and
         // the deadline above, forever.
@@ -248,7 +277,7 @@ async fn wait_for_health(client: &reqwest::Client, base: &str, server: &mut Serv
         if let Ok(response) = probe
             && response.status().is_success()
         {
-            return;
+            return base;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -371,6 +400,7 @@ async fn run_condition(
 ) -> Vec<String> {
     let condition = format!("{} / effort {}", prompt.label(), effort.label());
     let mut variants: Vec<(String, Reply)> = Vec::new();
+    let mut after_call: Vec<(String, String)> = Vec::new();
     for route in Route::ALL {
         for stream in [false, true] {
             let label = variant_label(route, stream);
@@ -382,6 +412,9 @@ async fn run_condition(
                 &raw,
             );
             let reply = normalize(route, stream, &raw);
+            if let Some(after) = text_after_call(route, stream, &raw) {
+                after_call.push((label.clone(), after));
+            }
             eprintln!("[{condition}] {label} in {:.1?}", started.elapsed());
             variants.push((label, reply));
         }
@@ -419,6 +452,9 @@ async fn run_condition(
             gap_variants.push(label.as_str());
         }
     }
+    if prompt == Prompt::ToolThenText {
+        failures.extend(check_text_after_call(&condition, &variants, &after_call));
+    }
     if !gap_variants.is_empty() {
         eprintln!(
             "[{condition}] KNOWN GAP (BODY_TOOL_CALL_TEXT_IS_PARSED): a tool call quoted in the \
@@ -427,6 +463,37 @@ async fn run_condition(
         );
     }
     failures
+}
+
+/// Text the Chat or Responses stream delivered after the real call must be in
+/// every variant's body, streamed and non-streamed. Those streams carry text
+/// and call deltas in generation order (see `normalize::text_after_call`);
+/// the longest such text is the reference.
+fn check_text_after_call(
+    condition: &str,
+    variants: &[(String, Reply)],
+    after_call: &[(String, String)],
+) -> Vec<String> {
+    let Some((source, after)) = after_call
+        .iter()
+        .map(|(label, text)| (label, text.trim()))
+        .max_by_key(|(_, text)| text.len())
+        .filter(|(_, text)| !text.is_empty())
+    else {
+        eprintln!(
+            "[{condition}] no text after the real call on any route: the model ended its turn \
+             right after </tool_call>"
+        );
+        return Vec::new();
+    };
+    eprintln!("[{condition}] text after the call ({source}) = {after:?}");
+    variants
+        .iter()
+        .filter(|(_, reply)| !reply.body.contains(after))
+        .map(|(label, _)| {
+            format!("[{condition}] {label}: the body lacks the text {source} shows after the call")
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -448,11 +515,9 @@ async fn qwen4_reply_provenance_agrees_across_routes() {
         .map(|v| v.parse().expect("MLXCEL_QWEN4_E2E_MAX_TOKENS is a number"))
         .unwrap_or(DEFAULT_MAX_TOKENS);
 
-    let port = reserve_port();
-    let base = format!("http://127.0.0.1:{port}");
-    let mut server = spawn_server(&binary, &model, port);
+    let mut server = spawn_server(&binary, &model);
     let client = mlxcel::http_tls::client();
-    wait_for_health(&client, &base, &mut server).await;
+    let base = wait_for_health(&client, &mut server).await;
     let log = server_log(&server);
     assert!(
         log.contains(ENCODER_LOG),

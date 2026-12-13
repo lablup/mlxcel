@@ -166,6 +166,8 @@ pub struct IncrementalToolCallStreamer {
     pending: String,
     /// Absolute byte ranges of literal text that may still be buffered.
     literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
+    /// `<tool_call>` / `</tool_call>` in literal text are text too (#3933).
+    literal_tool_calls: bool,
     mode: Mode,
     /// No visible (non-thinking, non-whitespace) text seen yet.
     at_start: bool,
@@ -213,6 +215,7 @@ impl IncrementalToolCallStreamer {
             inkling_body_start: 0,
             pending: String::new(),
             literal_spans: std::collections::VecDeque::new(),
+            literal_tool_calls: false,
             mode,
             at_start: true,
             family: None,
@@ -265,8 +268,15 @@ impl IncrementalToolCallStreamer {
         self.feed_with_literal_prefix(fragment, 0)
     }
 
+    /// Treat `<tool_call>` / `</tool_call>` starting in literal text as text
+    /// (#3933); set by the Qwen4 controls when both are control tokens.
+    pub(crate) fn set_literal_tool_calls(&mut self, on: bool) {
+        self.literal_tool_calls = on;
+    }
+
     /// Feed text from ordinary tokens. Thinking markers starting in this text
-    /// leave the stream in its current mode, while tool-call matching is unchanged.
+    /// leave the stream in its current mode; tool-call delimiters do too when
+    /// [`Self::set_literal_tool_calls`] is on.
     pub fn feed_literal(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
         self.feed_with_literal_prefix(fragment, fragment.len())
     }
@@ -386,7 +396,13 @@ impl IncrementalToolCallStreamer {
                 |closes| Mode::Thinking { closes },
             ),
             Mode::SkipUntil { marker } => {
-                step_skip_to_any(s, &[marker], |_| true, |_| Mode::SkipUntil { marker })
+                let literal_close = self.literal_tool_calls && marker == TOOL_CALL_CLOSE;
+                step_skip_to_any(
+                    s,
+                    &[marker],
+                    |pos| !literal_close || !self.is_literal_at(pos),
+                    |_| Mode::SkipUntil { marker },
+                )
             }
             Mode::InklingHeader => match inkling::header(s) {
                 inkling::Header::Invoke(len) => {
@@ -502,6 +518,15 @@ impl IncrementalToolCallStreamer {
                     Prefix::Partial => partial = true,
                     Prefix::No => {}
                 }
+            }
+            if literal
+                && self.literal_tool_calls
+                && prefix_state(rest, TOOL_CALL_OPEN) == Prefix::Full
+            {
+                // A spelled Qwen `<tool_call>` is visible text (#3933).
+                self.at_start = false;
+                i += TOOL_CALL_OPEN.len();
+                continue 'scan;
             }
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
