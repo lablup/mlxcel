@@ -51,7 +51,7 @@ use std::cell::RefCell;
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
-use mlxcel_core::prefill_plan::PrefillChunk;
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 use mlxcel_core::speculative::mtp::target::{
     MtpTarget, MtpVerifyOutput, TreeVerifyUnsupported, VerifyCaptured, VerifyForwardOutput,
@@ -60,6 +60,7 @@ use mlxcel_core::speculative::mtp::tree::DraftTree;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::gemma4_mtp_target::Gemma4MtpTargetAdapter;
+use crate::models::mtp_prefill_capture::{PrefillCapture, run_prefill_segments};
 use crate::models::nemotron_h::{NemotronHModel, NemotronMambaCache, NemotronSpeculativeCapture};
 use crate::vision::NemotronHNanoOmniVlModel;
 
@@ -78,6 +79,12 @@ pub struct NemotronHMtpTargetAdapter<'a> {
     /// `prefill_chunk_size`, which the classic decode it must match byte for
     /// byte also uses; the offline CLI keeps the process default.
     prefill_chunk_size: PrefillChunk,
+    /// Snapshot boundaries the classic scheduler splits its prefill at
+    /// (issue #3922).
+    prefill_boundary: PrefillSplits,
+    /// Prompt positions the scheduler copies the state at during the prefill
+    /// (issue #3922).
+    prefill_capture: Option<PrefillCapture<'a>>,
 }
 
 impl<'a> NemotronHMtpTargetAdapter<'a> {
@@ -92,6 +99,8 @@ impl<'a> NemotronHMtpTargetAdapter<'a> {
             state: RefCell::new(state),
             prefill_start_offset: 0,
             prefill_chunk_size: PrefillChunk::process_default(),
+            prefill_boundary: PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -139,6 +148,23 @@ impl<'a> NemotronHMtpTargetAdapter<'a> {
     #[must_use]
     pub fn with_prefill_chunk_size(mut self, chunk_size: impl Into<PrefillChunk>) -> Self {
         self.prefill_chunk_size = chunk_size.into();
+        self
+    }
+
+    /// Split the prefill at the classic scheduler's snapshot boundaries
+    /// (issue #3922), as classic serving splits the same prompt.
+    #[must_use]
+    pub fn with_prefill_boundary(mut self, boundary: impl Into<PrefillSplits>) -> Self {
+        self.prefill_boundary = boundary.into();
+        self
+    }
+
+    /// Copy the sequence state at the capture's positions during the prefill
+    /// (issue #3922). Only the scheduler's pool state is captured; the
+    /// offline fallback slot has no prompt cache.
+    #[must_use]
+    pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
+        self.prefill_capture = capture;
         self
     }
 
@@ -225,16 +251,34 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
         logprobs_config: &LogprobsConfig,
     ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
-        let (last_logits, hidden) = {
-            let mut state = self.state.borrow_mut();
-            self.model
-                .forward_prefill_with_hidden_for_sequence(
-                    &prompt_tokens[offset..],
-                    state.as_deref_mut(),
-                    self.prefill_chunk_size,
-                )
-                .expect("the MTP gates admit a Nemotron-H prompt with a suffix to forward")
-        };
+        let ranges = self.model.mtp_prefill_ranges(
+            prompt_tokens.len(),
+            offset,
+            self.prefill_boundary,
+            self.prefill_chunk_size,
+        );
+        let (last_logits, hidden) = run_prefill_segments(
+            &ranges,
+            self.prefill_capture.as_ref(),
+            |segment| {
+                let mut state = self.state.borrow_mut();
+                self.model
+                    .forward_prefill_ranges_with_hidden_for_sequence(
+                        prompt_tokens,
+                        segment,
+                        state.as_deref_mut(),
+                    )
+                    .expect("the MTP gates admit a Nemotron-H prompt with a suffix to forward")
+            },
+            |end| {
+                if let (Some(capture), Some(state)) = (
+                    self.prefill_capture.as_ref(),
+                    self.state.borrow().as_deref(),
+                ) {
+                    capture.take(end, state);
+                }
+            },
+        );
         let (token_arr, adjusted_logits) =
             mlxcel_core::sampling::sample_token_optimized(&last_logits, sampler, token_history);
         mlxcel_core::eval(&token_arr);

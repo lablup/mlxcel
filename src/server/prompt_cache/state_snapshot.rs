@@ -1228,7 +1228,7 @@ fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
 #[path = "state_snapshot_dispatch.rs"]
 mod dispatch;
 pub(crate) use dispatch::{
-    restore_sequence_state, restore_sequence_state_from_checkpoint,
+    LayerStateCapture, restore_sequence_state, restore_sequence_state_from_checkpoint,
     restore_sequence_state_truncated, snapshot_sequence_state, snapshot_truncatable_to,
     state_checkpoint_from_snapshot,
 };

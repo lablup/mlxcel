@@ -51,8 +51,10 @@
 //! `i + 1` (upstream's `_mamba_update_timewise` state history), and handing
 //! them back is a handle copy.
 
+use std::ops::Range;
+
 use mlxcel_core::cache::LayerState;
-use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan};
+use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{LentNemotronCaches, NemotronHModel, NemotronLayerCache, NemotronMambaCache};
@@ -109,38 +111,65 @@ impl NemotronHModel {
         }
     }
 
-    /// Prompt prefill that keeps the drafter's input: the last position's
-    /// `[1, 1, vocab]` logits and the post `norm_f` hidden of every forwarded
-    /// position, `[1, L, hidden]`.
-    ///
-    /// The pieces and every operation on the state are the ones classic
-    /// prefill runs ([`Self::last_logits_with_caches`] over the same
-    /// [`PrefillPlan`]), so the sequence state and the first sampled token
-    /// are the classic ones.
+    /// The pieces classic serving prefills `tokens[start..len]` in, split at
+    /// the scheduler's snapshot boundaries `splits` (issue #3922): the plan
+    /// classic prefill builds, with this model's capabilities.
     ///
     /// Used by: `NemotronHMtpTargetAdapter::prefill_and_seed`.
+    pub(crate) fn mtp_prefill_ranges(
+        &self,
+        len: usize,
+        start: usize,
+        splits: impl Into<PrefillSplits>,
+        chunk: impl Into<PrefillChunk>,
+    ) -> Vec<Range<usize>> {
+        let caps = PrefillCaps::for_model(self, false);
+        PrefillPlan::with_prefix(len, start, splits, chunk, caps).ranges()
+    }
+
+    /// [`Self::forward_prefill_ranges_with_hidden_for_sequence`] over the
+    /// whole of `tokens`, in `chunk` pieces.
+    #[cfg(test)]
     pub(crate) fn forward_prefill_with_hidden_for_sequence(
         &self,
         tokens: &[i32],
         state: Option<&mut [LayerState]>,
         chunk: impl Into<PrefillChunk>,
     ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
-        if tokens.is_empty() {
+        let ranges = self.mtp_prefill_ranges(tokens.len(), 0, PrefillSplits::NONE, chunk);
+        self.forward_prefill_ranges_with_hidden_for_sequence(tokens, &ranges, state)
+    }
+
+    /// Prompt prefill that keeps the drafter's input: the last range's last
+    /// position `[1, 1, vocab]` logits and the post `norm_f` hidden of every
+    /// forwarded position, `[1, L, hidden]`.
+    ///
+    /// `ranges` index `tokens` and come from [`Self::mtp_prefill_ranges`]:
+    /// the pieces and every operation on the state are the ones classic
+    /// prefill runs ([`Self::last_logits_with_caches`] over the same
+    /// [`PrefillPlan`]), so the sequence state and the first sampled token
+    /// are the classic ones.
+    ///
+    /// Used by: `NemotronHMtpTargetAdapter::prefill_and_seed`.
+    pub(crate) fn forward_prefill_ranges_with_hidden_for_sequence(
+        &self,
+        tokens: &[i32],
+        ranges: &[Range<usize>],
+        state: Option<&mut [LayerState]>,
+    ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
+        if ranges.iter().all(|range| range.is_empty()) {
             return Err("Nemotron-H MTP prefill: no token to forward".to_string());
         }
-        let caps = PrefillCaps::for_model(self, false);
-        let plan = PrefillPlan::new(tokens.len(), chunk, caps);
-        let pieces = plan.pieces();
         self.with_speculative_caches(state, |caches| {
             let mut logits = None;
-            let mut hidden_rows: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(pieces.len());
-            for (index, piece) in pieces.iter().enumerate() {
-                let piece_tokens = &tokens[piece.range.clone()];
+            let mut hidden_rows: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(ranges.len());
+            for (index, range) in ranges.iter().enumerate() {
+                let piece_tokens = &tokens[range.clone()];
                 let ids =
                     mlxcel_core::from_slice_i32(piece_tokens, &[1, piece_tokens.len() as i32]);
                 let h = self.embeddings.forward(&ids);
                 let hidden = self.hidden_layer_stack(h, caches);
-                if index + 1 == pieces.len() {
+                if index + 1 == ranges.len() {
                     let row =
                         mlxcel_core::generate::logits_at_position(&hidden, piece_tokens.len() - 1);
                     logits = Some(self.lm_head.forward(&row));
