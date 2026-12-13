@@ -31,6 +31,7 @@ use super::conversation_store::ConversationStore;
 use super::decision_model::DecisionModelProvider;
 use super::embedding_model::EmbeddingModelProvider;
 use super::image_model::ImageModelProvider;
+use super::music_model::MusicModelProvider;
 use super::prompt_cache::{PromptCacheStore, metrics::PromptCacheMetrics};
 use super::rerank_model::RerankModelProvider;
 use super::responses_store::ResponsesStore;
@@ -620,6 +621,10 @@ pub struct AppState {
     /// while it is `None` both routes return a structured `501 Not Implemented`
     /// naming the flag.
     pub image_model: Option<Arc<dyn ImageModelProvider>>,
+    /// The music model behind `POST /v1/audio/music`. `None` until
+    /// `--music-model` loads a checkpoint; the route then returns a `501`
+    /// naming the flag.
+    pub music_model: Option<Arc<dyn MusicModelProvider>>,
     /// Reranker provider serving `POST /v1/rerank`. `None` until a reranker
     /// checkpoint is loaded (`-m <sequence-classifier checkpoint>` or
     /// `--reranker-model`); while it is `None` the route returns a structured
@@ -945,6 +950,7 @@ impl AppState {
             audio_model: None,
             embedding_model: None,
             image_model: None,
+            music_model: None,
             rerank_model: None,
             decision_model: None,
             realtime_engine: None,
@@ -1021,6 +1027,7 @@ impl AppState {
             audio_model: None,
             embedding_model: None,
             image_model: None,
+            music_model: None,
             rerank_model: None,
             decision_model: None,
             realtime_engine: None,
@@ -1134,6 +1141,13 @@ impl AppState {
         provider: Option<Arc<dyn EmbeddingModelProvider>>,
     ) -> Self {
         self.embedding_model = provider;
+        self
+    }
+
+    /// Attach the music model behind `POST /v1/audio/music`.
+    #[must_use]
+    pub fn with_music_model(mut self, provider: Option<Arc<dyn MusicModelProvider>>) -> Self {
+        self.music_model = provider;
         self
     }
 

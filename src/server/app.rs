@@ -390,6 +390,8 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             Method::POST,
             post(routes::audio_speech).layer(audio_limit),
         ),
+        // JSON with at most some hundred KiB of score, so the default body limit.
+        reg("/v1/audio/music", Method::POST, post(routes::audio_music)),
         reg(
             "/v1/audio/transcriptions",
             Method::POST,
@@ -405,6 +407,7 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             Method::POST,
             post(routes::audio_speech).layer(audio_limit),
         ),
+        reg("/audio/music", Method::POST, post(routes::audio_music)),
         reg(
             "/audio/transcriptions",
             Method::POST,

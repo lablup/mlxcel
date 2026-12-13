@@ -414,59 +414,76 @@ fn an_explicit_offline_flag_survives_a_falsey_environment() {
     assert!(resolved, "--offline must win over LLAMA_ARG_OFFLINE=0");
 }
 
-// ── image-only mode (#2825) ────────────────────────────────────────────────
+// ── a side model without a chat model (#2825, #3942) ──────────────────────
 
 #[test]
-fn image_model_alone_selects_image_only_serving() {
-    assert!(
-        resolve_image_only_mode(true, false, &[]).expect("no conflicting flag"),
-        "--image-model with no model source selects the mode"
-    );
+fn a_side_model_alone_selects_its_mode() {
+    use EmbeddingServingMode::{Any, ImageOnly, MusicOnly};
+    for (image, music, mode) in [
+        (true, false, ImageOnly),
+        (false, true, MusicOnly),
+        (false, false, Any),
+    ] {
+        let found = resolve_sole_model_mode(image, music, false, &[("--webui", false)]);
+        assert_eq!(found.expect("no conflicting flag"), mode);
+    }
 }
 
 #[test]
 fn a_model_source_keeps_the_two_model_shape() {
     // `-m`, `--hf-repo` and the other model-source flags keep today's
-    // behavior even next to `--image-model`.
-    assert!(
-        !resolve_image_only_mode(true, true, &[("--embeddings", true)])
-            .expect("a model source means the two-model shape"),
-        "a model source never selects image-only serving"
-    );
-    assert!(
-        !resolve_image_only_mode(false, false, &[]).expect("no image model requested"),
-        "no --image-model selects nothing"
-    );
+    // behavior next to either side model, and to both.
+    for (image, music) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            resolve_sole_model_mode(image, music, true, &[("--embeddings", true)])
+                .expect("a model source means the two-model shape"),
+            EmbeddingServingMode::Any
+        );
+    }
 }
 
 #[test]
-fn image_only_names_every_conflicting_flag() {
-    let err = resolve_image_only_mode(
-        true,
-        false,
-        &[
-            ("--models-dir", true),
-            ("--webui", false),
-            ("--embedding-model", true),
-            ("--reranker-model", false),
-            ("--embeddings", true),
-            ("--reranking", false),
-        ],
-    )
-    .expect_err("conflicting flags must fail");
+fn a_sole_side_model_names_every_conflicting_flag() {
+    for (image, music, flag) in [
+        (true, false, "--image-model"),
+        (false, true, "--music-model"),
+    ] {
+        let err = resolve_sole_model_mode(
+            image,
+            music,
+            false,
+            &[
+                ("--models-dir", true),
+                ("--webui", false),
+                ("--embedding-model", true),
+                ("--reranker-model", false),
+                ("--embeddings", true),
+                ("--reranking", false),
+            ],
+        )
+        .expect_err("conflicting flags must fail");
+        let message = err.to_string();
+        for named in [flag, "--models-dir", "--embedding-model", "--embeddings"] {
+            assert!(message.contains(named), "{message}");
+        }
+        for absent in ["--webui", "--reranker-model", "--reranking"] {
+            assert!(!message.contains(absent), "{message}");
+        }
+    }
+}
+
+#[test]
+fn two_side_models_need_a_chat_model() {
+    let err = resolve_sole_model_mode(true, true, false, &[]).expect_err("two models");
     let message = err.to_string();
-    assert!(message.contains("--image-model"), "{message}");
-    assert!(message.contains("--models-dir"), "{message}");
-    assert!(message.contains("--embedding-model"), "{message}");
-    assert!(message.contains("--embeddings"), "{message}");
-    assert!(!message.contains("--webui"), "{message}");
-    assert!(!message.contains("--reranker-model"), "{message}");
-    assert!(!message.contains("--reranking"), "{message}");
+    assert!(message.contains("--image-model without -m"), "{message}");
+    assert!(message.contains("drop --music-model"), "{message}");
 }
 
 #[test]
-fn the_missing_model_error_mentions_image_only_serving() {
+fn the_missing_model_error_mentions_the_side_models() {
     let err = resolve_llama_model_source(&args()).expect_err("no source");
     let message = err.to_string();
     assert!(message.contains("--image-model"), "{message}");
+    assert!(message.contains("--music-model"), "{message}");
 }

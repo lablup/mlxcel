@@ -1348,15 +1348,16 @@ impl ModelProvider {
         )
     }
 
-    /// The no-chat-model provider for an image-only server (#2825).
+    /// The no-chat-model provider for a server whose only checkpoint is a side
+    /// model (#2825, #3942).
     ///
     /// There is no chat checkpoint to take an id from, so the caller passes
-    /// the served image id (the first `--alias`, else the image checkpoint's
+    /// the served side-model id (the first `--alias`, else the checkpoint's
     /// directory name). Reporting it here makes
     /// [`AppState::display_model_id`](crate::server::AppState::display_model_id)
-    /// and the image provider agree, which is what lets a `model` copied from
-    /// `/v1/models` pass the image routes' `check_model`.
-    pub(crate) fn new_without_chat_model_for_image(
+    /// and the side provider agree, which is what lets a `model` copied from
+    /// `/v1/models` pass that route's model check.
+    pub(crate) fn new_without_chat_model_for_side_model(
         model_id: String,
         reason: String,
         config: &crate::server::ServerConfig,
@@ -1365,7 +1366,7 @@ impl ModelProvider {
     ) -> Result<Self> {
         Self::new_without_chat_model_with_id(
             model_id,
-            "model-worker-image-only",
+            "model-worker-no-chat",
             reason,
             batch_metrics,
             batch_observability,

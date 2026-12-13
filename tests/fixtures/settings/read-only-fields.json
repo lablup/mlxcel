@@ -482,6 +482,7 @@
       "any",
       "embedding_only",
       "image_only",
+      "music_only",
       "rerank_only"
     ],
     "kv_cache_budget": [

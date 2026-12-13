@@ -1,0 +1,196 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Music requests on the audio worker: cancellation, timeout, queue.
+
+use std::sync::atomic::AtomicUsize;
+
+use super::*;
+use crate::models::embedding_test_support::mlx_test_guard;
+use crate::musicgen::{MusicOutput, MusicRequest};
+
+/// Counts the songs it starts. Prompt `wait` runs until it is cancelled.
+struct Engine {
+    started: Arc<AtomicUsize>,
+}
+
+impl AudioEngine for Engine {
+    fn generate_music(
+        &mut self,
+        request: MusicRequest,
+        cancel: &MusicCancel,
+    ) -> Result<GeneratedMusic, AudioModelError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        if request.prompt == "wait" {
+            let started = std::time::Instant::now();
+            while !cancel.is_set() {
+                assert!(started.elapsed() < Duration::from_secs(20), "not cancelled");
+                thread::sleep(Duration::from_millis(1));
+            }
+            return Err(AudioModelError::Cancelled);
+        }
+        Ok(GeneratedMusic {
+            output: MusicOutput {
+                samples: vec![0.0; 2],
+                sample_rate: 48_000,
+                channels: 2,
+                plan: String::new(),
+                score: None,
+                tokens: vec![1],
+                stages: Vec::new(),
+                warnings: Vec::new(),
+            },
+            seed: request.seed,
+            level: crate::audio::peak::PeakGain {
+                peak: 0.0,
+                gain: 1.0,
+            },
+        })
+    }
+}
+
+fn worker(queue: usize, timeout: Duration) -> (AudioWorker, Arc<AtomicUsize>) {
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&started);
+    let worker = AudioWorker::spawn("music-test", queue, timeout, move || {
+        Ok(Engine { started: count })
+    })
+    .expect("spawn");
+    (worker, started)
+}
+
+fn flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+fn request(prompt: &str) -> MusicRequest {
+    MusicRequest::new(prompt, 3)
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_timeout_cancels_the_song_and_the_next_one_runs() {
+    let _guard = mlx_test_guard();
+    let (worker, _) = worker(2, Duration::from_millis(50));
+    let cancelled = flag();
+    let result = worker.generate_music(request("wait"), Arc::clone(&cancelled));
+    assert!(
+        matches!(result, Err(AudioModelError::Timeout)),
+        "{result:?}"
+    );
+    assert!(cancelled.load(Ordering::SeqCst));
+    // Runs only once the first one has stopped. The short timeout may hit
+    // it on a loaded machine, so it is asked again.
+    wait_until("the next song", || {
+        worker.generate_music(request("song"), flag()).is_ok()
+    });
+}
+
+#[test]
+fn a_caller_can_cancel_a_running_song() {
+    let _guard = mlx_test_guard();
+    let (worker, started) = worker(2, Duration::from_secs(30));
+    let cancelled = flag();
+    thread::scope(|scope| {
+        let song = scope.spawn(|| worker.generate_music(request("wait"), Arc::clone(&cancelled)));
+        wait_until("the song starts", || started.load(Ordering::SeqCst) == 1);
+        cancelled.store(true, Ordering::Release);
+        let result = song.join().expect("join");
+        assert!(matches!(result, Err(AudioModelError::Cancelled)));
+    });
+    let music = worker
+        .generate_music(request("song"), flag())
+        .expect("the next song");
+    assert_eq!(music.seed, 3);
+}
+
+#[test]
+fn a_full_queue_is_refused_and_a_cancelled_waiter_never_starts() {
+    let _guard = mlx_test_guard();
+    let (worker, started) = worker(1, Duration::from_secs(30));
+    let (running, waiting) = (flag(), flag());
+    thread::scope(|scope| {
+        let first = scope.spawn(|| worker.generate_music(request("wait"), Arc::clone(&running)));
+        wait_until("the first song starts", || {
+            started.load(Ordering::SeqCst) == 1
+        });
+        let second = scope.spawn(|| worker.generate_music(request("song"), Arc::clone(&waiting)));
+        // The queue holds one request; from then on others are refused. A
+        // probe that still got in is cancelled already and never starts.
+        wait_until("the queue is full", || {
+            let probe = Arc::new(AtomicBool::new(true));
+            let (respond, _reply) = mpsc::channel();
+            let command = AudioCommand::Music {
+                request: Box::new(request("song")),
+                cancel: MusicCancel {
+                    request: probe,
+                    worker: flag(),
+                },
+                respond,
+            };
+            matches!(worker.dispatch(command), Err(AudioModelError::QueueFull))
+        });
+        waiting.store(true, Ordering::Release);
+        running.store(true, Ordering::Release);
+        assert!(first.join().expect("join").is_err());
+        // Either refused, when a probe took its place, or cancelled.
+        let result = second.join().expect("join");
+        assert!(
+            matches!(
+                result,
+                Err(AudioModelError::Cancelled | AudioModelError::QueueFull)
+            ),
+            "{result:?}"
+        );
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 1, "only the first started");
+    wait_until("the next song", || {
+        worker.generate_music(request("song"), flag()).is_ok()
+    });
+}
+
+#[test]
+fn shutting_down_cancels_a_running_song() {
+    let _guard = mlx_test_guard();
+    let (worker, started) = worker(1, Duration::from_secs(30));
+    thread::scope(|scope| {
+        let song = scope.spawn(|| worker.generate_music(request("wait"), flag()));
+        wait_until("the song starts", || started.load(Ordering::SeqCst) == 1);
+        worker
+            .shutdown_and_wait(Duration::from_secs(20))
+            .expect("the worker exits");
+        assert!(song.join().expect("join").is_err());
+    });
+}
+
+#[test]
+fn a_speech_engine_makes_no_music() {
+    let _guard = mlx_test_guard();
+    struct Speech;
+    impl AudioEngine for Speech {}
+    let worker =
+        AudioWorker::spawn("music-test", 1, Duration::from_secs(30), || Ok(Speech)).expect("spawn");
+    let result = worker.generate_music(request("song"), flag());
+    assert!(matches!(
+        result,
+        Err(AudioModelError::KindNotLoaded(AudioModelKind::Music))
+    ));
+}

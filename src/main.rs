@@ -248,6 +248,20 @@ enum Commands {
     #[command(verbatim_doc_comment)]
     GenerateImage(GenerateImageArgs),
 
+    /// Generate a song with a music checkpoint and write a WAV file.
+    ///
+    /// The model writes a plan and a score, then the music. Give lyrics for a
+    /// song with vocals; without them it is an instrumental. The seed is
+    /// printed so a run can be repeated. Serve the same models over HTTP with
+    /// `mlxcel-server --music-model`. See docs/music-generation.md.
+    ///
+    /// Examples:
+    ///
+    ///     mlxcel generate-music -m models/ACE-Music-V1-Flash-8bit -p "slow piano waltz" --duration 60
+    ///     mlxcel generate-music -m models/ACE-Music-V1-Flash-8bit -p "folk ballad" --lyrics-file song.txt --language en --seed 7 -o song.wav
+    #[command(verbatim_doc_comment)]
+    GenerateMusic(commands::GenerateMusicArgs),
+
     /// Embed texts (or images) with an embedding checkpoint and print the vectors.
     ///
     /// Loads a checkpoint the way `/v1/embeddings` does (pooling from
@@ -2112,6 +2126,40 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MLXCEL_IMAGE_MODEL", value_name = "PATH_OR_REPO_ID")]
     image_model: Option<String>,
 
+    /// Music checkpoint to serve on /v1/audio/music next to the chat model
+    ///
+    /// A local directory or a HuggingFace `owner/name` repo-id (resolved like
+    /// `-m`). Loads on its own worker thread and serves POST /v1/audio/music
+    /// (JSON body, WAV response); `-m` keeps serving chat. Without `-m`, this
+    /// checkpoint is the only served model, and chat, completion and tokenizer
+    /// routes answer 501. Songs are made one at a time, and at most
+    /// `--audio-queue-depth` requests wait. Startup fails when the checkpoint
+    /// is not a supported music family. Also reads `MLXCEL_MUSIC_MODEL`. See
+    /// docs/music-generation.md.
+    #[arg(long, env = "MLXCEL_MUSIC_MODEL", value_name = "PATH_OR_REPO_ID")]
+    music_model: Option<String>,
+
+    /// Language model directory, for a music checkpoint that has several
+    #[arg(long, value_name = "NAME", requires = "music_model")]
+    music_lm_variant: Option<String>,
+
+    /// How often the music language model repeats its loop: 1, 2 or 3 (default:
+    /// the checkpoint's setting)
+    #[arg(long, value_name = "N", requires = "music_model")]
+    music_loop_depth: Option<usize>,
+
+    /// Per-request music reply timeout in seconds; 0 falls back to the default
+    /// (default: 1800)
+    ///
+    /// A request that takes longer is cancelled and answered with a 504.
+    /// `--audio-request-timeout-secs` covers speech only.
+    #[arg(
+        long,
+        env = "MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS",
+        default_value_t = 1800
+    )]
+    music_request_timeout_secs: u64,
+
     /// Texts per embedding forward pass (default: 16)
     ///
     /// `/v1/embeddings` sorts text inputs by token length and cuts them into
@@ -3821,6 +3869,7 @@ fn cli_model_dir(command: &Commands) -> Option<&std::path::Path> {
         Commands::Detect(args) => Some(args.model.as_path()),
         Commands::Predict(args) => Some(args.model.as_path()),
         Commands::GenerateImage(args) => Some(args.model.as_path()),
+        Commands::GenerateMusic(args) => Some(args.model.as_path()),
         Commands::List(_)
         | Commands::Arch(_)
         | Commands::Download(_)
@@ -4006,6 +4055,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Detect(args) => commands::run_detect(args),
         Commands::Predict(args) => commands::run_predict(args),
         Commands::GenerateImage(args) => commands::run_generate_image(args),
+        Commands::GenerateMusic(args) => commands::run_generate_music(args),
         Commands::Embed(args) => commands::run_embed(args),
         Commands::Rerank(args) => commands::run_rerank(args),
         Commands::Decide(args) => commands::run_decide(args),

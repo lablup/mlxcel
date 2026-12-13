@@ -1645,6 +1645,12 @@
       "test_id": "models-task-image-generation"
     },
     {
+      "key": "models.task.music_generation",
+      "en": "Music generation",
+      "ko": "음악 생성",
+      "test_id": "models-task-music-generation"
+    },
+    {
       "key": "models.download.queued",
       "en": "Queued",
       "ko": "대기 중",
@@ -4685,6 +4691,12 @@
       "en": "Image generation only",
       "ko": "이미지 생성 전용",
       "test_id": "settings-startup-embedding-serving-mode-values-image-only"
+    },
+    {
+      "key": "settings.startup.embedding_serving_mode.values.music_only",
+      "en": "Music generation only",
+      "ko": "음악 생성 전용",
+      "test_id": "settings-startup-embedding-serving-mode-values-music-only"
     },
     {
       "key": "settings.startup.preemption_policy.values.longest-first",

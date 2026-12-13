@@ -32,11 +32,15 @@
 //! [`AudioWorker::transcribe`] or [`AudioWorker::synthesize`] does no MLX work.
 //!
 //! The worker is engine-agnostic. The speech-to-text provider supplies a
-//! Whisper engine today; the text-to-speech provider can supply its own engine
-//! over the same channel and thread-ownership pattern.
+//! Whisper engine today; the text-to-speech and music providers supply their
+//! own over the same channel and thread-ownership pattern.
+//!
+//! A song takes minutes, so a music request, unlike a speech request, can be
+//! cancelled: see [`MusicCancel`].
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -46,6 +50,7 @@ use mlxcel_core::streams::{
     synchronize_thread_local_stream,
 };
 
+use crate::musicgen::{GeneratedMusic, MusicRequest};
 use crate::server::audio_model::{
     AudioModelError, AudioModelKind, AudioSynthesizeInput, AudioSynthesizeOutput,
     AudioTranscribeInput, AudioTranscribeOutput,
@@ -81,6 +86,38 @@ pub(crate) trait AudioEngine: 'static {
     ) -> Result<AudioSynthesizeOutput, AudioModelError> {
         Err(AudioModelError::KindNotLoaded(AudioModelKind::Tts))
     }
+
+    /// Make a song, and stop soon after `cancel` is set. Default: this engine
+    /// makes no music.
+    fn generate_music(
+        &mut self,
+        _request: MusicRequest,
+        _cancel: &MusicCancel,
+    ) -> Result<GeneratedMusic, AudioModelError> {
+        Err(AudioModelError::KindNotLoaded(AudioModelKind::Music))
+    }
+}
+
+/// Whether a music request should stop: its caller is gone or gave up, or the
+/// worker is shutting down.
+#[derive(Debug, Clone)]
+pub(crate) struct MusicCancel {
+    request: Arc<AtomicBool>,
+    worker: Arc<AtomicBool>,
+}
+
+impl MusicCancel {
+    #[cfg(test)]
+    pub(crate) fn for_test(request: &Arc<AtomicBool>) -> Self {
+        Self {
+            request: Arc::clone(request),
+            worker: Arc::default(),
+        }
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.request.load(Ordering::Acquire) || self.worker.load(Ordering::Acquire)
+    }
 }
 
 /// A unit of work plus the channel to reply on, handed to the worker thread.
@@ -94,6 +131,12 @@ enum AudioCommand {
     Synthesize {
         input: AudioSynthesizeInput,
         respond: mpsc::Sender<Result<AudioSynthesizeOutput, AudioModelError>>,
+    },
+    /// Music request and its reply channel.
+    Music {
+        request: Box<MusicRequest>,
+        cancel: MusicCancel,
+        respond: mpsc::Sender<Result<GeneratedMusic, AudioModelError>>,
     },
     /// Graceful stop: break the loop so the thread can join.
     Shutdown,
@@ -119,11 +162,14 @@ pub(crate) struct AudioWorker {
     ///
     /// The timeout frees the caller's blocking `spawn_blocking` thread and
     /// returns a structured error; it does NOT cancel the in-flight MLX work on
-    /// the worker (a single worker can only safely process one request at a
-    /// time). When the worker eventually finishes, its reply send fails silently
+    /// the worker for speech (a single worker can only safely process one request
+    /// at a time); a music request is cancelled. When the worker eventually finishes, its reply send fails silently
     /// because the reply receiver was already dropped. This is intentional and
     /// matches the issue: a stuck request frees its thread instead of hanging.
     request_timeout: Duration,
+    /// Set when the worker is asked to exit, so that a running song does not
+    /// hold up the process.
+    stopping: Arc<AtomicBool>,
     /// Join handle of the watcher thread, taken in `Drop` after the loop is
     /// asked to stop. The watcher joins the worker and signals `worker_exit`.
     handle: Option<JoinHandle<()>>,
@@ -182,6 +228,7 @@ impl AudioWorker {
                 Ok(Self {
                     sender: Mutex::new(command_tx),
                     request_timeout,
+                    stopping: Arc::new(AtomicBool::new(false)),
                     handle: Some(handle),
                     worker_exit,
                 })
@@ -209,13 +256,7 @@ impl AudioWorker {
     ) -> Result<AudioTranscribeOutput, AudioModelError> {
         let (respond, reply) = mpsc::channel();
         self.dispatch(AudioCommand::Transcribe { input, respond })?;
-        match reply.recv_timeout(self.request_timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(AudioModelError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(AudioModelError::Inference(WORKER_GONE.to_string()))
-            }
-        }
+        self.wait_for(&reply)
     }
 
     /// Send a synthesis request to the worker and block for its reply, up to the
@@ -226,6 +267,39 @@ impl AudioWorker {
     ) -> Result<AudioSynthesizeOutput, AudioModelError> {
         let (respond, reply) = mpsc::channel();
         self.dispatch(AudioCommand::Synthesize { input, respond })?;
+        self.wait_for(&reply)
+    }
+
+    /// Send a music request to the worker and block for its reply, up to the
+    /// per-request timeout.
+    ///
+    /// The request stops once `cancelled` is set, which the timeout does too.
+    /// One that was cancelled while it waited in the queue never starts.
+    pub(crate) fn generate_music(
+        &self,
+        request: MusicRequest,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<GeneratedMusic, AudioModelError> {
+        let (respond, reply) = mpsc::channel();
+        self.dispatch(AudioCommand::Music {
+            request: Box::new(request),
+            cancel: MusicCancel {
+                request: Arc::clone(&cancelled),
+                worker: Arc::clone(&self.stopping),
+            },
+            respond,
+        })?;
+        let result = self.wait_for(&reply);
+        if matches!(result, Err(AudioModelError::Timeout)) {
+            cancelled.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn wait_for<T>(
+        &self,
+        reply: &mpsc::Receiver<Result<T, AudioModelError>>,
+    ) -> Result<T, AudioModelError> {
         match reply.recv_timeout(self.request_timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(AudioModelError::Timeout),
@@ -244,6 +318,7 @@ impl AudioWorker {
     /// `timeout` or panicked during teardown.
     pub(crate) fn shutdown_and_wait(&self, timeout: Duration) -> anyhow::Result<()> {
         let started = std::time::Instant::now();
+        self.stopping.store(true, Ordering::Release);
         let _ = enqueue_shutdown_command(&self.sender, AudioCommand::Shutdown, timeout);
         let remaining = timeout.saturating_sub(started.elapsed());
         wait_for_worker_exit(&self.worker_exit, remaining, "audio worker")
@@ -283,6 +358,7 @@ impl Drop for AudioWorker {
         // bounded queue it waits for capacity, which is correct here because the
         // worker keeps draining commands, so a slot frees and the shutdown is
         // delivered after the queued work.
+        self.stopping.store(true, Ordering::Release);
         if let Ok(sender) = self.sender.lock() {
             let _ = sender.send(AudioCommand::Shutdown);
         }
@@ -353,6 +429,21 @@ fn worker_loop<E, L>(
                 let result = run_guarded("synthesis", stream.as_ref(), || engine.synthesize(input));
                 let _ = respond.send(result);
             }
+            AudioCommand::Music {
+                request,
+                cancel,
+                respond,
+            } => {
+                let result = if cancel.is_set() {
+                    tracing::info!(target: "mlxcel::audio", "music request cancelled before it started");
+                    Err(AudioModelError::Cancelled)
+                } else {
+                    run_guarded("music generation", stream.as_ref(), || {
+                        engine.generate_music(*request, &cancel)
+                    })
+                };
+                let _ = respond.send(result);
+            }
             AudioCommand::Shutdown => break,
         }
     }
@@ -361,7 +452,7 @@ fn worker_loop<E, L>(
 /// Run one engine call under a panic boundary, then synchronize this thread's
 /// MLX stream, returning the call's `Result` or a recovered-panic error.
 ///
-/// `label` names the direction ("transcription"/"synthesis") for the log and
+/// `label` names the direction ("transcription", "synthesis", ...) for the log and
 /// fallback message; it never carries request input. The happy path forwards
 /// the engine's `Ok`/`Err` unchanged, so non-panicking behavior is identical to
 /// calling the engine directly. On a caught panic the payload string (if any) is
@@ -405,6 +496,10 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send), label: &str) -
         format!("{label} panicked")
     }
 }
+
+#[cfg(test)]
+#[path = "audio_worker_music_tests.rs"]
+mod music_tests;
 
 #[cfg(test)]
 mod tests {

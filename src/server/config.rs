@@ -528,6 +528,10 @@ pub const DEFAULT_AUDIO_QUEUE_DEPTH: usize = 8;
 /// thread after this instead of hanging.
 pub const DEFAULT_AUDIO_REQUEST_TIMEOUT_SECS: u64 = 120;
 
+/// Default `--music-request-timeout-secs`. A song takes minutes, so speech's
+/// default would cut it off.
+pub const DEFAULT_MUSIC_REQUEST_TIMEOUT_SECS: u64 = 1800;
+
 /// Default `--embedding-batch-size`: texts per embedding forward pass.
 pub const DEFAULT_EMBEDDING_BATCH_SIZE: usize = crate::embeddings::DEFAULT_EMBEDDING_BATCH_SIZE;
 
@@ -557,8 +561,9 @@ pub const DEFAULT_RERANK_BATCH_SIZE: usize = crate::rerank::DEFAULT_RERANK_BATCH
 /// failed to load".
 ///
 /// [`EmbeddingServingMode::ImageOnly`] (#2825) generalizes the same gate to
-/// `--image-model` with no chat checkpoint. It is selected by that flag rather
-/// than by a restriction flag, but reusing the enum keeps `blocks_generation`
+/// `--image-model` with no chat checkpoint, and
+/// [`EmbeddingServingMode::MusicOnly`] to `--music-model`. They are selected by
+/// those flags rather than by a restriction flag, but reusing the enum keeps `blocks_generation`
 /// as the single switch behind health, props and the model capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmbeddingServingMode {
@@ -576,6 +581,9 @@ pub enum EmbeddingServingMode {
     /// chat checkpoint at all. Generation and tokenizer routes answer the same
     /// 501, naming `--image-model`, and `/health` waits on the image worker.
     ImageOnly,
+    /// `--music-model` with no model source: music generation only (#3942),
+    /// under the same rules as [`Self::ImageOnly`].
+    MusicOnly,
 }
 
 impl EmbeddingServingMode {
@@ -587,6 +595,29 @@ impl EmbeddingServingMode {
             Self::EmbeddingOnly => Some("--embeddings"),
             Self::RerankOnly => Some("--reranking"),
             Self::ImageOnly => Some("--image-model"),
+            Self::MusicOnly => Some("--music-model"),
+        }
+    }
+
+    /// The routes of a server whose only checkpoint is a generation side
+    /// model, so that it has no chat model, tokenizer or model path; `None` in
+    /// every other mode.
+    #[must_use]
+    pub fn sole_model_routes(self) -> Option<&'static str> {
+        match self {
+            Self::ImageOnly => Some("/v1/images/generations and /v1/images/edits"),
+            Self::MusicOnly => Some("/v1/audio/music"),
+            Self::Any | Self::EmbeddingOnly | Self::RerankOnly => None,
+        }
+    }
+
+    /// What such a server's model makes, as `/v1/models` reports it.
+    #[must_use]
+    pub fn sole_model_capability(self) -> Option<&'static str> {
+        match self {
+            Self::ImageOnly => Some("image"),
+            Self::MusicOnly => Some("music"),
+            Self::Any | Self::EmbeddingOnly | Self::RerankOnly => None,
         }
     }
 
@@ -604,6 +635,7 @@ impl EmbeddingServingMode {
             Self::EmbeddingOnly => "embedding_only",
             Self::RerankOnly => "rerank_only",
             Self::ImageOnly => "image_only",
+            Self::MusicOnly => "music_only",
         }
     }
 }

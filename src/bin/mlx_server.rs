@@ -52,7 +52,7 @@ use mlxcel::server::{
     env_fallback_prompt_cache_snapshot_max_entries, env_fallback_prompt_cache_snapshot_ttl,
     env_fallback_prompt_cache_ttl, env_fallback_reasoning_budget, env_fallback_reranker_model,
     env_fallback_settings_endpoint, env_fallback_ubatch_size, env_fallback_value_less_server_flags,
-    long_cli_flag_was_set, resolve_image_only_mode, resolve_llama_model_source, start_server,
+    long_cli_flag_was_set, resolve_llama_model_source, resolve_sole_model_mode, start_server,
     superseded_model_notice,
 };
 
@@ -848,6 +848,40 @@ struct ServerArgs {
         value_name = "PATH_OR_REPO_ID"
     )]
     image_model: Option<String>,
+
+    /// Music checkpoint to serve on /v1/audio/music next to the chat model
+    ///
+    /// A local directory or a HuggingFace `owner/name` repo-id (resolved like
+    /// `-m`). Loads on its own worker thread and serves POST /v1/audio/music
+    /// (JSON body, WAV response); `-m` keeps serving chat. Without `-m`, this
+    /// checkpoint is the only served model, and chat, completion and tokenizer
+    /// routes answer 501. Songs are made one at a time, and at most
+    /// `--audio-queue-depth` requests wait. Startup fails when the checkpoint
+    /// is not a supported music family. Also reads `MLXCEL_MUSIC_MODEL`. See
+    /// docs/music-generation.md.
+    #[arg(long, env = "MLXCEL_MUSIC_MODEL", value_name = "PATH_OR_REPO_ID")]
+    music_model: Option<String>,
+
+    /// Language model directory, for a music checkpoint that has several
+    #[arg(long, value_name = "NAME", requires = "music_model")]
+    music_lm_variant: Option<String>,
+
+    /// How often the music language model repeats its loop: 1, 2 or 3 (default:
+    /// the checkpoint's setting)
+    #[arg(long, value_name = "N", requires = "music_model")]
+    music_loop_depth: Option<usize>,
+
+    /// Per-request music reply timeout in seconds; 0 falls back to the default
+    /// (default: 1800)
+    ///
+    /// A request that takes longer is cancelled and answered with a 504.
+    /// `--audio-request-timeout-secs` covers speech only.
+    #[arg(
+        long,
+        env = "MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS",
+        default_value_t = 1800
+    )]
+    music_request_timeout_secs: u64,
 
     /// Texts per embedding forward pass (default: 16)
     ///
@@ -2927,12 +2961,13 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
              remove --mcp-tools and the MCP server configuration"
         );
     }
-    // #2825: `--image-model` with no model source serves image generation
-    // alone. A router selector would serve a front that never reaches the
-    // image worker, and the embedding/reranking surfaces belong to a second
+    // #2825, #3942: `--image-model` or `--music-model` with no model source is
+    // served alone. A router selector would serve a front that never reaches
+    // its worker, and the embedding/reranking surfaces belong to a second
     // workload this mode does not serve, so both combinations are refused.
-    let image_only = {
-        let (embeddings, reranking) = if args.image_model.is_some() && !has_model_source {
+    let side_model = args.image_model.is_some() || args.music_model.is_some();
+    let sole_model = {
+        let (embeddings, reranking) = if side_model && !has_model_source {
             let resolved = args
                 .embedding_compat
                 .resolve()
@@ -2944,8 +2979,9 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         } else {
             (false, false)
         };
-        resolve_image_only_mode(
+        resolve_sole_model_mode(
             args.image_model.is_some(),
+            args.music_model.is_some(),
             has_model_source,
             &[
                 ("--models-dir", args.models_dir.is_some()),
@@ -2958,8 +2994,10 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
                 ("--reranking", reranking),
             ],
         )?
+        .sole_model_routes()
+        .is_some()
     };
-    let modelless = router_mode || image_only;
+    let modelless = router_mode || sole_model;
     // The #1438 migration guard, raised BEFORE model resolution so the old
     // store-root combination fails in milliseconds instead of after a
     // multi-gigabyte download. `into_startup_config` re-checks it for
@@ -3006,7 +3044,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
     // The `--gpu-layers` half of the b10621 GGML classification, deferred
     // until the checkpoint is known: only its layer count distinguishes a full
     // offload (inert, since mlxcel always runs every layer on the accelerator)
-    // from a partial one (issue #1445). Image-only mode has no checkpoint for
+    // from a partial one (issue #1445). A sole side model has no checkpoint for
     // this to describe, so it is skipped as in router mode.
     if !modelless {
         args.ggml_compat
@@ -3036,6 +3074,24 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
     // `--image-model` accepts the same path-or-repo-id shapes as `-m`.
     let image_model_path = args
         .image_model
+        .as_deref()
+        .map(|value| {
+            resolve_model_source_with_options(
+                std::path::Path::new(value),
+                ModelSourceOptions {
+                    models_dir: args.model_store_root.as_deref(),
+                    revision: args.revision.as_deref(),
+                    token: args.hf_token.as_deref(),
+                    offline: args.offline,
+                    cwd_models_dir: None,
+                },
+            )
+        })
+        .transpose()?;
+
+    // `--music-model` accepts the same path-or-repo-id shapes as `-m`.
+    let music_model_path = args
+        .music_model
         .as_deref()
         .map(|value| {
             resolve_model_source_with_options(
@@ -3169,6 +3225,12 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         audio_request_timeout_secs: args.audio_request_timeout_secs,
         embedding_model_path,
         image_model_path,
+        music_model_path,
+        music_load_options: mlxcel::musicgen::MusicLoadOptions {
+            lm_variant: args.music_lm_variant.clone(),
+            loop_depth: args.music_loop_depth,
+        },
+        music_request_timeout_secs: args.music_request_timeout_secs,
         embedding_batch_size: args.embedding_batch_size,
         embedding_max_length: args.embedding_max_length,
         embedding_queue_depth: args.embedding_queue_depth,

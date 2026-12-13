@@ -39,12 +39,10 @@ fn b10621_model_info(state: &AppState, created: i64) -> serde_json::Value {
     // routes this id may be sent to. The primary entry matters most: when
     // `-m` is itself an embedding or reranker checkpoint its id is the only
     // one listed, and without this a client cannot tell that chat would 501.
-    // Image-only serving (#2825) reports the image id and never `completion`.
-    let image_only = state.config.embedding_serving_mode
-        == crate::server::config::EmbeddingServingMode::ImageOnly;
+    // A sole side model (#2825) reports its id and never `completion`.
     let mut capabilities: Vec<&'static str> = Vec::new();
-    if image_only {
-        capabilities.push("image");
+    if let Some(sole) = state.config.embedding_serving_mode.sole_model_capability() {
+        capabilities.push(sole);
     } else if !state.model_provider.is_chat_unavailable()
         && !state.config.embedding_serving_mode.blocks_generation()
     {
@@ -92,12 +90,11 @@ fn b10621_model_info(state: &AppState, created: i64) -> serde_json::Value {
 fn b10621_ollama_entry(state: &AppState) -> serde_json::Value {
     let multimodal =
         state.media_support.image || state.media_support.video() || state.media_support.audio;
-    // Image-only serving advertises the image id with only the `image`
-    // capability (#2825); with a chat model the list is unchanged.
-    let capabilities = if state.config.embedding_serving_mode
-        == crate::server::config::EmbeddingServingMode::ImageOnly
-    {
-        serde_json::json!(["image"])
+    // A sole side model advertises its id with only its own capability
+    // (#2825); with a chat model the list is unchanged.
+    let sole = state.config.embedding_serving_mode.sole_model_capability();
+    let capabilities = if let Some(sole) = sole {
+        serde_json::json!([sole])
     } else if multimodal {
         serde_json::json!(["completion", "multimodal"])
     } else {
@@ -171,6 +168,17 @@ fn model_cards(state: &AppState) -> Vec<serde_json::Value> {
             "created": decision.created_at(),
             "owned_by": "llamacpp",
             "capabilities": ["decision"],
+        }));
+    }
+    if let Some(music) = state.music_model.as_ref()
+        && data.iter().all(|model| model["id"] != music.model_id())
+    {
+        data.push(serde_json::json!({
+            "id": music.model_id(),
+            "object": "model",
+            "created": music.created_at(),
+            "owned_by": "llamacpp",
+            "capabilities": ["music"],
         }));
     }
 

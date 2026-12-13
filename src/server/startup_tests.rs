@@ -2249,6 +2249,7 @@ fn a_mode_flag_with_no_matching_worker_fails_startup() {
         false,
         true,
         false,
+        false,
     )
     .expect_err("--embeddings with no embedder must fail");
     let message = err.to_string();
@@ -2258,6 +2259,7 @@ fn a_mode_flag_with_no_matching_worker_fails_startup() {
     let err = super::check_serving_mode(
         &mode_config(EmbeddingServingMode::RerankOnly),
         true,
+        false,
         false,
         false,
     )
@@ -2273,11 +2275,25 @@ fn a_mode_flag_with_no_matching_worker_fails_startup() {
         false,
         false,
         false,
+        false,
     )
     .expect_err("--image-model with no image worker must fail");
     let message = err.to_string();
     assert!(message.contains("--image-model without -m"), "{message}");
     assert!(message.contains("--image-model <path>"), "{message}");
+
+    // #3942: so has the music-only mode.
+    let err = super::check_serving_mode(
+        &mode_config(EmbeddingServingMode::MusicOnly),
+        false,
+        false,
+        true,
+        false,
+    )
+    .expect_err("--music-model with no music worker must fail");
+    let message = err.to_string();
+    assert!(message.contains("--music-model without -m"), "{message}");
+    assert!(message.contains("--music-model <path>"), "{message}");
 }
 
 #[test]
@@ -2289,12 +2305,14 @@ fn a_mode_flag_with_its_worker_starts() {
         true,
         false,
         false,
+        false,
     )
     .expect("--embeddings with an embedder starts");
     super::check_serving_mode(
         &mode_config(EmbeddingServingMode::RerankOnly),
         false,
         true,
+        false,
         false,
     )
     .expect("--reranking with a reranker starts");
@@ -2304,8 +2322,17 @@ fn a_mode_flag_with_its_worker_starts() {
         false,
         false,
         true,
+        false,
     )
     .expect("--image-model with an image worker starts");
+    super::check_serving_mode(
+        &mode_config(EmbeddingServingMode::MusicOnly),
+        false,
+        false,
+        false,
+        true,
+    )
+    .expect("--music-model with a music worker starts");
 }
 
 #[test]
@@ -2324,6 +2351,7 @@ fn an_unrestricted_server_never_fails_the_mode_gate() {
             embedding,
             rerank,
             image,
+            false,
         )
         .expect("no mode flag, nothing to check");
     }

@@ -38,6 +38,9 @@ pub enum AudioModelKind {
     Stt,
     /// Text-to-speech: text in, waveform out (`/audio/speech`).
     Tts,
+    /// Music: a description in, a song out (`/audio/music`). Its provider is
+    /// [`MusicModelProvider`](super::music_model::MusicModelProvider).
+    Music,
 }
 
 impl AudioModelKind {
@@ -47,6 +50,7 @@ impl AudioModelKind {
         match self {
             AudioModelKind::Stt => "stt",
             AudioModelKind::Tts => "tts",
+            AudioModelKind::Music => "music",
         }
     }
 }
@@ -154,10 +158,17 @@ pub enum AudioModelError {
     QueueFull,
     /// The worker did not reply within the per-request timeout. Routes map this
     /// to a `504 Gateway Timeout`: the upstream worker did not answer in time.
-    /// The in-flight MLX work is not cancelled; only the caller's blocking
-    /// thread is freed.
+    /// In-flight speech work is not cancelled, only the caller's blocking
+    /// thread is freed; a music request stops.
     #[error("audio request timed out")]
     Timeout,
+    /// The request cannot be used as it is, which can show only while a model
+    /// runs. Routes map this to a `400`.
+    #[error(transparent)]
+    InvalidMusic(#[from] crate::musicgen::InvalidMusicRequest),
+    /// The music request was cancelled before it finished.
+    #[error("audio request was cancelled")]
+    Cancelled,
 }
 
 /// Provider-facing interface implemented by the speech models.
