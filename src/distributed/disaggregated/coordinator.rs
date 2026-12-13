@@ -820,7 +820,10 @@ impl ServingCoordinator {
                         meta.sampling.thinking_enter_block_on_start,
                         tx,
                     ) {
-                        Ok(id) => streams.push((id, stream)),
+                        Ok(id) => {
+                            streams.push((id, stream));
+                            continue;
+                        }
                         Err(e) => {
                             // An admission failure must not tear down other live requests.
                             let error = format!("decode role: ingest handoff: {e}");
@@ -829,7 +832,11 @@ impl ServingCoordinator {
                             }
                         }
                     }
-                    continue;
+                    // Rejected pairs consume no slot. A permanently ready
+                    // queue of them must not starve existing rows.
+                    if streams.is_empty() {
+                        continue;
+                    }
                 }
                 () = tokio::task::yield_now(), if !streams.is_empty() => {}
             }

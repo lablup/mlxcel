@@ -945,7 +945,7 @@ fn check_networked_decode(bad_frame: bool) {
         let decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), "");
         let metadata = |id: usize| DecodeMetaFrame {
             request_id: id as u64,
-            max_tokens: budgets[id],
+            max_tokens: budgets.get(id).copied().unwrap_or(4),
             sampling: sampling_to_serializable(&SamplingConfig::greedy()),
             reply_to: "client".into(),
         }.encode().unwrap();
@@ -954,11 +954,22 @@ fn check_networked_decode(bad_frame: bool) {
         );
         client.send("decode", metadata(0)).await.unwrap();
         send_kv().await.unwrap();
+        if bad_frame {
+            // Valid framing but invalid KV: both admissions fail without
+            // filling the second slot. Row zero must advance between errors.
+            for id in 3..5 {
+                client.send("decode", metadata(id)).await.unwrap();
+                crate::distributed::disaggregated::handoff_impl::send_handoff_payload(
+                    &client, "decode", b"invalid",
+                ).await.unwrap();
+            }
+        }
         client.send("decode", metadata(1)).await.unwrap();
 
         let receive = async {
             let mut next = [1; 3];
             let mut finished = Vec::new();
+            let mut rejected = Vec::new();
             let mut sent_rest = false;
             while finished.len() < budgets.len() {
                 let (_, message) = client.recv().await.unwrap();
@@ -966,6 +977,14 @@ fn check_networked_decode(bad_frame: bool) {
                 let result = ResultFrame::decode(&payload).unwrap();
                 let id = result.request_id as usize;
                 assert_eq!(result.phase, ResultPhase::Continuation);
+                if id >= budgets.len() {
+                    assert!(bad_frame && result.done && result.error.is_some());
+                    if id == 4 {
+                        assert!(sent_rest, "failed admissions starved the active row");
+                    }
+                    rejected.push(id);
+                    continue;
+                }
                 assert_eq!(result.error, None);
                 assert!(!finished.contains(&id));
                 if !sent_rest {
@@ -989,6 +1008,9 @@ fn check_networked_decode(bad_frame: bool) {
                     assert_eq!(result.generated_tokens, None);
                     next[id] += result.tokens.len() as u64;
                 }
+            }
+            if bad_frame {
+                assert_eq!(rejected, [3, 4]);
             }
             assert_eq!(finished, [1, 2, 0]);
         };
