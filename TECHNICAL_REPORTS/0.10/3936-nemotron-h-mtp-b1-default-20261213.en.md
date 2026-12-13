@@ -110,7 +110,7 @@ After the change, one round, no environment overrides, the real hint store still
 ### 2.6 Code Quality
 
 - **Test Coverage**: `mtp_b1_default_follows_batched_verify_off_apple` (static decision off Apple: on with the plan, off without it, env override wins both ways, the new input never revokes an existing on path); `ambiguous_profile_enables_with_batched_verify_off_apple` (a measured ambiguous profile settles to enable with the flag and decline without it); `proven_plan_reports_whether_the_block_batches_weight_reads` (rung mapping, unproven and declined widths, a narrower plan proven later removes the property). Existing `mtp_b1_default` call sites in tests gain `false`. v3 rejection relies on the existing version-mismatch test; there is no v3-specific test.
-- **Orchestrator gate**: TBD (orchestrator gate)
+- **Orchestrator gate**: passed on b53fe0dc2 (head merged with main; GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters mtp_policy 66, speculative_burst 76, mtp_block_verify 9, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 7, speculative_exactness 28 passed (342 total), 0 failed, 8 ignored; contract checks and `cargo fmt --check` green
 - **Technical Debt**: the property is computed from the plan, but eligibility is a hard-coded family match. Adding a family means editing `mtp_verify_batches_weight_reads`, and the docs comment records why Mellum is excluded.
 
 ---
@@ -283,7 +283,7 @@ The branch also carries a merge of main (`b53fe0dc2`), not described here.
 ### A. Test Results
 - From the PR body, on GB10: `server::batch::mtp_policy::tests` (56), `speculative_burst::tests::mtp_b1*` (4), `models::mtp_block_verify::tests` (4), the qwen4_moe static-gate test (1); `cargo clippy --profile test-fast --features cuda -p mlxcel --lib --tests -- -D warnings`, `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py` clean.
 - Real-checkpoint server sweeps and post-change default launch as in 2.3 and 2.4.
-- Orchestrator gate: TBD (orchestrator gate)
+- Orchestrator gate: passed on b53fe0dc2 (head merged with main; GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` clean; filters mtp_policy 66, speculative_burst 76, mtp_block_verify 9, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 7, speculative_exactness 28 passed (342 total), 0 failed, 8 ignored; contract checks and `cargo fmt --check` green
 
 ### B. Performance Benchmarks
 See 2.3 and `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md` ("Server B = 1 default, issue #3929"). Single shared host; sibling build and test jobs ran alongside, which the null arm measures.

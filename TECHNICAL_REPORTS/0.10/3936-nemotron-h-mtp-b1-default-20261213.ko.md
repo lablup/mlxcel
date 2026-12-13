@@ -110,7 +110,7 @@ Mellum 2.1 12B, 블록 2:
 ### 2.6 코드 품질
 
 - **테스트 커버리지**: `mtp_b1_default_follows_batched_verify_off_apple`(Apple 밖의 정적 결정: plan이 있으면 켬, 없으면 끔, env override가 양방향으로 우선, 새 입력은 기존에 켜진 경로를 끄지 않음); `ambiguous_profile_enables_with_batched_verify_off_apple`(측정된 애매한 profile이 플래그가 있으면 enable, 없으면 decline으로 정착); `proven_plan_reports_whether_the_block_batches_weight_reads`(단계 매핑, 미증명 폭과 거절된 폭, 나중에 더 좁은 plan이 증명되면 속성이 사라짐). 테스트의 기존 `mtp_b1_default` 호출은 `false`를 추가로 받는다. v3 거부는 기존 버전 불일치 테스트에 의존하며, v3 전용 테스트는 없다.
-- **오케스트레이터 gate**: TBD (orchestrator gate)
+- **오케스트레이터 gate**: b53fe0dc2에서 통과 (main 병합 head, GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 mtp_policy 66, speculative_burst 76, mtp_block_verify 9, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 7, speculative_exactness 28 통과 (합계 342), 0 실패, 8 무시, contract 검사와 `cargo fmt --check` 통과
 - **기술 부채**: 속성은 plan에서 계산하지만 대상 자격은 하드코딩된 family match다. family를 추가하려면 `mtp_verify_batches_weight_reads`를 수정해야 하며, Mellum을 뺀 이유는 doc comment에 기록되어 있다.
 
 ---
@@ -283,7 +283,7 @@ B=1 결정, batch 가능한 대상:
 ### A. 테스트 결과
 - PR 본문 기준, GB10: `server::batch::mtp_policy::tests`(56), `speculative_burst::tests::mtp_b1*`(4), `models::mtp_block_verify::tests`(4), qwen4_moe 정적 게이트 테스트(1); `cargo clippy --profile test-fast --features cuda -p mlxcel --lib --tests -- -D warnings`, `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py` 통과.
 - 실제 체크포인트 서버 sweep과 변경 후 기본 실행은 2.3, 2.4와 같다.
-- 오케스트레이터 gate: TBD (orchestrator gate)
+- 오케스트레이터 gate: b53fe0dc2에서 통과 (main 병합 head, GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 필터 mtp_policy 66, speculative_burst 76, mtp_block_verify 9, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 7, speculative_exactness 28 통과 (합계 342), 0 실패, 8 무시, contract 검사와 `cargo fmt --check` 통과
 
 ### B. 성능 벤치마크
 2.3과 `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`("Server B = 1 default, issue #3929") 참고. 공유 단일 호스트이며 다른 빌드와 테스트 작업이 함께 돌았고, null arm이 그 영향을 측정한다.
