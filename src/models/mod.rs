@@ -367,6 +367,7 @@ pub mod qwen3;
 pub mod qwen3_5;
 pub(crate) mod qwen3_5_mhc;
 pub mod qwen3_5_mtp_target;
+pub mod qwen3_5_sequence_tower;
 pub mod qwen3_embedding;
 pub mod qwen3_moe;
 pub mod qwen3_next;
