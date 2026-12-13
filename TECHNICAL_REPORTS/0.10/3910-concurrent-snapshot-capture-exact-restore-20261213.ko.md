@@ -189,7 +189,7 @@ solo cold 실행 세 프로세스가 서로 비트 단위로 같았으므로, �
 
 ### 완료 필요
 
-- [ ] 오케스트레이터의 scheduler 테스트 재실행 횟수: TBD (orchestrator gate).
+- [x] 최종 브랜치에서 오케스트레이터 scheduler 테스트 재실행: `scheduler_concurrent_capture` 2개, `scheduler_model_owned_cache_tests` 10개 통과.
 
 ### 모니터링 필요
 
@@ -211,7 +211,7 @@ solo cold 실행 세 프로세스가 서로 비트 단위로 같았으므로, �
 
 - `cargo test --profile test-fast --features cuda -p mlxcel --lib scheduler_concurrent_capture -- --test-threads=1`: 2개 통과, 3회 반복 (구현자).
 - clippy `-D warnings` 통과 (구현자).
-- 오케스트레이터 gate: `scheduler_concurrent_capture` 2개 통과. 오케스트레이터 재실행 횟수: TBD (orchestrator gate).
+- 오케스트레이터 gate: `scheduler_concurrent_capture` 2개 통과. 최종 브랜치에서 오케스트레이터 재실행: `scheduler_concurrent_capture` 2개, `scheduler_model_owned_cache_tests` 10개 통과; contract 검사와 `cargo fmt --check` 통과.
 
 ### B. 실제 checkpoint 측정
 

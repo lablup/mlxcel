@@ -189,7 +189,7 @@ A non-defect has no failing test. The tests say so in the PR body and here, so a
 
 ### Required
 
-- [ ] Orchestrator re-run count of the scheduler tests: TBD (orchestrator gate).
+- [x] Orchestrator re-run of the scheduler tests on the final branch: `scheduler_concurrent_capture` 2 passed, `scheduler_model_owned_cache_tests` 10 passed.
 
 ### Monitoring Required
 
@@ -211,7 +211,7 @@ A non-defect has no failing test. The tests say so in the PR body and here, so a
 
 - `cargo test --profile test-fast --features cuda -p mlxcel --lib scheduler_concurrent_capture -- --test-threads=1`: 2 passed, 3 repeats (implementer).
 - clippy `-D warnings` clean (implementer).
-- Orchestrator gate: `scheduler_concurrent_capture` 2 passed. Orchestrator re-run count: TBD (orchestrator gate).
+- Orchestrator gate: `scheduler_concurrent_capture` 2 passed. Orchestrator re-run on the final branch: `scheduler_concurrent_capture` 2 passed and `scheduler_model_owned_cache_tests` 10 passed; contract checks and `cargo fmt --check` clean.
 
 ### B. Real-checkpoint measurement
 
