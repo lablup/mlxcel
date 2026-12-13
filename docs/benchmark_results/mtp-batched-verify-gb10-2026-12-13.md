@@ -388,8 +388,10 @@ byte (the timing and acceptance lines excluded):
   (137 of 187 drafts accepted in 63 rounds, so 50 rejected drafts were rolled
   back) and the decode-step chain at block 4 are identical.
 - A 3,360-character prompt (six paragraphs of design notes and an
-  instruction): two classic runs, the batched verify at block 4 and at the
-  default block are identical (140 of 179 drafts accepted in 60 rounds).
+  instruction): two classic runs and two runs of the batched verify at
+  block 4 (one with `--draft-block-size 4`, one at the CLI default, which
+  resolved to 4 here) are identical (140 of 179 drafts accepted in 60
+  rounds).
 
 The same on Mellum 2.1 12B with `-n 256`: classic, the batched verify at
 block 2 (119 of 137 drafts accepted) and at block 4 (155 of 299) are
