@@ -2051,6 +2051,16 @@ impl PagedBlockPool {
                 let written =
                     ffi::slice_update(&flat, upd, &[dst, 0, 0], &[dst + len, n_kv_heads, head_dim]);
                 drop(flat);
+                // A run that covers the whole slab makes MLX's `slice_update`
+                // return the update itself, here a transposed view of the
+                // prefill keys or values. The slab must own row-contiguous
+                // storage: the in-place decode writes (`inplace_scatter_rows`,
+                // `inplace_slice_write`) adopt its buffer and index it by row.
+                let written = if len == shape[0] * shape[1] {
+                    ffi::contiguous(&written, false)
+                } else {
+                    written
+                };
                 pool[layer_idx][slab] = ffi::reshape(&written, &shape);
             }
         }
