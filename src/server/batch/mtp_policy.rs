@@ -19,7 +19,9 @@
 //! Before #333 the singleton (B=1) MTP burst was gated by a purely static
 //! per-hardware rule ([`super::speculative_burst::mtp_b1_default`], issue
 //! #165, revised by #1217): non-batchable 12B targets default on everywhere,
-//! batch-capable 31B targets default on from Apple GPU generation 15. Those
+//! batch-capable 31B targets default on from Apple GPU generation 15 (and,
+//! since #3929, off Apple Silicon when the verify block batches its weight
+//! reads, which is Nemotron-H). Those
 //! static gates are correct for the
 //! pairings they were measured on, but they leave performance on the table
 //! when a new (target, drafter, hardware) pairing is favorable yet the static

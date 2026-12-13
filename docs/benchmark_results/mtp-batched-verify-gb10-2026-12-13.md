@@ -497,9 +497,16 @@ context passes 256 tokens, the two classic servers already disagree with
 each other on the prose prompt, so identity cannot be decided there; on the
 code prompt every classic, null, `0` and `1` server agrees, and the three
 adaptive servers agree with each other but differ from them in the last
-two tokens (position 255 of 256). That is the non-deterministic default
-decode attention described above, which the deterministic run rules out as
-a speculative difference.
+two tokens (position 255 of 256). The split tracks whether the process ran
+the adaptive profiling window: after the change the profiling server again
+returns the adaptive text, while a restart that loaded the persisted
+verdict, the `MLXCEL_MTP_ADAPTIVE=0` server, and a classic server that
+replayed the same warmup and profiling prompts all return the classic text,
+so the request history alone does not explain it. The cause is not
+isolated. It appears only with the default decode attention, which is
+already not reproducible at this context length (the prose rows); with
+`MLXCEL_SDPA_DETERMINISTIC=1` an adaptive server that profiled returns
+the classic server's bytes on every request.
 
 ### Decision
 
@@ -514,7 +521,9 @@ a speculative difference.
   the whole decision, so it now says enable for a pairing measured 1.56x to
   1.78x. The exception follows the served plan: with `MLXCEL_GEMV_ROWS=0` or
   `MLXCEL_MTP_VERIFY_BLOCK=0` the burst is slower than classic decode (rows
-  above), and the default declines again.
+  above), and the static default declines again. A persisted adaptive
+  `enable` carries no plan and is reused under those switches;
+  `MLXCEL_ENABLE_MTP_B1=0` turns the burst off regardless.
 - Mellum keeps declining by default. `MLXCEL_ENABLE_MTP_B1=1` opts in.
 
 ### After the change
@@ -538,5 +547,12 @@ the real hint store, which still held the two v3 `decline` verdicts:
   both prompts (chat: 179 of 231 and 167 of 265 drafts accepted; the log
   records a speculative burst for every request).
 
-Not run for #3929: Metal, CUDA parts other than sm_121, and the Mellum
-burst on prompts long enough for its exactness probe to cross 256 tokens.
+- `MLXCEL_MTP_ADAPTIVE=0 MLXCEL_GEMV_ROWS=0` on Nemotron: the gate falls
+  back to the per-row projection plan (the batched plans are not
+  byte-identical without `gemv_rows`), the static default reports
+  `mtp_enabled: false`, and both prompts decode classically (12.0 and 12.6
+  tok/s).
+
+Not run for #3929: Metal, CUDA parts other than sm_121, the streaming
+routes with a drafter, and the Mellum burst on prompts long enough for its
+exactness probe to cross 256 tokens.

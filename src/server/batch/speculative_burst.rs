@@ -585,9 +585,12 @@ pub(crate) fn mtp_prefill_suffix_start(
 /// is ambiguous too, so it keeps declining. The rows are in
 /// `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`
 /// ("Server B = 1 default, issue #3929"). The exception follows the served
-/// plan: `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` (where the burst
-/// is slower than classic decode) takes it away, and `MLXCEL_ENABLE_MTP_B1=0`
-/// turns the burst off outright.
+/// plan: under `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` (where the
+/// burst is slower than classic decode) this value declines again. That
+/// covers `MLXCEL_MTP_ADAPTIVE=0` and an ambiguous fresh profile only: the
+/// persisted hint carries no plan, so a pairing that already settled to
+/// enable keeps running the burst until the hint is removed or
+/// `MLXCEL_ENABLE_MTP_B1=0` turns it off.
 ///
 /// This is also the value [`super::mtp_policy::MtpPolicy`] falls back to when
 /// a profiling window is ambiguous, so it steers real decisions even with the
@@ -3495,7 +3498,7 @@ mod tests {
 
     /// Issue #3929: off Apple Silicon a batch-capable target defaults on only
     /// when its verify block is proven to batch the dense projections and
-    /// the LM head (Nemotron-H after #3912, measured 1.3x to 1.7x classic
+    /// the LM head (Nemotron-H after #3912, measured 1.56x to 1.78x classic
     /// decode through `mlxcel-server` on GB10). Without that plan the
     /// hardware default still declines, and the env override still wins in
     /// both directions.
