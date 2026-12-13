@@ -92,7 +92,9 @@ fn main() -> Result<(), String> {
     memory::clear_cache();
     memory::reset_peak_memory();
     let base = memory::active_memory();
-    let mut pcm = Vec::new();
+    let frames = mlxcel_core::array_shape(&latent)[0] as usize;
+    let mut pcm =
+        Vec::with_capacity(frames * decoder.samples_per_frame() * usize::from(decoder.channels()));
     let start = Instant::now();
     for (index, piece) in decoder.pieces(&latent, 0)?.enumerate() {
         pcm.extend_from_slice(&piece?.samples);
