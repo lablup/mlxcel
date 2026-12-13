@@ -1856,61 +1856,44 @@ impl Qwen35Model {
         position_ids: Option<&MlxArray>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let h = if let Some(embeds) = input_embeddings {
-            mlxcel_core::copy(embeds)
-        } else {
-            self.embed_tokens.forward(input_ids)
-        };
+        let h = self.hidden_at(input_ids, input_embeddings, caches, position_ids, last_pos);
+        self.project(&h)
+    }
 
-        let shape = mlxcel_core::array_shape(&h);
-        let seq_len = shape[1];
-
-        // Create masks. A single-row prefill leaves causality to MLX's causal
-        // mode (`prefill_causal_mask`, #3051), which the full-attention layer
-        // takes for a mask-less multi-token forward.
-        let fa_mask = if seq_len > 1 {
-            let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
-            full_attention_geometry(&self.layers).and_then(|attention| {
-                let dtype = mlxcel_core::array_dtype(&h);
-                prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
-            })
-        } else {
-            None
-        };
-
-        // SSM mask: for linear attention layers
-        // None means all tokens are valid, which covers:
-        // - Generation (L=1): single token always valid
-        // - Full prefill (no prior cache): all tokens valid
-        // The only case needing a non-None SSM mask is resuming prefill after
-        // partial generation, which is rare and can be added later.
-
-        let start = self.fa_offset(caches, HybridLayerCache::layer_offset);
-        let h = self.run_visits(
-            h,
-            caches.len(),
-            || vec![start],
-            |visit, layer, h| {
-                let mask = if layer.is_linear {
-                    None
-                } else {
-                    fa_mask.as_deref()
-                };
-                layer.forward(h, mask, &mut caches[visit], position_ids)
-            },
-        );
-
-        let h = match last_pos {
-            Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),
-            None => h,
-        };
-        let h = self.norm.forward(&h);
-
-        if let Some(ref lm_head) = self.lm_head {
-            lm_head.forward(&h)
-        } else {
-            self.embed_tokens.as_linear(&h)
+    /// The embedding table, when it is also the output head: what a
+    /// vocabulary subset head takes its rows from.
+    ///
+    /// Used by: ACE-Music (`musicgen::ace_music::stages`)
+    pub(crate) fn tied_head_table(&self) -> Result<&UnifiedEmbedding, String> {
+        match &self.lm_head {
+            Some(_) => Err("the output head is not tied to the embedding table".to_string()),
+            None => Ok(&self.embed_tokens),
         }
+    }
+
+    /// Logits for final-norm hidden states.
+    fn project(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        match &self.lm_head {
+            Some(lm_head) => lm_head.forward(h),
+            None => self.embed_tokens.as_linear(h),
+        }
+    }
+
+    /// [`Self::forward_internal_at`] without the head: the final-norm hidden
+    /// states of every position, or of `last_pos` alone.
+    fn hidden_at<C: HybridLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [C],
+        position_ids: Option<&MlxArray>,
+        last_pos: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let h = match input_embeddings {
+            Some(embeds) => mlxcel_core::copy(embeds),
+            None => self.embed_tokens.forward(input_ids),
+        };
+        self.hidden_from_embeddings(h, caches, position_ids, last_pos)
     }
 
     /// What a layer keeps per sequence.
@@ -2666,6 +2649,19 @@ impl Qwen35Model {
         seq_id: Option<SequenceId>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        let h = self.hidden_with_mrope_state(input_ids, input_embeddings, caches, seq_id, last_pos);
+        self.project(&h)
+    }
+
+    /// [`Self::forward_with_mrope_state`] without the head.
+    fn hidden_with_mrope_state(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [LayerState],
+        seq_id: Option<SequenceId>,
+        last_pos: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
         let cache_offset = caches
             .iter()
             .find_map(|c| c.as_kv().map(|kv| kv.offset))
@@ -2713,13 +2709,64 @@ impl Qwen35Model {
             }
         });
 
-        self.forward_internal_at(
+        self.hidden_at(
             input_ids,
             input_embeddings,
             caches,
             position_ids.as_deref(),
             last_pos,
         )
+    }
+
+    /// One row's final-norm hidden states over its layer state, for a caller
+    /// with an output head of its own. The state advances exactly as it does
+    /// in [`LanguageModel::forward_layer_state`], which projects the same
+    /// hidden states.
+    ///
+    /// `last_pos` keeps that position's row alone, as `[1, 1, hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// When `input_ids` is not `[1, length]` with at least one token,
+    /// `last_pos` is outside it, the state is not this model's, or the tokens
+    /// leave the position limit. All are checked before any cache moves.
+    ///
+    /// Used by: ACE-Music (`musicgen::ace_music::stages`)
+    pub(crate) fn forward_layer_state_hidden(
+        &self,
+        input_ids: &MlxArray,
+        state: &mut [LayerState],
+        last_pos: Option<usize>,
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(input_ids);
+        let length = match *shape.as_slice() {
+            [1, length] if length > 0 => length,
+            _ => {
+                return Err(format!(
+                    "Qwen 3.5 hidden states: input shape {shape:?} is not one row of tokens"
+                ));
+            }
+        };
+        if let Some(pos) = last_pos.filter(|&pos| pos >= length as usize) {
+            return Err(format!(
+                "Qwen 3.5 hidden states: position {pos} of {length} tokens"
+            ));
+        }
+        self.check_forward_row(0, state, length)?;
+        Ok(self.hidden_with_mrope_state(input_ids, None, state, None, last_pos))
+    }
+
+    /// What must hold for a row before its caches move: the state is this
+    /// model's and the next `length` positions exist.
+    fn check_forward_row(
+        &self,
+        row_idx: usize,
+        row: &[LayerState],
+        length: i32,
+    ) -> Result<(), String> {
+        self.check_state_row(row_idx, row)?;
+        self.check_positions(self.row_position(row), length)
+            .map_err(|reason| format!("Qwen 3.5 forward: row {row_idx}: {reason}"))
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, Qwen35Config), String> {
@@ -3824,7 +3871,7 @@ impl Qwen35Model {
         caches: &mut [Qwen3NextCache],
     ) -> UniquePtr<MlxArray> {
         let h = self.embed_tokens.forward(input_ids);
-        self.hidden_from_embeddings(h, caches, None)
+        self.hidden_from_embeddings(h, caches, None, None)
     }
 
     /// Post-final-norm hidden states of one standalone `inputs_embeds`
@@ -3884,29 +3931,36 @@ impl Qwen35Model {
             mlxcel_core::copy(inputs_embeds),
             &mut caches,
             position_ids.as_deref(),
+            None,
         )
     }
 
-    /// The layer loop and final norm behind every hidden-state entry point,
-    /// in lockstep with [`Self::forward_prefill_with_last_hidden`] minus the
-    /// head. It starts from embeddings rather than ids so an entry point that
-    /// splices its own `inputs_embeds` (with explicit `position_ids`, such as
-    /// MRoPE positions) shares this loop instead of copying it; the token
-    /// entry point passes `None` and the layers derive positions from the
-    /// cache offset.
+    /// The layer loop and final norm behind the cached forward and every
+    /// hidden-state entry point. It starts from embeddings rather than ids so
+    /// an entry point that splices its own `inputs_embeds` (with explicit
+    /// `position_ids`, such as MRoPE positions) shares this loop instead of
+    /// copying it; with `None` the layers derive positions from the cache
+    /// offset. `last_pos` keeps that position's row alone; the final norm is
+    /// per row, so slicing before it gives the same row.
     ///
-    /// Used by: [`Self::prefill_hidden`] (MOSS-Image, Decider-2b) and
-    /// [`Self::forward_final_hidden_with_embeddings`] (Clef).
-    fn hidden_from_embeddings(
+    /// Used by: [`Self::hidden_at`] (text and VLM forwards, ACE-Music's
+    /// vocabulary subset heads), [`Self::prefill_hidden`] (MOSS-Image,
+    /// Decider-2b) and [`Self::forward_final_hidden_with_embeddings`] (Clef).
+    fn hidden_from_embeddings<C: HybridLayerCache>(
         &self,
         h: UniquePtr<MlxArray>,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         position_ids: Option<&MlxArray>,
+        last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(&h);
         let seq_len = shape[1];
+
+        // Create masks. A single-row prefill leaves causality to MLX's causal
+        // mode (`prefill_causal_mask`, #3051), which the full-attention layer
+        // takes for a mask-less multi-token forward.
         let fa_mask = if seq_len > 1 {
-            let offset = self.fa_offset(caches, Qwen3NextCache::offset);
+            let offset = self.fa_offset(caches, HybridLayerCache::layer_offset);
             full_attention_geometry(&self.layers).and_then(|attention| {
                 let dtype = mlxcel_core::array_dtype(&h);
                 prefill_causal_mask(seq_len, offset, shape[0], attention, dtype)
@@ -3914,7 +3968,15 @@ impl Qwen35Model {
         } else {
             None
         };
-        let start = self.fa_offset(caches, Qwen3NextCache::offset);
+
+        // SSM mask: for linear attention layers
+        // None means all tokens are valid, which covers:
+        // - Generation (L=1): single token always valid
+        // - Full prefill (no prior cache): all tokens valid
+        // The only case needing a non-None SSM mask is resuming prefill after
+        // partial generation, which is rare and can be added later.
+
+        let start = self.fa_offset(caches, HybridLayerCache::layer_offset);
         let h = self.run_visits(
             h,
             caches.len(),
@@ -3928,6 +3990,11 @@ impl Qwen35Model {
                 layer.forward(h, mask, &mut caches[visit], position_ids)
             },
         );
+
+        let h = match last_pos {
+            Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),
+            None => h,
+        };
         self.norm.forward(&h)
     }
 
@@ -5006,9 +5073,7 @@ impl LanguageModel for Qwen35Model {
             ));
         }
         for (row_idx, row) in rows.iter().enumerate() {
-            self.check_state_row(row_idx, row)?;
-            self.check_positions(self.row_position(row), shape[1])
-                .map_err(|reason| format!("Qwen 3.5 forward: row {row_idx}: {reason}"))?;
+            self.check_forward_row(row_idx, row, shape[1])?;
         }
         if let [state] = rows {
             return Ok(self.forward_with_mrope_state(
