@@ -519,13 +519,15 @@ impl IncrementalToolCallStreamer {
                     Prefix::No => {}
                 }
             }
-            if literal
-                && self.literal_tool_calls
-                && prefix_state(rest, TOOL_CALL_OPEN) == Prefix::Full
-            {
-                // A spelled Qwen `<tool_call>` is visible text (#3933).
+            if literal && self.literal_tool_calls {
+                // With Qwen4 tool-call provenance only the `<tool_call>`
+                // control id opens a call (#3933): a spelled `<tool_call>`,
+                // and any other family's opener or bare JSON, is visible text.
+                if partial {
+                    return (Mode::Outer, consumed_or_more(i));
+                }
                 self.at_start = false;
-                i += TOOL_CALL_OPEN.len();
+                i += rest.chars().next().map_or(1, char::len_utf8);
                 continue 'scan;
             }
             // Only the family the stream committed to can add calls: the

@@ -1103,11 +1103,15 @@ impl StreamFilter {
             action,
             DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
         );
+        // With Qwen4 tool-call provenance only the `<tool_call>` control id
+        // opens a call, so every family's call delimiter spelled in text
+        // (`[TOOL_CALLS]`, `<|python_tag|>`, ...) stays visible too.
         let tool_call = self.literal_tool_calls
             && matches!(
-                (delim, action),
-                ("<tool_call>", DelimiterAction::EnterToolCall)
-                    | ("</tool_call>", DelimiterAction::ExitToolCall)
+                action,
+                DelimiterAction::EnterToolCall
+                    | DelimiterAction::ExitToolCall
+                    | DelimiterAction::EnterInklingInvoke
             );
         if !(thinking || tool_call) || self.literal_spans.is_empty() {
             return self.buffer.find(delim);

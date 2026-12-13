@@ -134,3 +134,36 @@ async fn an_angle_bracket_stop_string_keeps_text_matching_when_streamed() {
         assert_eq!(reply.calls[0].1, json!({"city": "Seoul"}), "{label}");
     }
 }
+
+/// Other families' call grammars, spelled in a Qwen4 reply. With tool-call
+/// provenance only the `<tool_call>` control id opens a call, so none of
+/// these may become one on any route, streamed or not.
+const OTHER_FAMILY_CALLS: &[&str] = &[
+    r#"{"name": "get_weather", "arguments": {"city": "Seoul"}}"#,
+    r#"Try [get_weather(city="Seoul")] now."#,
+    r#"[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Seoul"}}]"#,
+    r#"<|python_tag|>{"name": "get_weather", "parameters": {"city": "Seoul"}}"#,
+    r#"<invoke name="get_weather"><parameter name="city">Seoul</parameter></invoke>"#,
+    r#"<|tool_call_start|>[get_weather(city="Seoul")]<|tool_call_end|>"#,
+    r#"<|tool_call>call:get_weather{city:<|"|>Seoul<|"|>}<tool_call|>"#,
+    concat!(
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0",
+        r#"<|tool_call_argument_begin|>{"city": "Seoul"}<|tool_call_end|>"#,
+        "<|tool_calls_section_end|>"
+    ),
+];
+
+#[tokio::test]
+async fn other_family_call_grammars_stay_text_on_every_route() {
+    for &answer in OTHER_FAMILY_CALLS {
+        for route in Route::ALL {
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let (reply, raw) = reply(answer, route, stream, &[]).await;
+                assert!(reply.calls.is_empty(), "{label}: {:?}", reply.calls);
+                assert_eq!(reply.body, answer, "{label}");
+                assert_no_tool_finish(&raw, &label);
+            }
+        }
+    }
+}

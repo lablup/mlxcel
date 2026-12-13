@@ -128,7 +128,10 @@ impl LiteralThinkMask {
                 text.match_indices(FUNCTION_OPEN)
                     .map(|(pos, _)| pos)
                     .filter(|&pos| {
-                        !structural(pos) && !blocks.iter().any(|block| block.contains(&pos))
+                        // `blocks` is sorted and disjoint: one binary search
+                        // per header keeps a many-call reply linear-log.
+                        let index = blocks.partition_point(|block| block.end <= pos);
+                        !structural(pos) && !blocks.get(index).is_some_and(|b| b.contains(&pos))
                     })
                     .map(|pos| pos + 1),
             );
@@ -220,12 +223,17 @@ fn structural_tool_blocks(text: &str, structural: &impl Fn(usize) -> bool) -> Ve
     blocks
 }
 
+/// The state of the Qwen4 parse running on this thread: the argument mask,
+/// whether the reply carries control-id provenance, and whether that
+/// provenance covers `<tool_call>` / `</tool_call>` too.
+type ParseState = (Option<char>, bool, bool);
+
 thread_local! {
-    static ACTIVE_PARSE: Cell<(Option<char>, bool)> = const { Cell::new((None, false)) };
+    static ACTIVE_PARSE: Cell<ParseState> = const { Cell::new((None, false, false)) };
 }
 
 struct ParseScope {
-    previous: (Option<char>, bool),
+    previous: ParseState,
     // The guard must restore the mark on the thread where it was installed.
     _thread: PhantomData<*mut ()>,
 }
@@ -247,6 +255,13 @@ pub(crate) fn has_qwen4_parse_provenance() -> bool {
     ACTIVE_PARSE.get().1
 }
 
+/// Whether the running parse is a Qwen4 reply whose tool-call delimiters
+/// follow control-id provenance (#3933). Only a structural `<tool_call>`
+/// block can then hold a call, so no other family's call grammar applies.
+pub(crate) fn has_qwen4_tool_call_provenance() -> bool {
+    ACTIVE_PARSE.get().2
+}
+
 /// The masked reply of a Qwen4 request, ready to shape.
 ///
 /// `text` is the reply to hand to the shaping code: the masked form when the
@@ -255,6 +270,7 @@ pub(crate) struct ShapingText<'a> {
     pub(crate) text: Cow<'a, str>,
     pub(crate) mask: Option<LiteralThinkMask>,
     has_provenance: bool,
+    tool_call_provenance: bool,
 }
 
 impl<'a> ShapingText<'a> {
@@ -311,16 +327,19 @@ impl<'a> ShapingText<'a> {
 
     fn with_ranges(raw: &'a str, ranges: Option<&[Range<usize>]>, tool_calls: bool) -> Self {
         let has_provenance = ranges.is_some();
+        let tool_call_provenance = has_provenance && tool_calls;
         match ranges.and_then(|ranges| LiteralThinkMask::mask_with(raw, ranges, tool_calls)) {
             Some((mask, text)) => Self {
                 text: Cow::Owned(text),
                 mask: Some(mask),
                 has_provenance,
+                tool_call_provenance,
             },
             None => Self {
                 text: Cow::Borrowed(raw),
                 mask: None,
                 has_provenance,
+                tool_call_provenance,
             },
         }
     }
@@ -328,7 +347,11 @@ impl<'a> ShapingText<'a> {
     /// Expose Qwen4 provenance and the argument mask during a synchronous parse.
     pub(crate) fn parse_scope(&self) -> impl Drop {
         ParseScope {
-            previous: ACTIVE_PARSE.replace((self.mask.map(|mask| mask.mark), self.has_provenance)),
+            previous: ACTIVE_PARSE.replace((
+                self.mask.map(|mask| mask.mark),
+                self.has_provenance,
+                self.tool_call_provenance,
+            )),
             _thread: PhantomData,
         }
     }

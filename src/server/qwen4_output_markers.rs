@@ -37,7 +37,10 @@
 //! The tool-call half covers `<tool_call>` / `</tool_call>` when both are
 //! single tokens of the loaded vocabulary (248058 / 248059 on the released
 //! checkpoints); with tool-call provenance a `<function=` header outside a
-//! real `<tool_call>` block is text too. Otherwise, and for requests that
+//! real `<tool_call>` block is text too, and so is every other family's call
+//! grammar (`[TOOL_CALLS]`, `<|python_tag|>`, bare JSON, pythonic lists, ...),
+//! which the parser, the stream filter and the incremental streamer stop
+//! recognizing for such a reply. Otherwise, and for requests that
 //! fall back to marker matching (see [`stream_controls`], router frames
 //! without ids, token events without an id), tool-call markers keep their
 //! text matching. `<|im_end|>` arrives as text pieces too (it is never cut:
@@ -58,7 +61,9 @@ use crate::tokenizer::{MlxcelTokenizer, ThinkingMarkers};
 mod literal_mask;
 #[cfg(test)]
 pub(crate) use literal_mask::{LiteralThinkMask, free_private_use_char};
-pub(crate) use literal_mask::{ShapingText, has_qwen4_parse_provenance, unmask_xml_param};
+pub(crate) use literal_mask::{
+    ShapingText, has_qwen4_parse_provenance, has_qwen4_tool_call_provenance, unmask_xml_param,
+};
 
 /// The two Qwen-style thinking markers.
 const THINK_OPEN: &str = "<think>";

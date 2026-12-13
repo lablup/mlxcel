@@ -129,13 +129,56 @@ fn strip_thinking(text: &str) -> String {
 /// Used by: tool_calls::parser
 fn clean_content_markers(text: &str) -> String {
     let text = atem::strip_atem_markup(text);
+    // Only a structural `<tool_call>` block is call syntax in a Qwen4 reply
+    // with tool-call provenance (#3933), and spelled ones are masked. Other
+    // families' call blocks there are text the model wrote, which the stream
+    // filter delivers as content too, so they are kept.
+    let text = if crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance() {
+        strip_hermes_tool_blocks(&text)
+    } else {
+        strip_tool_blocks(&text)
+            .replace("<|tool_call>", "")
+            .replace("<tool_call|>", "")
+    };
+    text.replace("<turn|>", "")
+        .replace("<|turn>", "")
+        .replace("<|think|>", "")
+        .replace("<channel|>", "")
+        .replace("<|channel>", "")
+        .replace("<|message_model|>", "")
+        .replace("<|content_text|>", "")
+        .replace("<|end_message|>", "")
+        // Kimi K3: a stray `response` tag when the model closed the channel
+        // without opening it, or opened it without closing, and the outer
+        // per-turn `message` close, which the model always emits (#1743
+        // security review: it is in no strip table upstream of this one and
+        // was reaching `message.content` verbatim).
+        .replace("<|open|>response<|sep|>", "")
+        .replace("<|close|>response<|sep|>", "")
+        .replace("<|close|>message<|sep|>", "")
+        // Answer wrappers (#2394): Aya Vision `<|START_RESPONSE|>` /
+        // `<|END_RESPONSE|>`, GLM-4.xV `<|begin_of_box|>` / `<|end_of_box|>`.
+        // Mirrors the `Strip` rows in the streaming `CHAT_DELIMITERS`.
+        .replace("<|START_RESPONSE|>", "")
+        .replace("<|END_RESPONSE|>", "")
+        .replace("<|begin_of_box|>", "")
+        .replace("<|end_of_box|>", "")
+        .replace("<|eom|>", "")
+        .replace("<|eot|>", "")
+        .trim()
+        .to_string()
+}
+
+/// Drop every family's tool-call block that did not become a call, as the
+/// streaming filter suppresses it (see [`clean_content_markers`]).
+fn strip_tool_blocks(text: &str) -> String {
     // Kimi K3: a leftover tool-call block, contents included, reaches this
     // pass on the no-tools request path (`should_parse_tool_calls` is false,
     // so `try_kimi_k3` never runs) or when the claim predicate in
     // `formats::try_kimi_k3` declined. Dropped whole so it agrees with what
     // the streaming `CHAT_DELIMITERS` table suppresses for the same markers
     // (#1743 security review).
-    let text = formats::strip_kimi_k3_tools_block(&text);
+    let text = formats::strip_kimi_k3_tools_block(text);
     // Hermes: a `<tool_call>` block that reached this pass was not parsed into
     // a call (no-tools request, unknown function, malformed or unclosed JSON).
     // The streaming filter suppresses it in every one of those cases, so the
@@ -164,36 +207,7 @@ fn clean_content_markers(text: &str) -> String {
     // Inkling: an invoke message that did not become a call (no-tools
     // request, unknown function, malformed body) is dropped whole, as the
     // streaming filter suppresses it.
-    let text = inkling::strip_invoke_messages(&text);
-    text.replace("<turn|>", "")
-        .replace("<|turn>", "")
-        .replace("<|think|>", "")
-        .replace("<channel|>", "")
-        .replace("<|channel>", "")
-        .replace("<|tool_call>", "")
-        .replace("<tool_call|>", "")
-        .replace("<|message_model|>", "")
-        .replace("<|content_text|>", "")
-        .replace("<|end_message|>", "")
-        // Kimi K3: a stray `response` tag when the model closed the channel
-        // without opening it, or opened it without closing, and the outer
-        // per-turn `message` close, which the model always emits (#1743
-        // security review: it is in no strip table upstream of this one and
-        // was reaching `message.content` verbatim).
-        .replace("<|open|>response<|sep|>", "")
-        .replace("<|close|>response<|sep|>", "")
-        .replace("<|close|>message<|sep|>", "")
-        // Answer wrappers (#2394): Aya Vision `<|START_RESPONSE|>` /
-        // `<|END_RESPONSE|>`, GLM-4.xV `<|begin_of_box|>` / `<|end_of_box|>`.
-        // Mirrors the `Strip` rows in the streaming `CHAT_DELIMITERS`.
-        .replace("<|START_RESPONSE|>", "")
-        .replace("<|END_RESPONSE|>", "")
-        .replace("<|begin_of_box|>", "")
-        .replace("<|end_of_box|>", "")
-        .replace("<|eom|>", "")
-        .replace("<|eot|>", "")
-        .trim()
-        .to_string()
+    inkling::strip_invoke_messages(&text)
 }
 
 /// Strip GLM-4.1V-Thinking's `<answer>` / `</answer>` wrapper from cleaned
@@ -623,8 +637,12 @@ fn parse_with_origins(
     // thinking pass, which would otherwise pair a thinking open with the
     // close of a later call. Qwen4 can first exclude reasoning using its own
     // control markers. The remaining text goes through the usual cleanup.
+    // A Qwen4 reply whose tool-call delimiters follow control-id provenance
+    // (#3933) can hold a call only inside a structural `<tool_call>` block:
+    // every other family's call grammar there is text the model spelled.
+    let qwen4_tool_calls = crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance();
     let mut qwen4_visible = None;
-    if raw_output.contains(inkling::INVOKE) {
+    if !qwen4_tool_calls && raw_output.contains(inkling::INVOKE) {
         let qwen4 = crate::server::qwen4_output_markers::has_qwen4_parse_provenance();
         let spans = if qwen4 {
             qwen4_inkling_spans(raw_output, primed_open_thinking)
@@ -683,7 +701,9 @@ fn parse_with_origins(
     // to `content` and the `tools` section to tool calls, so returning its
     // result unconditionally is what keeps XTML markup out of the content on
     // the no-tool-call path.
-    if let Some(result) = formats::try_kimi_k3(text).or_else(|| formats::try_harmony(text)) {
+    if !qwen4_tool_calls
+        && let Some(result) = formats::try_kimi_k3(text).or_else(|| formats::try_harmony(text))
+    {
         return finish_parse(result, tools);
     }
 
@@ -715,6 +735,18 @@ fn parse_with_origins(
         Plain(formats::try_generic_json), // {"name": ..., "arguments": ...}
         Plain(formats::try_command_r), // Action: / Action Input: is the least specific
     ];
+    // The bodies a structural Qwen `<tool_call>` can carry. Spelled
+    // `<tool_call>` and stray `<function=` text is already masked.
+    let qwen4_parsers: &[FormatParser] = &[
+        Plain(formats::try_hermes),
+        Plain(formats::try_functionary_v31),
+        WithTools(formats::try_qwen3_coder),
+    ];
+    let parsers = if qwen4_tool_calls {
+        qwen4_parsers
+    } else {
+        parsers
+    };
 
     // A request without tools never fails, so a parser that only rejected
     // regions falls through to the plain-content path, as does an
