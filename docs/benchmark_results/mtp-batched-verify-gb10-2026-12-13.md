@@ -123,8 +123,11 @@ slower than classic decode. Acceptance is identical in every drafter run
 (79.3 percent, 2.38 accepted drafts per round), as it must be when the verify
 logits are.
 
-A fourth Nemotron-H round on the final build gave 13.2 classic, 10.2 with the
-chain, 11.3 with the block verify and 13.2 for the null arm.
+The three Nemotron-H rounds above, and the sub-operation and cost surveys,
+ran on an intermediate build with the same verify forward and an earlier form
+of the probe. A fourth Nemotron-H round on the final build gave 13.2 classic,
+10.2 with the chain, 11.3 with the block verify and 13.2 for the null arm; the
+Mellum rounds are all on the final build.
 
 Mellum: the block verify is ahead of the chain in every round by 1.2 to 4.6
 tok/s, but the null arm moves by up to 3.0 tok/s on this loaded host, so only
@@ -142,7 +145,7 @@ every drafter run.
   tails were rolled back), the decode-step chain, and the block verify at
   block 4 (155 of 299 accepted).
 - Mellum, 2,563-token prompt: two classic runs differ from each other, so
-  identity cannot be decided there (see the next section).
+  identity cannot be decided there (see the section on reproducibility).
 - Nemotron-H, `Write a quicksort in Python.`: the generated text is
   byte-identical for classic, the block verify at block 4 (179 of 231 drafts
   accepted, so 52 rejected drafts were rolled back) and the decode-step chain.
@@ -158,32 +161,55 @@ burst on this host and the requests run classic decode):
 - Nemotron-H: both responses are identical; the chat request ran 63 rounds
   with 137 of 187 drafts accepted, the completion 42 rounds with 118 of 124.
 
-## Classic decode is not reproducible past about 1000 tokens on Mellum
+## Classic decode is not reproducible from 256 tokens of context on Mellum
 
-While building the probe, a draw with a 1000-token prompt declined at random
-for every verify mode, the decode-step chain included. The cause is not in the
-speculative path. `mellum_decode_reproducibility` prefills the same prompt on
-separate fresh states and runs four classic decode steps on each
-(`MellumModel::forward_with_caches`, one evaluated step at a time), comparing
-the logits of each step with a reference run:
+While building the probe, draws with a long prompt declined at random for
+every verify mode, the decode-step chain included. The cause is not in the
+speculative path, and it is not new in this branch.
 
-| Prompt tokens | Repeat 1, differing logit bytes per step | Repeat 2 |
-|---|---|---|
-| 16 | 0, 0, 0, 0 | 0, 0, 0, 0 |
-| 600 | 0, 0, 0, 0 | 0, 0, 0, 0 |
-| 1000 | 0, 22834, 11999, 103601 | 0, 0, 11253, 29349 |
-| 1023 | 0, 0, 0, 0 | 0, 0, 0, 0 |
-| 1500 | 0, 0, 0, 0 | 0, 0, 42866, 103092 |
+`mellum_decode_reproducibility` prefills the same prompt on separate fresh
+states and runs four classic decode steps on each
+(`MellumModel::forward_with_caches`), comparing the logits of each step with a
+reference run. Five repeats per prompt length (two evaluated step by step, two
+built lazily, one inside the lookahead scope), counting the repeats in which
+any step differs:
 
-The first step always reproduces, and so does a prefill followed by one step
-(0 differing bytes in 3 repeats at 16, 600, 1023 and 1032 tokens). Later steps
-do not, in some runs, at 1000 tokens and above. `MLXCEL_KV_INPLACE_WRITE=0`
-does not change it. This matches the note in the #3868 report that two
-classic-server runs on a 1,828-token prompt differed from each other, and it
-is why the Mellum probe uses short draws only: a long-context reference is not
-a reference on this host. The rotating cache's wrap point inside a verify
-block is covered by the tiny-model tests instead, which hold the block forward
-to the classic chain's bytes. The root cause is not investigated here.
+| Prompt tokens | 200 | 240 | 256 | 257 | 260 | 280 | 320 | 400 | 480 | 600 | 800 | 1000 | 1500 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Repeats that differ, of 5 | 0 | 0 | 5 | 0 | 1 | 3 | 0 | 1 | 0 | 0 | 0 | 5 | 1 |
+
+Below 256 tokens every repeat is byte-identical. At 256, which is the KV
+cache's growth step, four of five repeats differ already at the first step
+(50760 of 196608 logit bytes) and all five by the second. Above it the
+difference appears in some runs and not in others, usually from the second or
+third step on. `MLXCEL_KV_INPLACE_WRITE=0` does not change it (checked at 1000
+and 1500 tokens).
+
+Two controls say this predates the branch:
+
+- A `mlxcel` binary built from the main tree on 2026-12-10, without any of this
+  work, generates two different texts in three classic runs of the 2,563-token
+  prompt, and the same text as the branch on the 15-token prompt.
+- The #3868 report already notes that two classic-server runs on its
+  1,828-token prompt differed from each other.
+
+Consequences for this change:
+
+- The block-versus-chain probe is only decidable below 256 tokens of context.
+  Over 30 prompt lengths from 20 to 600, the byte-identical plan and the
+  decode-step chain both pass at every length up to 240 (blocks 2 and 4) and
+  both fail at similar rates from 260 on (5 and 10 of 30 for the plan, 4 and
+  12 of 30 for the chain), which is the reference moving, not the verify.
+  The Mellum gate therefore uses 16-token draws. At blocks 15 and 16 the
+  probe's own walk crosses 256 tokens, so the gate may decline MTP there.
+- The rotating cache's wrap point inside a verify block is covered by the
+  tiny-model tests, which hold the block forward to the classic chain's bytes
+  with the wrap point inside the block and past it.
+- Past the window the block verify costs less than the chain, not more: after
+  an 1100-token prompt, 1.57 against 1.93 steps at block 2 and 2.74 against
+  3.76 at block 4.
+
+The root cause is not investigated here and deserves its own issue.
 
 ## What would change the result
 

@@ -33,16 +33,16 @@
 //! A draw past the 1024-token sliding window would put the rotating cache's
 //! wrap point inside a verify block, but it cannot serve as a reference on
 //! every backend: on GB10 the classic decode loop itself is not reproducible
-//! at that context length with the BF16 checkpoint (repeat runs of the same
-//! 1000-token prefill and four classic decode steps differ from each other
-//! from the second or third step on, with no speculative code involved; see
-//! `mellum_decode_reproducibility`), so a long draw declines at random
-//! whatever the verify does. The wrap is covered where it
-//! can be decided: both verify forwards write every row as the decode step's
-//! own single-token append, and the tiny-model tests hold the block forward
-//! to the classic chain's bytes with the wrap point inside the block and
-//! past it. [`MellumWrapper::probe_block_chain_exactness_at`] probes any
-//! prompt length for a survey.
+//! with the BF16 checkpoint once the context reaches 256 tokens (repeat runs
+//! of the same prefill and four classic decode steps differ from each other,
+//! with no speculative code involved; see `mellum_decode_reproducibility`
+//! and `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`), so a
+//! long draw declines at random whatever the verify does. The wrap is
+//! covered where it can be decided: both verify forwards write every row as
+//! the decode step's own single-token append, and the tiny-model tests hold
+//! the block forward to the classic chain's bytes with the wrap point inside
+//! the block and past it. [`MellumWrapper::probe_block_chain_exactness_at`]
+//! probes any prompt length for a survey.
 
 use mlxcel_core::cache::LayerState;
 
