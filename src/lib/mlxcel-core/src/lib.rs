@@ -5180,6 +5180,10 @@ pub mod native_env;
 #[path = "native_env_tests.rs"]
 mod native_env_tests;
 
+#[cfg(test)]
+#[path = "affine_qmv_tc_tests.rs"]
+mod affine_qmv_tc_tests;
+
 /// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
 pub mod hadamard;
 pub mod layers;

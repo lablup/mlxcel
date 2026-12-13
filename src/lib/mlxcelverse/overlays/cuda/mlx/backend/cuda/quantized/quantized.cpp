@@ -58,6 +58,17 @@
 
 namespace mlx::core {
 
+// Defined in the mlxcel overlay of qmm/qmv.cu.
+bool affine_qmv_tc(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder);
+
 // Defined in the mlxcel overlay of qmm/fp_qmv.cu.
 void mlxcel_nvfp4_tensor_amax(
     const array& x,
@@ -694,6 +705,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto trace = [&](const char* path) {
     trace_quantized_matmul_path(path, cc_major, cc_minor);
   };
+
+  // [mlxcel] 1 to 64 rows of a 4-bit affine product on compute capability
+  // 10.x: the tensor-core matrix-vector kernel in qmm/qmv.cu reads the
+  // weight once for every row, in place of qmv, multirow qmv and qmm_sm80.
+  if (mode_ == QuantizationMode::Affine && biases && transpose_ &&
+      affine_qmv_tc(x, w, scales, *biases, out, bits_, group_size_, encoder)) {
+    trace("affine_qmv_tc");
+    return;
+  }
 
   if (can_use_qmm_sm90) {
     if (can_use_qmv && (M == 1 && B == 1 && N <= 16384 && K <= 16384)) {

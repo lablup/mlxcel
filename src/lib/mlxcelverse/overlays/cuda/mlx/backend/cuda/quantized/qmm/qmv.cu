@@ -29,6 +29,11 @@
 // names rather than whole. `gather_qmv_kernel` reads expert
 // `w_idx = rhs_indices[l]` of each stack, through `qmv_kernel_impl`'s
 // `(row + n * w_batch)` offset, and nothing else of it.
+//
+// Fourth mlxcel change (Gemma 4 sm_100 report Step 105): `affine_qmv_tc` at the
+// end of the file, a tensor-core 4-bit affine matrix-vector kernel for 1 to 64
+// rows on compute capability 10.x, which `QuantizedMatmul::eval_gpu` tries
+// before qmv, multirow qmv and qmm_sm80 (see its comment for the contract).
 
 #include "mlx/backend/cuda/device/cute_dequant.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -36,6 +41,8 @@
 #include "mlx/dtype_utils.h"
 
 #include <cooperative_groups.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cooperative_groups/reduce.h>
 
 #include <cstdlib>
@@ -1347,6 +1354,436 @@ void gather_qmv(
               });
         });
   });
+}
+
+// [mlxcel] Tensor-core affine 4-bit matrix-vector product for 1 to 64 input
+// rows against one 2D weight on compute capability 10.x (B200, B300).
+//
+// `qmv` dequantizes on CUDA cores one 8-byte weight load per lane per step and
+// accumulates 4-bit products in the activation dtype; on a B200 it streamed a
+// Qwen3-4B projection at 0.6 to 1 TB/s against 1.9 to 2.7 TB/s for the NVFP4
+// tensor-core kernel (`fp_qmv_tc_single`) on the same shapes, and `qmm_sm80`
+// took 70 to 230 us for 8 to 64 rows of one Qwen3-4B MLP projection. This
+// kernel uses `fp_qmv_tc_single`'s layout: a block owns 16 weight rows, its
+// warps split K in 128-column steps, and lane (g, t) loads 16 bytes (32
+// values) of rows g and g + 8 per step, `nv` steps before any arithmetic.
+// Each pair of nibbles becomes `1024 + q` (f16) or `128 + q` (bf16) by one
+// mask and OR, minus the constant, exact; `q * scale + bias` is then one
+// fused multiply-add in the activation dtype (one rounding, where `qmv` rounds
+// the product and the sum separately), and `mma.sync m16n8k16` multiplies it
+// by the activations with fp32 accumulation. The nibble order inside a word
+// pairs values (i, i + 4), so each lane permutes its activations the same way
+// with two byte permutes per pair of registers. Input row j rides in mma
+// column j % 8 of tile j / 8, every tile shares the dequantized fragment, and
+// a row's k order, warp split and sum are the same whatever the row count, so
+// a row is bit-identical alone or in a batch of up to 64 (a verify block
+// matches the decode steps it replaces).
+//
+// Selection (`affine_qmv_tc`): compute capability 10.x, 4-bit affine with
+// biases, group size 32, 64 or 128, f16 or bf16, K % 128 == 0, N % 16 == 0,
+// rows up to `MLXCEL_AFFINE_QMV_TC_MAX_ROWS` (default 64; 0 disables). It changes the
+// numerics against `qmv` (fp32 accumulation, one rounding of the dequantized
+// weight); `MLXCEL_AFFINE_QMV_TC=0` restores the stock kernels.
+namespace cu {
+
+constexpr int aqmv_rows = 16;
+constexpr int aqmv_k_step = 128;
+
+template <typename T>
+struct aqmv_traits;
+
+template <>
+struct aqmv_traits<__half> {
+  // f16 1024.0: 1024 + q for q < 16 is exact.
+  static constexpr uint32_t magic = 0x64006400u;
+  __device__ __forceinline__ static uint32_t dequant(
+      uint32_t q2,
+      uint32_t s2,
+      uint32_t b2) {
+    const uint32_t m = magic;
+    __half2 v = __hsub2(
+        *reinterpret_cast<const __half2*>(&q2),
+        *reinterpret_cast<const __half2*>(&m));
+    __half2 r = __hfma2(
+        v,
+        *reinterpret_cast<const __half2*>(&s2),
+        *reinterpret_cast<const __half2*>(&b2));
+    return *reinterpret_cast<uint32_t*>(&r);
+  }
+  __device__ __forceinline__ static void
+  mma(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+};
+
+template <>
+struct aqmv_traits<__nv_bfloat16> {
+  // bf16 128.0: 128 + q for q < 16 is exact (eight significant bits).
+  static constexpr uint32_t magic = 0x43004300u;
+  __device__ __forceinline__ static uint32_t dequant(
+      uint32_t q2,
+      uint32_t s2,
+      uint32_t b2) {
+    const uint32_t m = magic;
+    __nv_bfloat162 v = __hsub2(
+        *reinterpret_cast<const __nv_bfloat162*>(&q2),
+        *reinterpret_cast<const __nv_bfloat162*>(&m));
+    __nv_bfloat162 r = __hfma2(
+        v,
+        *reinterpret_cast<const __nv_bfloat162*>(&s2),
+        *reinterpret_cast<const __nv_bfloat162*>(&b2));
+    return *reinterpret_cast<uint32_t*>(&r);
+  }
+  __device__ __forceinline__ static void
+  mma(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+};
+
+__device__ __forceinline__ uint4 aqmv_load_stream(const void* p) {
+  uint4 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(p));
+  return r;
+}
+
+// `nt` tiles of 8 input rows; `warps` warps split K, each loading `nv` steps
+// before using any.
+template <typename T, int warps, int nv, int nt>
+__global__ __launch_bounds__(WARP_SIZE* warps) void affine_qmv_tc(
+    const uint32_t* __restrict__ mat,
+    const T* __restrict__ scales,
+    const T* __restrict__ biases,
+    const T* __restrict__ vec,
+    T* __restrict__ out,
+    int rows,
+    int cols,
+    int rows_x,
+    int group_size) {
+  using traits = aqmv_traits<T>;
+  // Up to eight warps' partials; warps w + 8, w + 16, ... fold into warp w
+  // first, in that order.
+  constexpr int pw = warps > 8 ? 8 : warps;
+  __shared__ float partial[pw][aqmv_rows][8 * nt];
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int g = lane / 4;
+  const int t = lane % 4;
+  const int row0 = blockIdx.x * aqmv_rows;
+  const int packed_cols = cols / 8;
+  const int groups = cols / group_size;
+  const uint32_t* w_g = mat + size_t(row0 + g) * packed_cols;
+  const uint32_t* w_h = mat + size_t(row0 + g + 8) * packed_cols;
+  const T* s_g = scales + size_t(row0 + g) * groups;
+  const T* s_h = scales + size_t(row0 + g + 8) * groups;
+  const T* b_g = biases + size_t(row0 + g) * groups;
+  const T* b_h = biases + size_t(row0 + g + 8) * groups;
+  // Input row of this lane's mma column in each tile (out of range: zeros).
+  const T* x_row[nt];
+  bool x_on[nt];
+#pragma unroll
+  for (int j = 0; j < nt; ++j) {
+    const int r = 8 * j + g;
+    x_on[j] = r < rows_x;
+    x_row[j] = vec + size_t(x_on[j] ? r : 0) * cols;
+  }
+  float c[nt][4] = {};
+  const int iters = cols / (aqmv_k_step * nv);
+  for (int it = warp; it < iters; it += warps) {
+    uint4 wa_v[nv], wb_v[nv];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * aqmv_k_step + 32 * t;
+      wa_v[v] = aqmv_load_stream(w_g + k / 8);
+      wb_v[v] = aqmv_load_stream(w_h + k / 8);
+    }
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * aqmv_k_step + 32 * t;
+      // The lane's 32 columns lie in one group (group_size >= 32).
+      const int gi = k / group_size;
+      auto pair = [](T h) {
+        uint32_t u = *reinterpret_cast<const uint16_t*>(&h);
+        return u | (u << 16);
+      };
+      const uint32_t sa = pair(s_g[gi]), sb = pair(s_h[gi]);
+      const uint32_t ba = pair(b_g[gi]), bb = pair(b_h[gi]);
+      const uint32_t* qa = reinterpret_cast<const uint32_t*>(&wa_v[v]);
+      const uint32_t* qb = reinterpret_cast<const uint32_t*>(&wb_v[v]);
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        // Word w holds columns k + 8w .. k + 8w + 7, value i at bits 4i;
+        // pair p is values (p, p + 4).
+        uint32_t ra[4], rb[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          ra[p] = traits::dequant(
+              ((qa[w] >> (4 * p)) & 0x000F000Fu) | traits::magic, sa, ba);
+          rb[p] = traits::dequant(
+              ((qb[w] >> (4 * p)) & 0x000F000Fu) | traits::magic, sb, bb);
+        }
+        const uint32_t a0[4] = {ra[0], rb[0], ra[1], rb[1]};
+        const uint32_t a1[4] = {ra[2], rb[2], ra[3], rb[3]};
+#pragma unroll
+        for (int j = 0; j < nt; ++j) {
+          uint4 xv = x_on[j]
+              ? *reinterpret_cast<const uint4*>(x_row[j] + k + 8 * w)
+              : make_uint4(0, 0, 0, 0);
+          // (x0, x4), (x1, x5), (x2, x6), (x3, x7).
+          const uint32_t x04 = __byte_perm(xv.x, xv.z, 0x5410);
+          const uint32_t x15 = __byte_perm(xv.x, xv.z, 0x7632);
+          const uint32_t x26 = __byte_perm(xv.y, xv.w, 0x5410);
+          const uint32_t x37 = __byte_perm(xv.y, xv.w, 0x7632);
+          traits::mma(c[j], a0, x04, x15);
+          traits::mma(c[j], a1, x26, x37);
+        }
+      }
+    }
+  }
+  auto store = [&](int pwi, bool add) {
+#pragma unroll
+    for (int j = 0; j < nt; ++j) {
+      float* r0 = &partial[pwi][g][8 * j + 2 * t];
+      float* r8 = &partial[pwi][g + 8][8 * j + 2 * t];
+      r0[0] = add ? c[j][0] + r0[0] : c[j][0];
+      r0[1] = add ? c[j][1] + r0[1] : c[j][1];
+      r8[0] = add ? c[j][2] + r8[0] : c[j][2];
+      r8[1] = add ? c[j][3] + r8[1] : c[j][3];
+    }
+  };
+  if constexpr (warps > 8) {
+    if (warp < 8) {
+      store(warp, false);
+    }
+#pragma unroll
+    for (int fold = 1; fold < warps / 8; ++fold) {
+      __syncthreads();
+      if (warp / 8 == fold) {
+        store(warp % 8, true);
+      }
+    }
+  } else {
+    store(warp, false);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < aqmv_rows * rows_x; i += WARP_SIZE * warps) {
+    const int r = i % aqmv_rows;
+    const int xr = i / aqmv_rows;
+    float v = 0.0f;
+#pragma unroll
+    for (int w = 0; w < pw; ++w) {
+      v += partial[w][r][xr];
+    }
+    out[size_t(xr) * rows + row0 + r] = static_cast<T>(v);
+  }
+}
+
+} // namespace cu
+
+// Whether the affine tensor-core kernel may take a call, and its row ceiling.
+int affine_qmv_tc_max_rows() {
+  static const int v = [] {
+    const char* e = std::getenv("MLXCEL_AFFINE_QMV_TC");
+    if (e && e[0] == '0' && e[1] == '\0') {
+      return 0;
+    }
+    const char* m = std::getenv("MLXCEL_AFFINE_QMV_TC_MAX_ROWS");
+    int r = m ? std::atoi(m) : 64;
+    return r >= 0 && r <= 64 ? r : 64;
+  }();
+  return v;
+}
+
+// How a block splits K, as 10 * warps + nv; `MLXCEL_AFFINE_QMV_TC_CONFIG`
+// overrides it. Depends on N and K only, so a row's sum is the same at any row
+// count. Measured on a B200 (Qwen3-4B 4-bit, 1 and 16 rows, us):
+//
+// | shape (N x K) | 4 x 1 | 8 x 1 | 8 x 4 | 16 x 1 | 16 x 2 | 32 x 1 |
+// |---|---|---|---|---|---|---|
+// | 1024 x 2560 | 5.23 / 8.20 | 3.72 / 5.04 | 3.67 / 4.98 | 3.23 / 5.26 | 3.14 / 4.43 | 3.10 / 5.08 |
+// | 9728 x 2560 | 12.91 / 26.05 | 10.03 / 18.48 | 10.41 / 16.61 | 10.73 / 17.77 | 10.18 / 19.22 | 13.97 / 22.26 |
+// | 2560 x 9728 | 34.13 / 68.99 | 19.56 / 38.16 | 17.88 / 24.90 | 13.71 / 24.40 | 14.17 / 20.64 | 13.25 / 20.37 |
+//
+// So eight warps once the grid has 512 or more blocks of 16 rows, sixteen
+// below that, where too few blocks leave SMs idle unless each splits K wider.
+int affine_qmv_tc_config(uint32_t N, uint32_t K) {
+  static const int forced = [] {
+    const char* e = std::getenv("MLXCEL_AFFINE_QMV_TC_CONFIG");
+    int v = e ? std::atoi(e) : 0;
+    return (v == 21 || v == 22 || v == 41 || v == 42 || v == 81 || v == 82 ||
+            v == 83 || v == 84 || v == 161 || v == 162 || v == 321)
+        ? v
+        : 0;
+  }();
+  if (forced != 0) {
+    return forced;
+  }
+  const uint32_t steps = K / cu::aqmv_k_step;
+  if (N / cu::aqmv_rows >= 512) {
+    return 81;
+  }
+  return steps % 2 == 0 ? 162 : 161;
+}
+
+template <typename T, int warps, int nv>
+void affine_qmv_tc_launch(
+    int nt,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t rows_x,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  auto go = [&](auto kernel) {
+    encoder.add_kernel_node_ex(
+        kernel,
+        dim3{N / cu::aqmv_rows},
+        dim3{uint32_t(WARP_SIZE * warps)},
+        dim3{},
+        0,
+        gpu_ptr<uint32_t>(w),
+        gpu_ptr<T>(scales),
+        gpu_ptr<T>(biases),
+        gpu_ptr<T>(x),
+        gpu_ptr<T>(out),
+        int(N),
+        int(K),
+        int(rows_x),
+        group_size);
+  };
+  switch (nt) {
+    case 1:
+      go(cu::affine_qmv_tc<T, warps, nv, 1>);
+      break;
+    case 2:
+      go(cu::affine_qmv_tc<T, warps, nv, 2>);
+      break;
+    case 4:
+      go(cu::affine_qmv_tc<T, warps, nv, 4>);
+      break;
+    default:
+      go(cu::affine_qmv_tc<T, warps, nv, 8>);
+      break;
+  }
+}
+
+template <typename T>
+void affine_qmv_tc_dispatch(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t rows_x,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  const int nt = rows_x <= 8 ? 1 : rows_x <= 16 ? 2 : rows_x <= 32 ? 4 : 8;
+  auto run = [&](auto launch) {
+    launch(nt, x, w, scales, biases, out, N, K, rows_x, group_size, encoder);
+  };
+  // A step count `nv` does not divide would leave its last steps unread: take
+  // the one-step layout of the same warp count instead.
+  int config = affine_qmv_tc_config(N, K);
+  if ((K / cu::aqmv_k_step) % (config % 10) != 0) {
+    config = config / 10 * 10 + 1;
+  }
+  switch (config) {
+    case 83:
+      run(affine_qmv_tc_launch<T, 8, 3>);
+      break;
+    case 84:
+      run(affine_qmv_tc_launch<T, 8, 4>);
+      break;
+    case 82:
+      run(affine_qmv_tc_launch<T, 8, 2>);
+      break;
+    case 161:
+      run(affine_qmv_tc_launch<T, 16, 1>);
+      break;
+    case 162:
+      run(affine_qmv_tc_launch<T, 16, 2>);
+      break;
+    case 321:
+      run(affine_qmv_tc_launch<T, 32, 1>);
+      break;
+    case 81:
+      run(affine_qmv_tc_launch<T, 8, 1>);
+      break;
+    case 42:
+      run(affine_qmv_tc_launch<T, 4, 2>);
+      break;
+    case 22:
+      run(affine_qmv_tc_launch<T, 2, 2>);
+      break;
+    case 21:
+      run(affine_qmv_tc_launch<T, 2, 1>);
+      break;
+    default:
+      run(affine_qmv_tc_launch<T, 4, 1>);
+      break;
+  }
+}
+
+// [mlxcel] Takes the call when the affine tensor-core kernel applies (see
+// above); false leaves it to the stock dispatch.
+bool affine_qmv_tc(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  const uint32_t K = x.shape(-1);
+  const uint32_t N = out.shape(-1);
+  if (K == 0 || N == 0) {
+    return false;
+  }
+  const uint32_t rows_x = x.size() / K;
+  const int max_rows = affine_qmv_tc_max_rows();
+  if (rows_x < 1 || int(rows_x) > max_rows || bits != 4 ||
+      (group_size != 32 && group_size != 64 && group_size != 128) ||
+      w.ndim() != 2 || K % cu::aqmv_k_step != 0 || N % cu::aqmv_rows != 0 ||
+      (x.dtype() != bfloat16 && x.dtype() != float16) ||
+      out.dtype() != x.dtype() || scales.dtype() != x.dtype() ||
+      biases.dtype() != x.dtype() || !x.flags().row_contiguous ||
+      !w.flags().row_contiguous || !scales.flags().row_contiguous ||
+      !biases.flags().row_contiguous ||
+      int64_t(x.size()) != int64_t(rows_x) * K ||
+      encoder.device().compute_capability_major() != 10) {
+    return false;
+  }
+  out.set_data(cu::malloc_async(out.nbytes(), encoder));
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales);
+  encoder.set_input_array(biases);
+  encoder.set_input_array(x);
+  encoder.set_output_array(out);
+  if (x.dtype() == bfloat16) {
+    affine_qmv_tc_dispatch<__nv_bfloat16>(
+        x, w, scales, biases, out, N, K, rows_x, group_size, encoder);
+  } else {
+    affine_qmv_tc_dispatch<__half>(
+        x, w, scales, biases, out, N, K, rows_x, group_size, encoder);
+  }
+  return true;
 }
 
 } // namespace mlx::core

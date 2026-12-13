@@ -2063,6 +2063,62 @@ The first table's +0.6% at c=1 came from entries that change the numbers at long
 
 Validation: tactic table tests (names, value ranges, bucketing, slot overflow, profile apply) and a reachability test (an entry changes the plan `paged_ring_plan` reports, only for its bucket and geometry; with the launcher's table lookup stubbed out the test fails); kernel shape tests for Gemma 4 and Qwen 3; launcher tests `paged_fp8` 13, `head_norm_rope` 4, `gemma_norm` 7, `paged_batch` 31 pass.
 
+## Step 105: tensor-core affine 4-bit matrix-vector kernel
+
+Step 104's tactic tuner was meant to carry the affine 4-bit `qmm_sm80` change at 9 to 64 rows. Measuring first showed the problem starts at one row. Qwen3-4B 4-bit decode on this B200 ran at 158 tok/s with `qmv_kernel` at 62.5% of GPU time, and kernel time by row count (nsys, Qwen3-4B shapes, bf16, weights rotated out of L2) was:
+
+| Shape (N x K) | 1 row `qmv` | 2 rows multirow | 4 rows | 8 to 16 rows `qmm_sm80` | 64 rows |
+|---|---|---|---|---|---|
+| gate/up 9728 x 2560 | 22.3 us | 37.8 | 68.5 | 70.7 to 71.2 | 85.0 |
+| down 2560 x 9728 | 46.1 us | 75.9 | 126.6 | 228.5 to 229.7 | 274.4 |
+| k/v 1024 x 2560 | 4.25 us | 12.8 | 28.0 | 34.2 to 34.3 | 53.4 |
+
+That is 0.3 to 0.6 TB/s for the single row, and a cost that grows with the row count where one weight read should serve every row. For comparison, a max-reduction reads 14 MB in about 6 us here and the NVFP4 tensor-core kernel (`fp_qmv_tc_single`) reads 21504 x 5376 at 1.9 TB/s where affine `qmv` manages 0.96. Unrolling `qmv`'s loads (bit-identical) and the existing row blocking took gate/up to 13.7 us and down to 22 us at best, which is not the fix.
+
+`affine_qmv_tc` (overlay `quantized/qmm/qmv.cu`) uses `fp_qmv_tc_single`'s layout:
+- A block owns 16 weight rows, its warps split K in 128-column steps, and each lane loads 16 bytes of two rows per step.
+- Each nibble pair becomes `1024 + q` (f16) or `128 + q` (bf16) by a mask and an OR, minus the constant (exact). `q * scale + bias` is then one fused multiply-add in the activation dtype.
+- `mma.sync m16n8k16` multiplies with fp32 accumulation. The nibble order pairs values (i, i + 4), so each lane permutes its activations to match with two byte permutes.
+- Input row j rides in mma column j % 8 of tile j / 8, up to eight tiles share the dequantized fragment, and the block layout depends on the weight shape only. So a row is bit-identical at any row count from 1 to 64.
+
+`QuantizedMatmul::eval_gpu` tries it first for 4-bit affine on compute capability 10.x. Kernel time:
+
+| Shape | 1 row | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| gate/up 9728 x 2560 | 10.0 us | 13.1 | 13.4 | 15.3 | 18.5 | 38.2 | 58.4 |
+| down 2560 x 9728 | 14.2 us | 19.9 | 20.3 | 21.8 | 20.6 | 46.9 | 88.1 |
+| k/v 1024 x 2560 | 3.1 us | 5.3 | 5.4 | 5.6 | 4.4 | 14.1 | 25.8 |
+
+(The 2-to-64-row and 32/64-row columns were measured before the layout rule settled on eight warps above 512 blocks and sixteen below; the 1- and 16-row columns are under the final rule.) The layout sweep that set the rule:
+
+| Shape | 8 x 1 | 8 x 4 | 16 x 1 | 16 x 2 | 32 x 1 |
+|---|---|---|---|---|---|
+| 1024 x 2560, 1 / 16 rows | 3.72 / 5.04 | 3.67 / 4.98 | 3.23 / 5.26 | 3.14 / 4.43 | 3.10 / 5.08 |
+| 9728 x 2560 | 10.03 / 18.48 | 10.41 / 16.61 | 10.73 / 17.77 | 10.18 / 19.22 | 13.97 / 22.26 |
+| 2560 x 9728 | 19.56 / 38.16 | 17.88 / 24.90 | 13.71 / 24.40 | 14.17 / 20.64 | 13.25 / 20.37 |
+
+Serving (`vllm bench serve`, 512 x 128, `--parallel 32`, two rounds, kernel on / `MLXCEL_AFFINE_QMV_TC=0`):
+
+| Model | c=1 tok/s | c=8 | c=16 | c=32 |
+|---|---|---|---|---|
+| Qwen3-4B 4-bit | 311.4, 310.2 / 227.9, 227.9 | 1550.8, 1517.4 / 581.6, 581.5 | 1874.2, 1948.0 / 1000.1, 998.0 | 473.4, 477.8 / 465.8, 468.1 |
+| Gemma 3 4B 4-bit | 232.5, 236.4 / 223.9, 229.1 | 565.0, 561.0 / 542.9, 544.1 | 631.1, 629.4 / 619.7, 614.7 | 669.7, 671.0 / 444.3, 655.0 |
+
+Single-stream `mlxcel-bench-decode`: Qwen3-4B 262.6 to 306.5 and 314.7 tok/s; Gemma 3 4B 262.4 to 265.1 and 268.6. Gemma 3's matmul GPU time halves (197 to 102 ms over the run) while its wall time barely moves, so its single-stream decode and its 8-to-16-client serving (TPOT 12.8 to 22.8 ms) are bound elsewhere. Qwen3-4B's collapse at c=32 is the same in both arms. Both are open.
+
+Numerics (`examples/logit_trace`, Qwen3-4B, 8 chunks of 128 teacher-forced tokens through width-one batched decode, against a float32 oracle that `scripts/mlx_lm_logit_trace.py --float32` builds by dequantizing every layer):
+
+| Arm | top-1 disagreements with float32 | on decided positions | largest gap at a disagreement |
+|---|---|---|---|
+| `affine_qmv_tc`, 1 row | 15 / 1024 | 0 / 393 | 0.154 |
+| `affine_qmv_tc`, 4 rows | 15 / 1024 (identical trace to 1 row) | 0 / 393 | 0.154 |
+| stock (`MLXCEL_AFFINE_QMV_TC=0`), 1 and 4 rows | 19 / 1024 | 0 / 393 | 0.472 |
+| mlx-lm 0.32.2 on CUDA | 18 / 1024 | 0 / 393 | 0.126 |
+
+The kernel is closer to the weights than the kernels it replaces, and the reverted arm differs from it at 16 positions, so the trace reaches the change.
+
+Validation: `affine_qmv_tc_tests` checks the product against the dequantized weight multiplied in f32 (three shapes covering both layouts and an odd step count, groups 32/64/128, bf16 and f16, 1 to 64 rows) and checks that rows 1 to 33 of a product equal the same rows of a 64-row product, byte for byte. Making the layout depend on the row count fails the second test; that negative control also failed the first, which exposed that a forced two-step layout dropped K's last step when the step count was odd (now it falls back to one step; the module passes under forced layouts 42, 84 and 162). The existing `qmv_` (10) and `quantized` (72) tests pass; Qwen3-4B and Gemma 3 4B generate correctly.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -2175,7 +2231,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Cohort finalize: block-id hashing, results before donation | done, Step 99: 64-row finalize 20-30 to 9-11 ms, results no longer wait on donations, c=64 2915 to 2981 tok/s |
 | cuDNN plan builds for new prefill cohort sizes | done, Step 101: folded prefill attention in power-of-two row pieces, no plan builds after the first cohort, c=64 2953 to 2996 tok/s |
 | Shared-code reach of Gemma 4 kernels | done, Step 102: fused q/k norm + RoPE in `forward_split_attention` (Qwen 3, Qwen 3 MoE), Gemma sandwich norms in Gemma 2/3, bit-identical; W4A4 autotuner env renamed |
-| Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | open |
+| Affine 4-bit GEMM at 9 to 64 rows on sm_100 (`qmm_sm80`, ~80% of Qwen3-4B / Gemma 3 4B c=16 decode) | done, Step 105: `affine_qmv_tc` for 1 to 64 rows; Qwen3-4B serving c=1 +37%, c=8 2.6x, c=16 1.9x; Gemma 3 4B bound elsewhere (open) |
 | Tuning profiles and `mlxcel tune --serving` (per device and checkpoint, catalog sources) | done, Step 103: Gemma 4 B200 search keeps the defaults (no knob above 1.5%); built-in catalog entry recorded |
 | Kernel tactics per device (heads per block, GQA group, splits, ring width by row bucket) and `mlxcel tune --kernels` | done, Step 104: B200 rules already best for Gemma 4 (no exact entry; one numeric entry at 0.15%); four micro-benchmark corrections recorded |
 | c=64 measured window against SGLang (5.76 against 4.80 s) | open: prefill 27.4k against 35.2k tokens/s (attention cuDNN bf16 181 against FP8 fmha 94 ms, head norms and copies 413 against 268 ms), GPU idle 472 against 73 ms at cohort changes (64-row finalize 18 ms, done in Step 99; one- or two-row prefills ahead of the cohort: a longer admission window was within noise, Step 100) |
