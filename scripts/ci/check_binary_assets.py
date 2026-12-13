@@ -72,8 +72,8 @@ BINARY_SNIFF_BYTES = 8000
 # IndexShare checkpoint (#2964), plus the 16,528 bytes the IDOL reference
 # grew by when it gained a Metal tanh-GELU table (#3797), and the
 # 996,492-byte tiny GLM-5 Next model and mlx-vlm reference (#2403), and the
-# 355,510-byte tiny ACE-Music looped language model and reference (#3938).
-TOTAL_BUDGET_BYTES = 53_985_910
+# 440,022-byte tiny ACE-Music looped language model and reference (#3938).
+TOTAL_BUDGET_BYTES = 54_070_422
 
 
 @dataclasses.dataclass(frozen=True)

@@ -27,8 +27,8 @@ use crate::models::embedding_test_support::mlx_test_guard;
 /// How the fixture's decoder weights are held, and the largest errors allowed.
 ///
 /// float32 shows structural differences. bf16 is what the release uses; there
-/// the two runtimes may round differently, by steps of 1/16 at this fixture's
-/// logit range.
+/// the Qwen 3.5 layers round differently in the two runtimes, already before
+/// the loop, by steps of 1/16 at this fixture's logit range.
 struct Precision {
     kind: i32,
     /// Prefix of this precision's tensors in `expected.safetensors`.
@@ -39,22 +39,18 @@ struct Precision {
     paths: f32,
 }
 
-/// Limits of the real-checkpoint comparison.
-const REAL_MEAN_ERROR: f64 = f64::MAX;
-const REAL_ARGMAX_SHARE: f64 = 0.0;
-
 const PRECISIONS: [Precision; 2] = [
     Precision {
         kind: dtype::FLOAT32,
         prefix: "f32_",
-        reference: f32::MAX,
-        paths: f32::MAX,
+        reference: 2e-5,
+        paths: 2e-5,
     },
     Precision {
         kind: dtype::BFLOAT16,
         prefix: "",
-        reference: f32::MAX,
-        paths: f32::MAX,
+        reference: 0.75,
+        paths: 0.75,
     },
 ];
 
@@ -115,11 +111,14 @@ fn every_visit_and_the_logits_match_the_reference_at_each_depth() {
             assert_eq!(states.len(), 16 + 8 * depth);
             let visits = reference(format!("visits_{depth}"));
             let per_visit = visits.len() / states.len();
-            let mut worst = 0.0f32;
+            let mut errors = Vec::new();
             for (state, expected) in states.iter().zip(visits.chunks_exact(per_visit)) {
                 assert_eq!(mlxcel_core::array_dtype(state), precision.kind);
-                worst = worst.max(max_error(&values(state), expected));
+                errors.push(max_error(&values(state), expected));
             }
+            // The first eight visits run before the loop.
+            println!("before the loop: {:?}", &errors[..8]);
+            let worst = errors.iter().copied().fold(0.0, f32::max);
             let what = format!("depth {depth} hidden states");
             check(&what, precision, worst, precision.reference);
             let mut state = model.make_layer_state().expect("state");
@@ -133,6 +132,22 @@ fn every_visit_and_the_logits_match_the_reference_at_each_depth() {
             );
         }
     }
+}
+
+/// The comparison above is sensitive to the injection: additive injection,
+/// which a missing `injection` field selects, is far outside its limit.
+#[test]
+fn additive_injection_does_not_match_the_orthogonal_reference() {
+    let _guard = mlx_test_guard();
+    let expected = expected();
+    let mut checkpoint = Checkpoint::new().cast(dtype::FLOAT32);
+    checkpoint.loop_config = Some(serde_json::json!({"depth": 2}));
+    let (model, _) = load(checkpoint.write().path(), None).expect("load");
+    let mut state = model.make_layer_state().expect("state");
+    let logits = step(&model, &mut [&mut state], &token_ids(&expected));
+    let error = max_error(&logits, &values(&expected["f32_logits_2"]));
+    println!("additive injection: max error {error}");
+    assert!(error > 100.0 * PRECISIONS[0].reference, "{error}");
 }
 
 #[test]
@@ -262,6 +277,13 @@ fn positions_past_the_table_are_an_error() {
     assert!(error.contains("24576 tokens"), "{error}");
 }
 
+/// Limits of the real-checkpoint comparison: the mean absolute logit error, the
+/// share of positions with the same best token, and how far apart the reference
+/// may score the two tokens where they differ (8 bf16 steps at |x| < 16).
+const REAL_MEAN_ERROR: f64 = 0.05;
+const REAL_ARGMAX_SHARE: f64 = 0.9;
+const REAL_ARGMAX_GAP: f32 = 0.5;
+
 /// The released 8-bit checkpoint, teacher-forced over a prompt, a plan and
 /// music tokens. Write the reference with
 /// `generate_ace_music_loop_fixture.py --checkpoint <dir> --output <file>`, then
@@ -284,12 +306,22 @@ fn real_checkpoint_logits_match_the_reference() {
         let logits = &logits[(tokens.len() - positions) * vocab..];
         let reference = values(reference);
 
-        let argmax = |row: &[f32]| (0..vocab).max_by(|&a, &b| row[a].total_cmp(&row[b]));
-        let agree = logits
+        // Where the two disagree, how far below its own best token the
+        // reference scores ours.
+        let argmax = |row: &[f32]| {
+            (0..vocab)
+                .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+                .expect("a vocabulary")
+        };
+        let gaps: Vec<f32> = logits
             .chunks_exact(vocab)
             .zip(reference.chunks_exact(vocab))
-            .filter(|(ours, theirs)| argmax(ours) == argmax(theirs))
-            .count();
+            .map(|(ours, theirs)| (argmax(ours), argmax(theirs), theirs))
+            .filter(|(ours, best, _)| ours != best)
+            .map(|(ours, best, row)| row[best] - row[ours])
+            .collect();
+        let agree = positions - gaps.len();
+        let gap = gaps.iter().copied().fold(0.0, f32::max);
         let worst = max_error(logits, &reference);
         let total: f64 = logits
             .iter()
@@ -299,8 +331,9 @@ fn real_checkpoint_logits_match_the_reference() {
         let mean = total / logits.len() as f64;
         println!(
             "depth {depth}: {positions} positions, max error {worst}, mean error {mean:.6}, \
-             argmax agreement {agree}/{positions}"
+             argmax agreement {agree}/{positions}, largest gap at a disagreement {gap}"
         );
+        assert!(gap <= REAL_ARGMAX_GAP, "depth {depth}: gap {gap}");
         assert!(mean <= REAL_MEAN_ERROR, "depth {depth}: mean error {mean}");
         assert!(
             agree as f64 >= REAL_ARGMAX_SHARE * positions as f64,
