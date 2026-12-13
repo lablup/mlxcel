@@ -76,3 +76,54 @@ fn a_checkpoint_without_readable_weights_has_no_estimate() {
     let error = weights(&checkpoint).expect_err("no size");
     assert!(error.to_string().contains("DiT"), "{error:#}");
 }
+
+#[test]
+fn the_estimate_follows_the_options_and_the_length() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let root = dir.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ace_music_loop")
+        .join("config.json");
+    let config = std::fs::read_to_string(fixture).expect("the fixture");
+    checkpoint(root, &config);
+    for lm in ["lm", "lm-mlx-4bit"] {
+        // The second language model is the larger one here.
+        let values = if lm == "lm" { 1000 } else { 5000 };
+        write_tensors(&root.join(lm).join("model.safetensors"), &[("a", values)]);
+        write_tensors(&root.join(lm).join("loop/weights.safetensors"), &[]);
+        std::fs::write(root.join(lm).join("loop/config.json"), r#"{"depth": 2}"#).expect("write");
+        std::fs::write(root.join(lm).join("config.json"), &config).expect("write");
+        std::fs::write(root.join(lm).join("tokenizer.json"), "{}").expect("write");
+    }
+    std::fs::create_dir_all(root.join("dit/tokenizer")).expect("create");
+    for file in [
+        "dit/config.json",
+        "dit/tokenizer/tokenizer.json",
+        "decoder/config.json",
+    ] {
+        std::fs::write(root.join(file), "{}").expect("write");
+    }
+
+    let sized = |lm: Option<&str>, loop_depth, seconds| {
+        let options = MusicLoadOptions {
+            lm_variant: lm.map(str::to_string),
+            loop_depth,
+        };
+        estimate(root, &options, seconds).expect("an estimate")
+    };
+    let plain = sized(None, None, Some(60.0));
+    // The checkpoint's own depth is 2.
+    let caches = |depth| sized(None, Some(depth), Some(60.0)).kv_cache_bytes;
+    assert_eq!(caches(2), plain.kv_cache_bytes);
+    assert!(caches(1) < caches(2) && caches(2) < caches(3));
+    assert_eq!(
+        sized(Some("lm-mlx-4bit"), None, Some(60.0)).weights_bytes,
+        plain.weights_bytes + 8000
+    );
+    // No length means the longest song.
+    let longest = sized(None, None, None);
+    let parts = |sized: &MemoryEstimate| (sized.kv_cache_bytes, sized.activation_bytes);
+    assert_eq!(parts(&longest), parts(&sized(None, None, Some(600.0))));
+    assert!(longest.kv_cache_bytes > plain.kv_cache_bytes);
+    assert!(longest.activation_bytes > plain.activation_bytes);
+}

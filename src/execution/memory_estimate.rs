@@ -751,13 +751,13 @@ fn backend_inflight_reserve_bytes() -> u64 {
     0
 }
 
-// The host-shadow term of Windows ROCm builds (issue #2643): the reserve, the
-// host RAM it is compared against and the comparison, gated at compile time
-// like `backend_inflight_reserve_bytes`.
 #[path = "memory_estimate_parts.rs"]
 mod parts;
 pub use parts::{PipelineParts, estimate_pipeline, format_pipeline_estimate};
 
+// The host-shadow term of Windows ROCm builds (issue #2643): the reserve, the
+// host RAM it is compared against and the comparison, gated at compile time
+// like `backend_inflight_reserve_bytes`.
 #[path = "memory_estimate_host_shadow.rs"]
 mod host_shadow;
 pub use host_shadow::{

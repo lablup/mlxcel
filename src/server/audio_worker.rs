@@ -39,9 +39,9 @@
 //! cancelled: see [`MusicCancel`].
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -120,6 +120,30 @@ impl MusicCancel {
     }
 }
 
+/// A music request that waits for the worker, plus the channel to reply on.
+struct MusicJob {
+    request: MusicRequest,
+    cancel: MusicCancel,
+    respond: mpsc::Sender<Result<GeneratedMusic, AudioModelError>>,
+}
+
+impl MusicJob {
+    /// Answer a request that was cancelled before it started.
+    fn drop_unstarted(self) {
+        tracing::info!(target: "mlxcel::audio", "music request cancelled before it started");
+        let _ = self.respond.send(Err(AudioModelError::Cancelled));
+    }
+}
+
+/// The place of a music request in the command queue. The worker empties it
+/// when its turn comes; until then another request can take it over.
+type MusicSlot = Mutex<Option<MusicJob>>;
+
+/// Lock state that a panic cannot leave half written.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A unit of work plus the channel to reply on, handed to the worker thread.
 enum AudioCommand {
     /// Speech-to-text request and its reply channel.
@@ -133,11 +157,7 @@ enum AudioCommand {
         respond: mpsc::Sender<Result<AudioSynthesizeOutput, AudioModelError>>,
     },
     /// Music request and its reply channel.
-    Music {
-        request: Box<MusicRequest>,
-        cancel: MusicCancel,
-        respond: mpsc::Sender<Result<GeneratedMusic, AudioModelError>>,
-    },
+    Music(Arc<MusicSlot>),
     /// Graceful stop: break the loop so the thread can join.
     Shutdown,
 }
@@ -157,6 +177,9 @@ pub(crate) struct AudioWorker {
     /// growing memory without bound (each queued command holds the full audio
     /// payload).
     sender: Mutex<mpsc::SyncSender<AudioCommand>>,
+    /// The music requests in the queue, oldest first. The worker drops the
+    /// slot of a request it took, so the dead entries are the ones that left.
+    music_slots: Mutex<Vec<Weak<MusicSlot>>>,
     /// Per-request reply timeout. `transcribe`/`synthesize` block on the reply
     /// channel for at most this long, then return [`AudioModelError::Timeout`].
     ///
@@ -228,6 +251,7 @@ impl AudioWorker {
                 let (handle, worker_exit) = observe_worker_exit(handle);
                 Ok(Self {
                     sender: Mutex::new(command_tx),
+                    music_slots: Mutex::default(),
                     request_timeout,
                     stopping: Arc::new(AtomicBool::new(false)),
                     handle: Some(handle),
@@ -282,8 +306,8 @@ impl AudioWorker {
         cancelled: Arc<AtomicBool>,
     ) -> Result<GeneratedMusic, AudioModelError> {
         let (respond, reply) = mpsc::channel();
-        self.dispatch(AudioCommand::Music {
-            request: Box::new(request),
+        self.dispatch_music(MusicJob {
+            request,
             cancel: MusicCancel {
                 request: Arc::clone(&cancelled),
                 worker: Arc::clone(&self.stopping),
@@ -323,6 +347,35 @@ impl AudioWorker {
         let _ = enqueue_shutdown_command(&self.sender, AudioCommand::Shutdown, timeout);
         let remaining = timeout.saturating_sub(started.elapsed());
         wait_for_worker_exit(&self.worker_exit, remaining, "audio worker")
+    }
+
+    /// [`Self::dispatch`] for music. When the queue is full, the request takes
+    /// the place of the oldest one that was cancelled while it waited: a song
+    /// can run for minutes, and clients that left must not keep others out.
+    fn dispatch_music(&self, job: MusicJob) -> Result<(), AudioModelError> {
+        let mut slots = lock(&self.music_slots);
+        slots.retain(|slot| slot.strong_count() > 0);
+        let slot = Arc::new(Mutex::new(Some(job)));
+        let refused = match self.dispatch(AudioCommand::Music(Arc::clone(&slot))) {
+            Ok(()) => {
+                slots.push(Arc::downgrade(&slot));
+                return Ok(());
+            }
+            Err(refused) => refused,
+        };
+        if matches!(refused, AudioModelError::QueueFull) {
+            for taken in slots.iter().filter_map(Weak::upgrade) {
+                let mut waiting = lock(&taken);
+                if waiting.as_ref().is_some_and(|job| job.cancel.is_set()) {
+                    let left = std::mem::replace(&mut *waiting, lock(&slot).take());
+                    if let Some(left) = left {
+                        left.drop_unstarted();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(refused)
     }
 
     /// Enqueue a command without blocking, releasing the sender lock before the
@@ -430,20 +483,18 @@ fn worker_loop<E, L>(
                 let result = run_guarded("synthesis", stream.as_ref(), || engine.synthesize(input));
                 let _ = respond.send(result);
             }
-            AudioCommand::Music {
-                request,
-                cancel,
-                respond,
-            } => {
-                let result = if cancel.is_set() {
-                    tracing::info!(target: "mlxcel::audio", "music request cancelled before it started");
-                    Err(AudioModelError::Cancelled)
-                } else {
-                    run_guarded("music generation", stream.as_ref(), || {
-                        engine.generate_music(*request, &cancel)
-                    })
-                };
-                let _ = respond.send(result);
+            AudioCommand::Music(slot) => {
+                let job = lock(&slot).take();
+                drop(slot);
+                let Some(job) = job else { continue };
+                if job.cancel.is_set() {
+                    job.drop_unstarted();
+                    continue;
+                }
+                let result = run_guarded("music generation", stream.as_ref(), || {
+                    engine.generate_music(job.request, &job.cancel)
+                });
+                let _ = job.respond.send(result);
             }
             AudioCommand::Shutdown => break,
         }

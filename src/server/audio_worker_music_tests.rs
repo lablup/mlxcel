@@ -138,14 +138,15 @@ fn a_full_queue_is_refused_and_a_cancelled_waiter_never_starts() {
         wait_until("the queue is full", || {
             let probe = Arc::new(AtomicBool::new(true));
             let (respond, _reply) = mpsc::channel();
-            let command = AudioCommand::Music {
-                request: Box::new(request("song")),
+            let job = MusicJob {
+                request: request("song"),
                 cancel: MusicCancel {
                     request: probe,
                     worker: flag(),
                 },
                 respond,
             };
+            let command = AudioCommand::Music(Arc::new(Mutex::new(Some(job))));
             matches!(worker.dispatch(command), Err(AudioModelError::QueueFull))
         });
         waiting.store(true, Ordering::Release);
@@ -165,6 +166,57 @@ fn a_full_queue_is_refused_and_a_cancelled_waiter_never_starts() {
     wait_until("the next song", || {
         worker.generate_music(request("song"), flag()).is_ok()
     });
+}
+
+#[test]
+fn a_request_takes_the_place_of_one_whose_client_left() {
+    let _guard = mlx_test_guard();
+    let (worker, started) = worker(2, Duration::from_secs(30));
+    let (running, left, waiting) = (flag(), flag(), flag());
+    let queued = |count| {
+        let slots = lock(&worker.music_slots);
+        slots
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|slot| lock(slot).is_some())
+            .count()
+            == count
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(|| worker.generate_music(request("wait"), Arc::clone(&running)));
+        wait_until("the first song starts", || {
+            started.load(Ordering::SeqCst) == 1
+        });
+        let leaver = scope.spawn(|| worker.generate_music(request("song"), Arc::clone(&left)));
+        wait_until("one waits", || queued(1));
+        let waiter = scope.spawn(|| worker.generate_music(request("song"), Arc::clone(&waiting)));
+        wait_until("two wait", || queued(2));
+        // Both places are held by clients that are still there.
+        assert!(matches!(
+            worker.generate_music(request("song"), flag()),
+            Err(AudioModelError::QueueFull)
+        ));
+
+        left.store(true, Ordering::Release);
+        let late = scope.spawn(|| worker.generate_music(request("song"), flag()));
+        // Answered while the first song still runs.
+        let result = leaver.join().expect("join");
+        assert!(
+            matches!(result, Err(AudioModelError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            worker.generate_music(request("song"), flag()),
+            Err(AudioModelError::QueueFull)
+        ));
+
+        running.store(true, Ordering::Release);
+        assert!(first.join().expect("join").is_err());
+        late.join().expect("join").expect("the late song");
+        waiter.join().expect("join").expect("the waiting song");
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 3);
 }
 
 #[test]
