@@ -13,13 +13,14 @@
 // limitations under the License.
 
 //! The execution plan of [`Qwen35Model`]: which physical layer each visit
-//! runs, and the SenseNova-Loop installer that turns the identity plan into a
-//! looped one with mHC routers.
+//! runs, the walker every visit-indexed forward goes through, and the
+//! installers that turn the identity plan into a looped one.
 //!
 //! Every Qwen 3.5 checkpoint runs the identity plan, one visit per physical
 //! layer, so the visit-indexed paths are the physical-layer paths they
-//! replaced. SenseNova-Loop-9B runs 56 visits over 32 layers; each visit owns
-//! its own cache slot while the weights stay registered once per layer.
+//! replaced. SenseNova-Loop-9B runs 56 visits over 32 layers, ACE-Music 32
+//! over 24; each visit owns its own cache slot while the weights stay
+//! registered once per layer.
 //!
 //! The visit structure derives from `execution_layers` in mlx-vlm's
 //! `mlx_vlm/models/sensenova_loop/language.py` (Blaizzy/mlx-vlm#2752, MIT
@@ -27,12 +28,74 @@
 //! (sensenova/SenseNova-Loop-9B, Apache License 2.0). See `NOTICE`.
 
 use mlxcel_core::weights::WeightMap;
+use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{Qwen35DecoderLayer, Qwen35Model};
+use crate::models::layer_visits::LayerVisitPlan;
+use crate::models::loop_boundary::LoopBoundary;
 use crate::models::qwen3_5_mhc::MhcPair;
 use crate::models::sensenova_loop::{SENSENOVA_SPECULATIVE_REFUSAL, SenseNovaLoopPlan};
 
+/// A looped execution plan to install on a loaded [`Qwen35Model`].
+///
+/// Used by: SenseNova-Loop, ACE-Music
+pub(crate) struct LoopInstall<'a> {
+    /// The family name install errors start with.
+    pub family: &'static str,
+    /// Which physical layer every visit runs.
+    pub visits: &'a LayerVisitPlan,
+    /// The state injection in front of the core entries, when there is one.
+    pub boundary: Option<LoopBoundary>,
+    /// Why the speculative paths do not run on this model.
+    pub speculative_refusal: &'static str,
+}
+
 impl Qwen35Model {
+    /// Run the first `visits` visits over `h`: the installed boundary in
+    /// front of each core entry, then `run(visit, layer, hidden)`.
+    ///
+    /// `starts` returns the absolute position of the first token, one value or
+    /// one per row. It is called before the first visit, because an attention
+    /// visit in front of the core advances the cache it reads, and only when a
+    /// boundary is installed; without one the walk adds no operation.
+    ///
+    /// Used by: prefill, chunked prefill, decode, batched decode and the
+    /// hidden-state entry points.
+    pub(super) fn run_visits(
+        &self,
+        mut h: UniquePtr<MlxArray>,
+        visits: usize,
+        starts: impl FnOnce() -> Vec<i32>,
+        mut run: impl FnMut(usize, &Qwen35DecoderLayer, &MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut boundary = self
+            .boundary
+            .as_ref()
+            .map(|boundary| boundary.begin(starts(), mlxcel_core::array_shape(&h)[1]));
+        for (visit, layer) in self.visit_layers().enumerate().take(visits) {
+            if let Some(injected) = boundary.as_mut().and_then(|pass| pass.apply(visit, &h)) {
+                h = injected;
+            }
+            h = run(visit, layer, &h);
+        }
+        h
+    }
+
+    /// The hard limit on token positions, when the installed loop has one.
+    ///
+    /// Used by: `LoadedModel::position_limit` and the over-limit refusals.
+    pub(crate) fn position_limit(&self) -> Option<usize> {
+        self.boundary.as_ref().map(LoopBoundary::positions)
+    }
+
+    /// `Err` when `length` tokens from `start` leave the position limit.
+    pub(super) fn check_positions(&self, start: i32, length: i32) -> Result<(), String> {
+        match &self.boundary {
+            Some(boundary) => boundary.check_span(start, length),
+            None => Ok(()),
+        }
+    }
+
     /// The layer every visit runs, in execution order.
     ///
     /// Used by: every visit-indexed forward (prefill, chunked prefill, decode,
@@ -60,7 +123,7 @@ impl Qwen35Model {
 
     /// Whether the model runs anything but the identity plan of plain
     /// layers: a loop, or an mHC-routed layer. Cached by
-    /// [`Self::install_loop`], the only writer of the plan and the routers,
+    /// [`Self::install_visits`], the only writer of the plan and the boundary,
     /// so the per-call speculative guards cost a field read.
     pub(crate) fn is_looped(&self) -> bool {
         self.looped
@@ -69,17 +132,18 @@ impl Qwen35Model {
     fn compute_looped(&self) -> bool {
         self.execution_plan.iter().copied().ne(0..self.layers.len())
             || self.layers.iter().any(|layer| layer.mhc.is_some())
+            || self.boundary.is_some()
     }
 
     /// `Ok` when the speculative paths (MTP, DFlash, the verify and capture
     /// forwards and their rollback) may run on this model; the named refusal
-    /// for SenseNova-Loop, whose loop and router those paths do not run.
+    /// the installed loop brought, whose plan those paths do not run.
     ///
     /// Used by: [`Self::refuse_looped_execution`] and the tiny-model tests;
     /// the CLI and server refuse earlier, from the model family.
     pub(crate) fn speculative_support(&self) -> Result<(), &'static str> {
         if self.is_looped() {
-            Err(SENSENOVA_SPECULATIVE_REFUSAL)
+            Err(self.speculative_refusal)
         } else {
             Ok(())
         }
@@ -88,20 +152,58 @@ impl Qwen35Model {
     /// Stop a physical-layer-only entry point before it runs a looped model.
     ///
     /// The speculative verify, capture and rollback paths return no `Result`,
-    /// and the CLI and server refuse SenseNova-Loop before reaching them, so a
+    /// and the CLI and server refuse a looped family before reaching them, so a
     /// call that gets here is a caller bug; running it would silently produce
-    /// a decoder without the loop and the router.
+    /// a decoder without the loop.
     pub(super) fn refuse_looped_execution(&self, entry: &str) {
         if let Err(reason) = self.speculative_support() {
             panic!("{entry}: {reason}");
         }
     }
 
-    /// Install a SenseNova-Loop plan: attach the mHC routers to the routed
-    /// layers and switch every cache table to one slot per visit.
+    /// Install a looped plan: switch every cache table to one slot per visit
+    /// and put the boundary in front of the core entries.
     ///
-    /// Each visit's layer kind must match the plan's (`layer_types` and the
-    /// model's layers come from the same config); the router tensors must be
+    /// Each visit's layer kind must match the plan's, which the caller read
+    /// from the same config as the model's layers.
+    ///
+    /// Used by: [`Self::install_loop`] (SenseNova-Loop) and
+    /// `ace_music_loop` (ACE-Music)
+    pub(crate) fn install_visits(&mut self, install: LoopInstall<'_>) -> Result<(), String> {
+        self.check_visits(install.family, install.visits)?;
+        self.execution_plan = install.visits.plan.clone();
+        self.boundary = install.boundary;
+        self.speculative_refusal = install.speculative_refusal;
+        self.looped = self.compute_looped();
+        let fa_visit = self.visit_layers().position(|layer| !layer.is_linear);
+        self.fa_visit = fa_visit;
+        *self.fallback.borrow_mut() = self.make_layer_states();
+        Ok(())
+    }
+
+    fn check_visits(&self, family: &str, visits: &LayerVisitPlan) -> Result<(), String> {
+        for (visit, (&layer, &linear)) in
+            visits.plan.iter().zip(&visits.visit_is_linear).enumerate()
+        {
+            let Some(loaded) = self.layers.get(layer) else {
+                return Err(format!(
+                    "{family}: execution plan names layer {layer}, the model has {}",
+                    self.layers.len()
+                ));
+            };
+            if loaded.is_linear != linear {
+                return Err(format!(
+                    "{family}: visit {visit} runs layer {layer} as {} attention, the loaded \
+                     layer is the other kind",
+                    if linear { "linear" } else { "full" }
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Install a SenseNova-Loop plan: attach the mHC routers to the routed
+    /// layers, then [`Self::install_visits`]. The router tensors must be
     /// float32 with the reference shapes.
     ///
     /// Used by: `loading::vlm_sensenova::load_sensenova_loop_vlm` and the
@@ -111,21 +213,9 @@ impl Qwen35Model {
         plan: &SenseNovaLoopPlan,
         weights: &WeightMap,
     ) -> Result<(), String> {
-        if let Some(&layer) = plan.plan.iter().find(|&&layer| layer >= self.layers.len()) {
-            return Err(format!(
-                "SenseNova Loop: execution plan names layer {layer}, the model has {}",
-                self.layers.len()
-            ));
-        }
-        for (visit, (&layer, &linear)) in plan.plan.iter().zip(&plan.visit_is_linear).enumerate() {
-            if self.layers[layer].is_linear != linear {
-                return Err(format!(
-                    "SenseNova Loop: visit {visit} runs layer {layer} as {} attention, the loaded \
-                     layer is the other kind",
-                    if linear { "linear" } else { "full" }
-                ));
-            }
-        }
+        const FAMILY: &str = "SenseNova Loop";
+        self.check_visits(FAMILY, &plan.visits)?;
+        self.speculative_refusal = SENSENOVA_SPECULATIVE_REFUSAL;
         if let Some(settings) = &plan.mhc {
             let hidden = self.config.hidden_size;
             for layer in settings.start..settings.end {
@@ -139,11 +229,11 @@ impl Qwen35Model {
                 }
             }
         }
-        self.execution_plan = plan.plan.clone();
-        self.looped = self.compute_looped();
-        let fa_visit = self.visit_layers().position(|layer| !layer.is_linear);
-        self.fa_visit = fa_visit;
-        *self.fallback.borrow_mut() = self.make_layer_states();
-        Ok(())
+        self.install_visits(LoopInstall {
+            family: FAMILY,
+            visits: &plan.visits,
+            boundary: None,
+            speculative_refusal: SENSENOVA_SPECULATIVE_REFUSAL,
+        })
     }
 }

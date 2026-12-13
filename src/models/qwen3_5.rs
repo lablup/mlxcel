@@ -33,6 +33,7 @@ use crate::models::gated_delta::{
     fresh_gated_delta_layer_state, gated_delta_into_layer_state, gated_delta_update,
     gated_delta_update_chain_parity, normalize_qk,
 };
+use crate::models::loop_boundary::LoopBoundary;
 use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::qwen_mrope_state::MRopeState;
 use crate::models::qwen3_5_mhc::MhcPair;
@@ -1780,16 +1781,21 @@ pub struct Qwen35Model {
     pub(crate) lm_head: Option<UnifiedLinear>,
     pub(crate) config: Qwen35Config,
     /// Physical layer index of every visit, in execution order. The identity
-    /// `0..num_hidden_layers` for every Qwen 3.5 checkpoint; the looped plan
-    /// for SenseNova-Loop ([`Self::install_loop`]). Every per-sequence cache
+    /// `0..num_hidden_layers` for every Qwen 3.5 checkpoint; the plan of a
+    /// looped family ([`Self::install_visits`]). Every per-sequence cache
     /// vector, KV-mode table and state-kind list is indexed by visit.
     execution_plan: Vec<usize>,
     /// The first full-attention visit, whose KV offset sizes the prefill
     /// mask; `None` when the model has no full-attention layer.
     fa_visit: Option<usize>,
     /// Whether the model runs anything but the identity plan of plain
-    /// layers; set once by [`Self::install_loop`].
+    /// layers; set once by [`Self::install_visits`].
     looped: bool,
+    /// The state injection in front of a looped plan's core entries.
+    boundary: Option<LoopBoundary>,
+    /// Why the speculative paths refuse the installed loop; empty when
+    /// nothing is installed.
+    speculative_refusal: &'static str,
     /// Mixed layer state of the id-less single-sequence run (a bare
     /// `forward`, the CLI speculative targets and benchmarks). A scheduler
     /// sequence's state is the layer state its pool entry holds (issue
@@ -1841,7 +1847,7 @@ impl Qwen35Model {
         position_ids: Option<&MlxArray>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let mut h = if let Some(embeds) = input_embeddings {
+        let h = if let Some(embeds) = input_embeddings {
             mlxcel_core::copy(embeds)
         } else {
             self.embed_tokens.forward(input_ids)
@@ -1870,14 +1876,20 @@ impl Qwen35Model {
         // The only case needing a non-None SSM mask is resuming prefill after
         // partial generation, which is rare and can be added later.
 
-        for (layer, cache) in self.visit_layers().zip(caches.iter_mut()) {
-            let mask = if layer.is_linear {
-                None
-            } else {
-                fa_mask.as_deref()
-            };
-            h = layer.forward(&h, mask, cache, position_ids);
-        }
+        let start = self.fa_offset(caches, HybridLayerCache::layer_offset);
+        let h = self.run_visits(
+            h,
+            caches.len(),
+            || vec![start],
+            |visit, layer, h| {
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                layer.forward(h, mask, &mut caches[visit], position_ids)
+            },
+        );
 
         let h = match last_pos {
             Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),
@@ -1921,6 +1933,11 @@ impl Qwen35Model {
             }
         }
         Ok(())
+    }
+
+    /// The absolute position of the next token of one row's state.
+    fn row_position(&self, row: &[LayerState]) -> i32 {
+        self.fa_offset(row, |state| state.as_kv().map_or(0, |kv| kv.offset))
     }
 
     fn batch_states_uniform(&self, rows: &[&mut [LayerState]]) -> bool {
@@ -2039,75 +2056,81 @@ impl Qwen35Model {
             .collect();
         let has_mrope = position_ids.iter().any(Option::is_some);
 
-        let mut h = self.embed_tokens.forward(input_ids);
-        for (layer_idx, layer) in self.visit_layers().enumerate() {
-            h = layer.residual_block(&h, |normed| match &layer.attention {
-                Qwen35AttentionVariant::Linear(attn) => {
-                    let states: Vec<_> = rows
-                        .iter()
-                        .map(|row| {
-                            row[layer_idx]
-                                .as_recurrent()
-                                .expect("preflighted recurrent layer state")
-                        })
-                        .collect();
-                    let mut stacked =
-                        super::recurrent_batch::stack_gated_delta_from_recurrent(&states)
-                            .expect("preflighted Qwen3.5 gated-delta states");
-                    let output = attn.forward(normed, None, Some(&mut stacked));
-                    let mut rec_rows: Vec<_> = rows
-                        .iter_mut()
-                        .map(|row| {
-                            row[layer_idx]
-                                .as_recurrent_mut()
-                                .expect("preflighted recurrent layer state")
-                        })
-                        .collect();
-                    super::recurrent_batch::split_gated_delta_into_recurrent(
-                        &stacked,
-                        &mut rec_rows,
-                    );
-                    output
-                }
-                Qwen35AttentionVariant::FullAttention(attn) if !has_mrope => {
-                    let mut caches: Vec<_> = rows
-                        .iter_mut()
-                        .map(|row| {
-                            row[layer_idx]
-                                .as_kv_mut()
-                                .expect("preflighted attention layer state")
-                        })
-                        .collect();
-                    attn.forward_batched_decode(normed, &mut caches, "Qwen3.5", layer_idx)
-                }
-                Qwen35AttentionVariant::FullAttention(attn) => {
-                    let outputs: Vec<_> = rows
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(row, caches)| {
-                            let input = mlxcel_core::slice(
-                                normed,
-                                &[row as i32, 0, 0],
-                                &[row as i32 + 1, 1, i32::MAX],
-                            );
-                            let cache = caches[layer_idx]
-                                .as_kv_mut()
-                                .expect("preflighted attention layer state");
-                            attn.forward_with_position_ids(
-                                &input,
-                                cache,
-                                None,
-                                position_ids[row].as_deref(),
-                            )
-                        })
-                        .collect();
-                    mlxcel_core::concatenate_many(
-                        &outputs.iter().map(|output| &**output).collect::<Vec<_>>(),
-                        0,
-                    )
-                }
-            });
-        }
+        let starts: Vec<i32> = rows.iter().map(|row| self.row_position(row)).collect();
+        let h = self.embed_tokens.forward(input_ids);
+        let h = self.run_visits(
+            h,
+            self.execution_plan.len(),
+            || starts,
+            |layer_idx, layer, h| {
+                layer.residual_block(h, |normed| match &layer.attention {
+                    Qwen35AttentionVariant::Linear(attn) => {
+                        let states: Vec<_> = rows
+                            .iter()
+                            .map(|row| {
+                                row[layer_idx]
+                                    .as_recurrent()
+                                    .expect("preflighted recurrent layer state")
+                            })
+                            .collect();
+                        let mut stacked =
+                            super::recurrent_batch::stack_gated_delta_from_recurrent(&states)
+                                .expect("preflighted Qwen3.5 gated-delta states");
+                        let output = attn.forward(normed, None, Some(&mut stacked));
+                        let mut rec_rows: Vec<_> = rows
+                            .iter_mut()
+                            .map(|row| {
+                                row[layer_idx]
+                                    .as_recurrent_mut()
+                                    .expect("preflighted recurrent layer state")
+                            })
+                            .collect();
+                        super::recurrent_batch::split_gated_delta_into_recurrent(
+                            &stacked,
+                            &mut rec_rows,
+                        );
+                        output
+                    }
+                    Qwen35AttentionVariant::FullAttention(attn) if !has_mrope => {
+                        let mut caches: Vec<_> = rows
+                            .iter_mut()
+                            .map(|row| {
+                                row[layer_idx]
+                                    .as_kv_mut()
+                                    .expect("preflighted attention layer state")
+                            })
+                            .collect();
+                        attn.forward_batched_decode(normed, &mut caches, "Qwen3.5", layer_idx)
+                    }
+                    Qwen35AttentionVariant::FullAttention(attn) => {
+                        let outputs: Vec<_> = rows
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(row, caches)| {
+                                let input = mlxcel_core::slice(
+                                    normed,
+                                    &[row as i32, 0, 0],
+                                    &[row as i32 + 1, 1, i32::MAX],
+                                );
+                                let cache = caches[layer_idx]
+                                    .as_kv_mut()
+                                    .expect("preflighted attention layer state");
+                                attn.forward_with_position_ids(
+                                    &input,
+                                    cache,
+                                    None,
+                                    position_ids[row].as_deref(),
+                                )
+                            })
+                            .collect();
+                        mlxcel_core::concatenate_many(
+                            &outputs.iter().map(|output| &**output).collect::<Vec<_>>(),
+                            0,
+                        )
+                    }
+                })
+            },
+        );
         let h = self.norm.forward(&h);
         match &self.lm_head {
             Some(lm_head) => lm_head.forward(&h),
@@ -2938,6 +2961,8 @@ impl Qwen35Model {
             execution_plan,
             fa_visit,
             looped: false,
+            boundary: None,
+            speculative_refusal: "",
             fallback: RefCell::new(fallback),
             mrope_state: MRopeState::new(),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
@@ -3855,7 +3880,7 @@ impl Qwen35Model {
     /// [`Self::forward_final_hidden_with_embeddings`] (Clef).
     fn hidden_from_embeddings(
         &self,
-        mut h: UniquePtr<MlxArray>,
+        h: UniquePtr<MlxArray>,
         caches: &mut [Qwen3NextCache],
         position_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
@@ -3870,14 +3895,20 @@ impl Qwen35Model {
         } else {
             None
         };
-        for (layer, cache) in self.visit_layers().zip(caches.iter_mut()) {
-            let mask = if layer.is_linear {
-                None
-            } else {
-                fa_mask.as_deref()
-            };
-            h = layer.forward(&h, mask, cache, position_ids);
-        }
+        let start = self.fa_offset(caches, Qwen3NextCache::offset);
+        let h = self.run_visits(
+            h,
+            caches.len(),
+            || vec![start],
+            |visit, layer, h| {
+                let mask = if layer.is_linear {
+                    None
+                } else {
+                    fa_mask.as_deref()
+                };
+                layer.forward(h, mask, &mut caches[visit], position_ids)
+            },
+        );
         self.norm.forward(&h)
     }
 
@@ -4956,6 +4987,8 @@ impl LanguageModel for Qwen35Model {
         }
         for (row_idx, row) in rows.iter().enumerate() {
             self.check_state_row(row_idx, row)?;
+            self.check_positions(self.row_position(row), shape[1])
+                .map_err(|reason| format!("Qwen 3.5 forward: row {row_idx}: {reason}"))?;
         }
         if let [state] = rows {
             return Ok(self.forward_with_mrope_state(
