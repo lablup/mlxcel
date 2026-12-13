@@ -570,6 +570,28 @@ pub(crate) fn mtp_prefill_suffix_start(
 ///   result. This predicate is strictly more permissive than the one it
 ///   replaced, so no host lost a path it previously had.
 ///
+/// Off Apple Silicon `wide_quantized_projections` is always false, so before
+/// issue #3929 every batch-capable target declined on CUDA. The fourth input
+/// is the per-family exception: a target whose verify block is proven to read
+/// each dense projection and the LM head once per block
+/// ([`mtp_verify_batches_weight_reads`], the `gemv_rows` plan of #3912)
+/// defaults on. Only Nemotron-H qualifies. Through `mlxcel-server
+/// --model-draft` on GB10 the Nemotron 3.5 Super NVFP4 pack at block 4
+/// measured 1.56x to 1.78x classic decode at temperature 0. Its adaptive
+/// estimate (1.71 to 1.75) clears the 1.5 enable floor by little enough that
+/// a lower-acceptance workload lands in the ambiguous band, where this value
+/// decides, and with `MLXCEL_MTP_ADAPTIVE=0` this value is the whole decision. Mellum runs the same plan, but at its block of 2 the burst
+/// measured within the null arm's spread of classic decode and its estimate
+/// is ambiguous too, so it keeps declining. The rows are in
+/// `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`
+/// ("Server B = 1 default, issue #3929"). The exception follows the served
+/// plan: under `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` (where the
+/// burst is slower than classic decode) this value declines again. That
+/// covers `MLXCEL_MTP_ADAPTIVE=0` and an ambiguous fresh profile only: the
+/// persisted hint carries no plan, so a pairing that already settled to
+/// enable keeps running the burst until the hint is removed or
+/// `MLXCEL_ENABLE_MTP_B1=0` turns it off.
+///
 /// This is also the value [`super::mtp_policy::MtpPolicy`] falls back to when
 /// a profiling window is ambiguous, so it steers real decisions even with the
 /// adaptive path (#333) on, which is the default.
@@ -578,14 +600,40 @@ pub(crate) fn mtp_prefill_suffix_start(
 /// other than `0`/`false`/`no`/`off` forces it on, those values force it off.
 /// The batched B>1 path is governed separately by
 /// [`mtp_batched_burst_enabled`] and stays off by default.
-pub(crate) fn mtp_b1_burst_enabled(target_supports_batching: bool) -> bool {
+pub(crate) fn mtp_b1_burst_enabled(
+    target_supports_batching: bool,
+    verify_batches_weight_reads: bool,
+) -> bool {
     mtp_b1_default(
         std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
         target_supports_batching,
         mlxcel_core::hardware::get_hardware()
             .silicon_gen
             .wide_quantized_projections(),
+        verify_batches_weight_reads,
     )
+}
+
+/// Whether `model`'s verify block at `block_size` is proven to read every
+/// dense projection and the LM head once per block (issue #3912's
+/// `gemv_rows` plan), the property the B = 1 default keys on off Apple
+/// Silicon (issue #3929). Only Nemotron-H answers `true`: Mellum runs the
+/// same plan, but at its block of 2 the burst measured level with classic
+/// decode, so it keeps the hardware default. Every other family answers
+/// `false` and keeps the hardware default too.
+///
+/// Call it after [`mtp_capable_target`] has run the gate at `block_size`;
+/// before that no width is proven and the answer is `false`.
+///
+/// Used by: `BatchScheduler::with_mtp_policy`, `BatchScheduler::mtp_b1_should_run`.
+pub(crate) fn mtp_verify_batches_weight_reads(model: &LoadedModel, block_size: usize) -> bool {
+    match model {
+        LoadedModel::NemotronH(m) => m.mtp_verify_batches_weight_reads(block_size),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => {
+            vlm.text_model.mtp_verify_batches_weight_reads(block_size)
+        }
+        _ => false,
+    }
 }
 
 /// Pure decision core of [`mtp_b1_burst_enabled`], separated for unit testing.
@@ -597,16 +645,20 @@ pub(crate) fn mtp_b1_burst_enabled(target_supports_batching: bool) -> bool {
 /// See docs/benchmark_results/versions/v0.8.0.md#gemma4-31b-mtp-exactness-2026-09-26.
 ///
 /// `wide_quantized_projections` is the host's Apple GPU generation reduced to
-/// the one property that decides whether a verify block amortizes; see
-/// [`mtp_b1_burst_enabled`] for what it is and what measured it.
+/// the one property that decides whether a verify block amortizes;
+/// `verify_batches_weight_reads` is the per-family exception off Apple
+/// Silicon (issue #3929). See [`mtp_b1_burst_enabled`] for what each is and
+/// what measured it.
 ///
 /// Used by: `mtp_b1_burst_enabled` and `MtpPolicy::static_default`, i.e.
 ///          every MTP target family: Gemma 4, Qwen 3.5, qwen4_exp
-///          (Qwen3.8-Flash-Next) and qwen4_moe (Qwen4-35B-A3B).
+///          (Qwen3.8-Flash-Next), qwen4_moe (Qwen4-35B-A3B), Mellum and
+///          Nemotron-H.
 pub(crate) fn mtp_b1_default(
     env_override: Option<&str>,
     target_supports_batching: bool,
     wide_quantized_projections: bool,
+    verify_batches_weight_reads: bool,
 ) -> bool {
     if let Some(v) = env_override {
         return !matches!(v, "0" | "false" | "FALSE" | "no" | "off");
@@ -614,7 +666,7 @@ pub(crate) fn mtp_b1_default(
     if !target_supports_batching {
         return true;
     }
-    wide_quantized_projections
+    wide_quantized_projections || verify_batches_weight_reads
 }
 
 /// Whether to force the Gemma 4 MTP B>1 batched burst path. Off by default.
@@ -3381,22 +3433,22 @@ mod tests {
         // Env override wins in both directions, regardless of hardware.
         for &batching in &[true, false] {
             for &wide in &[true, false] {
-                assert!(mtp_b1_default(Some("1"), batching, wide));
-                assert!(mtp_b1_default(Some("on"), batching, wide));
-                assert!(!mtp_b1_default(Some("0"), batching, wide));
-                assert!(!mtp_b1_default(Some("false"), batching, wide));
-                assert!(!mtp_b1_default(Some("off"), batching, wide));
-                assert!(!mtp_b1_default(Some("no"), batching, wide));
+                assert!(mtp_b1_default(Some("1"), batching, wide, false));
+                assert!(mtp_b1_default(Some("on"), batching, wide, false));
+                assert!(!mtp_b1_default(Some("0"), batching, wide, false));
+                assert!(!mtp_b1_default(Some("false"), batching, wide, false));
+                assert!(!mtp_b1_default(Some("off"), batching, wide, false));
+                assert!(!mtp_b1_default(Some("no"), batching, wide, false));
             }
         }
         // No override: non-batchable targets stay on everywhere (B=1 is their
         // only decode path and measured profitable on both chip classes).
-        assert!(mtp_b1_default(None, false, true));
-        assert!(mtp_b1_default(None, false, false));
+        assert!(mtp_b1_default(None, false, true, false));
+        assert!(mtp_b1_default(None, false, false, false));
         // Batch-capable targets follow the wide-projection split: on from
         // Apple GPU generation 15, classic decode below it.
-        assert!(mtp_b1_default(None, true, true));
-        assert!(!mtp_b1_default(None, true, false));
+        assert!(mtp_b1_default(None, true, true, false));
+        assert!(!mtp_b1_default(None, true, false, false));
     }
 
     /// Issue #1217: the batch-capable half of the table, stated in terms of
@@ -3412,7 +3464,7 @@ mod tests {
         use mlxcel_core::hardware::AppleSiliconGen;
 
         let decides = |chip: AppleSiliconGen| {
-            super::mtp_b1_default(None, true, chip.wide_quantized_projections())
+            super::mtp_b1_default(None, true, chip.wide_quantized_projections(), false)
         };
 
         // Generation 13: the verify block runs as narrow per-position passes
@@ -3438,8 +3490,33 @@ mod tests {
             assert!(super::mtp_b1_default(
                 None,
                 false,
-                chip.wide_quantized_projections()
+                chip.wide_quantized_projections(),
+                false,
             ));
+        }
+    }
+
+    /// Issue #3929: off Apple Silicon a batch-capable target defaults on only
+    /// when its verify block is proven to batch the dense projections and
+    /// the LM head (Nemotron-H after #3912, measured 1.56x to 1.78x classic
+    /// decode through `mlxcel-server` on GB10). Without that plan the
+    /// hardware default still declines, and the env override still wins in
+    /// both directions.
+    #[test]
+    fn mtp_b1_default_follows_batched_verify_off_apple() {
+        use mlxcel_core::hardware::AppleSiliconGen;
+
+        let wide = AppleSiliconGen::Unknown.wide_quantized_projections();
+        assert!(!wide, "precondition: CUDA hosts report no wide projections");
+        assert!(super::mtp_b1_default(None, true, wide, true));
+        assert!(!super::mtp_b1_default(None, true, wide, false));
+        assert!(!super::mtp_b1_default(Some("0"), true, wide, true));
+        assert!(super::mtp_b1_default(Some("1"), true, wide, false));
+        // The new input never revokes a path: generation 15+ and
+        // non-batchable targets stay on whatever the plan says.
+        for batched in [true, false] {
+            assert!(super::mtp_b1_default(None, true, true, batched));
+            assert!(super::mtp_b1_default(None, false, wide, batched));
         }
     }
 
@@ -3459,8 +3536,8 @@ mod tests {
             AppleSiliconGen::M5,
             AppleSiliconGen::Unknown,
         ] {
-            let before = super::mtp_b1_default(None, true, chip.has_neural_accelerator());
-            let after = super::mtp_b1_default(None, true, chip.wide_quantized_projections());
+            let before = super::mtp_b1_default(None, true, chip.has_neural_accelerator(), false);
+            let after = super::mtp_b1_default(None, true, chip.wide_quantized_projections(), false);
             assert!(
                 !before || after,
                 "{chip} ran B=1 MTP before #1217 and would decline after",

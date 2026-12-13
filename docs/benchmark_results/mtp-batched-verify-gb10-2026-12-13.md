@@ -400,3 +400,159 @@ long one.
 
 Not run for #3912: `mlxcel-server` with `--model-draft`, Metal (the kernel
 is CUDA only), and CUDA parts other than sm_121.
+
+## Server B = 1 default, issue #3929
+
+Same host, driver and kernel, mlxcel `85a9a7f0e` (main after #3924),
+`test-fast` profile, `--features cuda`. Sibling build and test jobs shared
+the host; every server ran under `gpu-lock`. Each arm is its own
+`mlxcel-server` process with its own `MLXCEL_CACHE_DIR`, so no arm reads a
+persisted verdict: `classic` (no drafter), `on` (`--model-draft` set to the
+target, `MLXCEL_ENABLE_MTP_B1=1`), `off` (drafter loaded,
+`MLXCEL_ENABLE_MTP_B1=0`), `adaptive` (drafter loaded, switch unset; four
+profiling requests on other prompts first, then measured) and `null` (a
+second classic server). The arm order rotates by round. Each server gets a
+warmup request, then the code prompt (`Write a quicksort in Python.`) and a
+prose prompt (a request to explain why the sky is blue and sunsets are red)
+through `/apply-template` and the native `/completion` route, 256 tokens,
+temperature 0, default attention. tok/s is the server's own
+`predicted_per_second`; a drafter-served request also reports
+`draft_n` / `draft_n_accepted`, which is how each row below is known to have
+run the burst.
+
+### What the policy decides
+
+Before this issue the hint store on this host held v3 verdicts from before
+the batched verify, `decline` for both pairings, and a default launch read
+them back: the server ran classic decode unless `MLXCEL_ENABLE_MTP_B1=1`.
+With an empty store the adaptive policy settles like this, the same in every
+round (log line `adaptive MTP policy: settled verdict`):
+
+| Pairing | Accepted per round | Classic step | Estimate | Zone | Static default before #3929 | Verdict |
+|---|---|---|---|---|---|---|
+| Nemotron 3.5 Super NVFP4, block 4 | 2.12 | 78.2 to 79.3 ms | 1.71, 1.73, 1.75 | Enable | decline | enable |
+| Mellum 2.1 12B, block 2 | 0.70 | 23.9 to 25.7 ms | 1.18, 1.20, 1.20 | Ambiguous | decline | decline |
+
+The static gate declines both on CUDA: both targets report
+`supports_batching() == true` and `wide_quantized_projections()` is false
+off Apple Silicon. The Mellum verdict is therefore the static default's,
+and the Nemotron verdict is the estimate's, which sits 0.2 above the 1.5
+enable floor.
+
+### Throughput
+
+tok/s per round (rounds 1, 2, 3):
+
+Nemotron 3.5 Super NVFP4, block 4:
+
+| Arm | Code | Prose |
+|---|---|---|
+| Classic | 12.9, -, 12.8 | 13.1, -, 13.0 |
+| Classic again (null arm) | 12.4, 12.3, 12.5 | 13.1, 12.3, 12.6 |
+| Drafter, switch `0` | 12.4, 12.7, 11.9 | 11.2, 13.1, 12.1 |
+| Drafter, switch `1` | 22.3, 21.9, 22.0 | 20.8, 19.2, 21.4 |
+| Drafter, adaptive | 20.9, 21.4, 21.6 | 20.8, 19.8, 20.6 |
+
+The round 2 classic server was killed during its warmup request (another
+job on the host took the memory); the null arm covers that round. Against
+the mean of the round's classic servers, the forced burst is 1.74x to 1.78x
+on the code prompt and 1.56x to 1.67x on the prose prompt, and the adaptive
+arm 1.65x to 1.74x and 1.59x to 1.61x. Acceptance is 76 to 77 percent on code
+(178 to 179 of 231 to 233 drafts) and 69 to 71 percent on prose. The two
+classic servers differ by at most 0.8 tok/s in a round, and the `0` arm,
+which decodes classically with the drafter loaded, lands in the same band.
+
+Mellum 2.1 12B, block 2:
+
+| Arm | Code | Prose |
+|---|---|---|
+| Classic | 34.5, 41.2, 37.2 | 37.7, 42.2, 38.4 |
+| Classic again (null arm) | 42.6, 39.2, 40.3 | 43.3, 40.2, 41.8 |
+| Drafter, switch `0` | 41.7, 41.0, 41.6 | 42.4, 41.3, 41.0 |
+| Drafter, switch `1` | 45.0, 44.8, 42.0 | 43.9, 43.6, 40.3 |
+| Drafter, adaptive (declined) | 42.1, 37.0, 41.2 | 43.4, 38.0, 41.9 |
+
+The forced burst is ahead of the `0` arm in five of six pairs, by 1 to 10
+percent, and behind it once, by 2 percent; the two classic servers differ
+by up to 8.1 tok/s in a round. That is the "level with classic" of the
+`speculative_bench` rows above with a small edge, not a gain this protocol
+separates from host noise. Acceptance: 119 of 137 drafts on code, 108 of
+147 on prose.
+
+### Output identity
+
+With `MLXCEL_SDPA_DETERMINISTIC=1`, one server per arm (classic, `on`,
+adaptive after settling, and a second classic server), `/v1/chat/completions`
+and `/v1/completions` on both prompts at temperature 0, 256 tokens: all four
+servers return byte-identical text on all four requests, for both pairings.
+The chat responses carry `draft_n` for the drafter-served arms (Nemotron:
+179 of 231 accepted on code, 167 of 265 on prose; Mellum `on`: 119 of 137
+and 108 of 147), and the server log records a speculative burst for every
+completion request of those arms. The Mellum adaptive server had settled
+to decline, so its rows compare classic against classic.
+
+Without the switch, in the throughput sweep, every Mellum response on both
+prompts is byte-identical across all 15 servers. On Nemotron, where the
+context passes 256 tokens, the two classic servers already disagree with
+each other on the prose prompt, so identity cannot be decided there; on the
+code prompt every classic, null, `0` and `1` server agrees, and the three
+adaptive servers agree with each other but differ from them in the last
+two tokens (position 255 of 256). The split tracks whether the process ran
+the adaptive profiling window: after the change the profiling server again
+returns the adaptive text, while a restart that loaded the persisted
+verdict, the `MLXCEL_MTP_ADAPTIVE=0` server, and a classic server that
+replayed the same warmup and profiling prompts all return the classic text,
+so the request history alone does not explain it. The cause is not
+isolated. It appears only with the default decode attention, which is
+already not reproducible at this context length (the prose rows); with
+`MLXCEL_SDPA_DETERMINISTIC=1` an adaptive server that profiled returns
+the classic server's bytes on every request.
+
+### Decision
+
+- The persisted hint format moves to v4, so every v3 verdict, including
+  the stale Nemotron-H decline, is dropped and the pairing re-profiles once.
+  That alone makes a default launch run the Nemotron burst on this host.
+- The static default enables a batch-capable target off Apple Silicon when
+  its verify block is proven to batch the dense projections and the LM head
+  (`BlockVerifyPlan::batches_weight_reads`). Only Nemotron-H qualifies. Its
+  estimate clears the enable floor by 0.2, a margin a lower-acceptance
+  workload can erase, and with `MLXCEL_MTP_ADAPTIVE=0` the static default is
+  the whole decision, so it now says enable for a pairing measured 1.56x to
+  1.78x. The exception follows the served plan: with `MLXCEL_GEMV_ROWS=0` or
+  `MLXCEL_MTP_VERIFY_BLOCK=0` the burst is slower than classic decode (rows
+  above), and the static default declines again. A persisted adaptive
+  `enable` carries no plan and is reused under those switches;
+  `MLXCEL_ENABLE_MTP_B1=0` turns the burst off regardless.
+- Mellum keeps declining by default. `MLXCEL_ENABLE_MTP_B1=1` opts in.
+
+### After the change
+
+The patched server, one round, launched with no environment overrides and
+the real hint store, which still held the two v3 `decline` verdicts:
+
+- Nemotron: the v3 hint was ignored and the pairing profiled
+  (`GET /v1/internal/mtp-policy` reported `profiling`, then `settled` /
+  `enable`, estimate 1.72), and the v4 hint replaced the v3 file. A restart
+  loaded the persisted `enable` without profiling. Code and prose ran at
+  20.8 and 20.4 tok/s on the first server and 21.3 and 20.1 on the restart,
+  every request drafter-served. With `MLXCEL_MTP_ADAPTIVE=0` the endpoint
+  reports `adaptive_disabled` with `mtp_enabled: true` (the new static
+  default; it was `false` before) and the burst ran at 21.5 and 21.1 tok/s.
+- Mellum: profiled and settled to `decline` as before, and with
+  `MLXCEL_MTP_ADAPTIVE=0` the static default stays `false`.
+- Output identity on that default path, `MLXCEL_SDPA_DETERMINISTIC=1`: the
+  Nemotron server restored its `enable` verdict and returned text
+  byte-identical to a classic server on the chat and completion routes for
+  both prompts (chat: 179 of 231 and 167 of 265 drafts accepted; the log
+  records a speculative burst for every request).
+
+- `MLXCEL_MTP_ADAPTIVE=0 MLXCEL_GEMV_ROWS=0` on Nemotron: the gate falls
+  back to the per-row projection plan (the batched plans are not
+  byte-identical without `gemv_rows`), the static default reports
+  `mtp_enabled: false`, and both prompts decode classically (12.0 and 12.6
+  tok/s).
+
+Not run for #3929: Metal, CUDA parts other than sm_121, the streaming
+routes with a drafter, and the Mellum burst on prompts long enough for its
+exactness probe to cross 256 tokens.
