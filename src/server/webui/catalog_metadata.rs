@@ -370,6 +370,7 @@ fn tasks_for_family(family: &ArchitectureFamily) -> (Vec<TaskKind>, Vec<TaskKind
             Runtime::Tts => push_unique(&mut output, TaskKind::AudioSpeech),
             Runtime::Detect | Runtime::Predict => push_unique(&mut input, TaskKind::VisionInput),
             Runtime::ImageGenerate => push_unique(&mut output, TaskKind::ImageGeneration),
+            Runtime::MusicGenerate => push_unique(&mut output, TaskKind::MusicGeneration),
         }
     }
     for modality in family.modalities_in {

@@ -335,12 +335,24 @@ fn load_boundary(
 /// and a loop the loader would refuse, comes back unchanged.
 ///
 /// Used by: `execution::config_fields::read_sizing_config`.
-pub(crate) fn sizing_config(model_dir: &Path, mut config: Value) -> Value {
+pub(crate) fn sizing_config(model_dir: &Path, config: Value) -> Value {
+    sizing_config_at_depth(model_dir, config, None)
+}
+
+/// [`sizing_config`] for a loop that runs at `depth` instead of the
+/// checkpoint's own setting.
+///
+/// Used by: `musicgen::ace_music`, where the user picks the depth.
+pub(crate) fn sizing_config_at_depth(
+    model_dir: &Path,
+    mut config: Value,
+    depth: Option<usize>,
+) -> Value {
     if !is_ace_music_lm(model_dir, &config) {
         return config;
     }
     let view = read_loop_config(model_dir)
-        .and_then(|loop_config| resolve_depth(None, &loop_config))
+        .and_then(|loop_config| resolve_depth(depth, &loop_config))
         .and_then(|depth| visit_plan(text_section(&config), depth))
         .ok()
         .and_then(|visits| visits.kv_config_view(text_section(&config)))

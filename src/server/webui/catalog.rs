@@ -496,6 +496,7 @@ fn parse_task(task: Option<&str>) -> Result<Option<TaskKind>, CatalogError> {
         Some("audio_speech") => Ok(Some(TaskKind::AudioSpeech)),
         Some("vision_input") => Ok(Some(TaskKind::VisionInput)),
         Some("image_generation") => Ok(Some(TaskKind::ImageGeneration)),
+        Some("music_generation") => Ok(Some(TaskKind::MusicGeneration)),
         Some(_) => Err(CatalogError::InvalidField {
             field: "task",
             message: "task is not a recognized WebUI task".to_string(),

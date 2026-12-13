@@ -25,7 +25,8 @@
 //! `NOTICE`. Known differences:
 //!
 //! - Plan fields are read as text (`language: no` stays `no`).
-//! - A prompt over 4,096 characters is cut, not refused.
+//! - A prompt over 4,096 characters is cut here, not refused; the family's
+//!   limits refuse it earlier.
 //! - Lyrics whose language neither the request nor the plan names are an
 //!   error; upstream runs a classifier.
 //! - Equal seeds repeat a song here, but do not give upstream's song.
@@ -36,7 +37,7 @@
 //!   score that cannot fit the context, and caption and lyrics that fill it
 //!   are refused as [`StageError::Request`] before the model runs.
 //!
-//! This is a library API. No command or server endpoint calls it yet.
+//! `musicgen::ace_music::model` runs it ahead of the DiT and the decoder.
 
 mod driver;
 mod language;
@@ -52,6 +53,7 @@ use std::time::Duration;
 
 pub use plan::PlanMetadata;
 pub use request::SongRequest;
+pub(super) use request::{BPM, MAX_DURATION_SECONDS, MAX_SCORE_BYTES, MIN_DURATION_SECONDS};
 
 use super::condition::Condition;
 

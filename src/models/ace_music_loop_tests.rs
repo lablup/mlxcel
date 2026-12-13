@@ -256,6 +256,19 @@ fn kv_and_snapshot_sizes_count_visits() {
 }
 
 #[test]
+fn a_requested_depth_decides_the_sizes() {
+    let _guard = mlx_test_guard();
+    let config_at = |own: usize, requested: Option<usize>| {
+        let mut checkpoint = Checkpoint::new();
+        checkpoint.loop_config = Some(json!({"depth": own}));
+        let dir = checkpoint.write();
+        sizing_config_at_depth(dir.path(), checkpoint.config.clone(), requested)
+    };
+    assert_eq!(config_at(2, Some(3)), config_at(3, None));
+    assert_ne!(config_at(2, Some(3)), config_at(2, None));
+}
+
+#[test]
 fn the_context_window_and_the_weight_estimate_include_the_loop() {
     let _guard = mlx_test_guard();
     let mut checkpoint = Checkpoint::new();

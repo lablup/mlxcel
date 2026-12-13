@@ -343,6 +343,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_ACE_MUSIC_LM_REFERENCE",
         "MLXCEL_ACE_MUSIC_STAGES_REFERENCE",
     )),
+    ("test-only: checkpoint directory of the ignored tests in "
+     "src/musicgen/ace_music/real_tests.rs", (
+        "MLXCEL_ACE_MUSIC_DIR",
+    )),
     ("test-only: parameter of the embedding-LoRA real-checkpoint test in "
      "adapter_embedding_tests.rs", (
         "MLXCEL_TEST_EMBED_LORA_ADAPTER",

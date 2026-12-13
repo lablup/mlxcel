@@ -1017,7 +1017,8 @@
           "audio_transcription",
           "audio_speech",
           "vision_input",
-          "image_generation"
+          "image_generation",
+          "music_generation"
         ]
       },
       "UiEventType": {

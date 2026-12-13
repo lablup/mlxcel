@@ -28,6 +28,7 @@ pub enum Runtime {
     Detect,
     Predict,
     ImageGenerate,
+    MusicGenerate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +116,7 @@ const ALL_RUNTIMES: &[Runtime] = &[
     Runtime::Detect,
     Runtime::Predict,
     Runtime::ImageGenerate,
+    Runtime::MusicGenerate,
 ];
 
 const ALL_OUTPUT_KINDS: &[OutputKind] = &[
@@ -183,6 +185,7 @@ const TTS: &[Runtime] = &[Runtime::Tts];
 const DETECT: &[Runtime] = &[Runtime::Detect];
 const PREDICT: &[Runtime] = &[Runtime::Predict];
 const IMAGE_GENERATE: &[Runtime] = &[Runtime::ImageGenerate];
+const MUSIC_GENERATE: &[Runtime] = &[Runtime::MusicGenerate];
 
 const TEXT: &[Modality] = &[Modality::Text];
 const TEXT_AUDIO: &[Modality] = &[Modality::Text, Modality::Audio];
@@ -692,6 +695,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         output: OutputKind::Image,
         backends: BackendSupport {
             metal: BackendStatus::Partial,
+            cuda: BackendStatus::Partial,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
+        id: "ace_music",
+        display_name: "ACE-Music",
+        category: "music generation",
+        model_types: &["ace_music"],
+        aliases: &["ace-music"],
+        runtimes: MUSIC_GENERATE,
+        modalities_in: TEXT,
+        output: OutputKind::Audio,
+        backends: BackendSupport {
+            metal: BackendStatus::Supported,
+            // Not run there yet.
             cuda: BackendStatus::Partial,
             rocm: ROCM_FIRST_PASS,
         },
@@ -2015,6 +2038,21 @@ mod tests {
                 "{id} is advertised but not runnable"
             );
         }
+    }
+
+    #[test]
+    fn the_music_families_are_the_ones_that_run() {
+        assert_eq!(
+            serde_json::to_value(Runtime::MusicGenerate).unwrap(),
+            "music_generate"
+        );
+        let advertised: Vec<_> = STANDALONE_ARCHITECTURE_FAMILIES
+            .iter()
+            .filter(|family| family.runtimes.contains(&Runtime::MusicGenerate))
+            .map(|family| family.id)
+            .collect();
+        let runnable: Vec<_> = crate::musicgen::FAMILIES.iter().map(|f| f.name).collect();
+        assert_eq!(advertised, runnable);
     }
 
     #[test]

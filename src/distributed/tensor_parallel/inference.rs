@@ -141,8 +141,14 @@ fn read_model_config(model_dir: &Path) -> Result<Value> {
     let config_str = std::fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read {}", config_path.display()))?;
     let config_str = sanitize_config_json(&config_str);
-    serde_json::from_str::<Value>(&config_str)
-        .with_context(|| format!("failed to parse {}", config_path.display()))
+    let config = serde_json::from_str::<Value>(&config_str)
+        .with_context(|| format!("failed to parse {}", config_path.display()))?;
+    if config["model_type"].is_null()
+        && let Some(redirect) = crate::musicgen::music_checkpoint_redirect_error(model_dir)
+    {
+        return Err(redirect);
+    }
+    Ok(config)
 }
 
 fn detect_plan_architecture(config: &Value, model_type: ModelType) -> String {

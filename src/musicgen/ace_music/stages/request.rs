@@ -22,17 +22,17 @@ use super::score::{ScoreValues, complete_bars};
 use crate::musicgen::python_text::{general_15, is_line_break, strip};
 use crate::musicgen::yaml_fields;
 
-const MIN_DURATION_SECONDS: f64 = 0.08;
-pub(super) const MAX_DURATION_SECONDS: f64 = 600.0;
+pub(in crate::musicgen::ace_music) const MIN_DURATION_SECONDS: f64 = 0.08;
+pub(in crate::musicgen::ace_music) const MAX_DURATION_SECONDS: f64 = 600.0;
 const CODES_PER_SECOND: f64 = 25.0;
 /// Several times what fits the model's context, where ABC takes 1.3 bytes a
 /// token. The driver checks the tokens; this keeps a huge text from getting
 /// that far.
-const MAX_SCORE_BYTES: usize = 256 * 1024;
+pub(in crate::musicgen::ace_music) const MAX_SCORE_BYTES: usize = 256 * 1024;
 /// Longest key, metre or language, in characters. A longer one would use up
 /// the plan's token limit.
 const MAX_VALUE_CHARACTERS: usize = 64;
-const BPM: std::ops::RangeInclusive<f64> = 0.08..=300.0;
+pub(in crate::musicgen::ace_music) const BPM: std::ops::RangeInclusive<f64> = 0.08..=300.0;
 
 /// What to write a song about. Values left `None` are the model's choice.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -65,6 +65,14 @@ pub struct SongRequest {
     /// names none; ignored for lyrics without words. At most 64 characters.
     pub vocal_language: Option<String>,
     pub seed: u64,
+}
+
+impl SongRequest {
+    /// The checks that need no model: everything [`super::AceMusicLm::write_song`]
+    /// refuses before it tokenizes.
+    pub fn check(&self) -> Result<(), StageError> {
+        Prepared::new(self).map(drop)
+    }
 }
 
 /// A checked request.
