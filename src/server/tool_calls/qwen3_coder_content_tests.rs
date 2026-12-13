@@ -104,3 +104,31 @@ fn a_tool_call_close_not_right_after_the_function_stays_prose() {
     let r = try_qwen3_coder(text, None).unwrap();
     assert_eq!(r.content, "ok </tool_call>");
 }
+
+#[test]
+fn a_wrapped_block_runs_through_its_tool_call_close() {
+    // A nameless opener inside a wrapper: its body, `</function>` and the
+    // wrapper close are block markup, not prose.
+    let text = format!(
+        "A\n<tool_call>\n<function=>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nB\n{WRAPPED_G}\nC"
+    );
+    let r = try_qwen3_coder(&text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB\n\nC");
+    assert_no_markup(&r.content);
+    assert_eq!(r.errors, ["missing or incomplete function name"]);
+    assert_eq!(r.tool_calls.len(), 1);
+    // Two functions in one wrapper, and text left after `</function>`
+    // inside the wrapper, stay inside the block.
+    let text =
+        "A\n<tool_call>\n<function=f>\n</function>\n<function=g>\n</function>\n</tool_call>\nB";
+    let r = try_qwen3_coder(text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB");
+    assert_eq!(r.tool_calls.len(), 2);
+    let text = "A\n<tool_call>\n<function=f>\n</function>\nnote\n</tool_call>\nB";
+    let r = try_qwen3_coder(text, None).unwrap();
+    assert_eq!(r.content, "A\n\nB");
+    assert_eq!(r.tool_calls.len(), 1);
+    // A wrapper that is never closed runs to the end of the text.
+    let r = try_qwen3_coder("A\n<tool_call>\n<function=f>\n</function>\nB", None).unwrap();
+    assert_eq!(r.content, "A");
+}

@@ -1258,10 +1258,17 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
     let mut search = text.find(fn_open)?;
 
     // Prose before, between and after the call blocks is content, as the
-    // stream delivers it (#3951). A block runs from its `<tool_call>` wrapper
-    // when one precedes `<function=` (else from `<function=`) through
-    // `</function>` and a directly following `</tool_call>`, so neither
-    // wrapper tag leaks into the user-visible content.
+    // stream delivers it (#3951). A bare block runs from `<function=`
+    // through `</function>` and a directly following `</tool_call>`. A block
+    // opened by a `<tool_call>` wrapper runs through the next `</tool_call>`
+    // (or the end of the text), as the stream suppresses it, so neither
+    // wrapper tag nor anything inside it (a nameless opener's body, a
+    // second function, stray text after `</function>`) leaks into content.
+    let wrap_end = |from: usize| {
+        text[from..]
+            .find(WRAP_CLOSE)
+            .map_or(text.len(), |close| from + close + WRAP_CLOSE.len())
+    };
     let mut content = String::new();
     let mut prose = 0;
     let mut capped = false;
@@ -1274,24 +1281,34 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             break;
         }
         let start = search + rel;
-        let block_start = text[prose..start]
-            .find(WRAP_OPEN)
-            .map_or(start, |wrap| prose + wrap);
-        content.push_str(&text[prose..block_start]);
+        // An opener inside an earlier block's wrapper (`start < prose`) has
+        // no prose in front of it and no wrapper of its own.
+        let wrapped = start >= prose && {
+            let block_start = text[prose..start]
+                .find(WRAP_OPEN)
+                .map_or(start, |wrap| prose + wrap);
+            content.push_str(&text[prose..block_start]);
+            block_start < start
+        };
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
         let Some((function_name, consumed)) = match_qwen_name(&text[name_start..]) else {
             errors.push("missing or incomplete function name".to_string());
             // The unmatchable name (a truncated one runs to the end of the
-            // text) is markup, not prose; the scan for the next opener
-            // still resumes right after `<function=`.
-            let rest = &text[name_start..];
-            let lead = rest.len() - rest.trim_start().len();
-            let run = rest[lead..]
-                .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
-                .map_or(rest.len(), |end| lead + end);
-            prose = name_start + run + usize::from(rest[run..].starts_with('>'));
+            // text) is markup, not prose, and so is the rest of a wrapped
+            // block; the scan for the next opener still resumes right after
+            // `<function=`.
+            prose = if wrapped {
+                wrap_end(name_start)
+            } else {
+                let rest = &text[name_start..];
+                let lead = rest.len() - rest.trim_start().len();
+                let run = rest[lead..]
+                    .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+                    .map_or(rest.len(), |end| lead + end);
+                prose.max(name_start + run + usize::from(rest[run..].starts_with('>')))
+            };
             search = name_start;
             continue;
         };
@@ -1306,10 +1323,15 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             None => (&text[body_start..], text.len()),
         };
         let after = text[end..].trim_start();
-        if after.starts_with(WRAP_CLOSE) {
+        let closed = after.starts_with(WRAP_CLOSE);
+        if closed {
             end = text.len() - after.len() + WRAP_CLOSE.len();
         }
-        prose = end;
+        prose = if wrapped && !closed {
+            wrap_end(end)
+        } else {
+            prose.max(end)
+        };
         search = end;
 
         if !function_name.is_empty() {

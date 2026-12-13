@@ -1279,3 +1279,44 @@ fn qwen3_coder_unterminated_last_call_agrees_streamed_and_non_streamed() {
     let (content, _, _) = assert_parity(&raw, Some(&tools));
     assert_eq!(content, "Before.\n\nMiddle.");
 }
+
+/// A block opened by a `<tool_call>` wrapper runs through its `</tool_call>`
+/// on both paths: a nameless opener's body, a second function in the same
+/// wrapper and stray text after `</function>` are block markup, and an
+/// unclosed wrapper runs to the end of the text.
+#[test]
+fn qwen3_coder_wrapped_block_extent_agrees_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        (
+            "A\n<tool_call>\n<function=>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nB".to_string(),
+            "A\n\nB",
+            0,
+        ),
+        (
+            format!("A\n<tool_call>\n<function=>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nB\n{QWEN_G}\nC"),
+            "A\n\nB\n\nC",
+            1,
+        ),
+        (
+            "A\n<tool_call>\n<function=f>\n</function>\n<function=g>\n</function>\n</tool_call>\nB".to_string(),
+            "A\n\nB",
+            2,
+        ),
+        (
+            "A\n<tool_call>\n<function=f>\n</function>\nnote\n</tool_call>\nB".to_string(),
+            "A\n\nB",
+            1,
+        ),
+        (
+            "A\n<tool_call>\n<function=f>\n</function>\nB".to_string(),
+            "A",
+            1,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
