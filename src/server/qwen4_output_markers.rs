@@ -42,7 +42,10 @@
 //! which the parser, the stream filter and the incremental streamer stop
 //! recognizing for such a reply. The stream filter's Harmony header scanner
 //! skips a `<|channel|>` spelled in literal text for the same reason, so a
-//! streamed body keeps what the non-streamed body keeps. Otherwise, and for requests that
+//! streamed body keeps what the non-streamed body keeps; Muse headers, ATEM
+//! tags and the Inkling message opener are masked in the non-streamed parse
+//! and skipped by the stream filter, so both keep them verbatim (#3951).
+//! Otherwise, and for requests that
 //! fall back to marker matching (see [`stream_controls`], router frames
 //! without ids, token events without an id), tool-call markers keep their
 //! text matching. `<|im_end|>` arrives as text pieces too (it is never cut:
@@ -75,6 +78,13 @@ const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 /// The Qwen3-Coder call header the Qwen4 template writes inside a call.
 const FUNCTION_OPEN: &str = "<function=";
+/// Header and call markup of other families (Muse and Harmony `<|message|>`,
+/// Inkling `<|message_model|>`, ATEM tags) that no Qwen4 control produces, so
+/// a reply with tool-call provenance can only spell it (#3951). The
+/// non-streamed parse masks these and the stream filter skips them in
+/// literal text, so both paths keep them verbatim.
+const FOREIGN_HEADER_SPELLINGS: &[&str] =
+    &["<|message|>", "<|message_model|>", "<atem:", "</atem:"];
 
 /// The single-token control ids of a Qwen4 model: `<think>` / `</think>`,
 /// and `<tool_call>` / `</tool_call>` when the vocabulary has both.
@@ -185,12 +195,17 @@ impl ThinkControls {
     /// literal text: the thinking spellings, plus the tool-call markers and
     /// the call header when tool calls follow provenance.
     fn spellings(&self) -> impl Iterator<Item = &'static str> {
-        let tool_calls: &[&str] = if self.tool_calls.is_some() {
-            &[TOOL_CALL_OPEN, TOOL_CALL_CLOSE, FUNCTION_OPEN]
+        let (tool_calls, headers): (&[&str], &[&str]) = if self.tool_calls.is_some() {
+            (
+                &[TOOL_CALL_OPEN, TOOL_CALL_CLOSE, FUNCTION_OPEN],
+                FOREIGN_HEADER_SPELLINGS,
+            )
         } else {
-            &[]
+            (&[], &[])
         };
-        thinking_spellings().chain(tool_calls.iter().copied())
+        thinking_spellings()
+            .chain(tool_calls.iter().copied())
+            .chain(headers.iter().copied())
     }
 
     /// Feed one token event's `piece` to `filter` with its provenance: text
@@ -411,10 +426,15 @@ fn exact_control_ranges(
         && control_markers.next().is_none()
         // A `<function=` header is masked by position against the ranges
         // found here, which every control marker in the text already
-        // verified, so it needs no decode.
+        // verified, and no control produces another family's header, so
+        // neither needs a decode.
         && !controls
             .spellings()
-            .filter(|marker| !control_spellings.contains(marker) && *marker != FUNCTION_OPEN)
+            .filter(|marker| {
+                !control_spellings.contains(marker)
+                    && *marker != FUNCTION_OPEN
+                    && !FOREIGN_HEADER_SPELLINGS.contains(marker)
+            })
             .any(|marker| text.contains(marker)))
     .then_some(ranges)
 }

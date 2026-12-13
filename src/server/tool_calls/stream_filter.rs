@@ -1097,8 +1097,9 @@ impl StreamFilter {
     /// Whether a header opener at `pos` is literal text under Qwen4 tool-call
     /// provenance (#3933). Only ordinary pieces are literal there, and Qwen4
     /// has no path that emits Harmony, Muse, Inkling or ATEM headers, so a
-    /// spelled one is text on the stream exactly as in the non-streamed body.
-    /// Always false for every other family.
+    /// spelled one is text on the stream exactly as in the non-streamed body,
+    /// where `LiteralThinkMask` masks the same spellings (#3951). Always
+    /// false for every other family.
     fn is_literal_header_at(&self, pos: usize) -> bool {
         self.literal_tool_calls && !self.literal_spans.is_empty() && self.is_literal_at(pos)
     }
@@ -1114,14 +1115,25 @@ impl StreamFilter {
         );
         // With Qwen4 tool-call provenance only the `<tool_call>` control id
         // opens a call, so every family's call delimiter spelled in text
-        // (`[TOOL_CALLS]`, `<|python_tag|>`, ...) stays visible too.
+        // (`[TOOL_CALLS]`, `<|python_tag|>`, ...) stays visible too, as do
+        // Muse headers, ATEM tags and the Inkling message opener, which the
+        // non-streamed parse masks (#3951).
         let tool_call = self.literal_tool_calls
-            && matches!(
+            && (matches!(
                 action,
                 DelimiterAction::EnterToolCall
                     | DelimiterAction::ExitToolCall
                     | DelimiterAction::EnterInklingInvoke
-            );
+                    | DelimiterAction::EnterMuseContent
+                    | DelimiterAction::EnterMuseThinking
+                    | DelimiterAction::EnterMuseToolCall
+                    | DelimiterAction::EnterAtemBlock
+                    | DelimiterAction::ExitAtemBlock
+                    | DelimiterAction::EnterAtemInvoke
+                    | DelimiterAction::ExitAtemInvoke
+                    | DelimiterAction::EnterAtemParameter
+                    | DelimiterAction::ExitAtemParameter
+            ) || delim == inkling::MESSAGE);
         if !(thinking || tool_call) || self.literal_spans.is_empty() {
             return self.buffer.find(delim);
         }
@@ -1977,6 +1989,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[from..].find(inkling::MESSAGE) {
             let pos = from + rel;
             let after = pos + inkling::MESSAGE.len();
+            if self.is_literal_header_at(pos) {
+                from = after;
+                continue;
+            }
             let tail = &self.buffer[after..];
             match inkling::header(tail) {
                 inkling::Header::Invoke(len) => {
@@ -2016,6 +2032,9 @@ impl StreamFilter {
         if after_ws.is_empty() {
             return (!end_of_stream).then_some(MuseHeader::Pending(0));
         }
+        if self.is_literal_header_at(ws_len) {
+            return None;
+        }
         if after_ws.len() < 3 && "to=".starts_with(after_ws) {
             return (!end_of_stream).then_some(MuseHeader::Pending(0));
         }
@@ -2046,6 +2065,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[from..].find(MUSE_ASSISTANT_TO) {
             let pos = from + rel;
             let recipient_start = pos + MUSE_ASSISTANT_TO.len();
+            if self.is_literal_header_at(pos) {
+                from = recipient_start;
+                continue;
+            }
             let tail = &self.buffer[recipient_start..];
             match tail.find(MUSE_MESSAGE) {
                 Some(message_rel) if message_rel <= MAX_HEADER_HOLD => {
@@ -2108,6 +2131,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[search_from..].find(prefix) {
             let pos = search_from + rel;
             let after = pos + prefix.len();
+            if self.is_literal_header_at(pos) {
+                search_from = after;
+                continue;
+            }
             if after == self.buffer.len() {
                 if end_of_stream {
                     return Some((pos, prefix.len()));
