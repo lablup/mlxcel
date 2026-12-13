@@ -275,7 +275,9 @@ pub struct TokenClassificationResult {
 
 /// Python's `str.isspace`, which also counts the ASCII information separators
 /// (`U+001C`..`U+001F`) that Rust's `char::is_whitespace` does not.
-fn is_python_space(ch: char) -> bool {
+///
+/// Used by: token spans, `musicgen::python_text`
+pub(crate) fn is_python_space(ch: char) -> bool {
     ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
 }
 

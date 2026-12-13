@@ -23,7 +23,7 @@
 //! checkpoint-sized row shards and each id has to be routed to its shard.
 
 use mlxcel_core::layers::{UnifiedEmbedding, UnifiedLinear};
-use mlxcel_core::utils::silu;
+use mlxcel_core::utils::{silu, splitmix64};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 
@@ -34,16 +34,7 @@ use super::rollback::{PleBlockCapture, RollbackParts};
 use super::shapes;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
-const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
 const LAYER_SEED_PRIME: u64 = 10007;
-
-pub(crate) fn splitmix64(value: u64) -> u64 {
-    let mut z = value.wrapping_add(SPLITMIX_GAMMA);
-    z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_M1);
-    z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_M2);
-    z ^ (z >> 31)
-}
 
 fn is_prime(value: u64) -> bool {
     if value < 2 {

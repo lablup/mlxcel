@@ -5023,6 +5023,14 @@ pub mod sampling_row_step;
 // suppression) the CLI and the server both call once per request (#2169).
 pub mod sampling_token_bias;
 
+// Sampling rules the fused sampler does not have: a windowed penalty scaled by
+// occurrence count, and exact top-k followed by renormalized top-p (#3939).
+pub mod sampling_exact_truncation;
+pub mod sampling_window_penalty;
+
+// The tied output head over part of the vocabulary (#3939).
+pub mod vocab_subset;
+
 // The opt-in gate for the B9 pre-bias suppression counters, read once from
 // `MLXCEL_LANG_BIAS_COUNTERS`, plus the per-thread scoped override tests use
 // instead of mutating the environment (#2187).
