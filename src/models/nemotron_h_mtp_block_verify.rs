@@ -19,6 +19,10 @@
 //! for which sub-operations a [`BlockVerifyPlan`] batches. Per block type,
 //! with every plan flag on:
 //!
+//! A projection "over the block" is
+//! [`crate::models::mtp_block_verify::block_projection`]: a dense one reads
+//! its weight once and keeps the decode step's bytes per row (issue #3912).
+//!
 //! - **Attention**: q/k/v/o projections over the block; each row is appended
 //!   to the KV cache on its own and attends the view that append returns,
 //!   with the decode step's maskless call.
@@ -45,7 +49,7 @@ use super::{
     NemotronHModel, NemotronLayerCache, NemotronMambaCache,
 };
 use crate::models::mtp_block_verify::{
-    BlockVerifyPlan, batched_projection, block_or_rows, by_row_groups, rows_of,
+    BlockVerifyPlan, block_dense, block_or_rows, block_projection, by_row_groups, rows_of,
 };
 
 /// Tokens one routed-expert gather may take (see the module docs).
@@ -55,7 +59,7 @@ fn moe_row_group(top_k: usize) -> i32 {
 
 fn project(linear: &UnifiedLinear, input: &MlxArray, plan: BlockVerifyPlan) -> UniquePtr<MlxArray> {
     if plan.projections {
-        batched_projection(linear.forward(input))
+        block_projection(linear, input)
     } else {
         by_row_groups(input, 1, 1, |row, _| linear.forward(row))
     }
@@ -175,7 +179,7 @@ impl NemotronHMoE {
         }
         let x_flat = mlxcel_core::reshape(x, &[rows, hidden]);
         let (indices, scores) = if plan.router {
-            self.gate.forward(&x_flat)
+            self.gate.select(&block_dense(&x_flat, &self.gate.weight))
         } else {
             let routed: Vec<_> = (0..rows)
                 .map(|row| self.gate.forward(&rows_of(&x_flat, 0, row, row + 1)))
@@ -185,7 +189,7 @@ impl NemotronHMoE {
         };
         let dense = |linear: &UnifiedLinear, input: &MlxArray| {
             if plan.projections {
-                batched_projection(linear.forward(input))
+                block_projection(linear, input)
             } else {
                 by_row_groups(input, 0, 1, |row, _| linear.forward(row))
             }
@@ -288,7 +292,11 @@ impl NemotronHModel {
             slot += 1;
         }
         let hidden = block_or_rows(plan.norms, &h, 1, |h, _| self.norm_f.forward(h));
-        let logits = block_or_rows(plan.head, &hidden, 1, |h, _| self.lm_head.forward(h));
+        let logits = if plan.head {
+            block_projection(&self.lm_head, &hidden)
+        } else {
+            by_row_groups(&hidden, 1, 1, |h, _| self.lm_head.forward(h))
+        };
         mlxcel_core::eval(&logits);
         NemotronVerifyOutput {
             logits,

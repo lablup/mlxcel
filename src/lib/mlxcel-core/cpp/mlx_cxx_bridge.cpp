@@ -7,6 +7,7 @@
 #include "../../mlxcelverse/kernels/mla_absorbed_decode.h"
 #include "../../mlxcelverse/kernels/inkling2_kernels.h"
 #include "../../mlxcelverse/kernels/row_invariant_matvec.h"
+#include "../../mlxcelverse/kernels/gemv_rows.h"
 
 #include "mlx/primitives.h"
 // Backend-agnostic CUDA availability probe; non-CUDA builds link the stub.
@@ -2178,6 +2179,14 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     int32_t output_dtype) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::row_invariant_matvec(x.inner, w.inner, to_dtype(output_dtype)));
+}
+
+bool gemv_rows_available() {
+    return mlxcel::turbo::gemv_rows_available();
+}
+
+std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::gemv_rows(x.inner, w.inner));
 }
 
 // Compiled GeGLU: gelu(gate) * x

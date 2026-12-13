@@ -1331,13 +1331,20 @@ impl NemotronHMoEGate {
     fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         // Gate projection: x @ W^T
         let w_t = mlxcel_core::transpose(&self.weight);
-        let gates = mlxcel_core::matmul(x, &w_t);
+        self.select(&mlxcel_core::matmul(x, &w_t))
+    }
 
+    /// The routing of gate logits `gates` (`[rows, experts]`): `(indices,
+    /// scores)`.
+    ///
+    /// Used by: [`Self::forward`] and the MTP verify block, which forms the
+    /// gate product itself (`nemotron_h_mtp_block_verify`).
+    fn select(&self, gates: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         // Use fused C++ gate function (matches Python @mx.compile group_expert_select)
         let mut indices = mlxcel_core::UniquePtr::null();
         let mut scores = mlxcel_core::UniquePtr::null();
         mlxcel_core::compiled_moe_gate(
-            &gates,
+            gates,
             &self.e_score_correction_bias,
             self.top_k as i32,
             self.routed_scaling_factor,

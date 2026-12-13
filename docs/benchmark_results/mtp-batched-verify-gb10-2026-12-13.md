@@ -9,6 +9,16 @@ only the norms and the routed experts' gathers, which lowers its cost by 2 to
 would pay (one weight read per block for the projections and the LM head) is
 not byte-identical here, and this record says which operation breaks it.
 
+**Update, issue #3912.** The operation that breaks it is the dense `matmul`,
+on both checkpoints: the Nemotron 3.5 Super NVFP4 pack keeps its Mamba,
+attention, latent, router and head projections in BF16, and only its experts
+are NVFP4. The first version of this record attributed the Nemotron-H
+divergence to MLX's `fp_qmv`; that kernel is row-identical. With a multi-row
+gemv that reproduces the one-row kernel's bytes, the fully batched plan is
+byte-identical on both checkpoints and the Nemotron-H drafter decodes faster
+than classic decode. See "After issue #3912" at the end; the sections before
+it are the #3878 measurements, with the attribution corrected.
+
 ## Setup
 
 One NVIDIA GB10 (121 GiB unified memory, compute capability 12.1, driver
@@ -35,7 +45,7 @@ Each sub-operation is run over a `[1, K, ..]` block and over its `K` rows one
 at a time, on the same activations, and the outputs are compared byte for
 byte, at `K` = 2, 3 and 4.
 
-| Sub-operation | Mellum (BF16) | Nemotron-H (NVFP4) |
+| Sub-operation | Mellum (BF16) | Nemotron-H (BF16 projections, NVFP4 experts) |
 |---|---|---|
 | Embedding lookup | equal | equal |
 | RMS norms, final norm | equal | equal |
@@ -51,11 +61,12 @@ byte, at `K` = 2, 3 and 4.
 
 The Mellum projections are dense `matmul` products; a row of an `M = K`
 product differs from the `M = 1` product in 5 to 885 bytes of a surveyed
-block's output. The
-Nemotron projections are NVFP4 `quantized_matmul` products, which on compute
-capability 12.1 take MLX's `fp_qmv` kernel; it is not row-invariant either (80
-of 74240 bytes for a Mamba `in_proj` block of 2, 220 of 524288 for the LM
-head). Isolated RoPE compared equal at the one offset surveyed, but MLX's CUDA
+block's output. The Nemotron projections in this table are dense BF16
+`matmul` products as well (80 of 74240 bytes differ for a Mamba `in_proj`
+block of 2, 220 of 524288 for the LM head). On CUDA MLX multiplies one row
+with its own gemv kernel and several rows with cuBLASLt, and the two sum in
+different orders. The pack's NVFP4 products are the routed experts and the
+shared expert, which take `fp_gather_qmv` and `fp_qmv` and compare equal. Isolated RoPE compared equal at the one offset surveyed, but MLX's CUDA
 RoPE uses a different kernel for one row than for several and is known to
 round differently on occasion (#2191), so the byte-identical plan keeps it per
 row.
@@ -98,8 +109,8 @@ A round at Nemotron-H block 4 emits about 3.4 tokens (bonus plus 2.38 accepted
 drafts) and, going by the throughput below, pays the verify plus about 0.4 to
 0.5 steps for the three head steps and the round loop. At 3.42 steps of verify
 that is slower than classic decode; at 1.68 it would be about 1.5 times
-faster, which is the size of what the non-row-invariant `fp_qmv` product keeps
-out of reach. At Mellum block 2 a round emits about 1.87 tokens and pays the
+faster, which is the size of what the dense product's two kernels keep out of
+reach. At Mellum block 2 a round emits about 1.87 tokens and pays the
 verify plus about 0.4 steps, so even the fully batched, inexact verify (1.49
 steps) would not get above classic decode there: the routed experts dominate a
 Mellum step and two tokens route to two sets of experts.
@@ -224,9 +235,168 @@ What this means for the verify:
 
 ## What would change the result
 
-- A row-invariant `fp_qmv` (or routing verify-width NVFP4 products through a
-  kernel that is row-identical to the `M = 1` one) would let the Nemotron-H
-  projections batch: 1.68 instead of 3.42 steps at block 4.
-- A row-invariant dense product, as Inkling uses on Metal
-  (`mlxcel_core::row_invariant`), would do the same for the BF16 Mellum
-  projections and LM head, although the Mellum expert traffic limits the gain.
+- A dense product over the block that keeps the one-row product's bytes
+  would let the Nemotron-H projections batch (1.68 instead of 3.42 steps at
+  block 4) and the Mellum projections and LM head too, although the Mellum
+  expert traffic limits the gain there. Issue #3912 added it; the next
+  section has the result.
+## After issue #3912
+
+Same host, driver and kernel as above, mlxcel at the #3912 branch on top of
+`53da2a7ec`, `test-fast` profile, `--features cuda`, compiled for `sm_121`.
+Other build jobs shared the host again; the null arms measure that.
+
+### What differs between one row and several
+
+The first version of this record blamed MLX's NVFP4 `fp_qmv` for the
+Nemotron-H divergence. Three checks say otherwise:
+
+- The pack's safetensors headers. Every Mamba `in_proj` / `out_proj`,
+  attention q/k/v/o, latent projection, router gate and the LM head is a
+  BF16 `[N, K]` tensor. The only packed (`U32` weight, `U8` scales) tensors
+  are the routed experts (`switch_mlp.fc1` / `fc2`) and the shared expert
+  (`shared_experts.up_proj` / `down_proj`). The loaded model agrees: the
+  survey's `KIND` lines report `dense` for `in_proj`, `q_proj`, the latent
+  projection and the LM head.
+- `fp_qmv_multirow_matches_per_row_bitwise`
+  (`src/lib/mlxcel-core/src/ffi_tests.rs`) passes on the unmodified kernel:
+  random NVFP4 weights at the shared expert's shapes (4096 to 5376 and 5376
+  to 4096, group 16, BF16 activations), 2 to 4 rows, with and without the
+  per-tensor scale. `fp_qmv` offsets each row inside one launch and picks
+  `n_per_thread` from `K` and the base pointers, so its rows are identical
+  by construction; the survey's "shared expert: equal" row says the same.
+- A dense product is not: `Matmul::eval_gpu` sends `M == 1` to MLX's
+  `gemv_single` kernel and `M > 1` to cuBLASLt
+  (`mlx/backend/cuda/matmul.cpp`), and the two sum in different orders.
+  `block_matmul_differs_from_single_row_matmul`
+  (`src/lib/mlxcel-core/src/gemv_rows_tests.rs`) pins that at the `in_proj`
+  shape.
+
+So no `fp_qmv` change was made. The fix is on the dense side.
+
+### A multi-row gemv with the one-row kernel's bytes
+
+`mlxcel_core::gemv_rows` (`src/lib/mlxcelverse/kernels/gemv_rows.cpp`) reads
+each weight row once for up to 16 input rows and gives every input row the
+arithmetic of `gemv_single`: the same elements per lane step (4, 2 or 1 from
+`K` and the pointers' alignment), the same ascending FMA walk per lane into
+an fp32 register, the same warp reduction, one cast to the output dtype. The
+decode step is untouched and keeps calling `matmul`. The verify forwards call
+it for batched dense projections, the router's gate product and the LM head
+(`block_projection` in `src/models/mtp_block_verify.rs`); a quantized layer
+keeps its own forward. `MLXCEL_GEMV_ROWS=0` turns it off.
+
+`gemv_rows_matches_single_row_matmul_bitwise` compares every row of a block
+with `matmul` of that row alone, at every dense projection shape of the two
+checkpoints (4096 to 18560, 8192 to 4096, 4096 to 4096 / 256 / 1024 / 512,
+1024 to 4096, 4096 to 131072, 2304 to 2304 / 64) in BF16 at 2 to 16 rows,
+and at widths that take each lane step in BF16, F16 and F32. Zero differing
+bytes.
+
+The sub-operation survey on the real checkpoints, block against rows, `K` =
+2, 3 and 4 (the `.matmul` lines are the layer's own forward over the block):
+
+| Sub-operation | Mellum | Nemotron-H |
+|---|---|---|
+| Attention q/k/v/o, through `gemv_rows` | equal | equal |
+| Attention `q_proj`, `matmul` | differs (5 to 15 bytes of a block) | differs (8 to 24) |
+| Mamba `in_proj` / `out_proj`, through `gemv_rows` | n/a | equal |
+| Mamba `in_proj`, `matmul` | n/a | differs (80 to 115) |
+| MoE latent projections, through `gemv_rows` | n/a | equal |
+| Router gate, through `gemv_rows` | equal | indices and scores equal |
+| Router gate, `matmul` | differs in 1 of 6 draws | scores differ at every K |
+| LM head, through `gemv_rows` | equal | equal |
+| LM head, `matmul` | differs (81 to 168) | differs (220 to 454) |
+| Routed experts and every other sub-operation of the first table | equal | equal |
+
+The kernel takes as long as cuBLASLt on these products (Nemotron-H LM head,
+4 rows: 5.11 ms against 5.26 ms; Mamba `in_proj`: 1.01 against 1.05), and a
+quarter of four one-row products (20.2 ms and 4.10 ms).
+
+### Probe verdicts and verify cost
+
+`MLXCEL_SDPA_DETERMINISTIC=1`. The probe compares a plan's verify forward
+with classic decode steps replayed on the same state.
+
+| Plan | Mellum, K = 2, 3, 4 | Nemotron-H, K = 2, 3, 4 |
+|---|---|---|
+| Everything batched | equal | equal |
+| Everything but the router | equal | equal |
+| Everything but RoPE and the router (new rung) | equal | equal |
+| Norms and routed experts only | equal | equal |
+
+The gate now serves "everything batched" on both checkpoints. One verify
+forward after a 64-token prompt, in classic decode steps (medians of 9,
+interleaved arms):
+
+| Plan | Mellum K=2 | K=3 | K=4 | Nemotron-H K=2 | K=3 | K=4 |
+|---|---|---|---|---|---|---|
+| Decode-step chain | 1.65 | 2.35 | 3.30 | 2.00 | 2.99 | 4.00 |
+| Norms and routed experts only (the plan before #3912) | 1.62 | 2.16 | 2.81 | 1.82 | 2.63 | 3.43 |
+| Everything batched (byte-identical) | 1.43 | 1.85 | 2.29 | 1.22 | 1.43 | 1.61 |
+
+### Decode throughput
+
+`speculative_bench`, B = 1, temperature 0, default attention, three
+interleaved rounds of five arms, one process per arm, the whole sweep under
+one `gpu-lock`: classic, drafter with the decode-step chain
+(`MLXCEL_MTP_VERIFY_BLOCK=0`), drafter with the plan before #3912
+(`MLXCEL_GEMV_ROWS=0`), drafter with the batched verify, and classic again
+as the null arm. tok/s per round:
+
+Nemotron 3.5 Super, block 4:
+
+| Arm | `Write a quicksort in Python.` (152 tokens) | Default bench prompt (101 tokens) |
+|---|---|---|
+| Classic | 13.5, 13.7, 13.5 | 13.5, 13.5, 13.3 |
+| Classic again (null arm) | 13.5, 13.5, 13.8 | 13.7, 13.2, 13.7 |
+| Drafter, decode-step chain | 10.3, 10.2, 10.2 | 8.1, 8.2, 7.8 |
+| Drafter, plan before #3912 | 11.7, 11.6, 11.6 | 8.8, 9.3, 8.8 |
+| Drafter, batched verify | 23.1, 22.4, 22.5 | 18.0, 17.5, 18.5 |
+
+The first prompt reproduces the #3878 rows above (acceptance 79.3 percent,
+2.38 accepted drafts per round; chain and the old plan land where they did).
+The batched verify is 1.64 to 1.71 times classic decode there, round by
+round, and 1.30 to 1.39 times on the default prompt, where acceptance is
+57.0 percent (1.71 accepted drafts per round). The null arm moves by at most
+0.4 tok/s. Acceptance is identical in every drafter run of a prompt.
+
+Mellum 2.1 12B, block 2, `Write a quicksort in Python.`, 256 tokens,
+acceptance 88.9 percent in every drafter run:
+
+| Arm | tok/s |
+|---|---|
+| Classic | 44.8, 46.6, 45.8 |
+| Classic again (null arm) | 46.2, 45.0, 46.4 |
+| Drafter, decode-step chain | 42.0, 41.3, 41.5 |
+| Drafter, plan before #3912 | 43.9, 43.0, 43.0 |
+| Drafter, batched verify | 46.5, 45.8, 46.6 |
+
+The batched verify is ahead of the old plan in every round by 2.6 to 3.6
+tok/s and level with classic decode: the difference to classic is inside
+the null arm's 1.6 tok/s. A block of 2 emits about 1.9 tokens for 1.43 steps
+of verify plus the head step and the round loop, and the routed experts,
+which two tokens route separately, still dominate a Mellum step.
+
+### Output identity
+
+`mlxcel generate --temp 0 -n 200 --show-reasoning` on the Nemotron 3.5 Super
+pack with `MLXCEL_SDPA_DETERMINISTIC=1`, generated text compared byte for
+byte (the timing and acceptance lines excluded):
+
+- `Write a quicksort in Python.`: classic, the batched verify at block 4
+  (137 of 187 drafts accepted in 63 rounds, so 50 rejected drafts were rolled
+  back) and the decode-step chain at block 4 are identical.
+- A 3,360-character prompt (six paragraphs of design notes and an
+  instruction): two classic runs and two runs of the batched verify at
+  block 4 (one with `--draft-block-size 4`, one at the CLI default, which
+  resolved to 4 here) are identical (140 of 179 drafts accepted in 60
+  rounds).
+
+The same on Mellum 2.1 12B with `-n 256`: classic, the batched verify at
+block 2 (119 of 137 drafts accepted) and at block 4 (155 of 299) are
+identical on the short prompt, and classic and block 2 (108 of 147) on the
+long one.
+
+Not run for #3912: `mlxcel-server` with `--model-draft`, Metal (the kernel
+is CUDA only), and CUDA parts other than sm_121.

@@ -29,12 +29,16 @@
 //! decode-step chain.
 //!
 //! What that buys is bounded by what the backend keeps row-identical. On
-//! GB10 (CUDA) neither a dense `matmul` nor an NVFP4 quantized product is,
-//! and those carry the weight traffic a block could have shared, so the plan
-//! that passes there batches the norms and the expert gathers only: the
-//! verify forward gets about 5 to 15 percent cheaper, and both pairings stay
-//! below classic decode (measurements in
-//! `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`).
+//! CUDA a dense `matmul` is not: one row takes MLX's gemv kernel, several
+//! take cuBLASLt, and the two sum in different orders. Dense projections
+//! carry most of the weight traffic a block could share (on the Nemotron 3.5
+//! Super NVFP4 pack too, whose Mamba, attention, latent, router and head
+//! projections are BF16; only its experts are NVFP4, and MLX's `fp_qmv` is
+//! row-identical). A batched dense projection therefore goes through
+//! [`block_projection`], which on CUDA reads the weight once for the block
+//! and gives each row the one-row gemv's bytes (`mlxcel_core::gemv_rows`,
+//! issue #3912). Measurements in
+//! `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`.
 //!
 //! Used by: `mellum_mtp_block_verify`, `nemotron_h_mtp_block_verify` and the
 //! two families' MTP hooks.
@@ -42,6 +46,7 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+use mlxcel_core::layers::{UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -88,15 +93,24 @@ impl BlockVerifyPlan {
         ..Self::BATCHED
     };
 
+    /// Everything over the block but RoPE and the router: MLX's CUDA RoPE
+    /// takes a different kernel for one row than for several (#2191), and a
+    /// router's routing past its gate product is the family's own.
+    pub(crate) const ROW_ROPE: Self = Self {
+        rope: false,
+        router: false,
+        ..Self::BATCHED
+    };
+
     /// The norms and the routed experts' gathers over the block; the
-    /// projections, the router, RoPE and the LM head one row at a time.
-    /// Measured on GB10: neither a dense `matmul` (the BF16 Mellum
-    /// checkpoint: every q/k/v/o projection and the LM head differ at K = 2,
-    /// 3 and 4) nor an NVFP4 quantized product (Nemotron 3.5 Super: Mamba
-    /// in/out, attention, latent and LM head projections) gives a row of an
-    /// `M = K` call the bytes of the `M = 1` call, and MLX's CUDA RoPE takes a
-    /// different kernel for one row than for several, while the norms and
-    /// the expert gathers are row-identical.
+    /// projections, the router, RoPE and the LM head one row at a time. The
+    /// plan for a backend whose batched dense product is not row-identical
+    /// and has no [`block_projection`] kernel, or with that kernel turned off
+    /// (`MLXCEL_GEMV_ROWS=0`): measured on GB10, a dense `matmul` of `M = K`
+    /// rows (every BF16 projection of Mellum and of the Nemotron 3.5 Super
+    /// NVFP4 pack, and both LM heads) does not give a row the bytes of the
+    /// `M = 1` call, while the norms and the expert gathers are
+    /// row-identical.
     pub(crate) const ROW_PROJECTIONS: Self = Self {
         projections: false,
         norms: true,
@@ -165,7 +179,7 @@ thread_local! {
 
 /// The plans a model's gate probes, most batched first, stopping at the
 /// first that is byte-identical: [`BlockVerifyPlan::BATCHED`], then
-/// [`BlockVerifyPlan::ROW_ROUTER`], then
+/// [`BlockVerifyPlan::ROW_ROUTER`], [`BlockVerifyPlan::ROW_ROPE`] and
 /// [`BlockVerifyPlan::ROW_PROJECTIONS`]. A test's installed plan replaces
 /// the ladder.
 pub(crate) fn candidate_plans() -> Vec<BlockVerifyPlan> {
@@ -174,6 +188,7 @@ pub(crate) fn candidate_plans() -> Vec<BlockVerifyPlan> {
         None => vec![
             BlockVerifyPlan::BATCHED,
             BlockVerifyPlan::ROW_ROUTER,
+            BlockVerifyPlan::ROW_ROPE,
             BlockVerifyPlan::ROW_PROJECTIONS,
         ],
     }
@@ -212,6 +227,31 @@ pub(crate) fn batched_projection(out: UniquePtr<MlxArray>) -> UniquePtr<MlxArray
         return mlxcel_core::multiply_scalar(&out, 1.0625);
     }
     out
+}
+
+/// `linear` over a whole verify block (`[.., rows, K]`). A dense layer's
+/// product goes through `mlxcel_core::gemv_rows`, which on CUDA reads the
+/// weight once and gives every row the bytes of the decode step's one-row
+/// `matmul`; a quantized layer, or a backend without that kernel, takes the
+/// layer's own forward.
+pub(crate) fn block_projection(linear: &UnifiedLinear, block: &MlxArray) -> UniquePtr<MlxArray> {
+    batched_projection(mlxcel_core::gemv_rows::linear(linear, block))
+}
+
+/// `block @ weight^T` for a bare dense weight (a router's gate), as
+/// [`block_projection`] forms a dense layer's product.
+pub(crate) fn block_dense(block: &MlxArray, weight: &MlxArray) -> UniquePtr<MlxArray> {
+    mlxcel_core::gemv_rows::product(block, weight)
+        .unwrap_or_else(|| mlxcel_core::matmul(block, &mlxcel_core::transpose(weight)))
+}
+
+/// A tied LM head (`embedding.as_linear`) over a whole verify block, as
+/// [`block_projection`] forms a dense layer's product.
+pub(crate) fn block_tied_head(
+    embedding: &UnifiedEmbedding,
+    block: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    batched_projection(mlxcel_core::gemv_rows::tied_head(embedding, block))
 }
 
 /// A standalone copy of rows `start..end` of `block` along `axis`. MLX picks
@@ -452,44 +492,5 @@ pub(crate) fn probe_walk_len(block_size: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn widths_keep_narrower_proofs_after_a_wider_decline() {
-        let widths = BlockVerifyWidths::default();
-        assert_eq!(widths.verdict(1), BlockWidthVerdict::Declined);
-        assert_eq!(widths.verdict(2), BlockWidthVerdict::Unknown);
-        widths.prove(4, BlockVerifyPlan::BATCHED);
-        widths.decline(8);
-        assert_eq!(widths.plan(), Some(BlockVerifyPlan::BATCHED));
-        assert_eq!(widths.verdict(3), BlockWidthVerdict::Proven);
-        assert_eq!(widths.verdict(4), BlockWidthVerdict::Proven);
-        assert_eq!(widths.verdict(6), BlockWidthVerdict::Unknown);
-        assert_eq!(widths.verdict(8), BlockWidthVerdict::Declined);
-        assert_eq!(widths.verdict(9), BlockWidthVerdict::Declined);
-        // A decline at or below a proven width cannot unprove it.
-        widths.decline(3);
-        assert_eq!(widths.verdict(3), BlockWidthVerdict::Proven);
-        // A narrower plan proven later is what every proven width runs.
-        widths.prove(5, BlockVerifyPlan::ROW_PROJECTIONS);
-        assert_eq!(widths.plan(), Some(BlockVerifyPlan::ROW_PROJECTIONS));
-        assert_eq!(widths.verdict(5), BlockWidthVerdict::Proven);
-    }
-
-    #[test]
-    fn row_groups_reassemble_the_block() {
-        let _guard = crate::models::embedding_test_support::mlx_test_guard();
-        let block = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[1, 5, 1]);
-        for group in [1, 2, 5, 9] {
-            let out = by_row_groups(&block, 1, group, |part, _| mlxcel_core::copy(part));
-            assert_eq!(
-                mlxcel_core::utils::array_to_vec_f32(&out),
-                vec![1.0, 2.0, 3.0, 4.0, 5.0],
-                "group {group}"
-            );
-        }
-        let batched = block_or_rows(true, &block, 1, |part, _| mlxcel_core::copy(part));
-        assert_eq!(mlxcel_core::array_shape(&batched), vec![1, 5, 1]);
-    }
-}
+#[path = "mtp_block_verify_tests.rs"]
+mod tests;

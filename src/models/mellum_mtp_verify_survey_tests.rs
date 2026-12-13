@@ -44,7 +44,7 @@ use mlxcel_core::utils::slice_axis;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{MLPType, MellumModel, MellumWrapper};
-use crate::models::mtp_block_verify::MtpVerifyMode;
+use crate::models::mtp_block_verify::{MtpVerifyMode, block_projection, block_tied_head};
 use crate::models::mtp_verify_subop_survey::{
     SubopVerdict, env_list, median_of, plans_from_env, survey,
 };
@@ -95,9 +95,18 @@ fn survey_layer(model: &MellumModel, index: usize, x: &MlxArray, out: &mut Vec<S
         layer.input_layernorm.forward(x)
     });
     let normed = eval(layer.input_layernorm.forward(x));
-    run("q_proj", &normed, 1, &|x, _| attn.q_proj.forward(x));
-    run("k_proj", &normed, 1, &|x, _| attn.k_proj.forward(x));
-    run("v_proj", &normed, 1, &|x, _| attn.v_proj.forward(x));
+    // `.matmul` is the layer's own forward over the block; the plain name
+    // is `block_projection`, the call the verify forward makes (issue #3912).
+    run("q_proj.matmul", &normed, 1, &|x, _| attn.q_proj.forward(x));
+    run("q_proj", &normed, 1, &|x, _| {
+        block_projection(&attn.q_proj, x)
+    });
+    run("k_proj", &normed, 1, &|x, _| {
+        block_projection(&attn.k_proj, x)
+    });
+    run("v_proj", &normed, 1, &|x, _| {
+        block_projection(&attn.v_proj, x)
+    });
 
     let q = eval(mlxcel_core::reshape(
         &attn.q_proj.forward(&normed),
@@ -125,7 +134,9 @@ fn survey_layer(model: &MellumModel, index: usize, x: &MlxArray, out: &mut Vec<S
     });
     // The attention output has the query projection's width.
     let attn_like = eval(attn.q_proj.forward(&normed));
-    run("o_proj", &attn_like, 1, &|x, _| attn.o_proj.forward(x));
+    run("o_proj", &attn_like, 1, &|x, _| {
+        block_projection(&attn.o_proj, x)
+    });
 
     run("post_attention_layernorm", x, 1, &|x, _| {
         layer.post_attention_layernorm.forward(x)
@@ -134,7 +145,8 @@ fn survey_layer(model: &MellumModel, index: usize, x: &MlxArray, out: &mut Vec<S
     run("mlp", &normed, 1, &|x, _| layer.mlp.forward(x));
     if let MLPType::MoE(moe) = &layer.mlp {
         let flat = eval(mlxcel_core::reshape(&normed, &[l, shape[2]]));
-        run("moe.gate", &flat, 0, &|x, _| moe.gate.forward(x));
+        run("moe.gate.matmul", &flat, 0, &|x, _| moe.gate.forward(x));
+        run("moe.gate", &flat, 0, &|x, _| block_projection(&moe.gate, x));
         let logits = eval(moe.gate.forward(&flat));
         run("moe.softmax", &logits, 0, &|x, _| {
             mlxcel_core::softmax_precise(x, -1)
@@ -191,6 +203,19 @@ fn mellum_verify_subops_block_versus_rows() {
                 "lm_head",
                 survey(
                     "lm_head",
+                    &eval(model.norm.forward(&last)),
+                    1,
+                    REPS,
+                    |x, _| match &model.lm_head {
+                        Some(head) => block_projection(head, x),
+                        None => block_tied_head(&model.embed_tokens, x),
+                    },
+                ),
+            ),
+            (
+                "lm_head.matmul",
+                survey(
+                    "lm_head.matmul",
                     &eval(model.norm.forward(&last)),
                     1,
                     REPS,

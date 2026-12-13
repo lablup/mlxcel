@@ -41,13 +41,13 @@ pub(crate) fn env_list(name: &str, default: &[usize]) -> Vec<usize> {
 }
 
 /// The block plans named by `MTP_VERIFY_SURVEY_PLANS` (comma-separated;
-/// default `batched,row_router,row_projections`, the gate's own ladder). `batched` and
+/// default `batched,row_router,row_rope,row_projections`, the gate's own ladder). `batched` and
 /// `rows` are the two extremes; a `+`-joined list of `projections`, `norms`,
 /// `rope`, `router`, `mlp` and `head` batches exactly those sub-operations,
 /// and a leading `-` batches all but them (`-rope`).
 pub(crate) fn plans_from_env() -> Vec<(String, BlockVerifyPlan)> {
     let spec = std::env::var("MTP_VERIFY_SURVEY_PLANS")
-        .unwrap_or_else(|_| "batched,row_router,row_projections".to_owned());
+        .unwrap_or_else(|_| "batched,row_router,row_rope,row_projections".to_owned());
     spec.split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -60,10 +60,14 @@ pub(crate) fn plans_from_env() -> Vec<(String, BlockVerifyPlan)> {
                 ("batched", _) => BlockVerifyPlan::BATCHED,
                 ("row_projections", _) => BlockVerifyPlan::ROW_PROJECTIONS,
                 ("row_router", _) => BlockVerifyPlan::ROW_ROUTER,
+                ("row_rope", _) => BlockVerifyPlan::ROW_ROPE,
                 (_, true) => BlockVerifyPlan::BATCHED,
                 _ => BlockVerifyPlan::ROWS,
             };
-            if !matches!(name, "batched" | "rows" | "row_projections" | "row_router") {
+            if !matches!(
+                name,
+                "batched" | "rows" | "row_projections" | "row_router" | "row_rope"
+            ) {
                 for field in fields.split('+') {
                     let slot = match field {
                         "projections" => &mut plan.projections,

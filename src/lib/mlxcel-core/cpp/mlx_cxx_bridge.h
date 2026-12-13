@@ -750,6 +750,8 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     const MlxArray& x,
     const MlxArray& w,
     int32_t output_dtype);
+bool gemv_rows_available();
+std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w);
 
 // Compiled gelu_topk: sparse GELU with dynamic threshold — single fused kernel
 // gelu_tanh(max(0, x - (mean + std * multiplier))) in the input dtype (#2548)
