@@ -76,3 +76,16 @@ fn an_unsupported_bit_width_is_refused_before_any_tensor_is_touched() {
     assert!(quantize_matrices_in_place(&mut weights, 64, 7).is_err());
     assert!(weights.contains_key("a.weight") && weights.len() == 1);
 }
+
+/// A packed weight is an integer matrix; MLX would throw on it.
+#[test]
+fn an_already_packed_matrix_is_named() {
+    let mut weights = WeightMap::new();
+    let packed = ffi::quantize_weights(&ramp(&[4, 512]), 64, 8);
+    weights.insert("a.weight".into(), ffi::quantized_weights_w(&packed));
+    let err = quantize_matrices_in_place(&mut weights, 64, 8).unwrap_err();
+    assert!(
+        err.contains("a.weight") && err.contains("floating"),
+        "{err}"
+    );
+}

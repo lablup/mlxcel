@@ -27,7 +27,7 @@ use crate::models::qwen3_5_sequence_tower::{MixerOutput, Qwen35SequenceTower};
 
 use super::config::DitConfig;
 use super::refiner::Refiner;
-use super::request::{LATENT_CHANNELS, Layout, MUSIC_TOKENS};
+use super::request::{LATENT_CHANNELS, Layout, MUSIC_TOKENS, WINDOW_FRAMES};
 
 const BACKBONE: &str = "model.transformer.";
 /// Width of the sinusoidal timestep embedding.
@@ -94,11 +94,13 @@ fn rows_of(x: &MlxArray, from: i32, to: i32) -> UniquePtr<MlxArray> {
     mlxcel_core::slice(x, &[from, 0], &[to, width])
 }
 
-/// Evaluate arrays together.
-pub(super) fn evaluate(arrays: &[&MlxArray]) {
-    let arrays: Vec<*const MlxArray> = arrays.iter().map(|a| *a as *const MlxArray).collect();
-    // SAFETY: every pointer comes from a live reference in `arrays`.
-    unsafe { mlxcel_core::eval_all(&arrays) };
+/// Evaluate arrays in order. An MLX failure (a truncated file, an allocation)
+/// is an error of the call, where `eval_all` would end the process.
+pub(super) fn evaluate(arrays: &[&MlxArray]) -> Result<()> {
+    for array in arrays {
+        mlxcel_core::try_eval(array).context("MLX evaluation failed")?;
+    }
+    Ok(())
 }
 
 /// Everything about a request that stays the same at every evaluation.
@@ -108,11 +110,11 @@ pub(super) struct Inputs {
     /// `[rows, hidden]`
     music: UniquePtr<MlxArray>,
     /// SDPA mask `[1, 1, 1, T]`, `-inf` past the attended positions.
-    attention: UniquePtr<MlxArray>,
+    pub attention: UniquePtr<MlxArray>,
     /// Scan order of the reversed layers.
-    reverse: UniquePtr<MlxArray>,
+    pub reverse: UniquePtr<MlxArray>,
     /// `[1, rows, 1]`: the attended audio rows.
-    attended: UniquePtr<MlxArray>,
+    pub attended: UniquePtr<MlxArray>,
     /// `[rows, 1]`: the rows of the song itself.
     pub song: UniquePtr<MlxArray>,
     /// `[rows, 128]`, f32.
@@ -206,11 +208,17 @@ impl Network {
             null_lyrics: take(w, "lyrics_null_emb", &[1, text])?,
             silence: mlxcel_core::squeeze_axis(&silence, 0),
         };
-        network.evaluate_weights();
+        network.evaluate_weights()?;
+        if network.max_rows() < WINDOW_FRAMES {
+            bail!(
+                "model.embeddings.time_embed.weight covers {} frames, fewer than the {WINDOW_FRAMES} of a window",
+                network.max_rows()
+            );
+        }
         Ok(network)
     }
 
-    fn evaluate_weights(&self) {
+    fn evaluate_weights(&self) -> Result<()> {
         let linears = [
             &self.target_proj,
             &self.source_proj,
@@ -236,11 +244,11 @@ impl Network {
             arrays.push(&linear.weight);
             arrays.extend(linear.bias.as_deref());
         }
-        evaluate(&arrays);
+        evaluate(&arrays)
     }
 
-    /// Longest song the time embedding table covers.
-    pub fn max_frames(&self) -> usize {
+    /// Audio rows the time embedding table covers.
+    pub fn max_rows(&self) -> usize {
         let marks = mlxcel_core::array_shape(&self.time_table)[0] - 1;
         usize::try_from(marks * FRAMES_PER_MARK).unwrap_or(0)
     }
@@ -317,7 +325,7 @@ impl Network {
             &inputs.music,
             &inputs.attention,
             &inputs.silence,
-        ]);
+        ])?;
         Ok(inputs)
     }
 

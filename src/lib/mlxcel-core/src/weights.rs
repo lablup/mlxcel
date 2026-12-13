@@ -969,8 +969,8 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
 ///
 /// # Errors
 ///
-/// Names the tensor when its last axis is not a multiple of `group_size`, or
-/// when `bits` / `group_size` is not a layout MLX can quantize to.
+/// Names the tensor when its last axis is not a multiple of `group_size` or it
+/// is not floating point (an already packed one), or fails when `bits` / `group_size` is not a layout MLX can quantize to.
 ///
 /// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
 /// it stays lazy, and leaves an indivisible or already packed tensor as it is.
@@ -984,6 +984,7 @@ pub fn quantize_matrices_in_place(
 ) -> Result<(), String> {
     crate::layers::validate_affine_quantization_bits(bits)?;
     crate::layers::validate_affine_quantization_group_size(group_size)?;
+    use crate::dtype::{BFLOAT16, FLOAT16, FLOAT32};
     let mut names: Vec<String> = weights
         .iter()
         .filter(|(_, value)| ffi::array_ndim(value) == 2)
@@ -999,6 +1000,13 @@ pub fn quantize_matrices_in_place(
         if width % group_size != 0 {
             return Err(format!(
                 "cannot quantize {key}: its width {width} is not a multiple of group size {group_size}"
+            ));
+        }
+        // MLX throws on any other dtype, which would end the process.
+        let dtype = ffi::array_dtype(&dense);
+        if ![BFLOAT16, FLOAT16, FLOAT32].contains(&dtype) {
+            return Err(format!(
+                "cannot quantize {key}: it is not a floating point tensor (dtype {dtype})"
             ));
         }
         let packed = ffi::quantize_weights(&dense, group_size, bits);

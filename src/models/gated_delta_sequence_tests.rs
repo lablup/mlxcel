@@ -108,23 +108,15 @@ fn padding_does_not_reach_the_valid_prefix() {
 }
 
 #[test]
-fn conv_weight_loads_from_either_layout_only() {
+fn conv_weight_of_another_layout_is_refused() {
     let _guard = mlx_test_guard();
     let mut weights = tiny_weights("tower.");
-    let name = "tower.layers.1.linear_attn.conv1d.weight";
-    let want = values(&layer(&weights).forward(&tiny_input(), None).output);
-    let swapped = mlxcel_core::swap_axes(&weights[name], 1, 2);
-    weights.insert(name.to_string(), swapped);
-    assert_eq!(
-        values(&layer(&weights).forward(&tiny_input(), None).output),
-        want
-    );
     weights.insert(
-        name.to_string(),
-        mlxcel_core::zeros(&[192, 5, 1], dtype::BFLOAT16),
+        "tower.layers.1.linear_attn.conv1d.weight".to_string(),
+        mlxcel_core::zeros(&[192, 4, 1], dtype::BFLOAT16),
     );
     let error = GatedDeltaSequence::from_weights(&weights, config(), "tower.layers.1.linear_attn")
         .err()
         .unwrap();
-    assert!(error.contains("[192, 5, 1]"), "{error}");
+    assert!(error.contains("[192, 4, 1]"), "{error}");
 }

@@ -50,7 +50,7 @@ use mlxcel_core::weights::{WeightMap, load_safetensors, quantize_matrices_in_pla
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use crate::diffusion::adams_bashforth::{VelocityPoint, solve_ab3};
-use crate::diffusion::guidance::adaptive_projected_guidance;
+use crate::diffusion::guidance::{ApgParams, adaptive_projected_guidance};
 use crate::imagegen::scheduler::FlowMatchEulerDiscrete;
 use crate::models::qwen3_5::Qwen35Config;
 use crate::models::qwen3_5_sequence_tower::Qwen35SequenceTower;
@@ -58,7 +58,8 @@ use crate::models::qwen3_5_sequence_tower::Qwen35SequenceTower;
 pub use config::TextEncoderPrecision;
 pub use refiner::RefinerError;
 pub use request::{
-    DEFAULT_STEPS, LATENT_CHANNELS, LatentMode, LatentRequest, MUSIC_TOKENS, WINDOW_FRAMES,
+    DEFAULT_STEPS, LATENT_CHANNELS, LatentMode, LatentRequest, MAX_STEPS, MUSIC_TOKENS,
+    WINDOW_FRAMES,
 };
 
 use super::condition::{Condition, ConditionIds, ConditionTokenizer};
@@ -112,7 +113,7 @@ impl TextEncoder {
         let embedding = UnifiedEmbedding::from_weights(&table, "table", group_size, bits)
             .map_err(anyhow::Error::msg)
             .with_context(|| name)?;
-        mlxcel_core::eval(embedding.weight());
+        evaluate(&[embedding.weight()])?;
         Ok(Self {
             embedding,
             tower,
@@ -203,7 +204,7 @@ impl AceMusicDit {
             caption: self.caption_encoder.encode(&ids.caption)?,
             lyrics: self.lyrics_encoder.encode(&ids.lyrics)?,
         };
-        evaluate(&[&encoded.caption, &encoded.lyrics]);
+        evaluate(&[&encoded.caption, &encoded.lyrics])?;
         Ok(encoded)
     }
 
@@ -222,7 +223,7 @@ impl AceMusicDit {
     where
         F: FnMut(VelocityPoint) -> Result<()>,
     {
-        let layout = Layout::check(tokens, request, self.network.max_frames())?;
+        let layout = Layout::check(tokens, request, self.network.max_rows())?;
         let grid = FlowMatchEulerDiscrete::static_shift(request.steps, self.config.shift as f32)?;
 
         let network = &self.network;
@@ -238,10 +239,9 @@ impl AceMusicDit {
             _ => None,
         };
         let noise = initial_noise(request, &layout, &inputs);
-        evaluate(&[&text, &noise]);
+        evaluate(&[&text, &noise])?;
 
-        let guidance = self.config.guidance(request.cfg_scale);
-        let mut momentum = mlxcel_core::zeros(&[layout.rows, LATENT_CHANNELS], dtype::BFLOAT16);
+        let mut guidance = Guidance::new(self.config.guidance(request.cfg_scale), layout.rows);
         let result = solve_ab3(&noise, grid.sigmas(), |x, point| {
             before_evaluation(point)?;
             let pinned = reference
@@ -251,25 +251,57 @@ impl AceMusicDit {
             let x = pinned.as_deref().unwrap_or(x);
             let cond = network.velocity(x, &inputs, &text, point.time);
             let Some(null_text) = &null_text else {
-                let wide = mlxcel_core::astype(&cond, dtype::FLOAT32);
-                let song = mlxcel_core::astype(&inputs.song, dtype::FLOAT32);
-                return Ok(mlxcel_core::multiply(&wide, &song));
+                return Ok(song_velocity(&cond, &inputs.song));
             };
             let uncond = network.velocity(x, &inputs, null_text, point.time);
-            let out =
-                adaptive_projected_guidance(&cond, &uncond, &momentum, &inputs.song, guidance, 0);
-            // Together, or the momentum would keep both passes' graphs alive.
-            evaluate(&[&out.guided, &out.delta]);
-            if !point.midpoint {
-                momentum = out.delta;
-            }
-            Ok(out.guided)
+            guidance.combine(&cond, &uncond, &inputs.song, point.midpoint)
         })?;
 
         let latents = assemble(&result, reference.as_deref(), &layout);
         mlxcel_core::try_eval(&latents).context("failed to evaluate the latents")?;
         Ok(latents)
     }
+}
+
+/// Guidance with its momentum, which runs along the solver's grid.
+struct Guidance {
+    params: ApgParams,
+    momentum: UniquePtr<MlxArray>,
+}
+
+impl Guidance {
+    fn new(params: ApgParams, rows: i32) -> Self {
+        Self {
+            params,
+            momentum: mlxcel_core::zeros(&[rows, LATENT_CHANNELS], dtype::BFLOAT16),
+        }
+    }
+
+    /// The guided velocity over the rows of `song`. A midpoint evaluation uses
+    /// the momentum but leaves it as it was.
+    fn combine(
+        &mut self,
+        cond: &MlxArray,
+        uncond: &MlxArray,
+        song: &MlxArray,
+        midpoint: bool,
+    ) -> Result<UniquePtr<MlxArray>> {
+        let out = adaptive_projected_guidance(cond, uncond, &self.momentum, song, self.params, 0);
+        // Both, or the momentum would keep the graphs of the two passes alive.
+        evaluate(&[&out.guided, &out.delta])?;
+        if !midpoint {
+            self.momentum = out.delta;
+        }
+        Ok(out.guided)
+    }
+}
+
+/// The float32 velocity, zero outside the song.
+fn song_velocity(velocity: &MlxArray, song: &MlxArray) -> UniquePtr<MlxArray> {
+    mlxcel_core::multiply(
+        &mlxcel_core::astype(velocity, dtype::FLOAT32),
+        &mlxcel_core::astype(song, dtype::FLOAT32),
+    )
 }
 
 fn frames_of(x: &MlxArray, from: i32, to: i32) -> UniquePtr<MlxArray> {

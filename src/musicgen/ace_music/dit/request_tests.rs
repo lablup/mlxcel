@@ -65,6 +65,10 @@ fn bad_requests_name_the_value() {
     let whole = LatentRequest::new(LatentMode::WholeSong, 0);
     let (six, wrong) = (latents(6), mlxcel_core::zeros(&[6, 64], dtype::FLOAT32));
     let ids = mlxcel_core::zeros(&[6, 128], dtype::INT32);
+    // An odd song needs a row for its padding too.
+    let odd = Layout::check(&[0; 999], &whole, 999).unwrap_err();
+    assert!(odd.to_string().contains("limit of 998"), "{odd}");
+    assert!(Layout::check(&[0; 998], &whole, 999).is_ok());
     let cases = [
         (vec![], whole, "got 0"),
         (vec![3, 32768], whole, "32768 at position 1"),
@@ -76,7 +80,15 @@ fn bad_requests_name_the_value() {
         (vec![0; 9], window(Some(&six), usize::MAX), "redo"),
         (vec![0; 9], window(Some(&wrong), 0), "[6, 64]"),
         (vec![0; 9], window(Some(&ids), 0), "float"),
-        (vec![0; 9], LatentRequest { steps: 0, ..whole }, "steps"),
+        (vec![0; 9], LatentRequest { steps: 0, ..whole }, "got 0"),
+        (
+            vec![0; 9],
+            LatentRequest {
+                steps: 1001,
+                ..whole
+            },
+            "steps must be in 1..=1000, got 1001",
+        ),
         (
             vec![0; 9],
             LatentRequest {

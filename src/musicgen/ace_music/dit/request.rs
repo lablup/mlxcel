@@ -28,6 +28,9 @@ pub const MUSIC_TOKENS: u32 = 32_768;
 /// for another solver.
 pub const DEFAULT_STEPS: u32 = 15;
 
+/// Most solver intervals a request may ask for, the limit image requests have.
+pub const MAX_STEPS: u32 = 1000;
+
 /// Which frames one call covers.
 #[derive(Clone, Copy)]
 pub enum LatentMode<'a> {
@@ -102,9 +105,9 @@ fn check_latents(name: &str, x: &MlxArray) -> Result<i32> {
 }
 
 impl Layout {
-    /// Check `request` for `tokens`. `max_frames` is what the checkpoint's
-    /// time embedding covers.
-    pub fn check(tokens: &[u32], request: &LatentRequest<'_>, max_frames: usize) -> Result<Self> {
+    /// Check `request` for `tokens`. `max_rows` is how many audio rows the
+    /// checkpoint's time embedding covers, at least [`WINDOW_FRAMES`].
+    pub fn check(tokens: &[u32], request: &LatentRequest<'_>, max_rows: usize) -> Result<Self> {
         let frames = tokens.len();
         if frames == 0 {
             bail!("the DiT needs at least one music token, got 0");
@@ -116,15 +119,16 @@ impl Layout {
         {
             bail!("music token {token} at position {at} is out of range 0..{MUSIC_TOKENS}");
         }
-        if request.steps == 0 {
-            bail!("steps must be at least 1, got 0");
+        if !(1..=MAX_STEPS).contains(&request.steps) {
+            bail!("steps must be in 1..={MAX_STEPS}, got {}", request.steps);
         }
         if !request.cfg_scale.is_finite() {
             bail!("cfg_scale must be finite, got {}", request.cfg_scale);
         }
         let limit = match request.mode {
-            LatentMode::WholeSong => max_frames,
-            LatentMode::Window { .. } => WINDOW_FRAMES.min(max_frames),
+            // An odd song takes one row more than it has frames.
+            LatentMode::WholeSong => max_rows - max_rows % 2,
+            LatentMode::Window { .. } => WINDOW_FRAMES,
         };
         if frames > limit {
             bail!("{frames} music tokens exceed the limit of {limit} for this mode");

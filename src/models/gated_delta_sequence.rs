@@ -94,8 +94,7 @@ pub struct GatedDeltaSequence {
 impl GatedDeltaSequence {
     /// Load `<prefix>.{in_proj_*, out_proj, conv1d, A_log, dt_bias, norm}`.
     ///
-    /// `conv1d.weight` is accepted as PyTorch's `[C, 1, K]` or as MLX's
-    /// `[C, K, 1]`.
+    /// `conv1d.weight` is stored as PyTorch does, `[C, 1, K]`.
     pub fn from_weights(
         weights: &WeightMap,
         config: GatedDeltaSequenceConfig,
@@ -117,15 +116,11 @@ impl GatedDeltaSequence {
         let conv1d = tensor("conv1d.weight")?;
         let (channels, kernel) = (config.conv_dim(), config.conv_kernel);
         let shape = mlxcel_core::array_shape(conv1d);
-        let conv1d = if shape == [channels, kernel, 1] {
-            mlxcel_core::copy(conv1d)
-        } else if shape == [channels, 1, kernel] {
-            mlxcel_core::swap_axes(conv1d, 1, 2)
-        } else {
+        if shape != [channels, 1, kernel] {
             return Err(format!(
                 "{prefix}.conv1d.weight has shape {shape:?}, expected [{channels}, 1, {kernel}]"
             ));
-        };
+        }
         Ok(Self {
             config,
             in_proj_qkv: linear("in_proj_qkv")?,
@@ -133,7 +128,7 @@ impl GatedDeltaSequence {
             in_proj_b: linear("in_proj_b")?,
             in_proj_a: linear("in_proj_a")?,
             out_proj: linear("out_proj")?,
-            conv1d,
+            conv1d: mlxcel_core::swap_axes(conv1d, 1, 2),
             a_log: mlxcel_core::astype(tensor("A_log")?, dtype::FLOAT32),
             dt_bias: mlxcel_core::astype(tensor("dt_bias")?, dtype::FLOAT32),
             norm: RMSNormGated::new(mlxcel_core::copy(tensor("norm.weight")?), config.norm_eps),

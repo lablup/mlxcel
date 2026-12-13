@@ -103,7 +103,7 @@ impl Qwen35SequenceTower {
                 Layer::from_weights(&tensors, &config, index)
                     .map_err(|e| format!("{layer_prefix}*: {e}"))?,
             );
-            evaluate(&tensors);
+            evaluate(&tensors, &layer_prefix)?;
         }
         let extra = format!("{prefix}layers.");
         if let Some(name) = weights.keys().filter(|k| k.starts_with(&extra)).min() {
@@ -373,15 +373,12 @@ fn take_prefixed(weights: &mut WeightMap, prefix: &str) -> WeightMap {
 }
 
 /// Read a layer's tensors now, so the file pages and the dense sources of a
-/// packed layer are released before the next layer loads.
-fn evaluate(tensors: &WeightMap) {
-    let arrays: Vec<*const MlxArray> = tensors
-        .values()
-        .map(|value| &**value as *const MlxArray)
-        .collect();
-    // SAFETY: every pointer is an array owned by `tensors`, which outlives the
-    // call.
-    unsafe { mlxcel_core::eval_all(&arrays) };
+/// packed layer are released before the next layer loads. A read failure is an
+/// error, where `eval_all` would end the process.
+fn evaluate(tensors: &WeightMap, prefix: &str) -> Result<(), String> {
+    tensors.iter().try_for_each(|(name, value)| {
+        mlxcel_core::try_eval(value).map_err(|e| format!("failed to read {prefix}{name}: {e}"))
+    })
 }
 
 #[cfg(test)]
