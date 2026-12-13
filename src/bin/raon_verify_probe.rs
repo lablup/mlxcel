@@ -134,12 +134,11 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
 
-    let kernel = std::env::var("MLXCEL_RAON_ROW_INVARIANT").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+    assert!(
+        reps > 0 && prompt_len > 0,
+        "repetitions and prompt length must be positive"
+    );
+    let kernel = model_row_kernel_enabled();
 
     let (model, config) = Raon1MiniModel::load(&dir).expect("load raon-1-mini");
     println!(
@@ -208,9 +207,9 @@ fn main() {
             let out =
                 model.verify_forward(&ids(&batched_blocks(width, rows), rows as i32), &mut caches);
             mlxcel_core::eval(&out.logits);
-            for r in 0..rows {
-                for pos in 0..width {
-                    if logits_at(&out.logits, r as i32, pos as i32) != chain[r % chain.len()][pos] {
+            for (r, row) in chain[..rows].iter().enumerate() {
+                for (pos, expected) in row[..width].iter().enumerate() {
+                    if logits_at(&out.logits, r as i32, pos as i32) != *expected {
                         exact_rows = false;
                     }
                 }
