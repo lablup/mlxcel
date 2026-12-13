@@ -1,0 +1,210 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A finished speculative burst stores no end-of-generation snapshot for a
+//! chat turn with a history boundary (issue #3934), the rule classic serving
+//! applies since #3040; a raw completion keeps it.
+//!
+//! Every burst arm donates through
+//! [`BatchScheduler::donate_finished_burst_cache`]: the B=1 slice and the
+//! legacy run-to-completion burst through
+//! [`BatchScheduler::finish_speculative_b1`], the B>1 batched burst per row
+//! from `try_speculative_burst`. The tiny fixtures cannot run a legacy or a
+//! batched burst (the legacy arm is selected by `MLXCEL_MTP_TICK_SLICE=0`
+//! only, and only Gemma 4 and the DFlash targets batch), so those two arms are
+//! driven at the calls they make.
+
+use super::scheduler_burst_snapshot_tests::{
+    finish_as_burst, mellum_burst_scheduler, peek_origin, run_mellum_chat,
+    stopped_mid_decode_with_history,
+};
+use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
+use super::*;
+
+/// The tiny Mellum target checkpoint with its bundled MTP head.
+fn mellum_checkpoint() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    crate::models::mellum_mtp_drafter::tests::write_target_checkpoint(dir.path(), 1);
+    dir
+}
+
+/// A raw completion chain keeps the end-of-generation entry: the next prompt
+/// extends `prompt + reply`, and adopts it.
+#[test]
+fn raw_completion_burst_chain_adopts_its_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let dir = mellum_checkpoint();
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let first_prompt = prompt(16);
+    let first = run_mellum_chat(&mut sched, &first_prompt, None, 8);
+    assert!(
+        first.speculative.is_some(),
+        "the request runs as an MTP burst"
+    );
+
+    let mut next = first_prompt.clone();
+    next.extend_from_slice(&first.generated_token_ids);
+    next.extend([4, 3]);
+    let (origin, matched) =
+        peek_origin(&sched, &store, &next).expect("the burst stored an end-of-generation entry");
+    assert_eq!(origin, SnapshotOrigin::Completion);
+    assert!(
+        matched > first_prompt.len(),
+        "the entry covers the reply rows the state holds (matched {matched})"
+    );
+
+    let second = run_mellum_chat(&mut sched, &next, None, 4);
+    assert_eq!(second.cached_tokens, matched);
+}
+
+/// The #1144 warm-up for the next turn restores the burst turn's boundary
+/// snapshot. Before #3934 it restored the turn's `Completion` entry, the
+/// longest stored prefix of the next turn's history, and re-stored its
+/// decode-written rows as a `Boundary` entry.
+#[test]
+fn warmup_after_a_burst_chat_turn_restores_the_boundary_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let dir = mellum_checkpoint();
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let turn1 = prompt(16);
+    let history = &turn1[..10];
+    let first = run_mellum_chat(&mut sched, &turn1, Some(history), 8);
+    assert!(first.speculative.is_some(), "turn 1 runs as an MTP burst");
+
+    // The next turn's history as `submit_next_turn_warmup` queues it: the
+    // conversation re-rendered with the reply, without a generation prompt.
+    let mut target = turn1.clone();
+    target.extend_from_slice(&first.generated_token_ids);
+    target.push(4);
+    assert_eq!(
+        peek_origin(&sched, &store, &target),
+        Some((SnapshotOrigin::Boundary, history.len())),
+        "the warm-up's restore source is turn 1's boundary snapshot"
+    );
+
+    let run = sched
+        .batch_observability
+        .snapshot()
+        .prompt_cache_warmups_run;
+    // `ModelProvider::submit_prompt_cache_warmup` sends exactly this message.
+    sched.handle_incoming(ModelRequest::PromptCacheWarmup {
+        tokens: target.clone(),
+        ctx: cache_ctx(),
+    });
+    assert!(sched.can_run_prompt_cache_warmup());
+    sched.run_next_prompt_cache_warmup();
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_warmups_run,
+        run + 1,
+        "the warm-up restored a snapshot and stored its target"
+    );
+    assert_eq!(
+        peek_origin(&sched, &store, &target),
+        Some((SnapshotOrigin::Boundary, target.len()))
+    );
+}
+
+/// A chat turn finished through `finish_speculative_b1`, the call the B=1
+/// slice and the legacy run-to-completion burst make, stores nothing at the
+/// finish and records no `state_offset_mismatch` decline. The fixture runs a
+/// classic prefill, so the sequence is taken out of
+/// `prompt_cache_prompt_end_stored`, where a burst, which never finishes its
+/// prefill through the classic path, never puts it.
+#[test]
+fn chat_turn_burst_finish_stores_no_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let (mut sched, store, seq, offset) = stopped_mid_decode_with_history(40, 3, Some(24));
+    sched.prompt_cache_prompt_end_stored.remove(&seq.seq_id);
+    let committed = seq.generated_tokens[..offset - seq.prompt_tokens.len()].to_vec();
+    let mut seen = seq.prompt_tokens.clone();
+    seen.extend_from_slice(&committed);
+    let inserts_before = store.stats().snapshot_inserts;
+
+    finish_as_burst(&mut sched, &seq, &committed);
+
+    assert_eq!(
+        store.stats().snapshot_inserts,
+        inserts_before,
+        "nothing stored"
+    );
+    assert_eq!(
+        peek_origin(&sched, &store, &seen).map(|(origin, _)| origin),
+        Some(SnapshotOrigin::Boundary)
+    );
+    let obs = sched.batch_observability.snapshot();
+    assert_eq!(obs.prompt_cache_reject_state_offset_mismatch, 0);
+    assert!(!sched.prompt_cache_prompt_end_stored.contains(&seq.seq_id));
+    assert!(!sched.prompt_cache_seq_ctx.contains_key(&seq.seq_id));
+}
+
+/// The B>1 batched burst's per-row donation, as `try_speculative_burst` makes
+/// it: a chat-turn row stores nothing whatever its state holds, because the
+/// skip runs before the state offset is read.
+#[test]
+fn batched_burst_chat_row_stores_no_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let (mut sched, store, seq, offset) = stopped_mid_decode_with_history(40, 3, Some(24));
+    sched.prompt_cache_prompt_end_stored.remove(&seq.seq_id);
+    let committed = seq.generated_tokens[..offset - seq.prompt_tokens.len()].to_vec();
+    let mut seen = seq.prompt_tokens.clone();
+    seen.extend_from_slice(&committed);
+    let inserts_before = store.stats().snapshot_inserts;
+
+    sched.donate_finished_burst_cache(seq.seq_id, &seq.prompt_tokens, &committed, true);
+    sched.prompt_cache_seq_ctx.remove(&seq.seq_id);
+    sched.release_sequence_caches(seq.seq_id);
+
+    assert_eq!(
+        store.stats().snapshot_inserts,
+        inserts_before,
+        "nothing stored"
+    );
+    assert_eq!(
+        peek_origin(&sched, &store, &seen).map(|(origin, _)| origin),
+        Some(SnapshotOrigin::Boundary)
+    );
+    let obs = sched.batch_observability.snapshot();
+    assert_eq!(obs.prompt_cache_reject_state_offset_mismatch, 0);
+    assert!(!sched.prompt_cache_prompt_end_stored.contains(&seq.seq_id));
+}
+
+/// `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keeps the end-of-generation entry
+/// for a burst chat turn, as it does for a classic one.
+#[test]
+fn decoded_tail_keeps_the_burst_chat_turn_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(true);
+    let (mut sched, store, seq, offset) = stopped_mid_decode_with_history(40, 3, Some(24));
+    let committed = seq.generated_tokens[..offset - seq.prompt_tokens.len()].to_vec();
+    let mut seen = seq.prompt_tokens.clone();
+    seen.extend_from_slice(&committed);
+
+    finish_as_burst(&mut sched, &seq, &committed);
+
+    assert_eq!(
+        peek_origin(&sched, &store, &seen),
+        Some((SnapshotOrigin::Completion, seen.len()))
+    );
+}
