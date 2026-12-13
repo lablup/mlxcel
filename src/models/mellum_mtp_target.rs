@@ -61,6 +61,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::gemma4_mtp_target::{Gemma4MtpTargetAdapter, mtp_prefill_ranges};
 use crate::models::mellum::MellumWrapper;
+use crate::models::mtp_prefill_capture::{PrefillCapture, run_prefill_segments};
 
 pub struct MellumMtpTargetAdapter<'a> {
     model: &'a MellumWrapper,
@@ -75,6 +76,9 @@ pub struct MellumMtpTargetAdapter<'a> {
     prefill_chunk_size: PrefillChunk,
     /// Snapshot boundaries the classic scheduler splits its prefill at.
     prefill_boundary: PrefillSplits,
+    /// Prompt positions the scheduler copies the state at during the prefill
+    /// (issue #3922).
+    prefill_capture: Option<PrefillCapture<'a>>,
 }
 
 impl<'a> MellumMtpTargetAdapter<'a> {
@@ -97,6 +101,7 @@ impl<'a> MellumMtpTargetAdapter<'a> {
             prefill_start_offset: 0,
             prefill_chunk_size: PrefillChunk::process_default(),
             prefill_boundary: PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -117,6 +122,15 @@ impl<'a> MellumMtpTargetAdapter<'a> {
     #[must_use]
     pub fn with_prefill_boundary(mut self, boundary: impl Into<PrefillSplits>) -> Self {
         self.prefill_boundary = boundary.into();
+        self
+    }
+
+    /// Copy the sequence state at the capture's positions during the prefill
+    /// (issue #3922). Only the scheduler's pool state is captured; the
+    /// offline fallback slot has no prompt cache.
+    #[must_use]
+    pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
+        self.prefill_capture = capture;
         self
     }
 
@@ -143,11 +157,23 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
             self.prefill_chunk_size,
             self.prefill_boundary,
         );
-        let (logits, hidden) = {
-            let mut state = self.state.borrow_mut();
-            self.model
-                .mtp_prefill_for_sequence(prompt_tokens, &ranges, state.as_deref_mut())
-        };
+        let (logits, hidden) = run_prefill_segments(
+            &ranges,
+            self.prefill_capture.as_ref(),
+            |segment| {
+                let mut state = self.state.borrow_mut();
+                self.model
+                    .mtp_prefill_for_sequence(prompt_tokens, segment, state.as_deref_mut())
+            },
+            |end| {
+                if let (Some(capture), Some(state)) = (
+                    self.prefill_capture.as_ref(),
+                    self.state.borrow().as_deref(),
+                ) {
+                    capture.take(end, state);
+                }
+            },
+        );
         let (token_arr, adjusted_logits) =
             mlxcel_core::sampling::sample_token_optimized(&logits, sampler, token_history);
         mlxcel_core::eval(&token_arr);

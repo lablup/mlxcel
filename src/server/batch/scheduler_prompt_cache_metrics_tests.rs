@@ -50,7 +50,7 @@ fn production_store(metrics: &Arc<BatchMetrics>) -> Arc<PromptCacheStore> {
     ))
 }
 
-fn production_scheduler(
+pub(super) fn production_scheduler(
     model: LoadedModel,
     eos: Vec<i32>,
     storage: DecodeStorageBackend,
@@ -82,7 +82,11 @@ fn production_scheduler(
 /// generated tokens, ticking the way the run loop does (lookahead torn down
 /// before an admission, finished rows finalized after every tick) until the
 /// request has finished and been donated back.
-fn run_turn(sched: &mut BatchScheduler, tokens: &[i32], max_tokens: usize) -> GenerationResult {
+pub(super) fn run_turn(
+    sched: &mut BatchScheduler,
+    tokens: &[i32],
+    max_tokens: usize,
+) -> GenerationResult {
     let (tx, rx) = mpsc::channel();
     let mut opts = options();
     opts.max_tokens = max_tokens;

@@ -139,7 +139,9 @@ fn head_tensors() -> Vec<(String, Vec<i32>, Vec<f32>)> {
 /// A target checkpoint laid out as the release is: the head in its own shard,
 /// the target's tensors in a shard of invalid bytes, so opening it fails the
 /// load.
-fn write_target_checkpoint(dir: &Path, depth: u64) {
+///
+/// Used by: these tests, `scheduler_burst_snapshot_tests` (issue #3922).
+pub(crate) fn write_target_checkpoint(dir: &Path, depth: u64) {
     std::fs::write(dir.join("config.json"), target_config(depth).to_string()).unwrap();
     std::fs::write(
         dir.join("model-00001-of-00001.safetensors"),

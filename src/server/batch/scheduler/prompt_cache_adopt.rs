@@ -148,6 +148,21 @@ impl BatchScheduler {
         let backend_is_paged = matches!(self.decode_storage_backend, DecodeStorageBackend::Paged)
             || self.paged_sliding_family();
         let min_prefix = store.min_prefix_tokens().max(1);
+        // #124 step c, after the pool-block floor (issue #3909): a multimodal
+        // adopt must install the whole verified match, or the floored-off
+        // tail of the stored entry (which can hold media placeholder tokens)
+        // would be re-prefilled through the token path. Decline instead.
+        let multimodal_floor_short =
+            |adoptable: usize| require_whole_entry && adoptable < matched_len;
+        let multimodal_floor_decline = |adoptable: usize| {
+            PagedCloneOutcome::Decline(
+                PromptCacheRejectReason::ModeMismatch,
+                format!(
+                    "the pool-block floor ({adoptable}) leaves part of the {matched_len}-token \
+                     whole-entry match for the token path of a multimodal request"
+                ),
+            )
+        };
         let cache_pool = self.engine.pool_mut();
         // `with_detached` itself returns `None` for a drained shell; the take
         // below then also yields `None` (cold prefill).
@@ -160,6 +175,9 @@ impl BatchScheduler {
                 let block_size = paged.layout().block_size.max(1);
                 let wanted = (matched_len.min(paged.seq_len()) / block_size) * block_size;
                 let adoptable = paged.largest_reusable_prefix(matched_len);
+                if multimodal_floor_short(adoptable) {
+                    return multimodal_floor_decline(adoptable);
+                }
                 if adoptable < min_prefix {
                     let reason = if wanted >= min_prefix {
                         PromptCacheRejectReason::SlidingWindowEvicted
@@ -190,6 +208,9 @@ impl BatchScheduler {
                 // re-prefills everything past the adopted length, which
                 // re-covers the dropped partial tail.
                 let adoptable = (matched_len.min(paged.seq_len()) / block_size) * block_size;
+                if multimodal_floor_short(adoptable) {
+                    return multimodal_floor_decline(adoptable);
+                }
                 if adoptable < min_prefix {
                     return PagedCloneOutcome::Decline(
                         PromptCacheRejectReason::BlockBoundaryFloor,
@@ -333,6 +354,21 @@ impl BatchScheduler {
                     paged_seq_len
                 };
                 let min_prefix = store.min_prefix_tokens().max(1);
+                if require_whole_entry && adoptable < matched_len {
+                    tracing::debug!(
+                        matched = matched_len,
+                        adoptable,
+                        "prompt-cache adopt: pool-block floor would leave part of a multimodal \
+                         whole-entry match for the token path; releasing and falling back to cold prefill"
+                    );
+                    self.engine.pool_mut().release_detached_paged(paged);
+                    self.batch_observability.record_prompt_cache_reject(
+                        PromptCacheRejectReason::ModeMismatch,
+                        None,
+                        matched_len,
+                    );
+                    return None;
+                }
                 if adoptable < min_prefix {
                     tracing::debug!(
                         from = paged_seq_len,

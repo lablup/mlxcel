@@ -303,7 +303,7 @@ impl BlockHashChain {
 const APC_BLOCK_DOMAIN: &[u8] = b"mlxcel:apc:block:v1";
 
 /// Compute one block hash: `H(domain || parent || tokens || extra)`.
-fn hash_block(
+pub(super) fn hash_block(
     algo: ApcHashAlgo,
     parent: &[u8; 32],
     tokens: &[i32],
