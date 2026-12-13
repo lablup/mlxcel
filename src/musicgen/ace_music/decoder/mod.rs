@@ -128,7 +128,11 @@ impl AceMusicDecoder {
         let pieces = self.pieces(latent, start_sample)?;
         let frames = mlxcel_core::array_shape(latent)[0] as usize;
         let samples = frames * self.config.samples_per_latent - start_sample;
-        let mut pcm = Vec::with_capacity(samples * usize::from(CHANNELS));
+        let mut pcm = Vec::new();
+        // The length comes from the caller's latents and the checkpoint's
+        // config, so a failed reservation must not abort the process.
+        pcm.try_reserve_exact(samples * usize::from(CHANNELS))
+            .map_err(|e| format!("cannot allocate {samples} output samples per channel: {e}"))?;
         for piece in pieces {
             pcm.extend_from_slice(&piece?.samples);
         }

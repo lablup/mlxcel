@@ -136,10 +136,18 @@ impl DecoderConfig {
                 self.fft_size
             ));
         }
-        if self.hop_size * spectra != self.samples_per_latent || self.hop_size > self.fft_size {
+        if self.hop_size * spectra != self.samples_per_latent {
             return Err(format!(
-                "samples_per_latent {} must be {spectra} spectrum frames of hop_size {} (at most fft_size)",
+                "samples_per_latent {} must be {spectra} spectrum frames of hop_size {}",
                 self.samples_per_latent, self.hop_size
+            ));
+        }
+        // The output starts in the middle of the first spectrum frame and is one
+        // hop per frame long, so a larger hop would end past the last frame.
+        if self.hop_size > self.fft_size / 2 {
+            return Err(format!(
+                "hop_size is {}, expected at most half of fft_size {}",
+                self.hop_size, self.fft_size
             ));
         }
         Ok(())

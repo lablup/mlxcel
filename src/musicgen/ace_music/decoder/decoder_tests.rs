@@ -279,6 +279,10 @@ fn the_released_config_is_valid_and_bad_values_are_errors() {
         chunk_overlap: 32,
     };
     config.validate().unwrap();
+    // The largest hop whose spectrum frames cover the output.
+    let mut widest = config.clone();
+    (widest.hop_size, widest.samples_per_latent) = (2048, 4 * 2048);
+    widest.validate().unwrap();
     let edits: [(&str, fn(&mut DecoderConfig)); 10] = [
         ("width", |c| c.width = 0),
         ("width", |c| c.width = usize::MAX),
@@ -290,8 +294,8 @@ fn the_released_config_is_valid_and_bad_values_are_errors() {
         ("chunk_frames", |c| c.chunk_frames = 1 << 20),
         ("chunk_overlap", |c| c.chunk_overlap = 128),
         ("hop_size", |c| {
-            c.hop_size = 4800;
-            c.samples_per_latent = 19_200;
+            c.hop_size = 2049;
+            c.samples_per_latent = 4 * 2049;
         }),
     ];
     for (field, edit) in edits {
