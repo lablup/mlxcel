@@ -1242,56 +1242,75 @@ pub(super) const QWEN3_CODER_MAX_PARAMS_PER_CALL: usize = 1024;
 ///
 /// The surrounding `<tool_call>` wrapper is not required: scanning for
 /// `<function=` naturally skips it, matching Qwen3-Coder variants that omit it.
+/// Text outside the call blocks (before, between and after them) is kept as
+/// `content`, trimmed once at the end, so whitespace-only gaps contribute
+/// nothing unless visible text follows them, as on the stream.
 ///
 /// `tools` supplies the per-function JSON schema each parameter value is typed
 /// by, exactly as in [`try_minimax_m2`]: a `string`-typed parameter keeps its
 /// raw text rather than being guessed into a number or a boolean.
 pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
+    const WRAP_OPEN: &str = "<tool_call>";
+    const WRAP_CLOSE: &str = "</tool_call>";
     let fn_open = "<function=";
     let fn_close = "</function>";
 
-    let fn_pos = text.find(fn_open)?;
+    let mut search = text.find(fn_open)?;
 
-    // Capture any prose before the first tool call. Prefer the `<tool_call>`
-    // wrapper boundary when it precedes `<function=` so the wrapper tag itself
-    // never leaks into the user-visible content.
-    let boundary = match text.find("<tool_call>") {
-        Some(tc) if tc < fn_pos => tc,
-        _ => fn_pos,
-    };
-    let content = text[..boundary].trim().to_string();
-
+    // Prose before, between and after the call blocks is content, as the
+    // stream delivers it (#3951). A block runs from its `<tool_call>` wrapper
+    // when one precedes `<function=` (else from `<function=`) through
+    // `</function>` and a directly following `</tool_call>`, so neither
+    // wrapper tag leaks into the user-visible content.
+    let mut content = String::new();
+    let mut prose = 0;
+    let mut capped = false;
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    let mut remaining = &text[fn_pos..];
 
-    while let Some(start) = remaining.find(fn_open) {
+    while let Some(rel) = text[search..].find(fn_open) {
         if calls.len() + errors.len() >= QWEN3_CODER_MAX_CALLS {
+            capped = true;
             break;
         }
+        let start = search + rel;
+        let block_start = text[prose..start]
+            .find(WRAP_OPEN)
+            .map_or(start, |wrap| prose + wrap);
+        content.push_str(&text[prose..block_start]);
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
-        let Some((function_name, consumed)) = match_qwen_name(&remaining[name_start..]) else {
+        let Some((function_name, consumed)) = match_qwen_name(&text[name_start..]) else {
             errors.push("missing or incomplete function name".to_string());
-            remaining = &remaining[name_start..];
+            // The unmatchable name (a truncated one runs to the end of the
+            // text) is markup, not prose; the scan for the next opener
+            // still resumes right after `<function=`.
+            let rest = &text[name_start..];
+            let lead = rest.len() - rest.trim_start().len();
+            let run = rest[lead..]
+                .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+                .map_or(rest.len(), |end| lead + end);
+            prose = name_start + run + usize::from(rest[run..].starts_with('>'));
+            search = name_start;
             continue;
         };
 
         let body_start = name_start + consumed;
-        let body = match remaining[body_start..].find(fn_close) {
-            Some(end_offset) => {
-                let b = &remaining[body_start..body_start + end_offset];
-                remaining = &remaining[body_start + end_offset + fn_close.len()..];
-                b
-            }
-            None => {
-                // No closing </function>: take the rest as the body.
-                let b = &remaining[body_start..];
-                remaining = "";
-                b
-            }
+        let (body, mut end) = match text[body_start..].find(fn_close) {
+            Some(offset) => (
+                &text[body_start..body_start + offset],
+                body_start + offset + fn_close.len(),
+            ),
+            // No closing </function>: take the rest as the body.
+            None => (&text[body_start..], text.len()),
         };
+        let after = text[end..].trim_start();
+        if after.starts_with(WRAP_CLOSE) {
+            end = text.len() - after.len() + WRAP_CLOSE.len();
+        }
+        prose = end;
+        search = end;
 
         if !function_name.is_empty() {
             let fn_schema = minimax_m3_function_schema(tools, &function_name);
@@ -1303,11 +1322,14 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             });
         }
     }
+    if !capped {
+        content.push_str(&text[prose..]);
+    }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Qwen3Coder),
         tool_calls: calls,
-        content,
+        content: content.trim().to_string(),
         reasoning_content: None,
         errors,
     })

@@ -524,6 +524,9 @@ pub fn build_tool_call_responses(
 }
 
 #[cfg(test)]
+mod qwen3_coder_content_tests;
+
+#[cfg(test)]
 mod reasoning_tool_calls_tests;
 
 #[cfg(test)]
