@@ -259,8 +259,8 @@ impl From<usize> for PrefillChunk {
 /// out through `LanguageModel::supports_chunked_prefill`.
 ///
 /// Used by: the engine's raw-completion client, the server startup
-/// default for `--prefill-chunk-size`, the Gemma 4 MTP prefill and the engine
-/// benchmark.
+/// default for `--prefill-chunk-size`, the Gemma 4 MTP prefill, the ACE-Music
+/// song stages and the engine benchmark.
 pub fn prefill_chunk_len() -> usize {
     prefill_chunk_override().unwrap_or(DEFAULT_PREFILL_CHUNK)
 }

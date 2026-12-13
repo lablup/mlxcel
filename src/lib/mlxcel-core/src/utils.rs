@@ -1942,6 +1942,19 @@ pub fn align_to_na_tile_floor(len: usize) -> usize {
     (len / NA_TILE_SIZE) * NA_TILE_SIZE
 }
 
+/// SplitMix64's output for the state `value`: adjacent inputs give unrelated
+/// outputs, which is what deriving one seed from another needs.
+///
+/// Used by: Qwen4-Exp (PLE n-gram hash multipliers) and the staged decoder
+/// behind ACE-Music (one random key per token).
+#[must_use]
+pub fn splitmix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Create a causal attention mask for a tile-aligned padded prefill.
 ///
 /// The input sequence has `actual_len` real tokens followed by `pad_len =
@@ -2119,6 +2132,15 @@ mod prefill_sliding_mask_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first three outputs of the reference generator from state 0.
+    #[test]
+    fn splitmix64_matches_the_reference_sequence() {
+        let state = |step: u64| 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(step);
+        assert_eq!(splitmix64(state(0)), 0xE220_A839_7B1D_CDAF);
+        assert_eq!(splitmix64(state(1)), 0x6E78_9E6A_A1B9_65F4);
+        assert_eq!(splitmix64(state(2)), 0x06C4_5D18_8009_454F);
+    }
 
     #[test]
     fn try_array_to_vec_f32_casts_and_reads_row_major() {

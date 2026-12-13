@@ -18,7 +18,7 @@
 //! `no` stays `no`, and a span lets a caller replace one value and keep the
 //! rest. Aliases are followed to scalars only and collections are skipped, so
 //! nothing expands. What PyYAML's `safe_load` refuses is refused here, except a
-//! tab between a colon and its value and an anchor name used twice. The line
+//! tab before or after a plain value and an anchor name used twice. The line
 //! breaks only YAML 1.1 has (U+0085, U+2028, U+2029) are refused everywhere,
 //! because a YAML 1.2 parser would read them as text.
 //!

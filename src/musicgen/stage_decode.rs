@@ -28,6 +28,7 @@
 
 use mlxcel_core::sampling_exact_truncation::truncate_top_k_top_p;
 use mlxcel_core::sampling_window_penalty::apply_count_scaled_penalty;
+use mlxcel_core::utils::splitmix64;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 /// How a stage samples: the window penalty, then temperature and softmax, then
@@ -97,15 +98,10 @@ impl StageSampling {
     }
 }
 
-/// One well-mixed key seed per position (SplitMix64's output function), so that
-/// neighboring stage seeds do not share draws at shifted positions.
+/// One well-mixed key seed per position, so that neighboring stage seeds do
+/// not share draws at shifted positions.
 fn position_seed(draw: Draw) -> u64 {
-    let mix = |value: u64| {
-        let value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        let value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    };
-    mix(mix(draw.seed.wrapping_add(0x9e37_79b9_7f4a_7c15)).wrapping_add(draw.position as u64))
+    splitmix64(splitmix64(draw.seed).wrapping_add(draw.position as u64))
 }
 
 /// A model that writes one sequence at a time.
