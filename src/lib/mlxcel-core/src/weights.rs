@@ -185,6 +185,10 @@ fn safetensors_dtype_itemsize(dtype: &str) -> Option<u64> {
 fn read_safetensors_header(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     use std::io::Read;
 
+    // Opening a FIFO would block until something writes to it.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
 
     // Read the 8-byte header-length prefix.
@@ -200,8 +204,12 @@ fn read_safetensors_header(path: &Path) -> Option<serde_json::Map<String, serde_
 
     let mut header_bytes = vec![0u8; header_len as usize];
     f.read_exact(&mut header_bytes).ok()?;
-    let header_json = serde_json::from_slice::<serde_json::Value>(&header_bytes).ok()?;
-    header_json.as_object().cloned()
+    // Move the map out: the cap allows a hostile header whose parsed form is
+    // gigabytes, and a clone would hold it twice.
+    match serde_json::from_slice(&header_bytes).ok()? {
+        serde_json::Value::Object(header) => Some(header),
+        _ => None,
+    }
 }
 
 fn read_safetensors_header_bytes(path: &Path) -> Option<u64> {
@@ -1373,6 +1381,41 @@ mod tests {
 
         std::fs::write(&file, b"short").unwrap();
         assert!(dir_tensor_dtype(dir.path(), |key| key == "b").is_err());
+    }
+
+    #[test]
+    fn dir_tensor_dtype_rejects_hostile_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.safetensors");
+        let nested = format!(r#"{{"a":{}{}}}"#, "[".repeat(100_000), "]".repeat(100_000));
+        for header in ["null", "[]", nested.as_str()] {
+            write_safetensors_raw_header(&file, header);
+            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+        }
+        // Lengths past the cap, and one under it that the file does not back.
+        for len in [u64::MAX, 256 * 1024 * 1024 + 1, 1024] {
+            let mut bytes = len.to_le_bytes().to_vec();
+            bytes.extend(b"{}");
+            std::fs::write(&file, bytes).unwrap();
+            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err(), "{len}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_tensor_dtype_does_not_open_a_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("model.safetensors");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // On another thread, so a regression fails instead of hanging.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || tx.send(dir_tensor_dtype(path, |_| true)));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(result.expect("blocked on the FIFO").is_err());
     }
 
     #[test]
