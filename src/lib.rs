@@ -31,6 +31,7 @@ pub mod lang_bias;
 pub mod lora;
 pub mod models;
 pub mod multimodal;
+pub mod musicgen;
 pub mod reasoning_display;
 pub mod rerank;
 pub mod server;

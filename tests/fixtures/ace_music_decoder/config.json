@@ -1,0 +1,9 @@
+{
+  "width": 1,
+  "latent_channels": 4,
+  "fft_size": 4096,
+  "hop_size": 480,
+  "samples_per_latent": 1920,
+  "chunk_frames": 3,
+  "chunk_overlap": 2
+}
