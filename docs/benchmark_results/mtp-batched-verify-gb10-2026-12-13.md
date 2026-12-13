@@ -516,3 +516,27 @@ a speculative difference.
   `MLXCEL_MTP_VERIFY_BLOCK=0` the burst is slower than classic decode (rows
   above), and the default declines again.
 - Mellum keeps declining by default. `MLXCEL_ENABLE_MTP_B1=1` opts in.
+
+### After the change
+
+The patched server, one round, launched with no environment overrides and
+the real hint store, which still held the two v3 `decline` verdicts:
+
+- Nemotron: the v3 hint was ignored and the pairing profiled
+  (`GET /v1/internal/mtp-policy` reported `profiling`, then `settled` /
+  `enable`, estimate 1.72), and the v4 hint replaced the v3 file. A restart
+  loaded the persisted `enable` without profiling. Code and prose ran at
+  20.8 and 20.4 tok/s on the first server and 21.3 and 20.1 on the restart,
+  every request drafter-served. With `MLXCEL_MTP_ADAPTIVE=0` the endpoint
+  reports `adaptive_disabled` with `mtp_enabled: true` (the new static
+  default; it was `false` before) and the burst ran at 21.5 and 21.1 tok/s.
+- Mellum: profiled and settled to `decline` as before, and with
+  `MLXCEL_MTP_ADAPTIVE=0` the static default stays `false`.
+- Output identity on that default path, `MLXCEL_SDPA_DETERMINISTIC=1`: the
+  Nemotron server restored its `enable` verdict and returned text
+  byte-identical to a classic server on the chat and completion routes for
+  both prompts (chat: 179 of 231 and 167 of 265 drafts accepted; the log
+  records a speculative burst for every request).
+
+Not run for #3929: Metal, CUDA parts other than sm_121, and the Mellum
+burst on prompts long enough for its exactness probe to cross 256 tokens.
