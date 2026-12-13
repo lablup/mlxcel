@@ -1945,8 +1945,8 @@ pub fn align_to_na_tile_floor(len: usize) -> usize {
 /// SplitMix64's output for the state `value`: adjacent inputs give unrelated
 /// outputs, which is what deriving one seed from another needs.
 ///
-/// Used by: Qwen4-Exp (PLE n-gram hash multipliers) and the staged decoder
-/// behind ACE-Music (one random key per token).
+/// Used by: Qwen4ExpPle (n-gram hash multipliers) and StageDecode (one random
+/// key per token of the ACE-Music song stages).
 #[must_use]
 pub fn splitmix64(value: u64) -> u64 {
     let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
