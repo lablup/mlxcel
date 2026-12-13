@@ -37,6 +37,11 @@ tokens and the cached (reused) tokens the server reports.
 With --verify, every request is sent again after `POST /v1/cache/reset` and its
 completion compared with the cached run's: a cache hit that adopts a snapshot
 at a split point of the request's own plan must reproduce the cold run.
+The completion-v2 hash separates content from reasoning and includes the
+finish reason and reassembled tool calls, not per-request call IDs or SSE
+chunk boundaries. Compare hashes only between runs with the same format.
+Failed or incomplete streams and a reference that still reports a cache hit
+after reset invalidate the replay rather than count as matches.
 
 Usage:
   scripts/bench_prompt_cache_replay.py --port 8080 --label root-on --out r.json --verify
@@ -158,9 +163,12 @@ def stream(base, messages, max_tokens):
     }
     t0 = time.perf_counter()
     ttft = None
-    text = []
     content = []
+    reasoning = []
+    calls = {}
+    finish = None
     usage = None
+    done = False
     with post(base + "/v1/chat/completions", body) as r:
         for raw in r:
             line = raw.decode().strip()
@@ -168,22 +176,38 @@ def stream(base, messages, max_tokens):
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                done = True
                 break
             obj = json.loads(payload)
+            if obj.get("error") is not None:
+                raise ValueError(f"chat stream error: {obj['error']}")
             if obj.get("usage"):
                 usage = obj["usage"]
             for ch in obj.get("choices", []):
+                if ch.get("finish_reason") == "error":
+                    raise ValueError("chat stream finished with an error")
+                if ch.get("finish_reason") is not None:
+                    finish = ch["finish_reason"]
                 d = ch.get("delta", {})
+                if ttft is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
+                    ttft = time.perf_counter() - t0
                 content.append(d.get("content") or "")
-                piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
+                reasoning.append(d.get("reasoning_content") or "")
+                # The server assigns fresh call IDs and streams argument
+                # fragments. Preserve the exact argument bytes per call index.
                 for call in d.get("tool_calls") or []:
-                    piece += json.dumps(call, sort_keys=True)
-                if piece:
-                    if ttft is None:
-                        ttft = time.perf_counter() - t0
-                    text.append(piece)
-    out = "".join(text)
-    usage = usage or {}
+                    fn = call["function"]
+                    entry = calls.setdefault(call["index"], {"name": "", "arguments": ""})
+                    entry["name"] += fn.get("name") or ""
+                    entry["arguments"] += fn.get("arguments") or ""
+    if not done:
+        raise ValueError("chat stream ended before [DONE]")
+    if not finish:
+        raise ValueError("chat stream missing finish_reason")
+    if not usage or usage.get("prompt_tokens") is None or usage.get("completion_tokens") is None:
+        raise ValueError("chat stream missing requested token usage")
+    reply = "".join(content)
+    out = json.dumps([reply, "".join(reasoning), sorted(calls.items()), finish], sort_keys=True)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     return {
         "ttft_s": ttft,
@@ -191,7 +215,7 @@ def stream(base, messages, max_tokens):
         "cached_tokens": cached,
         "completion_tokens": usage.get("completion_tokens"),
         "sha": hashlib.sha256(out.encode()).hexdigest()[:16],
-        "content": "".join(content),
+        "content": reply,
     }
 
 
@@ -237,13 +261,17 @@ def main():
         for req, row in zip(requests, rows):
             post(base + "/v1/cache/reset", {}).read()
             cold = stream(base, req["messages"], a.max_tokens)
+            turn = f"{row['session']}{row['turn']}"
+            if cold["cached_tokens"]:
+                raise ValueError(f"{turn}: reference reported {cold['cached_tokens']} cached tokens after reset")
             row["cold_ttft_s"] = cold["ttft_s"]
             row["cold_sha"] = cold["sha"]
             if cold["sha"] != row["sha"]:
-                mismatches.append(f"{row['session']}{row['turn']}")
+                mismatches.append(turn)
 
     summary = {
         "label": a.label,
+        "sha_format": "completion-v2",
         "live_replies": a.live_replies,
         "requests": len(rows),
         "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in rows),
