@@ -5721,3 +5721,6 @@ mod qwen3_5_prefill_memory_tests;
 #[path = "qwen3_5_visits.rs"]
 mod qwen3_5_visits;
 pub(crate) use qwen3_5_visits::LoopInstall;
+
+#[path = "qwen3_5_sensenova_loop.rs"]
+mod qwen3_5_sensenova_loop;

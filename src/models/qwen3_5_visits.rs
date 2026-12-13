@@ -27,14 +27,11 @@
 //! License) and `SenseNovaLoopTextModel` in `modeling_sensenova_loop.py`
 //! (sensenova/SenseNova-Loop-9B, Apache License 2.0). See `NOTICE`.
 
-use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{Qwen35DecoderLayer, Qwen35Model};
 use crate::models::layer_visits::LayerVisitPlan;
 use crate::models::loop_boundary::LoopBoundary;
-use crate::models::qwen3_5_mhc::MhcPair;
-use crate::models::sensenova_loop::{SENSENOVA_SPECULATIVE_REFUSAL, SenseNovaLoopPlan};
 
 /// A looped execution plan to install on a loaded [`Qwen35Model`].
 ///
@@ -149,7 +146,7 @@ impl Qwen35Model {
         self.looped
     }
 
-    fn compute_looped(&self) -> bool {
+    pub(super) fn compute_looped(&self) -> bool {
         self.execution_plan.iter().copied().ne(0..self.layers.len())
             || self.layers.iter().any(|layer| layer.mhc.is_some())
             || self.boundary.is_some()
@@ -187,8 +184,8 @@ impl Qwen35Model {
     /// Each visit's layer kind must match the plan's, which the caller read
     /// from the same config as the model's layers.
     ///
-    /// Used by: [`Self::install_loop`] (SenseNova-Loop) and
-    /// `ace_music_loop` (ACE-Music)
+    /// Used by: SenseNova-Loop (`qwen3_5_sensenova_loop`), ACE-Music
+    /// (`ace_music_loop`)
     pub(crate) fn install_visits(&mut self, install: LoopInstall<'_>) -> Result<(), String> {
         self.check_visits(install.family, install.visits)?;
         self.execution_plan = install.visits.plan.clone();
@@ -201,7 +198,7 @@ impl Qwen35Model {
         Ok(())
     }
 
-    fn check_visits(&self, family: &str, visits: &LayerVisitPlan) -> Result<(), String> {
+    pub(super) fn check_visits(&self, family: &str, visits: &LayerVisitPlan) -> Result<(), String> {
         for (visit, (&layer, &linear)) in
             visits.plan.iter().zip(&visits.visit_is_linear).enumerate()
         {
@@ -220,40 +217,5 @@ impl Qwen35Model {
             }
         }
         Ok(())
-    }
-
-    /// Install a SenseNova-Loop plan: attach the mHC routers to the routed
-    /// layers, then [`Self::install_visits`]. The router tensors must be
-    /// float32 with the reference shapes.
-    ///
-    /// Used by: `loading::vlm_sensenova::load_sensenova_loop_vlm` and the
-    /// tiny-model tests.
-    pub(crate) fn install_loop(
-        &mut self,
-        plan: &SenseNovaLoopPlan,
-        weights: &WeightMap,
-    ) -> Result<(), String> {
-        const FAMILY: &str = "SenseNova Loop";
-        self.check_visits(FAMILY, &plan.visits)?;
-        self.speculative_refusal = SENSENOVA_SPECULATIVE_REFUSAL;
-        if let Some(settings) = &plan.mhc {
-            let hidden = self.config.hidden_size;
-            for layer in settings.start..settings.end {
-                match MhcPair::from_weights(weights, layer, settings, hidden) {
-                    Ok(pair) => self.layers[layer].mhc = Some(pair),
-                    Err(error) => {
-                        // Routers attached before the failure still count.
-                        self.looped = self.compute_looped();
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        self.install_visits(LoopInstall {
-            family: FAMILY,
-            visits: &plan.visits,
-            boundary: None,
-            speculative_refusal: SENSENOVA_SPECULATIVE_REFUSAL,
-        })
     }
 }
