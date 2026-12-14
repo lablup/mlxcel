@@ -38,9 +38,10 @@ pub use catalog_metadata::{single_model_entry, single_model_entry_from_state};
 pub use catalog_types::*;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +57,9 @@ use catalog_metadata::{
 };
 use catalog_types::{DEFAULT_LIMIT, MAX_INVENTORY, MAX_LIMIT};
 
+/// Requests that may each hold a blocking thread while entries are projected.
+const MAX_COLD_REQUESTS: usize = 4;
+
 /// Per-router metadata projection cache for catalog entries.
 ///
 /// The cached value deliberately stores static, provider-independent metadata.
@@ -69,6 +73,8 @@ pub struct CatalogProjectionCache {
     /// concurrent requests do not repeat the work and only one large file is in
     /// memory at a time. Cache hits never take it.
     projection: Mutex<()>,
+    /// Slots of the requests that need a projection, see [`Self::admit`].
+    cold_requests: Arc<Semaphore>,
     /// GPU backend whose registry column decides `runnable_on_backend`;
     /// `None` resolves `gpu_backend_kind()` lazily at projection time.
     backend: Option<GpuBackendKind>,
@@ -88,6 +94,7 @@ impl CatalogProjectionCache {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             projection: Mutex::new(()),
+            cold_requests: Arc::new(Semaphore::new(MAX_COLD_REQUESTS)),
             backend: None,
             #[cfg(test)]
             heavy_metadata_probes: AtomicUsize::new(0),
@@ -106,6 +113,40 @@ impl CatalogProjectionCache {
 
     fn backend(&self) -> GpuBackendKind {
         self.backend.unwrap_or_else(gpu_backend_kind)
+    }
+
+    /// Takes the models a request works on and, when one of them is missing from
+    /// the cache, a slot to keep until the blocking work has ended.
+    ///
+    /// Requests wait for a slot without a thread, and an abandoned one stops
+    /// waiting, so requests that pile up during a long projection cannot use up
+    /// the blocking pool that inference and model loading share. The snapshot is
+    /// taken again after the wait: one from before a reload would project every
+    /// entry under its old epoch and displace the current ones.
+    pub async fn admit(
+        &self,
+        snapshot: impl Fn() -> Vec<RouterCatalogModel>,
+    ) -> (Vec<RouterCatalogModel>, Option<OwnedSemaphorePermit>) {
+        let models = snapshot();
+        if self.holds_all(&models) {
+            return (models, None);
+        }
+        // Never closed, so this cannot fail.
+        let slot = self.cold_requests.clone().acquire_owned().await.ok();
+        (snapshot(), slot)
+    }
+
+    fn holds_all(&self, models: &[RouterCatalogModel]) -> bool {
+        let entries = lock(&self.entries);
+        models
+            .iter()
+            .take(MAX_INVENTORY)
+            .filter(|model| !model.hidden)
+            .all(|model| {
+                entries
+                    .get(&model.ui_model_id)
+                    .is_some_and(|(key, _)| *key == router_key(model))
+            })
     }
 
     pub fn clear(&self) {
@@ -183,13 +224,7 @@ impl CatalogProjectionCache {
 
     fn cached_catalog_entry(&self, model: RouterCatalogModel) -> CatalogEntry {
         let id = model.ui_model_id.clone();
-        let key = format!(
-            "{}:{}:{}:{}",
-            model.source.as_str(),
-            id.as_str(),
-            model.catalog_epoch,
-            model.generation
-        );
+        let key = router_key(&model);
         let mut projected = self.cached_or_project(id, key, || {
             let mut cache_model = model.clone();
             cache_model.provider_capabilities = None;
@@ -234,6 +269,17 @@ impl CatalogProjectionCache {
             .filter(|(cached_key, _)| cached_key == key)
             .map(|(_, entry)| entry.clone())
     }
+}
+
+/// Cache key under which a router entry's projection is current.
+fn router_key(model: &RouterCatalogModel) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        model.source.as_str(),
+        model.ui_model_id,
+        model.catalog_epoch,
+        model.generation
+    )
 }
 
 /// Locks a cache mutex even after a panic in another holder: the map only ever
@@ -332,13 +378,21 @@ pub fn get_catalog_entry_with_cache(
     models: Vec<RouterCatalogModel>,
     model_id: &str,
 ) -> Result<CatalogEntry, CatalogError> {
+    select_model(models, model_id)
+        .pop()
+        .map(|model| cache.cached_catalog_entry(model))
+        .ok_or(CatalogError::NotFound)
+}
+
+/// The one catalog model with this id, or none. Chosen before any projection,
+/// so a request for one entry does not read the files of the others.
+pub fn select_model(models: Vec<RouterCatalogModel>, model_id: &str) -> Vec<RouterCatalogModel> {
     models
         .into_iter()
         .take(MAX_INVENTORY)
-        .filter(|model| !model.hidden)
-        .map(|model| cache.cached_catalog_entry(model))
-        .find(|entry| entry.identity.id == model_id)
-        .ok_or(CatalogError::NotFound)
+        .find(|model| !model.hidden && model.ui_model_id == model_id)
+        .into_iter()
+        .collect()
 }
 
 #[allow(dead_code)]

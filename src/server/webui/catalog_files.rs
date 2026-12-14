@@ -71,6 +71,9 @@ pub(super) struct ConfigFile {
     pub(super) regular: bool,
     /// Fingerprint fact, present when the file could be read in full.
     pub(super) state: Option<String>,
+    /// The OptiQ vision sidecar declared under a subdirectory, the rule of
+    /// [`mlxcel_core::weights::declared_optiq_vision_sidecar`].
+    pub(super) declared_sidecar: Option<PathBuf>,
 }
 
 impl ConfigFile {
@@ -82,6 +85,7 @@ impl ConfigFile {
             too_large: false,
             regular: true,
             state: None,
+            declared_sidecar: None,
         };
         let error = match read_bounded(path, MAX_CONFIG_BYTES) {
             Ok(file) => {
@@ -96,10 +100,14 @@ impl ConfigFile {
                 } else {
                     match serde_json::from_slice(&file.bytes) {
                         Ok(value) => {
+                            config.declared_sidecar = nested_sidecar(&value);
                             config.value = Some(value);
                             return config;
                         }
-                        Err(err) => format!("{} is malformed JSON: {err}", path_label(path)),
+                        Err(err) => {
+                            config.declared_sidecar = python_json_sidecar(&file.bytes);
+                            format!("{} is malformed JSON: {err}", path_label(path))
+                        }
                     }
                 }
             }
@@ -116,23 +124,25 @@ impl ConfigFile {
         config.error = Some(truncate_reason(error));
         config
     }
+}
 
-    /// The OptiQ vision sidecar this config declares under a subdirectory,
-    /// the rule of [`mlxcel_core::weights::declared_optiq_vision_sidecar`].
-    ///
-    /// That helper parses the file again without a value count, so it is left
-    /// for the one case this parse cannot answer: Python's `NaN` / `Infinity`,
-    /// which it accepts. It must not see a config refused as too large.
-    pub(super) fn declared_sidecar(&self, model_path: &Path) -> Option<PathBuf> {
-        match &self.value {
-            Some(config) => mlxcel_core::weights::optiq_vision_sidecar_path(config)
-                .ok()
-                .flatten()
-                .filter(|sidecar| sidecar.components().count() > 1),
-            None if self.too_large || !self.regular => None,
-            None => mlxcel_core::weights::declared_optiq_vision_sidecar(model_path),
-        }
+fn nested_sidecar(config: &Value) -> Option<PathBuf> {
+    mlxcel_core::weights::optiq_vision_sidecar_path(config)
+        .ok()
+        .flatten()
+        .filter(|sidecar| sidecar.components().count() > 1)
+}
+
+/// The sidecar of a config with Python's `NaN` / `Infinity`, which the loader
+/// accepts. Works on the bytes already read and counted: the mlxcel-core helper
+/// would open the file again, and it may have been replaced by then.
+fn python_json_sidecar(bytes: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains("NaN") && !text.contains("Infinity") {
+        return None;
     }
+    let text = text.replace("Infinity", "1e38").replace("NaN", "0.0");
+    nested_sidecar(&serde_json::from_str(&text).ok()?)
 }
 
 pub(super) enum IndexFile {
@@ -257,23 +267,30 @@ impl ReadError {
 /// its metadata, without opening it.
 pub(super) fn read_bounded(path: &Path, max_bytes: u64) -> Result<BoundedFile, ReadError> {
     let label = path_label(path);
+    let check = |meta: &fs::Metadata| {
+        let len = meta.len();
+        if !meta.file_type().is_file() {
+            Err(ReadError::NotRegular(format!(
+                "{label} is not a regular file"
+            )))
+        } else if len > max_bytes {
+            Err(ReadError::TooLarge(format!(
+                "{label} is {len} bytes, above the catalog limit of {max_bytes} bytes"
+            )))
+        } else {
+            Ok(len)
+        }
+    };
     let meta = fs::symlink_metadata(path)
         .map_err(|err| ReadError::NotRegular(format!("{label} is unreadable: {err}")))?;
-    if !meta.file_type().is_file() {
-        return Err(ReadError::NotRegular(format!(
-            "{label} is not a regular file"
-        )));
-    }
-    let len = meta.len();
-    if len > max_bytes {
-        return Err(ReadError::TooLarge(format!(
-            "{label} is {len} bytes, above the catalog limit of {max_bytes} bytes"
-        )));
-    }
+    check(&meta)?;
     #[cfg(test)]
     OPENED.with_borrow_mut(|opened| opened.push(label.clone()));
-    let file = File::open(path)
-        .map_err(|err| ReadError::Unreadable(format!("{label} is unreadable: {err}")))?;
+    let unreadable = |err| ReadError::Unreadable(format!("{label} is unreadable: {err}"));
+    let file = open_without_following(path).map_err(unreadable)?;
+    // The path may name another file by now, so ask the open one again.
+    let meta = file.metadata().map_err(unreadable)?;
+    let len = check(&meta)?;
     let bytes = read_at_most(file, len, max_bytes)
         .map_err(|err| ReadError::Unreadable(format!("{label} could not be read: {err}")))?
         .ok_or_else(|| {
@@ -286,6 +303,20 @@ pub(super) fn read_bounded(path: &Path, max_bytes: u64) -> Result<BoundedFile, R
         len,
         modified_nanos: modified_nanos(&meta),
     })
+}
+
+/// Opens `path` so that a symlink put there after the metadata check fails, and
+/// a FIFO does not block. A projection that never returns would stall every
+/// later one.
+fn open_without_following(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// The whole of `reader`, or `None` when it holds more than `max_bytes`.

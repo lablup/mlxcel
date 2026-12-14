@@ -77,7 +77,7 @@ fn indexed_completeness(path: &Path, map: &WeightMap, config: &ConfigFile) -> Co
     if map.is_empty {
         return Completeness::incomplete("safetensors index has an empty weight_map");
     }
-    let sidecar = match declared_sidecar_shard(path, map, config) {
+    let sidecar = match declared_sidecar_shard(map, config) {
         Ok(sidecar) => sidecar,
         // Without the config's sidecar declaration the path cannot be judged.
         Err(UnsafeShardPath) if config.too_large => {
@@ -97,7 +97,7 @@ fn indexed_completeness(path: &Path, map: &WeightMap, config: &ConfigFile) -> Co
     let missing = crate::downloader::missing_shards_with_sidecar(
         path,
         map.shards.iter().map(String::as_str),
-        sidecar.as_deref(),
+        sidecar,
     );
     match missing.first() {
         Some(missing) => {
@@ -118,11 +118,10 @@ struct UnsafeShardPath;
 /// whether it is present is left to the missing-shard check. Any other
 /// multi-component or traversal entry stays unsafe. Returns the sidecar when
 /// the index names it.
-fn declared_sidecar_shard(
-    model_path: &Path,
+fn declared_sidecar_shard<'a>(
     map: &WeightMap,
-    config: &ConfigFile,
-) -> Result<Option<PathBuf>, UnsafeShardPath> {
+    config: &'a ConfigFile,
+) -> Result<Option<&'a Path>, UnsafeShardPath> {
     let nested: Vec<&Path> = map
         .shards
         .iter()
@@ -135,7 +134,7 @@ fn declared_sidecar_shard(
     if nested.is_empty() {
         return Ok(None);
     }
-    match config.declared_sidecar(model_path) {
+    match config.declared_sidecar.as_deref() {
         Some(sidecar) if nested.iter().all(|file| *file == sidecar) => Ok(Some(sidecar)),
         _ => Err(UnsafeShardPath),
     }
@@ -271,7 +270,7 @@ fn push_index_shard_facts(
     map: &WeightMap,
     config: &ConfigFile,
 ) {
-    if declared_sidecar_shard(model_path, map, config).is_err() {
+    if declared_sidecar_shard(map, config).is_err() {
         facts.push("index-shards:unsafe-path".to_string());
         return;
     }

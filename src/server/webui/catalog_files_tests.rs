@@ -120,10 +120,38 @@ fn a_config_with_nan_still_declares_its_sidecar() {
         r#"{"x": NaN, "optiq_vision": {"sidecar": "optiq/v.safetensors"}}"#,
     )
     .unwrap();
+    super::take_opened_files();
     let config = CatalogFiles::read(dir).config;
     assert!(config.value.is_none());
     assert_eq!(
-        config.declared_sidecar(dir).as_deref(),
+        config.declared_sidecar.as_deref(),
         Some(Path::new("optiq/v.safetensors"))
     );
+    assert_eq!(super::take_opened_files(), ["config.json"]);
+}
+
+/// The files a symlink or FIFO swapped in after the metadata check would be.
+#[cfg(unix)]
+#[test]
+fn opening_never_follows_a_symlink_or_blocks_on_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target.json");
+    fs::write(&target, b"{}").unwrap();
+    let link = tmp.path().join("link.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(super::open_without_following(&link).is_err());
+
+    let fifo = tmp.path().join("fifo.json");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(super::open_without_following(&fifo)));
+    let file = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("opening a FIFO must not wait for a writer")
+        .unwrap();
+    assert!(!file.metadata().unwrap().is_file());
 }
