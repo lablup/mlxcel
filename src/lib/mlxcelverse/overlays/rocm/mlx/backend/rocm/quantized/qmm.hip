@@ -3962,7 +3962,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // mlxcelverse: NVFP4 below the dequantize + GEMM crossover (or with no
-  // rocBLAS) runs nvfp4_qmv_kernel, eight rows per block from two rows up so
+  // rocBLAS) defaults to nvfp4_qmv_kernel with eight rows from two up so
   // a speculative-decode verify width or a short prefill reads each weight
   // group once per eight rows (lablup/mlxcel#2617). None of the qmv kernels
   // below decodes E4M3 block scales.
@@ -3987,6 +3987,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (x_batch_count == 1) ? 0 : static_cast<int64_t>(M) * K;
     a.w_batched = w_batch_count > 1;
     a.multi_row = M > 1;
+    static const bool small_rows =
+        parse_warp_kernel_env("MLX_ROCM_NVFP4_QMV_SMALL_ROWS", false);
+    a.small_rows = small_rows && batch_count == 1 && !a.w_batched &&
+        M >= 2 && M <= 4 && (x.dtype() == float16 || x.dtype() == bfloat16) &&
+        rocm::device_warp_size() == 32;
     nvfp4_qmv(enc, x, w, scales, nullptr, out, a);
     return;
   }

@@ -48,6 +48,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace mlx::core {
 
@@ -363,7 +364,8 @@ struct Nvfp4QmvArgs {
   int E = 1;
   int64_t x_batch_stride = 0; // dense only
   bool w_batched = false; // dense only
-  bool multi_row = false; // ROWS = 8 instead of 1
+  bool multi_row = false; // default ROWS = 8 instead of 1
+  bool small_rows = false; // dense wave32 only, M in [2, 4]
 };
 
 inline void nvfp4_qmv(
@@ -377,7 +379,11 @@ inline void nvfp4_qmv(
   if (a.rows == 0 || a.N == 0) {
     return;
   }
-  const int rows_per_block = a.multi_row ? 8 : 1;
+  // Keep the portable width-16 reduction and accumulation order. Only the
+  // number of register-resident rows changes. Three rows mask the last
+  // store of a four-row tile.
+  const int rows_per_block =
+      a.small_rows ? (a.M == 2 ? 2 : 4) : (a.multi_row ? 8 : 1);
   const int64_t grid_x = (a.rows + rows_per_block - 1) / rows_per_block;
   const int64_t grid_y =
       (a.N + rocm::kNvfp4ColsPerBlock - 1) / rocm::kNvfp4ColsPerBlock;
@@ -421,6 +427,15 @@ inline void nvfp4_qmv(
         a.w_batched);
   };
   auto by_rows = [&](auto type_tag) {
+    using T = typename decltype(type_tag)::type;
+    if constexpr (!std::is_same_v<T, float>) {
+      if (rows_per_block == 2) {
+        return launch(type_tag, std::integral_constant<int, 2>{});
+      }
+      if (rows_per_block == 4) {
+        return launch(type_tag, std::integral_constant<int, 4>{});
+      }
+    }
     if (a.multi_row) {
       launch(type_tag, std::integral_constant<int, 8>{});
     } else {
