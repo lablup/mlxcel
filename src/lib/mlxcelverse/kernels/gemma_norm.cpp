@@ -536,14 +536,24 @@ mlx::core::fast::CustomKernelFunction& hip_norm_kernel() {
             source += "const float eps = __int_as_float(Eps1Bits);\n";
         }
         source += R"(
+            // The eager RMSNorm stores its product before the add. hipRTC
+            // otherwise contracts the half multiply and add across the
+            // assignment, losing that rounding boundary. Keep the intrinsic
+            // dependent on the scalar type since hip_bfloat16 has no overload.
+            auto add_weighted = [](auto r, auto gain, auto y) {
+                if constexpr (__is_same(decltype(y), __half)) {
+                    return __hadd_rn(r, __hmul_rn(gain, y));
+                } else {
+                    return r + gain * y;
+                }
+            };
             const float inv = inv_rms(h, eps);
             for (uint32_t i = tid * reads; i < dim; i += 1024u) {
                 #pragma unroll
                 for (uint32_t j = 0; j < reads; ++j) {
                     const uint32_t d = i + j;
                     const T y = (T)((float)h[base + d] * inv);
-                    const T weighted = w[d] * y;
-                    const T sum = residual[base + d] + weighted;
+                    const T sum = add_weighted(residual[base + d], w[d], y);
         )";
         source += Scale ? "out[base + d] = sum * scale[0];" : "out[base + d] = sum;";
         source += "}}\n";
