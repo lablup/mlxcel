@@ -77,17 +77,29 @@ pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32, channels: u16) -> Vec
     // data sub-chunk.
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for &sample in encoded {
+    append_pcm16(&mut out, encoded);
+
+    out
+}
+
+/// Append `samples` to `out` as signed 16-bit little-endian PCM, the samples a
+/// WAV of them would hold. Returns how many were beyond full scale and had to
+/// be clipped.
+///
+/// Used by: [`encode_wav_pcm16`] and the raw PCM of `POST /v1/audio/music`
+pub fn append_pcm16(out: &mut Vec<u8>, samples: &[f32]) -> usize {
+    let mut clipped = 0;
+    for &sample in samples {
         // Mirror the reader's `i16 / 32768.0` decode: scale by 32768, then
         // clamp into the i16 range so a full-scale 1.0 saturates rather than
         // wrapping to a negative value. NaN maps to 0 and infinities saturate
         // because Rust's `f32 as i16` cast is saturating.
         let scaled = (sample * 32768.0).round();
-        let clamped = scaled.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        out.extend_from_slice(&clamped.to_le_bytes());
+        let clamped = scaled.clamp(i16::MIN as f32, i16::MAX as f32);
+        clipped += usize::from(sample.abs() > 1.0);
+        out.extend_from_slice(&(clamped as i16).to_le_bytes());
     }
-
-    out
+    clipped
 }
 
 #[cfg(test)]
@@ -121,6 +133,15 @@ mod tests {
                 "sample {i} diverged: encoded {a}, decoded {b}"
             );
         }
+    }
+
+    #[test]
+    fn raw_pcm_is_the_data_of_a_wav_and_counts_what_it_clips() {
+        let samples = [0.0, 0.5, -0.5, 1.0, -1.0, 1.01, -7.0, 1.0e-5];
+        let mut pcm = vec![7];
+        assert_eq!(append_pcm16(&mut pcm, &samples), 2);
+        assert_eq!(pcm[1..], encode_wav_pcm16(&samples, 48_000, 2)[44..]);
+        assert_eq!(pcm[11..15], [0xff, 0x7f, 0x00, 0x80]);
     }
 
     #[test]

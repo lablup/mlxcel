@@ -19,6 +19,7 @@ pub mod anthropic_translator;
 pub mod app;
 pub(crate) mod assistant_prefill;
 pub mod audio_model;
+pub mod audio_reply;
 pub(crate) mod audio_worker;
 pub mod auth;
 pub mod batch;

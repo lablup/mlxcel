@@ -144,7 +144,7 @@ fn a_full_queue_is_refused_and_a_cancelled_waiter_never_starts() {
                     request: probe,
                     worker: flag(),
                 },
-                respond,
+                reply: MusicReply::Whole(respond),
             };
             let command = AudioCommand::Music(Arc::new(Mutex::new(Some(job))));
             matches!(worker.dispatch(command), Err(AudioModelError::QueueFull))
@@ -254,7 +254,7 @@ fn a_late_request_does_not_pass_those_that_wait() {
                 request: Arc::clone(cancelled),
                 worker: flag(),
             },
-            respond,
+            reply: MusicReply::Whole(respond),
         };
         worker.dispatch_music(job).map(|()| reply)
     };

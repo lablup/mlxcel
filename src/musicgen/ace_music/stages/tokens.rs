@@ -67,6 +67,17 @@ impl TokenIds {
     }
 }
 
+/// The music codes of `tokens`.
+pub(super) fn music_codes(tokens: &[i32], first_music: i32) -> Result<Vec<u32>, String> {
+    let code = |token: &i32| {
+        u32::try_from(token - first_music)
+            .ok()
+            .filter(|code| *code < MUSIC_CODES as u32)
+            .ok_or_else(|| format!("token {token} is not a music token"))
+    };
+    tokens.iter().map(code).collect()
+}
+
 pub(super) struct StageTokenizer {
     inner: MlxcelTokenizer,
     ids: TokenIds,

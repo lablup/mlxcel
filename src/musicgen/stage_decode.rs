@@ -170,14 +170,15 @@ impl<V: Copy> Stage<'_, V> {
     ///
     /// Samples at most `limit - ids.len()` tokens, whatever the model writes.
     /// `before_evaluation` runs ahead of every piece of the prefill and of
-    /// every further token with the number of tokens the stage holds; an error
-    /// from it ends the stage and is returned, which is how a caller cancels.
+    /// every further token with the tokens the stage holds, which a caller can
+    /// use while the stage goes on; an error from it ends the stage and is
+    /// returned, which is how a caller cancels.
     pub(crate) fn decode<M, E>(
         &self,
         model: &mut M,
         codec: &impl TextCodec,
         ids: &mut Vec<i32>,
-        mut before_evaluation: impl FnMut(usize) -> Result<(), E>,
+        mut before_evaluation: impl FnMut(&[i32]) -> Result<(), E>,
     ) -> Result<StageEnd, E>
     where
         M: StageModel<Vocabulary = V>,
@@ -194,9 +195,8 @@ impl<V: Copy> Stage<'_, V> {
         if ids.len() >= limit {
             return Ok(StageEnd::Length);
         }
-        let held = ids.len();
         model.start(&[self.prompt, ids.as_slice()].concat(), || {
-            before_evaluation(held)
+            before_evaluation(ids)
         })?;
         loop {
             let draw = Draw {
@@ -219,7 +219,7 @@ impl<V: Copy> Stage<'_, V> {
             if ids.len() >= limit {
                 return Ok(StageEnd::Length);
             }
-            before_evaluation(ids.len())?;
+            before_evaluation(ids)?;
             model.feed(token)?;
         }
     }

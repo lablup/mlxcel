@@ -36,7 +36,8 @@
 //! own over the same channel and thread-ownership pattern.
 //!
 //! A song takes minutes, so a music request, unlike a speech request, can be
-//! cancelled: see [`MusicCancel`].
+//! cancelled: see [`MusicCancel`]. It can also be answered while it is made,
+//! through an [`AudioReply`]; a speech request gets one finished buffer.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +56,7 @@ use crate::server::audio_model::{
     AudioModelError, AudioModelKind, AudioSynthesizeInput, AudioSynthesizeOutput,
     AudioTranscribeInput, AudioTranscribeOutput,
 };
+use crate::server::audio_reply::{AudioReply, REPLY_LIMITS, ReplyProducer};
 use crate::server::model_provider::{
     WorkerExitObserver, enqueue_shutdown_command, observe_worker_exit, wait_for_worker_exit,
 };
@@ -96,6 +98,18 @@ pub(crate) trait AudioEngine: 'static {
     ) -> Result<GeneratedMusic, AudioModelError> {
         Err(AudioModelError::KindNotLoaded(AudioModelKind::Music))
     }
+
+    /// Make a song and send its audio through `reply` meanwhile, and stop soon
+    /// after `cancel` is set. The worker ends the reply with what this
+    /// returns. Default: this engine makes no music.
+    fn stream_music(
+        &mut self,
+        _request: MusicRequest,
+        _cancel: &MusicCancel,
+        _reply: &mut ReplyProducer,
+    ) -> Result<(), AudioModelError> {
+        Err(AudioModelError::KindNotLoaded(AudioModelKind::Music))
+    }
 }
 
 /// Whether a music request should stop: its caller is gone or gave up, or the
@@ -120,18 +134,31 @@ impl MusicCancel {
     }
 }
 
-/// A music request that waits for the worker, plus the channel to reply on.
+/// How a music request is answered.
+enum MusicReply {
+    /// With the finished song.
+    Whole(mpsc::Sender<Result<GeneratedMusic, AudioModelError>>),
+    /// While the song is made.
+    Streamed(ReplyProducer),
+}
+
+/// A music request that waits for the worker, and its reply.
 struct MusicJob {
     request: MusicRequest,
     cancel: MusicCancel,
-    respond: mpsc::Sender<Result<GeneratedMusic, AudioModelError>>,
+    reply: MusicReply,
 }
 
 impl MusicJob {
     /// Answer a request that was cancelled before it started.
     fn drop_unstarted(self) {
         tracing::info!(target: "mlxcel::audio", "music request cancelled before it started");
-        let _ = self.respond.send(Err(AudioModelError::Cancelled));
+        match self.reply {
+            MusicReply::Whole(respond) => {
+                let _ = respond.send(Err(AudioModelError::Cancelled));
+            }
+            MusicReply::Streamed(reply) => reply.fail(AudioModelError::Cancelled),
+        }
     }
 }
 
@@ -312,13 +339,39 @@ impl AudioWorker {
                 request: Arc::clone(&cancelled),
                 worker: Arc::clone(&self.stopping),
             },
-            respond,
+            reply: MusicReply::Whole(respond),
         })?;
         let result = self.wait_for(&reply);
         if matches!(result, Err(AudioModelError::Timeout)) {
             cancelled.store(true, Ordering::Release);
         }
         result
+    }
+
+    /// Send a music request whose song is played while it is made. Returns at
+    /// once, so it can be called from async code, and must be: the reply needs
+    /// the Tokio runtime.
+    ///
+    /// The song stops when the reply is dropped, when its client is too slow,
+    /// and when the per-request timeout passes before it is complete. A client
+    /// that reads slower than the song is made pauses the worker.
+    pub(crate) fn stream_music(
+        &self,
+        request: MusicRequest,
+    ) -> Result<AudioReply, AudioModelError> {
+        // A timeout too long for the clock is none, as it is for a whole song.
+        let deadline = tokio::time::Instant::now().checked_add(self.request_timeout);
+        let (producer, reply) =
+            AudioReply::pipe(REPLY_LIMITS, deadline, Arc::clone(&self.stopping));
+        self.dispatch_music(MusicJob {
+            request,
+            cancel: MusicCancel {
+                request: producer.cancelled(),
+                worker: Arc::clone(&self.stopping),
+            },
+            reply: MusicReply::Streamed(producer),
+        })?;
+        Ok(reply)
     }
 
     fn wait_for<T>(
@@ -504,10 +557,28 @@ fn worker_loop<E, L>(
                     job.drop_unstarted();
                     continue;
                 }
-                let result = run_guarded("music generation", stream.as_ref(), || {
-                    engine.generate_music(job.request, &job.cancel)
-                });
-                let _ = job.respond.send(result);
+                let MusicJob {
+                    request,
+                    cancel,
+                    reply,
+                } = job;
+                match reply {
+                    MusicReply::Whole(respond) => {
+                        let result = run_guarded("music generation", stream.as_ref(), || {
+                            engine.generate_music(request, &cancel)
+                        });
+                        let _ = respond.send(result);
+                    }
+                    MusicReply::Streamed(mut reply) => {
+                        let result = run_guarded("music generation", stream.as_ref(), || {
+                            engine.stream_music(request, &cancel, &mut reply)
+                        });
+                        match result {
+                            Ok(()) => reply.finish(),
+                            Err(error) => reply.fail(error),
+                        }
+                    }
+                }
             }
             AudioCommand::Shutdown => break,
         }
@@ -565,6 +636,10 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send), label: &str) -
 #[cfg(test)]
 #[path = "audio_worker_music_tests.rs"]
 mod music_tests;
+
+#[cfg(test)]
+#[path = "audio_worker_stream_tests.rs"]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
