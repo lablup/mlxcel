@@ -126,6 +126,19 @@ pub(crate) struct FeedbackSnapshot {
     adaptive: Option<AdaptivePState>,
 }
 
+/// Feedback at an accepted token boundary. Penalty caches are rebuilt from
+/// history; an unconfirmed adaptive draw must never cross this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum AcceptedFeedback {
+    /// Mirostat's updated surprise target.
+    Mirostat { mu: f32 },
+    /// Adaptive-p's accepted EMA. Decay comes from the sampling policy.
+    Adaptive {
+        weighted_sum: f32,
+        total_weight: f32,
+    },
+}
+
 /// One sequence's sampling step and its [`SamplerState`].
 ///
 /// Used by: `engine::sample_and_finish_row`
@@ -166,6 +179,60 @@ impl RowSampler {
     /// The sequence's sampler state, if it has one.
     pub fn state(&self) -> Option<&SamplerState> {
         self.state.as_ref()
+    }
+
+    /// Export only state that cannot be reconstructed from accepted token IDs.
+    pub fn accepted_feedback(&self) -> Result<Option<AcceptedFeedback>, &'static str> {
+        let Some(state) = self.state() else {
+            return Ok(None);
+        };
+        match (state.mirostat, &state.adaptive) {
+            (None, None) => Ok(None),
+            (Some(m), None) => Ok(Some(AcceptedFeedback::Mirostat { mu: m.mu })),
+            (None, Some(a)) if a.pending.is_none() => Ok(Some(AcceptedFeedback::Adaptive {
+                weighted_sum: a.weighted_sum,
+                total_weight: a.total_weight,
+            })),
+            _ => Err("inconsistent or pending sampler feedback"),
+        }
+    }
+
+    /// Resume at an accepted boundary, rejecting a missing or mismatched policy
+    /// before the caller allocates any cache blocks.
+    pub fn resume(
+        config: &SamplingConfig,
+        feedback: Option<AcceptedFeedback>,
+    ) -> Result<Self, &'static str> {
+        let mut row = Self::new(config);
+        match (feedback, row.state.as_mut()) {
+            (None, _) if !config.needs_sampler_feedback_state() => {}
+            (Some(AcceptedFeedback::Mirostat { mu }), Some(state))
+                if config.effective_mirostat() != 0 && mu.is_finite() =>
+            {
+                state.mirostat = Some(MirostatState { mu });
+            }
+            (
+                Some(AcceptedFeedback::Adaptive {
+                    weighted_sum,
+                    total_weight,
+                }),
+                Some(state),
+            ) if config.effective_adaptive_target() >= 0.0
+                && config.adaptive_decay.is_finite()
+                && total_weight.is_finite()
+                && total_weight > 0.0
+                && (0.0..=total_weight).contains(&weighted_sum) =>
+            {
+                state.adaptive = Some(AdaptivePState {
+                    decay: config.adaptive_decay.clamp(0.0, 0.99),
+                    weighted_sum,
+                    total_weight,
+                    pending: None,
+                });
+            }
+            _ => return Err("missing or invalid sampler feedback for policy"),
+        }
+        Ok(row)
     }
 
     pub(crate) fn feedback_snapshot(&self) -> FeedbackSnapshot {
