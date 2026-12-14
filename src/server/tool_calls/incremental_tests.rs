@@ -1229,6 +1229,41 @@ fn assert_no_orphan(text: &str) -> usize {
     streamed
 }
 
+/// A first `<tool_call>` wrapping `<function=` keeps the reply when a
+/// MiniMax M2 invoke, block or wrapped invoke follows: the streamed call is
+/// the one the final parse returns, never an orphan (#3973 security review).
+#[test]
+fn a_wrapped_function_call_keeps_the_reply_from_a_later_invoke() {
+    let inv = r#"<invoke name="get_weather"><parameter name="city">P</parameter></invoke>"#;
+    // The streamer streams the wrapped Qwen3-Coder call; the wrapped
+    // Functionary call is sent by the final plan.
+    for (first, streams) in [
+        (
+            "<tool_call><function=get_time><parameter=tz>UTC</parameter></function></tool_call>",
+            1,
+        ),
+        (
+            r#"<tool_call><function=get_time>{"tz": "UTC"}</function></tool_call>"#,
+            0,
+        ),
+    ] {
+        for later in [
+            inv.to_string(),
+            format!("<minimax:tool_call>{inv}</minimax:tool_call>"),
+            format!("<tool_call>{inv}</tool_call>"),
+            r#"<invoke name="other"></invoke>"#.to_string(),
+            "<invoke name=NAME>".to_string(),
+        ] {
+            for text in [format!("A {first} B {later} C"), format!("{first}{later}")] {
+                let parsed = parse_tool_calls(&text, Some(&tools()));
+                assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+                assert_eq!(parsed.tool_calls[0].name, "get_time", "{text:?}");
+                assert_eq!(assert_no_orphan(&text), streams, "{text:?}");
+            }
+        }
+    }
+}
+
 /// A reply's first bare `<function=` opener still undecided after the
 /// decision window is text to the final parse, so the stream holds it until
 /// the window decides and never streams it (#3968).

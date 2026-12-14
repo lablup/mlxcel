@@ -829,16 +829,25 @@ fn parse_with_origins(
         && declares_tools(tools)
         && wrapper_tags::invoke_first(text)
         && minimax_m2_names_a_declared_tool(text, tools);
+    // A first `<tool_call>` wrapping `<function=` is the reply's first call:
+    // the incremental streamer has streamed it, and the stream filter has
+    // decided its family, before a later `<invoke name=` arrives, so MiniMax
+    // M2 does not take the reply from it (#3973 security review).
+    let wrapped_function_first = !qwen4_tool_calls
+        && declares_tools(tools)
+        && !wrapper_tags::invoke_first(text)
+        && function_tags::first_function_call(text, tools).is_some_and(|first| !first.bare);
 
     // A request without tools never fails, so a parser that only rejected
     // regions falls through to the plain-content path, as does an
     // undelimited Pythonic match whose names are all undeclared: that scan
     // claims `[name(...)]` anywhere in prose, which is not a call attempt.
     for parser in parsers {
-        if let Wrapper(inner) = parser
-            && (bare_first || (invoke_first && !std::ptr::eq(*inner, &MINIMAX_M2)))
-        {
-            continue;
+        if let Wrapper(inner) = parser {
+            let minimax = std::ptr::eq(*inner, &MINIMAX_M2);
+            if bare_first || (invoke_first && !minimax) || (wrapped_function_first && minimax) {
+                continue;
+            }
         }
         let Some(result) = parser.run(text, tools) else {
             continue;

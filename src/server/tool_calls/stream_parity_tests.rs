@@ -1981,12 +1981,12 @@ fn minimax_m2_reply_ownership_agrees_streamed_and_non_streamed() {
         (format!("A {inv} B {hermes} C"), "get_weather", M2_MARKUP),
         // Hermes first owns the reply; the later invoke is text.
         (format!("A {hermes} B {inv} C"), "get_time", WRAPPER),
-        // Hermes declines a first `<function=` body, and M2 comes before
-        // Functionary v3.1.
+        // A first `<tool_call>` wrapping `<function=` owns the reply: the
+        // stream has already streamed that call when the invoke arrives.
         (
             format!("A {wrapped_functionary} B {inv} C"),
-            "get_weather",
-            M2_MARKUP,
+            "get_time",
+            WRAPPER,
         ),
         // A bare call first owns the reply.
         (format!("A {bare_qwen} B {inv} C"), "get_time", BARE),
@@ -2052,6 +2052,43 @@ fn an_unclosed_tool_call_ends_only_at_its_own_close_on_both_paths() {
     let raw = "<tool_call> a <|eom_id|> b </tool_call> after";
     let (content, _, _) = assert_parity(raw, Some(&tools));
     assert_eq!(content, "after");
+}
+
+/// After another family's first call, bare or wrapped in `<tool_call>`, a
+/// MiniMax M2 invoke, `<minimax:tool_call>` block or stray close is text on
+/// both paths: that family keeps the reply and its content keeps the M2
+/// markup, so the stream never hides a block the final parse shows (#3973
+/// security review).
+#[test]
+fn minimax_m2_markup_after_another_first_call_is_text_on_both_paths() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let inv = M2_INVOKE;
+    let block = format!("<minimax:tool_call>{inv}</minimax:tool_call>");
+    let wrapped_qwen =
+        "<tool_call><function=get_time><parameter=tz>UTC</parameter></function></tool_call>";
+    let wrapped_functionary =
+        r#"<tool_call><function=get_time>{"tz": "UTC"}</function></tool_call>"#;
+    let bare_qwen = "<function=get_time><parameter=tz>UTC</parameter></function>";
+    let bare_functionary = r#"<function=get_time>{"tz": "UTC"}</function>"#;
+    let hermes = r#"<tool_call>{"name": "get_time", "arguments": {}}</tool_call>"#;
+    let granite = format!("<response>{hermes}</response>");
+    for first in [
+        wrapped_qwen,
+        wrapped_functionary,
+        bare_qwen,
+        bare_functionary,
+        hermes,
+        granite.as_str(),
+    ] {
+        for later in [inv, block.as_str(), "</minimax:tool_call>"] {
+            let raw = format!("A {first} B {later} C");
+            let (content, _, calls) = assert_parity(&raw, Some(&tools));
+            let calls = calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{raw:?}: {calls:?}");
+            assert_eq!(calls[0].name, "get_time", "{raw:?}");
+            assert!(content.contains(later), "{raw:?}: {content:?}");
+        }
+    }
 }
 
 /// A `<response>` is held only while its window can still decide, then

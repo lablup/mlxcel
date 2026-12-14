@@ -1870,6 +1870,9 @@ impl StreamFilter {
         };
 
         for &(delim, action) in chat_delimiters {
+            if self.minimax_block_is_text(delim) {
+                continue;
+            }
             if let Some(pos) = self.find_delimiter(delim, action) {
                 if !end_of_stream && self.complete_prefix_is_still_ambiguous(pos, delim) {
                     continue;

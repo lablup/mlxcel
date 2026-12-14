@@ -22,9 +22,10 @@
 //!   `granite_wrapper` decides, which reads a bounded window. It counts only
 //!   while Granite can still claim the reply: before any call, or after a
 //!   first `<tool_call>` whose body Hermes parses.
-//! * A bare `<invoke name=` suppresses its block through `</invoke>` while
-//!   MiniMax M2 can own the reply: before any call, after its own calls, or
-//!   after a first `<tool_call>` whose body Hermes declines.
+//! * A bare `<invoke name=` or a `<minimax:tool_call>` block is suppressed
+//!   while MiniMax M2 can own the reply: before any call, or after its own
+//!   calls. After another family's first call both are text, as they are in
+//!   that family's content.
 //! * A block opened by `<tool_call>`, `<minimax:tool_call>` or a bare
 //!   `<invoke name=` ends only at its own close, which is where its final
 //!   parser ends it; another family's end marker inside it is suppressed.
@@ -78,15 +79,21 @@ impl StreamFilter {
         }
     }
 
-    /// MiniMax M2 can still own the reply: no call yet, its own calls, or a
-    /// first `<tool_call>` wrapping `<function=` (which Hermes declines, and
-    /// M2 is tried before Functionary v3.1 and Qwen3-Coder).
+    /// MiniMax M2 can still own the reply: no call yet, or its own calls.
+    /// A first call of another family, bare or wrapped in `<tool_call>`,
+    /// keeps the reply on both paths, so a later invoke is text (#3973).
     fn invoke_is_call(&self) -> bool {
-        match self.bare_family {
-            None | Some(BareFamily::MinimaxM2) => true,
-            Some(BareFamily::Qwen3Coder | BareFamily::Functionary) => self.bare_by_wrapper,
-            Some(BareFamily::Foreign) => false,
-        }
+        matches!(self.bare_family, None | Some(BareFamily::MinimaxM2))
+    }
+
+    /// Whether `delim` is a `<minimax:tool_call>` or a stray
+    /// `</minimax:tool_call>` that is text here: another family owns the
+    /// reply, whose content keeps both as the final parse does, the way a
+    /// later invoke stays text. A close inside an M2 block still ends it.
+    pub(super) fn minimax_block_is_text(&self, delim: &str) -> bool {
+        (delim == MINIMAX_BLOCK_OPEN || delim == MINIMAX_BLOCK_CLOSE)
+            && self.wrapper_scan_active()
+            && !self.invoke_is_call()
     }
 
     /// The first wrapper markup in the buffer that acts, or the first
