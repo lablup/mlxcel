@@ -144,6 +144,12 @@ fn run(x: &MlxArray, weights: &[QuantizedWeight], t: usize) -> f64 {
 }
 
 fn main() {
+    if let Some(model) = std::env::var_os("QMM_PROFILE_MODEL") {
+        let path = std::path::Path::new(&model);
+        for line in mlxcel_core::autotune::catalog::apply_tuning_profile(Some(path)) {
+            eprintln!("{line}");
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     let rows: Vec<i32> = args
         .get(1)

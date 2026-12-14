@@ -56,10 +56,13 @@ pub(super) const DECISION_WINDOW: usize = 256;
 pub(super) const LATER_FAMILY_OPENERS: [&str; 2] = ["<|tool_call_start|>", "<|python_tag|>"];
 
 /// The stream filter's `ExitToolCall` markers, any of which ends a
-/// tool-call block it entered, whatever opened it. MiniMax M3's namespaced
-/// close ends where its embedded `</tool_call>` does, so it is not listed.
-pub(super) const TOOL_CALL_EXIT_MARKERS: [&str; 8] = [
+/// tool-call block a later-family opener (`LATER_FAMILY_OPENERS`) entered.
+/// A `<tool_call>` or `<minimax:tool_call>` block ends only at its own close
+/// on both paths (#3973). MiniMax M3's namespaced close ends where its
+/// embedded `</tool_call>` does, so it is not listed.
+pub(super) const TOOL_CALL_EXIT_MARKERS: [&str; 9] = [
     "</tool_call>",
+    "</minimax:tool_call>",
     "<tool_call|>",
     "</longcat_tool_call>",
     "</｜DSML｜tool_calls>",
@@ -240,17 +243,14 @@ pub(super) fn first_function_call(text: &str, tools: Option<&[Tool]>) -> Option<
 /// `<function=NAME>{args}</function>` written in prose) is not a call
 /// attempt, so a valid `<tool_call>` after it still reaches its parser, as
 /// it did before #3968; only the content then differs from the stream's.
-/// MiniMax M2's `<invoke` and Granite's `<response>` are text to the stream
-/// filter; when one comes first, its parser still claims the reply.
+/// A MiniMax M2 `<invoke` that comes first owns the reply on both paths
+/// (#3973). A Granite wrapper `<response>` is followed by its `<tool_call>`,
+/// which already comes first; any other `<response>` is text.
 pub(super) fn bare_call_owns_reply(text: &str, tools: Option<&[Tool]>) -> bool {
     let Some(first) = first_function_call(text, tools) else {
         return false;
     };
-    if !first.bare
-        || ["<invoke name=", "<response>"]
-            .iter()
-            .any(|marker| text[..first.at].contains(marker))
-    {
+    if !first.bare || text[..first.at].contains(super::wrapper_tags::INVOKE_OPEN) {
         return false;
     }
     let parsed = match first.family {

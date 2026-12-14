@@ -52,8 +52,8 @@ pub struct StreamedMusic {
 /// Run a request that passed [`validate_request`](super::validate_request) and
 /// check every piece before `sink` gets it.
 ///
-/// The samples keep the model's level: a gain for the whole song, as
-/// [`run_request`](super::run_request) applies it, needs the whole song.
+/// The samples keep the model's level: [`run_request`](super::run_request)
+/// measures the loudness of the whole song first, which a stream cannot do.
 /// MLX's buffer cache is given back however the request ends.
 ///
 /// # Errors

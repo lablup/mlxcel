@@ -202,12 +202,15 @@ fn model_error(error: MusicError) -> AudioModelError {
 
 fn log_stages(stages: &[MusicStage]) {
     for stage in stages {
+        let drafts = stage.drafts.unwrap_or_default();
         tracing::info!(
             target: "mlxcel::audio",
             stage = stage.name,
             count = stage.count,
             unit = stage.unit,
             elapsed = ?stage.elapsed,
+            draft_rounds = drafts.rounds,
+            drafts_accepted = drafts.accepted,
             "music stage done"
         );
     }
