@@ -348,6 +348,21 @@ pub struct Measured {
     pub baseline_tok_s: f64,
 }
 
+/// Independently validated ROCm serving measurements. A normal serving
+/// tune optimizes knobs at a fixed parallelism and cannot issue this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RocmSlots {
+    pub uma: bool,
+    pub ctx_size: usize,
+    pub kv_unified: bool,
+    pub pairs: u32,
+    pub greedy_matches: bool,
+    pub slab_plan: bool,
+    pub prefill_rows: bool,
+    pub kv_scatter: bool,
+}
+
 /// One tuning profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TuningProfile {
@@ -373,6 +388,9 @@ pub struct TuningProfile {
     /// Exact HIP matmul cells include the runtime and capability signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rocm_qmm: Option<super::rocm_qmm::QmmProfile>,
+    /// Opt-in eligibility for workload.parallel on a matching ROCm server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rocm_slots: Option<RocmSlots>,
 }
 
 impl TuningProfile {

@@ -69,6 +69,8 @@ pub(crate) mod qwen4_output_markers;
 #[cfg(test)]
 mod qwen4_route_tests;
 mod rocm_slabs;
+mod rocm_slots;
+pub use rocm_slots::rocm_serving_budget;
 // `pub(crate)` so `crate::decision::media` reuses the guarded fetchers.
 pub(crate) mod media;
 mod media_net;
