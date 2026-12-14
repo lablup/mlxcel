@@ -8,7 +8,7 @@
 
 ## Executive Summary
 
-The Mellum (#3868) and Nemotron-H (#3869) bundled-head drafters verified `[bonus] ++ draft` as one single-token decode step per position, which is byte-identical to classic decode and slower than it. This PR adds a block verify forward and a gate that serves it only where the block is byte-identical to classic decode. On GB10 only the norms and the routed-expert gathers batch bit-exactly, because dense BF16 `matmul` and NVFP4 `fp_qmv` are not row-invariant between `M = 1` and `M = K`. The block verify is faster than the decode-step chain (Nemotron-H block 4: 12 to 14 percent), but both pairings stay below classic decode (Nemotron-H 12 to 17 percent under, Mellum block 2 not above). The issue's throughput goal is therefore documented as a negative result, and #3912 tracks the kernel work that would change it.
+The Mellum (#3868) and Nemotron-H (#3869) bundled-head drafters verified `[bonus] ++ draft` as one single-token decode step per position, which is byte-identical to classic decode and slower than it. This PR adds a block verify forward and a gate that serves it only where the block is byte-identical to classic decode. On GB10 only the norms and the routed-expert gathers batch bit-exactly, because dense BF16 `matmul` is not row-invariant between `M = 1` and `M = K` (`gemv_single` for one row, cuBLASLt for several). MLX's NVFP4 `fp_qmv` is row-identical; the first version of this report blamed it, and PR #3924 showed that was wrong. The block verify is faster than the decode-step chain (Nemotron-H block 4: 12 to 14 percent), but both pairings stay below classic decode (Nemotron-H 12 to 17 percent under, Mellum block 2 not above). The issue's throughput goal is therefore documented as a negative result, and #3912 tracks the kernel work that would change it (its `fp_qmv` premise was wrong; PR #3924 closed it with a dense-GEMV kernel instead).
 
 ---
 
@@ -53,7 +53,7 @@ Each sub-operation was run over a `[1, K, ..]` block and over its K rows one at 
 | Routed experts (gather), shared expert | equal | equal |
 | LM head | differs at every K | differs at every K |
 
-Dense products differ by 5 to 885 bytes of a surveyed block's output. The NVFP4 products take MLX's `fp_qmv` kernel on compute capability 12.1 (80 of 74240 bytes for a Mamba `in_proj` block of 2, 220 of 524288 for the LM head). RoPE compared equal at the one offset surveyed, but MLX's CUDA RoPE uses a different kernel for one row than for several and is known to round differently on occasion (#2191), so the byte-identical plan keeps it per row.
+Dense products differ by 5 to 885 bytes of a surveyed block's output. The Nemotron-H `in_proj` and LM head products are BF16 in the pack (only the experts are NVFP4), so they take the dense `matmul`, which sends `M == 1` to `gemv_single` and `M > 1` to cuBLASLt (80 of 74240 bytes for a Mamba `in_proj` block of 2, 220 of 524288 for the LM head). MLX's NVFP4 `fp_qmv` is row-identical (PR #3924). RoPE compared equal at the one offset surveyed, but MLX's CUDA RoPE uses a different kernel for one row than for several and is known to round differently on occasion (#2191), so the byte-identical plan keeps it per row.
 
 Probe verdicts per plan, every width in `2..=K`, rejected block rolled back in between:
 
@@ -85,7 +85,7 @@ Verify cost, one verify forward of K rows after a 64-token prompt, in units of o
 
 Nemotron-H: the block verify is 12 to 14 percent over the chain in every round (null arm moves at most 4 percent) and 12 to 17 percent under classic. Acceptance is the same in every drafter run (79.3 percent, 2.38 accepted drafts per round), as it must be when the verify logits are. Mellum: the block verify leads the chain by 1.2 to 4.6 tok/s in every round, but the null arm moves up to 3.0 tok/s on this loaded host, so only direction is established; it is below classic in two rounds of three and inside the null spread in the third. Acceptance is 88.9 percent.
 
-Why the ceiling is low. A Nemotron-H round at block 4 emits about 3.4 tokens and pays the verify plus about 0.4 to 0.5 steps for the three head steps and the round loop. At 3.42 steps of verify that loses to classic; at 1.68 it would be about 1.5 times faster, which is what the non-row-invariant `fp_qmv` product keeps out of reach. At Mellum block 2 a round emits about 1.87 tokens, and even the fully batched, inexact verify (1.49) would not beat classic: two tokens route to two sets of experts and the experts dominate a Mellum step.
+Why the ceiling is low. A Nemotron-H round at block 4 emits about 3.4 tokens and pays the verify plus about 0.4 to 0.5 steps for the three head steps and the round loop. At 3.42 steps of verify that loses to classic; at 1.68 it would be about 1.5 times faster, which is what the non-row-invariant dense BF16 `matmul` (`gemv_single` against cuBLASLt) keeps out of reach. At Mellum block 2 a round emits about 1.87 tokens, and even the fully batched, inexact verify (1.49) would not beat classic: two tokens route to two sets of experts and the experts dominate a Mellum step.
 
 Caveats on the numbers: three other build jobs shared the host, the first three Nemotron-H rounds and the cost surveys ran on an intermediate build with the same verify forward and an earlier probe (a fourth round on the final build: 13.2 classic, 10.2 chain, 11.3 block, 13.2 null), and GB10 single-run decode is bimodal, so these are direction, not ratios.
 
@@ -197,7 +197,7 @@ None.
 
 **Concept:** Mathematically a row of an `M = K` product equals the `M = 1` product, but the kernel MLX selects at each M reduces in a different order, so bytes differ.
 
-**Application in this PR:** Dense `matmul` and NVFP4 `fp_qmv` fail at every K, norms and expert gathers pass, so the plan is chosen by measurement on the loaded checkpoint rather than by reasoning about the model.
+**Application in this PR:** Dense `matmul` fails at every K (the NVFP4 `fp_qmv` was first blamed too, but PR #3924 showed it is row-identical), norms and expert gathers pass, so the plan is chosen by measurement on the loaded checkpoint rather than by reasoning about the model.
 
 ### 5.2 A control that separates the reference from the subject
 
@@ -221,13 +221,13 @@ None.
 | `BlockVerifyPlan` | Flags naming which stateless sub-operations run over the block | The unit the gate chooses |
 | Chain | Verify as one decode step per position | Fallback and reference |
 | Null arm | A repeated control arm with identical code | Sets the noise floor of a tok/s comparison |
-| `fp_qmv` | MLX's NVFP4 quantized matrix-vector kernel on CUDA | Not row-invariant; blocks the 1.68-step verify |
+| `fp_qmv` | MLX's NVFP4 quantized matrix-vector kernel on CUDA | Row-identical (PR #3924); the dense BF16 `matmul` is what blocks the 1.68-step verify |
 | `MLXCEL_SDPA_DETERMINISTIC=1` | Turns off the non-deterministic cuDNN decode SDPA | Required for long-prompt byte identity |
 | `MLXCEL_ENABLE_MTP_B1=1` | Forces the B = 1 burst on this host | Required for the server comparison to engage MTP |
 
 ### Related PRs/Issues
 - Issue #3878: this work; closed by the PR.
-- Issue #3912: row-invariant NVFP4 `fp_qmv`; would make Nemotron-H block-4 verify about 1.5 times classic.
+- Issue #3912: row-invariant NVFP4 `fp_qmv`; would make Nemotron-H block-4 verify about 1.5 times classic. Quoted as filed: PR #3924 found the `fp_qmv` premise wrong (the projections are BF16 and the divergence is the dense `matmul`).
 - PR #3868 and PR #3869: the Mellum and Nemotron-H drafters whose reports named batched verify as the follow-up.
 - Issue #1201: MTP byte-identity contract.
 - Issue #2128, issue #3898, PR #3908: cuDNN one-row decode SDPA and its non-determinism.
@@ -267,7 +267,7 @@ None.
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] #3912: row-invariant NVFP4 `fp_qmv`, with a kernel-level bitwise test and a ladder rung if the gate then accepts `ROW_ROUTER` or `BATCHED` on the Nemotron-H pack.
+- [ ] #3912 (as filed; its `fp_qmv` premise was found wrong by PR #3924): row-invariant NVFP4 `fp_qmv`, with a kernel-level bitwise test and a ladder rung if the gate then accepts `ROW_ROUTER` or `BATCHED` on the Nemotron-H pack.
 
 ### Monitoring Required
 - Drafter tok/s against classic in `speculative_bench` with n >= 3 interleaved rounds and a null arm; do not recommend either drafter for speed on GB10 until #3912 or an equivalent lands.
