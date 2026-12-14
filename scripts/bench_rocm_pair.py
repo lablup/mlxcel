@@ -271,7 +271,7 @@ def provenance(worktree):
 
 def benchmark(args):
     root = args.out.resolve()
-    root.mkdir(parents=True, exist_ok=False)
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
     builds = {arm: provenance(getattr(args, arm)) for arm in ("before", "after")}
     card = Path("/sys/class/drm") / args.card / "device"
     hardware = {}
@@ -318,7 +318,7 @@ def benchmark(args):
                     build = "before" if arm == "repeat" else arm
                     binary = getattr(args, build).resolve() / "target/release"
                     directory = root / build
-                    directory.mkdir(exist_ok=True)
+                    directory.mkdir(mode=0o700, exist_ok=True)
                     env = dict(os.environ, MLXCEL_CACHE_DIR=str(directory),
                                MLXCEL_AUTOTUNE="cache" if args.tune else "off",
                                MLXCEL_TUNING_PROFILE="off")
