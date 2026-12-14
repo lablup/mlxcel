@@ -190,8 +190,10 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
           );
         }
         const entry = row.entry;
-        const flag = !entry.complete
-          ? 'models.library.flag_incomplete'
+        const flag = entry.metadata.support.metadata_too_large
+          ? 'models.library.flag_metadata_too_large'
+          : !entry.complete
+            ? 'models.library.flag_incomplete'
           : !entry.supported || !entry.metadata.support.runnable_on_backend
             ? 'models.library.flag_unsupported'
             : null;

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
 use crate::server::router_models::RouterCatalogProviderCapabilities;
 
 use super::*;
@@ -123,4 +126,61 @@ fn no_gpu_backend_projects_not_runnable_reason() {
             Some("architecture is not runnable on the current backend")
         );
     }
+}
+
+/// A request for a cached entry must answer while another entry is projected.
+#[test]
+fn cache_hits_do_not_wait_for_a_running_projection() {
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("hit-while-projecting");
+    let row = model(
+        "qwen",
+        write_model(&root, "qwen", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let cold = model(
+        "cold",
+        write_model(&root, "cold", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let first = cache.cached_catalog_entry(row.clone());
+
+    let request = |row: RouterCatalogModel| {
+        let (sender, receiver) = mpsc::channel();
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(cache.cached_catalog_entry(row));
+        });
+        receiver
+    };
+    let running = cache.projection.lock().unwrap();
+    let hit = request(row).recv_timeout(Duration::from_secs(30));
+    assert_eq!(hit.expect("a hit must not wait"), first);
+    let miss = request(cold);
+    assert!(miss.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(running);
+    assert!(miss.recv_timeout(Duration::from_secs(30)).is_ok());
+}
+
+#[test]
+fn a_panic_while_projecting_does_not_disable_the_cache() {
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("poisoned");
+    let row = model(
+        "qwen",
+        write_model(&root, "qwen", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let poisoner = cache.clone();
+    std::thread::spawn(move || {
+        let _projection = poisoner.projection.lock().unwrap();
+        let _entries = poisoner.entries.lock().unwrap();
+        panic!("poison both locks");
+    })
+    .join()
+    .unwrap_err();
+
+    let first = cache.cached_catalog_entry(row.clone());
+    assert_eq!(cache.cached_catalog_entry(row), first);
+    assert_eq!(cache.heavy_metadata_probe_count(), 1);
 }

@@ -17,17 +17,28 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::models::{
-    ModelDetectionProbes, ModelType, VLM_VISION_WEIGHT_PREFIXES, config_has_embedding_architecture,
+    ModelDetectionProbes, ModelType, config_has_embedding_architecture,
     embedding_variant_for_model_type, is_encoder_only_model_type,
     is_sequence_classification_architecture, modules_json_value_has_pooling,
 };
 
-use super::catalog_fs::read_json_bounded;
-use super::catalog_types::{MAX_CONFIG_BYTES, MAX_INDEX_BYTES};
+use super::catalog_files::{IndexFile, read_bounded};
+use super::catalog_index::WeightKeyFacts;
+use super::catalog_types::MAX_SIDECAR_BYTES;
 
-pub(super) struct BoundedCatalogDetectionProbes;
+pub(super) struct BoundedCatalogDetectionProbes<'a> {
+    pub(super) index: &'a IndexFile,
+}
 
-impl ModelDetectionProbes for BoundedCatalogDetectionProbes {
+impl BoundedCatalogDetectionProbes<'_> {
+    fn weight_keys(&self, needed_for: &str) -> anyhow::Result<&WeightKeyFacts> {
+        self.index.weight_keys()?.ok_or_else(|| {
+            anyhow::anyhow!("{needed_for}; catalog metadata does not read SafeTensors headers")
+        })
+    }
+}
+
+impl ModelDetectionProbes for BoundedCatalogDetectionProbes<'_> {
     fn is_kokoro_checkpoint(&self, model_path: &Path, config: &Value) -> anyhow::Result<bool> {
         Ok(config.get("istftnet").is_some()
             || regular_file_exists(&model_path.join(crate::models::kokoro::KOKORO_WEIGHT_FILE)))
@@ -46,70 +57,46 @@ impl ModelDetectionProbes for BoundedCatalogDetectionProbes {
         model_path: &Path,
         _config: &Value,
     ) -> anyhow::Result<bool> {
-        let prefixes = [
-            "vision_tower.",
-            "embed_vision.",
-            "model.vision_tower.",
-            "model.embed_vision.",
-        ];
         if regular_file_exists(&model_path.join("processor_config.json")) {
             return Ok(true);
         }
-        let Some(keys) = bounded_weight_keys(model_path)? else {
-            return Err(anyhow::anyhow!(
-                "Gemma 4 text-vs-vision classification requires a bounded SafeTensors index or processor_config.json; catalog metadata does not read SafeTensors headers"
-            ));
-        };
-        Ok(keys
-            .iter()
-            .any(|key| prefixes.iter().any(|p| key.starts_with(p))))
+        Ok(self
+            .weight_keys("Gemma 4 text-vs-vision classification requires a bounded SafeTensors index or processor_config.json")?
+            .gemma4_vision)
     }
 
-    fn inkling_dir_is_mtp_only(&self, model_path: &Path, _config: &Value) -> anyhow::Result<bool> {
-        let Some(keys) = bounded_weight_keys(model_path)? else {
-            return Err(anyhow::anyhow!(
-                "Inkling MTP-vs-target classification requires a bounded SafeTensors index; catalog metadata does not read SafeTensors headers"
-            ));
-        };
-        let has_mtp = keys
-            .iter()
-            .any(|key| key.starts_with("model.mtp.layers.") || key.starts_with("mtp.layers."));
-        let has_target = keys.iter().any(|key| {
-            key == "model.llm.embed.weight"
-                || key == "model.embed_tokens.weight"
-                || key.starts_with("model.llm.layers.")
-                || key.starts_with("model.layers.")
-        });
-        Ok(has_mtp && !has_target)
+    fn inkling_dir_is_mtp_only(&self, _model_path: &Path, _config: &Value) -> anyhow::Result<bool> {
+        let keys = self.weight_keys(
+            "Inkling MTP-vs-target classification requires a bounded SafeTensors index",
+        )?;
+        Ok(keys.inkling_mtp && !keys.inkling_target)
     }
 
     fn inkling_has_vision_weights(
         &self,
-        model_path: &Path,
+        _model_path: &Path,
         _config: &Value,
     ) -> anyhow::Result<bool> {
-        bounded_weight_prefix(model_path, "model.visual.")
+        Ok(self.weight_keys(VISION_NEEDS_INDEX)?.inkling_vision)
     }
 
     fn kimi_k3_has_vision_weights(
         &self,
-        model_path: &Path,
+        _model_path: &Path,
         _config: &Value,
     ) -> anyhow::Result<bool> {
-        bounded_weight_prefix(model_path, "vision_tower.")
+        Ok(self.weight_keys(VISION_NEEDS_INDEX)?.kimi_k3_vision)
     }
 
     /// Catalog metadata never reads SafeTensors headers, so a checkpoint
     /// without a bounded index keeps its config-declared VLM answer.
-    fn vlm_has_vision_weights(&self, model_path: &Path) -> anyhow::Result<bool> {
-        let Some(keys) = bounded_weight_keys(model_path).ok().flatten() else {
-            return Ok(true);
-        };
-        Ok(keys.iter().any(|key| {
-            VLM_VISION_WEIGHT_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-        }))
+    fn vlm_has_vision_weights(&self, _model_path: &Path) -> anyhow::Result<bool> {
+        Ok(self
+            .index
+            .weight_keys()
+            .ok()
+            .flatten()
+            .is_none_or(|keys| keys.vlm_vision))
     }
 
     fn has_ace_music_loop(&self, model_path: &Path) -> bool {
@@ -119,30 +106,8 @@ impl ModelDetectionProbes for BoundedCatalogDetectionProbes {
     }
 }
 
-fn bounded_weight_prefix(model_path: &Path, prefix: &str) -> anyhow::Result<bool> {
-    let Some(keys) = bounded_weight_keys(model_path)? else {
-        return Err(anyhow::anyhow!(
-            "vision capability classification requires a bounded SafeTensors index; catalog metadata does not read SafeTensors headers"
-        ));
-    };
-    Ok(keys.iter().any(|key| key.starts_with(prefix)))
-}
-
-fn bounded_weight_keys(model_path: &Path) -> anyhow::Result<Option<Vec<String>>> {
-    let index_path = model_path.join("model.safetensors.index.json");
-    if !index_path.exists() {
-        return Ok(None);
-    }
-    let (json, err) = read_json_bounded(&index_path, MAX_INDEX_BYTES);
-    let value = json.ok_or_else(|| {
-        anyhow::anyhow!(err.unwrap_or_else(|| "safetensors index is unreadable".to_string()))
-    })?;
-    let weight_map = value
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("safetensors index has no weight_map"))?;
-    Ok(Some(weight_map.keys().cloned().collect()))
-}
+const VISION_NEEDS_INDEX: &str =
+    "vision capability classification requires a bounded SafeTensors index";
 
 fn regular_file_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
@@ -206,9 +171,9 @@ fn bounded_modules_json_has_pooling(model_path: &Path) -> anyhow::Result<bool> {
     if !modules_path.exists() {
         return Ok(false);
     }
-    let (json, err) = read_json_bounded(&modules_path, MAX_CONFIG_BYTES);
-    let value = json.ok_or_else(|| {
-        anyhow::anyhow!(err.unwrap_or_else(|| "modules.json is unreadable".to_string()))
-    })?;
+    let file = read_bounded(&modules_path, MAX_SIDECAR_BYTES)
+        .map_err(|err| anyhow::anyhow!(err.into_reason()))?;
+    let value = serde_json::from_slice(&file.bytes)
+        .map_err(|err| anyhow::anyhow!("modules.json is malformed JSON: {err}"))?;
     Ok(modules_json_value_has_pooling(&value))
 }

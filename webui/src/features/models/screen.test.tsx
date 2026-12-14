@@ -849,6 +849,42 @@ describe('library rows and view state', () => {
 
 // #1918: internal identifiers and raw reasons are not user copy outside the Details disclosure.
 describe('detail dialog Details disclosure', () => {
+  it('names an oversized metadata file instead of calling the checkpoint incomplete or unsupported', async () => {
+    const base = model();
+    const refused = (over: { complete: boolean; architecture: boolean; model_type: string | null }): void => {
+      state = snapshot({
+        ...base,
+        complete: over.complete,
+        supported: false,
+        metadata: {
+          ...base.metadata,
+          model_type: over.model_type,
+          support: { ...base.metadata.support, complete: over.complete, architecturally_supported: over.architecture, metadata_too_large: true },
+        },
+      });
+    };
+    const value = (label: Parameters<typeof t>[1]): string | null | undefined =>
+      [...requireValue(detail()).querySelectorAll('dt')].find((node) => node.textContent === t('en', label))?.nextElementSibling?.textContent;
+
+    // The index was refused: the files were not checked.
+    refused({ complete: false, architecture: true, model_type: 'qwen3' });
+    render();
+    const row = requireValue(host.querySelector('tbody tr'));
+    expect(row.textContent).toContain(t('en', 'models.library.flag_metadata_too_large'));
+    expect(row.textContent).not.toContain(t('en', 'models.library.flag_incomplete'));
+    await openDetails();
+    expect(value('models.library.files')).toBe(t('en', 'models.library.metadata_too_large'));
+    expect(value('models.library.support')).toBe(t('en', 'models.library.supported'));
+    expect(button('models-load').disabled).toBe(true);
+
+    // config.json was refused: the model is unknown, not unsupported.
+    refused({ complete: true, architecture: false, model_type: null });
+    render();
+    expect(requireValue(host.querySelector('tbody tr')).textContent).not.toContain(t('en', 'models.library.flag_unsupported'));
+    expect(value('models.library.files')).toBe(t('en', 'models.library.complete'));
+    expect(value('models.library.support')).toBe(t('en', 'models.library.metadata_too_large'));
+    expect(button('models-load').disabled).toBe(true);
+  });
   it('renders no opaque id, operation id or raw reason until Details is opened', async () => {
     const entry = model();
     const reasons = {

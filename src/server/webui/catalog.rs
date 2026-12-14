@@ -20,8 +20,12 @@
 
 #[path = "catalog_detection.rs"]
 mod catalog_detection;
+#[path = "catalog_files.rs"]
+mod catalog_files;
 #[path = "catalog_fs.rs"]
 mod catalog_fs;
+#[path = "catalog_index.rs"]
+mod catalog_index;
 #[path = "catalog_metadata.rs"]
 mod catalog_metadata;
 #[path = "catalog_metadata_config.rs"]
@@ -34,7 +38,7 @@ pub use catalog_metadata::{single_model_entry, single_model_entry_from_state};
 pub use catalog_types::*;
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
 
@@ -61,6 +65,10 @@ use catalog_types::{DEFAULT_LIMIT, MAX_INVENTORY, MAX_LIMIT};
 #[derive(Debug)]
 pub struct CatalogProjectionCache {
     entries: Mutex<BTreeMap<String, (String, CatalogEntry)>>,
+    /// Held while one entry's metadata files are read and projected, so that
+    /// concurrent requests do not repeat the work and only one large file is in
+    /// memory at a time. Cache hits never take it.
+    projection: Mutex<()>,
     /// GPU backend whose registry column decides `runnable_on_backend`;
     /// `None` resolves `gpu_backend_kind()` lazily at projection time.
     backend: Option<GpuBackendKind>,
@@ -79,6 +87,7 @@ impl CatalogProjectionCache {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
+            projection: Mutex::new(()),
             backend: None,
             #[cfg(test)]
             heavy_metadata_probes: AtomicUsize::new(0),
@@ -100,9 +109,7 @@ impl CatalogProjectionCache {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.clear();
-        }
+        lock(&self.entries).clear();
     }
 
     #[cfg(test)]
@@ -121,6 +128,7 @@ impl CatalogProjectionCache {
     }
 
     fn content_signature(&self, model: &RouterCatalogModel) -> String {
+        let _projection = lock(&self.projection);
         self.record_heavy_metadata_probe();
         catalog_metadata::catalog_content_signature(&model.path)
             .unwrap_or_else(|| "missing-config".to_string())
@@ -160,33 +168,15 @@ impl CatalogProjectionCache {
         let key = format!("single_model:{}:{}", id, state.model_path.display());
         let lifecycle = single_model_lifecycle_from_state(state);
         let provider_capabilities = Some(single_model_provider_capabilities_from_state(state));
-        if let Ok(entries) = self.entries.lock()
-            && let Some((cached_key, entry)) = entries.get(&id)
-            && cached_key == &key
-        {
-            let mut projected = entry.clone();
-            apply_single_model_runtime_fields(&mut projected, lifecycle, provider_capabilities);
-            return projected;
-        }
-
-        self.record_heavy_metadata_probe();
-        let static_entry = single_model_entry_with_provider(
-            state.model_path.clone(),
-            inference_id,
-            lifecycle.clone(),
-            None,
-            self.backend(),
-        );
-        if let Ok(mut entries) = self.entries.lock() {
-            if !entries.contains_key(&id)
-                && entries.len() >= MAX_INVENTORY
-                && let Some(evicted) = entries.keys().next().cloned()
-            {
-                entries.remove(&evicted);
-            }
-            entries.insert(id, (key, static_entry.clone()));
-        }
-        let mut projected = static_entry;
+        let mut projected = self.cached_or_project(id, key, || {
+            single_model_entry_with_provider(
+                state.model_path.clone(),
+                inference_id,
+                lifecycle.clone(),
+                None,
+                self.backend(),
+            )
+        });
         apply_single_model_runtime_fields(&mut projected, lifecycle, provider_capabilities);
         projected
     }
@@ -200,32 +190,56 @@ impl CatalogProjectionCache {
             model.catalog_epoch,
             model.generation
         );
-        if let Ok(entries) = self.entries.lock()
-            && let Some((cached_key, entry)) = entries.get(&id)
-            && cached_key == &key
-        {
-            let mut projected = entry.clone();
-            apply_runtime_fields(&mut projected, &model);
-            return projected;
-        }
-
-        self.record_heavy_metadata_probe();
-        let mut cache_model = model.clone();
-        cache_model.provider_capabilities = None;
-        let static_entry = catalog_entry(cache_model, self.backend());
-        if let Ok(mut entries) = self.entries.lock() {
-            if !entries.contains_key(&id)
-                && entries.len() >= MAX_INVENTORY
-                && let Some(evicted) = entries.keys().next().cloned()
-            {
-                entries.remove(&evicted);
-            }
-            entries.insert(id, (key, static_entry.clone()));
-        }
-        let mut projected = static_entry;
+        let mut projected = self.cached_or_project(id, key, || {
+            let mut cache_model = model.clone();
+            cache_model.provider_capabilities = None;
+            catalog_entry(cache_model, self.backend())
+        });
         apply_runtime_fields(&mut projected, &model);
         projected
     }
+
+    /// The static entry cached for `id` under `key`, projecting and storing it
+    /// on a miss.
+    fn cached_or_project(
+        &self,
+        id: String,
+        key: String,
+        project: impl FnOnce() -> CatalogEntry,
+    ) -> CatalogEntry {
+        if let Some(entry) = self.cached(&id, &key) {
+            return entry;
+        }
+        let _projection = lock(&self.projection);
+        // Another request may have projected it while this one waited.
+        if let Some(entry) = self.cached(&id, &key) {
+            return entry;
+        }
+        self.record_heavy_metadata_probe();
+        let entry = project();
+        let mut entries = lock(&self.entries);
+        if !entries.contains_key(&id)
+            && entries.len() >= MAX_INVENTORY
+            && let Some(evicted) = entries.keys().next().cloned()
+        {
+            entries.remove(&evicted);
+        }
+        entries.insert(id, (key, entry.clone()));
+        entry
+    }
+
+    fn cached(&self, id: &str, key: &str) -> Option<CatalogEntry> {
+        lock(&self.entries)
+            .get(id)
+            .filter(|(cached_key, _)| cached_key == key)
+            .map(|(_, entry)| entry.clone())
+    }
+}
+
+/// Locks a cache mutex even after a panic in another holder: the map only ever
+/// holds finished entries and the projection lock guards no data.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[allow(dead_code)]
