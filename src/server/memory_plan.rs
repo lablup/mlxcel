@@ -416,5 +416,6 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         mlxcel_core::memory::set_cache_limit(cache_limit_bytes);
     }
     mlxcel_core::memory::set_memory_limit(plan.memory_limit_bytes);
+    mlxcel_core::memory::mark_step_cache_planned();
     Ok(plan)
 }

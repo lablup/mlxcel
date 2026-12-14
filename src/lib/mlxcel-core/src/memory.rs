@@ -353,41 +353,83 @@ pub enum StepCacheClear {
     /// Release it only when active plus cached memory exceeds
     /// [`STEP_CACHE_CLEAR_PRESSURE`] of the allocator limit.
     Pressure,
+    /// Never release it between steps: the allocator evicts what a later
+    /// allocation needs, within its memory and cache limits.
+    Never,
 }
 
 /// Fraction of [`memory_limit`] above which [`StepCacheClear::Pressure`]
 /// releases the cache.
 pub const STEP_CACHE_CLEAR_PRESSURE: f64 = 0.8;
 
+static STEP_CACHE_PLANNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record that a startup memory plan set the allocator's memory limit with
+/// room for the activation peak and the bounded buffer cache, which moves the
+/// default [`step_cache_clear_policy`] to [`StepCacheClear::Never`].
+///
+/// Used by: the server's startup memory plan (`server::memory_plan`)
+pub fn mark_step_cache_planned() {
+    STEP_CACHE_PLANNED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The policy for [`clear_cache_between_steps`]: `MLXCEL_STEP_CACHE_CLEAR`
-/// (`always` or `pressure`, read once), else `Pressure` on CUDA and `Always`
-/// everywhere else.
+/// (`always`, `pressure` or `never`, read once), else `Never` once a startup
+/// memory plan is in force ([`mark_step_cache_planned`]), else `Pressure` on
+/// CUDA and `Always` everywhere else.
 ///
 /// Releasing the cache between scheduler steps exists to bound the peak of a
 /// unified-memory host. On a CUDA device it makes the next decode step
 /// allocate its buffers again and update every captured graph whose buffer
 /// addresses moved: with a 31B model serving 8 concurrent requests on a B200
 /// the GPU was busy 25% of the time, with 43k `cudaFree` calls and 2.9 s of
-/// `cudaGraphExecUpdate` in 25 s.
+/// `cudaGraphExecUpdate` in 25 s. Under a startup memory plan the paged pool
+/// fills the KV budget, so active memory alone passes the `Pressure`
+/// threshold and every prefill released the cache: 34 to 43 ms of synchronous
+/// `cudaFree` with the GPU idle after each Gemma 4 31B cohort on a B200, and
+/// the next cohort allocated the same buffers again. The plan's allocator
+/// limit already leaves room for the activation peak plus the cache bound, so
+/// it keeps the cache (c=64 2854 to 2975 tok/s).
 pub fn step_cache_clear_policy() -> StepCacheClear {
-    static POLICY: std::sync::OnceLock<StepCacheClear> = std::sync::OnceLock::new();
-    *POLICY.get_or_init(|| {
-        let env = std::env::var("MLXCEL_STEP_CACHE_CLEAR").ok();
-        step_cache_clear_policy_from(
-            env.as_deref(),
-            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
-        )
-    })
+    static EXPLICIT: std::sync::OnceLock<Option<StepCacheClear>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        explicit_step_cache_clear(std::env::var("MLXCEL_STEP_CACHE_CLEAR").ok().as_deref())
+    });
+    step_cache_clear_policy_resolved(
+        explicit,
+        crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        STEP_CACHE_PLANNED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The policy `MLXCEL_STEP_CACHE_CLEAR` names, if it names one.
+pub fn explicit_step_cache_clear(env: Option<&str>) -> Option<StepCacheClear> {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("always") => Some(StepCacheClear::Always),
+        Some("pressure") => Some(StepCacheClear::Pressure),
+        Some("never") => Some(StepCacheClear::Never),
+        _ => None,
+    }
 }
 
 /// Pure policy resolution behind [`step_cache_clear_policy`].
-pub fn step_cache_clear_policy_from(env: Option<&str>, cuda: bool) -> StepCacheClear {
-    match env.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(v) if v == "always" => StepCacheClear::Always,
-        Some(v) if v == "pressure" => StepCacheClear::Pressure,
-        _ if cuda => StepCacheClear::Pressure,
-        _ => StepCacheClear::Always,
+pub fn step_cache_clear_policy_resolved(
+    explicit: Option<StepCacheClear>,
+    cuda: bool,
+    planned: bool,
+) -> StepCacheClear {
+    match explicit {
+        Some(policy) => policy,
+        None if planned => StepCacheClear::Never,
+        None if cuda => StepCacheClear::Pressure,
+        None => StepCacheClear::Always,
     }
+}
+
+/// [`step_cache_clear_policy_resolved`] without a startup memory plan.
+pub fn step_cache_clear_policy_from(env: Option<&str>, cuda: bool) -> StepCacheClear {
+    step_cache_clear_policy_resolved(explicit_step_cache_clear(env), cuda, false)
 }
 
 /// Whether `Pressure` releases the cache at these readings.
@@ -406,6 +448,7 @@ pub fn clear_cache_between_steps() {
                 clear_cache();
             }
         }
+        StepCacheClear::Never => {}
     }
 }
 
@@ -784,6 +827,39 @@ mod tests {
             step_cache_clear_policy_from(Some("bogus"), false),
             StepCacheClear::Always
         );
+    }
+
+    /// A startup memory plan keeps the cache between steps unless the
+    /// operator named a policy; `never` is a policy of its own.
+    #[test]
+    fn a_startup_memory_plan_keeps_the_cache_unless_a_policy_is_named() {
+        for cuda in [true, false] {
+            assert_eq!(
+                step_cache_clear_policy_resolved(None, cuda, true),
+                StepCacheClear::Never
+            );
+        }
+        assert_eq!(
+            step_cache_clear_policy_resolved(None, true, false),
+            StepCacheClear::Pressure
+        );
+        for (env, policy) in [
+            ("always", StepCacheClear::Always),
+            ("pressure", StepCacheClear::Pressure),
+            (" NEVER ", StepCacheClear::Never),
+        ] {
+            let explicit = explicit_step_cache_clear(Some(env));
+            assert_eq!(explicit, Some(policy));
+            assert_eq!(
+                step_cache_clear_policy_resolved(explicit, true, true),
+                policy
+            );
+            assert_eq!(
+                step_cache_clear_policy_resolved(explicit, false, false),
+                policy
+            );
+        }
+        assert_eq!(explicit_step_cache_clear(Some("bogus")), None);
     }
 
     #[test]
