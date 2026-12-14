@@ -188,6 +188,8 @@ main을 병합한 bb7be1231에서의 오케스트레이터 게이트(GB10, gpu-l
 
 Nemotron-H 실서버 재생(오케스트레이터, 수정 브랜치만, n=1): `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, 내장 MTP 헤드를 드래프터로 사용(적응형 정책이 저장된 Enable 판정을 읽음, 수락률 약 0.71), `MLXCEL_SDPA_DETERMINISTIC=1`, `--ctx-size 32768`(지정하지 않으면 4096으로 잡힘), 도구를 포함한 `bench_prompt_cache_replay.py --verify`: 요청 16개, 프롬프트 토큰 178,282개 중 124,710개 재사용, 콜드 기준과 동일 9/16(불일치 A3~A7, A9, C3). 서버가 넣은 스냅샷 32개는 모두 `origin=Boundary`였고 생성 종료 시점 항목은 하나도 없었다. 수정 전 main 비교 실행이 없어 9/16을 기준선과 비교할 수 없고, 불일치 원인도 규명하지 않았다(#3930 분할 차이로 추정, 미검증). warm-up을 거치는 `--no-tools --turn-gap 3` 실행은 결과가 나오기 전에 호스트 메모리 부족으로 중단되었고 다시 돌리지 않았다.
 
+정정 (2026-12-14): 이 재생은 speculative burst를 실행하지 않았다. `--ctx-size 32768`과 기본 auto `--parallel`로 시작해 `kv_unified=true`가 기록됐고, 이 모드에서 `try_speculative_burst`는 로그 없이 burst를 거절한다 (#3960, PR #4035에서 발견). "acceptance 약 0.71"은 시작 시 정책이 불러온 저장된 판정이지 이 실행의 측정값이 아니다. 따라서 이 행은 classic decode가 `Boundary` 스냅샷만 저장했다는 것을 보여줄 뿐이며 (#3040이 이미 다룬 동작), Nemotron-H에서 burst 수정의 증거가 아니다. `--ctx-size` 없이 실행하면 현재 main에서 이 체크포인트의 burst는 두 번째 burst 요청에서 서버를 중단시킨다. 이 crash는 #4036에서 추적한다.
+
 ---
 
 ## 8. 변경 요약
