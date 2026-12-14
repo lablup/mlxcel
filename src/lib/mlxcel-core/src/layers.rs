@@ -6474,9 +6474,10 @@ fn metal_sdpa_materializes_scores(
 /// Mirrors `supports_sdpa_cudnn` in
 /// `mlx/backend/cuda/scaled_dot_product_attention.cpp`: the cuDNN flash SDPA
 /// normally requires head dimensions up to 128 divisible by 8 and an
-/// f16/bf16 dtype. Conservatively budget for the fallback even on GB10:
-/// a wide fused prefill can turn into unfused chunks over longer keys
-/// (#3824). The softcap composite (`compiled_softcap_sdpa*`)
+/// f16/bf16 dtype, and the overlay extends that to 512 for multi-query calls
+/// on compute capability 10.x ([`cuda_sdpa_flash_eligible`]). Conservatively
+/// budget for the fallback on GB10: a wide fused prefill can turn into
+/// unfused chunks over longer keys (#3824). The softcap composite (`compiled_softcap_sdpa*`)
 /// is an explicit op graph and always materializes. `supports_sdpa_vector`
 /// only covers `q_len < 4`, which the chunk gate's own `q_len` threshold
 /// already excludes. Non-CUDA builds return false: Metal asks MLX itself
@@ -6489,9 +6490,11 @@ fn metal_sdpa_materializes_scores(
 /// head_dim 128 (issue #2422). When q, k and v share a dtype the two agree.
 fn cuda_sdpa_materializes_scores(
     q: &MlxArray,
+    k: &MlxArray,
     v: &MlxArray,
     attention_dtype: i32,
     softcap: f32,
+    do_causal: bool,
 ) -> bool {
     if !cfg!(feature = "cuda") {
         return false;
@@ -6504,12 +6507,80 @@ fn cuda_sdpa_materializes_scores(
     let (Some(&dq), Some(&dv)) = (q_shape.last(), v_shape.last()) else {
         return false;
     };
-    let flash_eligible = dq % 8 == 0
-        && dq <= 128
-        && dv % 8 == 0
-        && dv <= 128
-        && (attention_dtype == crate::dtype::FLOAT16 || attention_dtype == crate::dtype::BFLOAT16);
-    !flash_eligible
+    let q_len = q_shape.get(2).copied().unwrap_or(1);
+    let k_len = ffi::array_shape(k).get(2).copied().unwrap_or(q_len);
+    !cuda_sdpa_flash_eligible(
+        CudaSdpaShape {
+            dq,
+            dv,
+            attention_dtype,
+            q_len,
+            k_len,
+            do_causal,
+        },
+        crate::cuda_arch::cuda_compute_capability(),
+        cuda_sdpa_wide_head_dim_allowed(),
+    )
+}
+
+/// The inputs of [`cuda_sdpa_flash_eligible`]: head widths, attention dtype,
+/// lengths and the causal flag of one SDPA call.
+#[derive(Debug, Clone, Copy)]
+struct CudaSdpaShape {
+    dq: i32,
+    dv: i32,
+    attention_dtype: i32,
+    q_len: i32,
+    k_len: i32,
+    do_causal: bool,
+}
+
+/// Whether the patched `supports_sdpa_cudnn` runs this call on cuDNN's flash
+/// SDPA, whose memory is linear in the key length, rather than MLX's ops
+/// fallback. Head widths up to 128 qualify everywhere. On compute capability
+/// 10.x the overlay also runs multi-query calls at head widths up to 512
+/// (Gemma 4's 256 and 512, Report Step 58) unless
+/// `MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM=0`, and that has to be mirrored here:
+/// treating those calls as materializing chunked a 31-row Gemma 4 cohort of
+/// 527-token prompts into two masked half-length calls per layer, which cuDNN
+/// ran 2.8 times slower at head dim 512 than the batch-folded call and which,
+/// keyed on the exact key length, built a new plan (about 40 ms with the GPU
+/// idle) for each new prompt length. GB10 (12.1) keeps the conservative 128
+/// limit (#3824). A causal call with more queries than keys is refused by the
+/// overlay before the head-width rule, so it materializes.
+fn cuda_sdpa_flash_eligible(
+    shape: CudaSdpaShape,
+    compute_capability: Option<(u32, u32)>,
+    wide_allowed: bool,
+) -> bool {
+    let half = shape.attention_dtype == crate::dtype::FLOAT16
+        || shape.attention_dtype == crate::dtype::BFLOAT16;
+    if !half || shape.dq % 8 != 0 || shape.dv % 8 != 0 {
+        return false;
+    }
+    if shape.do_causal && shape.q_len > shape.k_len {
+        return false;
+    }
+    if shape.dq <= 128 && shape.dv <= 128 {
+        return true;
+    }
+    wide_allowed
+        && matches!(compute_capability, Some((10, _)))
+        && shape.q_len > 1
+        && shape.dq <= 512
+        && shape.dv <= 512
+}
+
+/// `MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM`, read the way the overlay reads it: any
+/// value other than 0 (default 1) lets cuDNN take the wide head widths.
+fn cuda_sdpa_wide_head_dim_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .is_none_or(|v| v != 0)
+    })
 }
 
 /// Upper bound on the query rows the patched `supports_sdpa_cudnn` diverts to
@@ -6770,7 +6841,7 @@ fn sdpa_query_chunk_within_budget(
     };
     let materializes = match backend {
         ChunkGateBackend::Cuda => {
-            cuda_sdpa_materializes_scores(q, v, attention_dtype, softcap)
+            cuda_sdpa_materializes_scores(q, k, v, attention_dtype, softcap, do_causal)
                 || cuda_sdpa_small_query_fallback(q_len, k_len, arr_masked, do_causal)
         }
         ChunkGateBackend::Metal => {
@@ -10186,6 +10257,78 @@ mod tests {
         assert!(!cuda_sdpa_small_query_fallback(4096, 4096, false, true));
     }
 
+    /// The chunk gate's view of cuDNN eligibility has to match the overlay:
+    /// on compute capability 10.x a multi-query call at head width 256 or 512
+    /// runs on cuDNN's flash SDPA, so its scores are never materialized and
+    /// it must not be query-chunked. A single query, GB10, a non-half dtype,
+    /// a causal call with more queries than keys and the opt-out keep the
+    /// fallback.
+    #[test]
+    fn wide_head_prefill_is_flash_eligible_on_compute_capability_10() {
+        let bf16 = crate::dtype::BFLOAT16;
+        let shape = |d: i32, q_len: i32, k_len: i32, causal: bool| CudaSdpaShape {
+            dq: d,
+            dv: d,
+            attention_dtype: bf16,
+            q_len,
+            k_len,
+            do_causal: causal,
+        };
+        let b200 = Some((10, 0));
+        for d in [256, 512] {
+            assert!(cuda_sdpa_flash_eligible(
+                shape(d, 527, 527, true),
+                b200,
+                true
+            ));
+            assert!(cuda_sdpa_flash_eligible(
+                shape(d, 263, 527, false),
+                b200,
+                true
+            ));
+            assert!(!cuda_sdpa_flash_eligible(
+                shape(d, 1, 527, false),
+                b200,
+                true
+            ));
+            assert!(!cuda_sdpa_flash_eligible(
+                shape(d, 527, 527, true),
+                Some((12, 1)),
+                true
+            ));
+            assert!(!cuda_sdpa_flash_eligible(
+                shape(d, 527, 527, true),
+                b200,
+                false
+            ));
+            assert!(!cuda_sdpa_flash_eligible(
+                shape(d, 527, 527, true),
+                None,
+                true
+            ));
+        }
+        assert!(!cuda_sdpa_flash_eligible(
+            shape(576, 527, 527, true),
+            b200,
+            true
+        ));
+        assert!(!cuda_sdpa_flash_eligible(
+            shape(512, 600, 527, true),
+            b200,
+            true
+        ));
+        let f32_call = CudaSdpaShape {
+            attention_dtype: crate::dtype::FLOAT32,
+            ..shape(128, 527, 527, true)
+        };
+        assert!(!cuda_sdpa_flash_eligible(f32_call, b200, true));
+        assert!(cuda_sdpa_flash_eligible(
+            shape(128, 527, 527, true),
+            Some((12, 1)),
+            false
+        ));
+    }
+
     #[test]
     fn plan_bucket_eligibility_mirrors_the_patched_cudnn_gate() {
         // Bound passed explicitly: the shipped default is 0 (off, see
@@ -10346,19 +10489,23 @@ mod tests {
         assert_eq!(decide(128, FLOAT16, BFLOAT16), None);
         assert_eq!(decide(256, BFLOAT16, FLOAT16), cuda.then_some(16));
 
-        // Same dtype: head_dim 128 stays on cuDNN, head_dim 256 materializes
-        // at 4 bytes per score for both half formats (#3824).
+        // Same dtype: head_dim 128 stays on cuDNN. head_dim 256 materializes
+        // at 4 bytes per score for both half formats (#3824), except on
+        // compute capability 10.x, where cuDNN runs it.
+        let wide_fused = matches!(crate::cuda_arch::cuda_compute_capability(), Some((10, _)))
+            && cuda_sdpa_wide_head_dim_allowed();
         for dt in [BFLOAT16, FLOAT16] {
             assert_eq!(decide(128, dt, dt), None);
-            assert_eq!(decide(256, dt, dt), cuda.then_some(16));
+            assert_eq!(decide(256, dt, dt), (cuda && !wide_fused).then_some(16));
         }
         assert_eq!(decide(128, FLOAT32, FLOAT32), cuda.then_some(16));
 
         // The full gate keeps a non-tile chunk on CUDA: the #3052 tile floor
         // is Metal-only. [1, 2, 100, 256] over 100 keys is 800 B per f32 row,
         // so a 40 000 B budget splits it into 2 chunks of 50
-        // (the Metal floor would make it 32).
-        if cuda {
+        // (the Metal floor would make it 32). Where cuDNN runs head_dim 256
+        // nothing materializes, so there is no chunk to size.
+        if cuda && !wide_fused {
             let qkv = || ffi::astype(&test_tensor(&[1, 2, 100, 256]), FLOAT16);
             let (q, k, v) = (qkv(), qkv(), qkv());
             assert_eq!(
