@@ -1820,3 +1820,34 @@ fn a_bare_block_without_a_call_leaves_a_later_hermes_call_alone() {
         }
     }
 }
+
+/// A first bare opener still undecided after the decision window is text on
+/// both paths (#3968).
+#[test]
+fn a_bare_opener_undecided_past_the_window_agrees_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let ws = " ".repeat(300);
+    for raw in [
+        format!("A <function=f>{ws}<parameter=x>1</parameter></function> B"),
+        format!("A <function=f{ws}<parameter=x>1</parameter></function> B"),
+    ] {
+        let (_, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(calls.map(|c| c.len()), Some(0), "{raw:?}");
+    }
+}
+
+/// A marker split across a Functionary v3.1 block is not joined by the
+/// block's removal: the content keeps the prose after it, as the stream
+/// does (#3968).
+#[test]
+fn a_marker_split_across_a_functionary_block_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather")];
+    for raw in [
+        r#"x <|python_<function=get_weather>{"city": "P"}</function>tag|> secret"#,
+        r#"x <tool_<function=get_weather>{"city": "P"}</function>call> secret"#,
+    ] {
+        let (content, _, calls) = assert_parity(raw, Some(&tools));
+        assert!(content.contains("secret"), "{raw:?}: {content:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}

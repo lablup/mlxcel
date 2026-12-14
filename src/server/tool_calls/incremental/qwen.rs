@@ -31,6 +31,7 @@ use super::super::formats::{
     QWEN3_CODER_MAX_CALLS, QWEN3_CODER_MAX_PARAMS_PER_CALL, coerce_xml_param, decide_qwen_name,
     kv_param_schema, minimax_m3_function_schema, xml_param_keeps_raw_string,
 };
+use super::super::function_tags::{BareDecision, FunctionFamily, decide_bare};
 use super::{
     CallCtx, Family, IncrementalToolCallStreamer, MAX_HELD_BYTES, MAX_NAME_BYTES, Mode, Prefix,
     Progress, consumed_or_more, prefix_state,
@@ -69,6 +70,10 @@ enum Phase {
 #[derive(Debug, Default)]
 pub(super) struct QwenState {
     phase: Phase,
+    /// Opened by a bare `<function=` (no `<tool_call>` wrapper) whose
+    /// meaning for the reply is not decided yet: [`decide_bare`] must call it
+    /// a Qwen3-Coder call before its name is read (#3968).
+    undecided_bare: bool,
     ctx: CallCtx,
     fn_schema: Option<serde_json::Value>,
     keys: HashSet<String>,
@@ -83,6 +88,26 @@ pub(super) fn step_qwen(
 ) -> (Mode, Progress) {
     match std::mem::take(&mut state.phase) {
         Phase::FunctionName => {
+            // The final parse decides a reply's first bare opener on at most
+            // `DECISION_WINDOW` bytes: a Qwen3-Coder call streams, and text or
+            // a Functionary block ends streaming as a non-Qwen first body
+            // does. The hold is bounded, as the window always decides once
+            // more than `DECISION_WINDOW` bytes follow, and each step reads at
+            // most that many bytes.
+            if state.undecided_bare && st.qwen_calls == 0 {
+                match decide_bare(s, false, |_| true) {
+                    None => {
+                        state.phase = Phase::FunctionName;
+                        return (Mode::Qwen(state), Progress::NeedMore);
+                    }
+                    Some(BareDecision::Call(FunctionFamily::Qwen3Coder)) => {
+                        state.undecided_bare = false;
+                    }
+                    Some(BareDecision::Text | BareDecision::Call(FunctionFamily::Functionary)) => {
+                        return (Mode::Done, Progress::Consumed(s.len()));
+                    }
+                }
+            }
             let Some(decided) = decide_qwen_name(s) else {
                 return undecided(state, Phase::FunctionName, s);
             };
@@ -182,6 +207,15 @@ fn first_body(body: &str) -> Prefix {
     } else {
         Prefix::No
     }
+}
+
+/// The state for a bare `<function=` opener, which the reply's first call
+/// decision still has to accept.
+pub(super) fn bare_opener() -> Box<QwenState> {
+    Box::new(QwenState {
+        undecided_bare: true,
+        ..QwenState::default()
+    })
 }
 
 /// Open the call's argument object and start reading its parameters.

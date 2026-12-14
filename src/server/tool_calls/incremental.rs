@@ -189,6 +189,11 @@ const UNSTREAMED_OPENERS: [(&str, &[Family]); 8] = [
     ("<|tool_calls_section_begin|>", AFTER_LATE_BLOCKS),
 ];
 
+/// Granite's answer opener. Before a reply's first bare `<function=` call it
+/// keeps the `<tool_call>` parsers ahead of that call in the final parse
+/// (`bare_call_owns_reply`), so later bare openers are text (#3968).
+const GRANITE_RESPONSE: &str = "<response>";
+
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const TOOL_CALLS_MARKER: &str = "[TOOL_CALLS]";
@@ -223,6 +228,9 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// [`GRANITE_RESPONSE`] came before any Qwen3-Coder call: a bare
+    /// `<function=` opener is text from here on.
+    bare_openers_are_text: bool,
     /// Families that can no longer add a call, because a call the final
     /// dispatcher prefers to theirs came first, even one that is invalid or
     /// names an unknown tool: a first `<tool_call>` body that is not
@@ -272,6 +280,7 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            bare_openers_are_text: false,
             locked_out: Vec::new(),
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
@@ -594,6 +603,18 @@ impl IncrementalToolCallStreamer {
                     Prefix::No => {}
                 }
             }
+            if b == b'<' && self.qwen_calls == 0 && !self.bare_openers_are_text {
+                match prefix_state(rest, GRANITE_RESPONSE) {
+                    Prefix::Full => {
+                        self.bare_openers_are_text = true;
+                        self.at_start = false;
+                        i += GRANITE_RESPONSE.len();
+                        continue 'scan;
+                    }
+                    Prefix::Partial => partial = true,
+                    Prefix::No => {}
+                }
+            }
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
             let open_to = |f: Family| {
@@ -606,8 +627,12 @@ impl IncrementalToolCallStreamer {
             // A bare Qwen3-Coder `<function=` block, without the `<tool_call>`
             // wrapper, is a call to `try_qwen3_coder` too (#3959). Under Qwen4
             // provenance only a structural `<tool_call>` opens a call.
-            if b == b'<' && !self.literal_tool_calls && open_to(Family::Qwen3Coder) {
-                openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(Box::default())));
+            if b == b'<'
+                && !self.literal_tool_calls
+                && !self.bare_openers_are_text
+                && open_to(Family::Qwen3Coder)
+            {
+                openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(qwen::bare_opener())));
             }
             if b == b'<' && open_to(Family::Inkling) {
                 openers.push((inkling::MESSAGE, Mode::InklingHeader));

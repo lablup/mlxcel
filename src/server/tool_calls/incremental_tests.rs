@@ -1203,3 +1203,69 @@ fn a_function_tag_mention_before_a_hermes_call_leaves_no_orphan() {
         }
     }
 }
+
+/// Feed `text` under every chunking and require that every streamed call is
+/// the parsed call at its index and that the final plan reports no orphan:
+/// the stream never hands a client a call the final parse drops.
+fn assert_no_orphan(text: &str) -> usize {
+    let tools = tools();
+    let parsed = parse_tool_calls(text, Some(&tools));
+    let mut streamed = 0;
+    for pieces in chunkings(text) {
+        let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+        let calls = collect(&events);
+        for (index, call) in &calls {
+            let final_call = parsed
+                .tool_calls
+                .get(*index)
+                .unwrap_or_else(|| panic!("{pieces:?}: streamed {index} not in {parsed:?}"));
+            assert_eq!(call.name, final_call.name, "{pieces:?}");
+            assert_eq!(call.arguments, final_call.arguments, "{pieces:?}");
+        }
+        let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+        assert!(plan.orphans.is_empty(), "{pieces:?}: {:?}", plan.orphans);
+        streamed = calls.len();
+    }
+    streamed
+}
+
+/// A reply's first bare `<function=` opener still undecided after the
+/// decision window is text to the final parse, so the stream holds it until
+/// the window decides and never streams it (#3968).
+#[test]
+fn a_first_bare_opener_undecided_past_the_window_never_streams() {
+    let ws = " ".repeat(300);
+    for text in [
+        format!("<function=get_time>{ws}<parameter=tz>UTC</parameter></function>"),
+        format!("<function=get_time{ws}<parameter=tz>UTC</parameter></function>"),
+    ] {
+        assert!(
+            parse_tool_calls(&text, Some(&tools()))
+                .tool_calls
+                .is_empty(),
+            "{text:?}"
+        );
+        assert_eq!(assert_no_orphan(&text), 0, "{text:?}");
+    }
+    // Inside the window the same block decides as Qwen XML and streams.
+    let ws = " ".repeat(100);
+    let text = format!("<function=get_time>{ws}<parameter=tz>UTC</parameter></function>");
+    assert_eq!(assert_no_orphan(&text), 1);
+}
+
+/// Granite's `<response>` before a bare block hands the reply to the
+/// `<tool_call>` parsers, so the bare block is text there and only the
+/// Hermes call streams (#3968).
+#[test]
+fn a_granite_response_keeps_a_bare_block_from_streaming() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for lead in ["<response>ok</response>\n", "<response>\n"] {
+        let text = format!("{lead}{bare}\n{hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        assert_eq!(parsed.tool_calls[0].name, "get_weather", "{text:?}");
+        assert_eq!(assert_no_orphan(&text), 1, "{text:?}");
+    }
+}

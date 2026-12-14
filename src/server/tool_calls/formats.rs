@@ -62,11 +62,21 @@ fn tagged_calls(
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
 ) -> Option<ToolCallParseResult> {
     let start = text.find(open)?;
-    Some(tagged_calls_at(text, start, open, close, format, parse))
+    Some(tagged_calls_at(
+        text,
+        start,
+        open,
+        close,
+        format,
+        parse,
+        |content, gap| content.push_str(gap),
+    ))
 }
 
 /// [`tagged_calls`] from the `open` at byte `start`: text before it is
-/// prose, even when it holds an earlier `open`.
+/// prose, even when it holds an earlier `open`. Each prose gap (before,
+/// between and after the call regions) goes through `push_prose` in order,
+/// so a format can filter it without matching across a removed region.
 fn tagged_calls_at(
     text: &str,
     start: usize,
@@ -74,10 +84,12 @@ fn tagged_calls_at(
     close: &str,
     format: ToolCallFormat,
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
+    mut push_prose: impl FnMut(&mut String, &str),
 ) -> ToolCallParseResult {
     let prefix = &text[..start];
     let mut tail = &text[start + open.len()..];
-    let mut result = ToolCallParseResult::none(prefix.to_string());
+    let mut result = ToolCallParseResult::none(String::new());
+    push_prose(&mut result.content, prefix);
     result.format = Some(format);
     loop {
         let (body, after) = match tail.split_once(close) {
@@ -114,10 +126,10 @@ fn tagged_calls_at(
             }
         }
         if let Some((prose, next)) = after.split_once(open) {
-            result.content.push_str(prose);
+            push_prose(&mut result.content, prose);
             tail = next;
         } else {
-            result.content.push_str(after);
+            push_prose(&mut result.content, after);
             break;
         }
     }
@@ -431,9 +443,12 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
 /// Functionary v3.1 blocks from the `<function=` at byte `start`; text
 /// before it is prose. The content drops what the stream filter suppresses
 /// outside the blocks: `<tool_call>` wrappers and the blocks they hold, and
-/// later-family call regions ([`push_qwen_prose`]).
+/// later-family call regions ([`push_qwen_prose`]). Each gap between blocks
+/// is filtered on its own, carrying an open wrapper or region into the next
+/// gap, so no marker is matched across a block the stream suppresses.
 pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallParseResult> {
-    let mut result = tagged_calls_at(
+    let mut gap_end = GapEnd::Open;
+    Some(tagged_calls_at(
         text,
         start,
         "<function=",
@@ -443,11 +458,8 @@ pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallP
             let (name, arguments) = body.split_once('>')?;
             object_call(name, arguments)
         },
-    );
-    let mut content = String::new();
-    push_qwen_prose(&mut content, &result.content);
-    result.content = content.trim().to_string();
-    Some(result)
+        |content, gap| gap_end = push_qwen_prose_after(content, gap, gap_end),
+    ))
 }
 
 fn object_call(name: &str, arguments: &str) -> Option<ParsedToolCall> {
@@ -1484,6 +1496,29 @@ fn push_qwen_prose(content: &mut String, gap: &str) -> GapEnd {
     }
     content.push_str(&gap[emit..]);
     GapEnd::Open
+}
+
+/// [`push_qwen_prose`] for a gap that follows a suppressed call block, where
+/// the previous gap ended in `entry`: an open `<tool_call>` wrapper hides the
+/// gap through its `</tool_call>`, and an open later-family region through
+/// its end marker, before ordinary prose resumes.
+fn push_qwen_prose_after(content: &mut String, gap: &str, entry: GapEnd) -> GapEnd {
+    const WRAP_CLOSE: &str = "</tool_call>";
+    let resume = match entry {
+        GapEnd::Open => 0,
+        GapEnd::Wrapped => match gap.find(WRAP_CLOSE) {
+            Some(close) => close + WRAP_CLOSE.len(),
+            None => return GapEnd::Wrapped,
+        },
+        GapEnd::Hidden(_) => match later_family_region_end(gap) {
+            Some(end) => end,
+            None => return GapEnd::Hidden(0),
+        },
+    };
+    match push_qwen_prose(content, &gap[resume..]) {
+        GapEnd::Hidden(at) => GapEnd::Hidden(resume + at),
+        end => end,
+    }
 }
 
 /// Parse all `<parameter=key>value</parameter>` tags inside a Qwen3-Coder
