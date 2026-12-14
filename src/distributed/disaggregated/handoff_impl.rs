@@ -271,12 +271,17 @@ pub async fn send_handoff_payload(
 /// message that is not a handoff frame.
 pub async fn recv_handoff_payload(transport: &dyn Transport) -> Result<(String, Vec<u8>)> {
     let (from, message) = transport.recv().await?;
+    Ok((from, handoff_payload(message)?))
+}
+
+/// Validate a frame already received by the networked decode multiplexer.
+pub(super) fn handoff_payload(message: TransportMessage) -> Result<Vec<u8>> {
     match message {
         TransportMessage::TensorData {
             tensor_id, data, ..
         } => {
             if tensor_id == HANDOFF_TENSOR_ID {
-                Ok((from, data.to_vec()))
+                Ok(data.to_vec())
             } else {
                 bail!(
                     "expected a '{HANDOFF_TENSOR_ID}' handoff frame, got TensorData('{tensor_id}')"

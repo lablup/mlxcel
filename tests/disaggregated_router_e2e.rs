@@ -981,120 +981,33 @@ fn parse_completion_chunks(body: &str) -> Vec<serde_json::Value> {
     chunks
 }
 
-/// Issue #200: `POST /v1/completions` through the disaggregated router must
-/// return output byte-identical to single-node `/v1/completions` for the same
-/// prompt and sampling, in both the non-streaming (single JSON) and streaming
-/// (SSE) shapes.
-///
-/// The single-node baseline runs first (started with `--alias` so its model id
-/// matches the router's echoed `model`), is captured, then killed before the
-/// three-process router stack starts, so at most three model-loaded processes
-/// are resident at once. The comparison normalizes only the inherently volatile
-/// `id` / `created` fields; everything else (object, model, system_fingerprint,
-/// choices[index, text, finish_reason, logprobs], usage[...], the per-chunk
-/// stream shapes, and the `[DONE]` sentinel) must match exactly.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "spawns four real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
-async fn disaggregated_router_completions_match_single_node() {
-    let model_dir = repo_model_dir(QWEN3_DIR);
-    if !model_dir.exists() {
-        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
-        return;
+/// The shared chunk parser intentionally drops [DONE]. For a single
+/// completion also check the terminal event and reject data after it.
+fn checked_completion_chunks(body: &str) -> Vec<serde_json::Value> {
+    let mut done = false;
+    let mut chunks = Vec::new();
+    for data in body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("data:"))
+    {
+        assert!(!done, "data after [DONE]");
+        if data.trim() == "[DONE]" {
+            done = true;
+        } else {
+            chunks.push(normalize_completion(
+                serde_json::from_str(data).expect("valid SSE JSON"),
+            ));
+        }
     }
-    let binary = repo_binary_path("mlxcel-server");
-    if !binary.exists() {
-        eprintln!("Skipping: mlxcel-server binary not found");
-        return;
-    }
-    let model_arg = model_dir.to_string_lossy().to_string();
-    let roles = ClusterRoles::new();
-    let prompt = "The capital of France is";
-    let nonstream_body = serde_json::json!({
-        "model": COMPLETION_MODEL_ALIAS,
-        "prompt": prompt,
-        "max_tokens": 16,
-        "temperature": 0.0
-    });
-    let stream_body = serde_json::json!({
-        "model": COMPLETION_MODEL_ALIAS,
-        "prompt": prompt,
-        "max_tokens": 16,
-        "temperature": 0.0,
-        "stream": true
-    });
-    let client = mlxcel::http_tls::client();
+    assert!(done, "missing [DONE]");
+    chunks
+}
 
-    // ---- Single-node reference (started with --alias for model parity) ----
-    let (ref_nonstream, ref_stream_chunks) = {
-        let ports = reserve_ports(1);
-        let http = ports[0].to_string();
-        let _single = spawn_role_server(&[
-            "-m",
-            &model_arg,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &http,
-            "--alias",
-            COMPLETION_MODEL_ALIAS,
-            "--no-warmup",
-        ]);
-        let deadline = Instant::now() + Duration::from_secs(240);
-        let health_url = format!("http://127.0.0.1:{http}/health");
-        assert!(
-            wait_for_http_health(&health_url, deadline).await,
-            "single-node reference never became healthy at {health_url}"
-        );
-        let completions_url = format!("http://127.0.0.1:{http}/v1/completions");
-
-        let ns_resp = client
-            .post(&completions_url)
-            .json(&nonstream_body)
-            .send()
-            .await
-            .expect("POST single-node /v1/completions (non-stream)");
-        assert!(
-            ns_resp.status().is_success(),
-            "single-node non-stream completion returned HTTP {}",
-            ns_resp.status()
-        );
-        let ns_json = ns_resp
-            .json::<serde_json::Value>()
-            .await
-            .expect("parse single-node non-stream completion JSON");
-
-        let st_resp = client
-            .post(&completions_url)
-            .json(&stream_body)
-            .send()
-            .await
-            .expect("POST single-node /v1/completions (stream)");
-        assert!(
-            st_resp.status().is_success(),
-            "single-node stream completion returned HTTP {}",
-            st_resp.status()
-        );
-        let st_body = st_resp.text().await.expect("read single-node SSE body");
-
-        (
-            normalize_completion(ns_json),
-            parse_completion_chunks(&st_body),
-        )
-        // _single drops here, killing the reference server.
-    };
-    eprintln!("single-node non-stream reference: {ref_nonstream}");
-    assert!(
-        ref_nonstream["choices"][0]["text"]
-            .as_str()
-            .is_some_and(|t| !t.is_empty()),
-        "single-node reference produced empty completion text; parity check would be vacuous"
-    );
-    assert!(
-        !ref_stream_chunks.is_empty(),
-        "single-node reference produced no SSE chunks; parity check would be vacuous"
-    );
-
-    // ---- Three-process disaggregated router run ----
+async fn completion_cluster(
+    roles: &ClusterRoles,
+    model_arg: &str,
+    decode_model: &str,
+) -> ([ChildGuard; 3], String, String) {
     let ports = reserve_ports(6);
     let prefill_http = ports[0].to_string();
     let decode_http = ports[1].to_string();
@@ -1103,49 +1016,17 @@ async fn disaggregated_router_completions_match_single_node() {
     let decode_serving_addr = format!("127.0.0.1:{}", ports[4]);
     let router_serving_addr = format!("127.0.0.1:{}", ports[5]);
 
-    let _decode = roles.spawn(&[
-        "-m",
-        &model_arg,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &decode_http,
-        "--parallel",
-        "2",
-        "--max-batch-size",
-        "2",
-        "--decode-storage-backend",
-        "paged",
-        "--node-role",
-        "decode",
-        "--serving-bind",
-        &decode_serving_addr,
-        "--no-warmup",
-    ]);
-    let _prefill = roles.spawn(&[
-        "-m",
-        &model_arg,
-        "--host",
-        "127.0.0.1",
-        "--port",
+    let _decode = spawn_decode(roles, decode_model, &decode_http, &decode_serving_addr);
+    let _prefill = spawn_prefill(
+        roles,
+        model_arg,
         &prefill_http,
-        "--parallel",
-        "2",
-        "--max-batch-size",
-        "2",
-        "--decode-storage-backend",
-        "paged",
-        "--node-role",
-        "prefill",
-        "--serving-bind",
         &prefill_serving_addr,
-        "--decode-peers",
         &decode_serving_addr,
-        "--no-warmup",
-    ]);
+    );
     let _router = roles.spawn(&[
         "-m",
-        &model_arg,
+        model_arg,
         "--host",
         "127.0.0.1",
         "--port",
@@ -1181,6 +1062,244 @@ async fn disaggregated_router_completions_match_single_node() {
     );
     let router_completions_url = format!("http://127.0.0.1:{router_http}/v1/completions");
 
+    (
+        [_router, _prefill, _decode],
+        router_completions_url,
+        router_http,
+    )
+}
+
+// A different stop policy is incompatible even with identical weights and
+// pool geometry. Keep the original checkpoint untouched and share its shards.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real Qwen3 roles with different generation configs"]
+async fn disaggregated_router_rejects_incompatible_decode() {
+    let model = repo_model_dir(QWEN3_DIR);
+    if !model.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let model = model.canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&model).unwrap() {
+        let file = entry.unwrap();
+        if file.path().is_file() && file.file_name() != "generation_config.json" {
+            std::os::unix::fs::symlink(file.path(), other.path().join(file.file_name())).unwrap();
+        }
+    }
+    std::fs::write(
+        other.path().join("generation_config.json"),
+        r#"{"eos_token_id":42}"#,
+    )
+    .unwrap();
+    let roles = ClusterRoles::new();
+    let (_children, url, _) = completion_cluster(
+        &roles,
+        model.to_str().unwrap(),
+        other.path().to_str().unwrap(),
+    )
+    .await;
+    let client = mlxcel::http_tls::client();
+    let prompt = "The capital of France is";
+    let (status, error) = post_completion(&client, &url, COMPLETION_MODEL_ALIAS, prompt).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "{error}"
+    );
+    assert!(
+        error.contains("incompatible native model/layout"),
+        "{error}"
+    );
+    let mut body = serde_json::json!({
+        "model": COMPLETION_MODEL_ALIAS, "prompt": prompt, "max_tokens": 8,
+        "temperature": 0.0, "stream": true, "stream_options": {"include_usage": true}
+    });
+    let chunks = completion_usage_stream(&client, &url, &body).await;
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    let first = &chunks[0]["choices"][0]["text"];
+    assert!(first.as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(chunks[1]["choices"][0]["finish_reason"], "error");
+    assert!(chunks.iter().all(|c| c["usage"].is_null()));
+
+    // A one-token request completes on P without a transfer. Neither a
+    // silent local replay nor a dead prefill loop should pass this pair.
+    body["max_tokens"] = 1.into();
+    let local = completion_usage_stream(&client, &url, &body).await;
+    assert_eq!(local.len(), 3, "{local:?}");
+    assert_eq!(&local[0]["choices"][0]["text"], first);
+    assert_eq!(local[1]["choices"][0]["finish_reason"], "length");
+    assert_eq!(local[2]["usage"]["completion_tokens"], 1);
+    eprintln!(
+        "incompatible D: HTTP {status}, one SSE piece then error, local follow-up counted once"
+    );
+}
+
+/// Issue #200: `POST /v1/completions` through the disaggregated router must
+/// return output byte-identical to single-node `/v1/completions` for the same
+/// prompt and sampling, in both the non-streaming (single JSON) and streaming
+/// (SSE) shapes.
+///
+/// The single-node baseline runs first (started with `--alias` so its model id
+/// matches the router's echoed `model`), is captured, then killed before the
+/// three-process router stack starts, so at most three model-loaded processes
+/// are resident at once. The comparison normalizes only the inherently volatile
+/// `id` / `created` fields; everything else (object, model, system_fingerprint,
+/// choices[index, text, finish_reason, logprobs], usage[...], the per-chunk
+/// stream shapes, and the `[DONE]` sentinel) must match exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_router_completions_match_single_node() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let binary = repo_binary_path("mlxcel-server");
+    if !binary.exists() {
+        eprintln!("Skipping: mlxcel-server binary not found");
+        return;
+    }
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let roles = ClusterRoles::new();
+    let prompt = "The capital of France is";
+    let nonstream_body = serde_json::json!({
+        "model": COMPLETION_MODEL_ALIAS,
+        "prompt": prompt,
+        "max_tokens": 16,
+        "temperature": 0.0
+    });
+    let stream_body = serde_json::json!({
+        "model": COMPLETION_MODEL_ALIAS,
+        "prompt": prompt,
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "stream": true
+    });
+    let client = mlxcel::http_tls::client();
+
+    // ---- Single-node reference (started with --alias for model parity) ----
+    // Match the request order too: the third request may reuse cached
+    // prefill state, unlike the cold non-streaming reference.
+    let mut with_usage = stream_body.clone();
+    with_usage["stream_options"] = serde_json::json!({"include_usage": true});
+    let start_single = async || {
+        let ports = reserve_ports(1);
+        let http = ports[0].to_string();
+        let _single = spawn_role_server(&[
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &http,
+            "--alias",
+            COMPLETION_MODEL_ALIAS,
+            "--no-warmup",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let health_url = format!("http://127.0.0.1:{http}/health");
+        assert!(
+            wait_for_http_health(&health_url, deadline).await,
+            "single-node reference never became healthy at {health_url}"
+        );
+        let completions_url = format!("http://127.0.0.1:{http}/v1/completions");
+
+        (_single, completions_url)
+    };
+    let (ref_nonstream, ref_stream_chunks, ref_usage_chunks, ref_warm) = {
+        let (_single, completions_url) = start_single().await;
+        let ns_resp = client
+            .post(&completions_url)
+            .json(&nonstream_body)
+            .send()
+            .await
+            .expect("POST single-node /v1/completions (non-stream)");
+        assert!(
+            ns_resp.status().is_success(),
+            "single-node non-stream completion returned HTTP {}",
+            ns_resp.status()
+        );
+        let ns_json = ns_resp
+            .json::<serde_json::Value>()
+            .await
+            .expect("parse single-node non-stream completion JSON");
+
+        let st_resp = client
+            .post(&completions_url)
+            .json(&stream_body)
+            .send()
+            .await
+            .expect("POST single-node /v1/completions (stream)");
+        assert!(
+            st_resp.status().is_success(),
+            "single-node stream completion returned HTTP {}",
+            st_resp.status()
+        );
+        let st_body = st_resp.text().await.expect("read single-node SSE body");
+
+        let usage = client
+            .post(&completions_url)
+            .json(&with_usage)
+            .send()
+            .await
+            .unwrap();
+        assert!(usage.status().is_success());
+        let usage_chunks = checked_completion_chunks(&usage.text().await.unwrap());
+        eprintln!(
+            "single-node stream: {:?}; with usage: {usage_chunks:?}",
+            checked_completion_chunks(&st_body)
+        );
+        (
+            normalize_completion(ns_json),
+            checked_completion_chunks(&st_body),
+            usage_chunks,
+            normalize_completion(
+                client
+                    .post(&completions_url)
+                    .json(&nonstream_body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap(),
+            ),
+        )
+        // _single drops here, killing the reference server.
+    };
+    eprintln!("single-node non-stream reference: {ref_nonstream}");
+    assert!(
+        ref_nonstream["choices"][0]["text"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()),
+        "single-node reference produced empty completion text; parity check would be vacuous"
+    );
+    assert!(
+        !ref_stream_chunks.is_empty(),
+        "single-node reference produced no SSE chunks; parity check would be vacuous"
+    );
+
+    // ---- Three-process disaggregated router run ----
+    // A first request can use a different CUDA graph path from later
+    // requests, even on a single node. Compare both response shapes at
+    // each history: restart the server for the cold usage stream.
+    let cold_reference = {
+        let (_single, url) = start_single().await;
+        completion_usage_stream(&client, &url, &with_usage).await
+    };
+    {
+        let (_roles, url, _) = completion_cluster(&roles, &model_arg, &model_arg).await;
+        let cold = completion_usage_stream(&client, &url, &with_usage).await;
+        assert_eq!(cold, cold_reference);
+        assert_usage_stream(&cold, &ref_nonstream);
+        eprintln!("cold stream matches cold non-stream");
+    }
+    let (_roles, router_completions_url, router_http) =
+        completion_cluster(&roles, &model_arg, &model_arg).await;
     // Non-streaming parity.
     let router_ns_resp = client
         .post(&router_completions_url)
@@ -1218,12 +1337,168 @@ async fn disaggregated_router_completions_match_single_node() {
         router_st_resp.status()
     );
     let router_st_body = router_st_resp.text().await.expect("read router SSE body");
-    let router_st_chunks = parse_completion_chunks(&router_st_body);
+    let router_st_chunks = checked_completion_chunks(&router_st_body);
     assert_eq!(
         router_st_chunks, ref_stream_chunks,
         "router stream /v1/completions chunks are not byte-identical to single-node"
     );
+    // Keep the original no-usage parity check. A subsequent request asks
+    // for usage and must have the same text and totals, not a second copy
+    // of the first piece when decode takes over from prefill.
+    let chunks = completion_usage_stream(&client, &router_completions_url, &with_usage).await;
+    assert_eq!(
+        chunks, ref_usage_chunks,
+        "router and single-node usage streams diverged"
+    );
+    let warm = normalize_completion(
+        client
+            .post(&router_completions_url)
+            .json(&nonstream_body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(warm, ref_warm);
+    assert_usage_stream(&chunks, &warm);
+    eprintln!("warm stream matches warm non-stream");
+    // Drop after headers, after first content, and after a continuation
+    // (when D has necessarily imported the row for this prompt).
+    let stats_url = format!("http://127.0.0.1:{router_http}/router/stats");
+    for pieces in 0usize..=2 {
+        let mut long = stream_body.clone();
+        long["max_tokens"] = serde_json::json!(512);
+        let mut response = client
+            .post(&router_completions_url)
+            .json(&long)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        if pieces > 0 {
+            let mut received = Vec::new();
+            loop {
+                let bytes = response.chunk().await.unwrap().expect("early EOF");
+                received.extend_from_slice(&bytes);
+                let sse = String::from_utf8_lossy(&received);
+                assert!(!sse.contains("[DONE]"), "stream already ended");
+                if sse
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .filter(|v| {
+                        v["choices"][0]["text"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty())
+                    })
+                    .count()
+                    >= pieces
+                {
+                    break;
+                }
+            }
+        }
+        drop(response);
+        // A successful follow-up alone cannot distinguish cancellation
+        // from an abandoned stream continuing on a spare batch slot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = client
+                .get(&stats_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap();
+            let m = &stats["metrics"];
+            if m["total_failed"] == pieces + 1
+                && m["total_completed"] == 4 + pieces
+                && [
+                    "active_prefills",
+                    "active_decodes",
+                    "prefill_queue_depth",
+                    "decode_queue_depth",
+                ]
+                .iter()
+                .all(|key| m[*key] == 0)
+            {
+                eprintln!("retired after {pieces} content events: {m}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "request not retired: {m}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let follow = client
+            .post(&router_completions_url)
+            .json(&with_usage)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .unwrap();
+        assert!(follow.status().is_success());
+        assert_eq!(
+            checked_completion_chunks(&follow.text().await.unwrap()),
+            ref_usage_chunks
+        );
+        eprintln!("post-disconnect parity: pieces={pieces}");
+    }
     eprintln!("OK: router /v1/completions matches single-node (non-stream + stream).");
+}
+
+async fn completion_usage_stream(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let response = client
+        .post(url)
+        .json(body)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    checked_completion_chunks(&response.text().await.unwrap())
+}
+
+fn assert_usage_stream(chunks: &[serde_json::Value], ref_nonstream: &serde_json::Value) {
+    let mut text = String::new();
+    let mut finishes = 0;
+    let mut usages = 0;
+    for chunk in chunks {
+        if !chunk["usage"].is_null() {
+            usages += 1;
+            assert_eq!(finishes, 1);
+            for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+                let expected = ref_nonstream["usage"][key].as_u64().unwrap();
+                assert!(expected > 0);
+                assert_eq!(chunk["usage"][key], expected);
+            }
+        }
+        for choice in chunk["choices"].as_array().unwrap() {
+            assert_eq!(finishes, 0, "choice after finish");
+            text.push_str(choice["text"].as_str().unwrap());
+            if !choice["finish_reason"].is_null() {
+                assert_eq!(
+                    choice["finish_reason"],
+                    ref_nonstream["choices"][0]["finish_reason"]
+                );
+                finishes += 1;
+            }
+        }
+    }
+    assert_eq!((finishes, usages), (1, 1));
+    assert!(!text.is_empty());
+    assert_eq!(text, ref_nonstream["choices"][0]["text"].as_str().unwrap());
 }
 
 /// Issue #387: `POST /v1/completions` through the disaggregated router must

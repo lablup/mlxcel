@@ -1382,6 +1382,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 match sched_config.serving_mode {
                     ServingMode::PrefillOnly | ServingMode::DecodeOnly => {
                         if !run_disaggregated_serving_role(
+                            crate::distributed::disaggregated::Checkpoint {
+                                model: &model_path,
+                                adapter: adapter_path.as_deref(),
+                                adapters: &sched_config.lora_adapters,
+                            },
                             &mut scheduler,
                             sched_config.serving_mode,
                             sched_config.serving_bind,
@@ -1596,6 +1601,7 @@ fn log_kv_capacity(
 /// [`serve_prefill_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_prefill_role_networked_blocking
 /// [`serve_decode_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_decode_role_networked_blocking
 fn run_disaggregated_serving_role(
+    checkpoint: crate::distributed::disaggregated::Checkpoint<'_>,
     scheduler: &mut crate::server::batch::BatchScheduler,
     serving_mode: crate::distributed::disaggregated::ServingMode,
     serving_bind: Option<std::net::SocketAddr>,
@@ -1647,11 +1653,17 @@ fn run_disaggregated_serving_role(
             // handoff fallback used when the router omits `decode_target`. The
             // router-target allowlist is read separately from the dedicated
             // MLXCEL_DECODE_ALLOWLIST env input in the coordinator (issue #389).
-            serve_prefill_role_networked_blocking(bind, decode_peers.to_vec(), scheduler, None)
+            serve_prefill_role_networked_blocking(
+                bind,
+                decode_peers.to_vec(),
+                scheduler,
+                checkpoint,
+                None,
+            )
         }
         ServingMode::DecodeOnly => {
             tracing::info!(bind = %bind_addr, "Starting the disaggregated decode serving role");
-            serve_decode_role_networked_blocking(bind, scheduler, None)
+            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, None)
         }
         // The caller only invokes this for a non-hybrid serving role.
         ServingMode::Hybrid | ServingMode::Router => return false,

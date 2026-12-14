@@ -286,6 +286,20 @@ fn assert_handoff_over_transport_parity(model: &mlxcel::LoadedModel, label: &str
     );
 
     let mut decode = CachePool::new(2);
+    // A partial wire record must not occupy a sequence slot. Use the
+    // same pool for the complete handoff immediately afterwards.
+    assert!(
+        ingest_sequence_handoff(
+            &mut decode,
+            model,
+            &delivered[..delivered.len() / 2],
+            &CacheIngestLimits::default(),
+            &geometry,
+            BLOCK_SIZE,
+        )
+        .is_err()
+    );
+    assert_eq!(decode.active_count(), 0);
     let id_d = ingest_sequence_handoff(
         &mut decode,
         model,
@@ -350,6 +364,12 @@ fn assert_handoff_over_transport_parity(model: &mlxcel::LoadedModel, label: &str
         "serving-role handoff decode must equal the single-node run\n\
          reference: {ref_tokens:?}\nhandoff:   {handoff_tokens:?}"
     );
+    origin.release(id_o);
+    decode.release(id_d);
+    for pool in [&origin, &decode] {
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(pool.paged_pool_ref().unwrap().live_block_count(), 0);
+    }
     eprintln!(
         "OK: {label} extracted, shipped over transport, and reconstructed the sequence; \
          decoded {DECODE_STEPS} tokens identically to the single-node run."

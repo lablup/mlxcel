@@ -174,7 +174,19 @@ impl ModelIdentity {
             TEMPLATE_FILES.iter().map(|s| s.to_string()).collect(),
         )?
         .unwrap_or_else(|| b"template:none".to_vec());
-        let adapter = match adapter_dir {
+        let adapter = Self::adapter_digest(adapter_dir)?;
+        Ok(Self {
+            namespace: namespace.as_bytes().to_vec(),
+            weights_revision: weights,
+            tokenizer_revision: tokenizer,
+            template_revision: template,
+            adapter_revision: adapter,
+            position_regime: position_regime.as_bytes().to_vec(),
+        })
+    }
+
+    pub(crate) fn adapter_digest(adapter_dir: Option<&Path>) -> Result<Vec<u8>> {
+        Ok(match adapter_dir {
             None => b"base".to_vec(),
             Some(path) => {
                 // An adapter is a directory or a single weights file.
@@ -199,14 +211,6 @@ impl ModelIdentity {
                     ),
                 }
             }
-        };
-        Ok(Self {
-            namespace: namespace.as_bytes().to_vec(),
-            weights_revision: weights,
-            tokenizer_revision: tokenizer,
-            template_revision: template,
-            adapter_revision: adapter,
-            position_regime: position_regime.as_bytes().to_vec(),
         })
     }
 

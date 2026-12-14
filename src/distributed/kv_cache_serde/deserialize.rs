@@ -50,6 +50,16 @@ pub fn deserialize_cache_state_with_limits(
     buf: &[u8],
     limits: &CacheIngestLimits,
 ) -> Result<SerializableCacheState> {
+    decode_cache_frame(buf, limits, false)
+}
+
+/// Negotiated transfers require the complete v2 frame, including exactly one
+/// presence flag per layer. Legacy readers only consumed the JSON prefix.
+pub(crate) fn decode_cache_frame(
+    buf: &[u8],
+    limits: &CacheIngestLimits,
+    ticketed: bool,
+) -> Result<SerializableCacheState> {
     if buf.len() > limits.max_frame_bytes {
         bail!(
             "cache state frame is {} bytes, exceeds limit {}",
@@ -109,6 +119,19 @@ pub fn deserialize_cache_state_with_limits(
             "metadata layer count mismatch: header says {num_layers}, metadata has {}",
             state.metadata.num_layers
         );
+    }
+
+    if ticketed {
+        if version != CACHE_FORMAT_VERSION || buf[1] != state.cache_type as u8 {
+            bail!("inconsistent ticketed cache header");
+        }
+        let flags = state
+            .entries
+            .iter()
+            .map(|entry| u8::from(entry.keys.is_some() && entry.values.is_some()));
+        if !buf[metadata_end..].iter().copied().eq(flags) {
+            bail!("missing or inconsistent cache layer flags");
+        }
     }
 
     if let Some(paged_state) = state.paged_state.as_ref() {
