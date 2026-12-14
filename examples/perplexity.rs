@@ -60,6 +60,17 @@ fn main() -> Result<()> {
     let (model, loaded_tokenizer) =
         mlxcel::load_model(model_path).context("failed to load model")?;
     let tokenizer = load_tokenizer(model_path).unwrap_or(loaded_tokenizer);
+    // Apply the same tuning profile the CLI would, so `MLXCEL_TUNING_PROFILE`
+    // A/B runs score the routes a served model actually uses.
+    for line in mlxcel_core::autotune::catalog::apply_tuning_profile(Some(model_path)) {
+        println!("  {line}");
+    }
+    // `PPL_DUMP=FILE` appends each scored row's f32 log-probabilities, so two
+    // runs can be compared by KL divergence and top-1 agreement offline.
+    let mut dump = std::env::var_os("PPL_DUMP")
+        .map(|p| std::fs::File::create(p).map(std::io::BufWriter::new))
+        .transpose()
+        .context("failed to create PPL_DUMP file")?;
 
     // Encode once WITH special tokens so the first chunk starts from BOS,
     // then split into fixed-size windows. Every chunk after the first is
@@ -142,6 +153,12 @@ fn main() -> Result<()> {
         );
         let logits = astype(&logits, mlxcel_core::dtype::FLOAT32);
         let lp = log_softmax(&logits, -1);
+        if let Some(out) = dump.as_mut() {
+            use std::io::Write;
+            for v in mlxcel_core::utils::array_to_vec_f32(&lp) {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
 
         let targets = from_slice_i32(&seg[1..], &[1, l - 1, 1]);
         let tok_lp = take_along_axis(&lp, &targets, -1); // [1, L-1, 1]

@@ -112,3 +112,7 @@ original file stem as the first column. A suffix of 0 or 1 selects direct
 rows off or on. Named route arms request that route with direct rows on.
 [Filtered trace events](launches.csv) include every row-copy and wide
 QMV launch from the two profiled checks.
+
+## Served workloads on 2026-12-15
+
+A kernel trace (`rocprofv3 --kernel-trace`) of real decoding found almost no padded views for this option to read. Qwen3-8B 4-bit prompt-lookup speculative decode (64 tokens, verify widths up to 8) launched `qmv_wide_kernel` 12,492 times and `strided_row_copy_kernel` zero times in both arms. Gemma 4 E4B 4-bit served at four clients launched two row copies out of about 152,000 dispatches with the option off and none with it on. Five alternating pairs of Qwen3-8B 4-bit at four clients measured 58.77 to 58.86 tok/s in both arms with token-identical streams. Because no served workload measured faster, the default stays off.

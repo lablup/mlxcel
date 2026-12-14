@@ -258,7 +258,7 @@ fn tune_rocm_qmm(args: &TuneArgs, model: &Path, config: &Value) -> Result<()> {
         cfg.sample_budget_us = cfg.sample_budget_us.min(60_000.);
         cfg.warmup_budget_us = cfg.warmup_budget_us.min(20_000.);
     }
-    rocm_qmm_ops::tune(&mut qmm, &shapes, args.include_numeric, cfg);
+    rocm_qmm_ops::tune(&mut qmm, &shapes, !args.rocm_qmm_exact, cfg);
     let mut profile = existing_profile(&output, &device, &signature)
         .unwrap_or_else(|| empty_profile(&device, &signature));
     profile.device.arch = device.arch;
