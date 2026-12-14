@@ -125,14 +125,9 @@ pub fn linear(weights: &WeightMap, prefix: &str) -> Result<Linear> {
 }
 
 /// Match MLX `nn.Linear`: a biased projection uses a single `addmm`
-/// epilogue. Keeping this local avoids changing shared Linear semantics for
-/// existing model families while preserving Sapiens2 BF16 rounding.
+/// epilogue, which keeps Sapiens2's BF16 rounding.
 pub fn linear_forward(layer: &Linear, x: &MlxArray) -> UniquePtr<MlxArray> {
-    let weight = mlxcel_core::transpose(&layer.weight);
-    match &layer.bias {
-        Some(bias) => mlxcel_core::addmm(bias, x, &weight, 1.0, 1.0),
-        None => mlxcel_core::matmul(x, &weight),
-    }
+    layer.forward_fused_bias(x)
 }
 
 pub fn rms_norm(weights: &WeightMap, prefix: &str, eps: f32) -> Result<RMSNorm> {

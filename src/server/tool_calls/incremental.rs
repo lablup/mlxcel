@@ -166,6 +166,8 @@ pub struct IncrementalToolCallStreamer {
     pending: String,
     /// Absolute byte ranges of literal text that may still be buffered.
     literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
+    /// `<tool_call>` / `</tool_call>` in literal text are text too (#3933).
+    literal_tool_calls: bool,
     mode: Mode,
     /// No visible (non-thinking, non-whitespace) text seen yet.
     at_start: bool,
@@ -184,6 +186,12 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// The reply's first `<tool_call>` body, read before any Qwen3-Coder
+    /// call, was not `<function=`: `try_hermes` (or GLM-4.7, MiniMax M2)
+    /// claims the reply in the final parse even when that call is invalid
+    /// or names an unknown tool, so no later Qwen3-Coder block, bare or
+    /// wrapped, can add a call (#3959).
+    hermes_reply: bool,
     /// Completed DSML invokes, before tool filtering and across all blocks.
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
@@ -213,6 +221,7 @@ impl IncrementalToolCallStreamer {
             inkling_body_start: 0,
             pending: String::new(),
             literal_spans: std::collections::VecDeque::new(),
+            literal_tool_calls: false,
             mode,
             at_start: true,
             family: None,
@@ -225,6 +234,7 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            hermes_reply: false,
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             events: Vec::new(),
@@ -265,8 +275,15 @@ impl IncrementalToolCallStreamer {
         self.feed_with_literal_prefix(fragment, 0)
     }
 
+    /// Treat `<tool_call>` / `</tool_call>` starting in literal text as text
+    /// (#3933); set by the Qwen4 controls when both are control tokens.
+    pub(crate) fn set_literal_tool_calls(&mut self, on: bool) {
+        self.literal_tool_calls = on;
+    }
+
     /// Feed text from ordinary tokens. Thinking markers starting in this text
-    /// leave the stream in its current mode, while tool-call matching is unchanged.
+    /// leave the stream in its current mode; tool-call delimiters do too when
+    /// [`Self::set_literal_tool_calls`] is on.
     pub fn feed_literal(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
         self.feed_with_literal_prefix(fragment, fragment.len())
     }
@@ -386,7 +403,13 @@ impl IncrementalToolCallStreamer {
                 |closes| Mode::Thinking { closes },
             ),
             Mode::SkipUntil { marker } => {
-                step_skip_to_any(s, &[marker], |_| true, |_| Mode::SkipUntil { marker })
+                let literal_close = self.literal_tool_calls && marker == TOOL_CALL_CLOSE;
+                step_skip_to_any(
+                    s,
+                    &[marker],
+                    |pos| !literal_close || !self.is_literal_at(pos),
+                    |_| Mode::SkipUntil { marker },
+                )
             }
             Mode::InklingHeader => match inkling::header(s) {
                 inkling::Header::Invoke(len) => {
@@ -503,12 +526,33 @@ impl IncrementalToolCallStreamer {
                     Prefix::No => {}
                 }
             }
+            if literal && self.literal_tool_calls {
+                // With Qwen4 tool-call provenance only the `<tool_call>`
+                // control id opens a call (#3933): a spelled `<tool_call>`,
+                // and any other family's opener or bare JSON, is visible text.
+                if partial {
+                    return (Mode::Outer, consumed_or_more(i));
+                }
+                self.at_start = false;
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue 'scan;
+            }
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
             let open_to = |f: Family| self.family.is_none_or(|locked| locked == f);
-            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(4);
+            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(5);
             if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
                 openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
+            }
+            // A bare Qwen3-Coder `<function=` block, without the `<tool_call>`
+            // wrapper, is a call to `try_qwen3_coder` too (#3959). Under Qwen4
+            // provenance only a structural `<tool_call>` opens a call.
+            if b == b'<'
+                && !self.literal_tool_calls
+                && !self.hermes_reply
+                && open_to(Family::Qwen3Coder)
+            {
+                openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(Box::default())));
             }
             if b == b'<' && open_to(Family::Inkling) {
                 openers.push((inkling::MESSAGE, Mode::InklingHeader));
@@ -573,6 +617,10 @@ impl IncrementalToolCallStreamer {
         let skip = Mode::SkipUntil {
             marker: TOOL_CALL_CLOSE,
         };
+        let function_body = prefix_state(rest, qwen::FUNCTION_OPEN);
+        if function_body == Prefix::No && self.qwen_calls == 0 {
+            self.hermes_reply = true;
+        }
         if rest.starts_with('{') {
             if self.family.is_some_and(|f| f != Family::HermesJson) {
                 return (skip, Progress::Consumed(lead));
@@ -584,11 +632,15 @@ impl IncrementalToolCallStreamer {
             );
             return (Mode::Json(Box::new(state)), Progress::Consumed(lead));
         }
-        match prefix_state(rest, qwen::FUNCTION_OPEN) {
-            Prefix::Full if self.family.is_none_or(|f| f == Family::Qwen3Coder) => (
-                Mode::Qwen(Box::default()),
-                Progress::Consumed(lead + qwen::FUNCTION_OPEN.len()),
-            ),
+        match function_body {
+            Prefix::Full
+                if !self.hermes_reply && self.family.is_none_or(|f| f == Family::Qwen3Coder) =>
+            {
+                (
+                    Mode::Qwen(Box::default()),
+                    Progress::Consumed(lead + qwen::FUNCTION_OPEN.len()),
+                )
+            }
             Prefix::Partial => (Mode::HermesBody, consumed_or_more(lead)),
             _ => (skip, Progress::Consumed(lead)),
         }

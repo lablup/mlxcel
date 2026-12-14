@@ -2743,6 +2743,7 @@ fn shapeless_compile_audit_harness() {
             eval(&compiled_geglu_approx_activation(&gate, &x));
             eval(&compiled_gelu_topk(&x, 0.75));
             eval(&compiled_softcap(&x, 1.0));
+            eval(&compiled_snake(&x, &gate, &gate));
             let sdpa = unsafe {
                 compiled_softcap_sdpa(&attn_q, &attn_k, &attn_v, 4.0, 3.0, std::ptr::null())
             };
@@ -2950,6 +2951,7 @@ fn shapeless_compile_audit_harness() {
         "compiled_gelu_topk",
         "compiled_softcap",
         "compiled_clip_residual",
+        "compiled_snake",
         "compiled_softcap_sdpa_nomask",
         "compiled_softcap_sdpa_masked",
         "compiled_gelu_mlp_forward",

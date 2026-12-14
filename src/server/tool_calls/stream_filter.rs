@@ -319,6 +319,19 @@ enum DelimiterAction {
     /// `<|end|>` / `<|return|>` / `<|call|>` after Harmony output: the message
     /// is over, and nothing outside a message body is visible.
     ExitHarmonyMessage,
+    /// A bare Qwen3-Coder `<function=NAME>` opener (#3959): suppress the
+    /// block through `</function>`.
+    EnterBareFunction,
+    /// A bare `<function=` opener with no matchable name: drop it, keep the
+    /// prose around it.
+    DropBareOpener,
+    /// A bare opener in a reply Functionary v3.1 claims: suppress the block
+    /// through `</function>`.
+    EnterBareFunctionary,
+    /// The `</function>` that ends a bare block.
+    ExitBareFunction,
+    /// A bare opener past `QWEN3_CODER_MAX_CALLS`: suppress the rest.
+    EnterBareCapped,
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -696,6 +709,9 @@ enum FilterState {
     ToolCall,
     /// Inside an Inkling invoke body, where only the message end can close it.
     InklingInvoke,
+    /// Inside a bare Qwen3-Coder `<function=` block, which only
+    /// `</function>` closes (#3959).
+    BareFunction,
 }
 
 /// Streaming content filter that strips model-specific structural tokens from
@@ -809,6 +825,25 @@ pub struct StreamFilter {
     /// channel switch. Empty for every caller that never feeds literally, so
     /// those keep the plain `find` path.
     literal_spans: std::collections::VecDeque<std::ops::Range<usize>>,
+    /// The Qwen `<tool_call>` / `</tool_call>` delimiters starting inside a
+    /// literal span are text too (#3933). Set by the Qwen4 controls when the
+    /// vocabulary has both as single control tokens.
+    literal_tool_calls: bool,
+    /// A bare `<function=` block is a call (#3959); see
+    /// [`with_bare_function_calls`](Self::with_bare_function_calls).
+    bare_function_calls: bool,
+    /// Bare openers acted on, named or not, against `QWEN3_CODER_MAX_CALLS`.
+    bare_calls: usize,
+    /// A bare block just ended at `</function>`: whitespace and a
+    /// `</tool_call>` right after it still belong to it.
+    bare_close_pending: bool,
+    /// Past the bare-call cap: everything left is suppressed.
+    bare_capped: bool,
+    /// The parser the first bare opener committed the reply to.
+    bare_family: Option<BareFamily>,
+    /// The first `<tool_call>` block opened before any bare opener was
+    /// decided: its body decides which parser claims the reply.
+    wrapper_peek: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -951,6 +986,13 @@ impl StreamFilter {
             reasoning_tool: None,
             fed_bytes: 0,
             literal_spans: std::collections::VecDeque::new(),
+            literal_tool_calls: false,
+            bare_function_calls: false,
+            bare_calls: 0,
+            bare_close_pending: false,
+            bare_capped: false,
+            bare_family: None,
+            wrapper_peek: false,
         }
     }
 
@@ -1062,6 +1104,13 @@ impl StreamFilter {
         self.drain_buffer()
     }
 
+    /// Treat `<tool_call>` / `</tool_call>` starting inside literal text as
+    /// text as well (#3933). Only the Qwen4 controls set it, and only when
+    /// both delimiters are control tokens of the vocabulary.
+    pub(crate) fn set_literal_tool_calls(&mut self, on: bool) {
+        self.literal_tool_calls = on;
+    }
+
     /// Drop literal spans that lie wholly before the buffer.
     fn forget_drained_literal_spans(&mut self) {
         let buffer_start = self.fed_bytes - self.buffer.len();
@@ -1082,15 +1131,47 @@ impl StreamFilter {
             .any(|span| span.contains(&absolute))
     }
 
+    /// Whether a header opener at `pos` is literal text under Qwen4 tool-call
+    /// provenance (#3933). Only ordinary pieces are literal there, and Qwen4
+    /// has no path that emits Harmony, Muse, Inkling or ATEM headers, so a
+    /// spelled one is text on the stream exactly as in the non-streamed body,
+    /// where `LiteralThinkMask` masks the same spellings (#3951). Always
+    /// false for every other family.
+    fn is_literal_header_at(&self, pos: usize) -> bool {
+        self.literal_tool_calls && !self.literal_spans.is_empty() && self.is_literal_at(pos)
+    }
+
     /// The first buffered occurrence of `delim` that can act. A thinking
     /// delimiter starting inside a literal span is text (#3796) and the search
-    /// moves past it.
+    /// moves past it, as is a Qwen tool-call delimiter when
+    /// [`Self::set_literal_tool_calls`] is on (#3933).
     fn find_delimiter(&self, delim: &str, action: DelimiterAction) -> Option<usize> {
         let thinking = matches!(
             action,
             DelimiterAction::EnterThinking | DelimiterAction::ExitThinking
         );
-        if !thinking || self.literal_spans.is_empty() {
+        // With Qwen4 tool-call provenance only the `<tool_call>` control id
+        // opens a call, so every family's call delimiter spelled in text
+        // (`[TOOL_CALLS]`, `<|python_tag|>`, ...) stays visible too, as do
+        // Muse headers, ATEM tags and the Inkling message opener, which the
+        // non-streamed parse masks (#3951).
+        let tool_call = self.literal_tool_calls
+            && (matches!(
+                action,
+                DelimiterAction::EnterToolCall
+                    | DelimiterAction::ExitToolCall
+                    | DelimiterAction::EnterInklingInvoke
+                    | DelimiterAction::EnterMuseContent
+                    | DelimiterAction::EnterMuseThinking
+                    | DelimiterAction::EnterMuseToolCall
+                    | DelimiterAction::EnterAtemBlock
+                    | DelimiterAction::ExitAtemBlock
+                    | DelimiterAction::EnterAtemInvoke
+                    | DelimiterAction::ExitAtemInvoke
+                    | DelimiterAction::EnterAtemParameter
+                    | DelimiterAction::ExitAtemParameter
+            ) || delim == inkling::MESSAGE);
+        if !(thinking || tool_call) || self.literal_spans.is_empty() {
             return self.buffer.find(delim);
         }
         self.buffer
@@ -1150,7 +1231,7 @@ impl StreamFilter {
                     acc.reasoning.push_str(&self.buffer);
                     acc.consumed_positions += self.drain_fragment_lengths(remaining);
                 }
-                FilterState::ToolCall | FilterState::InklingInvoke => {
+                FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
                     let positions = self.drain_fragment_lengths(remaining);
                     acc.suppress(positions);
                 }
@@ -1257,6 +1338,19 @@ impl StreamFilter {
             if self.buffer.is_empty() {
                 break;
             }
+            if self.wrapper_peek
+                && self.state == FilterState::ToolCall
+                && self.peek_wrapper_body(end_of_stream)
+            {
+                break;
+            }
+            if self.bare_close_pending && self.state == FilterState::Content {
+                match self.bare_close_step(end_of_stream, &mut acc) {
+                    BareClose::Hold => break,
+                    BareClose::Consumed => continue,
+                    BareClose::Released => {}
+                }
+            }
 
             match self.find_earliest_delimiter(end_of_stream) {
                 Some((pos, delim_len, action)) => {
@@ -1282,9 +1376,13 @@ impl StreamFilter {
                     // action alone does not name (#1470).
                     let matched: Option<(&'static str, &'static str)> =
                         canonical_thinking_pair(&self.buffer[..delim_len]);
+                    let marker = bare::classify_marker(&self.buffer[..delim_len], action);
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied && before == FilterState::Content {
+                        self.note_bare_marker(marker);
+                    }
                     self.after_transition(before, applied, action, &mut acc);
                     if let Some((open, close)) = matched {
                         // Only a real transition counts: a delimiter the ATEM
@@ -1330,7 +1428,7 @@ impl StreamFilter {
                 acc.consumed_positions += self.drain_fragment_lengths(n);
                 self.buffer.drain(..n);
             }
-            FilterState::ToolCall | FilterState::InklingInvoke => {
+            FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);
@@ -1664,7 +1762,10 @@ impl StreamFilter {
             }
             _ => {}
         }
-        if matches!(before, FilterState::ToolCall | FilterState::InklingInvoke) {
+        if matches!(
+            before,
+            FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction
+        ) {
             self.hold_ws_after_call = true;
         }
     }
@@ -1686,6 +1787,12 @@ impl StreamFilter {
                     DelimiterAction::ExitToolCall,
                 )
             });
+        }
+        if self.bare_capped {
+            return None;
+        }
+        if self.state == FilterState::BareFunction {
+            return self.bare_function_close();
         }
 
         let mut earliest: Option<(usize, usize, DelimiterAction)> = None;
@@ -1753,6 +1860,20 @@ impl StreamFilter {
             earliest = choose_earlier(earliest, (pos, len, action));
         }
 
+        // A bare Qwen3-Coder opener (#3959). One whose name is still
+        // undecided owns everything after it, like a pending header.
+        match self.scan_bare_function(end_of_stream) {
+            Some(BareOpener::Delimiter(pos, len, action)) => {
+                earliest = choose_earlier(earliest, (pos, len, action));
+            }
+            Some(BareOpener::Pending(opener))
+                if earliest.is_some_and(|(pos, _, _)| pos >= opener) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+
         if self.harmony_active {
             for &terminator in HARMONY_TERMINATORS {
                 if let Some(pos) = self.buffer.find(terminator) {
@@ -1803,6 +1924,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_CHANNEL) {
             let channel = from + rel;
+            if self.is_literal_header_at(channel) {
+                from = channel + HARMONY_CHANNEL.len();
+                continue;
+            }
             let (start, role) = self.harmony_role_header(channel);
             let header_from = channel + HARMONY_CHANNEL.len();
             let tail = &self.buffer[header_from..];
@@ -1907,6 +2032,10 @@ impl StreamFilter {
         let mut from = 0;
         while let Some(rel) = self.buffer[from..].find(HARMONY_ASSISTANT) {
             let pos = from + rel;
+            if self.is_literal_header_at(pos) {
+                from = pos + HARMONY_ASSISTANT.len();
+                continue;
+            }
             let tail = &self.buffer[pos + HARMONY_ASSISTANT.len()..];
             let (suffix, rest) = tail.split_at(tail.find("<|").unwrap_or(tail.len()));
             if suffix.starts_with(char::is_whitespace)
@@ -1937,6 +2066,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[from..].find(inkling::MESSAGE) {
             let pos = from + rel;
             let after = pos + inkling::MESSAGE.len();
+            if self.is_literal_header_at(pos) {
+                from = after;
+                continue;
+            }
             let tail = &self.buffer[after..];
             match inkling::header(tail) {
                 inkling::Header::Invoke(len) => {
@@ -1976,6 +2109,9 @@ impl StreamFilter {
         if after_ws.is_empty() {
             return (!end_of_stream).then_some(MuseHeader::Pending(0));
         }
+        if self.is_literal_header_at(ws_len) {
+            return None;
+        }
         if after_ws.len() < 3 && "to=".starts_with(after_ws) {
             return (!end_of_stream).then_some(MuseHeader::Pending(0));
         }
@@ -2006,6 +2142,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[from..].find(MUSE_ASSISTANT_TO) {
             let pos = from + rel;
             let recipient_start = pos + MUSE_ASSISTANT_TO.len();
+            if self.is_literal_header_at(pos) {
+                from = recipient_start;
+                continue;
+            }
             let tail = &self.buffer[recipient_start..];
             match tail.find(MUSE_MESSAGE) {
                 Some(message_rel) if message_rel <= MAX_HEADER_HOLD => {
@@ -2068,6 +2208,10 @@ impl StreamFilter {
         while let Some(rel) = self.buffer[search_from..].find(prefix) {
             let pos = search_from + rel;
             let after = pos + prefix.len();
+            if self.is_literal_header_at(pos) {
+                search_from = after;
+                continue;
+            }
             if after == self.buffer.len() {
                 if end_of_stream {
                     return Some((pos, prefix.len()));
@@ -2113,6 +2257,9 @@ impl StreamFilter {
         if let Some(header) = self.unterminated_header_start() {
             return header;
         }
+        if let Some(safe) = self.bare_safe_emit_length() {
+            return safe;
+        }
 
         // Only check positions near the end (within max_delim_len - 1 bytes)
         let check_from = buf_len.saturating_sub(self.max_delim_len.saturating_sub(1));
@@ -2150,6 +2297,7 @@ impl StreamFilter {
             if MUSE_ASSISTANT_TO.starts_with(suffix)
                 || HARMONY_ASSISTANT_CHANNEL.starts_with(suffix)
                 || HARMONY_CHANNEL.starts_with(suffix)
+                || self.is_partial_bare_opener(suffix)
             {
                 return i;
             }
@@ -2261,6 +2409,27 @@ impl StreamFilter {
                 self.muse_in_tool_message = false;
                 self.state = FilterState::ToolCall;
             }
+            DelimiterAction::EnterBareFunction => {
+                self.bare_family = Some(BareFamily::Qwen3Coder);
+                self.bare_calls += 1;
+                self.state = FilterState::BareFunction;
+            }
+            DelimiterAction::DropBareOpener => {
+                self.bare_family = Some(BareFamily::Qwen3Coder);
+                self.bare_calls += 1;
+            }
+            DelimiterAction::EnterBareFunctionary => {
+                self.bare_family = Some(BareFamily::Functionary);
+                self.state = FilterState::BareFunction;
+            }
+            DelimiterAction::ExitBareFunction => {
+                self.bare_close_pending = self.bare_family == Some(BareFamily::Qwen3Coder);
+                self.state = FilterState::Content;
+            }
+            DelimiterAction::EnterBareCapped => {
+                self.bare_capped = true;
+                self.state = FilterState::ToolCall;
+            }
         }
         true
     }
@@ -2332,6 +2501,11 @@ fn choose_earlier(
         None => Some(candidate),
     }
 }
+
+#[path = "stream_filter_bare.rs"]
+mod bare;
+
+use self::bare::{BareClose, BareFamily, BareOpener};
 
 #[cfg(test)]
 mod tests {

@@ -2482,3 +2482,6 @@ async fn probe_decides_transition_from_current_registry_status() {
 
     state.transport.shutdown().await.unwrap();
 }
+
+#[path = "router_front_qwen4_tool_call_tests.rs"]
+mod qwen4_tool_call_tests;

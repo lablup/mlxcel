@@ -21,6 +21,10 @@
 //! the PyTorch-reference convention: `audio = istft(magnitude * exp(j*phase))`
 //! with a periodic Hann window and no phase unwrap.
 //!
+//! The inverse does not use the shared `crate::audio::istft`: on the same
+//! 240-frame input 1,185 of 1,195 samples differed, by at most 5.8e-7 at a peak
+//! of 0.28, because the DFT here is explicit and the window is computed in f32.
+//!
 //! Window note: a periodic Hann window of length `N` is `0.5 - 0.5*cos(2*pi*n/N)`
 //! (not `N-1` in the denominator), matching `torch.hann_window(N, periodic=True)`.
 

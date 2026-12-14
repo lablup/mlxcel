@@ -240,6 +240,8 @@ async fn both_the_v1_and_the_native_route_spellings_are_protected() {
         (Method::POST, "/images/generations"),
         (Method::POST, "/v1/images/edits"),
         (Method::POST, "/images/edits"),
+        (Method::POST, "/v1/audio/music"),
+        (Method::POST, "/audio/music"),
         (Method::POST, "/tokenize"),
         (Method::POST, "/detokenize"),
         (Method::POST, "/v1/rerank"),

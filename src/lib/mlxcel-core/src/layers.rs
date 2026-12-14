@@ -835,6 +835,9 @@ impl UnifiedEmbedding {
 /// RMS Normalization layer
 pub struct RMSNorm {
     keep_input_dtype: bool,
+    /// Widen a half-precision input to float32 before the kernel. Set only by
+    /// [`Self::from_offset`].
+    widen_input: bool,
     pub weight: UniquePtr<MlxArray>,
     pub eps: f32,
 }
@@ -846,6 +849,32 @@ impl RMSNorm {
             weight,
             eps,
             keep_input_dtype: false,
+            widen_input: false,
+        }
+    }
+
+    /// Build the norm from a weight stored as an offset from one: the scale is
+    /// `1 + offset`, added once and in float32, and the result is rounded back
+    /// to the input dtype only after the scale is applied.
+    ///
+    /// This is upstream's
+    /// `fast.rms_norm(x.astype(f32), 1 + weight.astype(f32), eps).astype(x.dtype)`.
+    /// It differs from [`GemmaRMSNorm`], which adds one in the weight's own
+    /// dtype: in bf16 that drops every offset below `2^-8`. The input is
+    /// widened explicitly because the CUDA build of MLX promotes bf16 with
+    /// f32 to bf16, which would round the scale again.
+    ///
+    /// Used by: `Qwen3NextAttention::use_offset_qk_norms` and
+    /// `Qwen35SequenceTower` (the ACE-Music DiT and its text encoders).
+    #[must_use]
+    pub fn from_offset(offset: &MlxArray, eps: f32) -> Self {
+        let offset = ffi::astype(offset, crate::dtype::FLOAT32);
+        let one = ffi::full_f32(&[1], 1.0, crate::dtype::FLOAT32);
+        Self {
+            weight: ffi::add(&one, &offset),
+            eps,
+            keep_input_dtype: true,
+            widen_input: true,
         }
     }
 
@@ -859,7 +888,12 @@ impl RMSNorm {
     /// [`Self::preserve_input_dtype`] is set, the result is cast back to the
     /// input dtype so a float32 scale does not promote the activations.
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = ffi::fast_rms_norm(x, &self.weight, self.eps);
+        let y = if self.widen_input {
+            let wide = ffi::astype(x, crate::dtype::FLOAT32);
+            ffi::fast_rms_norm(&wide, &self.weight, self.eps)
+        } else {
+            ffi::fast_rms_norm(x, &self.weight, self.eps)
+        };
         if self.keep_input_dtype {
             ffi::astype(&y, ffi::array_dtype(x))
         } else {
@@ -2154,6 +2188,23 @@ impl Linear {
         }
     }
 
+    /// [`Self::forward`] with the bias added by one `addmm(b, x, W.T)`, which
+    /// is what MLX's `nn.Linear` issues. `forward` rounds `x @ W.T` to the
+    /// activation dtype and rounds again after the bias, so in bf16 the two
+    /// differ in the last bit. A layer with LoRA terms takes `forward`, the
+    /// only path that adds them.
+    ///
+    /// Used by: `imagegen::dit_blocks` (LLaDA-Image), Sapiens2 and the
+    /// ACE-Music DiT projections.
+    pub fn forward_fused_bias(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        match &self.bias {
+            Some(bias) if !self.has_active_lora() => {
+                ffi::addmm(bias, x, &ffi::transpose(&self.weight), 1.0, 1.0)
+            }
+            _ => self.forward(x),
+        }
+    }
+
     /// Whether any unfused server-managed LoRA term currently applies
     /// (issue #1439). Fused single-kernel paths that read this layer's
     /// weight directly consult it to fall back to the composable graph, the
@@ -2395,7 +2446,8 @@ pub fn validate_quantization_params(group_size: i32, bits: i32) -> Result<(), St
 /// Used by: `mlxcel_surgery::ops::split_mtp::split_mtp` and `preflight_checks`
 ///          in `src/commands/split_mtp.rs` in the consuming crate, the
 ///          Qwen 3.5 MTP drafter's `quantize_dense_projections`, the Bonsai
-///          config (`imagegen/bonsai/config.rs`) and `vision/weights.rs`.
+///          config (`imagegen/bonsai/config.rs`), `vision/weights.rs` and
+///          this crate's `src/weights.rs` (`quantize_matrices_in_place`).
 pub fn validate_affine_quantization_bits(bits: i32) -> Result<(), String> {
     if SUPPORTED_AFFINE_BITS.contains(&bits) {
         return Ok(());
@@ -2429,7 +2481,8 @@ pub fn validate_affine_quantization_bits(bits: i32) -> Result<(), String> {
 /// Used by: `mlxcel_surgery::ops::split_mtp::split_mtp` and `preflight_checks`
 ///          in `src/commands/split_mtp.rs` in the consuming crate, the
 ///          Qwen 3.5 MTP drafter's `quantize_dense_projections`, the Bonsai
-///          config (`imagegen/bonsai/config.rs`) and `vision/weights.rs`.
+///          config (`imagegen/bonsai/config.rs`), `vision/weights.rs` and
+///          this crate's `src/weights.rs` (`quantize_matrices_in_place`).
 pub fn validate_affine_quantization_group_size(group_size: i32) -> Result<(), String> {
     if SUPPORTED_AFFINE_GROUP_SIZES.contains(&group_size) {
         return Ok(());
@@ -6295,20 +6348,26 @@ fn attention_dispatch(
 /// (masked scores, softmax), so the live attention transient is a multiple of
 /// this value. The default is per backend ([`DEFAULT_CUDA_CHUNK_BUDGET_MB`],
 /// [`DEFAULT_METAL_CHUNK_BUDGET_MB`]) because that multiple is not.
+///
+/// A model whose sequences need less holds a
+/// [`AttentionChunkBudget`](crate::attention_budget::AttentionChunkBudget);
+/// the environment variable wins over it.
 fn attention_chunk_budget_bytes() -> usize {
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let default = if cfg!(feature = "cuda") {
-            DEFAULT_CUDA_CHUNK_BUDGET_MB
-        } else {
-            DEFAULT_METAL_CHUNK_BUDGET_MB
-        };
+    static EXPLICIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         std::env::var("MLXCEL_ATTENTION_CHUNK_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(default)
-            .saturating_mul(1024 * 1024)
-    })
+    });
+    let default = if cfg!(feature = "cuda") {
+        DEFAULT_CUDA_CHUNK_BUDGET_MB
+    } else {
+        DEFAULT_METAL_CHUNK_BUDGET_MB
+    };
+    explicit
+        .or_else(crate::attention_budget::scoped_mib)
+        .unwrap_or(default)
+        .saturating_mul(1024 * 1024)
 }
 
 /// CUDA's default chunk budget (MiB). 1024 keeps the live multiple to a few

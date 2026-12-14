@@ -246,7 +246,7 @@ impl BatchScheduler {
         // front-trimmed. VLM requests are exempt for the same reason upstream
         // disables the context machinery under multimodal: their KV length is
         // the embedding count, not the text token count.
-        if let Some(max) = self.max_kv_size
+        if let Some(max) = self.context_bound().max_kv_size
             && images.is_empty()
             && audio.is_empty()
             && videos.is_empty()

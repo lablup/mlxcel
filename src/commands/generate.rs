@@ -744,23 +744,23 @@ fn validate_tensor_parallel_args(args: &GenerateArgs) -> Result<()> {
     .map(|_| ())
 }
 
-/// SenseNova-Loop (#3217) runs only on the classic single-device decode
-/// path: every speculative round loop (MTP, DFlash, a draft model, prompt
-/// lookup) and the tensor- and pipeline-parallel runtimes run the Qwen 3.5
-/// decoder over its physical layers, without the loop and the mHC router. Refused by name
-/// before the model loads, so no drafter or peer is ever contacted.
-fn validate_sensenova_loop_cli_unsupported_options(args: &GenerateArgs) -> Result<()> {
-    if !matches!(
-        mlxcel::models::get_model_type(&args.model.model),
-        Ok(mlxcel::models::ModelType::SenseNovaLoopVLM)
-    ) {
+/// A looped Qwen 3.5 family (SenseNova-Loop #3217, ACE-Music #3938) runs only
+/// on the classic single-device decode path: every speculative round loop
+/// (MTP, DFlash, a draft model, prompt lookup) and the tensor- and
+/// pipeline-parallel runtimes run the decoder over its physical layers,
+/// without the loop. Refused by name before the model loads, so no drafter or
+/// peer is ever contacted.
+fn validate_looped_cli_unsupported_options(args: &GenerateArgs) -> Result<()> {
+    // An unreadable checkpoint is reported by the loader.
+    let Ok(model_type) = mlxcel::models::get_model_type(&args.model.model) else {
         return Ok(());
-    }
+    };
     let speculative = args.model.draft_model.is_some()
         || args.speculative.draft_kind.is_some()
         || args.speculative.draft_block_size.is_some()
         || args.prompt_lookup.prompt_lookup;
-    match mlxcel::models::sensenova_loop::unsupported_runtime_reason(
+    match mlxcel::models::looped_runtime::unsupported_runtime_reason(
+        model_type,
         speculative,
         args.tensor_parallel.tp_size > 1,
         cli_pipeline_requested(args),
@@ -2140,6 +2140,14 @@ pub(super) fn run_generation_mode(
     language_bias: TokenBiasMap,
 ) -> Result<(Vec<i32>, GenerationStats)> {
     model.validate_generation_length(prompt_tokens.len(), max_tokens)?;
+    let max_tokens = match model.position_limit() {
+        Some(limit) if max_tokens > limit - prompt_tokens.len() => {
+            let room = limit - prompt_tokens.len();
+            println!("Max tokens: {max_tokens} -> {room} (this model runs at most {limit} tokens)");
+            room
+        }
+        _ => max_tokens,
+    };
     // The request's effective token bias, composed once by the rule the server
     // uses too (#2169, `compose_token_bias`): `mlxcel generate` has no
     // per-request `logit_bias`, so the `--lang-bias` map applies, and the
@@ -3377,7 +3385,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     )?;
     // Before the drafter is resolved and before any tensor- or
     // pipeline-parallel setup reads the checkpoint (#3217).
-    validate_sensenova_loop_cli_unsupported_options(&args)?;
+    validate_looped_cli_unsupported_options(&args)?;
     // `--draft-model` takes the same path-or-repo-id shapes as `-m`, resolved
     // before the drafter kind is sniffed from its directory. `--revision`
     // belongs to the target and is not applied to it.

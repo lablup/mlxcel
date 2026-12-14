@@ -40,6 +40,7 @@ pub enum TaskKind {
     AudioSpeech,
     VisionInput,
     ImageGeneration,
+    MusicGeneration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

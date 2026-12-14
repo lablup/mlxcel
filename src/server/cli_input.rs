@@ -166,6 +166,13 @@ pub struct ServerStartupInput {
     /// `--image-model`: resolved image-generation checkpoint directory served on
     /// `/v1/images/*` next to the chat model.
     pub image_model_path: Option<PathBuf>,
+    /// `--music-model`: resolved music checkpoint directory served on
+    /// `/v1/audio/music`.
+    pub music_model_path: Option<PathBuf>,
+    /// `--music-lm-variant` and `--music-loop-depth`.
+    pub music_load_options: crate::musicgen::MusicLoadOptions,
+    /// `--music-request-timeout-secs`.
+    pub music_request_timeout_secs: u64,
     /// `--embedding-batch-size`: texts per embedding forward pass.
     pub embedding_batch_size: usize,
     /// `--embedding-max-length`: token cap override for embedding inputs.
@@ -838,13 +845,14 @@ impl ServerStartupInput {
             .resolve()
             .map_err(|message| anyhow::anyhow!(message))?;
 
-        // `--image-model` with no model source serves image generation alone
-        // (#2825). The binaries leave `model_path` empty in that mode, so its
+        // `--image-model` or `--music-model` with no model source is served alone
+        // (#2825, #3942). The binaries leave `model_path` empty in that mode, so its
         // emptiness is the model-source signal here; a router selector and the
         // embedding/reranking modes are refused because either would leave the
-        // image worker unreachable behind another surface.
-        let image_only = crate::server::model_source::resolve_image_only_mode(
+        // side worker unreachable behind another surface.
+        let sole_model = crate::server::model_source::resolve_sole_model_mode(
             self.image_model_path.is_some(),
+            self.music_model_path.is_some(),
             !self.model_path.as_os_str().is_empty(),
             &[
                 ("--models-dir", self.router_models_dir.is_some()),
@@ -1333,6 +1341,9 @@ impl ServerStartupInput {
             audio_request_timeout_secs: self.audio_request_timeout_secs,
             embedding_model_path: self.embedding_model_path,
             image_model_path: self.image_model_path,
+            music_model_path: self.music_model_path,
+            music_load_options: self.music_load_options,
+            music_request_timeout_secs: self.music_request_timeout_secs,
             embedding_batch_size: self.embedding_batch_size,
             embedding_max_length: self.embedding_max_length,
             embedding_queue_depth: self.embedding_queue_depth,
@@ -1366,8 +1377,8 @@ impl ServerStartupInput {
             model_store_root: self.model_store_root,
             spm_infill: self.infill.spm_infill,
             embd_normalize: embedding_compat.embd_normalize,
-            embedding_serving_mode: if image_only {
-                crate::server::config::EmbeddingServingMode::ImageOnly
+            embedding_serving_mode: if sole_model.sole_model_routes().is_some() {
+                sole_model
             } else {
                 embedding_serving_mode(&embedding_compat)
             },

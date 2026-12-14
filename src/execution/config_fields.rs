@@ -32,6 +32,7 @@
 //! therefore cannot change what an already-resolving config resolves to.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -93,6 +94,38 @@ pub(crate) fn nested_text_config(config: &Value) -> Option<&Value> {
             .then(|| config.get("llm_config"))
             .flatten()
     })
+}
+
+/// `model_dir/config.json`, parsed. `None` when it is missing or invalid.
+///
+/// Python's `json` writes `Infinity` / `NaN`, which serde rejects (Nemotron-H
+/// configs carry `time_step_limit: [0.0, Infinity]`), so the text is sanitized
+/// the way the model loaders sanitize it (#2445).
+pub(crate) fn read_config(model_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
+}
+
+/// Text-config key a [`read_sizing_config`] view sets to `"float32"` when the
+/// family stores its GatedDeltaNet state in float32. Published configs do not
+/// have it.
+///
+/// Used by: `models::ace_music_loop`, `server::prompt_cache::snapshot_sizing`.
+pub(crate) const LINEAR_STATE_DTYPE_KEY: &str = "linear_state_dtype";
+
+/// [`read_config`] for code that sizes per-layer state. A checkpoint whose
+/// loop is declared outside `config.json` comes back with one decoder layer
+/// per visit (#3938), and one that declares no dtype with its weights' dtype
+/// when the family's sizing depends on it (#3895).
+///
+/// Used by: `execution::kv_arch`, `execution::memory_estimate`,
+/// `execution::quant_advisor`, `server::prompt_cache::snapshot_sizing`.
+pub(crate) fn read_sizing_config(model_dir: &Path) -> Option<Value> {
+    let mut config = read_config(model_dir)?;
+    crate::execution::kv_arch::fill_dtype_from_weights(&mut config, model_dir);
+    Some(crate::models::ace_music_loop::sizing_config(
+        model_dir, config,
+    ))
 }
 
 /// The decoder section the KV cache rules and the KV sizing read.
@@ -286,5 +319,25 @@ mod tests {
 
         let text_only = json!({ "n_layer": 4 });
         assert_eq!(get_u64(text_config(&text_only), LAYER_COUNT_KEYS), Some(4));
+    }
+
+    #[test]
+    fn read_config_accepts_python_non_finite_numbers_and_reports_the_rest_as_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(read_config(dir.path()).is_none(), "missing file");
+
+        let write =
+            |text: &str| std::fs::write(dir.path().join("config.json"), text).expect("write");
+        write(r#"{"n_layer": 4, "time_step_limit": [0.0, Infinity], "eps": NaN}"#);
+        let config = read_config(dir.path()).expect("sanitized parse");
+        assert_eq!(get_u64(&config, LAYER_COUNT_KEYS), Some(4));
+
+        write("{not json");
+        assert!(read_config(dir.path()).is_none(), "invalid JSON");
+        assert!(read_sizing_config(dir.path()).is_none());
+
+        write(r#"{"n_layer": 4}"#);
+        let sizing = read_sizing_config(dir.path()).expect("plain config passes through");
+        assert_eq!(sizing, json!({"n_layer": 4}));
     }
 }

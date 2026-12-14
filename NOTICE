@@ -125,6 +125,17 @@ of this repository; the published checkpoint is licensed separately by its
 authors.
 
 
+ACE-Music language model (ACE-Music)
+------------------------------------
+
+The looped language model in src/models/ace_music_loop.rs and the state
+injection in src/models/loop_boundary.rs are translated from
+acemusic/lm/flash_loop.py and acemusic/lm/loop_config.py of ACE-Music (commit
+d51f48d9), licensed under the Apache License, Version 2.0. That repository
+ships no NOTICE file. No model weights are part of this repository; the
+published checkpoint is licensed separately by its authors.
+
+
 Depth Pro 2 (mlx-vlm, Apple ml-depth-pro-2)
 -------------------------------------------
 
@@ -973,3 +984,36 @@ mlx_vlm/models/granite_embedding_vision, which follows the checkpoint
 implementation IBM publishes under the Apache License, Version 2.0
 (https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2). No
 reference source file is copied or redistributed here.
+
+ACE-Music-V1-Flash
+------------------
+
+The diffusion transformer and its prompts in src/musicgen/ace_music/, the
+solver and guidance in src/diffusion/ and the full-sequence Gated Delta Net
+wiring in src/models/gated_delta_sequence.rs and
+src/models/qwen3_5_sequence_tower.rs are ported from
+acemusic/backend/mlx/dit.py, acemusic/solver.py and
+acemusic/lm/conditions.py in ACE-Music-V1-Flash
+(https://github.com/ACE-Music/ACE-Music-V1-Flash, commit d51f48d9), licensed
+under the Apache License, Version 2.0. No upstream source file is copied or
+redistributed here, and no model weights are part of this repository.
+
+The language model stages under src/musicgen/ace_music/stages/, the penalty
+and the truncation in src/lib/mlxcel-core/src/sampling_window_penalty.rs and
+src/lib/mlxcel-core/src/sampling_exact_truncation.rs, and the fixtures that
+tests/fixtures/generate_ace_music_stages_fixture.py writes are derived from
+acemusic/lm/contract.py, acemusic/lm/stages.py, acemusic/lm/conditions.py,
+acemusic/options.py and acemusic/backend/mlx/sampled_round.py of the same
+commit, under the same license.
+
+The audio decoder under src/musicgen/ace_music/decoder/ and its fixture
+generator under tests/fixtures/ace_music_decoder/ are derived from the MLX
+backend of ACE-Music-V1-Flash
+(https://github.com/ACE-Music/ACE-Music-V1-Flash, commit d51f48d9,
+acemusic/backend/mlx/audio_decoder.py and istft.py), licensed under the
+Apache License, Version 2.0. The decoder is in turn the spectral decoder of
+EAR_VAE2 (https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2), Copyright
+2026 Epsilon Acoustic Revolution Lab, licensed under the Apache License,
+Version 2.0. The ACE-Music source repository ships no NOTICE file, so there is
+no notice text to carry forward under Section 4(d). The model weights have
+their own license and are not part of this repository.

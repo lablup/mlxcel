@@ -869,7 +869,9 @@ async fn stream_messages(
         } else {
             StreamFilter::new()
         }
-        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        // #3959: a bare `<function=` block is a call when tools are parsed.
+        .with_bare_function_calls(parse_tools);
         let mut call_stream = tools_for_parser.as_deref().map(|tools| {
             AnthropicToolStream::new(tools, primed_open_thinking, allow_parallel_calls)
         });

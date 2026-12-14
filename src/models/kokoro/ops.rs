@@ -400,26 +400,19 @@ pub(crate) fn lstm_dir(
     outputs
 }
 
-/// Read an MLX array back to a host `Vec<f32>`. Casts to `f32`, then materializes
-/// the buffer (contiguous + eval + copy-out) through the fallible FFI readback
-/// and parses 4-byte little-endian chunks.
+/// Read an MLX array back to a host `Vec<f32>` through the shared fallible
+/// readback.
 ///
 /// This is the single point where the lazily-built Kokoro graph is forced, so it
 /// is also where an MLX C++ exception (an allocation failure on a large
 /// data-dependent tensor, or any deferred op error) is most likely. The
-/// materialize step runs through [`mlxcel_core::try_array_to_raw_bytes`], which
+/// materialize step runs through [`mlxcel_core::utils::try_array_to_vec_f32`], which
 /// performs the contiguous copy and the eval inside one cxx try/catch boundary,
 /// so a fault returns `Err` instead of aborting the process via an uncaught C++
 /// exception. The `astype` to `f32` is a no-op on already-`f32` arrays and never
 /// throws, so it is left on the non-fallible path.
 pub(crate) fn to_vec_f32(a: &UniquePtr<MlxArray>) -> Result<Vec<f32>, String> {
-    let f = mlxcel_core::astype(r(a), FLOAT32);
-    let bytes = mlxcel_core::try_array_to_raw_bytes(r(&f))
-        .map_err(|e| format!("kokoro eval failed: {e}"))?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|ch| f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]))
-        .collect())
+    mlxcel_core::utils::try_array_to_vec_f32(r(a)).map_err(|e| format!("kokoro eval failed: {e}"))
 }
 
 /// Shape of an MLX array as a `Vec<i32>`.

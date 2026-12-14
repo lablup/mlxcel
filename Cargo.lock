@@ -2340,6 +2340,7 @@ dependencies = [
  "fancy-regex 0.20.2",
  "futures",
  "glob",
+ "granit-parser",
  "hf-hub",
  "http-body",
  "http-body-util",

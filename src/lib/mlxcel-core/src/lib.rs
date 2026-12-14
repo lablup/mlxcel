@@ -1063,6 +1063,12 @@ mod ffi {
         /// Used by: Gemma3 residual connections
         fn compiled_clip_residual(x: &MlxArray, y: &MlxArray) -> UniquePtr<MlxArray>;
 
+        /// Compiled Snake activation `x + gain * sin(alpha * x)^2`, computed in
+        /// f32 and returned in the dtype of `x`. `alpha` and `gain` broadcast
+        /// against `x` and must not enlarge it.
+        /// Used by: ACE-Music decoder (src/audio/snake.rs)
+        fn compiled_snake(x: &MlxArray, alpha: &MlxArray, gain: &MlxArray) -> UniquePtr<MlxArray>;
+
         /// Compiled softcap SDPA: Q@K^T * scale -> softcap -> mask -> softmax -> @V
         /// Used by: Gemma2 attention with logit softcapping
         unsafe fn compiled_softcap_sdpa(
@@ -5209,6 +5215,7 @@ mod native_env_tests;
 #[path = "affine_qmv_tc_tests.rs"]
 mod affine_qmv_tc_tests;
 
+pub mod attention_budget;
 /// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
 pub mod hadamard;
 pub mod layers;
@@ -5294,6 +5301,14 @@ pub mod sampling_row_step;
 // The one token-bias composition (request bias, language bias, output
 // suppression) the CLI and the server both call once per request (#2169).
 pub mod sampling_token_bias;
+
+// Sampling rules the fused sampler does not have: a windowed penalty scaled by
+// occurrence count, and exact top-k followed by renormalized top-p (#3939).
+pub mod sampling_exact_truncation;
+pub mod sampling_window_penalty;
+
+// The tied output head over part of the vocabulary (#3939).
+pub mod vocab_subset;
 
 // The opt-in gate for the B9 pre-bias suppression counters, read once from
 // `MLXCEL_LANG_BIAS_COUNTERS`, plus the per-thread scoped override tests use
@@ -5731,6 +5746,12 @@ mod cuda_oxide_fused_norm_exec_tests;
 #[cfg(all(test, mlxcel_cuda_oxide_fused_norm))]
 #[path = "cuda_oxide_fused_norm_fallback_tests.rs"]
 mod cuda_oxide_fused_norm_fallback_tests;
+
+// `RMSNorm::from_offset` (one f32 add, one final rounding) and
+// `Linear::forward_fused_bias` against the separate bias add.
+#[cfg(test)]
+#[path = "layers_offset_norm_tests.rs"]
+mod layers_offset_norm_tests;
 
 #[cfg(test)]
 #[path = "mamba1_scan_parity_tests.rs"]

@@ -60,6 +60,7 @@ pub mod logging;
 pub mod mcp;
 /// CUDA server startup memory plan (issue #3664).
 pub mod memory_plan;
+pub mod music_model;
 pub mod nld_serve;
 pub(crate) mod qwen4_bundled_template;
 pub(crate) mod qwen4_chat_segments;
@@ -181,7 +182,7 @@ pub use media_net::{
 pub use model_provider::{GenerationResult, ModelProvider, WORKER_EXIT_TIMEOUT};
 pub use model_source::{
     LLAMA_ARG_OFFLINE, LlamaModelSourceArgs, ResolvedModelSource, env_fallback_offline,
-    parse_hf_repo, parse_model_aliases, resolve_image_only_mode, resolve_llama_model_source,
+    parse_hf_repo, parse_model_aliases, resolve_llama_model_source, resolve_sole_model_mode,
     superseded_model_notice,
 };
 pub use prompt_cache::{

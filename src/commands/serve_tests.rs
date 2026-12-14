@@ -14,7 +14,9 @@
 
 use std::path::PathBuf;
 
-use super::{build_startup_input, serve_preflight_batch, serve_preflight_ctx_len};
+use super::{
+    build_startup_input, run_music_memory_preflight, serve_preflight_batch, serve_preflight_ctx_len,
+};
 
 fn sample_args() -> crate::ServeArgs {
     crate::ServeArgs {
@@ -65,6 +67,10 @@ fn sample_args() -> crate::ServeArgs {
         audio_request_timeout_secs: 120,
         embedding_model: None,
         image_model: None,
+        music_model: None,
+        music_lm_variant: None,
+        music_loop_depth: None,
+        music_request_timeout_secs: 1800,
         embedding_batch_size: 16,
         embedding_max_length: None,
         embedding_queue_depth: 8,
@@ -660,4 +666,39 @@ fn serve_takes_the_nemotron_labs_diffusion_mode_and_sampler_flags() {
     assert_eq!(input.nld_generation_mode, None);
     assert_eq!(input.diffusion_threshold, None);
     assert_eq!(input.nld_diffusion.first_set(), None);
+}
+
+// ── music-only serving (#3942) ─────────────────────────────────────────────
+
+#[test]
+fn music_flags_reach_the_startup_input() {
+    let mut args = sample_args();
+    args.model = None;
+    args.music_model = Some(std::env::temp_dir().to_string_lossy().into_owned());
+    args.music_lm_variant = Some("small".to_string());
+    args.music_loop_depth = Some(1);
+    args.music_request_timeout_secs = 7;
+    let input = build_startup_input(args).expect("music-only input resolves");
+    assert!(input.model_path.as_os_str().is_empty());
+    assert!(input.music_model_path.is_some());
+    assert_eq!(
+        input.music_load_options.lm_variant.as_deref(),
+        Some("small")
+    );
+    assert_eq!(input.music_load_options.loop_depth, Some(1));
+    assert_eq!(input.music_request_timeout_secs, 7);
+}
+
+#[test]
+fn the_memory_preflight_checks_the_music_checkpoint() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut args = sample_args();
+    args.music_model = Some(dir.path().to_string_lossy().into_owned());
+    let input = build_startup_input(args).expect("resolve");
+    run_music_memory_preflight(None, &input, 0).expect("off by default");
+    let error = run_music_memory_preflight(Some(true), &input, 0).expect_err("no checkpoint");
+    assert!(
+        error.to_string().contains("no music generation family"),
+        "{error:#}"
+    );
 }

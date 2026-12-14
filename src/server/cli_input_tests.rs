@@ -86,6 +86,9 @@ fn sample_input() -> ServerStartupInput {
         audio_request_timeout_secs: 120,
         embedding_model_path: None,
         image_model_path: None,
+        music_model_path: None,
+        music_load_options: crate::musicgen::MusicLoadOptions::default(),
+        music_request_timeout_secs: 1800,
         embedding_batch_size: 16,
         embedding_max_length: None,
         embedding_queue_depth: 8,
@@ -3036,6 +3039,30 @@ fn a_model_source_keeps_the_two_model_shape() {
         crate::server::config::EmbeddingServingMode::Any
     );
     assert_eq!(startup.model_path, PathBuf::from("models/foo"));
+}
+
+#[test]
+fn music_model_without_a_model_source_selects_music_only_serving() {
+    let mut input = image_only_input();
+    input.image_model_path = None;
+    input.music_model_path = Some(PathBuf::from("models/a-song-model"));
+    input.music_request_timeout_secs = 7;
+    let startup = input.into_startup_config().expect("resolves");
+    assert_eq!(
+        startup.embedding_serving_mode,
+        crate::server::config::EmbeddingServingMode::MusicOnly
+    );
+    assert_eq!(startup.music_request_timeout_secs, 7);
+    assert!(startup.music_model_path.is_some());
+
+    let mut input = image_only_input();
+    input.music_model_path = Some(PathBuf::from("models/a-song-model"));
+    let Err(error) = input.into_startup_config() else {
+        panic!("two side models need a chat model");
+    };
+    let message = error.to_string();
+    assert!(message.contains("--image-model"), "{message}");
+    assert!(message.contains("--music-model"), "{message}");
 }
 
 #[test]

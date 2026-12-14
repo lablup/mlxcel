@@ -40,13 +40,25 @@ fn stopped_mid_decode(
     prompt_len: usize,
     decode_steps: usize,
 ) -> (BatchScheduler, Arc<PromptCacheStore>, SequenceInfo, usize) {
+    stopped_mid_decode_with_history(prompt_len, decode_steps, None)
+}
+
+/// [`stopped_mid_decode`] for a chat turn whose history boundary is the
+/// first `history_len` prompt tokens, or a raw completion when `None`.
+pub(super) fn stopped_mid_decode_with_history(
+    prompt_len: usize,
+    decode_steps: usize,
+    history_len: Option<usize>,
+) -> (BatchScheduler, Arc<PromptCacheStore>, SequenceInfo, usize) {
     let store = test_store();
     let mut sched = scheduler(store.clone());
     let (tx, _rx) = mpsc::channel();
     let mut opts = options();
     opts.ignore_eos = true;
     opts.max_tokens = 64;
-    opts.prompt_cache_ctx = Some(cache_ctx());
+    let mut ctx = cache_ctx();
+    ctx.history_prefix_tokens = history_len.map(|len| prompt(prompt_len)[..len].to_vec());
+    opts.prompt_cache_ctx = Some(ctx);
     sched.enqueue_request(
         "prompt".to_string(),
         Some(prompt(prompt_len)),
@@ -81,7 +93,7 @@ fn stopped_mid_decode(
     (sched, store, seq, offset)
 }
 
-fn finish_as_burst(sched: &mut BatchScheduler, seq: &SequenceInfo, generated: &[i32]) {
+pub(super) fn finish_as_burst(sched: &mut BatchScheduler, seq: &SequenceInfo, generated: &[i32]) {
     sched.finish_speculative_b1(BurstFinalized {
         seq_id: seq.seq_id,
         tokens_generated: generated.len(),
@@ -195,12 +207,13 @@ fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
     assert_eq!(burst_donation_key(14, 10, &generated, true), None);
 }
 
-/// The once-per-process INFO log fires only for a burst chat turn whose
-/// snapshot cannot be truncated (recurrent state or a wrapped sliding ring) and
-/// whose history boundary lies strictly inside the prompt (issue #3909). A raw
-/// completion (no boundary), a truncatable or dense-KV family, a paged sliding
-/// family, a burst whose prefill stored the boundary snapshot (issue #3922),
-/// and a boundary the prompt does not start with stay silent.
+/// The once-per-process INFO log fires only for a burst chat turn of a
+/// snapshot family whose history boundary lies strictly inside the prompt
+/// (issues #3909, #3934): such a turn stores no end-of-generation entry, so
+/// without a captured boundary it leaves the next turn nothing of its own. A
+/// raw completion (no boundary), a detached-KV family, a paged sliding family,
+/// a burst whose prefill stored the boundary snapshot (issue #3922), and a
+/// boundary the prompt does not start with stay silent.
 #[test]
 fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     use super::burst_donation::burst_misses_history_boundary;
@@ -218,8 +231,7 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     assert!(!burst_misses_history_boundary(
         true, false, false, None, &prompt
     ));
-    // Dense-KV family, or a snapshot state that can be cut back (Mellum
-    // below its window): the end-of-generation entry is restored truncated.
+    // Detached-KV family: it keeps its end-of-generation entry.
     assert!(!burst_misses_history_boundary(
         false,
         false,
@@ -274,7 +286,7 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
 /// longer prompt wraps the rotating ring and no snapshot of it can be
 /// truncated) with its bundled MTP head as the drafter, the B=1 burst forced
 /// on, and the prompt cache installed.
-fn mellum_burst_scheduler(
+pub(super) fn mellum_burst_scheduler(
     store: Arc<PromptCacheStore>,
     drafter: &std::path::Path,
 ) -> BatchScheduler {
@@ -319,18 +331,20 @@ fn mellum_burst_scheduler(
     sched
 }
 
-/// Run one chat request to completion, speculative rounds included.
-fn run_mellum_chat(
+/// Run one request to completion, speculative rounds included: a chat turn
+/// when `history` names its history boundary, a raw completion when `None`.
+pub(super) fn run_mellum_chat(
     sched: &mut BatchScheduler,
     prompt_tokens: &[i32],
-    history: &[i32],
+    history: Option<&[i32]>,
+    max_tokens: usize,
 ) -> crate::server::model_provider::GenerationResult {
     let (tx, rx) = mpsc::channel();
     let mut opts = options();
     opts.ignore_eos = true;
-    opts.max_tokens = 4;
+    opts.max_tokens = max_tokens;
     let mut ctx = cache_ctx();
-    ctx.history_prefix_tokens = Some(history.to_vec());
+    ctx.history_prefix_tokens = history.map(<[i32]>::to_vec);
     opts.prompt_cache_ctx = Some(ctx);
     sched.enqueue_request(
         "prompt".to_string(),
@@ -378,7 +392,7 @@ fn chat_turn_after_a_burst_adopts_the_boundary_snapshot() {
     // The history (10 tokens) is longer than the 4-token window.
     let turn1 = prompt(16);
     let history = &turn1[..10];
-    let first = run_mellum_chat(&mut sched, &turn1, history);
+    let first = run_mellum_chat(&mut sched, &turn1, Some(history), 4);
     assert!(
         first.speculative.is_some(),
         "turn 1 must run as an MTP burst, not classic decode"
@@ -389,10 +403,67 @@ fn chat_turn_after_a_burst_adopts_the_boundary_snapshot() {
     // with turn 1 and nothing after it.
     let mut turn2 = history.to_vec();
     turn2.extend([5, 4, 3, 2, 1, 0, 5, 4]);
-    let second = run_mellum_chat(&mut sched, &turn2, history);
+    let second = run_mellum_chat(&mut sched, &turn2, Some(history), 4);
     assert_eq!(
         second.cached_tokens,
         history.len(),
         "turn 2 resumes from the boundary snapshot turn 1's burst stored"
+    );
+}
+
+/// The origin and length of the snapshot a lookup of `tokens` would adopt,
+/// read without counting a lookup.
+pub(super) fn peek_origin(
+    sched: &BatchScheduler,
+    store: &PromptCacheStore,
+    tokens: &[i32],
+) -> Option<(SnapshotOrigin, usize)> {
+    let ctx = cache_ctx();
+    let key =
+        BatchScheduler::compose_prompt_cache_key(&ctx, tokens, sched.rope_regime_for(tokens.len()));
+    store
+        .peek_snapshot_prefix(&key, tokens)
+        .map(|(entry, matched)| (entry.origin, matched))
+}
+
+/// A burst chat turn with a history boundary stores no end-of-generation
+/// entry, so a next turn whose render extends turn 1's prompt and reply
+/// adopts the boundary snapshot (issue #3934). Before, the burst stored a
+/// `Completion` entry keyed by the prompt and the reply its state covers, the
+/// longest stored prefix of turn 2, and turn 2 adopted those decode-written
+/// rows (23 tokens here), which no cold run reproduces (#3040).
+#[test]
+fn extending_chat_turn_after_a_burst_adopts_the_boundary_not_a_completion() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let dir = tempfile::tempdir().expect("tempdir");
+    crate::models::mellum_mtp_drafter::tests::write_target_checkpoint(dir.path(), 1);
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let turn1 = prompt(16);
+    let history = &turn1[..10];
+    let first = run_mellum_chat(&mut sched, &turn1, Some(history), 8);
+    assert!(first.speculative.is_some(), "turn 1 runs as an MTP burst");
+
+    // Turn 2 renders turn 1's prompt and reply, then its own text.
+    let mut history2 = turn1.clone();
+    history2.extend_from_slice(&first.generated_token_ids);
+    history2.push(4);
+    let mut turn2 = history2.clone();
+    turn2.extend([3, 2, 1]);
+    turn2.extend([5, 6]);
+    assert_eq!(
+        peek_origin(&sched, &store, &turn2),
+        Some((SnapshotOrigin::Boundary, history.len())),
+        "turn 1 stored its boundary snapshot and no Completion entry"
+    );
+
+    let boundary2 = turn2.len() - 2;
+    let second = run_mellum_chat(&mut sched, &turn2, Some(&turn2[..boundary2]), 8);
+    assert_eq!(
+        second.cached_tokens,
+        history.len(),
+        "turn 2 resumes from turn 1's history boundary"
     );
 }

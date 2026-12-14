@@ -33,10 +33,12 @@ use std::path::Path;
 /// `Qwen4Tokenizer.pat_str`, verbatim (alternatives joined in the order the
 /// reference lists them).
 ///
+/// Used by: Qwen4 tiktoken files, `load_qwen3_5_tokenizer`
+///
 /// It differs from the HunYuan pattern in two places: letter runs take
 /// combining marks (`[\p{L}\p{M}]+`), and the punctuation run excludes them
 /// (`[^\s\p{L}\p{M}\p{N}]`), so a mark stays with the letter before it.
-pub(super) const QWEN4_PAT: &str = concat!(
+pub(in crate::tokenizer) const QWEN4_PAT: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
     r"|\p{N}",

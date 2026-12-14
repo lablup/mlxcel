@@ -332,9 +332,10 @@ impl RouterState {
         let startup_live = Arc::new(startup_settings);
         let current_live = Arc::new(RwLock::new(startup_live.clone()));
 
-        let think_controls = ThinkControls::for_model(
+        let think_controls = ThinkControls::for_tokenizer(
             chat_template.qwen4_segments().is_some(),
             &tokenizer.infer_thinking_markers_with_template(Some(chat_template.template_source())),
+            &tokenizer,
         );
 
         Ok(Self {

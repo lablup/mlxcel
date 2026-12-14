@@ -559,6 +559,14 @@ fn main() -> Result<()> {
     );
     let n_chunks = ((ids.len() - trace_start - 1) / chunk_tokens).min(max_chunks);
     anyhow::ensure!(n_chunks > 0, "text too short: {} tokens", ids.len());
+    if let Some(limit) = model.position_limit() {
+        // The context, its BOS anchor and the traced tokens of one sequence.
+        let traced = if contiguous { n_chunks } else { 1 }.saturating_mul(chunk_tokens);
+        anyhow::ensure!(
+            prefill.saturating_add(traced) < limit,
+            "a traced sequence must stay below {limit} tokens, the positions this model has"
+        );
+    }
 
     // Same BOS anchoring as `examples/perplexity`, and for the same reason
     // (#686): the Gemma family collapses on a BOS-less window, so a

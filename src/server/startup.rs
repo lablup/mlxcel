@@ -271,6 +271,14 @@ pub struct ServerStartupConfig {
     /// Read only at startup, so it is not mirrored into `ServerConfig` (and
     /// stays out of the runtime-settings schema).
     pub image_model_path: Option<PathBuf>,
+    /// `--music-model`: music checkpoint served on `/v1/audio/music`. Like the
+    /// two fields after it, read only at startup and not mirrored into
+    /// `ServerConfig`.
+    pub music_model_path: Option<PathBuf>,
+    /// `--music-lm-variant` and `--music-loop-depth`.
+    pub music_load_options: crate::musicgen::MusicLoadOptions,
+    /// `--music-request-timeout-secs`; 0 means the default.
+    pub music_request_timeout_secs: u64,
     /// `--embedding-batch-size`. Forwarded to
     /// [`super::config::ServerConfig::embedding_batch_size`].
     pub embedding_batch_size: usize,
@@ -793,6 +801,9 @@ impl Default for ServerStartupConfig {
             audio_request_timeout_secs: crate::server::config::DEFAULT_AUDIO_REQUEST_TIMEOUT_SECS,
             embedding_model_path: None,
             image_model_path: None,
+            music_model_path: None,
+            music_load_options: crate::musicgen::MusicLoadOptions::default(),
+            music_request_timeout_secs: crate::server::config::DEFAULT_MUSIC_REQUEST_TIMEOUT_SECS,
             embedding_batch_size: crate::server::config::DEFAULT_EMBEDDING_BATCH_SIZE,
             embedding_max_length: None,
             embedding_queue_depth: crate::server::config::DEFAULT_EMBEDDING_QUEUE_DEPTH,
@@ -1818,7 +1829,7 @@ pub(super) fn resolve_chat_template(
 /// without a tokenizer: a failed side-model load (embedding, Whisper) only
 /// logs and leaves its routes answering 501.
 ///
-/// - Image-only serving (#2825): there is no chat checkpoint at all, and
+/// - A sole side model (#2825, #3942): there is no chat checkpoint at all, and
 ///   every route that would read the tokenizer refuses in this mode.
 /// - Kokoro: a phoneme-input TTS model that ships no tokenizer file. It reads
 ///   its phoneme vocab from `config.json` and serves `/v1/audio/speech`
@@ -1834,11 +1845,11 @@ pub(super) fn resolve_chat_template(
 /// tokenizer would then start and serve nothing instead of failing at startup.
 fn chat_front_unused(
     model_path: &Path,
-    image_only: bool,
+    no_chat: bool,
     serving_mode: crate::distributed::disaggregated::ServingMode,
 ) -> bool {
-    // Image-only has an empty model path, so it never reaches detection.
-    image_only
+    // The model path is empty then, so it never reaches detection.
+    no_chat
         || (serving_mode == crate::distributed::disaggregated::ServingMode::Hybrid
             && is_genuine_kokoro_checkpoint(model_path))
 }
@@ -3616,7 +3627,7 @@ fn is_loopback_bind_host(host: &str) -> bool {
 fn validate_mcp_startup(
     startup: &ServerStartupConfig,
     api_keys: &crate::server::ApiKeys,
-    image_only: bool,
+    no_chat: bool,
 ) -> Result<()> {
     if startup.mcp.is_none() {
         return Ok(());
@@ -3643,7 +3654,7 @@ fn validate_mcp_startup(
             || startup.models_preset.is_some()
             || startup.webui_enabled);
     anyhow::ensure!(
-        !router_mode && !image_only,
+        !router_mode && !no_chat,
         "--mcp-tools is served by a single-model server only: the server-side MCP tool loop \
          runs beside one loaded chat model. Start mlxcel-server with a model argument, or \
          remove --mcp-tools and the MCP server configuration"
@@ -3913,20 +3924,21 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // The model worker reads it when it plans CUDA memory (#3664).
     crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);
 
-    // `--image-model` with no `-m` (#2825): no chat checkpoint exists, so
+    // `--image-model` or `--music-model` with no `-m` (#2825, #3942): no chat
+    // checkpoint exists, so
     // `model_path` is empty. Every consumer of it below is either skipped or
     // guarded so the router branch, model facts and media detection cannot
     // read the working directory in place of a checkpoint.
-    let image_only =
-        startup.embedding_serving_mode == crate::server::config::EmbeddingServingMode::ImageOnly;
-    if image_only {
+    let sole_model_routes = startup.embedding_serving_mode.sole_model_routes();
+    let no_chat = sole_model_routes.is_some();
+    if let Some(routes) = sole_model_routes {
         // The tensor- and pipeline-parallel planners read the chat checkpoint
         // to derive a shard plan, and there is none here. Refuse rather than
         // silently start a single-rank server.
         anyhow::ensure!(
             startup.tp_size == 1 && startup.pp_layers.is_none() && startup.pp_auto.is_none(),
-            "tensor and pipeline parallelism require a chat model loaded with -m; \
-             --image-model without -m serves image generation only"
+            "tensor and pipeline parallelism require a chat model loaded with -m; without it \
+             this server serves only {routes}"
         );
     }
 
@@ -3965,7 +3977,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     )?;
     // Server-side MCP tool loop (#1457): refused before any child process
     // starts and before the model loads.
-    validate_mcp_startup(&startup, &api_keys, image_only)?;
+    validate_mcp_startup(&startup, &api_keys, no_chat)?;
     if !api_keys.is_empty() {
         // Never the key material itself: a count is all an operator needs to
         // confirm the file was read, and it is all a log should ever carry.
@@ -4033,7 +4045,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // wiring); the chat provider skips its worker for this model type, the
     // text warmup is skipped, and the chat routes answer 501 naming the
     // socket.
-    let is_voicechat = !image_only
+    let is_voicechat = !no_chat
         && matches!(
             crate::models::get_model_type(&startup.model_path),
             Ok(crate::models::ModelType::NemotronVoiceChat)
@@ -4053,7 +4065,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // `serve_remote_pipeline_stage` branch below) all load `startup.model_path`.
     // Unaffected model families and an explicit `MLX_USE_CUDA_GRAPHS` operator
     // override are left untouched.
-    if !image_only {
+    if !no_chat {
         crate::loading::maybe_disable_cuda_graphs_for_model_for_path(&startup.model_path);
         validate_muse_glimmer_unsupported_startup(&startup)?;
         validate_sensenova_loop_unsupported_startup(&startup)?;
@@ -4129,7 +4141,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
 
     validate_parallel_context_startup(&startup)?;
     validate_pipeline_parallel_startup(&startup)?;
-    let tp_support = if image_only {
+    let tp_support = if no_chat {
         None
     } else {
         Some(resolve_tensor_parallel_runtime_support(&startup)?)
@@ -4394,7 +4406,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // The router branch below is unreachable for image-only serving because a
     // router selector is a startup error alongside `--image-model` without `-m`.
     let (tokenizer, chat_template) =
-        if chat_front_unused(&startup.model_path, image_only, config.serving_mode) {
+        if chat_front_unused(&startup.model_path, no_chat, config.serving_mode) {
             (
                 crate::tokenizer::MlxcelTokenizer::empty(),
                 ChatTemplateProcessor::default(),
@@ -4479,18 +4491,20 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     let batch_metrics = Arc::new(BatchMetrics::new());
     let batch_observability = Arc::new(BatchObservability::new());
 
-    // The id an image-only server answers to: the first `--alias` entry, else
-    // the image checkpoint's directory name. The chat provider, `AppState`'s
-    // display id and the image provider all report this one value (#2825).
-    let served_image_id = startup.model_alias.clone().unwrap_or_else(|| {
+    // The id a server without a chat model answers to: the first `--alias`
+    // entry, else the side checkpoint's directory name. The chat provider,
+    // `AppState`'s display id and the side provider all report this one value
+    // (#2825).
+    let sole_model_id = startup.model_alias.clone().unwrap_or_else(|| {
         startup
             .image_model_path
             .as_deref()
+            .or(startup.music_model_path.as_deref())
             .map(side_model_id_for_path)
             .unwrap_or_default()
     });
 
-    let prompt_cache_store = if image_only {
+    let prompt_cache_store = if no_chat {
         // No chat worker exists to donate or adopt a prefix (#2825).
         None
     } else {
@@ -4500,12 +4514,13 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // `--timeout` is validated inside `new_with_server_config_and_prompt_cache` and
     // the resolved `Duration` is stashed on `ModelProvider`, where it flows into the drain loops.
     // A zero value triggers a logged warning and falls back to the 300 s default.
-    let model_provider = Arc::new(if image_only {
-        ModelProvider::new_without_chat_model_for_image(
-            served_image_id.clone(),
-            "Chat generation is disabled: this server was started with --image-model and no -m \
-             and serves only /v1/images/generations and /v1/images/edits"
-                .to_string(),
+    let model_provider = Arc::new(if let Some(routes) = sole_model_routes {
+        ModelProvider::new_without_chat_model_for_side_model(
+            sole_model_id,
+            format!(
+                "Chat generation is disabled: this server was started without -m and serves only \
+                 {routes}"
+            ),
             &config,
             batch_metrics.clone(),
             batch_observability.clone(),
@@ -4629,6 +4644,12 @@ impl SideWorkerProvider for Arc<dyn crate::server::image_model::ImageModelProvid
     }
 }
 
+impl SideWorkerProvider for Arc<dyn crate::server::music_model::MusicModelProvider> {
+    fn shutdown_and_wait(self, timeout: std::time::Duration) -> Result<()> {
+        self.as_ref().shutdown_and_wait(timeout)
+    }
+}
+
 impl SideWorkerProvider for Arc<dyn crate::server::rerank_model::RerankModelProvider> {
     fn shutdown_and_wait(self, timeout: std::time::Duration) -> Result<()> {
         self.as_ref().shutdown_and_wait(timeout)
@@ -4693,11 +4714,10 @@ async fn serve_with_side_model_workers(
         webui_policy,
         model_provider,
     } = inputs;
-    let image_only =
-        config.embedding_serving_mode == crate::server::config::EmbeddingServingMode::ImageOnly;
+    let no_chat = config.embedding_serving_mode.sole_model_routes().is_some();
     // Warmup generates a chat token, and image-only has no chat worker to run
     // it on (#2825).
-    if startup.warmup && !image_only {
+    if startup.warmup && !no_chat {
         run_startup_warmup(&startup.model_path, model_provider.as_ref());
     }
 
@@ -4772,8 +4792,7 @@ async fn serve_with_side_model_workers(
         } else {
             config.audio_request_timeout_secs
         });
-    let audio_model: Option<Arc<dyn crate::server::audio_model::AudioModelProvider>> = if image_only
-    {
+    let audio_model: Option<Arc<dyn crate::server::audio_model::AudioModelProvider>> = if no_chat {
         // Empty model path: no checkpoint to classify (#2825).
         None
     } else {
@@ -4909,6 +4928,10 @@ async fn serve_with_side_model_workers(
     if let Some(provider) = &image_model {
         side_workers.push(SideWorkerExit::new("image", Arc::clone(provider)));
     }
+    let music_model = resolve_music_provider(&startup, config.audio_queue_depth)?;
+    if let Some(provider) = &music_model {
+        side_workers.push(SideWorkerExit::new("music", Arc::clone(provider)));
+    }
     // Rerank wiring (#1356) follows the same rule, with one addition: a
     // generative reranker's checkpoint is indistinguishable from a chat
     // model's, so `--reranker-model` is the only way to reach it and naming
@@ -4953,6 +4976,7 @@ async fn serve_with_side_model_workers(
         embedding_model.is_some(),
         rerank_model.is_some(),
         image_model.is_some(),
+        music_model.is_some(),
     )?;
 
     // The MCP servers start last (#1457), once the model is loaded and the
@@ -4982,6 +5006,7 @@ async fn serve_with_side_model_workers(
     .with_audio_model(audio_model)
     .with_embedding_model(embedding_model)
     .with_image_model(image_model)
+    .with_music_model(music_model)
     .with_rerank_model(rerank_model)
     .with_decision_model(decision_model)
     .with_realtime_engine(realtime_engine);
@@ -5123,6 +5148,7 @@ pub(crate) fn check_serving_mode(
     has_embedding: bool,
     has_rerank: bool,
     has_image: bool,
+    has_music: bool,
 ) -> Result<()> {
     use crate::server::config::EmbeddingServingMode;
     match config.embedding_serving_mode {
@@ -5130,6 +5156,7 @@ pub(crate) fn check_serving_mode(
         EmbeddingServingMode::EmbeddingOnly if has_embedding => Ok(()),
         EmbeddingServingMode::RerankOnly if has_rerank => Ok(()),
         EmbeddingServingMode::ImageOnly if has_image => Ok(()),
+        EmbeddingServingMode::MusicOnly if has_music => Ok(()),
         EmbeddingServingMode::EmbeddingOnly => anyhow::bail!(
             "--embeddings restricts this server to embedding requests, but no embedding \
              checkpoint was loaded: pass an embedding checkpoint to -m, or name one with \
@@ -5145,6 +5172,10 @@ pub(crate) fn check_serving_mode(
         EmbeddingServingMode::ImageOnly => anyhow::bail!(
             "--image-model without -m restricts this server to image generation, but no image \
              checkpoint was loaded: pass --image-model <path> (or set MLXCEL_IMAGE_MODEL)."
+        ),
+        EmbeddingServingMode::MusicOnly => anyhow::bail!(
+            "--music-model without -m restricts this server to music generation, but no music \
+             checkpoint was loaded: pass --music-model <path> (or set MLXCEL_MUSIC_MODEL)."
         ),
     }
 }
@@ -5198,6 +5229,52 @@ fn side_model_id_for_path(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Served id of an `--image-model` or `--music-model` checkpoint: the first
+/// `--alias` entry when it is the server's only model, its directory name next
+/// to a chat model (#2825).
+fn generation_side_model_id(startup: &ServerStartupConfig, path: &Path) -> String {
+    startup
+        .embedding_serving_mode
+        .sole_model_routes()
+        .and_then(|_| startup.model_alias.clone())
+        .unwrap_or_else(|| side_model_id_for_path(path))
+}
+
+/// Spawn the music worker for `--music-model`, if given. Like `--image-model`
+/// it is an explicit side model, so a checkpoint that does not load is a
+/// startup error.
+fn resolve_music_provider(
+    startup: &ServerStartupConfig,
+    queue_depth: usize,
+) -> Result<Option<Arc<dyn crate::server::music_model::MusicModelProvider>>> {
+    let Some(path) = startup.music_model_path.as_deref() else {
+        return Ok(None);
+    };
+    let model_id = generation_side_model_id(startup, path);
+    tracing::info!(
+        path = %path.display(),
+        model_id = %model_id,
+        "Loading music model for /v1/audio/music"
+    );
+    let timeout = match startup.music_request_timeout_secs {
+        0 => crate::server::config::DEFAULT_MUSIC_REQUEST_TIMEOUT_SECS,
+        seconds => seconds,
+    };
+    let provider = crate::server::music_model::MusicWorkerProvider::load(
+        path,
+        startup.music_load_options.clone(),
+        model_id,
+        queue_depth,
+        std::time::Duration::from_secs(timeout),
+    )
+    .with_context(|| format!("failed to load --music-model {}", path.display()))?;
+    tracing::info!(
+        family = provider.family(),
+        "Music model ready on /v1/audio/music"
+    );
+    Ok(Some(Arc::new(provider)))
+}
+
 /// Spawn the image worker for `--image-model`, if given.
 ///
 /// The checkpoint is classified from its JSON metadata and built on the worker
@@ -5209,18 +5286,7 @@ fn resolve_image_provider(
     let Some(path) = startup.image_model_path.as_deref() else {
         return Ok(None);
     };
-    // Image-only serving reports the first `--alias` entry as the served id;
-    // the two-model shape keeps the checkpoint's directory name (#2825).
-    let model_id = if startup.embedding_serving_mode
-        == crate::server::config::EmbeddingServingMode::ImageOnly
-    {
-        startup
-            .model_alias
-            .clone()
-            .unwrap_or_else(|| side_model_id_for_path(path))
-    } else {
-        side_model_id_for_path(path)
-    };
+    let model_id = generation_side_model_id(startup, path);
     tracing::info!(
         path = %path.display(),
         model_id = %model_id,

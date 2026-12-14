@@ -813,7 +813,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 
                 // The dispatch thread refuses an over-long text prompt before
                 // SSE headers against the bound this scheduler enforces (#2877).
-                batch_metrics.publish_prompt_admission_bound(effective_max_kv_size);
+                batch_metrics
+                    .publish_prompt_admission_bound(model.bounded_context(effective_max_kv_size));
 
                 tracing::info!(
                     "Starting BatchScheduler (max_batch_size={}, \
@@ -1027,11 +1028,16 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // layers and, since `sum min(window + piece, len_i)` over
                 // sequences sharing `ctx` tokens peaks at
                 // `min(batch * (window + piece), ctx)`, for the sliding ones.
+                // A fixed position table also caps what one slot is sized for.
+                // `effective_max_kv_size` keeps the configured value: under
+                // --kv-unified it is the budget every slot shares, and one
+                // sequence's limit must not shrink that.
                 let plan_ctx = unified_plan_ctx(
                     sched_config.kv_unified,
                     effective_max_kv_size,
                     effective_max_batch_size,
-                );
+                )
+                .and_then(|ctx| model.bounded_context(Some(ctx)));
 
                 // #3664: the CUDA server plans memory once at startup and turns
                 // the `auto` KV budget into the measured byte budget.
@@ -1089,7 +1095,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // into a second slab on longer contexts and decode left the
                 // fused paged kernels, with most of the budget unused.
                 let slab_ctx = plan_ctx.or_else(|| {
-                    planned.and_then(|_| crate::read_model_context_window(&model_path))
+                    planned.and_then(|_| {
+                        model
+                            .bounded_context(None)
+                            .or_else(|| crate::read_model_context_window(&model_path))
+                    })
                 });
                 let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
                     &model_path,
@@ -1427,6 +1437,10 @@ fn run_startup_memory_plan(
     let profile_tokens = sched_config
         .max_batch_prefill_tokens
         .map_or(chunk, |cap| cap.clamp(1, chunk));
+    // A chunk override can exceed the positions a model has.
+    let profile_tokens = model
+        .position_limit()
+        .map_or(profile_tokens, |limit| profile_tokens.min(limit));
     let plan = memory_plan::plan_worker_memory(
         model,
         memory_plan::WorkerPlanRequest {

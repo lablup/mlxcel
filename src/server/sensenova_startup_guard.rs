@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup refusals for SenseNova-Loop (`sensenova_loop`, #3217).
+//! Startup refusals for the looped Qwen 3.5 families: SenseNova-Loop
+//! (`sensenova_loop`, #3217) and the ACE-Music language model (#3938).
 //!
 //! The speculative round loops (MTP, DFlash, full-model drafters), the
 //! tensor-parallel runtime and pipeline stages all run the Qwen 3.5 decoder
-//! over its physical layers once each, without the loop and the mHC router.
+//! over its physical layers once each, without the loop.
 //! The worker's own dispatch would only decline a drafter and fall back to
 //! classic decode, so the pairing is refused here, by name, before the model
 //! loads.
@@ -26,18 +27,17 @@ use anyhow::Result;
 use super::ServerStartupConfig;
 
 /// Refuse a draft model, tensor parallelism or pipeline parallelism on a
-/// SenseNova-Loop checkpoint; every other model passes.
+/// looped checkpoint; every other model passes. Named after the first family;
+/// [`crate::models::looped_runtime`] holds the list.
 ///
 /// Used by: `start_server` and the WebUI next-load profile admission.
 pub(crate) fn validate_sensenova_loop_unsupported_startup(
     startup: &ServerStartupConfig,
 ) -> Result<()> {
-    if !matches!(
-        crate::models::get_model_type(&startup.model_path),
-        Ok(crate::models::ModelType::SenseNovaLoopVLM)
-    ) {
+    // An unreadable checkpoint is reported by the loader.
+    let Ok(model_type) = crate::models::get_model_type(&startup.model_path) else {
         return Ok(());
-    }
+    };
     let speculative = startup.draft_model_path.is_some()
         || startup.draft_kind.is_some()
         || startup.draft_block_size.is_some();
@@ -45,7 +45,8 @@ pub(crate) fn validate_sensenova_loop_unsupported_startup(
         || startup.pp_auto.is_some()
         || startup.pp_peer
         || startup.enable_elastic_pp;
-    match crate::models::sensenova_loop::unsupported_runtime_reason(
+    match crate::models::looped_runtime::unsupported_runtime_reason(
+        model_type,
         speculative,
         startup.tp_size > 1,
         pipeline,
@@ -119,5 +120,31 @@ mod tests {
             ..ServerStartupConfig::default()
         };
         validate_sensenova_loop_unsupported_startup(&drafted).expect("not this family");
+    }
+}
+
+#[cfg(test)]
+mod ace_music_tests {
+    use super::validate_sensenova_loop_unsupported_startup as validate;
+    use crate::server::ServerStartupConfig;
+
+    #[test]
+    fn a_drafter_is_refused_for_a_directory_with_a_loop() {
+        let dir = tempfile::tempdir().expect("temp model dir");
+        let config = r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text"}}"#;
+        std::fs::write(dir.path().join("config.json"), config).expect("config.json");
+        let mut startup = ServerStartupConfig {
+            model_path: dir.path().to_path_buf(),
+            draft_kind: Some("mtp".to_string()),
+            ..ServerStartupConfig::default()
+        };
+        validate(&startup).expect("plain Qwen 3.5 takes a drafter");
+
+        std::fs::create_dir(dir.path().join("loop")).expect("loop dir");
+        std::fs::write(dir.path().join("loop/config.json"), "{}").expect("loop config");
+        let error = validate(&startup).expect_err("refused").to_string();
+        assert!(error.contains("ACE-Music"), "{error}");
+        startup.draft_kind = None;
+        validate(&startup).expect("a plain launch");
     }
 }

@@ -771,6 +771,9 @@ pub(crate) trait ModelDetectionProbes {
     /// demote a config-declared VLM to its text route, so a probe that cannot
     /// read the weights answers `true` and keeps the config decision.
     fn vlm_has_vision_weights(&self, model_path: &Path) -> Result<bool>;
+    /// Whether the checkpoint carries the `loop/` directory of an ACE-Music
+    /// language model, whose config is otherwise a plain Qwen 3.5 one (#3938).
+    fn has_ace_music_loop(&self, model_path: &Path) -> bool;
 }
 
 struct FullFilesystemDetectionProbes;
@@ -806,6 +809,10 @@ impl ModelDetectionProbes for FullFilesystemDetectionProbes {
 
     fn vlm_has_vision_weights(&self, model_path: &Path) -> Result<bool> {
         Ok(checkpoint_weight_prefix_scan(model_path, VLM_VISION_WEIGHT_PREFIXES) != Some(false))
+    }
+
+    fn has_ace_music_loop(&self, model_path: &Path) -> bool {
+        super::ace_music_loop::has_loop(model_path)
     }
 }
 
@@ -910,6 +917,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
     // report a missing key.
     if v["model_type"].is_null()
         && let Some(redirect) = crate::imagegen::image_checkpoint_redirect_error(model_path)
+            .or_else(|| crate::musicgen::music_checkpoint_redirect_error(model_path))
     {
         return Err(redirect);
     }
@@ -987,6 +995,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "qwen3" => Ok(ModelType::Qwen3),
         "qwen3_moe" => Ok(ModelType::Qwen3Moe),
         "qwen3_next" | "qwen3next" => Ok(ModelType::Qwen3Next),
+        // Before the plain routes: running the loop's layers once each gives
+        // wrong output without an error.
+        "qwen3_5" | "qwen3_5_text" if probes.has_ace_music_loop(model_path) => {
+            Ok(ModelType::AceMusicLM)
+        }
         "qwen3_5" => detect_text_or_vlm_by_weights(
             v,
             model_path,

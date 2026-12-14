@@ -163,6 +163,41 @@ pub fn normalize(route: Route, stream: bool, raw: &str) -> Reply {
     }
 }
 
+/// The body text a streamed Chat or Responses reply delivered after its
+/// first tool call, in delta order. `None` for a reply without a call, for a
+/// non-streamed reply, whose layout the route fixes (Responses puts the
+/// `function_call` item before the `message`, Messages puts `text` before
+/// `tool_use`) whatever order the model wrote, and for a Messages stream,
+/// which emits its `tool_use` blocks when the reply closes.
+pub fn text_after_call(route: Route, stream: bool, raw: &str) -> Option<String> {
+    if !stream || route == Route::Messages {
+        return None;
+    }
+    let mut after = String::new();
+    let mut seen_call = false;
+    for event in sse_events(raw) {
+        let text = match route {
+            Route::Chat => {
+                let delta = &event["choices"][0]["delta"];
+                seen_call |= delta["tool_calls"].is_array();
+                delta["content"].as_str()
+            }
+            Route::Responses => {
+                seen_call |= event["type"] == "response.output_item.added"
+                    && event["item"]["type"] == "function_call";
+                (event["type"] == "response.output_text.delta")
+                    .then(|| event["delta"].as_str())
+                    .flatten()
+            }
+            Route::Messages => None,
+        };
+        if seen_call {
+            after.push_str(text.unwrap_or_default());
+        }
+    }
+    seen_call.then_some(after)
+}
+
 fn parse(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|err| panic!("reply is not JSON ({err}): {raw}"))
 }

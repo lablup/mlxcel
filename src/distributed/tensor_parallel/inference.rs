@@ -141,8 +141,14 @@ fn read_model_config(model_dir: &Path) -> Result<Value> {
     let config_str = std::fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read {}", config_path.display()))?;
     let config_str = sanitize_config_json(&config_str);
-    serde_json::from_str::<Value>(&config_str)
-        .with_context(|| format!("failed to parse {}", config_path.display()))
+    let config = serde_json::from_str::<Value>(&config_str)
+        .with_context(|| format!("failed to parse {}", config_path.display()))?;
+    if config["model_type"].is_null()
+        && let Some(redirect) = crate::musicgen::music_checkpoint_redirect_error(model_dir)
+    {
+        return Err(redirect);
+    }
+    Ok(config)
 }
 
 fn detect_plan_architecture(config: &Value, model_type: ModelType) -> String {
@@ -188,6 +194,8 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // runtime, and the server refuses tensor parallelism for it at
         // startup (#3217). This arm only keeps the dispatch table total.
         ModelType::SenseNovaLoopVLM => "sensenova_loop",
+        // Refused at startup for the same reason (#3938).
+        ModelType::AceMusicLM => "ace_music_lm",
         ModelType::Gemma | ModelType::PaliGemmaVLM => "gemma",
         ModelType::Gemma2 => "gemma2",
         ModelType::Gemma3 | ModelType::Gemma3VLM => "gemma3",

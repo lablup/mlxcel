@@ -758,6 +758,21 @@ pub fn array_to_vec_f32(arr: &MlxArray) -> Vec<f32> {
         .collect()
 }
 
+/// [`array_to_vec_f32`] that returns an MLX exception raised by the evaluation
+/// or the copy as an error instead of aborting the process.
+///
+/// Used by: Kokoro (`src/models/kokoro/ops.rs`), Qwen3-Omni code2wav
+/// (`src/audio/qwen3_omni_moe/code2wav_blocks.rs`), ACE-Music decoder
+/// (`src/musicgen/ace_music/decoder/mod.rs`).
+pub fn try_array_to_vec_f32(arr: &MlxArray) -> Result<Vec<f32>, String> {
+    let bytes = ffi::try_array_to_raw_bytes(&ffi::astype(arr, dtype::FLOAT32))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
 /// Create a causal attention mask with per-sequence left-padding support.
 ///
 /// Mirrors the Python `mlx_lm.models.base.create_causal_mask` with the
@@ -1989,6 +2004,19 @@ pub fn align_to_na_tile_floor(len: usize) -> usize {
     (len / NA_TILE_SIZE) * NA_TILE_SIZE
 }
 
+/// SplitMix64's output for the state `value`: adjacent inputs give unrelated
+/// outputs, which is what deriving one seed from another needs.
+///
+/// Used by: Qwen4ExpPle (n-gram hash multipliers) and StageDecode (one random
+/// key per token of the ACE-Music song stages).
+#[must_use]
+pub fn splitmix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Create a causal attention mask for a tile-aligned padded prefill.
 ///
 /// The input sequence has `actual_len` real tokens followed by `pad_len =
@@ -2170,6 +2198,25 @@ mod prefill_sliding_mask_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first three outputs of the reference generator from state 0.
+    #[test]
+    fn splitmix64_matches_the_reference_sequence() {
+        let state = |step: u64| 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(step);
+        assert_eq!(splitmix64(state(0)), 0xE220_A839_7B1D_CDAF);
+        assert_eq!(splitmix64(state(1)), 0x6E78_9E6A_A1B9_65F4);
+        assert_eq!(splitmix64(state(2)), 0x06C4_5D18_8009_454F);
+    }
+
+    #[test]
+    fn try_array_to_vec_f32_casts_and_reads_row_major() {
+        let x = ffi::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.5], &[2, 3]);
+        // A transposed, half-precision view: not contiguous, not f32.
+        let view = ffi::transpose(&ffi::astype(&x, dtype::FLOAT16));
+        let want = [1.0, 4.0, 2.0, 5.0, 3.0, 6.5];
+        assert_eq!(try_array_to_vec_f32(&view).unwrap(), want);
+        assert_eq!(array_to_vec_f32(&ffi::contiguous(&view, false)), want);
+    }
 
     #[test]
     fn test_slice_axis_basic() {

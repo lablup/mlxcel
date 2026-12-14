@@ -28,8 +28,8 @@ use mlxcel::downloader::{
     set_offline_mode,
 };
 use mlxcel::memory_estimate::{
-    QuantHint, SERVE_PREFLIGHT_REMEDIATION, enforce_preflight, estimate_total_memory,
-    format_estimate,
+    QuantHint, SERVE_PREFLIGHT_REMEDIATION, enforce_preflight, estimate_total_memory, format_bytes,
+    format_estimate, format_pipeline_estimate,
 };
 use mlxcel::server::{
     LlamaModelSourceArgs, StartupNotice, resolve_llama_model_source, superseded_model_notice,
@@ -338,11 +338,12 @@ async fn run_serve_async(mut args: crate::ServeArgs) -> anyhow::Result<()> {
              remove --mcp-tools and the MCP server configuration"
         );
     }
-    // #2825: `--image-model` with no model source serves image generation
-    // alone. `build_startup_input` names any conflicting flag after folding in
+    // #2825, #3942: `--image-model` or `--music-model` with no model source is
+    // served alone. `build_startup_input` names any conflicting flag after folding in
     // the environment aliases; here the decision only needs to skip the chat
     // checkpoint resolution and the memory preflight below.
-    let image_only = args.image_model.is_some() && !has_model_source;
+    let sole_model =
+        (args.image_model.is_some() || args.music_model.is_some()) && !has_model_source;
     // The #1438 migration guard, raised BEFORE model resolution so the old
     // store-root combination fails in milliseconds instead of after a
     // multi-gigabyte download. `into_startup_config` re-checks it for
@@ -355,8 +356,11 @@ async fn run_serve_async(mut args: crate::ServeArgs) -> anyhow::Result<()> {
              variable; to start the router, drop the model argument"
         );
     }
-    if image_only {
-        return start_server(build_startup_input(args)?.into_startup_config()?).await;
+    if sole_model {
+        let preflight = args.estimate_memory.then_some(args.force_memory);
+        let input = build_startup_input(args)?;
+        run_music_memory_preflight(preflight, &input, 0)?;
+        return start_server(input.into_startup_config()?).await;
     }
     if router_mode {
         return start_server(build_startup_input(args)?.into_startup_config()?).await;
@@ -403,9 +407,46 @@ async fn run_serve_async(mut args: crate::ServeArgs) -> anyhow::Result<()> {
     // accepting connections. Refuses to start when total > available
     // unless --force was passed. Skipped when --estimate-memory is
     // off.
-    run_serve_memory_preflight(&args, &model_path)?;
+    let chat_bytes = run_serve_memory_preflight(&args, &model_path)?;
+    let preflight = args.estimate_memory.then_some(args.force_memory);
+    let input = build_startup_input(args)?;
+    run_music_memory_preflight(preflight, &input, chat_bytes)?;
 
-    start_server(build_startup_input(args)?.into_startup_config()?).await
+    start_server(input.into_startup_config()?).await
+}
+
+/// What to try when `--music-model` does not fit.
+const MUSIC_PREFLIGHT_REMEDIATION: &str =
+    "a smaller --music-loop-depth, a smaller --music-lm-variant or a smaller model.";
+
+/// The `--estimate-memory` preflight of `--music-model`, next to a chat model
+/// that takes `chat_bytes`. `preflight` is the value of `--force`, or `None`
+/// without `--estimate-memory`.
+fn run_music_memory_preflight(
+    preflight: Option<bool>,
+    input: &ServerStartupInput,
+    chat_bytes: u64,
+) -> anyhow::Result<()> {
+    let (Some(force), Some(path)) = (preflight, input.music_model_path.as_deref()) else {
+        return Ok(());
+    };
+    let options = &input.music_load_options;
+    let family = mlxcel::musicgen::resolve_family(path, options, mlxcel::musicgen::FAMILIES)?;
+    // A request may ask for the longest song.
+    let mut estimate = (family.estimate_memory)(path, options, None)?;
+    println!(
+        "{}",
+        format_pipeline_estimate(&path.display().to_string(), &estimate)
+    );
+    if chat_bytes > 0 {
+        estimate.total_bytes = estimate.total_bytes.saturating_add(chat_bytes);
+        estimate.fits = estimate.total_bytes <= estimate.available_bytes;
+        println!(
+            "  With the chat model: {}\n",
+            format_bytes(estimate.total_bytes)
+        );
+    }
+    enforce_preflight(&estimate, force, MUSIC_PREFLIGHT_REMEDIATION)
 }
 
 /// Run the `--estimate-memory` preflight for `mlxcel serve`.
@@ -415,13 +456,14 @@ async fn run_serve_async(mut args: crate::ServeArgs) -> anyhow::Result<()> {
 /// back to the estimator's default 8192 sizing otherwise (matching
 /// what `--recommend-quant` historically used). When `total >
 /// available` and `--force` was not set, returns `Err` so the server
-/// aborts before any worker thread is spawned.
+/// aborts before any worker thread is spawned. Returns the estimated total, 0
+/// when the preflight is off.
 fn run_serve_memory_preflight(
     args: &crate::ServeArgs,
     model_path: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     if !args.estimate_memory {
-        return Ok(());
+        return Ok(0);
     }
 
     // Estimate against the mode the caches will really be built with (issue
@@ -441,7 +483,8 @@ fn run_serve_memory_preflight(
     let banner = format_estimate(model_path, &estimate);
     println!("{banner}");
 
-    enforce_preflight(&estimate, args.force_memory, SERVE_PREFLIGHT_REMEDIATION)
+    enforce_preflight(&estimate, args.force_memory, SERVE_PREFLIGHT_REMEDIATION)?;
+    Ok(estimate.total_bytes)
 }
 
 /// The KV cache mode the server will build for this run, for sizing.
@@ -670,16 +713,17 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
     // environment forms conflict with `--image-model` exactly as the flags do.
     env_fallback_reranker_model(&mut args.reranker_model, &mut args.startup_notices);
 
-    // #2825: `--image-model` with no model source serves image generation
-    // alone, so a router selector or a flag naming another workload fails here,
-    // before the image checkpoint is resolved (and possibly downloaded).
+    // #2825, #3942: `--image-model` or `--music-model` with no model source is
+    // served alone, so a router selector or a flag naming another workload fails here,
+    // before that checkpoint is resolved (and possibly downloaded).
     let has_model_source = args.model.is_some()
         || args.hf_repo.is_some()
         || args.model_url.is_some()
         || args.docker_repo.is_some()
         || args.hf_file.is_some();
-    let image_only = {
-        let (embeddings, reranking) = if args.image_model.is_some() && !has_model_source {
+    let side_model = args.image_model.is_some() || args.music_model.is_some();
+    let sole_model = {
+        let (embeddings, reranking) = if side_model && !has_model_source {
             let resolved = args
                 .embedding_compat
                 .resolve()
@@ -691,8 +735,9 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         } else {
             (false, false)
         };
-        mlxcel::server::resolve_image_only_mode(
+        mlxcel::server::resolve_sole_model_mode(
             args.image_model.is_some(),
+            args.music_model.is_some(),
             has_model_source,
             &[
                 ("--models-dir", args.models_dir.is_some()),
@@ -705,6 +750,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
                 ("--reranking", reranking),
             ],
         )?
+        .sole_model_routes()
+        .is_some()
     };
 
     let embedding_model_path = args
@@ -727,6 +774,24 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
     // `--image-model` accepts the same path-or-repo-id shapes as `-m`.
     let image_model_path = args
         .image_model
+        .as_deref()
+        .map(|value| {
+            resolve_model_source_with_options(
+                std::path::Path::new(value),
+                ModelSourceOptions {
+                    models_dir: args.model_store_root.as_deref(),
+                    revision: args.revision.as_deref(),
+                    token: args.hf_token.as_deref(),
+                    offline: args.offline,
+                    cwd_models_dir: None,
+                },
+            )
+        })
+        .transpose()?;
+
+    // `--music-model` accepts the same path-or-repo-id shapes as `-m`.
+    let music_model_path = args
+        .music_model
         .as_deref()
         .map(|value| {
             resolve_model_source_with_options(
@@ -805,9 +870,9 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         reasoning_alias_field: args.reasoning_alias_field,
         model_path: match args.model.clone() {
             Some(path) => path,
-            // Router/WebUI model-free mode and the image-only mode (#2825)
+            // Router/WebUI model-free mode and a sole side model (#2825)
             // have no startup chat checkpoint.
-            None if image_only
+            None if sole_model
                 || args.models_dir.is_some()
                 || args.models_preset.is_some()
                 || webui_enabled =>
@@ -818,7 +883,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
                 "--model/-m is required to start the server (set the \
                  LLAMA_ARG_MODEL environment variable, pass -m \
                  <PATH_OR_REPO_ID>, pass --hf-repo <owner>/<name>, or pass \
-                 --image-model <PATH_OR_REPO_ID> to serve image generation only)"
+                 --image-model or --music-model <PATH_OR_REPO_ID> to serve image or \
+                 music generation only)"
             ),
         },
         adapter_path: None,
@@ -882,6 +948,12 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         audio_request_timeout_secs: args.audio_request_timeout_secs,
         embedding_model_path,
         image_model_path,
+        music_model_path,
+        music_load_options: mlxcel::musicgen::MusicLoadOptions {
+            lm_variant: args.music_lm_variant.clone(),
+            loop_depth: args.music_loop_depth,
+        },
+        music_request_timeout_secs: args.music_request_timeout_secs,
         embedding_batch_size: args.embedding_batch_size,
         embedding_max_length: args.embedding_max_length,
         embedding_queue_depth: args.embedding_queue_depth,

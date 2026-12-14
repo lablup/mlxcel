@@ -1050,3 +1050,89 @@ fn dsml_repeat_after_argument_cap_keeps_the_call_index() {
         assert_eq!(plan.calls[0].streamed, Some(0));
     }
 }
+
+/// A bare Qwen3-Coder block, without the `<tool_call>` wrapper, streams like
+/// a wrapped one, and so does a second function inside one wrapper (#3959).
+#[test]
+fn bare_qwen3_coder_blocks_stream_like_the_final_parse() {
+    let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    let calls = assert_streams_like_final(&format!("Checking.\n{bare}\nDone."), None, false);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[&0].arguments, r#"{"city":"Paris"}"#);
+
+    let text =
+        format!("{bare}\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>");
+    let calls = assert_streams_like_final(&text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[&1].name, "get_time");
+
+    let text = "<tool_call>\n<function=get_weather>\n</function>\n<function=get_time>\n</function>\n</tool_call>";
+    let calls = assert_streams_like_final(text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+}
+
+/// A first call whose body is not Qwen XML belongs to Functionary v3.1 in
+/// the final parse, so nothing streams for it.
+#[test]
+fn a_first_bare_block_functionary_claims_never_streams() {
+    for text in [
+        "<function=get_weather>\nhello\n</function>",
+        "Use <function=get_weather> tags.",
+    ] {
+        let calls = assert_streams_like_final(text, None, false);
+        assert!(calls.is_empty(), "{text:?}: {calls:?}");
+    }
+}
+
+/// A first `<tool_call>` whose body is not `<function=` gives the reply to
+/// `try_hermes` (or GLM-4.7 / MiniMax M2) in the final parse, even when its
+/// call is invalid or names an unknown tool, so a later Qwen3-Coder block,
+/// bare or wrapped, adds no call and must not stream one.
+#[test]
+fn a_first_non_function_wrapper_keeps_later_qwen_blocks_from_streaming() {
+    let qwen = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    for first in [
+        r#"<tool_call>{"name": "unknown_tool", "arguments": {}}</tool_call>"#,
+        "<tool_call>not json</tool_call>",
+    ] {
+        for later in [
+            qwen.to_string(),
+            format!("<tool_call>\n{qwen}\n</tool_call>"),
+        ] {
+            let text = format!("{first}\n{later}");
+            let calls = assert_streams_like_final(&text, None, false);
+            assert!(calls.is_empty(), "{text:?}: {calls:?}");
+        }
+    }
+}
+
+/// Under Qwen4 tool-call provenance a spelled bare `<function=` block is
+/// literal text, not a call, so the streamer opens nothing for it, while a
+/// structural `<tool_call>` wrapper in the same reply still streams.
+#[test]
+fn provenance_keeps_a_bare_function_block_from_streaming() {
+    let tools = tools();
+    let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+    for pieces in chunkings(bare) {
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        streamer.set_literal_tool_calls(true);
+        let mut events = Vec::new();
+        for piece in &pieces {
+            events.extend(streamer.feed(piece));
+        }
+        assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+    }
+    // Without provenance the same text streams one call.
+    assert_eq!(assert_streams_like_final(bare, None, false).len(), 1);
+}
+
+/// A hermes-claimed reply streams no later Qwen block, and a Qwen3-Coder
+/// call that came first keeps streaming later bare blocks.
+#[test]
+fn a_qwen_first_reply_keeps_streaming_later_bare_blocks() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    let text = format!("<tool_call>\n<function=get_weather>\n</function>\n</tool_call>\n{bare}");
+    let calls = assert_streams_like_final(&text, None, false);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[&1].name, "get_time");
+}

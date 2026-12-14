@@ -11,8 +11,9 @@
 | POST | `/v1/audio/speech` | Text-to-speech: JSON body in, binary WAV out. |
 | POST | `/v1/audio/transcriptions` | Speech-to-text: `multipart/form-data` in, JSON text out. |
 | POST | `/v1/audio/translations` | Speech-to-text with English output: same multipart shape as transcriptions. |
+| POST | `/v1/audio/music` | Music from a description and lyrics: JSON body in, WAV out. Served with `--music-model`; see [Music generation](music-generation.md). |
 
-Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/transcriptions`, `/audio/translations`.
+Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/transcriptions`, `/audio/translations`, `/audio/music`.
 
 ## Implementation source map
 
@@ -22,10 +23,18 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/server/audio_worker.rs` | `AudioWorker` and `AudioEngine`: dedicated MLX-owning thread that loads and runs the audio model. |
 | `src/server/whisper_stt.rs` | `WhisperSttProvider`: wires the WAV reader and Whisper front-end to the `AudioModelProvider` seam. |
 | `src/server/kokoro_tts.rs` | `KokoroTtsProvider`: wires the g2p front-end and Kokoro acoustic model to the `AudioModelProvider` seam. |
+| `src/server/music_model.rs`, `src/server/routes/music.rs` | The music model on an `AudioWorker`, and its route. |
+| `src/audio/peak.rs` | `limit_peak`: one gain for a whole clip whose peak is above full scale (music generation). |
 | `src/server/routes/audio.rs` | HTTP handlers, multipart parser, format resolution, binary/JSON response builders. |
 | `src/server/types/request.rs` | `AudioSpeechRequest`, `AudioTranscriptionRequest` (schema reference). |
 | `src/server/types/response.rs` | `AudioTranscriptionResponse`, `ErrorResponse` (including `not_implemented`). |
 | `src/audio/wav_writer.rs` | `encode_wav_pcm16`: `f32` PCM samples to RIFF WAV bytes. |
+| `src/audio/istft.rs` | Shared inverse STFT with window-square normalization (Nemotron VoiceChat and LFM3-Audio codecs, ACE-Music decoder). |
+| `src/audio/snake.rs` | Shared Snake activation (Kokoro, Qwen3-Omni code2wav, ACE-Music decoder). |
+| `src/audio/direct_conv.rs` | Shared stride-1 2-D convolution that avoids MLX's Winograd route (ACE-Music decoder). |
+| `src/audio/overlap_chunks.rs` | Shared plan for decoding long frame sequences in overlapped chunks (ACE-Music decoder). |
+| `src/musicgen/stage_decode.rs` | Shared sampling of one text stage behind the `StageModel` and `TextCodec` traits (ACE-Music language model). |
+| `src/musicgen/python_text.rs`, `src/musicgen/yaml_fields.rs` | Python string rules and YAML fields read as text with spans (ACE-Music plan and score). |
 | `src/audio/whisper_mel.rs` | Log-mel front-end: STFT, Slaney mel filterbank, normalization, and 16 kHz resampler. |
 | `src/server/app.rs` | Route registration and `AUDIO_MAX_UPLOAD_BYTES` (25 MiB) body-limit layer. |
 
@@ -199,7 +208,7 @@ All audio requests serialize through one dedicated MLX-owning worker thread (the
 
 - **Per-request timeout** (`--audio-request-timeout-secs`, env `MLXCEL_AUDIO_REQUEST_TIMEOUT_SECS`, default `120`). A caller blocks on the worker reply for at most this long, then returns a structured `504`. The timeout frees the caller's blocking thread; it does not cancel the in-flight model work on the worker (a single worker can only safely process one request at a time). When the worker eventually finishes, its reply is dropped silently. A `0` falls back to the default rather than timing out instantly.
 
-Both knobs apply to the shared worker, so they cover the STT (Whisper) and TTS (Kokoro) paths together.
+Both knobs apply to the shared worker, so they cover the STT (Whisper) and TTS (Kokoro) paths together. A music model runs on a worker of its own, with the same queue bound and its own timeout (`--music-request-timeout-secs`, default `1800`), and a music request that times out or loses its client is cancelled.
 
 ## Fault isolation
 

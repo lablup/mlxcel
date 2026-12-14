@@ -28,6 +28,7 @@ pub enum Runtime {
     Detect,
     Predict,
     ImageGenerate,
+    MusicGenerate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +116,7 @@ const ALL_RUNTIMES: &[Runtime] = &[
     Runtime::Detect,
     Runtime::Predict,
     Runtime::ImageGenerate,
+    Runtime::MusicGenerate,
 ];
 
 const ALL_OUTPUT_KINDS: &[OutputKind] = &[
@@ -183,6 +185,7 @@ const TTS: &[Runtime] = &[Runtime::Tts];
 const DETECT: &[Runtime] = &[Runtime::Detect];
 const PREDICT: &[Runtime] = &[Runtime::Predict];
 const IMAGE_GENERATE: &[Runtime] = &[Runtime::ImageGenerate];
+const MUSIC_GENERATE: &[Runtime] = &[Runtime::MusicGenerate];
 
 const TEXT: &[Modality] = &[Modality::Text];
 const TEXT_AUDIO: &[Modality] = &[Modality::Text, Modality::Audio];
@@ -700,6 +703,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         drafters: NO_DRAFTERS,
         kv_modes: KV_FP16,
     },
+    StandaloneArchitectureFamily {
+        id: "ace_music",
+        display_name: "ACE-Music",
+        category: "music generation",
+        model_types: &["ace_music"],
+        aliases: &["ace-music"],
+        runtimes: MUSIC_GENERATE,
+        modalities_in: TEXT,
+        output: OutputKind::Audio,
+        backends: BackendSupport {
+            metal: BackendStatus::Supported,
+            // Not run there yet.
+            cuda: BackendStatus::Partial,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
 ];
 
 const TENSOR_PARALLEL_MODEL_TYPES: &[ModelType] = &[
@@ -762,6 +785,7 @@ impl ModelType {
             ModelType::Qwen35MoeVLM => "qwen3_5_moe_vlm",
             ModelType::Qwen4ExpVLM => "qwen4_exp_vlm",
             ModelType::SenseNovaLoopVLM => "sensenova_loop_vlm",
+            ModelType::AceMusicLM => "ace_music_lm",
             ModelType::Gemma => "gemma",
             ModelType::Gemma2 => "gemma2",
             ModelType::Gemma3 => "gemma3",
@@ -1132,6 +1156,7 @@ impl ModelType {
             | ModelType::Lfm3Omni
             | ModelType::Lfm2Moe
             | ModelType::Qwen35
+            | ModelType::AceMusicLM
             | ModelType::Plamo2
             | ModelType::Rwkv7
             | ModelType::RecurrentGemma
@@ -1271,7 +1296,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Qwen3 => &["qwen3"],
         ModelType::Qwen3Moe => &["qwen3_moe"],
         ModelType::Qwen3Next => &["qwen3_next", "qwen3next"],
-        ModelType::Qwen35 | ModelType::Qwen35VLM => &["qwen3_5", "qwen3_5_text"],
+        // An ACE-Music language model declares plain Qwen 3.5; its `loop/`
+        // directory tells them apart (#3938).
+        ModelType::Qwen35 | ModelType::Qwen35VLM | ModelType::AceMusicLM => {
+            &["qwen3_5", "qwen3_5_text"]
+        }
         ModelType::Qwen35Moe | ModelType::Qwen35MoeVLM => &["qwen3_5_moe", "qwen3_5_moe_text"],
         // The one alias list every `qwen4_exp` gate shares (issue #3767).
         ModelType::Qwen4ExpVLM => &mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES,
@@ -2009,6 +2038,21 @@ mod tests {
                 "{id} is advertised but not runnable"
             );
         }
+    }
+
+    #[test]
+    fn the_music_families_are_the_ones_that_run() {
+        assert_eq!(
+            serde_json::to_value(Runtime::MusicGenerate).unwrap(),
+            "music_generate"
+        );
+        let advertised: Vec<_> = STANDALONE_ARCHITECTURE_FAMILIES
+            .iter()
+            .filter(|family| family.runtimes.contains(&Runtime::MusicGenerate))
+            .map(|family| family.id)
+            .collect();
+        let runnable: Vec<_> = crate::musicgen::FAMILIES.iter().map(|f| f.name).collect();
+        assert_eq!(advertised, runnable);
     }
 
     #[test]

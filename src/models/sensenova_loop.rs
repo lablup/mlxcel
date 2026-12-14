@@ -43,6 +43,7 @@
 
 use serde_json::Value;
 
+use crate::models::layer_visits::LayerVisitPlan;
 use crate::models::qwen3_5::{MAX_ERROR_VALUE_CHARS, truncate_for_error};
 
 /// Most physical layers (`text_config.num_hidden_layers`) a config may
@@ -107,24 +108,21 @@ impl MhcSettings {
     }
 }
 
-/// The validated loop structure of a SenseNova-Loop config.
+/// The validated loop structure of a SenseNova-Loop config. Derefs to the
+/// shared [`LayerVisitPlan`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SenseNovaLoopPlan {
-    /// Physical layer index of every visit, in execution order.
-    pub plan: Vec<usize>,
-    /// `true` for a visit whose physical layer is linear attention.
-    pub visit_is_linear: Vec<bool>,
+    /// Which physical layer every visit runs.
+    pub visits: LayerVisitPlan,
     /// The residual router settings, when the config declares `mhc`.
     pub mhc: Option<MhcSettings>,
 }
 
-impl SenseNovaLoopPlan {
-    /// Full-attention visits, which each hold a KV cache.
-    pub fn full_attention_visits(&self) -> usize {
-        self.visit_is_linear
-            .iter()
-            .filter(|linear| !**linear)
-            .count()
+impl std::ops::Deref for SenseNovaLoopPlan {
+    type Target = LayerVisitPlan;
+
+    fn deref(&self) -> &LayerVisitPlan {
+        &self.visits
     }
 }
 
@@ -380,7 +378,7 @@ pub fn parse_loop_plan(full_config: &Value) -> Result<SenseNovaLoopPlan, String>
         ));
     }
     // start < end <= num_layers holds, so the subtractions cannot underflow.
-    let visits = (end - start)
+    (end - start)
         .checked_mul(eval_count)
         .and_then(|looped| looped.checked_add(start + (num_layers - end)))
         .filter(|visits| *visits <= MAX_EXECUTION_VISITS)
@@ -405,16 +403,8 @@ pub fn parse_loop_plan(full_config: &Value) -> Result<SenseNovaLoopPlan, String>
         Some(mhc) => Some(parse_mhc(mhc, num_layers, start, end)?),
     };
 
-    let mut plan: Vec<usize> = Vec::with_capacity(visits);
-    plan.extend(0..start);
-    for _ in 0..eval_count {
-        plan.extend(start..end);
-    }
-    plan.extend(end..num_layers);
-    let visit_is_linear = plan.iter().map(|&layer| layer_is_linear[layer]).collect();
     Ok(SenseNovaLoopPlan {
-        plan,
-        visit_is_linear,
+        visits: LayerVisitPlan::looped(&layer_is_linear, start..end, eval_count),
         mhc,
     })
 }
@@ -467,22 +457,7 @@ pub fn kv_visit_view(full_config: &Value) -> Option<Value> {
         return None;
     }
     let plan = parse_loop_plan(full_config).ok()?;
-    let mut text = full_config.get("text_config")?.clone();
-    let object = text.as_object_mut()?;
-    object.insert(
-        "num_hidden_layers".to_string(),
-        Value::from(plan.plan.len()),
-    );
-    object.remove("full_attention_interval");
-    object.remove("layer_types");
-    // The hybrid classifier counts `*` as an attention layer.
-    let pattern: String = plan
-        .visit_is_linear
-        .iter()
-        .map(|linear| if *linear { 'M' } else { '*' })
-        .collect();
-    object.insert("hybrid_override_pattern".to_string(), Value::from(pattern));
-    Some(text)
+    plan.kv_config_view(full_config.get("text_config")?)
 }
 
 /// Why a server or CLI configuration cannot run on SenseNova-Loop, or `None`.
