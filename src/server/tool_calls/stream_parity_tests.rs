@@ -1796,3 +1796,27 @@ fn later_family_region_ends_follow_the_stream_exit_rows() {
     listed.sort_unstable();
     assert_eq!(exits, listed);
 }
+
+/// A bare block that yields no call (an unterminated mention of a declared
+/// tool, or a format example in prose) does not own the reply: a valid
+/// Hermes call after it is kept on both paths, as before #3968. Only the
+/// content differs, because the stream has already suppressed the block.
+#[test]
+fn a_bare_block_without_a_call_leaves_a_later_hermes_call_alone() {
+    let tools = [tool("f"), tool("g")];
+    let hermes = r#"<tool_call>{"name": "g", "arguments": {}}</tool_call>"#;
+    for raw in [
+        format!("I will use <function=f> for this.\n{hermes}"),
+        format!("Format: <function=NAME>{{args}}</function>.\n{hermes}"),
+        format!("Format: <function=f>{{args}}</function>.\n{hermes}"),
+    ] {
+        let (_, _, expected) = non_streamed(&raw, Some(&tools));
+        let expected = expected.unwrap_or_default();
+        assert_eq!(expected.len(), 1, "{raw:?}");
+        assert_eq!(expected[0].name, "g", "{raw:?}");
+        for pieces in chunkings(&raw) {
+            let (_, _, calls) = streamed(&pieces, Some(&tools));
+            assert_eq!(calls.unwrap_or_default(), expected, "{pieces:?}");
+        }
+    }
+}

@@ -231,6 +231,35 @@ pub(super) fn first_function_call(text: &str, tools: Option<&[Tool]>) -> Option<
     })
 }
 
+/// Whether the reply's first deciding `<function=` call is bare and owns the
+/// reply ahead of the `<tool_call>` parsers (Hermes, GLM-4.7, Granite,
+/// MiniMax M2), as it does on the stream, where the block is suppressed
+/// before a later `<tool_call>` arrives. It owns the reply only when its
+/// family parses at least one call from it: a block that yields no call at
+/// all (an unterminated header, or a format example such as
+/// `<function=NAME>{args}</function>` written in prose) is not a call
+/// attempt, so a valid `<tool_call>` after it still reaches its parser, as
+/// it did before #3968; only the content then differs from the stream's.
+/// MiniMax M2's `<invoke` and Granite's `<response>` are text to the stream
+/// filter; when one comes first, its parser still claims the reply.
+pub(super) fn bare_call_owns_reply(text: &str, tools: Option<&[Tool]>) -> bool {
+    let Some(first) = first_function_call(text, tools) else {
+        return false;
+    };
+    if !first.bare
+        || ["<invoke name=", "<response>"]
+            .iter()
+            .any(|marker| text[..first.at].contains(marker))
+    {
+        return false;
+    }
+    let parsed = match first.family {
+        FunctionFamily::Functionary => functionary_v31_from(text, first.at),
+        FunctionFamily::Qwen3Coder => qwen3_coder_from(text, first.at, tools),
+    };
+    parsed.is_some_and(|result| result.has_tool_calls())
+}
+
 /// Bytes from the start of `s`, the text right after a later-family opener,
 /// through the first [`TOOL_CALL_EXIT_MARKERS`] entry, or `None` when none
 /// follows. One pass over the `<` bytes.

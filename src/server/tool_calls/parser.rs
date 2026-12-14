@@ -762,15 +762,7 @@ fn parse_with_origins(
     // has already suppressed the block by then (#3968).
     let bare_first = !qwen4_tool_calls
         && declares_tools(tools)
-        && function_tags::first_function_call(text, tools).is_some_and(|first| {
-            // MiniMax M2's `<invoke` and Granite's `<response>` are text to
-            // the stream filter; when one comes first, its parser still
-            // claims the reply as before.
-            first.bare
-                && !["<invoke name=", "<response>"]
-                    .iter()
-                    .any(|marker| text[..first.at].contains(marker))
-        });
+        && function_tags::bare_call_owns_reply(text, tools);
 
     // A request without tools never fails, so a parser that only rejected
     // regions falls through to the plain-content path, as does an

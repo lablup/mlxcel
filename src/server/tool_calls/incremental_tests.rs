@@ -1177,3 +1177,29 @@ fn an_unstreamed_family_call_keeps_later_bare_blocks_from_streaming() {
         assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
     }
 }
+
+/// A `<function=NAME>` mention in prose before a Hermes call: the final parse
+/// keeps the Hermes call (#3968). The incremental stream stops at the
+/// mention's non-XML body, as it did before, so the final plan sends that
+/// call once under index 0 and reports no orphan.
+#[test]
+fn a_function_tag_mention_before_a_hermes_call_leaves_no_orphan() {
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for mention in [
+        "Use <function=NAME> tags.",
+        "I will use <function=get_weather> for this.",
+    ] {
+        let text = format!("{mention}\n{hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        for pieces in chunkings(&text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools(), None, false);
+            assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert_eq!(plan.calls.len(), 1, "{pieces:?}");
+            assert_eq!(plan.calls[0].index, 0, "{pieces:?}");
+            assert!(plan.orphans.is_empty(), "{pieces:?}");
+        }
+    }
+}
