@@ -124,7 +124,8 @@ fn classify_sharded(dir: &Path, shards: &[String]) -> SnapshotState {
 /// its "references shards that don't match the on-disk files" warning, so
 /// neither the downloader nor any catalog may call the checkpoint unusable.
 ///
-/// Used by: downloader snapshot classification, WebUI catalog completeness
+/// Used by: downloader snapshot classification and, through
+/// [`missing_shards_with_sidecar`], WebUI catalog completeness
 /// (`src/server/webui/catalog_fs.rs`). Both must agree with the loader's glob
 /// fallback, or a checkpoint that loads is reported as unloadable.
 ///
@@ -133,27 +134,39 @@ fn classify_sharded(dir: &Path, shards: &[String]) -> SnapshotState {
 /// which the VLM loader merges. That one entry is checked at its relative path
 /// and reported missing under its relative name when absent; any other
 /// subdirectory entry is still missing (#2451).
-pub(crate) fn missing_indexed_shards(dir: &Path, shards: &[String]) -> Vec<String> {
+fn missing_indexed_shards(dir: &Path, shards: &[String]) -> Vec<String> {
     // Read config.json only for an index that names a subdirectory entry.
     let sidecar = shards
         .iter()
         .any(|name| Path::new(name).components().count() > 1)
         .then(|| mlxcel_core::weights::declared_optiq_vision_sidecar(dir))
         .flatten();
+    missing_shards_with_sidecar(dir, shards.iter().map(String::as_str), sidecar.as_deref())
+}
+
+/// [`missing_indexed_shards`] for a caller that already knows which sidecar
+/// `config.json` declares, so this reads no metadata file.
+///
+/// Used by: `missing_indexed_shards`, WebUI catalog completeness.
+pub(crate) fn missing_shards_with_sidecar<'a>(
+    dir: &Path,
+    shards: impl Iterator<Item = &'a str> + Clone,
+    sidecar: Option<&Path>,
+) -> Vec<String> {
     let missing: Vec<String> = shards
-        .iter()
-        .filter(|name| match sidecar.as_deref() {
-            Some(sidecar) if Path::new(name.as_str()) == sidecar => {
+        .clone()
+        .filter(|name| match sidecar {
+            Some(sidecar) if Path::new(name) == sidecar => {
                 !super::file_exists_nonempty(&dir.join(sidecar))
             }
             _ => !shard_present(dir, name),
         })
-        .cloned()
+        .map(str::to_string)
         .collect();
     if missing.is_empty() {
         return missing;
     }
-    let indexed: HashSet<&str> = shards.iter().map(String::as_str).collect();
+    let indexed: HashSet<&str> = shards.collect();
     let has_unindexed = on_disk_safetensors(dir)
         .iter()
         .any(|name| !indexed.contains(name.as_str()));

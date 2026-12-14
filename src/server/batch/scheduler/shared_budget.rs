@@ -35,6 +35,42 @@ fn shared_kv_live_tokens_from(
     active.saturating_add(chunked)
 }
 
+/// Whether a shared KV budget routes `seq` away from the speculative burst,
+/// logging the first decline of a burst-eligible request at INFO (#4036).
+///
+/// The burst runs its prefill and verify rounds outside the scheduler's
+/// shared-budget accounting ([`BatchScheduler::shared_kv_live_tokens`] counts
+/// only the active batch and the parked chunked prefill), so a budgeted
+/// scheduler keeps every request on the classic paths, which check the budget
+/// before each append. Before #4036 that decline was silent: the server logged
+/// "Speculative decoding active" and a loaded policy verdict while no burst
+/// ever ran. `logged` is the scheduler's own flag, so the line appears once
+/// per server, and only for a request the burst would otherwise have taken
+/// (a kind-specific dispatch and a request that passes the per-request gate).
+pub(super) fn shared_budget_declines_burst(
+    budget: Option<usize>,
+    dispatch: &crate::server::SpeculativeDispatch,
+    seq: &SequenceInfo,
+    logged: &mut bool,
+) -> bool {
+    let Some(budget) = budget else {
+        return false;
+    };
+    if !*logged && crate::server::batch::speculative_burst::should_burst_for_sequence(dispatch, seq)
+    {
+        *logged = true;
+        tracing::info!(
+            shared_kv_budget_tokens = budget,
+            "speculative burst declined: a shared KV budget is set (--kv-unified with a \
+             bounded context, the default when --ctx-size is given with auto --parallel), \
+             and the burst does not account for it, so speculative requests run classic \
+             decode. Pass --no-kv-unified (split per-slot windows) to let them burst. \
+             Logged once per server"
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 fn shared_kv_budget_allows_growth(
     active_batch: &ActiveBatch,
@@ -175,7 +211,8 @@ mod tests {
     use mlxcel_core::generate::SamplingConfig;
 
     use super::{
-        shared_kv_budget_allows, shared_kv_budget_allows_growth, shared_kv_live_tokens_from,
+        shared_budget_declines_burst, shared_kv_budget_allows, shared_kv_budget_allows_growth,
+        shared_kv_live_tokens_from,
     };
     use crate::server::batch::active::ActiveBatch;
     use crate::server::batch::sequence::{FinishReason, SequenceInfo, SequenceState};
@@ -264,5 +301,105 @@ mod tests {
 
         assert!(shared_kv_budget_allows_growth(&active, None, 2, 8));
         assert!(!shared_kv_budget_allows_growth(&active, None, 3, 8));
+    }
+
+    fn mtp_dispatch() -> crate::server::SpeculativeDispatch {
+        crate::server::SpeculativeDispatch::Mtp {
+            draft_model_path: std::path::PathBuf::from("unused"),
+            block_size: 4,
+            block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+            user_requested_explicit_kind: true,
+        }
+    }
+
+    /// Runs `f` under a subscriber that writes into a buffer and returns the
+    /// text it wrote.
+    fn captured_log(f: impl FnOnce()) -> String {
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log buffer").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().expect("log buffer").clone();
+        String::from_utf8(bytes).expect("UTF-8 log")
+    }
+
+    const DECLINE_LINE: &str = "speculative burst declined: a shared KV budget is set";
+
+    #[test]
+    fn a_shared_budget_declines_the_burst_and_says_so_once() {
+        let dispatch = mtp_dispatch();
+        let (first, _rx1) = make_sequence(1, SequenceState::Queued, 8, 0);
+        let (second, _rx2) = make_sequence(2, SequenceState::Queued, 8, 0);
+        let mut logged = false;
+        let log = captured_log(|| {
+            assert!(shared_budget_declines_burst(
+                Some(4096),
+                &dispatch,
+                &first,
+                &mut logged
+            ));
+            assert!(shared_budget_declines_burst(
+                Some(4096),
+                &dispatch,
+                &second,
+                &mut logged
+            ));
+        });
+        assert!(logged);
+        assert_eq!(log.matches(DECLINE_LINE).count(), 1, "{log}");
+        assert!(log.contains("shared_kv_budget_tokens=4096"), "{log}");
+    }
+
+    #[test]
+    fn no_budget_keeps_the_burst_and_logs_nothing() {
+        let (seq, _rx) = make_sequence(1, SequenceState::Queued, 8, 0);
+        let mut logged = false;
+        let log = captured_log(|| {
+            assert!(!shared_budget_declines_burst(
+                None,
+                &mtp_dispatch(),
+                &seq,
+                &mut logged
+            ));
+        });
+        assert!(!logged);
+        assert!(!log.contains(DECLINE_LINE), "{log}");
+    }
+
+    #[test]
+    fn a_request_the_burst_would_not_take_is_not_reported_as_declined() {
+        // Without a speculative dispatch there is no burst to decline, so the
+        // budget still routes the request to classic decode but says nothing,
+        // and a later burst-eligible request still gets the line.
+        let (seq, _rx) = make_sequence(1, SequenceState::Queued, 8, 0);
+        let disabled = crate::server::SpeculativeDispatch::Disabled;
+        let mut logged = false;
+        let log = captured_log(|| {
+            assert!(shared_budget_declines_burst(
+                Some(64),
+                &disabled,
+                &seq,
+                &mut logged
+            ));
+        });
+        assert!(!logged);
+        assert!(!log.contains(DECLINE_LINE), "{log}");
     }
 }

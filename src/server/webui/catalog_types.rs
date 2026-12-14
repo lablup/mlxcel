@@ -19,13 +19,24 @@ use crate::server::router_lifecycle::LifecycleSnapshot;
 pub(super) const DEFAULT_LIMIT: usize = 50;
 pub(super) const MAX_LIMIT: usize = 200;
 pub(super) const MAX_INVENTORY: usize = 1_000;
-pub(super) const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-pub(super) const MAX_INDEX_BYTES: u64 = 512 * 1024;
+/// Read limit for `config.json`. This and [`MAX_INDEX_BYTES`] are the values
+/// #3954 plans for the load paths.
+pub(super) const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+/// `{`, `[` and `,` bytes accepted in `config.json` before it is parsed. They
+/// bound the number of `serde_json::Value`s, and small nested objects cost
+/// about a hundred times their JSON size. The largest known config has 28,756.
+pub(super) const MAX_CONFIG_VALUES: usize = 500_000;
+/// Read limit for classification sidecars such as `modules.json`.
+pub(super) const MAX_SIDECAR_BYTES: u64 = 256 * 1024;
+/// Read limit for `model.safetensors.index.json`.
+pub(super) const MAX_INDEX_BYTES: u64 = 100_000_000;
 pub(super) const MAX_DISK_FILES: usize = 4_096;
 pub(super) const MAX_DISK_DEPTH: usize = 8;
 pub(super) const MAX_MODEL_TYPE_BYTES: usize = 128;
 pub(super) const MAX_DECLARED_ARCHITECTURES: usize = 16;
 pub(super) const MAX_DECLARED_ARCHITECTURE_BYTES: usize = 128;
+/// Longest declared quantization the API schema accepts, in Unicode scalars.
+pub(super) const MAX_QUANTIZATION_CHARS: usize = 128;
 /// Longest declared weight dtype the catalog reports; `float8_e4m3fnuz` is 15.
 pub(super) const MAX_DTYPE_BYTES: usize = 32;
 
@@ -90,6 +101,10 @@ pub struct SupportStatus {
     pub complete_reason: Option<String>,
     pub tested_checkpoint: bool,
     pub tested_checkpoint_reason: Option<String>,
+    /// `config.json` or the SafeTensors index was refused for its size, so an
+    /// incomplete or unsupported verdict may only mean "not checked".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_too_large: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

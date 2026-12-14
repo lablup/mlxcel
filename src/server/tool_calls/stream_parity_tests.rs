@@ -123,7 +123,8 @@ fn streamed_with(
 /// What a non-streaming client receives for the same text: the route's
 /// `clean_structural_tokens` on a no-tools request, `parse_tool_calls`
 /// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
-/// whole-text `StreamFilter` split the route uses (`extract_reasoning_content`).
+/// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
+/// gets the request's tools as the streaming filter does (#4044).
 fn non_streamed(
     raw: &str,
     tools: Option<&[Tool]>,
@@ -151,12 +152,9 @@ fn non_streamed_plain(
     raw: &str,
     tools: Option<&[Tool]>,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let filter_reasoning = {
-        let mut filter = StreamFilter::new();
-        let mut reasoning = filter.feed(raw).reasoning.unwrap_or_default();
-        reasoning.push_str(filter.flush().reasoning.as_deref().unwrap_or(""));
-        reasoning
-    };
+    let filter_reasoning =
+        crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
+            .unwrap_or_default();
     match tools {
         None => (clean_structural_tokens(raw), filter_reasoning, None),
         Some(tools) => {
@@ -2199,3 +2197,9 @@ fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
 
 #[path = "stream_parity_residual_tests.rs"]
 mod residual;
+
+#[path = "stream_parity_divergence_tests.rs"]
+mod divergence;
+
+#[path = "stream_parity_thinking_tests.rs"]
+mod thinking_residuals;

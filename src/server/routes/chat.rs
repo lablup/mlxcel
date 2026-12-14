@@ -2755,7 +2755,7 @@ fn shape_tool_chat_reply(
     let reasoning = parsed
         .reasoning_content
         .clone()
-        .or_else(|| extract_reasoning_content(raw, primed));
+        .or_else(|| extract_tool_reply_reasoning(raw, primed, tools));
     let shaped = crate::server::shape_response(
         format,
         answer.clone(),
@@ -2880,11 +2880,25 @@ pub(crate) fn extract_reasoning_content(
     raw_text: &str,
     primed_open_thinking: bool,
 ) -> Option<String> {
+    extract_tool_reply_reasoning(raw_text, primed_open_thinking, None)
+}
+
+/// [`extract_reasoning_content`] for a request that parses tool calls with
+/// `tools`: the replay filter treats bare `<function=` / `<invoke name=`
+/// blocks as calls, as the streaming filter does
+/// (`StreamFilter::with_bare_function_calls`), so a `<think>` block inside
+/// one is call text on both paths, not reasoning (#4044).
+pub(crate) fn extract_tool_reply_reasoning(
+    raw_text: &str,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> Option<String> {
     let mut filter = if primed_open_thinking {
         StreamFilter::new_primed_open_thinking()
     } else {
         StreamFilter::new()
-    };
+    }
+    .with_bare_function_calls(tools);
     let reasoning = collect_reasoning_chunked(&mut filter, raw_text);
     if reasoning.is_empty() {
         None

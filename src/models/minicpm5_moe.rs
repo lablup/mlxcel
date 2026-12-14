@@ -724,6 +724,29 @@ impl MiniCPM5MoeModel {
                 args.hidden_act
             ));
         }
+        if args.num_key_value_heads == 0
+            || args.num_attention_heads == 0
+            || !args
+                .num_attention_heads
+                .is_multiple_of(args.num_key_value_heads)
+            || args.num_attention_heads.saturating_mul(args.head_dim)
+                > i32::MAX as usize / if args.use_gated_attention { 2 } else { 1 }
+            || args.head_dim == 0
+            || !args.head_dim.is_multiple_of(2)
+        {
+            return Err("minicpm5_moe: invalid attention head geometry".into());
+        }
+        // Reject invalid groups before the shared mask helper can fall back
+        // to ungrouped selection or top-k can exceed the retained experts.
+        if args.first_k_dense_replace < args.num_hidden_layers
+            && (args.n_group == 0
+                || !(1..=args.n_group).contains(&args.topk_group)
+                || !args.n_routed_experts.is_multiple_of(args.n_group)
+                || !(1..=args.n_routed_experts / args.n_group * args.topk_group)
+                    .contains(&args.num_experts_per_tok))
+        {
+            return Err("minicpm5_moe: invalid expert routing geometry".into());
+        }
         let rope_base = args.rope_base()?;
         let group_size = args.group_size();
         let bits = args.bits();
@@ -731,7 +754,8 @@ impl MiniCPM5MoeModel {
         let embed_tokens =
             UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
 
-        let mut layers = Vec::with_capacity(args.num_hidden_layers);
+        // Grow only as layer weights are found, never from an untrusted count.
+        let mut layers = Vec::new();
         for i in 0..args.num_hidden_layers {
             layers.push(DecoderLayer::from_weights(weights, args, i, rope_base)?);
         }

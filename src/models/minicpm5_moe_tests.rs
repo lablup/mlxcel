@@ -495,3 +495,24 @@ fn tied_embeddings_omit_the_lm_head() {
     let logits = LanguageModel::forward(&model, &tokens, &mut caches, None);
     assert_eq!(mlxcel_core::array_shape(&logits), vec![1, 2, VOCAB as i32]);
 }
+
+#[test]
+fn invalid_geometry_fails_before_tensor_loading() {
+    let weights = WeightMap::new();
+    for (groups, kept, k) in [(0, 1, 1), (2, 1, 1), (3, 1, 2), (1, 1, 0), (1, 2, 1)] {
+        let mut args = small_args();
+        args.n_group = groups;
+        args.topk_group = kept;
+        args.num_experts_per_tok = k;
+        assert!(matches!(MiniCPM5MoeModel::from_weights(&weights, &args),
+            Err(e) if e.contains("expert routing")));
+    }
+    let mut args = small_args();
+    args.head_dim = i32::MAX as usize - 1;
+    assert!(matches!(MiniCPM5MoeModel::from_weights(&weights, &args),
+        Err(e) if e.contains("attention head")));
+    let mut args = small_args();
+    args.num_key_value_heads = 0;
+    assert!(matches!(MiniCPM5MoeModel::from_weights(&weights, &args),
+        Err(e) if e.contains("attention head")));
+}

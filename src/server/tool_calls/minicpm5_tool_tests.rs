@@ -163,3 +163,22 @@ fn streamed_content_drops_call_markup_like_the_final_parse() {
     assert_eq!(parsed.tool_calls.len(), 1);
     assert_eq!(parsed.tool_calls[0].name, "get_weather");
 }
+
+#[test]
+fn cdata_closing_tags_are_literal_across_stream_splits() {
+    let text = r#"A<function name="get_weather"><param name="city"><![CDATA[x</param></function>private]]></param></function>B"#;
+    let calls = tools();
+    let parsed = parse_tool_calls(text, Some(&calls));
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"city":"x</param></function>private"})
+    );
+    assert_eq!(parsed.content, "AB");
+    for i in 0..=text.len() {
+        assert_eq!(
+            streamed(&[&text[..i], &text[i..]], &calls).0,
+            "AB",
+            "split {i}"
+        );
+    }
+}

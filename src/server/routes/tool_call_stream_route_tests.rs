@@ -927,7 +927,9 @@ async fn a_call_cut_off_by_the_limit_has_the_same_arguments_in_both_modes() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["function"]["name"], "get_weather");
     let final_arguments = calls[0]["function"]["arguments"].as_str().unwrap();
-    assert_eq!(final_arguments, r#"{"city": "Pa"#);
+    // The whitespace the reply ends with is argument text the stream sent
+    // (#4040).
+    assert_eq!(final_arguments, r#"{"city": "Pa "#);
     assert!(serde_json::from_str::<Value>(final_arguments).is_err());
 
     body["stream"] = json!(true);

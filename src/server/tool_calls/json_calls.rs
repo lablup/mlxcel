@@ -25,9 +25,14 @@
 //! name and such arguments, with the arguments the streamer sent: the raw
 //! text from the object's `{` through the end of the reply.
 //!
-//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental
+//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental,
+//! tool_calls::inkling
 
-use super::json_scan::{ObjectStep, ObjectWalker, ValueKind, ValuePush, ValueScanner};
+use std::borrow::Cow;
+
+use super::json_scan::{
+    ObjectStep, ObjectWalker, ValueKind, ValuePush, ValueScanner, object_members,
+};
 use super::types::ParsedToolCall;
 
 /// Which member holds a call object's arguments.
@@ -46,6 +51,98 @@ impl ArgsKey {
             Self::Llama3 => key == "arguments" || key == "parameters",
         }
     }
+}
+
+/// A call object's members, read by the rule both paths follow for a
+/// repeated key: the first value wins (#4040). The streamer acts on the
+/// first `name` and arguments it reads, which it cannot take back, while
+/// `serde_json` keeps the last value.
+///
+/// The source text is walked once, when the object is built, for every key
+/// a parser reads (#4044). Without source text, or when the walk does not
+/// read it as an object, each member is the value `serde_json` kept.
+pub(super) struct CallObject<'v, 'r> {
+    value: &'v serde_json::Value,
+    /// `(decoded key, raw value)` pairs in source order.
+    members: Option<Vec<(Option<String>, &'r str)>>,
+}
+
+impl<'v, 'r> CallObject<'v, 'r> {
+    /// `value` is the parsed object and `raw` its source text.
+    pub(super) fn new(value: &'v serde_json::Value, raw: Option<&'r str>) -> Self {
+        Self {
+            value,
+            members: raw.and_then(object_members),
+        }
+    }
+
+    /// The raw text of the first member named `key`.
+    pub(super) fn raw(&self, key: &str) -> Option<&'r str> {
+        self.members
+            .as_ref()?
+            .iter()
+            .find(|(k, _)| k.as_deref() == Some(key))
+            .map(|&(_, raw)| raw)
+    }
+
+    /// The value of `key`: the first one in the source text.
+    pub(super) fn member(&self, key: &str) -> Option<Cow<'v, serde_json::Value>> {
+        let last = self.value.get(key)?;
+        match self.raw(key) {
+            Some(first) => serde_json::from_str(first).ok().map(Cow::Owned),
+            None => Some(Cow::Borrowed(last)),
+        }
+    }
+
+    /// The key that holds a Llama 3 call's arguments: `parameters` or
+    /// `arguments`, whichever the source writes first, as the streamer and
+    /// [`cut_off_call`] read it (#4040). Without source text, `parameters`
+    /// when present.
+    pub(super) fn llama3_args_key(&self) -> &'static str {
+        let first = self.members.as_ref().and_then(|members| {
+            members.iter().find_map(|(key, _)| match key.as_deref() {
+                Some("parameters") => Some("parameters"),
+                Some("arguments") => Some("arguments"),
+                _ => None,
+            })
+        });
+        first.unwrap_or(if self.value.get("parameters").is_some() {
+            "parameters"
+        } else {
+            "arguments"
+        })
+    }
+
+    /// The arguments string of the member `key` (#2396): a string value is
+    /// unwrapped and must encode a JSON object; an object value keeps the
+    /// model's raw text, so the streamed argument deltas, which are slices
+    /// of that text, concatenate to exactly this string. Arrays, scalars and
+    /// invalid JSON are rejected. The first value is read from its raw text
+    /// without parsing it again.
+    pub(super) fn arguments_text(&self, key: &str) -> Option<String> {
+        let last = self.value.get(key)?;
+        match self.raw(key) {
+            // The source parsed as a whole, so the member's text is valid.
+            Some(first) if first.starts_with('{') => Some(first.to_string()),
+            Some(first) if first.starts_with('"') => serde_json::from_str::<String>(first)
+                .ok()
+                .filter(|text| is_argument_object(text)),
+            Some(_) => None,
+            None => value_arguments_text(last),
+        }
+    }
+}
+
+/// The arguments string of an argument value without source text: a string
+/// is unwrapped and must encode an object, an object is serialized.
+pub(super) fn value_arguments_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return is_argument_object(text).then(|| text.to_string());
+    }
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::to_string(value).ok()
 }
 
 /// Whether `b` opens a value the list and region readers read.
@@ -156,11 +253,8 @@ pub(super) fn cut_off_call(raw: &str, key: ArgsKey) -> Option<ParsedToolCall> {
         let end = match step {
             ObjectStep::Key => {
                 member = match walker.key().as_deref() {
+                    // A repeated key keeps its first value ([`CallObject`]).
                     Some("name") if !name_seen => Member::Name,
-                    // A repeated name: the streamer stops reading this call,
-                    // which it started only if its name and object arguments
-                    // came first; it then sent those arguments whole.
-                    Some("name") => break,
                     Some(k) if key.matches(k) && args.is_none() => Member::Args,
                     _ => Member::Other,
                 };
@@ -360,5 +454,57 @@ mod tests {
         assert!(!leading_value_is_call(r#"{"name": "f"} and more"#));
         assert!(!leading_value_is_call("{note}"));
         assert!(!leading_value_is_call("plain"));
+    }
+
+    #[test]
+    fn a_call_object_reads_the_first_value_of_a_repeated_key() {
+        let raw = r#"{"name": "a", "arguments": {"x": 1}, "name": "b", "arguments": "{}"}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let call = CallObject::new(&value, Some(raw));
+        assert_eq!(call.raw("name"), Some(r#""a""#));
+        assert_eq!(call.member("name").unwrap().as_str(), Some("a"));
+        assert_eq!(
+            call.arguments_text("arguments").as_deref(),
+            Some(r#"{"x": 1}"#)
+        );
+        // Without source text the value serde kept is used.
+        let call = CallObject::new(&value, None);
+        assert_eq!(call.raw("name"), None);
+        assert_eq!(call.member("name").unwrap().as_str(), Some("b"));
+        assert_eq!(call.arguments_text("arguments").as_deref(), Some("{}"));
+        assert!(call.member("missing").is_none());
+    }
+
+    #[test]
+    fn call_object_arguments_text_accepts_objects_and_object_strings_only() {
+        let read = |raw: &str| {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            CallObject::new(&value, Some(raw)).arguments_text("arguments")
+        };
+        assert_eq!(
+            read(r#"{"arguments": {"a":  1}}"#).as_deref(),
+            Some(r#"{"a":  1}"#)
+        );
+        assert_eq!(
+            read(r#"{"arguments": "{\"a\": 1}"}"#).as_deref(),
+            Some(r#"{"a": 1}"#)
+        );
+        assert_eq!(read(r#"{"arguments": "text"}"#), None);
+        assert_eq!(read(r#"{"arguments": [1]}"#), None);
+        assert_eq!(read(r#"{"arguments": 3}"#), None);
+        assert_eq!(read(r#"{"name": "f"}"#), None);
+    }
+
+    #[test]
+    fn call_object_llama3_key_is_the_first_written() {
+        let key = |raw: &str, source: bool| {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            CallObject::new(&value, source.then_some(raw)).llama3_args_key()
+        };
+        let both = r#"{"arguments": {}, "parameters": {}}"#;
+        assert_eq!(key(both, true), "arguments");
+        assert_eq!(key(both, false), "parameters");
+        assert_eq!(key(r#"{"parameters": {}}"#, true), "parameters");
+        assert_eq!(key(r#"{"name": "f"}"#, true), "arguments");
     }
 }

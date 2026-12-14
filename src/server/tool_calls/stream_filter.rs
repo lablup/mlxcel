@@ -345,6 +345,7 @@ enum DelimiterAction {
     /// A bare MiniCPM5 `<function name="...">` in a reply MiniCPM5 owns:
     /// suppress the block through `</function>`.
     EnterMiniCPM5Function,
+    MiniCpmCdata(bool),
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -870,6 +871,10 @@ pub struct StreamFilter {
     bare_capped: bool,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
+    /// The body read so far (a partial invoke marker at most) of a DSML
+    /// block that opened before any call and has shown no DSML invoke yet
+    /// (#4040); see `scan_dsml_block`.
+    dsml_scan: Option<String>,
     /// The first `<tool_call>` block opened before any bare opener was
     /// decided: its body decides which parser claims the reply.
     wrapper_peek: bool,
@@ -896,6 +901,10 @@ pub struct StreamFilter {
     /// Inside a Granite `<|tool_call|>` block, which ends with its JSON value
     /// rather than at a marker (#4018).
     granite_list: Option<GraniteScan>,
+    /// The bare call blocks entered so far, when recorded
+    /// ([`spans::bare_call_spans`], #4044); the last one may still be open
+    /// (`end == usize::MAX`).
+    bare_spans: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1044,6 +1053,7 @@ impl StreamFilter {
             bare_close_pending: false,
             bare_capped: false,
             bare_family: None,
+            dsml_scan: None,
             wrapper_peek: false,
             tool_names: ToolNames::default(),
             opener_scan: OpenerScan::default(),
@@ -1052,6 +1062,7 @@ impl StreamFilter {
             granite_list_first: false,
             tool_call_close: None,
             granite_list: None,
+            bare_spans: None,
         }
     }
 
@@ -1470,6 +1481,9 @@ impl StreamFilter {
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied {
+                        self.record_bare_span(before, action, delim_len);
+                    }
                     if granite
                         && before != FilterState::ToolCall
                         && self.state == FilterState::ToolCall
@@ -1486,6 +1500,9 @@ impl StreamFilter {
                     }
                     if before == FilterState::ToolCall && self.state != FilterState::ToolCall {
                         self.end_opener_scan();
+                        // A DSML block that ended without an invoke decides
+                        // nothing (#4040).
+                        self.dsml_scan = None;
                     }
                     self.after_transition(before, applied, action, acc);
                     if let Some((open, close)) = matched {
@@ -1532,6 +1549,7 @@ impl StreamFilter {
             }
             FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
                 self.count_suppressed_openers(n);
+                self.scan_dsml_block(n);
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);
@@ -1901,6 +1919,18 @@ impl StreamFilter {
         if self.state == FilterState::ToolCall
             && let Some(close) = self.tool_call_close
         {
+            if close == "]]>" {
+                return self
+                    .buffer
+                    .find(close)
+                    .map(|pos| (pos, close.len(), DelimiterAction::MiniCpmCdata(false)));
+            }
+            if close == super::formats::MINICPM5_FN_CLOSE
+                && let Some(pos) = self.buffer.find("<![CDATA[")
+                && !self.buffer[..pos].contains(close)
+            {
+                return Some((pos, "<![CDATA[".len(), DelimiterAction::MiniCpmCdata(true)));
+            }
             return self
                 .find_delimiter(close, DelimiterAction::ExitToolCall)
                 .map(|pos| (pos, close.len(), DelimiterAction::ExitToolCall));
@@ -2567,6 +2597,13 @@ impl StreamFilter {
                 self.bare_by_wrapper = false;
                 self.state = FilterState::ToolCall;
             }
+            DelimiterAction::MiniCpmCdata(inside) => {
+                self.tool_call_close = Some(if inside {
+                    "]]>"
+                } else {
+                    super::formats::MINICPM5_FN_CLOSE
+                });
+            }
             DelimiterAction::EnterMiniCPM5Function => {
                 self.bare_family = Some(BareFamily::MiniCPM5);
                 self.bare_by_wrapper = false;
@@ -2652,6 +2689,11 @@ mod wrappers;
 
 #[path = "stream_filter_granite.rs"]
 mod granite;
+
+#[path = "stream_filter_spans.rs"]
+mod spans;
+
+pub(crate) use self::spans::bare_call_spans;
 
 use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
 use self::granite::GraniteScan;

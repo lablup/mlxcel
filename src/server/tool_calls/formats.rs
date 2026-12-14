@@ -24,7 +24,9 @@ use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
 pub(super) use super::json_calls::is_argument_object;
-use super::json_calls::{ArgsKey, cut_off_call, list_parts, value_end};
+use super::json_calls::{
+    ArgsKey, CallObject, cut_off_call, list_parts, value_arguments_text, value_end,
+};
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 use super::wrapper_tags;
 use crate::server::types::request::Tool;
@@ -183,41 +185,17 @@ fn tagged_calls_at(
 /// Parse a single Hermes-format JSON object.
 pub(super) fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = v
-        .get("name")?
+    let call = CallObject::new(&v, Some(json_str));
+    let name = call
+        .member("name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    let arguments = v.get("arguments")?;
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(arguments, Some(json_str), "arguments")?,
+        arguments: call.arguments_text("arguments")?,
         id: None,
     })
-}
-
-/// The `arguments` string for a JSON-bodied call (#2396).
-///
-/// A string value is unwrapped. An object value keeps the raw model text of
-/// the member (`raw_object` is the call object's source, already validated by
-/// `serde_json`), so the streamed argument deltas, which are slices of that
-/// text, concatenate to exactly this string. Encoded strings must also
-/// represent JSON objects; arrays, scalars and invalid JSON are rejected.
-fn arguments_text(
-    value: &serde_json::Value,
-    raw_object: Option<&str>,
-    key: &str,
-) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return is_argument_object(text).then(|| text.to_string());
-    }
-    if !value.is_object() {
-        return None;
-    }
-    if let Some(raw) = raw_object.and_then(|raw| super::json_scan::raw_member(raw, key)) {
-        return Some(raw.to_string());
-    }
-    serde_json::to_string(value).ok()
 }
 
 /// Try parsing Llama 3.x format:
@@ -336,19 +314,16 @@ fn llama3_cut_off(
 /// One Llama 3 call object. `raw` is the object's source text, which keeps
 /// the arguments as the model wrote them (see [`arguments_text`]).
 fn parse_llama3_value(v: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
-    let name = v
-        .get("name")?
+    let call = CallObject::new(v, raw);
+    let name = call
+        .member("name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    // Llama uses "parameters" instead of "arguments"
-    let (key, args) = match v.get("parameters") {
-        Some(args) => ("parameters", args),
-        None => ("arguments", v.get("arguments")?),
-    };
+    // Llama uses "parameters" instead of "arguments"; with both, the first.
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(args, raw, key)?,
+        arguments: call.arguments_text(call.llama3_args_key())?,
         id: None,
     })
 }
@@ -425,20 +400,20 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         .iter()
         .filter_map(|raw| {
             let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-            let name = v
-                .get("name")?
+            let call = CallObject::new(&v, Some(raw));
+            let name = call
+                .member("name")?
                 .as_str()
                 .filter(|s| !s.trim().is_empty())?
                 .to_string();
-            let arguments = v.get("arguments")?;
-            let id = v
-                .get("id")
-                .and_then(|i| i.as_str())
-                .filter(|i| is_valid_model_call_id(i))
-                .map(str::to_string);
+            let arguments = call.arguments_text("arguments")?;
+            let id = call
+                .member("id")
+                .and_then(|i| i.as_str().map(str::to_string))
+                .filter(|i| is_valid_model_call_id(i));
             Some(ParsedToolCall {
                 name,
-                arguments: arguments_text(arguments, Some(raw), "arguments")?,
+                arguments,
                 id,
             })
         })
@@ -1116,6 +1091,25 @@ fn function_gemma_arguments(args_raw: &str) -> Option<String> {
 /// `<function name="NAME"><param name="KEY">VALUE</param></function>`.
 pub(super) const MINICPM5_FN_OPEN: &str = "<function name=";
 pub(super) const MINICPM5_FN_CLOSE: &str = "</function>";
+// Literal closing tags in a parameter's CDATA are data, even when
+// generation stops before the final CDATA terminator.
+fn minicpm5_close(text: &str, close: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find('<') {
+        offset += pos;
+        let tail = &text[offset..];
+        if tail.starts_with(close) {
+            return Some(offset);
+        }
+        if tail.starts_with("<![CDATA[") {
+            offset += tail.find("]]>")? + 3;
+        } else {
+            offset += 1;
+        }
+    }
+    None
+}
+
 const MINICPM5_MAX_CALLS: usize = 1024;
 const MINICPM5_MAX_PARAMS_PER_CALL: usize = 1024;
 
@@ -1149,7 +1143,7 @@ pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseR
         let raw_name = &text[after_tag..after_tag + gt_rel];
         let function_name = extract_quoted_name(raw_name);
         let body_start = after_tag + gt_rel + 1;
-        let (body, next) = match text[body_start..].find(MINICPM5_FN_CLOSE) {
+        let (body, next) = match minicpm5_close(&text[body_start..], MINICPM5_FN_CLOSE) {
             Some(end) => (
                 &text[body_start..body_start + end],
                 body_start + end + MINICPM5_FN_CLOSE.len(),
@@ -1197,7 +1191,7 @@ fn extract_minicpm5_parameters(body: &str, fn_schema: Option<&serde_json::Value>
         };
         let param_name = extract_quoted_name(&remaining[after_tag..after_tag + gt_pos]);
         let value_start = after_tag + gt_pos + 1;
-        let raw_value = match remaining[value_start..].find(PARAM_CLOSE) {
+        let raw_value = match minicpm5_close(&remaining[value_start..], PARAM_CLOSE) {
             Some(end) => {
                 let v = &remaining[value_start..value_start + end];
                 remaining = &remaining[value_start + end + PARAM_CLOSE.len()..];
@@ -1919,10 +1913,18 @@ pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
 
+    // The raw text of each entry, so a repeated key keeps its first value
+    // as on every other JSON call path (`json_calls::CallObject`, #4040).
+    let trimmed = text.trim();
+    let raw = if value.is_array() {
+        raw_elements_for(trimmed, entries.len())
+    } else {
+        Some(vec![trimmed])
+    };
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    for entry in entries {
-        match parse_llama3_value(entry, None) {
+    for (i, entry) in entries.iter().enumerate() {
+        match parse_llama3_value(entry, raw.as_ref().map(|r| r[i])) {
             Some(call) => calls.push(call),
             None => errors.push("expected a tool name and an arguments object".to_string()),
         }
@@ -3691,31 +3693,34 @@ fn kv_call_from_json(body: &str, defer_hermes_json: bool) -> Option<ParsedToolCa
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = value.as_object()?;
 
-    if let Some(tool) = obj.get("tool").and_then(|t| t.as_object()) {
-        return kv_call_from_name_args(tool);
+    // A repeated key keeps its first value, as on every JSON call path
+    // (`json_calls::CallObject`, #4040).
+    let call = CallObject::new(&value, Some(body));
+    if let Some(tool) = call.member("tool").filter(|t| t.is_object()) {
+        return kv_call_from_name_args(&tool, call.raw("tool"));
     }
 
     if defer_hermes_json && obj.contains_key("name") {
         return None;
     }
-    kv_call_from_name_args(obj)
+    kv_call_from_name_args(&value, Some(body))
 }
 
-/// Build a call from a JSON object with a `name`/`function` field and an
-/// `arguments`/`parameters` field (the latter defaulting to `{}`).
-fn kv_call_from_name_args(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<ParsedToolCall> {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("function"))
-        .and_then(|n| n.as_str())?
-        .to_string();
+/// Build a call from a JSON object (source text `raw`) with a
+/// `name`/`function` field and an `arguments`/`parameters` field (the latter
+/// defaulting to `{}`). A repeated key keeps its first value.
+fn kv_call_from_name_args(value: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
+    let call = CallObject::new(value, raw);
+    let name = call.member("name").or_else(|| call.member("function"))?;
+    let name = name.as_str()?.to_string();
     if name.trim().is_empty() {
         return None;
     }
-    let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
-        Some(value) => arguments_text(value, None, "arguments")?,
+    let arguments = call
+        .member("arguments")
+        .or_else(|| call.member("parameters"));
+    let arguments = match arguments {
+        Some(value) => value_arguments_text(&value)?,
         None => "{}".to_string(),
     };
     Some(ParsedToolCall {

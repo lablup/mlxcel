@@ -177,21 +177,38 @@ impl BoundaryPass<'_> {
         if !boundary.entry_visits.contains(&visit) {
             return None;
         }
+        // CUDA promotes mixed f32/bf16 operations to bf16. Widen the
+        // boundary operands before they touch a float32 hidden state, not
+        // the rounded result. Keep the initial table's own bf16 arithmetic.
+        let fp32 = mlxcel_core::array_dtype(hidden) == dtype::FLOAT32;
+        let widen = |x: &MlxArray| fp32.then(|| mlxcel_core::astype(x, dtype::FLOAT32));
         let (write, retained) = match self.write.take() {
             None => {
-                let projected = mlxcel_core::matmul(hidden, &boundary.projection_t);
+                let projection = widen(&boundary.projection_t);
+                let scale = widen(&boundary.scale);
+                let projected = mlxcel_core::matmul(
+                    hidden,
+                    projection.as_deref().unwrap_or(&boundary.projection_t),
+                );
                 let state = boundary.initial_state(&self.starts, self.length);
                 (
-                    mlxcel_core::multiply(&projected, &boundary.scale),
+                    mlxcel_core::multiply(&projected, scale.as_deref().unwrap_or(&boundary.scale)),
                     mlxcel_core::multiply(&state, &boundary.decay),
                 )
             }
-            Some(write) => (write, mlxcel_core::multiply(hidden, &boundary.decay)),
+            Some(write) => {
+                let decay = widen(&boundary.decay);
+                (
+                    write,
+                    mlxcel_core::multiply(hidden, decay.as_deref().unwrap_or(&boundary.decay)),
+                )
+            }
         };
         let retained = match boundary.ortho_eps {
             Some(eps) => remove_direction(&retained, &write, eps),
             None => retained,
         };
+        let retained = widen(&retained).unwrap_or(retained);
         let injected = mlxcel_core::add(&retained, &write);
         self.write = Some(write);
         Some(injected)

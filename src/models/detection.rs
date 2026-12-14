@@ -426,6 +426,13 @@ pub(crate) fn checkpoint_weight_prefix_scan(model_path: &Path, prefixes: &[&str]
     )
 }
 
+/// Where the published Inkling 2 layouts keep their decoder layers.
+pub(crate) const INKLING2_TARGET_PREFIXES: &[&str] = &[
+    "model.llm.layers.",
+    "model.language_model.layers.",
+    "language_model.model.layers.",
+];
+
 /// An Inkling 2 directory whose only tensors are the MTP head
 /// (`mtp.safetensors`, `layers.*` / `fuse_weight` keys): no decoder layer under
 /// any published layout. An unreadable directory is not MTP-only, so the
@@ -435,9 +442,9 @@ pub(crate) fn inkling2_dir_is_mtp_only(model_path: &Path) -> bool {
         return false;
     }
     let has_target = mlxcel_core::weights::dir_has_tensor_name(model_path, |key| {
-        key.starts_with("model.llm.layers.")
-            || key.starts_with("model.language_model.layers.")
-            || key.starts_with("language_model.model.layers.")
+        INKLING2_TARGET_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
     });
     matches!(has_target, Ok(false))
 }
@@ -764,6 +771,9 @@ pub(crate) trait ModelDetectionProbes {
     ) -> Result<Option<ModelType>>;
     fn gemma4_has_vision_weights(&self, model_path: &Path, config: &Value) -> Result<bool>;
     fn inkling_dir_is_mtp_only(&self, model_path: &Path, config: &Value) -> Result<bool>;
+    /// Whether the directory holds only Inkling 2's `mtp.safetensors` head. An
+    /// undecidable directory is not MTP-only.
+    fn inkling2_dir_is_mtp_only(&self, model_path: &Path) -> bool;
     fn inkling_has_vision_weights(&self, model_path: &Path, config: &Value) -> Result<bool>;
     fn kimi_k3_has_vision_weights(&self, model_path: &Path, config: &Value) -> Result<bool>;
     /// `false` only when the checkpoint's weight names are readable and none of
@@ -797,6 +807,10 @@ impl ModelDetectionProbes for FullFilesystemDetectionProbes {
 
     fn inkling_dir_is_mtp_only(&self, model_path: &Path, _config: &Value) -> Result<bool> {
         Ok(inkling_dir_is_mtp_only(model_path))
+    }
+
+    fn inkling2_dir_is_mtp_only(&self, model_path: &Path) -> bool {
+        inkling2_dir_is_mtp_only(model_path)
     }
 
     fn inkling_has_vision_weights(&self, model_path: &Path, _config: &Value) -> Result<bool> {
@@ -1264,7 +1278,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // A directory holding only the native `mtp.safetensors` head (no
         // decoder shards) is a drafter, which Inkling 2 does not support.
         "inkling2" | "inkling2_loop" => {
-            if inkling2_dir_is_mtp_only(model_path) {
+            if probes.inkling2_dir_is_mtp_only(model_path) {
                 return Err(anyhow::anyhow!(
                     "{} holds only an Inkling 2 MTP head (mtp.safetensors), not a target model; \
                      Inkling 2 speculative decoding is not supported",

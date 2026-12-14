@@ -460,9 +460,9 @@ pub(crate) use detection::is_sequence_classification_architecture;
 pub(crate) use detection::vlm_has_vision;
 #[cfg(feature = "webui")]
 pub(crate) use detection::{
-    ModelDetectionProbes, VLM_VISION_WEIGHT_PREFIXES, config_has_embedding_architecture,
-    detect_model_type_with_probes, embedding_variant_for_model_type, is_encoder_only_model_type,
-    modules_json_value_has_pooling,
+    INKLING2_TARGET_PREFIXES, ModelDetectionProbes, VLM_VISION_WEIGHT_PREFIXES,
+    config_has_embedding_architecture, detect_model_type_with_probes,
+    embedding_variant_for_model_type, is_encoder_only_model_type, modules_json_value_has_pooling,
 };
 pub use detection::{get_model_type, model_type_has_native_video, model_type_is_vision_capable};
 pub use diffusion_gemma::DiffusionGemmaModel;

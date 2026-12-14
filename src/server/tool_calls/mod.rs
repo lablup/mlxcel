@@ -33,6 +33,7 @@ mod json_scan;
 mod minicpm5_tool_tests;
 pub mod parser;
 pub mod stream_filter;
+mod thinking;
 pub mod types;
 mod wrapper_tags;
 

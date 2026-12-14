@@ -2680,6 +2680,10 @@
             ],
             "maxLength": 512
           },
+          "metadata_too_large": {
+            "type": "boolean",
+            "description": "True when config.json or the SafeTensors index was refused for its size, or config.json for holding more JSON values than the catalog limit (500000), so complete or architecturally_supported may be false only because it could not be checked. Omitted when false."
+          },
           "tested_checkpoint": {
             "type": "boolean",
             "description": "True only when the catalog has explicit compatibility evidence for this checkpoint; static registry support alone does not set this."
