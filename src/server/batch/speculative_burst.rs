@@ -572,25 +572,29 @@ pub(crate) fn mtp_prefill_suffix_start(
 ///
 /// Off Apple Silicon `wide_quantized_projections` is always false, so before
 /// issue #3929 every batch-capable target declined on CUDA. The fourth input
-/// is the per-family exception: a target whose verify block is proven to read
-/// each dense projection and the LM head once per block
-/// ([`mtp_verify_batches_weight_reads`], the `gemv_rows` plan of #3912)
-/// defaults on. Only Nemotron-H qualifies. Through `mlxcel-server
+/// is the per-family exception: a target whose verify block is proven to run
+/// the fully batched plan ([`mtp_verify_batches_weight_reads`], the
+/// `gemv_rows` plan of #3912 on its `BATCHED` rung) defaults on. Only
+/// Nemotron-H qualifies, and only on `BATCHED`: the lower rungs that still
+/// batch the weight reads (`ROW_ROUTER`, `ROW_ROPE`) were not measured and
+/// decline (issue #3960). Through `mlxcel-server
 /// --model-draft` on GB10 the Nemotron 3.5 Super NVFP4 pack at block 4
 /// measured 1.56x to 1.78x classic decode at temperature 0. Its adaptive
 /// estimate (1.71 to 1.75) clears the 1.5 enable floor by little enough that
 /// a lower-acceptance workload lands in the ambiguous band, where this value
-/// decides, and with `MLXCEL_MTP_ADAPTIVE=0` this value is the whole decision. Mellum runs the same plan, but at its block of 2 the burst
+/// decides, and with `MLXCEL_MTP_ADAPTIVE=0` this value is the whole
+/// decision. Mellum runs the same plan, but at its block of 2 the burst
 /// measured within the null arm's spread of classic decode and its estimate
 /// is ambiguous too, so it keeps declining. The rows are in
 /// `docs/benchmark_results/mtp-batched-verify-gb10-2026-12-13.md`
 /// ("Server B = 1 default, issue #3929"). The exception follows the served
 /// plan: under `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` (where the
-/// burst is slower than classic decode) this value declines again. That
-/// covers `MLXCEL_MTP_ADAPTIVE=0` and an ambiguous fresh profile only: the
-/// persisted hint carries no plan, so a pairing that already settled to
-/// enable keeps running the burst until the hint is removed or
-/// `MLXCEL_ENABLE_MTP_B1=0` turns it off.
+/// burst is slower than classic decode) this value declines again. The
+/// persisted adaptive hint records this value (hint v5, issue #3960), so a
+/// verdict settled under the other value is not restored: the pairing
+/// re-profiles, which forces the burst on for the profiling window, and then
+/// settles under the current plan. `MLXCEL_ENABLE_MTP_B1=0` is the only
+/// switch that keeps the burst off unconditionally.
 ///
 /// This is also the value [`super::mtp_policy::MtpPolicy`] falls back to when
 /// a profiling window is ambiguous, so it steers real decisions even with the

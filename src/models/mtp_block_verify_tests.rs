@@ -82,6 +82,35 @@ fn the_ladder_runs_from_most_to_least_batched() {
 /// `ROW_ROPE` does; `ROW_PROJECTIONS` and the row-by-row control flow do not,
 /// and an unproven width has no plan at all.
 #[test]
+fn only_the_batched_plan_runs_the_measured_b1_default() {
+    // Issue #3960: the B = 1 default was measured on the BATCHED rung only.
+    // ROW_ROUTER and ROW_ROPE batch the weight reads too, but must not turn
+    // the static default on until a measurement covers them.
+    for (plan, expected) in [
+        (BlockVerifyPlan::BATCHED, true),
+        (BlockVerifyPlan::ROW_ROUTER, false),
+        (BlockVerifyPlan::ROW_ROPE, false),
+        (BlockVerifyPlan::ROW_PROJECTIONS, false),
+        (BlockVerifyPlan::ROWS, false),
+    ] {
+        let widths = BlockVerifyWidths::default();
+        assert!(!widths.runs_measured_batched_plan(4), "nothing proven yet");
+        widths.prove(4, plan);
+        assert_eq!(
+            widths.runs_measured_batched_plan(4),
+            expected && block_verify_enabled(),
+            "{plan:?}"
+        );
+        assert!(!widths.runs_measured_batched_plan(8), "unproven width");
+    }
+    // A narrower plan proven later removes the default from the wider one.
+    let widths = BlockVerifyWidths::default();
+    widths.prove(4, BlockVerifyPlan::BATCHED);
+    widths.prove(4, BlockVerifyPlan::ROW_ROUTER);
+    assert!(!widths.runs_measured_batched_plan(4));
+}
+
+#[test]
 fn proven_plan_reports_whether_the_block_batches_weight_reads() {
     assert!(BlockVerifyPlan::BATCHED.batches_weight_reads());
     assert!(BlockVerifyPlan::ROW_ROUTER.batches_weight_reads());
