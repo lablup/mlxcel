@@ -17,6 +17,10 @@
 // buffer of a page or more (one a host read moved out of device memory); the
 // buffer is freed and the output gets device memory, because writing into
 // host-resident managed pages page-faulted on every kernel that reused one.
+// Modified by mlxcel: host-visible buffers of at most 64 KiB, the scalar pool
+// included, come from pinned host memory instead of managed memory
+// (`MLXCEL_CUDA_PINNED_MAX`), so a decode step's small host buffers no longer
+// migrate between host and device every step (lablup/mlxcel#3976).
 // Modified by mlxcel: `clear_cache` is gated off once the process starts to
 // exit. An `atexit` handler closes the gate, waiting for a clear in flight,
 // before the CUDA runtime tears down, and a clear that still finds the runtime
@@ -99,19 +103,56 @@ bool supports_managed_memory() {
   return managed_memory;
 }
 
+// mlxcel: a host-visible buffer of at most `MLXCEL_CUDA_PINNED_MAX` bytes
+// (default 64 KiB, which covers the scalar pool; 0 keeps every buffer
+// managed) comes from pinned host
+// memory instead of managed memory. The decode step's small host buffers
+// (sampler parameters, the RNG key, a model's scalars, the token readback)
+// shared 64 KiB managed migration units, so the host writing or reading one
+// moved the unit to the host and the next step's kernels faulted it back:
+// on a B200 serving Gemma 4 31B the first kernels of every decode step
+// waited about 350 us. The GPU reads pinned memory in place. Upstream
+// already uses pinned memory where managed memory lacks concurrent access.
+inline size_t pinned_max() {
+  static const size_t v = [] {
+    const char* e = std::getenv("MLXCEL_CUDA_PINNED_MAX");
+    if (e == nullptr || *e == '\0') {
+      return size_t{64 * 1024};
+    }
+    char* end = nullptr;
+    unsigned long long n = std::strtoull(e, &end, 10);
+    return (end != nullptr && *end == '\0') ? static_cast<size_t>(n)
+                                             : size_t{64 * 1024};
+  }();
+  return v;
+}
+
+inline bool unified_is_pinned(size_t size) {
+  return !supports_managed_memory() || size <= pinned_max();
+}
+
 inline void* unified_malloc(size_t size) {
   unified_driver_allocs_.fetch_add(1, std::memory_order_relaxed);
   void* data = nullptr;
-  if (supports_managed_memory()) {
-    CHECK_CUDA_ERROR(cudaMallocManaged(&data, size));
-  } else {
+  if (unified_is_pinned(size)) {
     CHECK_CUDA_ERROR(cudaMallocHost(&data, size));
+  } else {
+    CHECK_CUDA_ERROR(cudaMallocManaged(&data, size));
   }
   return data;
 }
 
 inline void unified_free(void* data) {
   if (supports_managed_memory()) {
+    // The size is not known here; the pointer says which kind it is.
+    if (pinned_max() > 0) {
+      cudaPointerAttributes attr{};
+      if (cudaPointerGetAttributes(&attr, data) == cudaSuccess &&
+          attr.type == cudaMemoryTypeHost) {
+        cudaFreeHost(data);
+        return;
+      }
+    }
     cudaFree(data);
   } else {
     cudaFreeHost(data);
@@ -137,7 +178,7 @@ SmallSizePool::SmallSizePool() {
   next_free_ = buffer_;
 
   data_ = unified_malloc(small_pool_size);
-  if (supports_managed_memory()) {
+  if (!unified_is_pinned(small_pool_size)) {
     int device_count = gpu::device_count();
     for (int i = 0; i < device_count; ++i) {
       if (device(i).concurrent_managed_access()) {
