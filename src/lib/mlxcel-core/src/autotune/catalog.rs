@@ -370,6 +370,9 @@ pub struct TuningProfile {
     /// measured on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_tactics: Vec<super::kernel_tactics::KernelTactic>,
+    /// Exact HIP matmul cells include the runtime and capability signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rocm_qmm: Option<super::rocm_qmm::QmmProfile>,
 }
 
 impl TuningProfile {
@@ -684,6 +687,17 @@ pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
         });
     }
     lines.extend(apply_profile_kernel_tactics(&profile));
+    if let Some(qmm) = &profile.rocm_qmm {
+        let result = if profile.device.arch.is_none() || profile.model.quantization.is_none() {
+            Err("profile must name its device architecture and quantization")
+        } else {
+            qmm.apply(&device, &model)
+        };
+        lines.push(match result {
+            Ok(n) => format!("tuning profile: {n} ROCm QMM tactics set"),
+            Err(reason) => format!("tuning profile: skipped ROCm QMM ({reason})"),
+        });
+    }
     lines
 }
 
