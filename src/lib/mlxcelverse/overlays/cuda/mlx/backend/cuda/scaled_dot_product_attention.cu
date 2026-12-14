@@ -636,54 +636,53 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
       for (int j = 1; j < BN; j++) total += tile[g][j][c];
       partials[g * p_stride_h * D + lane_idx * v_per_thread + i] = total;
     }
-    return;
-  }
-
-  // Reduce each head of the group in turn through the same shared tiles.
-  for (int g = 0; g < G; g++) {
-    if (lane_idx == 0) {
-      max_scores[warp_idx] = max_score[g];
-      sum_exp_scores[warp_idx] = sum_exp_score[g];
-    }
-
-    block.sync();
-
-    U ms = (lane_idx < BN) ? max_scores[lane_idx] : -1e9;
-    U new_max = cg::reduce(warp, ms, cg::greater<U>());
-    U factor = exp2f(ms - new_max);
-    U ses = (lane_idx < BN) ? sum_exp_scores[lane_idx] : 0.f;
-    ses = cg::reduce(warp, ses * factor, cg::plus<U>());
-
-    // Write the sum and new max
-    if (warp_idx == 0) {
-      sums[g * p_stride_h] = ses;
-      maxs[g * p_stride_h] = new_max;
-    }
-
-    // Now we need to aggregate all the outputs
-    auto ff = exp2f(max_scores[warp_idx] - new_max);
-    PRAGMA_LOOP_UNROLL
-    for (int i = 0; i < v_per_thread; i++) {
-      outputs[warp_idx][lane_idx] = o[g][i] * ff;
-      block.sync();
-
-      if (warp_idx == 0) {
-        U ot = outputs[0][lane_idx];
-        PRAGMA_LOOP_UNROLL
-        for (int j = 1; j < BN; j++) {
-          ot += outputs[j][lane_idx];
-          warp.sync();
-        }
-        o[g][i] = ot;
+  } else {
+    // Reduce each head of the group in turn through the same shared tiles.
+    for (int g = 0; g < G; g++) {
+      if (lane_idx == 0) {
+        max_scores[warp_idx] = max_score[g];
+        sum_exp_scores[warp_idx] = sum_exp_score[g];
       }
-      block.sync();
-    }
 
-    if (warp_idx == 0) {
-      float* pg = partials + g * p_stride_h * D;
+      block.sync();
+
+      U ms = (lane_idx < BN) ? max_scores[lane_idx] : -1e9;
+      U new_max = cg::reduce(warp, ms, cg::greater<U>());
+      U factor = exp2f(ms - new_max);
+      U ses = (lane_idx < BN) ? sum_exp_scores[lane_idx] : 0.f;
+      ses = cg::reduce(warp, ses * factor, cg::plus<U>());
+
+      // Write the sum and new max
+      if (warp_idx == 0) {
+        sums[g * p_stride_h] = ses;
+        maxs[g * p_stride_h] = new_max;
+      }
+
+      // Now we need to aggregate all the outputs
+      auto ff = exp2f(max_scores[warp_idx] - new_max);
       PRAGMA_LOOP_UNROLL
       for (int i = 0; i < v_per_thread; i++) {
-        pg[v_per_thread * lane_idx + i] = o[g][i];
+        outputs[warp_idx][lane_idx] = o[g][i] * ff;
+        block.sync();
+
+        if (warp_idx == 0) {
+          U ot = outputs[0][lane_idx];
+          PRAGMA_LOOP_UNROLL
+          for (int j = 1; j < BN; j++) {
+            ot += outputs[j][lane_idx];
+            warp.sync();
+          }
+          o[g][i] = ot;
+        }
+        block.sync();
+      }
+
+      if (warp_idx == 0) {
+        float* pg = partials + g * p_stride_h * D;
+        PRAGMA_LOOP_UNROLL
+        for (int i = 0; i < v_per_thread; i++) {
+          pg[v_per_thread * lane_idx + i] = o[g][i];
+        }
       }
     }
   }
