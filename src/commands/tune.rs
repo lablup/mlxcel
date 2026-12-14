@@ -165,6 +165,11 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) kernels: bool,
 
+    /// Tune ROCm BF16 quantized matmul routes separately from normalization.
+    /// The quick pass uses one projection and the exact --parallel row count.
+    #[arg(long, requires = "kernels", conflicts_with = "serving")]
+    pub(crate) rocm_qmm: bool,
+
     /// `--kernels`: visible context per row for the paged decode cells
     /// (default: `--input-len` + `--output-len` / 2).
     #[arg(long)]

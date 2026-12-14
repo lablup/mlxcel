@@ -442,10 +442,9 @@ fn paged_decode_rows(
     // batched write too: its slot is then a staged array, where the per-row
     // write takes the slot as a host value a captured graph would freeze.
     let structure = crate::step_graph::structure_active();
-    if !((batch > 1 || structure)
-        && crate::memory::batched_decode_launches()
-        && write_rows_batched(&backing, caches, k_batched, v_batched))
-    {
+    let batch_write = ((batch > 1 || structure) && crate::memory::batched_decode_launches())
+        || super::paged::hip_decode_scatter_enabled();
+    if !(batch_write && write_rows_batched(&backing, caches, k_batched, v_batched)) {
         for (b, cache) in caches.iter_mut().enumerate() {
             let k_i = slice_row(k_batched, b);
             let v_i = slice_row(v_batched, b);

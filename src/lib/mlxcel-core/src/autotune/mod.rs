@@ -85,6 +85,7 @@ pub mod catalog;
 pub mod kernel_tactics;
 pub mod ops;
 pub mod profile;
+pub mod rocm_qmm;
 pub mod store;
 pub mod tactic;
 

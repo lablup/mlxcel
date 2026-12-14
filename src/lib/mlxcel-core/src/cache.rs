@@ -238,6 +238,12 @@ pub(crate) fn kv_inplace_write_enabled() -> bool {
     })
 }
 
+/// Current HIP decode scatter capability including the operator kill switch.
+#[must_use]
+pub fn hip_decode_scatter_enabled() -> bool {
+    paged::hip_decode_scatter_enabled()
+}
+
 /// See [`KVCache::inplace_marker`].
 struct InplaceWriteMarker {
     keys: UniquePtr<MlxArray>,

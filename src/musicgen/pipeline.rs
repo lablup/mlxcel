@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+pub use super::stage_draft::DraftCounts;
 use super::streaming::{MusicSink, StreamedMusic};
 
 /// A song to write. Values left `None` are the model's choice.
@@ -143,7 +144,8 @@ pub struct MusicProgress {
 }
 
 /// Called before every evaluation of a model (a token, a solver step, a
-/// decoder chunk). An error ends the request.
+/// decoder chunk), and by [`super::run_request`] before every chunk of the
+/// loudness stage. An error ends the request.
 pub type MusicControl<'a> = &'a mut dyn FnMut(MusicProgress) -> Result<(), MusicCancelled>;
 
 /// One stage that ran.
@@ -155,6 +157,8 @@ pub struct MusicStage {
     /// Plural, such as `tokens`.
     pub unit: &'static str,
     pub elapsed: Duration,
+    /// What drafting did, for a stage that drafted.
+    pub drafts: Option<DraftCounts>,
 }
 
 /// What a model made of a request.

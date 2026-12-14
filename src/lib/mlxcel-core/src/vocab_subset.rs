@@ -23,7 +23,7 @@
 //! [`VocabSubsetHead::index_of`] translate at the two ends, so penalties and
 //! truncation run on the subset too.
 //!
-//! Used by: ACE-Music song stages
+//! Used by: ACE-Music song stages, `drafter::dflash::restricted`
 
 use std::ops::Range;
 
