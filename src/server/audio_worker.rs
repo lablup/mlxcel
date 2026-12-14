@@ -37,7 +37,9 @@
 //!
 //! A song takes minutes, so a music request, unlike a speech request, can be
 //! cancelled: see [`MusicCancel`]. It can also be answered while it is made,
-//! through an [`AudioReply`]; a speech request gets one finished buffer.
+//! through an [`AudioReply`]; a speech request gets one finished buffer. The
+//! client of such a reply can hold up the worker, and while another music
+//! request waits it may do so only about as long as its song plays.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +168,19 @@ impl MusicJob {
 /// when its turn comes; until then it can pass to another request.
 type MusicSlot = Mutex<Option<MusicJob>>;
 
+/// The music requests in the queue, oldest first. The worker drops the slot of
+/// a request it took, so the dead entries are the ones that left.
+type MusicSlots = Mutex<Vec<Weak<MusicSlot>>>;
+
+/// Whether a request waits whose client is still there. One whose client has
+/// gone stays in the queue until its turn comes.
+fn someone_waits(slots: &MusicSlots) -> bool {
+    lock(slots)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|slot| lock(&slot).as_ref().is_some_and(|job| !job.cancel.is_set()))
+}
+
 /// Lock state that a panic cannot leave half written.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -204,9 +219,8 @@ pub(crate) struct AudioWorker {
     /// growing memory without bound (each queued command holds the full audio
     /// payload).
     sender: Mutex<mpsc::SyncSender<AudioCommand>>,
-    /// The music requests in the queue, oldest first. The worker drops the
-    /// slot of a request it took, so the dead entries are the ones that left.
-    music_slots: Mutex<Vec<Weak<MusicSlot>>>,
+    /// Shared with the streamed replies, which ask [`someone_waits`].
+    music_slots: Arc<MusicSlots>,
     /// Per-request reply timeout. `transcribe`/`synthesize` block on the reply
     /// channel for at most this long, then return [`AudioModelError::Timeout`].
     ///
@@ -278,7 +292,7 @@ impl AudioWorker {
                 let (handle, worker_exit) = observe_worker_exit(handle);
                 Ok(Self {
                     sender: Mutex::new(command_tx),
-                    music_slots: Mutex::default(),
+                    music_slots: Arc::default(),
                     request_timeout,
                     stopping: Arc::new(AtomicBool::new(false)),
                     handle: Some(handle),
@@ -354,15 +368,20 @@ impl AudioWorker {
     ///
     /// The song stops when the reply is dropped, when its client is too slow,
     /// and when the per-request timeout passes before it is complete. A client
-    /// that reads slower than the song is made pauses the worker.
+    /// that reads slower than the song is made pauses the worker. While another
+    /// music request waits, it is too slow once it is 30 s behind playback and
+    /// the worker waits for it.
     pub(crate) fn stream_music(
         &self,
         request: MusicRequest,
     ) -> Result<AudioReply, AudioModelError> {
         // A timeout too long for the clock is none, as it is for a whole song.
         let deadline = tokio::time::Instant::now().checked_add(self.request_timeout);
-        let (producer, reply) =
-            AudioReply::pipe(REPLY_LIMITS, deadline, Arc::clone(&self.stopping));
+        let slots = Arc::clone(&self.music_slots);
+        let stopping = Arc::clone(&self.stopping);
+        let (producer, reply) = AudioReply::pipe(REPLY_LIMITS, deadline, stopping, move || {
+            someone_waits(&slots)
+        });
         self.dispatch_music(MusicJob {
             request,
             cancel: MusicCancel {
