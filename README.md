@@ -80,6 +80,10 @@ On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.i
 
 ### Run a model
 
+Use an MLX SafeTensors checkpoint directory or its Hugging Face repo ID, not a GGUF file.
+Look for a matching export from [mlx-community](https://huggingface.co/mlx-community) or the model publisher.
+If you find only GGUF quantizations, start from the original SafeTensors weights and convert them with MLX-LM for supported text models. See [Choosing a checkpoint](docs/choosing-a-checkpoint.md) for an example and a memory check.
+
 `mlxcel run` resolves the model, downloads it on first use, reuses it afterward, and starts an interactive chat REPL. A bare model name resolves under `mlx-community` by default.
 
 ```bash
