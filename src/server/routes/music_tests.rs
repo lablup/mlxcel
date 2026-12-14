@@ -176,9 +176,10 @@ async fn a_song_is_a_stereo_wav_with_its_seed() {
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         assert_eq!(samples.len(), 4);
-        // The stub's loudest sample is -2.0: scaled into range, not clipped.
-        assert!(samples[1] < -30_000 && samples[1] > i16::MIN, "{samples:?}");
-        assert!((i32::from(samples[2]) * 2 + i32::from(samples[1])).abs() <= 2);
+        // The stub's samples at -16 LUFS, as `musicgen::run` tests them.
+        for (sample, expected) in samples.iter().zip([13_841i16, -26_462, 32_767, 7_402]) {
+            assert!(sample.abs_diff(expected) <= 1, "{samples:?}");
+        }
     }
 }
 

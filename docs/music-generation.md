@@ -49,7 +49,7 @@ mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \
 | `-o, --output` | WAV path, by default `outputs/music-<seed>.wav`. |
 | `--estimate-memory`, `--force` | Estimate the memory first and stop when the song does not fit; `--force` continues anyway. |
 
-The command prints the seed, the plan, the score, the number of music tokens, the time of each stage, the peak of the decoded audio with the gain applied to it, and the peak memory.
+The command prints the seed, the plan, the score, the number of music tokens, the time of each stage, the loudness of the decoded audio with the gain applied to it, and the peak memory.
 
 Good to know:
 
@@ -113,13 +113,17 @@ The reply is `audio/wav`. `x-mlxcel-seed` holds the seed, and `x-mlxcel-music-to
 | 503 | The queue is full, or the server is shutting down. |
 | 504 | The timeout passed. |
 
-Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation or decoder chunk, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
+Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation, or chunk of the decoder or the loudness stage, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
 
 When the model's score is cut or left out, or a plan has to be written again, the song is still made. The command prints a warning after the song; the server writes it to its log and not to the reply.
 
 ## Loudness
 
-The audio is written as the decoder gives it, as 16-bit samples. Only a song whose peak is above full scale is changed: one gain for the whole song brings the peak to full scale, so nothing is clipped. The original normalizes to -16 LUFS, applies a soft clip and writes 24-bit samples; mlxcel does neither, so songs differ in loudness. Normalize the file with an audio tool if you need a fixed level.
+A finished song is brought to -16 LUFS, as the original does it. The integrated loudness of the decoded audio is measured as ITU-R BS.1770 describes, and one gain for the whole song moves it to -16 LUFS. A soft clip at four times the sample rate then bends what is above -2 dB of full scale towards -0.01 dB. It only lowers peaks, so a song with many of them can end a little under -16 LUFS. The resampling around the clip also removes what is above about 22.8 kHz.
+
+A song with nothing above -70 LUFS is taken as silent and gets no gain. The command then prints `measured loudness: below -70 LUFS, gain: 1.0000`. There is no option to turn this step off.
+
+The file has 16-bit samples, where the original writes 24-bit ones.
 
 ## Time and memory
 
@@ -149,6 +153,7 @@ The models stay loaded between songs.
 | `src/musicgen/{pipeline,registry,probe,run}.rs` | Request, result, family trait and table, detection, checks. They name no model. |
 | `src/musicgen/ace_music/` | The ACE-Music family: checkpoint layout, language model stages, diffusion transformer, decoder, memory estimate. |
 | `src/commands/generate_music.rs` | The command. |
+| `src/audio/loudness.rs`, `src/audio/soft_clip.rs` | Loudness measurement and soft clip. They name no model. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The server's model and route, on the audio worker (`src/server/audio_worker.rs`). |
 
 To add a family, implement `MusicGenerationModel`, add a row to `FAMILIES` in `src/musicgen/registry.rs`, and add the family to `STANDALONE_ARCHITECTURE_FAMILIES` in `src/models/registry.rs`.

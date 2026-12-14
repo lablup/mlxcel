@@ -24,7 +24,8 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/server/whisper_stt.rs` | `WhisperSttProvider`: wires the WAV reader and Whisper front-end to the `AudioModelProvider` seam. |
 | `src/server/kokoro_tts.rs` | `KokoroTtsProvider`: wires the g2p front-end and Kokoro acoustic model to the `AudioModelProvider` seam. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The music model on an `AudioWorker`, and its route. |
-| `src/audio/peak.rs` | `limit_peak`: one gain for a whole clip whose peak is above full scale (music generation). |
+| `src/audio/loudness.rs` | `LoudnessMeter`: BS.1770 integrated loudness at 48 kHz, and `LoudnessGain`: the gain to a target (music generation). |
+| `src/audio/soft_clip.rs` | `SoftClip`: exponential soft clip with four times oversampling, in place (music generation). |
 | `src/server/routes/audio.rs` | HTTP handlers, multipart parser, format resolution, binary/JSON response builders. |
 | `src/server/types/request.rs` | `AudioSpeechRequest`, `AudioTranscriptionRequest` (schema reference). |
 | `src/server/types/response.rs` | `AudioTranscriptionResponse`, `ErrorResponse` (including `not_implemented`). |

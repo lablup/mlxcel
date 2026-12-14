@@ -52,8 +52,8 @@ impl AudioEngine for Engine {
                 warnings: Vec::new(),
             },
             seed: request.seed,
-            level: crate::audio::peak::PeakGain {
-                peak: 0.0,
+            level: crate::audio::loudness::LoudnessGain {
+                loudness: None,
                 gain: 1.0,
             },
         })

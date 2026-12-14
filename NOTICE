@@ -1006,6 +1006,10 @@ acemusic/lm/contract.py, acemusic/lm/stages.py, acemusic/lm/conditions.py,
 acemusic/options.py and acemusic/backend/mlx/sampled_round.py of the same
 commit, under the same license.
 
+The loudness measurement in src/audio/loudness.rs and the soft clip in
+src/audio/soft_clip.rs are derived from acemusic/audio_output.py of the same
+commit, under the same license.
+
 The audio decoder under src/musicgen/ace_music/decoder/ and its fixture
 generator under tests/fixtures/ace_music_decoder/ are derived from the MLX
 backend of ACE-Music-V1-Flash

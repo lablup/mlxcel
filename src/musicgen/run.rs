@@ -14,22 +14,37 @@
 
 //! Request validation and the run function the CLI and the server share.
 
+use std::time::Instant;
+
 use super::pipeline::{
-    InvalidMusicRequest, MusicControl, MusicError, MusicField, MusicGenerationModel, MusicOutput,
-    MusicRequest,
+    InvalidMusicRequest, MusicCancelled, MusicControl, MusicError, MusicField,
+    MusicGenerationModel, MusicOutput, MusicProgress, MusicRequest, MusicStage,
 };
 use super::python_text::strip;
 use super::registry::MusicFamily;
-use crate::audio::peak::{PeakGain, limit_peak};
+use crate::audio::loudness::{LoudnessError, LoudnessGain, LoudnessMeter};
+use crate::audio::soft_clip::SoftClip;
+
+/// Integrated loudness of a finished song.
+const TARGET_LUFS: f64 = -16.0;
+const SOFT_CLIP: SoftClip = SoftClip {
+    knee_db: -2.0,
+    threshold_db: -0.01,
+};
+/// The stage that brings a song to [`TARGET_LUFS`], and the frames it takes
+/// between two progress points.
+const LOUDNESS: &str = "loudness";
+const LOUDNESS_CHUNK: usize = 48_000;
 
 /// A finished song.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedMusic {
-    /// What the model made, with `level.gain` applied to the samples.
+    /// What the model made, with the samples at -16 LUFS: `level.gain` is
+    /// applied, and then a soft clip.
     pub output: MusicOutput,
     pub seed: u64,
-    /// The peak the model wrote and the gain that brought it to full scale.
-    pub level: PeakGain,
+    /// The loudness the model wrote and the gain that brought it to -16 LUFS.
+    pub level: LoudnessGain,
 }
 
 /// Check `request` against what `family` accepts, without a loaded model.
@@ -109,7 +124,10 @@ pub fn validate_request(
 }
 
 /// Run a request that passed [`validate_request`], check what the model
-/// returned and keep the samples within full scale.
+/// returned and bring the song to -16 LUFS within full scale.
+///
+/// The last step is a stage of its own: `control` runs in it too, and it is
+/// the last of `output.stages`.
 ///
 /// MLX's buffer cache, which holds gigabytes after a song, is given back
 /// however the request ends.
@@ -119,7 +137,7 @@ pub fn run_request(
     control: MusicControl<'_>,
 ) -> Result<GeneratedMusic, MusicError> {
     let _release = ReleaseCache;
-    let mut output = model.generate(request, control)?;
+    let mut output = model.generate(request, &mut *control)?;
     let channels = usize::from(output.channels);
     if output.samples.is_empty()
         || channels == 0
@@ -132,12 +150,51 @@ pub fn run_request(
             output.sample_rate
         )));
     }
-    let level = limit_peak(&mut output.samples).map_err(|e| MusicError::Failed(e.to_string()))?;
+    let level = normalize(&mut output, control)?;
     Ok(GeneratedMusic {
         output,
         seed: request.seed,
         level,
     })
+}
+
+/// Measure the whole song, then apply one gain and the soft clip in place.
+fn normalize(
+    output: &mut MusicOutput,
+    control: MusicControl<'_>,
+) -> Result<LoudnessGain, MusicError> {
+    let started = Instant::now();
+    let failed = |error: LoudnessError| MusicError::Failed(error.to_string());
+    let channels = usize::from(output.channels);
+    let mut chunks = 0;
+    let mut next_chunk = || {
+        control(MusicProgress {
+            stage: LOUDNESS,
+            index: chunks,
+        })?;
+        chunks += 1;
+        Ok::<(), MusicCancelled>(())
+    };
+    let mut meter = LoudnessMeter::new(output.sample_rate, channels).map_err(failed)?;
+    for chunk in output.samples.chunks(LOUDNESS_CHUNK * channels) {
+        next_chunk()?;
+        meter.push(chunk).map_err(failed)?;
+    }
+    let level = LoudnessGain::new(meter.integrated(), TARGET_LUFS);
+    SOFT_CLIP.apply(
+        &mut output.samples,
+        channels,
+        level.gain,
+        LOUDNESS_CHUNK,
+        &mut next_chunk,
+    )?;
+    output.stages.push(MusicStage {
+        name: LOUDNESS,
+        count: chunks,
+        unit: "chunks",
+        elapsed: started.elapsed(),
+    });
+    Ok(level)
 }
 
 struct ReleaseCache;
