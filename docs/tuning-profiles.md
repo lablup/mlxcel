@@ -165,3 +165,8 @@ QMM_PROFILE_MODEL="$model" MLXCEL_TUNING_PROFILE="$profile" \
   MLXCEL_ROCM_QMM_TRACE=1 SHAPE=1024,4096 CHECK=1 QMM_REPORT=1 \
   target/release/examples/qmm_rows_sweep 8,9,10 2 1
 ```
+
+See the [gfx1151 profile smoke](../benchmarks/rocm_3996_gfx1151/README.md)
+for a full search and fresh-process checks. The quick KV shape did not
+appear in the tested Qwen generation. The full search covered additional
+projections that did receive hits.

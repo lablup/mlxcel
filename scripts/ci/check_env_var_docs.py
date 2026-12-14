@@ -120,7 +120,6 @@ _BRIDGE_DEFINE = (
 # page; see the module docstring.
 _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("not a variable: a name prefix a tune-serving test asserts no Apple knob starts with", (
-        "MLXCEL_SDPA",
     )),
     (_BRIDGE_DEFINE, (
         "MLXCEL_BRIDGE_CUDA_BACKEND",

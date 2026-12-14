@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "name": "AMD Radeon 8060S Graphics qwen3 (affine4)",
+  "device": {
+    "name": "AMD Radeon 8060S Graphics",
+    "arch": "gfx1151"
+  },
+  "model": {
+    "model_type": "qwen3",
+    "quantization": "affine4",
+    "hidden_size": 4096,
+    "num_hidden_layers": 36
+  },
+  "env": {},
+  "rocm_qmm": {
+    "abi": 1,
+    "version": "0.10.0-beta.2",
+    "arch": "gfx1151",
+    "hip_runtime": 71626385,
+    "rocblas": true,
+    "hipblaslt": true,
+    "wmma": true,
+    "quant": "affine4",
+    "dtype": "bf16",
+    "bias": true,
+    "transpose": true,
+    "stride": "row_contiguous",
+    "cells": [
+      [
+        {
+          "m": 9,
+          "n": 1024,
+          "k": 4096,
+          "group": 64
+        },
+        "dequant_gemm"
+      ],
+      [
+        {
+          "m": 9,
+          "n": 4096,
+          "k": 4096,
+          "group": 64
+        },
+        "dequant_gemm"
+      ],
+      [
+        {
+          "m": 9,
+          "n": 12288,
+          "k": 4096,
+          "group": 64
+        },
+        "qmv"
+      ]
+    ]
+  }
+}
