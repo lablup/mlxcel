@@ -20,6 +20,9 @@ use std::thread;
 
 use super::*;
 
+#[path = "audio_reply_pace_tests.rs"]
+mod pace;
+
 const FORMAT: PcmFormat = PcmFormat {
     sample_rate: 24_000,
     channels: 1,
@@ -37,7 +40,7 @@ const SMALL: ReplyLimits = ReplyLimits {
 
 fn pipe(limits: ReplyLimits, seconds: u64) -> (ReplyProducer, AudioReply) {
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    AudioReply::pipe(limits, Some(deadline), Arc::default())
+    AudioReply::pipe(limits, Some(deadline), Arc::default(), || false)
 }
 
 async fn next(reply: &mut AudioReply) -> Option<Result<Bytes, AudioReplyBroken>> {
@@ -287,7 +290,8 @@ async fn a_client_that_leaves_frees_a_waiting_worker() {
 async fn a_worker_that_exits_drops_what_waits() {
     let stopping = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (mut producer, mut reply) = AudioReply::pipe(SMALL, Some(deadline), Arc::clone(&stopping));
+    let (mut producer, mut reply) =
+        AudioReply::pipe(SMALL, Some(deadline), Arc::clone(&stopping), || false);
     let shared = Arc::clone(&reply.shared);
     let worker = thread::spawn(move || {
         producer.start(FORMAT);
@@ -554,7 +558,7 @@ async fn over_a_socket(audio: Vec<u8>, pause: Duration) -> Vec<u8> {
     use crate::server::transport::{HttpTimeouts, ListenTarget};
 
     let handler = move || async move {
-        let (mut producer, reply) = AudioReply::pipe(REPLY_LIMITS, None, Arc::default());
+        let (mut producer, reply) = AudioReply::pipe(REPLY_LIMITS, None, Arc::default(), || false);
         producer.start(FORMAT);
         producer.send(&audio).expect("room");
         producer.fail(AudioModelError::Inference("broke".into()));
