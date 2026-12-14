@@ -180,8 +180,14 @@ impl JsonCallState {
         match (self.family, key.as_str()) {
             (_, "name") => {
                 if self.name_seen {
-                    // A repeated `name`: the final parse reads the last one.
+                    // A repeated `name`: the final parse reads the last one,
+                    // and drops the call if the reply ends inside it
+                    // (`json_calls::cut_off_call`). A call not started yet is
+                    // left to the final emission (#4019).
                     self.ctx.bailed = true;
+                    if self.ctx.started.is_none() {
+                        self.ctx.suppressed = true;
+                    }
                     return Member::Other;
                 }
                 Member::Name
@@ -256,7 +262,12 @@ pub(super) fn step_json(
         }
         &s[..body_end]
     } else {
-        s
+        // Trailing whitespace waits for the next byte that is not whitespace,
+        // so a reply cut off here keeps the arguments the stream sent.
+        match super::hold_trailing_ws(s) {
+            Some(body) => body,
+            None => return (Mode::Json(state), Progress::NeedMore),
+        }
     };
     let bytes = s.as_bytes();
     let mut i = 0usize;

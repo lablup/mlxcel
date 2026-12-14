@@ -157,8 +157,10 @@ pub(super) fn cut_off_call(raw: &str, key: ArgsKey) -> Option<ParsedToolCall> {
             ObjectStep::Key => {
                 member = match walker.key().as_deref() {
                     Some("name") if !name_seen => Member::Name,
-                    // A repeated name: the streamer stops reading this call.
-                    Some("name") => return None,
+                    // A repeated name: the streamer stops reading this call,
+                    // which it started only if its name and object arguments
+                    // came first; it then sent those arguments whole.
+                    Some("name") => break,
                     Some(k) if key.matches(k) && args.is_none() => Member::Args,
                     _ => Member::Other,
                 };

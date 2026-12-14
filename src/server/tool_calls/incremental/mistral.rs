@@ -111,6 +111,18 @@ pub(super) fn step_mistral(
             (Mode::Mistral(state), Progress::Consumed(lead + first_len))
         }
         MistralPhase::Value(mut scanner, mut sink) => {
+            // A streamed object holds its trailing whitespace, as a JSON call
+            // body does (`hold_trailing_ws`, #4019).
+            let s = match sink {
+                ValueSink::Stream => match super::hold_trailing_ws(s) {
+                    Some(body) => body,
+                    None => {
+                        state.phase = MistralPhase::Value(scanner, sink);
+                        return (Mode::Mistral(state), Progress::NeedMore);
+                    }
+                },
+                _ => s,
+            };
             let bytes = s.as_bytes();
             let mut end = None;
             for (i, &b) in bytes.iter().enumerate() {

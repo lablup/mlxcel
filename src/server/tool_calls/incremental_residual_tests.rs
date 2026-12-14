@@ -157,3 +157,91 @@ fn a_granite_marker_inside_a_later_hermes_block_streams_no_call() {
         assert_calls(&format!("{list} x {block} y"), &["get_time"], 1);
     }
 }
+
+/// Item 8: a reply cut off after whitespace keeps the arguments the stream
+/// sent. The final parse trims the reply, so the stream holds whitespace at
+/// the end of a call body until a byte that is not whitespace follows.
+#[test]
+fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
+    for (text, args) in [
+        (
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa ",
+            "{\"city\": \"Pa",
+        ),
+        (
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\n  \"city\": \"Pa\",\n  ",
+            "{\n  \"city\": \"Pa\",",
+        ),
+        (
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa \n",
+            "{\"city\": \"Pa",
+        ),
+        (
+            "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa ",
+            "{\"city\": \"Pa",
+        ),
+        (
+            "<|python_tag|>{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Pa ",
+            "{\"city\": \"Pa",
+        ),
+        (
+            "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Pa ",
+            "{\"city\": \"Pa",
+        ),
+        (
+            "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\u{a0} ",
+            "{\"city\": \"Pa",
+        ),
+    ] {
+        assert_calls(text, &["get_weather"], 1);
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        assert_eq!(parsed.tool_calls[0].arguments, args, "{text:?}");
+    }
+    // Whitespace inside a complete call is still streamed.
+    assert_calls(
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"P a\" }}</tool_call>",
+        &["get_weather"],
+        1,
+    );
+}
+
+/// Item 5a: a thinking block inside a call's argument string leaves no seam
+/// in the arguments.
+#[test]
+fn a_thinking_seam_never_reaches_call_arguments() {
+    for text in [
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"<resp<think>x</think>onse>\"}}</tool_call>",
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"<response> <think>x</think>y\"}}</tool_call>",
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"<response><think>x</think>y\"}",
+    ] {
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text}");
+        assert!(
+            !parsed.tool_calls[0].arguments.contains('\u{FDD0}'),
+            "{parsed:?}"
+        );
+    }
+}
+
+/// Item 8: a repeated `name` in a call the reply ends inside. The stream
+/// starts the call only when the first name and object arguments came before
+/// the repeat, and the final parse keeps exactly that call.
+#[test]
+fn a_truncated_call_with_a_repeated_name_is_never_orphaned() {
+    assert_calls(
+        r#"<tool_call>{"name": "get_weather", "name": "get_time", "arguments": {"a"#,
+        &[],
+        0,
+    );
+    assert_calls(
+        r#"<tool_call>{"name": "get_weather", "arguments": {"a": 1}, "name": "get_time", "x"#,
+        &["get_weather"],
+        1,
+    );
+    // A complete call is the final emission's, under its last name.
+    assert_calls(
+        r#"<tool_call>{"name": "get_weather", "name": "get_time", "arguments": {}}</tool_call>"#,
+        &["get_time"],
+        0,
+    );
+}

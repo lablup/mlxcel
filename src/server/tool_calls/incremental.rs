@@ -70,6 +70,10 @@ const MAX_HELD_BYTES: usize = 1 << 20;
 /// Longest name or header text held while it is still undecided.
 const MAX_NAME_BYTES: usize = 256;
 
+/// Longest whitespace run at the end of the input that a JSON call body
+/// holds back ([`hold_trailing_ws`]).
+const MAX_TRAILING_WS: usize = 256;
+
 /// One incremental tool-call event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -982,6 +986,25 @@ impl IncrementalToolCallStreamer {
             index: call.index,
             delta: text.to_string(),
         });
+    }
+}
+
+/// The part of a JSON call body's input to read now: `s` without the
+/// whitespace it ends with, which waits for the next byte that is not
+/// whitespace, or `None` when `s` is only such whitespace (#4019). The final
+/// parse trims the reply, so a call the reply ends inside keeps arguments
+/// without that whitespace, and the stream must not have sent it. A run
+/// longer than [`MAX_TRAILING_WS`] is read at once, which bounds the input
+/// held between fragments.
+fn hold_trailing_ws(s: &str) -> Option<&str> {
+    let body = s.trim_end();
+    let tail = s.len() - body.len();
+    if tail == 0 || tail > MAX_TRAILING_WS {
+        Some(s)
+    } else if body.is_empty() {
+        None
+    } else {
+        Some(body)
     }
 }
 

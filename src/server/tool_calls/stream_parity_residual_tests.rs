@@ -154,3 +154,22 @@ fn a_whole_reply_fed_at_once_is_filtered_in_linear_time() {
     assert_eq!(out.content.as_deref().map(str::len), Some(10_000));
     assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
 }
+
+/// Item 5a: the seam character is internal to the parse. A reply that spells
+/// it keeps it on both paths, and a reply without it never shows one.
+#[test]
+fn the_thinking_seam_character_is_never_added_or_dropped() {
+    for raw in [
+        format!("A\u{FDD0}B {HERMES_TIME}"),
+        "A\u{FDD0}B".to_string(),
+        format!("x <respo<think>r</think>nse> y {HERMES_TIME}"),
+        "<response> <think>r</think> hi</response>".to_string(),
+    ] {
+        let (content, _) = parity(&raw);
+        assert_eq!(
+            content.contains('\u{FDD0}'),
+            raw.contains('\u{FDD0}'),
+            "{raw:?}: {content:?}"
+        );
+    }
+}
