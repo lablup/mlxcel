@@ -425,8 +425,8 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // Per query head the arithmetic and its order are those of
 // `kernel_sdpav_2pass_1`: the same key partition (32 blocks of BN warps, a
 // warp per key, every 256th key to the same warp), the same running max and
-// rescale, the same fixed-order reduction of the BN warp partials into block
-// 0's lanes, so the output has the same bits. The intermediates have the same
+// rescale, the same fixed-order reduction of the BN warp partials for each
+// component, so the output has the same bits. The intermediates have the same
 // layout, so `kernel_sdpav_2pass_2` is shared.
 template <typename T, int D, int G>
 __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
@@ -591,6 +591,52 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
     add_key(k, vv);
     K += inner_k_stride;
     V += inner_v_stride;
+  }
+
+  if constexpr (D == 128 && G == 4) {
+    // Keep all four heads in shared memory so that just two block
+    // barriers suffice. Each component still sums warps in order.
+    __shared__ U tile[G][BN][D];
+    __shared__ U head_max[G][BN];
+    __shared__ U head_sum[G][BN];
+    if (lane_idx == 0) {
+      PRAGMA_LOOP_UNROLL
+      for (int g = 0; g < G; ++g) {
+        head_max[g][warp_idx] = max_score[g];
+        head_sum[g][warp_idx] = sum_exp_score[g];
+      }
+    }
+    block.sync();
+    PRAGMA_LOOP_UNROLL
+    for (int g = 0; g < G; ++g) {
+      U ms = lane_idx < BN ? head_max[g][lane_idx] : -1e9;
+      U new_max = cg::reduce(warp, ms, cg::greater<U>());
+      if (warp_idx == g) {
+        U ses = lane_idx < BN ? head_sum[g][lane_idx] : 0.f;
+        ses = cg::reduce(warp, ses * exp2f(ms - new_max), cg::plus<U>());
+        if (lane_idx == 0) {
+          sums[g * p_stride_h] = ses;
+          maxs[g * p_stride_h] = new_max;
+        }
+      }
+      const U ff = exp2f(max_score[g] - new_max);
+      PRAGMA_LOOP_UNROLL
+      for (int i = 0; i < v_per_thread; i++) {
+        tile[g][warp_idx][i * BD + lane_idx] = o[g][i] * ff;
+      }
+    }
+    block.sync();
+    PRAGMA_LOOP_UNROLL
+    for (int t = warp_idx; t < G * v_per_thread; t += BN) {
+      int g = t / v_per_thread;
+      int i = t % v_per_thread;
+      int c = i * BD + lane_idx;
+      U total = tile[g][0][c];
+      PRAGMA_LOOP_UNROLL
+      for (int j = 1; j < BN; j++) total += tile[g][j][c];
+      partials[g * p_stride_h * D + lane_idx * v_per_thread + i] = total;
+    }
+    return;
   }
 
   // Reduce each head of the group in turn through the same shared tiles.
