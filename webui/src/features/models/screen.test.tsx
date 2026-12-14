@@ -851,15 +851,22 @@ describe('library rows and view state', () => {
 describe('detail dialog Details disclosure', () => {
   it('names an oversized metadata file instead of calling the checkpoint incomplete or unsupported', async () => {
     const base = model();
-    const refused = (over: { complete: boolean; architecture: boolean; model_type: string | null }): void => {
+    const tooLarge = 'metadata file is above the catalog limit';
+    const refused = (over: { complete: boolean; architecture: boolean; reason?: string }): void => {
       state = snapshot({
         ...base,
         complete: over.complete,
         supported: false,
         metadata: {
           ...base.metadata,
-          model_type: over.model_type,
-          support: { ...base.metadata.support, complete: over.complete, architecturally_supported: over.architecture, metadata_too_large: true },
+          support: {
+            ...base.metadata.support,
+            complete: over.complete,
+            reason: over.reason ?? tooLarge,
+            architecturally_supported: over.architecture,
+            architecturally_supported_reason: over.architecture ? null : tooLarge,
+            metadata_too_large: true,
+          },
         },
       });
     };
@@ -867,7 +874,7 @@ describe('detail dialog Details disclosure', () => {
       [...requireValue(detail()).querySelectorAll('dt')].find((node) => node.textContent === t('en', label))?.nextElementSibling?.textContent;
 
     // The index was refused: the files were not checked.
-    refused({ complete: false, architecture: true, model_type: 'qwen3' });
+    refused({ complete: false, architecture: true });
     render();
     const row = requireValue(host.querySelector('tbody tr'));
     expect(row.textContent).toContain(t('en', 'models.library.flag_metadata_too_large'));
@@ -878,13 +885,24 @@ describe('detail dialog Details disclosure', () => {
     expect(button('models-load').disabled).toBe(true);
 
     // config.json was refused: the model is unknown, not unsupported.
-    refused({ complete: true, architecture: false, model_type: null });
+    refused({ complete: true, architecture: false });
     render();
     expect(requireValue(host.querySelector('tbody tr')).textContent).not.toContain(t('en', 'models.library.flag_unsupported'));
     expect(value('models.library.files')).toBe(t('en', 'models.library.complete'));
     expect(value('models.library.support')).toBe(t('en', 'models.library.metadata_too_large'));
     expect(button('models-load').disabled).toBe(true);
+
+    // The architecture depends on the refused index, as for Gemma 4: not unsupported either.
+    refused({ complete: false, architecture: false });
+    render();
+    expect(value('models.library.support')).toBe(t('en', 'models.library.metadata_too_large'));
+
+    // The registry lacks the architecture whatever the index says.
+    refused({ complete: false, architecture: false, reason: 'architecture is not supported by the mlxcel registry' });
+    render();
+    expect(value('models.library.support')).toBe(t('en', 'models.library.unsupported'));
   });
+
   it('renders no opaque id, operation id or raw reason until Details is opened', async () => {
     const entry = model();
     const reasons = {

@@ -105,7 +105,9 @@ function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: 
   const bool = (value: boolean): string => t(locale, value ? 'models.library.yes' : 'models.library.no');
   // A metadata file refused for its size leaves the files, or the model itself, unchecked.
   const tooLarge = m.support.metadata_too_large === true;
-  const support = m.support.architecturally_supported ? 'models.library.supported' : tooLarge && m.model_type === null ? 'models.library.metadata_too_large' : 'models.library.unsupported';
+  // Detection gave up on the refused file when its message is also the overall reason.
+  const undecided = tooLarge && m.support.reason === m.support.architecturally_supported_reason;
+  const support = m.support.architecturally_supported ? 'models.library.supported' : undecided ? 'models.library.metadata_too_large' : 'models.library.unsupported';
   const files = entry.complete ? 'models.library.complete' : tooLarge ? 'models.library.metadata_too_large' : 'models.library.incomplete';
   const overview: [string, string][] = [
     [t(locale, 'models.library.source'), sourceLabel(locale, entry.identity.source)],

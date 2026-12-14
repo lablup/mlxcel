@@ -194,9 +194,9 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
           ? 'models.library.flag_metadata_too_large'
           : !entry.complete
             ? 'models.library.flag_incomplete'
-          : !entry.supported || !entry.metadata.support.runnable_on_backend
-            ? 'models.library.flag_unsupported'
-            : null;
+            : !entry.supported || !entry.metadata.support.runnable_on_backend
+              ? 'models.library.flag_unsupported'
+              : null;
         return (
           <span className="models-name">
             <span className="truncate" title={entry.identity.display_name}>{entry.identity.display_name}</span>
