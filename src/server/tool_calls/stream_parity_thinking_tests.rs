@@ -85,3 +85,26 @@ fn a_think_block_inside_bare_text_is_still_reasoning() {
     assert_eq!(names(&calls), ["get_weather"]);
     assert_eq!(reasoning, "x");
 }
+
+/// Item 2 cost guard: a long reply of bare calls with `<think>` blocks in
+/// and between them is replayed once and scanned forward, so it parses in
+/// linear time. Every call keeps its inner block, and the blocks between
+/// the calls are reasoning.
+#[test]
+fn many_bare_calls_with_think_blocks_parse_in_one_pass() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let call = r#"<function=get_time>{"tz": "<think>x</think>UTC"}</function>"#;
+    let raw = format!("A {}", format!("{call}<think>r</think>").repeat(10_000));
+    let parsed = parse_tool_calls(&raw, Some(&tools));
+    assert_eq!(parsed.tool_calls.len(), 10_000);
+    assert!(
+        parsed
+            .tool_calls
+            .iter()
+            .all(|call| call.arguments.contains("<think>x</think>UTC"))
+    );
+    let reasoning =
+        crate::server::routes::chat::extract_tool_reply_reasoning(&raw, false, Some(&tools))
+            .unwrap_or_default();
+    assert_eq!(reasoning, "r".repeat(10_000));
+}
