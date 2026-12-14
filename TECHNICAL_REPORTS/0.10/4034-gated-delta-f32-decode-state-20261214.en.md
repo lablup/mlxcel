@@ -205,7 +205,7 @@ Metal and ROCm were not run.
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+Orchestrator gate on GB10 at 819bc1947 (main merged in), `MLX_ENABLE_TF32=0`, `--include-ignored --test-threads=1`: CI scripts and `cargo fmt --check` pass, clippy clean. gated_delta 37, sensenova 37, qwen3_next 26, kimi_linear 25, olmo_hybrid 16, bailing_moe_v3 25, recurrent_batch 3, prompt_cache::hybrid_ssm 23 and prompt_cache::state_snapshot 21 pass. qwen3_5 100/101 and kimi_k3 120/121: the failures are `long_probe_draw_sees_the_verify_rope_hazard_and_passes_with_the_fix` (fails the same way on the old binary, listed in the #3945 report) and `kimi_k3_tower_real_weights` (checkpoint not on this host).
 
 ---
 

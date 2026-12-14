@@ -205,7 +205,7 @@ Metal과 ROCm은 실행하지 않았습니다.
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+GB10 오케스트레이터 게이트 (819bc1947, main 병합 후), `MLX_ENABLE_TF32=0`, `--include-ignored --test-threads=1`: CI 스크립트와 `cargo fmt --check` 통과, clippy 경고 없음. gated_delta 37, sensenova 37, qwen3_next 26, kimi_linear 25, olmo_hybrid 16, bailing_moe_v3 25, recurrent_batch 3, prompt_cache::hybrid_ssm 23, prompt_cache::state_snapshot 21 통과. qwen3_5는 100/101, kimi_k3는 120/121이다. 실패는 `long_probe_draw_sees_the_verify_rope_hazard_and_passes_with_the_fix` (이전 바이너리에서도 같은 방식으로 실패, #3945 보고서에 기록됨)와 `kimi_k3_tower_real_weights` (이 호스트에 체크포인트 없음)이다.
 
 ---
 
