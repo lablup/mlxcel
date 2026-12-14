@@ -138,7 +138,7 @@ The music tokens are those of the same request without `stream`. The audio is no
 
 A slow client can therefore keep the only worker much longer than the song takes to make: a 600 s song read at the slowest speed allowed needs it for about 28 minutes after the first audio. `--music-request-timeout-secs` is the upper limit. The server does not limit the requests of one client, so a few clients can keep all others waiting, with or without `stream`. Put a limit per client in front of it when you do not trust them.
 
-**Levels.** A stream cannot know the peak of the song in advance, so it has no gain: samples above full scale are clipped. The server's log has their number for each song.
+**Levels.** A stream cannot know the peak of the song in advance, so it has no gain: samples above full scale are clipped. A reply without `stream` lowers the whole song when its peak is above full scale (see [Loudness](#loudness)), so the two differ in level by that gain. The server's log has the number of clipped samples for each song.
 
 ## Loudness
 

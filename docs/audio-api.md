@@ -24,6 +24,8 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/server/whisper_stt.rs` | `WhisperSttProvider`: wires the WAV reader and Whisper front-end to the `AudioModelProvider` seam. |
 | `src/server/kokoro_tts.rs` | `KokoroTtsProvider`: wires the g2p front-end and Kokoro acoustic model to the `AudioModelProvider` seam. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The music model on an `AudioWorker`, and its route. |
+| `src/server/audio_reply.rs` | Bounded reply from the worker to the client: byte chunks, backpressure, the limits for slow clients. Music uses it for streamed PCM and for the finished WAV. |
+| `src/audio/crossfade_timeline.rs` | Window and crossfade bookkeeping for streamed audio (music generation). |
 | `src/audio/peak.rs` | `limit_peak`: one gain for a whole clip whose peak is above full scale (music generation). |
 | `src/server/routes/audio.rs` | HTTP handlers, multipart parser, format resolution, binary/JSON response builders. |
 | `src/server/types/request.rs` | `AudioSpeechRequest`, `AudioTranscriptionRequest` (schema reference). |
@@ -208,7 +210,7 @@ All audio requests serialize through one dedicated MLX-owning worker thread (the
 
 - **Per-request timeout** (`--audio-request-timeout-secs`, env `MLXCEL_AUDIO_REQUEST_TIMEOUT_SECS`, default `120`). A caller blocks on the worker reply for at most this long, then returns a structured `504`. The timeout frees the caller's blocking thread; it does not cancel the in-flight model work on the worker (a single worker can only safely process one request at a time). When the worker eventually finishes, its reply is dropped silently. A `0` falls back to the default rather than timing out instantly.
 
-Both knobs apply to the shared worker, so they cover the STT (Whisper) and TTS (Kokoro) paths together. A music model runs on a worker of its own, with the same queue bound and its own timeout (`--music-request-timeout-secs`, default `1800`), and a music request that times out or loses its client is cancelled.
+Both knobs apply to the shared worker, so they cover the STT (Whisper) and TTS (Kokoro) paths together. A music model runs on a worker of its own, with the same queue bound and its own timeout (`--music-request-timeout-secs`, default `1800`), and a music request that times out or loses its client is cancelled. With `"stream": true` the reply is raw PCM while the song is written, and a client that reads too slowly is cut off; see [Streaming](music-generation.md#streaming).
 
 ## Fault isolation
 
