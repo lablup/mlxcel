@@ -1317,3 +1317,32 @@ fn a_first_minimax_invoke_keeps_a_later_hermes_call_from_streaming() {
     let text = format!("{hermes}\n{invoke}");
     assert_eq!(assert_no_orphan(&text), 1);
 }
+
+/// A DSML region that yields no DSML call is prose to the final parse, so a
+/// `<tool_call>` inside it (Granite-wrapped or not) or another streamed
+/// family's opener is the reply's first call there. The streamer reads the
+/// region as DSML, so it locks those families out rather than stream a later
+/// call the final parse drops or puts under another index (#3973).
+#[test]
+fn a_call_opener_inside_a_dsml_region_keeps_later_calls_from_streaming() {
+    let open = "<\u{ff5c}DSML\u{ff5c}tool_calls>";
+    let close = "</\u{ff5c}DSML\u{ff5c}tool_calls>";
+    let weather =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    let time = r#"<tool_call>{"name": "get_time", "arguments": {"tz": "UTC"}}</tool_call>"#;
+    let bare = "<function=get_time><parameter=tz>UTC</parameter></function>";
+    let invoke = r#"<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>"#;
+    for text in [
+        format!("{open}<response>{weather}{close} {bare}"),
+        format!("{open}{weather}{close} {bare}"),
+        format!("{open}{weather}{close} {time}"),
+        format!("{open}{invoke}{close} {bare}"),
+    ] {
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls[0].name, "get_weather", "{text:?}");
+        assert_eq!(assert_no_orphan(&text), 0, "{text:?}");
+    }
+    // A region with no opener in it leaves a later bare call streaming.
+    let text = format!("{open}x{close} {bare}");
+    assert_eq!(assert_no_orphan(&text), 1);
+}

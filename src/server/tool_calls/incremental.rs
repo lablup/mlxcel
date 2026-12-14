@@ -197,6 +197,26 @@ const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const TOOL_CALLS_MARKER: &str = "[TOOL_CALLS]";
 const PYTHON_TAG: &str = "<|python_tag|>";
 
+/// Openers of the streamed families other than DSML. Inside a DSML region
+/// this streamer reads as DSML, but one that yields no DSML call is prose to
+/// the final dispatcher, whose next parsers find these openers there: a
+/// `<tool_call>` in it is the reply's first call (Hermes, Granite), ahead of
+/// any later outer call. Seeing one locks those families out (#3973).
+const DSML_HIDDEN_OPENERS: [&str; 5] = [
+    TOOL_CALL_OPEN,
+    qwen::FUNCTION_OPEN,
+    MINIMAX_INVOKE,
+    PYTHON_TAG,
+    TOOL_CALLS_MARKER,
+];
+/// The families [`DSML_HIDDEN_OPENERS`] lock out.
+const AFTER_DSML_REGION: &[Family] = &[
+    Family::HermesJson,
+    Family::Mistral,
+    Family::Qwen3Coder,
+    Family::Llama3,
+];
+
 /// Streams tool-call names and argument fragments as raw text arrives.
 #[derive(Debug)]
 pub struct IncrementalToolCallStreamer {
@@ -237,6 +257,9 @@ pub struct IncrementalToolCallStreamer {
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
     dsml_bytes_left: usize,
+    /// The last bytes a DSML region consumed, short of a whole
+    /// [`DSML_HIDDEN_OPENERS`] entry, so one split across steps is found.
+    dsml_tail: Vec<u8>,
     events: Vec<ToolCallStreamEvent>,
 }
 
@@ -278,6 +301,7 @@ impl IncrementalToolCallStreamer {
             locked_out: Vec::new(),
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
+            dsml_tail: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -389,6 +413,8 @@ impl IncrementalToolCallStreamer {
         while pos < input.len() {
             let mode = std::mem::replace(&mut self.mode, Mode::Done);
             let thinking = matches!(mode, Mode::Thinking { .. });
+            let dsml_region = matches!(mode, Mode::Dsml(_))
+                || matches!(mode, Mode::SkipUntil { marker } if marker == DSML_BLOCK_CLOSE);
             let (mode, progress) = self.step(mode, &input[pos..]);
             if !thinking
                 && !matches!(mode, Mode::Thinking { .. })
@@ -401,6 +427,11 @@ impl IncrementalToolCallStreamer {
                     consumed
                 };
                 self.dsml_bytes_left = self.dsml_bytes_left.saturating_sub(visible.len());
+                if dsml_region {
+                    self.note_dsml_text(consumed);
+                } else if n > 0 {
+                    self.dsml_tail.clear();
+                }
             }
             self.mode = mode;
             match progress {
@@ -425,6 +456,40 @@ impl IncrementalToolCallStreamer {
             self.literal_spans.pop_front();
         }
         std::mem::take(&mut self.events)
+    }
+
+    /// Lock out the other streamed families once a DSML region holds one of
+    /// [`DSML_HIDDEN_OPENERS`]. One substring search per opener over the
+    /// consumed bytes and a short seam per step, so it stays linear.
+    fn note_dsml_text(&mut self, consumed: &str) {
+        const KEEP: usize = PYTHON_TAG.len() - 1;
+        if AFTER_DSML_REGION
+            .iter()
+            .all(|family| self.locked_out.contains(family))
+        {
+            return;
+        }
+        let bytes = consumed.as_bytes();
+        let mut seam = std::mem::take(&mut self.dsml_tail);
+        seam.extend_from_slice(&bytes[..bytes.len().min(KEEP)]);
+        let found = DSML_HIDDEN_OPENERS.iter().any(|opener| {
+            consumed.contains(opener)
+                || seam
+                    .windows(opener.len())
+                    .any(|window| window == opener.as_bytes())
+        });
+        if found {
+            self.lock_out(AFTER_DSML_REGION);
+            return;
+        }
+        if bytes.len() >= KEEP {
+            seam.clear();
+            seam.extend_from_slice(&bytes[bytes.len() - KEEP..]);
+        } else {
+            let excess = seam.len().saturating_sub(KEEP);
+            seam.drain(..excess);
+        }
+        self.dsml_tail = seam;
     }
 
     fn is_literal_at(&self, pos: usize) -> bool {
