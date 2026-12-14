@@ -23,7 +23,9 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
-use super::super::formats::{MISTRAL_HEADER_PATTERN, MISTRAL_MAX_CALLS, is_argument_object};
+use super::super::formats::{
+    MISTRAL_HEADER_PATTERN, MISTRAL_MAX_CALLS, TOOL_CALLS_MARKER, is_argument_object,
+};
 use super::super::json_scan::{ValueKind, ValuePush, ValueScanner};
 use super::json_call::ListState;
 use super::{
@@ -194,6 +196,17 @@ fn step_header(
         return (Mode::Mistral(state), Progress::NeedMore);
     };
     let header = &s[..at + ARGS.len()];
+    // Models repeat the marker before each later call (#4038), as the final
+    // parser accepts it.
+    if state.calls_seen > 0
+        && let Some(after) = header.trim_start().strip_prefix(TOOL_CALLS_MARKER)
+    {
+        state.phase = MistralPhase::Header;
+        return (
+            Mode::Mistral(state),
+            Progress::Consumed(header.len() - after.len()),
+        );
+    }
     let name = MISTRAL_HEADER.as_ref().and_then(|re| {
         let caps = re.captures(header).ok()??;
         let whole = caps.get(0)?;

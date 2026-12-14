@@ -259,3 +259,23 @@ fn trailing_whitespace_is_held_up_to_the_bound() {
     let past_bound = format!("ab{}", " ".repeat(MAX_TRAILING_WS + 1));
     assert_eq!(hold_trailing_ws(&past_bound), Some(past_bound.as_str()));
 }
+
+/// Mistral models write prose before `[TOOL_CALLS]` and repeat the marker
+/// before each call: every call streams and is returned (#4038, a
+/// ministral-3-3b reply).
+#[test]
+fn mistral_calls_after_prose_and_repeated_markers_stream_without_orphans() {
+    let paris = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}"#;
+    let tokyo = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}"#;
+    for text in [
+        format!("Checking now.\n\n{paris}{tokyo}"),
+        format!("{paris}{tokyo}"),
+        format!("{paris} {tokyo} Both requests are sent."),
+        format!("Checking now. {paris}{tokyo} Both requests are sent."),
+    ] {
+        assert_calls(&text, &["get_weather", "get_weather"], 2);
+    }
+    assert_calls(&format!("Checking now. {paris}"), &["get_weather"], 1);
+    // Another family's opener first keeps the reply.
+    assert_calls(&format!("{HERMES_TIME} {paris}"), &["get_time"], 1);
+}

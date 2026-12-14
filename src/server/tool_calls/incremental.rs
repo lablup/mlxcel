@@ -284,6 +284,9 @@ pub struct IncrementalToolCallStreamer {
     locked_out: Vec<Family>,
     /// A Granite `<|tool_call|>` list owns the reply (#4019).
     granite_owner: bool,
+    /// A call opener of any family was matched; a later `[TOOL_CALLS]` is
+    /// no longer Mistral's (#4038).
+    opener_seen: bool,
     /// Completed DSML invokes, before tool filtering and across all blocks.
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
@@ -331,6 +334,7 @@ impl IncrementalToolCallStreamer {
             qwen_calls: 0,
             locked_out: Vec::new(),
             granite_owner: false,
+            opener_seen: false,
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             dsml_tail: Vec::new(),
@@ -726,6 +730,7 @@ impl IncrementalToolCallStreamer {
                             self.lock_out(&[Family::HermesJson]);
                         }
                         self.at_start = false;
+                        self.opener_seen = true;
                         i += marker.len();
                         continue 'scan;
                     }
@@ -737,6 +742,7 @@ impl IncrementalToolCallStreamer {
                 match prefix_state(rest, TOOL_CALL_LIST) {
                     Prefix::Full => {
                         self.at_start = false;
+                        self.opener_seen = true;
                         let granite_open = self.family.is_none_or(|f| f == Family::Granite)
                             && !self.locked_out.contains(&Family::Granite);
                         let next = if granite_open {
@@ -781,13 +787,17 @@ impl IncrementalToolCallStreamer {
                     Mode::Dsml(Box::default()),
                 ));
             }
-            if self.at_start && open_to(Family::Mistral) {
+            // A Mistral model may write prose before `[TOOL_CALLS]`; the
+            // marker opens its calls until another family's opener has come
+            // (`formats::mistral_call_start`, #4038).
+            if (self.at_start || !self.opener_seen) && open_to(Family::Mistral) {
                 openers.push((TOOL_CALLS_MARKER, Mode::Mistral(Box::default())));
             }
             for (marker, next) in openers {
                 match prefix_state(rest, marker) {
                     Prefix::Full => {
                         self.at_start = false;
+                        self.opener_seen = true;
                         return (next, Progress::Consumed(i + marker.len()));
                     }
                     Prefix::Partial => partial = true,

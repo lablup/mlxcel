@@ -191,3 +191,29 @@ fn a_long_fragment_of_multibyte_text_is_sliced_on_character_boundaries() {
         assert_eq!(out, raw.replace("<think>r</think>", ""), "pad {pad}");
     }
 }
+
+/// Mistral calls after prose, with the marker repeated before each call
+/// (#4038): both paths return every call and keep the prose before them.
+#[test]
+fn mistral_calls_after_prose_and_repeated_markers_match_the_stream() {
+    let paris = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}"#;
+    let tokyo = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}"#;
+    for (raw, content) in [
+        (format!("Checking now.\n\n{paris}{tokyo}"), "Checking now."),
+        (format!("{paris}{tokyo}"), ""),
+        (format!("{paris}\n{tokyo}"), ""),
+        (format!("Checking now. {paris}"), "Checking now."),
+    ] {
+        let (got, names) = parity(&raw);
+        assert_eq!(names.len(), raw.matches("[TOOL_CALLS]").count(), "{raw}");
+        assert_eq!(got, content, "{raw}");
+    }
+    // Prose after the calls is inside the region the stream suppresses.
+    for raw in [
+        format!("{paris}{tokyo} Both requests are sent."),
+        format!("Checking now. {paris}{tokyo} Both requests are sent."),
+    ] {
+        let (_, names) = parity(&raw);
+        assert_eq!(names, ["get_weather", "get_weather"], "{raw}");
+    }
+}

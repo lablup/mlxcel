@@ -277,10 +277,17 @@ pub(super) fn owns_reply(text: &str) -> bool {
 }
 
 /// Whether the reply starts with a call the streamer reads to its end: a
-/// Mistral `[TOOL_CALLS]` that yields a call, or bare JSON with call keys.
+/// Mistral `[TOOL_CALLS]` that yields a call (at the start or after prose),
+/// or bare JSON with call keys.
 fn leading_call(text: &str) -> bool {
     if text.starts_with(super::formats::TOOL_CALLS_MARKER) {
         return super::formats::mistral_yields_call(text);
+    }
+    // A Mistral call after prose owns the reply as well (#4038).
+    if let Some(at) = super::formats::mistral_call_start(text)
+        && super::formats::mistral_yields_call(&text[at..])
+    {
+        return true;
     }
     leading_value_is_call(text)
 }

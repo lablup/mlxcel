@@ -873,20 +873,20 @@ fn parse_with_origins(
         without_granite_lists.trim()
     };
 
-    // A reply that starts with a Mistral `[TOOL_CALLS]` call belongs to it:
-    // the streamer reads everything after the marker as Mistral calls, and
-    // the stream filter suppresses it as one region through the next exit
-    // marker, so another family's markup after the call is neither a call
-    // nor content (#4019).
+    // A Mistral `[TOOL_CALLS]` call with only prose before it owns the
+    // reply: the streamer reads everything after the marker as Mistral
+    // calls, and the stream filter suppresses it as one region through the
+    // next exit marker, so another family's markup after the call is neither
+    // a call nor content (#4019). The prose before it is content (#4038).
     if !qwen4_tool_calls
-        && text.starts_with(formats::TOOL_CALLS_MARKER)
-        && let Some(mut result) = formats::try_mistral_bracket(text)
-            .or_else(|| formats::try_mistral_nemo(text))
+        && let Some(at) = formats::mistral_call_start(text)
+        && let Some(mut result) = formats::try_mistral_bracket(&text[at..])
+            .or_else(|| formats::try_mistral_nemo(&text[at..]))
             .filter(ToolCallParseResult::has_tool_calls)
     {
-        let region = &text[formats::TOOL_CALLS_MARKER.len()..];
-        result.content = function_tags::later_family_region_end(region)
-            .map_or_else(String::new, |end| clean_content_markers(&region[end..]));
+        let region = &text[at + formats::TOOL_CALLS_MARKER.len()..];
+        let after = function_tags::later_family_region_end(region).map_or("", |end| &region[end..]);
+        result.content = clean_content_markers(&format!("{}{after}", &text[..at]));
         return finish_parse(result, tools);
     }
 

@@ -477,6 +477,35 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
 /// calls only.
 pub(super) const TOOL_CALLS_MARKER: &str = "[TOOL_CALLS]";
 
+/// Call openers of other families that, ahead of a [`TOOL_CALLS_MARKER`],
+/// give the reply to their family on the stream (the streamer reads a
+/// Mistral marker only before any other opener).
+const OTHER_CALL_OPENERS: [&str; 9] = [
+    "<tool_call>",
+    "<function=",
+    "<invoke name=",
+    "<minimax:tool_call>",
+    "<|python_tag|>",
+    "<|tool_call|>",
+    "<|tool_call_start|>",
+    "<|tool_call>",
+    "<\u{ff5c}DSML\u{ff5c}",
+];
+
+/// Where the reply's Mistral calls start: its first [`TOOL_CALLS_MARKER`],
+/// when only prose comes before it (no other family's call opener, and no
+/// leading bare JSON call). Mistral models write `[TOOL_CALLS]` after a
+/// sentence of prose, and the streamer reads it there too (#4038).
+pub(super) fn mistral_call_start(text: &str) -> Option<usize> {
+    let at = text.find(TOOL_CALLS_MARKER)?;
+    let head = &text[..at];
+    let other = OTHER_CALL_OPENERS
+        .iter()
+        .any(|opener| head.contains(opener))
+        || (at > 0 && super::json_calls::leading_value_is_call(head));
+    (!other).then_some(at)
+}
+
 /// Whether a reply starting with [`TOOL_CALLS_MARKER`] yields a Mistral call,
 /// either format, before the request's tool filter.
 pub(super) fn mistral_yields_call(text: &str) -> bool {
@@ -513,6 +542,14 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
     // previous JSON value directly (modulo whitespace).
     while pos < rest.len() && calls.len() + errors.len() < MISTRAL_MAX_CALLS {
         let tail = &rest[pos..];
+        // Models repeat the marker before each later call:
+        // `[TOOL_CALLS]a[ARGS]{..}[TOOL_CALLS]b[ARGS]{..}` (#4038).
+        if pos > 0
+            && let Some(after) = tail.trim_start().strip_prefix(TOOL_CALLS_MARKER)
+        {
+            pos = rest.len() - after.len();
+            continue;
+        }
         let Ok(Some(caps)) = re.captures(tail) else {
             break;
         };
