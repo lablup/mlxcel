@@ -685,9 +685,11 @@ plain-pack checkpoint with `mtp.*` tensors is what would test it.
 ### Positions 255 and 256
 
 The #3929 record found adaptive servers diverging from classic at the end
-of the code reply and tied the split to the profiling window. On this tree
-the split does not follow the profiling window, and a classic server
-reproduces it alone.
+of the code reply (positions 255 and 256) and tied the split to the
+profiling window. Neither the position nor the adaptive-only pattern
+reproduced as recorded: on this tree the code split sits at token 246, it
+does not follow the profiling window, and a classic server reproduces it
+alone.
 
 The code reply has two texts, A and B, that differ at generated token 246
 (prompt 22 tokens, so 268 keys): A has `**Base case**:`, B has
@@ -699,11 +701,16 @@ The code reply has two texts, A and B, that differ at generated token 246
 | Classic, two servers, 8 requests each | A 9, B 7 (A on both first requests; then mixed) | B 4 of 4 |
 | Forced, two servers, 8 each | B 16 of 16 | B 4 of 4 |
 | Adaptive, two servers, 12 each (4 profiling, 8 settled) | settled: B 16 of 16; profiling: B 7, A 1 | not run |
-| Sweep above, first code request per server | classic and null: A 7 of 7; forced: B 4 of 4; adaptive: B 3, A 1 | |
+| Sweep above, first code request per server | classic and null: A 7 of 7; forced: B 4 of 4; adaptive (settled): B 3, A 1 | |
 
-So text A is not something the burst or the profiling window produces: a
-classic server alternates between A and B on the same request, and with
-the switch every classic and forced request returns B. The classic
+So the burst is not needed for the divergence: a classic server
+alternates between A and B on the same request, and with the switch every
+classic and forced request returns B. The default-attention counts are
+also skewed: the first code request of a fresh classic server returned A
+10 times of 10, while forced and settled adaptive requests returned B in
+41 of 42 (the exception is the round 1 adaptive server, 187 of 205 drafts
+accepted) and profiling requests in 8 of 9, counting every server in this
+record (the diagnostic and hint servers included). The classic
 text from the blocked #3960 round 1 (PR #4035 tree) is A, so the texts themselves
 did not change; which arm lands on which text did.
 
@@ -716,25 +723,29 @@ the default text earlier, at another near-tie, so it has no token 255 to
 compare. A last-bit change in the attention output decides such a tie.
 
 Where that change comes from: `MLXCEL_SDPA_PLAN_DEBUG=1` on one classic
-and one forced server shows that on this checkpoint every attention call
-past the prompt is the one-row decode SDPA (`q=1x32x1x128`, `decode=1`),
-on the classic path and inside the burst's verify alike, and that from 256
-keys (`k_extent=512`) it runs cuDNN engine
+and one forced server lists every cuDNN-routed attention call (the trace
+prints only on that route; one-row decode below 256 keys takes the vector
+kernel and prints nothing). Apart from the prompt's prefill
+(`q=1x32x128x128`, `causal=1`), every call is the one-row decode SDPA
+(`q=1x32x1x128`, `decode=1`), on the classic path and inside the burst's
+verify alike. From 257 keys (`k_extent=512`) the plan built for that call
+is engine
 `eng8_k40=0_k41=2_k24=2_k38=1_k27=0`, the stream-K engine of #2128 whose
 summation order varies between calls. Barring stream-K while keeping
 decode on cuDNN (`MLXCEL_SDPA_DETERMINISTIC=1
 MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1`) stopped the alternation within a
 classic server (B on requests 2 to 8) but the first request still returned
 A, so stream-K is not the only input to the last bit on the cuDNN route;
-moving decode to `sdpa_vector` (the switch alone) removed both. Why a
-fresh server's first classic request and a burst's requests fall on
-different sides of the tie more often than not was not isolated.
+moving decode to `sdpa_vector` (the switch alone) removed both. What
+makes a fresh classic server's first request and the burst's requests
+usually land on opposite sides of the tie was not isolated.
 
-Conclusion: the divergence is the default CUDA decode attention past 256
-keys deciding exact logit ties, the #2128 behavior already recorded for
-Mellum above. The MTP burst and the profiling window are not its cause,
-temperature-0 output is reproducible only with `MLXCEL_SDPA_DETERMINISTIC=1`,
-and no code change follows from it.
+Conclusion: the divergence is the default CUDA one-row decode attention
+past 256 keys (cuDNN) deciding an exact logit tie, of the kind already
+recorded for Mellum above (#2128), though stream-K alone does not account
+for all of it. The MTP burst and the profiling window are not required for
+it, temperature-0 output is reproducible only with
+`MLXCEL_SDPA_DETERMINISTIC=1`, and no code change follows from it.
 
 ### Hint v5 on a real server
 
