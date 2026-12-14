@@ -409,6 +409,34 @@ fn a_quantized_matrix_packed_for_another_shape_is_refused_by_name() {
     }
 }
 
+/// MLX has no norm, rotation or packed product for a complex activation, and
+/// one complex tensor makes every activation after it complex.
+#[test]
+fn a_tensor_that_is_not_floating_point_is_refused_by_name() {
+    let (_, config, dense) = forms().pop().expect("the form with biases");
+    let mut packed = self_contained();
+    quantize_matrices_in_place(&mut packed, DRAFTER_GROUP_SIZE, 4).expect("pack");
+    for (weights, config) in [(dense, config), (packed, dspark())] {
+        let mut names: Vec<&String> = weights
+            .keys()
+            .filter(|name| !name.starts_with("confidence_head"))
+            .collect();
+        names.sort();
+        for name in names {
+            for kind in [dtype::COMPLEX64, dtype::UINT8] {
+                let mut wrong: WeightMap = weights
+                    .iter()
+                    .map(|(name, value)| (name.clone(), ffi::copy(value)))
+                    .collect();
+                wrong.insert(name.clone(), ffi::astype(&weights[name], kind));
+                let error = refusal(&format!("{name} {kind}"), &wrong, config.clone());
+                let name = name.trim_end_matches(".scales");
+                assert!(error.contains(name), "{name} {kind}: {error}");
+            }
+        }
+    }
+}
+
 #[test]
 fn config_values_the_forward_cannot_use_are_refused_by_name() {
     type Change = fn(&mut DFlashConfig, usize);

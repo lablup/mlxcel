@@ -183,15 +183,29 @@ fn check_part(name: &str, part: &Part<'_>, shape: &[i32]) -> Result<(), String> 
     match (part, shape) {
         (Part::Matrix(matrix), &[rows, width]) => check_matrix(name, matrix, Some(rows), width),
         (Part::Matrix(_), _) => Err(format!("{name} is a matrix, not of shape {shape:?}")),
-        (Part::Norm(norm), _) => {
-            let found = ffi::array_shape(&norm.weight);
-            if found == shape {
-                Ok(())
-            } else {
-                Err(wrong_shape(&format!("{name}.weight"), &found, shape))
-            }
-        }
+        (Part::Norm(norm), _) => check_dense(&format!("{name}.weight"), &norm.weight, shape),
     }
+}
+
+/// Check that the tensor `name` is floating point and of `shape`.
+fn check_dense(name: &str, tensor: &MlxArray, shape: &[i32]) -> Result<(), String> {
+    let found = ffi::array_shape(tensor);
+    if found != shape {
+        return Err(wrong_shape(name, &found, shape));
+    }
+    check_float(name, tensor)
+}
+
+/// MLX throws on an activation that is not real floating point, which is what
+/// a complex tensor, or integer ones throughout, would make of it.
+fn check_float(name: &str, tensor: &MlxArray) -> Result<(), String> {
+    let kind = ffi::array_dtype(tensor);
+    if crate::dtype::is_float(kind) {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} has dtype code {kind}, which is not floating point"
+    ))
 }
 
 fn wrong_shape(name: &str, found: &[i32], expected: &[i32]) -> String {
@@ -227,10 +241,7 @@ pub(super) fn check_matrix(
     });
     let rows = check_weight(name, weight, packed, rows, width)?;
     if let Some(bias) = bias {
-        let found = ffi::array_shape(bias);
-        if found != [rows] {
-            return Err(wrong_shape(&format!("{name}.bias"), &found, &[rows]));
-        }
+        check_dense(&format!("{name}.bias"), bias, &[rows])?;
     }
     Ok(())
 }
@@ -278,8 +289,9 @@ fn check_weight(
             "{name}.weight has shape {shape:?}, but config.json gives it [{rows}, {width}]{packed}"
         ));
     };
-    if let Some(packed) = packed {
-        packed.check(name, weight, &shape, width)?;
+    match packed {
+        Some(packed) => packed.check(name, weight, &shape, width)?,
+        None => check_float(&format!("{name}.weight"), weight)?,
     }
     Ok(found)
 }
@@ -308,6 +320,9 @@ impl Packed<'_> {
             self.bits,
             self.mode,
         )?;
+        if let Some(biases) = self.biases {
+            check_float(&format!("{name}.biases"), biases)?;
+        }
         let kind = ffi::array_dtype(weight);
         if kind != crate::dtype::UINT32 {
             return Err(format!(
