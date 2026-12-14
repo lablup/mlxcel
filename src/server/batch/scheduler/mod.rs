@@ -667,6 +667,11 @@ pub struct BatchScheduler {
     /// exceed `N`.
     shared_kv_budget: Option<usize>,
 
+    /// Whether the scheduler has logged that a shared KV budget declined a
+    /// burst-eligible speculative request (#4036): the decline is logged once
+    /// per server, see `shared_budget::shared_budget_declines_burst`.
+    shared_budget_burst_decline_logged: bool,
+
     /// Context-retention policy at the KV bound (#1472, b10621
     /// `--context-shift` / `--keep`). With `context_shift` off (the default),
     /// [`Self::enforce_max_kv_size_for`] never trims: an over-long prompt is

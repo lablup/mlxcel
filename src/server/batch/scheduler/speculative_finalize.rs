@@ -95,7 +95,12 @@ impl BatchScheduler {
     }
 
     pub(super) fn try_speculative_burst(&mut self, seq: SequenceInfo) -> Option<SequenceInfo> {
-        if self.shared_kv_budget().is_some() {
+        if super::shared_budget::shared_budget_declines_burst(
+            self.shared_kv_budget(),
+            &self.speculative_dispatch,
+            &seq,
+            &mut self.shared_budget_burst_decline_logged,
+        ) {
             return Some(seq);
         }
 
