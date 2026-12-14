@@ -1409,3 +1409,6 @@ fn a_granite_marker_inside_hermes_arguments_streams_the_hermes_call() {
         assert_eq!(assert_no_orphan(raw), 1, "{raw:?}");
     }
 }
+
+#[path = "incremental_residual_tests.rs"]
+mod residual;

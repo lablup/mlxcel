@@ -2196,3 +2196,6 @@ fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
         assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
     }
 }
+
+#[path = "stream_parity_residual_tests.rs"]
+mod residual;

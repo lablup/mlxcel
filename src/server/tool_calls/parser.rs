@@ -77,6 +77,29 @@ fn has_inkling_primed_boundary(text: &str) -> bool {
 }
 
 fn strip_thinking(text: &str) -> String {
+    strip_thinking_with(text, false)
+}
+
+/// Stands where a removed thinking block separated text that would read as
+/// a Granite `<response>` / `</response>` tag once joined (#4019). The stream
+/// filter sees the block between them, so the tag is text there; the seam
+/// keeps the parsers from deciding it as a wrapper, and is removed from the
+/// content they return. A Unicode noncharacter, never in model output.
+const THINKING_SEAM: char = '\u{FDD0}';
+
+/// Whether removing a thinking block right after `before` needs a
+/// [`THINKING_SEAM`]: `before` ends inside a Granite wrapper tag, or with a
+/// `<response>` and whitespace, which the block keeps from wrapping what
+/// follows it on the stream.
+fn needs_thinking_seam(before: &str) -> bool {
+    use super::wrapper_tags::{GRANITE_CLOSE, GRANITE_OPEN};
+    let split = |tag: &str| (2..tag.len()).any(|n| before.ends_with(&tag[..n]));
+    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before.trim_end().ends_with(GRANITE_OPEN)
+}
+
+/// Remove thinking blocks, as [`strip_thinking`]; with `seam`, mark where a
+/// removed block kept a Granite wrapper tag from forming ([`THINKING_SEAM`]).
+fn strip_thinking_with(text: &str, seam: bool) -> String {
     let pairs: &[(&str, &str)] = &THINKING_MARKER_PAIRS;
 
     // Prompt-primed pass: when a close marker appears with no opening marker
@@ -104,6 +127,9 @@ fn strip_thinking(text: &str) -> String {
             new_result.push_str(&remaining[..start]);
             if let Some(end) = remaining[start..].find(close) {
                 remaining = &remaining[start + end + close.len()..];
+                if seam && needs_thinking_seam(&new_result) {
+                    new_result.push(THINKING_SEAM);
+                }
             } else {
                 // Unclosed tag -- strip everything after it
                 remaining = "";
@@ -140,7 +166,8 @@ pub(super) fn clean_content_markers(text: &str) -> String {
             .replace("<|tool_call>", "")
             .replace("<tool_call|>", "")
     };
-    text.replace("<turn|>", "")
+    text.replace(THINKING_SEAM, "")
+        .replace("<turn|>", "")
         .replace("<|turn>", "")
         .replace("<|think|>", "")
         .replace("<channel|>", "")
@@ -591,18 +618,18 @@ const OWN_CHANNEL_MARKERS: &[&str] = &[
 /// are removed whole by [`strip_thinking`] (rules 1 and 2).
 fn strip_reasoning(raw_output: &str, primed_open_thinking: bool) -> String {
     let Some((open_at, body_at)) = unclosed_reasoning(raw_output, primed_open_thinking) else {
-        return strip_thinking(raw_output);
+        return strip_thinking_with(raw_output, true);
     };
     let primed_unclosed = open_at == 0 && body_at == 0;
     if primed_unclosed && OWN_CHANNEL_MARKERS.iter().any(|m| raw_output.contains(m)) {
-        return strip_thinking(raw_output);
+        return strip_thinking_with(raw_output, true);
     }
     // A primed block that never closes is the whole output; `strip_thinking`
     // finds no marker in it and would hand all of it to the parsers.
     let mut visible = if primed_unclosed {
         String::new()
     } else {
-        strip_thinking(raw_output)
+        strip_thinking_with(raw_output, true)
     };
     if let Some(call) = tail_tool_block(&raw_output[body_at..]) {
         visible.push_str(call);
@@ -798,6 +825,23 @@ fn parse_with_origins(
         without_granite_lists.trim()
     };
 
+    // A reply that starts with a Mistral `[TOOL_CALLS]` call belongs to it:
+    // the streamer reads everything after the marker as Mistral calls, and
+    // the stream filter suppresses it as one region through the next exit
+    // marker, so another family's markup after the call is neither a call
+    // nor content (#4019).
+    if !qwen4_tool_calls
+        && text.starts_with(formats::TOOL_CALLS_MARKER)
+        && let Some(mut result) = formats::try_mistral_bracket(text)
+            .or_else(|| formats::try_mistral_nemo(text))
+            .filter(ToolCallParseResult::has_tool_calls)
+    {
+        let region = &text[formats::TOOL_CALLS_MARKER.len()..];
+        result.content = function_tags::later_family_region_end(region)
+            .map_or_else(String::new, |end| clean_content_markers(&region[end..]));
+        return finish_parse(result, tools);
+    }
+
     // Namespaced grammars precede the generic parsers whose markers they embed.
     // GLM and Hermes also share wrappers; GLM declines Hermes JSON bodies.
     use FormatParser::{GraniteNative, Plain, WithTools, Wrapper};
@@ -926,6 +970,7 @@ fn minimax_m2_names_a_declared_tool(text: &str, tools: Option<&[Tool]>) -> bool 
 
 /// Apply request-level validation and log diagnostics once, after format selection.
 fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> ToolCallParseResult {
+    result.content = owner_content(result.content);
     if let Some(tools) = tools {
         let names = tools
             .iter()
@@ -942,6 +987,30 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
         });
     }
     report_errors(result, tools)
+}
+
+/// The owning family's content without what the stream filter suppresses
+/// whichever family owns the reply (#4019): a DeepSeek-V4 DSML block that
+/// held no DSML call (outside Qwen4 tool-call provenance, where it is text
+/// the model wrote), and any [`THINKING_SEAM`].
+fn owner_content(content: String) -> String {
+    let dsml = !crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance()
+        && (content.contains(deepseek_v4::DSML_BLOCK_OPEN)
+            || content.contains(deepseek_v4::DSML_BLOCK_CLOSE));
+    if !dsml && !content.contains(THINKING_SEAM) {
+        return content;
+    }
+    let content = content.replace(THINKING_SEAM, "");
+    if !dsml {
+        return content;
+    }
+    strip_blocks(
+        &content,
+        deepseek_v4::DSML_BLOCK_OPEN,
+        deepseek_v4::DSML_BLOCK_CLOSE,
+    )
+    .trim()
+    .to_string()
 }
 
 fn declares_tools(tools: Option<&[Tool]>) -> bool {
@@ -1078,7 +1147,10 @@ mod tests {
         for body in [
             invalid,
             r#"<tool_call>{"name":"known","arguments":[1]}</tool_call>"#,
-            r#"<tool_call>{"name":"known","arguments":{}"#,
+            // A block the reply ends in before its arguments: the streamer
+            // never started it. One that ends after them keeps the started
+            // call (#4019).
+            r#"<tool_call>{"name":"known""#,
             "<tool_call>not JSON</tool_call>",
         ] {
             let result = parse_tool_calls(&format!("visible {body}"), Some(&tools));
@@ -1086,6 +1158,12 @@ mod tests {
             assert!(!result.failed("length"));
             assert_eq!(result.content.trim(), "visible");
         }
+        let started = parse_tool_calls(
+            r#"visible <tool_call>{"name":"known","arguments":{}"#,
+            Some(&tools),
+        );
+        assert_eq!(started.tool_calls.len(), 1);
+        assert!(!started.failed("stop"));
         let mixed = parse_tool_calls(&format!("{invalid}{valid}"), Some(&tools));
         assert_eq!(mixed.errors.len(), 1);
         assert_eq!(mixed.tool_calls.len(), 1);

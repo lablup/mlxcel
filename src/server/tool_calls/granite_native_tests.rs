@@ -249,10 +249,21 @@ fn ownership_follows_the_first_call_opener() {
         "<function=f>",
         "<invoke name=\"f\">",
         "<|python_tag|>",
-        "{\"a\": 1}",
-        "[TOOL_CALLS]",
+        "{\"name\": \"f\", \"arguments\": {}}",
+        "[{\"name\": \"f\", \"parameters\": {}}]",
+        "[TOOL_CALLS]f[ARGS]{}",
+        "[TOOL_CALLS] [{\"name\": \"f\", \"arguments\": {}}]",
     ] {
         assert!(!owns_reply(&format!("{head} <|tool_call|>[]")), "{head}");
+    }
+    // A leading bracket that is not a call is prose before the list (#4019).
+    for head in [
+        "{\"a\": 1}",
+        "[Note]",
+        "[TOOL_CALLS] nope",
+        "{\"name\": \"f\"}",
+    ] {
+        assert!(owns_reply(&format!("{head} <|tool_call|>[]")), "{head}");
     }
 }
 

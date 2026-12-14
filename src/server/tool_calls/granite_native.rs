@@ -40,7 +40,8 @@ use std::ops::Range;
 
 use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN};
 use super::formats::parse_hermes_json;
-use super::json_scan::{ValuePush, ValueScanner};
+pub(super) use super::json_calls::opens_value;
+use super::json_calls::{ArgsKey, cut_off_call, leading_value_is_call, list_parts, value_end};
 use super::types::{ToolCallFormat, ToolCallParseResult};
 
 /// The Granite 3.x tool-call special token (id 49154 in Granite 3.3).
@@ -69,26 +70,9 @@ pub(super) struct Region {
     pub(super) complete: bool,
 }
 
-/// Whether `b` starts a value a region reads.
-pub(super) fn opens_value(b: u8) -> bool {
-    b == b'[' || b == b'{'
-}
-
-/// Where the list or object starting at `bytes[0]` ends (exclusive), or
-/// `None` when the bytes run out first.
-fn value_end(bytes: &[u8]) -> Option<usize> {
-    let mut scanner = ValueScanner::start(*bytes.first()?);
-    bytes
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|&(_, &b)| scanner.push(b) == ValuePush::EndIncl)
-        .map(|(i, _)| i + 1)
-}
-
 /// Where a block in [`ENCLOSING_BLOCKS`] ends.
 #[derive(Clone, Copy)]
-enum BlockEnd {
+pub(super) enum BlockEnd {
     /// After this close marker, or at the end of the text without one.
     Marker(&'static str),
     /// After the JSON value that follows the opener (a Llama 3.x
@@ -99,7 +83,7 @@ enum BlockEnd {
 /// Other families' call blocks the stream filter enters, and where each
 /// ends. The filter reads a `<|tool_call|>` inside one as that block's
 /// payload, not as a Granite list.
-const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
+pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
     ("<tool_call>", BlockEnd::Marker("</tool_call>")),
     ("<|python_tag|>", BlockEnd::JsonValue),
     ("<|tool_call>", BlockEnd::Marker("<tool_call|>")),
@@ -196,6 +180,11 @@ fn region_at(text: &str, start: usize) -> Region {
     }
 }
 
+/// Where the region of the marker at `start` ends.
+pub(super) fn region_end(text: &str, start: usize) -> usize {
+    region_at(text, start).span.end
+}
+
 /// Every `<|tool_call|>` region of `text`, in order. A marker inside a
 /// region's value is part of that value.
 pub(super) fn regions(text: &str) -> Vec<Region> {
@@ -214,10 +203,14 @@ pub(super) fn regions(text: &str) -> Vec<Region> {
 /// in another family's call (a Hermes argument that quotes the Granite
 /// syntax, say) belongs to that call. Linear in the text length.
 fn regions_outside_blocks(text: &str) -> Vec<Region> {
+    regions_outside_blocks_from(text, 0)
+}
+
+/// [`regions_outside_blocks`] for the text from byte `from` on.
+fn regions_outside_blocks_from(text: &str, mut from: usize) -> Vec<Region> {
     let mut out = Vec::new();
     let mut marker = NextMatch::new(TOOL_CALL_LIST);
     let mut openers = ENCLOSING_BLOCKS.map(|(open, _)| NextMatch::new(open));
-    let mut from = 0;
     while let Some(start) = marker.at_or_after(text, from) {
         let block = openers
             .iter_mut()
@@ -271,73 +264,54 @@ pub(super) fn strip_regions(text: &str) -> Cow<'_, str> {
 
 /// Whether the reply's first call is a `<|tool_call|>` list: its marker comes
 /// before every [`PRECEDING_OPENERS`] entry, and the reply does not start
-/// with bare JSON or a Mistral `[TOOL_CALLS]` list, which the streamer reads
-/// to the end. `text` is the trimmed, reasoning-free reply.
+/// with a bare JSON call attempt or a Mistral `[TOOL_CALLS]` call, which the
+/// streamer reads to the end. A leading bracket that is prose (`[Note]`, a
+/// JSON value with no call keys) leaves the list the reply (#4019). `text` is
+/// the trimmed, reasoning-free reply.
 pub(super) fn owns_reply(text: &str) -> bool {
     let Some(first) = text.find(TOOL_CALL_LIST) else {
         return false;
     };
     let head = &text[..first];
-    !head.trim_start().starts_with(['{', '['])
-        && !PRECEDING_OPENERS.iter().any(|opener| head.contains(opener))
+    !PRECEDING_OPENERS.iter().any(|opener| head.contains(opener)) && !leading_call(text)
 }
 
-/// The raw text of every complete element of the truncated or malformed list
-/// `body` (which starts with `[`), up to the first element that is cut off or
-/// malformed.
-fn complete_elements(body: &str) -> Vec<&str> {
-    let bytes = body.as_bytes();
-    let mut elements = Vec::new();
-    let mut i = 1;
-    loop {
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let Some(&b) = bytes.get(i) else {
-            return elements;
-        };
-        if !opens_value(b) {
-            return elements;
-        }
-        let Some(len) = value_end(&bytes[i..]) else {
-            return elements;
-        };
-        elements.push(&body[i..i + len]);
-        i += len;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b',') {
-            return elements;
-        }
-        i += 1;
+/// Whether the reply starts with a call the streamer reads to its end: a
+/// Mistral `[TOOL_CALLS]` that yields a call, or bare JSON with call keys.
+fn leading_call(text: &str) -> bool {
+    if text.starts_with(super::formats::TOOL_CALLS_MARKER) {
+        return super::formats::mistral_yields_call(text);
     }
+    leading_value_is_call(text)
 }
 
-/// Add the calls of one region's value to `result`.
+/// Add the calls of one region's value to `result`. A value the reply ends
+/// inside keeps its complete elements and the cut-off element the streamer
+/// has started ([`cut_off_call`], #4019).
 fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
-    let elements: Vec<&str> = if !complete {
+    let (elements, cut): (Vec<&str>, Option<&str>) = if !complete {
         result
             .errors
             .push("truncated Granite tool call list".into());
         if body.starts_with('[') {
-            complete_elements(body)
+            let parts = list_parts(body);
+            (parts.complete, parts.cut)
         } else {
-            Vec::new()
+            (Vec::new(), Some(body))
         }
     } else {
         match serde_json::from_str::<serde_json::Value>(body) {
             Ok(serde_json::Value::Array(items)) => {
                 match super::json_scan::array_elements(body).filter(|raw| raw.len() == items.len())
                 {
-                    Some(raw) => raw,
+                    Some(raw) => (raw, None),
                     None => {
                         result.errors.push("invalid Granite tool call list".into());
                         return;
                     }
                 }
             }
-            Ok(_) => vec![body],
+            Ok(_) => (vec![body], None),
             // Keep the elements before the malformed part, which the
             // streamer has already streamed.
             Err(err) => {
@@ -347,7 +321,7 @@ fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
                 if !body.starts_with('[') {
                     return;
                 }
-                complete_elements(body)
+                (list_parts(body).complete, None)
             }
         }
     };
@@ -361,6 +335,9 @@ fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
                 .errors
                 .push("expected a function name and object arguments".into()),
         }
+    }
+    if let Some(call) = cut.and_then(|raw| cut_off_call(raw, ArgsKey::Arguments)) {
+        result.tool_calls.push(call);
     }
 }
 
@@ -378,16 +355,69 @@ pub(super) fn try_granite_native(
     result.format = Some(ToolCallFormat::Granite);
     let mut prose = String::with_capacity(text.len());
     let mut from = 0;
-    for region in regions(text) {
-        prose.push_str(&text[from..region.span.start]);
+    let tags = list_wrapper_tags(text);
+    let mut tags = tags.iter().peekable();
+    for region in owned_regions(text) {
+        push_without_tags(&mut prose, text, &mut tags, from..region.span.start);
         from = region.span.end;
         if let Some(value) = region.value {
             parse_value(&mut result, &text[value], region.complete);
         }
     }
-    prose.push_str(&text[from..]);
+    push_without_tags(&mut prose, text, &mut tags, from..text.len());
     result.content = clean(&prose);
     Some(result)
+}
+
+/// The regions of a reply the list owns: the first marker's, then those
+/// outside other families' call blocks, whose markers are that block's text
+/// on the stream too (#4019).
+fn owned_regions(text: &str) -> Vec<Region> {
+    let Some(first) = text.find(TOOL_CALL_LIST) else {
+        return Vec::new();
+    };
+    let first = region_at(text, first);
+    let rest = first.span.end;
+    let mut out = vec![first];
+    out.extend(regions_outside_blocks_from(text, rest));
+    out
+}
+
+/// The `<response>` / `</response>` tags that wrap a `<|tool_call|>` list,
+/// which the stream strips as the list's wrapper (#4019). A wrapper around
+/// another family's `<tool_call>` block is text in a reply the list owns.
+fn list_wrapper_tags(text: &str) -> Vec<Range<usize>> {
+    use super::wrapper_tags::GRANITE_OPEN;
+    let mut wraps_list = false;
+    super::wrapper_tags::granite_tag_ranges(text, true)
+        .into_iter()
+        .filter(|tag| {
+            if text[tag.clone()] == *GRANITE_OPEN {
+                wraps_list = text[tag.end..].trim_start().starts_with(TOOL_CALL_LIST);
+            }
+            wraps_list
+        })
+        .collect()
+}
+
+/// Append `text[range]` to `prose` without Granite's `<response>` wrapper
+/// tags, which the stream strips in a reply the list owns (#4019).
+/// `tags` are the remaining tag ranges in order; the gaps come in order too,
+/// so each tag is visited once.
+fn push_without_tags<'a>(
+    prose: &mut String,
+    text: &str,
+    tags: &mut std::iter::Peekable<impl Iterator<Item = &'a Range<usize>>>,
+    range: Range<usize>,
+) {
+    let mut at = range.start;
+    while let Some(tag) = tags.next_if(|tag| tag.start < range.end) {
+        if tag.start >= at {
+            prose.push_str(&text[at..tag.start]);
+            at = tag.end.min(range.end);
+        }
+    }
+    prose.push_str(&text[at..range.end]);
 }
 
 #[cfg(test)]

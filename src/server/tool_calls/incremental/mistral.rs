@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
-use super::super::formats::{MISTRAL_HEADER_PATTERN, MISTRAL_MAX_CALLS};
+use super::super::formats::{MISTRAL_HEADER_PATTERN, MISTRAL_MAX_CALLS, is_argument_object};
 use super::super::json_scan::{ValueKind, ValuePush, ValueScanner};
 use super::json_call::ListState;
 use super::{
@@ -86,14 +86,20 @@ pub(super) fn step_mistral(
                 return (Mode::Mistral(state), Progress::Consumed(lead));
             };
             let scanner = ValueScanner::start(b);
+            // The call starts once its arguments are known to be an object
+            // (#4019): at an object's `{`, or when a string that encodes one
+            // closes. Any other value gives its index back.
             let sink = match scanner.kind() {
                 ValueKind::Object => {
+                    state.ctx.gate_open = true;
+                    st.try_start(&mut state.ctx);
                     st.emit_args(&mut state.ctx, "{");
                     ValueSink::Stream
                 }
                 ValueKind::String => ValueSink::Capture("\"".to_string(), false),
                 ValueKind::Array | ValueKind::Scalar => {
                     state.ctx.bailed = true;
+                    st.release_ordinal(&mut state.ctx);
                     ValueSink::Skip
                 }
             };
@@ -139,8 +145,15 @@ pub(super) fn step_mistral(
             }
             if let ValueSink::Capture(buf, overflow) = sink {
                 match (!overflow).then(|| serde_json::from_str::<String>(&buf).ok()) {
-                    Some(Some(text)) => st.emit_args(&mut state.ctx, &text),
-                    _ => state.ctx.bailed = true,
+                    Some(Some(text)) if is_argument_object(&text) => {
+                        st.emit_args(&mut state.ctx, &text);
+                        state.ctx.gate_open = true;
+                        st.try_start(&mut state.ctx);
+                    }
+                    _ => {
+                        state.ctx.bailed = true;
+                        st.release_ordinal(&mut state.ctx);
+                    }
                 }
             }
             if state.calls_seen >= MISTRAL_MAX_CALLS {
@@ -179,12 +192,8 @@ fn step_header(
         return (Mode::Done, Progress::Consumed(s.len()));
     };
     state.calls_seen += 1;
-    state.ctx = CallCtx {
-        gate_open: true,
-        ..CallCtx::default()
-    };
+    state.ctx = CallCtx::default();
     st.resolve_call(&mut state.ctx, &name, Family::Mistral);
-    st.try_start(&mut state.ctx);
     state.phase = MistralPhase::ValueLead;
     (Mode::Mistral(state), Progress::Consumed(header.len()))
 }
