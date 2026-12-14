@@ -377,6 +377,11 @@ const HARMONY_TERMINATORS: &[&str] = &["<|end|>", "<|return|>", "<|call|>"];
 /// at the byte where they could collide (`<atem:` diverges at byte 2).
 pub(super) const ANSWER_WRAPPER: &[&str] = &["<answer>", "</answer>"];
 
+/// Bytes of one fed fragment appended to the buffer per drain (#4019): a
+/// whole reply fed at once is drained in slices this long, so the delimiter
+/// searches stay linear. Longer than any single token's text.
+const DRAIN_SLICE_BYTES: usize = 256;
+
 /// Longest header text, in bytes after the opener and before `<|message|>`,
 /// that a pending Muse or Harmony header may hold back. Real headers
 /// (`commentary to=functions.NAME <|constrain|>json`) are far shorter; text
@@ -760,14 +765,14 @@ pub struct StreamFilter {
     /// (i.e. `feed()` calls) contributed to the bytes currently in `buffer`.
     ///
     /// Each `feed(fragment)` call appends a span for `fragment.len()` bytes.
-    /// When `drain_buffer()` consumes bytes from the front of `buffer` (via
+    /// When `drain_into()` consumes bytes from the front of `buffer` (via
     /// `buffer.drain(..N)`), it pops spans from the front of this queue until
     /// `N` bytes are accounted for. The number of uncounted spans popped is the
     /// number of token positions whose text spanned that byte range — used as
     /// `suppressed_positions` for delimiter matches.
     ///
     /// Invariant: `fragment_lengths.iter().map(|s| s.remaining_bytes).sum::<usize>() == buffer.len()`
-    /// before and after every `feed()` / `drain_buffer()` call.
+    /// before and after every `feed()` / `drain_into()` call.
     fragment_lengths: std::collections::VecDeque<FragmentSpan>,
     /// Length of the longest delimiter (for partial-match buffering).
     max_delim_len: usize,
@@ -877,6 +882,9 @@ pub struct StreamFilter {
     /// A Granite wrapper `<response>` was stripped and its `</response>` has
     /// not come yet (#3973).
     granite_open: bool,
+    /// The reply's first call was a Granite `<|tool_call|>` list, so Granite
+    /// owns it and later `<response>` wrappers count (#4019).
+    granite_list_first: bool,
     /// The only marker that ends the current tool-call block, for a block
     /// whose final parser closes it at one marker (`<tool_call>`,
     /// `<minimax:tool_call>`, a bare `<invoke name=`; #3973). `None` keeps
@@ -1038,6 +1046,7 @@ impl StreamFilter {
             opener_scan: OpenerScan::default(),
             bare_by_wrapper: false,
             granite_open: false,
+            granite_list_first: false,
             tool_call_close: None,
             granite_list: None,
         }
@@ -1079,7 +1088,7 @@ impl StreamFilter {
     /// both) may be `None` when the fragment is entirely buffered / suppressed.
     ///
     /// Each call corresponds to exactly one decoded token. The byte length of
-    /// `fragment` is recorded in `fragment_lengths` so that `drain_buffer()`
+    /// `fragment` is recorded in `fragment_lengths` so that `drain_into()`
     /// can count how many token positions (i.e. `feed()` calls) contributed
     /// to a given byte range when a delimiter is matched.
     pub fn feed(&mut self, fragment: &str) -> FilterOutput {
@@ -1146,9 +1155,27 @@ impl StreamFilter {
                 _ => self.literal_spans.push_back(span),
             }
         }
-        self.fed_bytes += fragment.len();
-        self.buffer.push_str(fragment);
-        self.drain_buffer()
+        // A long fragment (a whole reply fed at once, as the non-streamed
+        // routes do to split reasoning) is appended and drained in bounded
+        // slices, so every delimiter search runs over a short buffer and the
+        // work stays linear in the reply's length (#4019). The filter's
+        // decisions never depend on where its input is cut (the parity tests
+        // feed every chunking), so this returns what one drain of the whole
+        // fragment returns; the fragment is still one token position.
+        let mut acc = Drained::default();
+        let mut rest = fragment;
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(DRAIN_SLICE_BYTES);
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let (slice, tail) = rest.split_at(cut);
+            self.fed_bytes += slice.len();
+            self.buffer.push_str(slice);
+            self.drain_into_acc(false, &mut acc);
+            rest = tail;
+        }
+        acc.into_output()
     }
 
     /// Treat `<tool_call>` / `</tool_call>` starting inside literal text as
@@ -1370,24 +1397,21 @@ impl StreamFilter {
     /// `buffered_stream.append(replace(t, text=""))` — each element of
     /// `tok.match` is one token ID (one position); here we count how many
     /// `feed()` positions contributed bytes to the matched span.
-    fn drain_buffer(&mut self) -> FilterOutput {
-        self.drain_buffer_inner(false)
-    }
-
-    fn drain_buffer_inner(&mut self, end_of_stream: bool) -> FilterOutput {
-        self.drain_into(end_of_stream).into_output()
-    }
-
     fn drain_into(&mut self, end_of_stream: bool) -> Drained {
         let mut acc = Drained::default();
+        self.drain_into_acc(end_of_stream, &mut acc);
+        acc
+    }
 
+    /// [`Self::drain_into`], adding to `acc`.
+    fn drain_into_acc(&mut self, end_of_stream: bool, acc: &mut Drained) {
         loop {
             if self.buffer.is_empty() {
                 break;
             }
             if self.wrapper_peek
                 && self.state == FilterState::ToolCall
-                && self.peek_wrapper_body(end_of_stream, &mut acc)
+                && self.peek_wrapper_body(end_of_stream, acc)
             {
                 break;
             }
@@ -1395,13 +1419,13 @@ impl StreamFilter {
                 && self.state == FilterState::ToolCall
                 && self.reasoning_tool.is_none()
             {
-                if self.granite_list_step(&mut acc) {
+                if self.granite_list_step(acc) {
                     break;
                 }
                 continue;
             }
             if self.bare_close_pending && self.state == FilterState::Content {
-                match self.bare_close_step(end_of_stream, &mut acc) {
+                match self.bare_close_step(end_of_stream, acc) {
                     BareClose::Hold => break,
                     BareClose::Consumed => continue,
                     BareClose::Released => {}
@@ -1415,14 +1439,14 @@ impl StreamFilter {
                     // state so thinking fragments surface as reasoning and
                     // regular fragments surface as content.
                     if pos > 0 {
-                        self.emit_prefix(pos, &mut acc);
+                        self.emit_prefix(pos, acc);
                     }
                     // Counting the openers in that text reached the call cap:
                     // the delimiter is suppressed with everything after it.
                     if self.bare_capped && self.state == FilterState::ToolCall {
                         continue;
                     }
-                    if self.reasoning_tool_delimiter(delim_len, action, &mut acc) {
+                    if self.reasoning_tool_delimiter(delim_len, action, acc) {
                         continue;
                     }
 
@@ -1460,7 +1484,7 @@ impl StreamFilter {
                     if before == FilterState::ToolCall && self.state != FilterState::ToolCall {
                         self.end_opener_scan();
                     }
-                    self.after_transition(before, applied, action, &mut acc);
+                    self.after_transition(before, applied, action, acc);
                     if let Some((open, close)) = matched {
                         // Only a real transition counts: a delimiter the ATEM
                         // guard swallowed changed nothing and must not make the
@@ -1478,14 +1502,12 @@ impl StreamFilter {
                     // at the tail and hold it back.
                     let safe_len = self.safe_emit_length();
                     if safe_len > 0 {
-                        self.emit_prefix(safe_len, &mut acc);
+                        self.emit_prefix(safe_len, acc);
                     }
                     break;
                 }
             }
         }
-
-        acc
     }
 
     /// Route the first `n` buffered bytes to the current state's channel and

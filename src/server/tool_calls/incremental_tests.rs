@@ -498,7 +498,8 @@ fn other_formats_produce_no_events() {
         "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
         "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
         "<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>",
-        "Plain [TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+        // A `[TOOL_CALLS]` after prose is a Mistral call on both paths
+        // (#4038, `mistral_calls_after_prose_and_repeated_markers_*`).
     ] {
         let (_, events) = feed_pieces(&per_char(text), &tools, None, false);
         assert!(events.is_empty(), "{text}: {events:?}");
@@ -1409,3 +1410,6 @@ fn a_granite_marker_inside_hermes_arguments_streams_the_hermes_call() {
         assert_eq!(assert_no_orphan(raw), 1, "{raw:?}");
     }
 }
+
+#[path = "incremental_residual_tests.rs"]
+mod residual;

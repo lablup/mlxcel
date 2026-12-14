@@ -906,6 +906,38 @@ async fn chat_tool_calls_preserve_length_in_both_modes() {
     }
 }
 
+/// A call the output limit cut off is returned on the non-streamed route with
+/// the arguments the stream sent, which are not valid JSON, and both keep
+/// `length` (#4019).
+#[tokio::test]
+async fn a_call_cut_off_by_the_limit_has_the_same_arguments_in_both_modes() {
+    let path = "/v1/chat/completions";
+    let raw = r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Pa "#;
+    let mut body = json!({
+        "model": "tool-stream-test-model", "messages":[{"role":"user","content":"weather?"}],
+        "tools": tools()
+    });
+    let response: Value =
+        serde_json::from_slice(&post_bytes(scripted_app(raw, true), path, body.clone()).await)
+            .unwrap();
+    assert_eq!(response["choices"][0]["finish_reason"], "length");
+    let calls = response["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    let final_arguments = calls[0]["function"]["arguments"].as_str().unwrap();
+    assert_eq!(final_arguments, r#"{"city": "Pa"#);
+    assert!(serde_json::from_str::<Value>(final_arguments).is_err());
+
+    body["stream"] = json!(true);
+    let frames = post_sse(scripted_app(raw, true), path, body).await;
+    let (streamed, reason) = reconstruct_chat(&frames);
+    assert_eq!(reason.as_deref(), Some("length"));
+    assert_eq!(streamed.len(), 1);
+    assert_eq!(streamed[&0].arguments, final_arguments);
+}
+
 #[tokio::test]
 async fn responses_tool_calls_use_the_parse_outcome_in_both_modes() {
     let invalid = format!("Checking.{MALFORMED_CALL}");

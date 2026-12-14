@@ -27,6 +27,7 @@ mod function_tags;
 mod granite_native;
 pub mod incremental;
 mod inkling;
+mod json_calls;
 mod json_scan;
 pub mod parser;
 pub mod stream_filter;

@@ -17,8 +17,9 @@
 //! On a request that parses tool calls, the stream filter drops what the
 //! final parse drops, decided by `tool_calls::wrapper_tags`:
 //!
-//! * A Granite `<response>` that wraps a JSON `<tool_call>` is stripped, and
-//!   so is the next `</response>` in content. The `<response>` is held until
+//! * A Granite `<response>` that wraps a JSON `<tool_call>`, or a
+//!   `<|tool_call|>` list while one can own the reply (#4019), is stripped,
+//!   and so is the next `</response>` in content. The `<response>` is held until
 //!   `granite_wrapper` decides, which reads a bounded window. It counts only
 //!   while Granite can still claim the reply: before any call, or after a
 //!   first `<tool_call>` whose body Hermes parses.
@@ -34,7 +35,7 @@
 
 use super::super::wrapper_tags::{
     GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
-    MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper,
+    MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper_of,
 };
 use super::bare::{BareFamily, partial_tail};
 use super::{DelimiterAction, FilterState, StreamFilter};
@@ -69,14 +70,30 @@ impl StreamFilter {
             && self.reasoning_tool.is_none()
     }
 
-    /// Granite can still claim the reply: no call yet, or a first
-    /// `<tool_call>` whose body Hermes parses.
+    /// Granite can still claim the reply: no call yet, a first
+    /// `<tool_call>` whose body Hermes parses, or a first Granite
+    /// `<|tool_call|>` list (#4019).
     fn granite_can_claim(&self) -> bool {
         match self.bare_family {
             None => true,
-            Some(BareFamily::Foreign) => self.bare_by_wrapper,
+            Some(BareFamily::Foreign) => self.bare_by_wrapper || self.granite_list_first,
             Some(_) => false,
         }
+    }
+
+    /// A `<response>` can wrap a `<|tool_call|>` list: no call yet, or the
+    /// list owns the reply (#4019). After a first `<tool_call>` the final
+    /// parse reads the text without the lists, so only a JSON `<tool_call>`
+    /// makes a wrapper there.
+    fn granite_lists_qualify(&self) -> bool {
+        self.bare_family.is_none() || self.granite_list_first
+    }
+
+    /// A `<response>` can wrap a `<tool_call>` block: not once a Granite
+    /// list owns the reply, whose final parse keeps such a wrapper as text
+    /// (#4019).
+    fn granite_blocks_qualify(&self) -> bool {
+        !(self.granite_list_first && !self.bare_by_wrapper)
     }
 
     /// MiniMax M2 can still own the reply: no call yet, or its own calls.
@@ -114,7 +131,10 @@ impl StreamFilter {
             let mut from = 0;
             while let Some(rel) = buf[from..].find(GRANITE_OPEN) {
                 let pos = from + rel;
-                match granite_wrapper(&buf[pos + GRANITE_OPEN.len()..], end_of_stream) {
+                let lists = self.granite_lists_qualify();
+                let rest = &buf[pos + GRANITE_OPEN.len()..];
+                match granite_wrapper_of(rest, end_of_stream, self.granite_blocks_qualify(), lists)
+                {
                     Some(true) => {
                         let action = DelimiterAction::EnterGraniteWrapper;
                         consider(

@@ -21,6 +21,13 @@
 //! until it closes and sent decoded, as the final parsers unwrap it. Any other
 //! value is not streamed; the final emission sends it.
 //!
+//! A call starts only once its arguments are known to be an object: an object
+//! value that has started, or a string value that closed and encodes one
+//! (#4019). The final parsers drop any other element, so starting it earlier
+//! would stream a call they never return, and shift the index of every call
+//! after it. An element dropped that way gives its index back. A call the
+//! reply ends inside is kept by the final parse (`json_calls::cut_off_call`).
+//!
 //! Used by: tool_calls::incremental
 
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
@@ -113,9 +120,16 @@ pub(super) struct JsonCallState {
     /// Validate the whole body before synthesizing missing args. Dropped as
     /// soon as the args key appears, so normal calls do not buffer arguments.
     inkling_body: Option<String>,
-    /// Bare JSON: `Start` waits for the arguments member, so a JSON answer
-    /// that merely has a `name` key is never announced as a call.
+    /// Bare JSON: a value that never shows call keys is prose, and the text
+    /// after it is scanned again (#4019).
     gate_on_args: bool,
+    /// The arguments are an object the final parse accepts; `Start` waits
+    /// for it (#4019).
+    args_valid: bool,
+    /// A `name` key and an arguments key were seen: bare JSON is a call
+    /// attempt (#4019, `json_calls::leading_value_is_call`).
+    name_key: bool,
+    args_key_seen: bool,
 }
 
 impl JsonCallState {
@@ -124,10 +138,7 @@ impl JsonCallState {
             walker: ObjectWalker::new(),
             family,
             container,
-            ctx: CallCtx {
-                gate_open: !gate_on_args,
-                ..CallCtx::default()
-            },
+            ctx: CallCtx::default(),
             member: Member::Other,
             sink: Sink::None,
             args_key: None,
@@ -135,7 +146,15 @@ impl JsonCallState {
             pending_name: None,
             inkling_body: (family == JsonFamily::Inkling).then(String::new),
             gate_on_args,
+            args_valid: false,
+            name_key: false,
+            args_key_seen: false,
         }
+    }
+
+    /// Whether the value showed a `name` and an arguments key.
+    fn has_call_keys(&self) -> bool {
+        self.name_key && self.args_key_seen
     }
 
     fn retain_inkling_body(&mut self, fragment: &str) {
@@ -153,11 +172,22 @@ impl JsonCallState {
         let Some(key) = key else {
             return Member::Other;
         };
+        match key.as_str() {
+            "name" => self.name_key = true,
+            "parameters" | "arguments" => self.args_key_seen = true,
+            _ => {}
+        }
         match (self.family, key.as_str()) {
             (_, "name") => {
                 if self.name_seen {
-                    // A repeated `name`: the final parse reads the last one.
+                    // A repeated `name`: the final parse reads the last one,
+                    // and drops the call if the reply ends inside it
+                    // (`json_calls::cut_off_call`). A call not started yet is
+                    // left to the final emission (#4019).
                     self.ctx.bailed = true;
+                    if self.ctx.started.is_none() {
+                        self.ctx.suppressed = true;
+                    }
                     return Member::Other;
                 }
                 Member::Name
@@ -232,7 +262,12 @@ pub(super) fn step_json(
         }
         &s[..body_end]
     } else {
-        s
+        // Trailing whitespace waits for the next byte that is not whitespace,
+        // so a reply cut off here keeps the arguments the stream sent.
+        match super::hold_trailing_ws(s) {
+            Some(body) => body,
+            None => return (Mode::Json(state), Progress::NeedMore),
+        }
     };
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -288,12 +323,20 @@ pub(super) fn step_json(
                         return (Mode::InklingMissingArgs { name }, Progress::Consumed(i + 1));
                     }
                 }
+                if state.family != JsonFamily::Inkling && !state.args_valid {
+                    st.release_ordinal(&mut state.ctx);
+                }
                 let next = after_object(*state);
                 return (next, Progress::Consumed(i + 1));
             }
             ObjectStep::Invalid => {
                 let next = match state.container {
                     JsonContainer::Framed(marker) => Mode::SkipUntil { marker },
+                    // Bare JSON that is not a call is prose: scan from the
+                    // rejected byte, which may start an opener (#4019).
+                    _ if state.is_bare_prose() => {
+                        return (Mode::Outer, Progress::Consumed(i));
+                    }
                     _ => Mode::Done,
                 };
                 // The rejected byte may lead a multi-byte character; consume
@@ -353,7 +396,8 @@ fn value_start(
                     state.pending_name = None;
                     return;
                 }
-            } else if state.gate_on_args {
+            } else if kind == ValueKind::Object {
+                state.args_valid = true;
                 state.ctx.gate_open = true;
                 st.try_start(&mut state.ctx);
             }
@@ -435,22 +479,50 @@ fn finish_capture(
             }
         }
         Member::Args => match decoded {
-            Some(text) => st.emit_args(&mut state.ctx, &text),
-            None => state.ctx.bailed = true,
+            Some(text) if state.family == JsonFamily::Inkling => {
+                st.emit_args(&mut state.ctx, &text)
+            }
+            // A string that encodes an object is the arguments; the call
+            // starts now, with the decoded text (#4019).
+            Some(text) if super::super::json_calls::is_argument_object(&text) => {
+                st.emit_args(&mut state.ctx, &text);
+                state.args_valid = true;
+                state.ctx.gate_open = true;
+                st.try_start(&mut state.ctx);
+            }
+            _ => state.ctx.bailed = true,
         },
         Member::Other => {}
     }
 }
 
 fn after_object(state: JsonCallState) -> Mode {
+    let prose = state.is_bare_prose();
+    let call_keys = state.has_call_keys();
     match state.container {
         JsonContainer::Framed(marker) => Mode::SkipUntil { marker },
+        JsonContainer::Single if prose => Mode::Outer,
         JsonContainer::Single => Mode::Done,
         JsonContainer::Region => Mode::Outer,
         JsonContainer::ListElement(mut list) => {
             list.phase = ListPhase::After;
+            list.calls |= call_keys;
             Mode::List(list)
         }
+    }
+}
+
+impl JsonCallState {
+    /// Bare JSON that has shown no call keys, in itself or (for a list
+    /// element) an earlier element: prose to the streamer, as the final
+    /// parse reads it (`json_calls::leading_value_is_call`, #4019).
+    fn is_bare_prose(&self) -> bool {
+        self.gate_on_args
+            && !self.has_call_keys()
+            && match &self.container {
+                JsonContainer::ListElement(list) => !list.calls,
+                _ => true,
+            }
     }
 }
 
@@ -475,6 +547,8 @@ pub(super) struct ListState {
     /// A Granite `<|tool_call|>` block: the visible text after the value is
     /// scanned again, as is the text after a marker that no value follows.
     reopen: bool,
+    /// An element so far showed call keys (bare JSON, #4019).
+    calls: bool,
 }
 
 impl ListState {
@@ -484,6 +558,7 @@ impl ListState {
             gate_on_args: false,
             phase: ListPhase::Lead,
             reopen: false,
+            calls: false,
         }
     }
 
@@ -493,6 +568,7 @@ impl ListState {
             gate_on_args: true,
             phase: ListPhase::Open,
             reopen: false,
+            calls: false,
         }
     }
 
@@ -502,6 +578,7 @@ impl ListState {
             gate_on_args: false,
             phase: ListPhase::Open,
             reopen: false,
+            calls: false,
         }
     }
 
@@ -512,6 +589,7 @@ impl ListState {
             gate_on_args: false,
             phase: ListPhase::Lead,
             reopen: true,
+            calls: false,
         }
     }
 }
@@ -551,6 +629,7 @@ pub(super) fn step_list(
                     gate_on_args: list.gate_on_args,
                     phase: ListPhase::After,
                     reopen: list.reopen,
+                    calls: list.calls,
                 }),
                 list.gate_on_args,
             );
@@ -558,6 +637,8 @@ pub(super) fn step_list(
         }
         // No value follows the Granite marker: the text after it is prose.
         (ListPhase::Lead, _) if list.reopen => (Mode::Outer, Progress::Consumed(lead)),
+        // A bare list with no call keys is prose: scan on from here (#4019).
+        _ if list.gate_on_args && !list.calls => (Mode::Outer, Progress::Consumed(lead)),
         _ => (Mode::Done, Progress::Consumed(s.len())),
     }
 }
