@@ -690,3 +690,16 @@ fn a_flush_after_an_early_upload_keeps_a_device_fed_region() {
 
 #[path = "step_graph_failure_tests.rs"]
 mod failures;
+
+/// A successful standalone HIP capture does not qualify the MLX bridge (#4000).
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+#[test]
+fn rocm_bridge_stays_eager_even_with_replay_requested() {
+    assert!(!available(), "the bridge has no validated HIP replay path");
+    assert_eq!(mode(), DecodeGraphMode::Off);
+    for request in ["structure", "verify", "always", "1"] {
+        let selected = mode_from(Some(request), GpuBackendKind::Rocm, true, available());
+        assert_eq!(selected, DecodeGraphMode::Off);
+        assert!(!pipeline_from(Some("1"), selected));
+    }
+}

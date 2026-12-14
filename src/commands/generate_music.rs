@@ -100,6 +100,14 @@ pub(crate) struct GenerateMusicArgs {
     #[arg(long, value_name = "NAME")]
     pub(crate) lm_variant: Option<String>,
 
+    /// Draft tokens ahead with the checkpoint's drafter: `on`, `off`, or a
+    /// length per stage such as `plan=4,score=8,music=3`, 0 to 8 each. Defaults
+    /// to on when the checkpoint has a drafter that fits. Faster, but a seed
+    /// can give another song than with `off`. A drafter that cannot be used is
+    /// an error when you ask for it, and a warning when you do not.
+    #[arg(long, value_name = "SETTING")]
+    pub(crate) draft: Option<String>,
+
     /// Solver intervals, 1 to 100. Defaults to 15.
     #[arg(long, value_name = "N")]
     pub(crate) steps: Option<u32>,
@@ -170,6 +178,7 @@ fn run_generate_music_with(args: GenerateMusicArgs, families: &[MusicFamily]) ->
     let options = MusicLoadOptions {
         lm_variant: args.lm_variant.clone(),
         loop_depth: args.loop_depth,
+        draft: args.draft.clone(),
     };
     let root = resolve_model_source(&args.model)?;
 
@@ -233,7 +242,7 @@ fn report(music: &GeneratedMusic) -> String {
     }
     let _ = writeln!(text, "music tokens: {}", song.tokens.len());
     for stage in &song.stages {
-        let _ = writeln!(
+        let _ = write!(
             text,
             "{}: {} {} in {:.2} s",
             stage.name,
@@ -241,6 +250,16 @@ fn report(music: &GeneratedMusic) -> String {
             stage.unit,
             stage.elapsed.as_secs_f64()
         );
+        if let Some(drafts) = &stage.drafts {
+            let _ = write!(
+                text,
+                ", {} draft rounds, {:.2} of {:.2} drafts accepted per round",
+                drafts.rounds,
+                drafts.accepted as f64 / drafts.rounds as f64,
+                drafts.drafted as f64 / drafts.rounds as f64
+            );
+        }
+        text.push('\n');
     }
     let samples = song.samples.len() / usize::from(song.channels);
     let _ = writeln!(

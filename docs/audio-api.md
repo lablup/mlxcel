@@ -37,6 +37,7 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/audio/direct_conv.rs` | Shared stride-1 2-D convolution that avoids MLX's Winograd route (ACE-Music decoder). |
 | `src/audio/overlap_chunks.rs` | Shared plan for decoding long frame sequences in overlapped chunks (ACE-Music decoder). |
 | `src/musicgen/stage_decode.rs` | Shared sampling of one text stage behind the `StageModel` and `TextCodec` traits (ACE-Music language model). |
+| `src/musicgen/stage_draft.rs` | Shared drafted rounds for such a stage with a DSpark drafter (ACE-Music language model). |
 | `src/musicgen/python_text.rs`, `src/musicgen/yaml_fields.rs` | Python string rules and YAML fields read as text with spans (ACE-Music plan and score). |
 | `src/audio/whisper_mel.rs` | Log-mel front-end: STFT, Slaney mel filterbank, normalization, and 16 kHz resampler. |
 | `src/server/app.rs` | Route registration and `AUDIO_MAX_UPLOAD_BYTES` (25 MiB) body-limit layer. |

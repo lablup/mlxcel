@@ -18,6 +18,10 @@ int device_warp_size() {
   return 0;
 }
 
+bool supports_kernel_block(int, int) {
+  return false;
+}
+
 bool train_arena_begin(size_t) {
   return false;
 }
@@ -52,6 +56,14 @@ std::vector<array> moe_swiglu_sorted_vjp(
     const array&,
     StreamOrDevice) {
   throw std::runtime_error("moe_swiglu_sorted_vjp requires ROCm");
+}
+
+uint64_t qmm_tactic_caps() {
+  return 0;
+}
+
+bool qmm_tactic_set(int, int, int, int, int) {
+  return false;
 }
 
 bool quantized_matmul_runs_dequant_gemm(

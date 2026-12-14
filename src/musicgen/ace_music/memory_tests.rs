@@ -49,6 +49,7 @@ fn checkpoint(root: &Path, config: &str) -> Checkpoint {
         lm: root.join("lm"),
         dit: root.join("dit"),
         decoder: root.join("decoder"),
+        drafter: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn the_estimate_follows_the_options_and_the_length() {
         let options = MusicLoadOptions {
             lm_variant: lm.map(str::to_string),
             loop_depth,
+            draft: None,
         };
         estimate(root, &options, seconds).expect("an estimate")
     };
@@ -142,4 +144,26 @@ fn the_estimate_follows_the_options_and_the_length() {
     assert_eq!(parts(&longest), parts(&sized(None, None, Some(600.0))));
     assert!(longest.kv_cache_bytes > plain.kv_cache_bytes);
     assert!(longest.activation_bytes > plain.activation_bytes);
+}
+
+#[test]
+fn the_drafter_counts_at_its_loaded_precision() {
+    let dir = tempfile::tempdir().expect("a directory");
+    write_tensors(&dir.path().join("model.safetensors"), &[("a", 32_000)]);
+    let config = super::super::stages::drafter_test_support::config(64);
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("write");
+    let sized = |music, bits, tokens| {
+        let mut options = DraftOptions::default();
+        (options.music, options.bits) = (music, bits);
+        drafter(dir.path(), &options, tokens).expect("sized")
+    };
+    let (dense, caches) = sized(0, None, 100);
+    assert_eq!(dense, 64_000);
+    assert_eq!(sized(0, Some(8), 100).0, 64_000 * 17 / 32);
+    assert_eq!(sized(0, Some(4), 100).0, 64_000 * 9 / 32);
+    // The music stage copies its rows of a 16 wide and an 8 wide matrix.
+    assert_eq!(sized(4, None, 100).0 - dense, 32_770 * 2 * (16 + 8));
+    // One layer of one 8 wide key and value head, and a 16 wide state.
+    assert_eq!(caches, 100 * 2 * (2 * 8 + 16));
+    assert_eq!(sized(0, None, 200).1, 2 * caches);
 }

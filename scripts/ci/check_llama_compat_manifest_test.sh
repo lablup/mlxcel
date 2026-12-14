@@ -90,8 +90,8 @@ run_case control "$control" 0
 
 # The rule this file exists for: `supported` plus a divergence is rejected,
 # and the message names the three honest alternatives.
-dir="$(make_case supported-with-divergence sampling-and-grammar --min-p \
-  'entry["divergence"] = ["mlxcel rounds the value; b10621 does not (#1436)."]')"
+dir="$(make_case supported-with-divergence sampling-and-grammar --mirostat \
+  'entry["divergence"] = ["mlxcel rounds the value; b10621 does not (#1485)."]')"
 if run_case supported-with-divergence "$dir" 1; then
   assert_contains supported-with-divergence "state 'supported' with a non-empty divergence"
   assert_contains supported-with-divergence "'aliased'"
@@ -102,12 +102,12 @@ fi
 
 # The positive control for the same rule: a divergence on a non-`supported`
 # entry is exactly how the manifest is meant to record a known gap.
-dir="$(make_case divergence-on-deferred sampling-and-grammar --min-p \
-  'entry["state"] = "deferred"; entry["issue"] = 1436; entry["divergence"] = ["mlxcel rounds the value; b10621 does not (#1436)."]')"
+dir="$(make_case divergence-on-deferred sampling-and-grammar --mirostat \
+  'entry["state"] = "deferred"; entry["issue"] = 1485; entry["divergence"] = ["mlxcel rounds the value; b10621 does not (#1485)."]')"
 run_case divergence-on-deferred "$dir" 0
 
 # A misspelled field name must fail rather than silently record nothing.
-dir="$(make_case misspelled-divergence-key sampling-and-grammar --min-p \
+dir="$(make_case misspelled-divergence-key sampling-and-grammar --mirostat \
   'entry["divergance"] = ["typo"]')"
 if run_case misspelled-divergence-key "$dir" 1; then
   assert_contains misspelled-divergence-key "unknown key(s) ['divergance']"
@@ -115,14 +115,14 @@ fi
 
 # `divergence` is an entry-level field; burying it in the mlxcel claim block
 # is the other way an author could believe a divergence was recorded.
-dir="$(make_case divergence-inside-mlxcel-claim sampling-and-grammar --min-p \
+dir="$(make_case divergence-inside-mlxcel-claim sampling-and-grammar --mirostat \
   'entry["mlxcel"]["divergence"] = ["misplaced"]')"
 if run_case divergence-inside-mlxcel-claim "$dir" 1; then
   assert_contains divergence-inside-mlxcel-claim "mlxcel claim block has unknown key(s) ['divergence']"
 fi
 
 # Shape: the field is a list of non-empty strings, never a bare string.
-dir="$(make_case divergence-not-a-list sampling-and-grammar --min-p \
+dir="$(make_case divergence-not-a-list sampling-and-grammar --mirostat \
   'entry["divergence"] = "one divergence"')"
 if run_case divergence-not-a-list "$dir" 1; then
   assert_contains divergence-not-a-list "divergence must be a list of short strings"
@@ -199,7 +199,7 @@ fi
 
 # `rationale` argues a by_design permanence claim and must be null on every
 # other state, on `supported` and `deferred` alike.
-dir="$(make_case rationale-on-supported sampling-and-grammar --min-p \
+dir="$(make_case rationale-on-supported sampling-and-grammar --mirostat \
   'entry["rationale"] = {"kind": "policy", "reason": "r", "revisit_if": "c"}')"
 if run_case rationale-on-supported "$dir" 1; then
   assert_contains rationale-on-supported "non-null rationale"
@@ -211,7 +211,7 @@ fi
 # `--sleep-idle-seconds` until #1440 did the same, and each time the mutation
 # became legal and the case passed while checking nothing. With the epic closed
 # there is no `deferred` entry left to borrow, so it cannot depend on one.
-dir="$(make_case rationale-on-deferred sampling-and-grammar --min-p \
+dir="$(make_case rationale-on-deferred sampling-and-grammar --mirostat \
   'entry["state"] = "deferred"; entry["rationale"] = {"kind": "policy", "reason": "r", "revisit_if": "c"}')"
 if run_case rationale-on-deferred "$dir" 1; then
   assert_contains rationale-on-deferred "non-null rationale"
@@ -236,7 +236,7 @@ fi
 # supported one passes, so none of the rules above degrades into one that
 # rejects every by_design entry. (The untouched control at the top already
 # covers the eleven real by_design entries.)
-dir="$(make_case well-formed-by-design sampling-and-grammar --min-p \
+dir="$(make_case well-formed-by-design sampling-and-grammar --mirostat \
   'entry["state"] = "by_design"; entry["divergence"] = ["mlxcel rounds the value; b10621 does not."]; entry["rationale"] = {"kind": "policy", "reason": "the rounding is deliberate", "revisit_if": "upstream changes its own rounding"}')"
 run_case well-formed-by-design "$dir" 0
 

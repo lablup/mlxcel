@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `mlxcel tune --kernels`: per-row-bucket launch tactics of the in-tree CUDA
+//! `mlxcel tune --kernels`: per-row-bucket launch tactics of the in-tree GPU
 //! kernels for one checkpoint's shapes on this device, written into the
 //! checkpoint's tuning profile (`docs/tuning-profiles.md`).
 //!
@@ -26,8 +26,9 @@ use anyhow::{Context, Result, bail};
 use mlxcel_core::autotune::ProfileConfig;
 use mlxcel_core::autotune::catalog::{DeviceSignature, ModelSignature};
 use mlxcel_core::autotune::ops::kernel_tactic_ops::{
-    AffineShape, AttnGeometry, KernelTuneRow, KernelTuneSpec, tune_kernels,
+    AffineShape, AttnGeometry, KernelTuneRow, KernelTuneSpec, rocm_qmm_ops, tune_kernels,
 };
+use mlxcel_core::autotune::rocm_qmm::{QmmProfile, Shape};
 use serde_json::Value;
 
 use super::tune::TuneArgs;
@@ -157,6 +158,124 @@ fn print_row(r: &KernelTuneRow) {
     );
 }
 
+/// Filter before allocating synthetic tensors. Environment overrides take
+/// precedence over the table and would make every candidate identical.
+fn hip_norm_shapes(
+    attention: &mut Vec<AttnGeometry>,
+    norm_width: &mut Option<usize>,
+    head_available: bool,
+    gemma_available: bool,
+) -> Result<()> {
+    attention.retain(|g| head_available && matches!(g.dim, 128 | 256 | 512));
+    *norm_width =
+        norm_width.filter(|w| gemma_available && (8..=8192).contains(w) && w.is_multiple_of(8));
+    if attention.is_empty() && norm_width.is_none() {
+        bail!(
+            "no tunable HIP normalization kernels for this model. Enable MLXCEL_HEAD_NORM_ROPE=1 or MLXCEL_GEMMA_FUSED_NORMS=1 on wave32 and unset fixed layout overrides"
+        );
+    }
+    Ok(())
+}
+
+fn rocm_shapes(config: &Value, quant: &str, parallel: u32, quick: bool) -> Vec<Shape> {
+    let mut projections = if quant == "nvfp4" {
+        // In ModelOpt Gemma 4 attention remains BF16. Measure the two dense MLP layouts.
+        let text = config.get("text_config").unwrap_or(config);
+        let dim = |name: &str| text.get(name).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let (hidden, inter) = (dim("hidden_size"), dim("intermediate_size"));
+        vec![
+            AffineShape {
+                n: inter,
+                k: hidden,
+                group: 16,
+            },
+            AffineShape {
+                n: hidden,
+                k: inter,
+                group: 16,
+            },
+        ]
+    } else if quant == "affine4" {
+        affine_shapes(config)
+    } else {
+        return vec![];
+    };
+    projections.sort_by_key(|a| a.n.saturating_mul(a.k));
+    let mut rows = vec![parallel];
+    if !quick {
+        rows.extend(
+            [2, 4, 8, 9, 16, 32, 64]
+                .into_iter()
+                .filter(|&r| r <= parallel),
+        );
+        rows.extend([128, 512]);
+        rows.sort_unstable();
+        rows.dedup();
+    }
+    let mut shapes = vec![];
+    for a in projections {
+        for &m in &rows {
+            let (Ok(n), Ok(k), Ok(group)) = (a.n.try_into(), a.k.try_into(), a.group.try_into())
+            else {
+                continue;
+            };
+            let s = Shape {
+                m: m as i32,
+                n,
+                k,
+                group,
+            };
+            if s.supported(quant) && !shapes.contains(&s) {
+                shapes.push(s);
+                if quick {
+                    return shapes;
+                }
+            }
+        }
+    }
+    shapes
+}
+
+fn tune_rocm_qmm(args: &TuneArgs, model: &Path, config: &Value) -> Result<()> {
+    let signature = ModelSignature::from_config(config);
+    let device = DeviceSignature::current();
+    let mut qmm = QmmProfile::current(&device, &signature)
+        .map_err(|why| anyhow::anyhow!("skipped ROCm QMM: {why}"))?;
+    let shapes = rocm_shapes(config, &signature.quantization, args.parallel, args.quick);
+    if shapes.is_empty() {
+        bail!("skipped ROCm QMM: no supported projection at this row count or memory cap");
+    }
+    println!("ROCm QMM {} {qmm:?}", model.display());
+    for &s in &shapes {
+        println!("  {s:?} eligible {:?}", qmm.candidates(s));
+    }
+    if args.dry_run {
+        return Ok(());
+    }
+    let output = profile_output(args, &device, &signature)?;
+    let mut cfg = args.profile_config();
+    if args.quick {
+        cfg.sample_budget_us = cfg.sample_budget_us.min(60_000.);
+        cfg.warmup_budget_us = cfg.warmup_budget_us.min(20_000.);
+    }
+    rocm_qmm_ops::tune(&mut qmm, &shapes, args.include_numeric, cfg);
+    let mut profile = existing_profile(&output, &device, &signature)
+        .unwrap_or_else(|| empty_profile(&device, &signature));
+    profile.device.arch = device.arch;
+    profile.model.quantization = Some(signature.quantization);
+    println!(
+        "{} confirmed ROCm QMM tactics written to {}",
+        qmm.cells.len(),
+        output.display()
+    );
+    profile.rocm_qmm = Some(qmm);
+    if let Some(dir) = output.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(output, serde_json::to_string_pretty(&profile)? + "\n")?;
+    Ok(())
+}
+
 /// `mlxcel tune --kernels`.
 pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let model = args
@@ -173,14 +292,26 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
         // thread exists; the variable is read once, at the first encode.
         unsafe { mlxcel_core::native_env::set_native_var("MLX_USE_CUDA_GRAPHS", "0") };
     }
-    if !mlxcel_core::cuda_is_available() {
-        bail!("--kernels tunes CUDA kernels; the CUDA backend is not available");
-    }
+    let cuda = mlxcel_core::cuda_is_available();
     let config: Value = serde_json::from_str(
         &std::fs::read_to_string(model.join("config.json"))
             .with_context(|| format!("reading {}/config.json", model.display()))?,
     )?;
-    let (attention, norm_width, v_norm) = kernel_shapes(&config)?;
+    if args.rocm_qmm {
+        return tune_rocm_qmm(args, &model, &config);
+    }
+    let (mut attention, mut norm_width, v_norm) = kernel_shapes(&config)?;
+    if !cuda {
+        hip_norm_shapes(
+            &mut attention,
+            &mut norm_width,
+            mlxcel_core::head_norm_rope_available()
+                && std::env::var_os("MLXCEL_HEAD_NORM_ROPE_HPB").is_none(),
+            mlxcel_core::gemma_norm_fused_available()
+                && std::env::var_os("MLXCEL_GEMMA_NORM_LANE_ROWS").is_none(),
+        )?;
+        println!("HIP experimental normalization tuning with eager launches and exact admission");
+    }
     let model_sig = ModelSignature::from_model_dir(&model)
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let device = DeviceSignature::current();
@@ -193,14 +324,14 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let spec = KernelTuneSpec {
         attention,
         norm_width,
-        affine: affine_shapes(&config),
+        affine: if cuda { affine_shapes(&config) } else { vec![] },
         v_norm,
         decode_rows: decode_buckets(args.parallel),
         prefill_rows: vec![512, 2048],
         context: args
             .context
             .unwrap_or((args.input_len + args.output_len / 2) as usize),
-        include_numeric: args.include_numeric,
+        include_numeric: cuda && args.include_numeric,
         launches: 16,
         profile: cfg,
     };
@@ -230,8 +361,21 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     if args.dry_run {
         return Ok(());
     }
-    let tactics = tune_kernels(&spec, print_row);
-    write_tactics(&output, &device, &model_sig, tactics)
+    let mut measured = std::collections::HashSet::new();
+    let tactics = tune_kernels(&spec, |row| {
+        measured.insert(row.op);
+        print_row(row);
+    });
+    if !cuda && measured.is_empty() {
+        bail!("HIP normalization tuning measured no supported cells, profile unchanged");
+    }
+    write_tactics(
+        &output,
+        &device,
+        &model_sig,
+        tactics,
+        (!cuda).then_some(&measured),
+    )
 }
 
 fn write_tactics(
@@ -239,11 +383,19 @@ fn write_tactics(
     device: &DeviceSignature,
     model_sig: &ModelSignature,
     tactics: Vec<mlxcel_core::autotune::kernel_tactics::KernelTactic>,
+    measured: Option<&std::collections::HashSet<&str>>,
 ) -> Result<()> {
     let mut profile = existing_profile(output, device, model_sig)
         .unwrap_or_else(|| empty_profile(device, model_sig));
     let n = tactics.len();
-    profile.kernel_tactics = tactics;
+    if let Some(ops) = measured {
+        profile
+            .kernel_tactics
+            .retain(|t| !ops.contains(t.op.as_str()));
+        profile.kernel_tactics.extend(tactics);
+    } else {
+        profile.kernel_tactics = tactics;
+    }
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)?;
     }

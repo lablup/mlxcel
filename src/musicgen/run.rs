@@ -193,6 +193,7 @@ fn normalize(
         count: chunks,
         unit: "chunks",
         elapsed: started.elapsed(),
+        drafts: None,
     });
     Ok(level)
 }

@@ -195,3 +195,55 @@ fn only_a_generation_request_opens_the_window() {
     assert!(!super::opens_admission_window(&warmup));
     assert!(!super::opens_admission_window(&ModelRequest::Shutdown));
 }
+
+#[test]
+fn the_finish_and_cold_cutoffs_are_inclusive() {
+    use super::{BURST_COLD_AFTER, BURST_FINISH_SPAN, expected_burst_at};
+    use std::collections::VecDeque;
+    let first = Instant::now();
+    let tick = Duration::from_nanos(1);
+    let last = first + BURST_FINISH_SPAN + tick;
+    let finishes = VecDeque::from([first, first + tick, last]);
+    let boundary = last + BURST_COLD_AFTER;
+    assert_eq!(expected_burst_at(&finishes, boundary), Some(2));
+    assert_eq!(expected_burst_at(&finishes, boundary + tick), None);
+    assert_eq!(
+        expected_burst_at(&VecDeque::from([last]), boundary),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_cancelled_generation_still_counts_as_an_arrival_before_shutdown() {
+    use super::super::scheduler_model_owned_cache_tests::options;
+    use crate::server::model_provider::ModelRequest;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let (tx, rx) = mpsc::channel();
+    let (response_tx, responses) = mpsc::channel();
+    tx.send(ModelRequest::Generate {
+        prompt: String::new(),
+        prompt_token_ids: None,
+        options: options(),
+        runtime: None,
+        images: Vec::new(),
+        audio: Vec::new(),
+        videos: Vec::new(),
+        media: Default::default(),
+        queue_reservation: None,
+        response_tx,
+        cancelled: Arc::new(AtomicBool::new(true)),
+    })
+    .unwrap();
+    tx.send(ModelRequest::Shutdown).unwrap();
+    let mut arrivals = 0;
+    assert!(receive_burst(&rx, Duration::from_secs(1), |req| {
+        arrivals += usize::from(super::opens_admission_window(&req));
+        matches!(req, ModelRequest::Shutdown)
+    }));
+    assert_eq!(arrivals, 1);
+    assert!(matches!(
+        responses.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}

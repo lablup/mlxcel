@@ -61,9 +61,9 @@ const CACHE_LIMIT_ENV: &str = "MLXCEL_CACHE_LIMIT";
 /// `docs/benchmark_results/versions/v0.8.0.md#rocm-memory-gfx1151-2026-09-30`. Metal and CUDA
 /// keep MLX's own default (`None`).
 #[cfg(feature = "rocm")]
-const DEFAULT_CACHE_LIMIT_BYTES: Option<u64> = Some(2 * 1024 * 1024 * 1024);
+pub(crate) const DEFAULT_CACHE_LIMIT_BYTES: Option<u64> = Some(2 * 1024 * 1024 * 1024);
 #[cfg(not(feature = "rocm"))]
-const DEFAULT_CACHE_LIMIT_BYTES: Option<u64> = None;
+pub(crate) const DEFAULT_CACHE_LIMIT_BYTES: Option<u64> = None;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeDevice {
