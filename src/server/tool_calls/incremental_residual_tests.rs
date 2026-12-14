@@ -173,8 +173,7 @@ fn a_granite_marker_inside_a_later_hermes_block_streams_no_call() {
 }
 
 /// Item 8: a reply cut off after whitespace keeps the arguments the stream
-/// sent. The final parse trims the reply, so the stream holds whitespace at
-/// the end of a call body until a byte that is not whitespace follows.
+/// sent, whitespace included (#4040).
 #[test]
 fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
     for (text, args) in [
@@ -209,7 +208,12 @@ fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
     ] {
         assert_calls(text, &["get_weather"], 1);
         let parsed = parse_tool_calls(text, Some(&tools()));
-        assert_eq!(parsed.tool_calls[0].arguments, args, "{text:?}");
+        let tail = &text[text.trim_end().len()..];
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            format!("{args}{tail}"),
+            "{text:?}"
+        );
     }
     // Whitespace inside a complete call is still streamed.
     assert_calls(
@@ -217,6 +221,28 @@ fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
         &["get_weather"],
         1,
     );
+}
+
+/// A call whose arguments are complete JSON ended before the reply's trailing
+/// whitespace, so it keeps them as written (#4040), and only the last call
+/// of a cut-off reply takes the whitespace.
+#[test]
+fn complete_calls_followed_by_whitespace_keep_their_arguments() {
+    for text in [
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\"}}</tool_call>  \n",
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa\"}  \n",
+        "<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call> <tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\"}} \n",
+    ] {
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        let last = parsed.tool_calls.last().expect("a call");
+        assert_eq!(last.arguments, "{\"city\": \"Pa\"}", "{text:?}");
+    }
+    let parsed = parse_tool_calls(
+        "<tool_call>{\"name\": \"get_time\", \"arguments\": {\"tz\": \"U\"}}</tool_call><tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa \n",
+        Some(&tools()),
+    );
+    assert_eq!(parsed.tool_calls[0].arguments, "{\"tz\": \"U\"}");
+    assert_eq!(parsed.tool_calls[1].arguments, "{\"city\": \"Pa \n");
 }
 
 /// Item 5a: a thinking block inside a call's argument string leaves no seam
@@ -237,41 +263,26 @@ fn a_thinking_seam_never_reaches_call_arguments() {
     }
 }
 
-/// Item 8: a repeated `name` in a call the reply ends inside. The stream
-/// starts the call only when the first name and object arguments came before
-/// the repeat, and the final parse keeps exactly that call.
+/// Item 8: a repeated `name` in a call the reply ends inside. Both paths
+/// keep the first name (#4040), so the call the stream starts is the one the
+/// final parse keeps.
 #[test]
 fn a_truncated_call_with_a_repeated_name_is_never_orphaned() {
     assert_calls(
         r#"<tool_call>{"name": "get_weather", "name": "get_time", "arguments": {"a"#,
-        &[],
-        0,
+        &["get_weather"],
+        1,
     );
     assert_calls(
         r#"<tool_call>{"name": "get_weather", "arguments": {"a": 1}, "name": "get_time", "x"#,
         &["get_weather"],
         1,
     );
-    // A complete call is the final emission's, under its last name.
     assert_calls(
         r#"<tool_call>{"name": "get_weather", "name": "get_time", "arguments": {}}</tool_call>"#,
-        &["get_time"],
-        0,
+        &["get_weather"],
+        1,
     );
-}
-
-/// Trailing whitespace of a JSON call body is held back, up to the bound.
-#[test]
-fn trailing_whitespace_is_held_up_to_the_bound() {
-    use crate::server::tool_calls::incremental::{MAX_TRAILING_WS, hold_trailing_ws};
-    assert_eq!(hold_trailing_ws("ab"), Some("ab"));
-    assert_eq!(hold_trailing_ws("ab \n"), Some("ab"));
-    assert_eq!(hold_trailing_ws("  "), None);
-    assert_eq!(hold_trailing_ws(""), Some(""));
-    let at_bound = format!("ab{}", " ".repeat(MAX_TRAILING_WS));
-    assert_eq!(hold_trailing_ws(&at_bound), Some("ab"));
-    let past_bound = format!("ab{}", " ".repeat(MAX_TRAILING_WS + 1));
-    assert_eq!(hold_trailing_ws(&past_bound), Some(past_bound.as_str()));
 }
 
 /// Mistral models write prose before `[TOOL_CALLS]` and repeat the marker

@@ -25,9 +25,14 @@
 //! name and such arguments, with the arguments the streamer sent: the raw
 //! text from the object's `{` through the end of the reply.
 //!
-//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental
+//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental,
+//! tool_calls::inkling
 
-use super::json_scan::{ObjectStep, ObjectWalker, ValueKind, ValuePush, ValueScanner};
+use std::borrow::Cow;
+
+use super::json_scan::{
+    ObjectStep, ObjectWalker, ValueKind, ValuePush, ValueScanner, object_members, raw_member,
+};
 use super::types::ParsedToolCall;
 
 /// Which member holds a call object's arguments.
@@ -46,6 +51,44 @@ impl ArgsKey {
             Self::Llama3 => key == "arguments" || key == "parameters",
         }
     }
+}
+
+/// The value of `key` in the call object `value`, parsed from `raw`, by the
+/// rule both paths follow for a repeated key: the first value wins (#4040).
+/// The streamer acts on the first `name` and arguments it reads, which it
+/// cannot take back, while `serde_json` keeps the last value. Without `raw`,
+/// the value `serde_json` kept.
+pub(super) fn call_member<'v>(
+    value: &'v serde_json::Value,
+    raw: Option<&str>,
+    key: &str,
+) -> Option<Cow<'v, serde_json::Value>> {
+    let last = value.get(key)?;
+    match raw.and_then(|raw| raw_member(raw, key)) {
+        Some(first) => serde_json::from_str(first).ok().map(Cow::Owned),
+        None => Some(Cow::Borrowed(last)),
+    }
+}
+
+/// The key that holds a Llama 3 call's arguments: `parameters` or
+/// `arguments`, whichever the object `raw` writes first, as the streamer
+/// and [`cut_off_call`] read it (#4040). Without `raw`, `parameters` when
+/// present.
+pub(super) fn llama3_args_key(value: &serde_json::Value, raw: Option<&str>) -> &'static str {
+    let first = raw.and_then(object_members).and_then(|members| {
+        members
+            .into_iter()
+            .find_map(|(key, _)| match key.as_deref() {
+                Some("parameters") => Some("parameters"),
+                Some("arguments") => Some("arguments"),
+                _ => None,
+            })
+    });
+    first.unwrap_or(if value.get("parameters").is_some() {
+        "parameters"
+    } else {
+        "arguments"
+    })
 }
 
 /// Whether `b` opens a value the list and region readers read.
@@ -156,11 +199,8 @@ pub(super) fn cut_off_call(raw: &str, key: ArgsKey) -> Option<ParsedToolCall> {
         let end = match step {
             ObjectStep::Key => {
                 member = match walker.key().as_deref() {
+                    // A repeated key keeps its first value ([`call_member`]).
                     Some("name") if !name_seen => Member::Name,
-                    // A repeated name: the streamer stops reading this call,
-                    // which it started only if its name and object arguments
-                    // came first; it then sent those arguments whole.
-                    Some("name") => break,
                     Some(k) if key.matches(k) && args.is_none() => Member::Args,
                     _ => Member::Other,
                 };

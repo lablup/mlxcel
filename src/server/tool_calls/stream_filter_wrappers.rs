@@ -33,12 +33,38 @@
 //!
 //! Used by: tool_calls::stream_filter
 
+use super::super::deepseek_v4::DSML_INVOKE_OPEN;
 use super::super::wrapper_tags::{
     GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
     MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper_of,
 };
 use super::bare::{BareFamily, partial_tail};
 use super::{DelimiterAction, FilterState, StreamFilter};
+
+impl StreamFilter {
+    /// Read the first `n` buffered bytes of a suppressed block for a DSML
+    /// invoke, while a DeepSeek-V4 DSML block that opened before any call is
+    /// undecided (#4040). The final parse gives the reply to DeepSeek-V4 only
+    /// when the block holds a call, and strips an empty block from another
+    /// owner's content, so the block claims the reply at its first invoke,
+    /// and one that ends without an invoke leaves the decision to the next
+    /// call. Holds at most a partial invoke marker between reads.
+    pub(super) fn scan_dsml_block(&mut self, n: usize) {
+        let Some(scan) = &mut self.dsml_scan else {
+            return;
+        };
+        scan.push_str(&self.buffer[..n]);
+        if scan.contains(DSML_INVOKE_OPEN) {
+            self.dsml_scan = None;
+            if self.bare_family.is_none() {
+                self.bare_family = Some(BareFamily::Foreign);
+            }
+        } else {
+            let keep = partial_tail(scan, DSML_INVOKE_OPEN);
+            scan.drain(..scan.len() - keep);
+        }
+    }
+}
 
 /// Granite or MiniMax M2 markup found by [`StreamFilter::scan_wrapper_markup`].
 pub(super) enum WrapperMarkup {

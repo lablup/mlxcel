@@ -107,7 +107,7 @@ pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
 ];
 
 /// Where the block whose body starts at `body` ends.
-fn block_end(text: &str, body: usize, end: BlockEnd) -> usize {
+pub(super) fn block_end(text: &str, body: usize, end: BlockEnd) -> usize {
     match end {
         BlockEnd::Marker(close) => text[body..]
             .find(close)
@@ -127,14 +127,14 @@ fn block_end(text: &str, body: usize, end: BlockEnd) -> usize {
 
 /// The next match of `needle` at or after a position that only grows, so
 /// every byte of the text is searched at most once per needle.
-struct NextMatch {
+pub(super) struct NextMatch {
     needle: &'static str,
     at: Option<usize>,
     exhausted: bool,
 }
 
 impl NextMatch {
-    fn new(needle: &'static str) -> Self {
+    pub(super) fn new(needle: &'static str) -> Self {
         Self {
             needle,
             at: None,
@@ -142,7 +142,12 @@ impl NextMatch {
         }
     }
 
-    fn at_or_after(&mut self, text: &str, from: usize) -> Option<usize> {
+    /// The text this searches for.
+    pub(super) fn needle(&self) -> &'static str {
+        self.needle
+    }
+
+    pub(super) fn at_or_after(&mut self, text: &str, from: usize) -> Option<usize> {
         if self.exhausted {
             return None;
         }

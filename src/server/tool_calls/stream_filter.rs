@@ -867,6 +867,10 @@ pub struct StreamFilter {
     bare_capped: bool,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
+    /// The body read so far (a partial invoke marker at most) of a DSML
+    /// block that opened before any call and has shown no DSML invoke yet
+    /// (#4040); see `scan_dsml_block`.
+    dsml_scan: Option<String>,
     /// The first `<tool_call>` block opened before any bare opener was
     /// decided: its body decides which parser claims the reply.
     wrapper_peek: bool,
@@ -1041,6 +1045,7 @@ impl StreamFilter {
             bare_close_pending: false,
             bare_capped: false,
             bare_family: None,
+            dsml_scan: None,
             wrapper_peek: false,
             tool_names: ToolNames::default(),
             opener_scan: OpenerScan::default(),
@@ -1483,6 +1488,9 @@ impl StreamFilter {
                     }
                     if before == FilterState::ToolCall && self.state != FilterState::ToolCall {
                         self.end_opener_scan();
+                        // A DSML block that ended without an invoke decides
+                        // nothing (#4040).
+                        self.dsml_scan = None;
                     }
                     self.after_transition(before, applied, action, acc);
                     if let Some((open, close)) = matched {
@@ -1529,6 +1537,7 @@ impl StreamFilter {
             }
             FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
                 self.count_suppressed_openers(n);
+                self.scan_dsml_block(n);
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);

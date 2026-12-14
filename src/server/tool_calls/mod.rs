@@ -31,6 +31,7 @@ mod json_calls;
 mod json_scan;
 pub mod parser;
 pub mod stream_filter;
+mod thinking;
 pub mod types;
 mod wrapper_tags;
 

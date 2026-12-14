@@ -362,12 +362,12 @@ pub(super) fn object_members(text: &str) -> Option<Vec<(Option<String>, &str)>> 
     None
 }
 
-/// The raw text of the last member named `key` in the JSON object `text`, as
-/// `serde_json::Value::get` resolves a repeated key (the last one wins).
+/// The raw text of the first member named `key` in the JSON object `text`:
+/// a repeated call key keeps its first value (`json_calls::call_member`,
+/// #4040).
 pub(super) fn raw_member<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     object_members(text)?
         .into_iter()
-        .rev()
         .find(|(k, _)| k.as_deref() == Some(key))
         .map(|(_, raw)| raw)
 }
@@ -448,7 +448,7 @@ mod tests {
     fn raw_member_resolves_scalars_strings_and_repeats() {
         let text = r#"{"a":1,"b":"x\"}","a":{"k":[1,{"z":"}"}]}}"#;
         assert_eq!(raw_member(text, "b"), Some(r#""x\"}""#));
-        assert_eq!(raw_member(text, "a"), Some(r#"{"k":[1,{"z":"}"}]}"#));
+        assert_eq!(raw_member(text, "a"), Some("1"));
         let scalar = r#"{"n": 12 , "t":true}"#;
         assert_eq!(raw_member(scalar, "n"), Some("12"));
         assert_eq!(raw_member(scalar, "t"), Some("true"));
