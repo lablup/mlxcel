@@ -129,6 +129,7 @@ impl DFlashDrafter {
             bound: false,
         })
     }
+
     /// Whether `bind` has been called at least once on this drafter.
     pub fn is_bound(&self) -> bool {
         self.bound

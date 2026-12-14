@@ -77,7 +77,8 @@ fn prefilled(model: &Qwen35Model) -> Vec<LayerState> {
     state
 }
 
-/// Everything a layer holds, as numbers.
+/// Everything a visit holds, as numbers: its recurrent slots, or its keys and
+/// values up to the offset.
 fn contents(state: &[LayerState]) -> Vec<Vec<f32>> {
     state
         .iter()
@@ -85,7 +86,17 @@ fn contents(state: &[LayerState]) -> Vec<Vec<f32>> {
             LayerState::Recurrent(held) => ["conv_state", "state_cache"]
                 .map(|slot| values(held.get(slot).expect("a filled slot")))
                 .to_vec(),
-            _ => Vec::new(),
+            _ => {
+                let kv = layer.as_kv().expect("a key and value cache");
+                [&kv.keys, &kv.values]
+                    .map(|held| {
+                        let held = held.as_deref().expect("a filled cache");
+                        let mut stops = mlxcel_core::array_shape(held);
+                        stops[2] = kv.offset;
+                        values(&mlxcel_core::slice(held, &[0; 4], &stops))
+                    })
+                    .to_vec()
+            }
         })
         .collect()
 }
@@ -139,8 +150,8 @@ fn a_block_matches_single_token_decode_at_every_depth() {
 }
 
 /// After a rollback to any length the model is where single-token decode of
-/// the kept tokens leaves it: the same recurrent state in every visit, the
-/// same offsets, and the same next outputs.
+/// the kept tokens leaves it: the same keys, values, convolution and recurrent
+/// state and offset in every visit, and the same next outputs.
 #[test]
 fn every_rollback_length_leaves_the_decode_state() {
     let _guard = mlx_test_guard();
@@ -165,14 +176,13 @@ fn every_rollback_length_leaves_the_decode_state() {
                     .rollback_layer_state(&mut state, &block, kept)
                     .expect("rollback");
 
-                let offsets = |state: &[LayerState]| -> Vec<i32> {
-                    state
-                        .iter()
-                        .filter_map(|s| s.as_kv())
-                        .map(|kv| kv.offset)
-                        .collect()
-                };
+                let offsets =
+                    |state: &[LayerState]| state.iter().map(LayerState::offset).collect::<Vec<_>>();
                 assert_eq!(offsets(&state), offsets(&plain), "{what}");
+                assert_eq!(
+                    offsets(&state),
+                    [(PROMPT.len() + kept) as i32].repeat(state.len())
+                );
                 for (ours, theirs) in contents(&state).iter().zip(&contents(&plain)) {
                     let error = max_error(ours, theirs);
                     worst = worst.max(error);

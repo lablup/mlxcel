@@ -167,39 +167,36 @@ impl BlockDraws {
     ///
     /// When MLX fails, or when a taken draw had nothing to draw from.
     pub(crate) fn settle(&self, draft: &RestrictedDraft) -> Result<Vec<i32>, String> {
-        // The draws depend on the proposals, so this settles every array read
-        // here: one wait for the device per round.
-        mlxcel_core::try_eval(&self.probabilities).map_err(|error| error.to_string())?;
-        let mut drawn = ints(&self.positions);
-        let proposed = ints(&draft.positions);
+        // Everything read here in one array of 32-bit words: one wait for the
+        // device per round.
+        let probabilities = mlxcel_core::view(&self.probabilities, dtype::INT32);
+        let round = concatenate_many(&[&draft.positions, &self.positions, &probabilities], 1);
+        mlxcel_core::try_eval(&round).map_err(|error| error.to_string())?;
+        let words = ints(&round)?;
+        let count = words.len() / 3;
+        let (proposed, drawn) = words.split_at(count);
+        let (drawn, probabilities) = drawn.split_at(count + 1);
+        let mut drawn = drawn.to_vec();
         let agreed = proposed
             .iter()
             .zip(&drawn)
             .take_while(|(proposal, draw)| proposal == draw)
             .count();
         drawn.truncate(agreed + 1);
-        for probability in floats(&self.probabilities).into_iter().take(drawn.len()) {
-            check_probability(probability)?;
+        for &probability in &probabilities[..drawn.len()] {
+            check_probability(f32::from_bits(probability as u32))?;
         }
         Ok(drawn)
     }
 }
 
-fn ints(array: &MlxArray) -> Vec<i32> {
-    words(array).map(i32::from_ne_bytes).collect()
-}
-
-fn floats(array: &MlxArray) -> Vec<f32> {
-    words(array).map(f32::from_ne_bytes).collect()
-}
-
-fn words(array: &MlxArray) -> impl Iterator<Item = [u8; 4]> {
-    let bytes = mlxcel_core::array_to_raw_bytes(array);
-    let words: Vec<[u8; 4]> = bytes
+/// The values of an int32 array.
+fn ints(array: &MlxArray) -> Result<Vec<i32>, String> {
+    let bytes = mlxcel_core::array_evaluated_bytes(array).map_err(|error| error.to_string())?;
+    Ok(bytes
         .chunks_exact(4)
-        .map(|word| [word[0], word[1], word[2], word[3]])
-        .collect();
-    words.into_iter()
+        .map(|word| i32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+        .collect())
 }
 
 /// A DSpark drafter following one sequence of its target.

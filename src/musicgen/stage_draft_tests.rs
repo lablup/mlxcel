@@ -99,7 +99,7 @@ fn propose(round: &RoundSampling<'_>, offset: f32, rule: DraftRule, count: usize
                 let before: Vec<&MlxArray> = arrays.iter().filter_map(|a| a.as_ref()).collect();
                 let scores = from_slice_f32(&scores, &[1, SIZE as i32]);
                 let probs = round.distribution(&scores, &before);
-                ints(&Pick::new(&probs, round.draw_at(step)).index)[0]
+                ints(&Pick::new(&probs, round.draw_at(step)).index).expect("a position")[0]
             }
         });
     }

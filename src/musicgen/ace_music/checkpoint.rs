@@ -65,7 +65,7 @@ impl Checkpoint {
         let asked = options.draft.is_some();
         let draft = match &options.draft {
             Some(setting) => DraftOptions::parse(setting).map_err(anyhow::Error::msg)?,
-            None => has_drafter(root)?.then(DraftOptions::default),
+            None => has_drafter(root).then(DraftOptions::default),
         };
         let lm = pick_lm(root, options.lm_variant.as_deref())?;
         let mut missing = Vec::new();
@@ -158,13 +158,24 @@ impl Checkpoint {
     }
 }
 
-/// Whether every file of the drafter is there.
-fn has_drafter(root: &Path) -> Result<bool> {
+/// Whether every file of the drafter is there. One that is there in part is
+/// passed over with a warning, since nobody asked for it.
+fn has_drafter(root: &Path) -> bool {
     let dir = root.join(DRAFTER_DIR);
-    Ok(dir.join("config.json").is_file()
-        && weight_files(&dir)?
-            .iter()
-            .all(|shard| dir.join(shard).is_file()))
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    let problem = match weight_files(&dir) {
+        Ok(shards) => shards
+            .into_iter()
+            .find(|shard| !dir.join(shard).is_file())
+            .map(|shard| format!("{DRAFTER_DIR}/{shard} is missing")),
+        Err(error) => Some(format!("{DRAFTER_DIR}: {error:#}")),
+    };
+    if let Some(problem) = &problem {
+        tracing::warn!("ACE-Music runs without drafting: {problem}");
+    }
+    problem.is_none()
 }
 
 fn pick_lm(root: &Path, requested: Option<&str>) -> Result<&'static str> {

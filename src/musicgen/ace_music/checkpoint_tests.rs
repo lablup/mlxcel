@@ -262,7 +262,21 @@ fn an_unusable_drafter_is_refused_only_when_asked_for() {
     write(unfit.path(), "drafter/config.json", &config.to_string());
     let message = error(unfit.path(), &draft("on"));
     assert!(message.contains("loop depth 2, only for 1"), "{message}");
-    for dir in [&missing, &unfit] {
+    let partial = with_configs(true);
+    let index = "drafter/model.safetensors.index.json";
+    write(
+        partial.path(),
+        index,
+        r#"{"weight_map": {"fc.weight": "a"}}"#,
+    );
+    let damaged = with_configs(true);
+    write(damaged.path(), index, "{");
+    for dir in [&partial, &damaged] {
+        Checkpoint::open(dir.path(), &draft("on"))
+            .map(drop)
+            .expect_err("refused");
+    }
+    for dir in [&missing, &unfit, &partial, &damaged] {
         let plain = Checkpoint::open(dir.path(), &MusicLoadOptions::default()).expect("plain");
         assert_eq!(plain.drafter, None);
     }

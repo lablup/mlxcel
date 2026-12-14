@@ -97,8 +97,14 @@ pub(super) fn load(
     let checkpoint = Checkpoint::open(root, options)?;
     let precision = checkpoint.precision()?;
     let mut lm = AceMusicLm::load(&checkpoint.lm, options.loop_depth)?;
-    if let Some((dir, options)) = &checkpoint.drafter {
-        lm.load_drafter(dir, options)?;
+    if let Some((dir, draft)) = &checkpoint.drafter
+        && let Err(error) = lm.load_drafter(dir, draft)
+    {
+        // As for the config, only a drafter that was asked for has to load.
+        if options.draft.is_some() {
+            return Err(error.into());
+        }
+        tracing::warn!("ACE-Music runs without drafting: {error}");
     }
     let dit = AceMusicDit::load(&checkpoint.dit, precision)?;
     let decoder = AceMusicDecoder::load(&checkpoint.decoder)

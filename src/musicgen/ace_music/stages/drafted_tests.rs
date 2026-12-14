@@ -20,6 +20,7 @@ use super::super::drafter_test_support::Drafter;
 use super::super::driver::sampling;
 use super::tests::{FIRST_MUSIC, stage_lm_at, token_ids};
 use super::*;
+use crate::models::ace_music_loop::test_support::{max_error, values};
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::musicgen::stage_decode::{Stage, StageEnd, TextCodec};
 use crate::musicgen::stage_draft::DraftRule;
@@ -98,6 +99,17 @@ impl Ask<'_> {
     }
 }
 
+/// The proposals `tokens` of `stage`, as a drafter gives them.
+fn draft_of(lm: &StageLm, stage: SongStage, tokens: &[i32]) -> RestrictedDraft {
+    let position = |&token: &i32| lm.head(stage).index_of(token).expect("in the stage") as i32;
+    let positions: Vec<i32> = tokens.iter().map(position).collect();
+    let shape = [1, tokens.len() as i32];
+    RestrictedDraft {
+        positions: mlxcel_core::from_slice_i32(&positions, &shape),
+        tokens: mlxcel_core::from_slice_i32(tokens, &shape),
+    }
+}
+
 /// Proposes what it is told, in place of the drafter: the plain text, with
 /// every token at a position `wrong` names replaced.
 struct Told<'a> {
@@ -149,25 +161,17 @@ impl StageModel for Told<'_> {
             return self.lm.advance(step);
         };
         let head = self.lm.head(step.vocabulary);
-        let positions: Vec<i32> = (at..at + count)
+        let tokens: Vec<i32> = (at..at + count)
             .map(|position| {
-                let right = head.index_of(self.text[position]).expect("in the stage") as i32;
-                if (self.wrong)(position) {
-                    (right + 1) % head.len() as i32
-                } else {
-                    right
+                let right = self.text[position];
+                if !(self.wrong)(position) {
+                    return right;
                 }
+                let next = head.index_of(right).expect("in the stage") + 1;
+                head.token(next % head.len()).expect("a token")
             })
             .collect();
-        let tokens: Vec<i32> = positions
-            .iter()
-            .map(|&position| head.token(position as usize).expect("a token"))
-            .collect();
-        let shape = [1, count as i32];
-        let draft = RestrictedDraft {
-            positions: mlxcel_core::from_slice_i32(&positions, &shape),
-            tokens: mlxcel_core::from_slice_i32(&tokens, &shape),
-        };
+        let draft = draft_of(self.lm, step.vocabulary, &tokens);
         let history = self
             .lm
             .positions(step.vocabulary, step.sampling, step.history);
@@ -340,6 +344,77 @@ fn a_stage_can_end_inside_a_block() {
     }
 }
 
+/// After rounds that kept everything, a part and nothing of their proposals,
+/// the drafter scores what one that read the whole text at once scores: it has
+/// read every token the model ran once, in order, and no dropped one. The text
+/// cannot show this, since a drafter that lost its place only proposes worse.
+#[test]
+fn the_drafter_reads_every_kept_token_once() {
+    let _guard = mlx_test_guard();
+    const STAGE: SongStage = SongStage::Score;
+    const COUNT: usize = 5;
+    let mut plain = stage_lm_at(None);
+    let ask = Ask::new(STAGE, 40, 3);
+    let text = ask.run(&mut plain).1;
+    let scores = |lm: &mut StageLm, anchor: i32| -> Vec<Vec<f32>> {
+        let mut rows = Vec::new();
+        lm.drafter
+            .as_mut()
+            .expect("drafter")
+            .propose_told(STAGE, anchor, COUNT, |step, scores| {
+                rows.push(values(scores));
+                mlxcel_core::from_slice_i32(&[step as i32], &[1, 1])
+            })
+            .expect("draft");
+        rows
+    };
+
+    let mut lm = drafting_lm(2, COUNT, DraftRule::Greedy);
+    lm.enter(STAGE);
+    lm.start(&PROMPT, || Ok::<_, String>(())).expect("prefill");
+    let mut at = 1;
+    for wrong in [None, Some(2), Some(0), None, Some(4)] {
+        // A round's draft moves the drafter's cache on; what it proposes is
+        // replaced.
+        scores(&mut lm, text[at - 1]);
+        let mut told = text[at..at + COUNT].to_vec();
+        if let Some(wrong) = wrong {
+            told[wrong] = (told[wrong] + 1) % 50;
+        }
+        let draft = draft_of(&lm, STAGE, &told);
+        let history = lm.positions(STAGE, &ask.sampling, &text[..at]);
+        let round = RoundSampling {
+            sampling: &ask.sampling,
+            history: &history,
+            draw: Draw {
+                seed: ask.seed,
+                position: at,
+            },
+        };
+        let taken = lm
+            .verify(text[at - 1], &draft, STAGE, &round)
+            .expect("round");
+        assert_eq!(taken.len(), wrong.unwrap_or(COUNT) + 1);
+        assert_eq!(taken, text[at..at + taken.len()]);
+        at += taken.len();
+    }
+
+    let mut whole = drafting_lm(2, COUNT, DraftRule::Greedy);
+    whole.enter(STAGE);
+    let run = [&PROMPT[..], &text[..at - 1]].concat();
+    whole.start(&run, || Ok::<_, String>(())).expect("prefill");
+    let followed = |lm: &StageLm| lm.drafter.as_ref().expect("drafter").follower.followed();
+    assert_eq!([followed(&lm), followed(&whole)], [run.len(); 2]);
+    let anchor = text[at - 1];
+    let (rounds, whole) = (scores(&mut lm, anchor), scores(&mut whole, anchor));
+    let error = rounds
+        .iter()
+        .zip(&whole)
+        .fold(0.0f32, |worst, (a, b)| worst.max(max_error(a, b)));
+    println!("max error {error}");
+    assert!(error <= 0.0625, "{error}");
+}
+
 /// The caller is asked before every round and can end the stage there.
 #[test]
 fn a_caller_can_cancel_between_rounds() {
@@ -370,6 +445,7 @@ fn a_caller_can_cancel_between_rounds() {
     assert_eq!(*asked.last().expect("asked"), ids.len());
     lm.release();
     assert!(lm.is_released());
+    assert_eq!(lm.take_counts(), DraftCounts::default(), "of no later song");
     assert!(lm.round(5, 1, &step(&ask)).is_err(), "nothing to continue");
 }
 
@@ -385,6 +461,30 @@ fn step<'a>(ask: &'a Ask<'_>) -> Step<'a, SongStage> {
         },
         most: 9,
     }
+}
+
+/// A drafter whose weights cannot be used leaves the model as it was, which a
+/// caller that did not ask for drafting goes on with.
+#[test]
+fn a_drafter_that_fails_to_load_leaves_plain_decoding() {
+    let _guard = mlx_test_guard();
+    let mut lm = stage_lm_at(Some(1));
+    let mut drafter = Drafter::new(FIRST_MUSIC + MUSIC_CODES, 3);
+    drafter.weights.remove("fc.weight");
+    let error = lm
+        .load_drafter(
+            drafter.write().path(),
+            &options(4, DraftRule::Greedy),
+            &token_ids(),
+        )
+        .expect_err("refused");
+    assert!(
+        error.starts_with("drafter: ") && error.contains("fc"),
+        "{error}"
+    );
+    let ask = Ask::new(SongStage::Score, 8, 1);
+    assert_eq!(ask.run(&mut lm), ask.run(&mut stage_lm_at(Some(1))));
+    assert_eq!(lm.take_counts().rounds, 0);
 }
 
 /// A stage told not to draft runs the plain path beside stages that do.

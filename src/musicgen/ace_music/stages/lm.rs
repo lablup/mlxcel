@@ -140,6 +140,7 @@ impl StageLm {
         self.state = Vec::new();
         self.hidden = None;
         self.stage = None;
+        self.counts = DraftCounts::default();
         if let Some(drafter) = &mut self.drafter {
             drafter.follower.reset();
         }
