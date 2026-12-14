@@ -566,6 +566,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/head_norm_rope.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/head_norm_rope_hip.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kernel_tactics.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kernel_tactics.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.cpp");

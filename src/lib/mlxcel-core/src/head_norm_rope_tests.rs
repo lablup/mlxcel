@@ -20,10 +20,10 @@
 use super::*;
 use crate::layers::{HeadRope, RMSNorm, head_norm_rope_batched};
 
-fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
+fn fused_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
     let lock = crate::streams::lock_default_device();
-    if !crate::gemma_norm_fused_available() {
-        eprintln!("skipping: the fused head norm + RoPE is CUDA only");
+    if !crate::head_norm_rope_available() || !crate::layers::head_norm_rope_enabled() {
+        eprintln!("skipping: the fused head norm + RoPE is unavailable or disabled");
         return None;
     }
     Some(lock)
@@ -149,7 +149,7 @@ fn check_v(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional: bool, v_
 
 #[test]
 fn head_norm_rope_matches_the_separate_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = fused_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         // Gemma 4 31B sliding and full-attention layers.
         check(dt, 8, 32, 16, 256, false);
@@ -162,7 +162,7 @@ fn head_norm_rope_matches_the_separate_ops() {
 
 #[test]
 fn head_norm_rope_without_a_value_norm_passes_values_through() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = fused_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         // Qwen 3 8B (32 q heads, 8 kv heads, d 128) and Gemma 3 4B (8 q, 4
         // kv, d 256) decode rows.
@@ -235,7 +235,7 @@ fn check_prefill(dt: i32, batch: i32, l: i32, hq: i32, hk: i32, d: i32, proporti
 
 #[test]
 fn head_norm_rope_matches_the_separate_ops_over_a_prefill_chunk() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = fused_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         check_prefill(dt, 1, 526, 32, 16, 256, false);
         check_prefill(dt, 1, 526, 32, 4, 512, true);
@@ -349,10 +349,73 @@ fn check_pool_write(dt: i32, batch: i32, hq: i32, hk: i32, d: i32, proportional:
 
 #[test]
 fn kv_pool_write_with_the_head_norm_folded_in_matches_the_separate_launches() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    if !crate::cuda_is_available() {
+        return;
+    }
+    let Some(_lock) = fused_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         check_pool_write(dt, 8, 32, 16, 256, false);
         check_pool_write(dt, 5, 32, 4, 512, true);
         check_pool_write(dt, 1, 32, 16, 256, false);
+    }
+}
+
+/// Explicit opt-in must reach the HIP port on a wave32 GPU. Equal key and
+/// value projections still need different normalization and rotation.
+#[cfg(feature = "rocm")]
+#[test]
+fn hip_head_norm_rope_partial_shared_kv_and_opt_out() {
+    let _lock = crate::streams::lock_default_device();
+    if !crate::default_device_is_gpu() {
+        return;
+    }
+    let enabled = std::env::var("MLXCEL_HEAD_NORM_ROPE").as_deref() == Ok("1")
+        && crate::rocm_device_warp_size() == 32;
+    assert_eq!(crate::head_norm_rope_available(), enabled);
+    for dt in [dtype::BFLOAT16, dtype::FLOAT16] {
+        let offsets = [0, 7, 131000];
+        let q = random(41, &[3, 1, 4 * 128], dt, 0.0, 1.0);
+        let kv = random(42, &[3, 1, 128], dt, 0.0, 1.0);
+        let norm = RMSNorm::new(random(43, &[128], dt, 1.0, 0.3), 1e-6);
+        let fused = head_norm_rope_batched(
+            &q,
+            &kv,
+            &kv,
+            &norm,
+            &norm,
+            Some(1e-5),
+            4,
+            1,
+            128,
+            HeadRope::Base {
+                dims: 64,
+                base: 10000.0,
+                scale: 0.5,
+            },
+            &offsets,
+        );
+        if !enabled {
+            assert!(fused.is_none());
+            continue;
+        }
+        let (fq, fk, fv) = fused.expect("HIP wave32 dispatch");
+        let reference = |x: &MlxArray, h| {
+            let x = norm.forward(&heads(x, 3, h, 128));
+            fast_rope_offsets(
+                &transpose_axes(&x, &[0, 2, 1, 3]),
+                64,
+                false,
+                10000.0,
+                0.5,
+                &rope_offsets_array(&offsets),
+            )
+        };
+        assert_identical("partial Q", &fq, &reference(&q, 4));
+        assert_identical("partial K", &fk, &reference(&kv, 1));
+        assert_identical(
+            "shared V",
+            &fv,
+            &fast_rms_norm_no_weight(&heads(&kv, 3, 1, 128), 1e-5),
+        );
     }
 }
