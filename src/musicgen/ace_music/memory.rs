@@ -26,7 +26,7 @@ use mlxcel_core::weights::{safetensors_bytes_where, weight_footprint_bytes};
 
 use super::checkpoint::Checkpoint;
 use super::dit::TextEncoderPrecision;
-use super::stages::MAX_DURATION_SECONDS;
+use super::stages::{DraftOptions, MAX_DURATION_SECONDS};
 use crate::execution::config_fields::read_config;
 use crate::execution::kv_arch::estimate_kv_arch_from_config;
 use crate::execution::memory_estimate::{MemoryEstimate, PipelineParts, estimate_pipeline};
@@ -43,6 +43,8 @@ const DIT_CODE_BYTES: u64 = 180 << 10;
 /// prompt around them, the plan and the score.
 const TEXT_TOKENS: u64 = 4_200 + 1_024 + 8_192;
 const CODES_PER_SECOND: f64 = 25.0;
+/// Tokens the music stage can write: the codes and two that end it.
+const MUSIC_ROWS: u64 = 32_768 + 2;
 
 pub(super) fn estimate(
     root: &Path,
@@ -50,10 +52,15 @@ pub(super) fn estimate(
     seconds: Option<f64>,
 ) -> Result<MemoryEstimate> {
     let checkpoint = Checkpoint::open(root, options)?;
-    let weights_bytes = weights(&checkpoint)?;
+    let mut weights_bytes = weights(&checkpoint)?;
     let codes = (seconds.unwrap_or(MAX_DURATION_SECONDS) * CODES_PER_SECOND).ceil() as u64;
     let cache_tokens = (TEXT_TOKENS + codes).min(ace_music_loop::CONTEXT_POSITIONS as u64);
-    let cache_bytes = caches(&checkpoint.lm, options.loop_depth, cache_tokens)?;
+    let mut cache_bytes = caches(&checkpoint.lm, options.loop_depth, cache_tokens)?;
+    if let Some((dir, options)) = &checkpoint.drafter {
+        let (weights, caches) = drafter(dir, options, cache_tokens)?;
+        weights_bytes = weights_bytes.saturating_add(weights);
+        cache_bytes = cache_bytes.saturating_add(caches);
+    }
     Ok(estimate_pipeline(PipelineParts {
         weights_bytes,
         cache_bytes,
@@ -102,6 +109,45 @@ fn caches(lm: &Path, depth: Option<usize>, tokens: u64) -> Result<u64> {
     estimate_kv_arch_from_config(&config, tokens, KVCacheMode::Fp16, 1)
         .map(|estimate| estimate.total_bytes)
         .context("cannot size the language model's caches")
+}
+
+/// Bytes of the drafter's weights, and of what it keeps for `tokens`: five
+/// layers of keys and values, and the states of a prompt it has not read yet.
+fn drafter(dir: &Path, options: &DraftOptions, tokens: u64) -> Result<(u64, u64)> {
+    const VALUE_BYTES: u64 = 2;
+    let Some(config) = read_config(dir) else {
+        bail!("cannot read the drafter's config.json");
+    };
+    let field = |name: &str| {
+        config
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .with_context(|| format!("the drafter's config.json has no {name}"))
+    };
+    let stored = weight_footprint_bytes(dir).context("cannot read the size of the drafter")?;
+    let held = |bytes: u64| match options.bits {
+        // Affine in groups of 64, as in `weights`.
+        Some(bits) => bytes.saturating_mul(2 * bits as u64 + 1) / 32,
+        None => bytes,
+    };
+    let width = field("hidden_size")?;
+    // The music stage's rows of both output matrices are a copy.
+    let rows = if options.music > 0 {
+        let columns = width.saturating_add(field("markov_rank")?);
+        (MUSIC_ROWS * VALUE_BYTES).saturating_mul(columns)
+    } else {
+        0
+    };
+    let attention = field("num_key_value_heads")?.saturating_mul(field("head_dim")?);
+    let per_token = field("num_hidden_layers")?
+        .saturating_mul(2)
+        .saturating_mul(attention)
+        .saturating_add(width)
+        .saturating_mul(VALUE_BYTES);
+    Ok((
+        held(stored).saturating_add(held(rows)),
+        per_token.saturating_mul(tokens),
+    ))
 }
 
 #[cfg(test)]

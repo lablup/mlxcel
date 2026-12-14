@@ -27,9 +27,13 @@
 //! Used by: ACE-Music song stages
 
 use mlxcel_core::sampling_exact_truncation::truncate_top_k_top_p;
-use mlxcel_core::sampling_window_penalty::apply_count_scaled_penalty;
+use mlxcel_core::sampling_window_penalty::{
+    apply_count_scaled_penalty, apply_count_scaled_penalty_to_window,
+};
 use mlxcel_core::utils::splitmix64;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
+
+use super::stage_draft::DraftCounts;
 
 /// How a stage samples: the window penalty, then temperature and softmax, then
 /// exact top-k and renormalized top-p.
@@ -61,9 +65,32 @@ impl StageSampling {
         logits: &MlxArray,
         histories: &[&[i32]],
     ) -> UniquePtr<MlxArray> {
-        let logits = apply_count_scaled_penalty(logits, histories, self.penalty, self.window);
+        self.truncated(&apply_count_scaled_penalty(
+            logits,
+            histories,
+            self.penalty,
+            self.window,
+        ))
+    }
+
+    /// [`Self::distribution`] of one row whose window, int32 `[1, length]`
+    /// positions in the logits, is on the device. Equal bit for bit.
+    pub(crate) fn distribution_after(
+        &self,
+        logits: &MlxArray,
+        window: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.truncated(&apply_count_scaled_penalty_to_window(
+            logits,
+            window,
+            self.penalty,
+        ))
+    }
+
+    /// Temperature, softmax and truncation of penalized logits.
+    fn truncated(&self, logits: &MlxArray) -> UniquePtr<MlxArray> {
         let inverse = mlxcel_core::full_f32(&[1], 1.0 / self.temperature, dtype::FLOAT32);
-        let logits = mlxcel_core::astype(&logits, dtype::FLOAT32);
+        let logits = mlxcel_core::astype(logits, dtype::FLOAT32);
         let probs = mlxcel_core::softmax(&mlxcel_core::multiply(&logits, &inverse), -1);
         truncate_top_k_top_p(&probs, self.top_k, self.top_p)
     }
@@ -79,30 +106,65 @@ impl StageSampling {
         history: &[i32],
         draw: Draw,
     ) -> Result<usize, String> {
-        let probs = self.distribution(logits, &[history]);
-        let shape = mlxcel_core::array_shape(&probs);
+        let pick = Pick::new(&self.distribution(logits, &[history]), draw);
+        // Settles both values read here: one wait for the device per token.
+        mlxcel_core::try_eval(&pick.probability).map_err(|error| error.to_string())?;
+        check_probability(mlxcel_core::item_f32(&pick.probability))?;
+        usize::try_from(mlxcel_core::item_i32(&pick.index)).map_err(|error| error.to_string())
+    }
+}
+
+/// A draw from probabilities `[1, size]`, not evaluated. Evaluating
+/// `probability` settles `index` too.
+pub(crate) struct Pick {
+    /// The position drawn, int32 `[1, 1]`.
+    pub index: UniquePtr<MlxArray>,
+    /// Its float32 probability, `[1, 1]`, for [`check_probability`].
+    pub probability: UniquePtr<MlxArray>,
+}
+
+impl Pick {
+    /// Equal probabilities and the same `draw` give the same position.
+    pub(crate) fn new(probs: &MlxArray, draw: Draw) -> Self {
+        let shape = mlxcel_core::array_shape(probs);
         let key = mlxcel_core::random_key(position_seed(draw));
         // SAFETY: `key` is a live array for the whole call.
         let noise = unsafe { mlxcel_core::random_gumbel(&shape, dtype::FLOAT32, &*key) };
-        let scores = mlxcel_core::add(&mlxcel_core::log(&probs), &noise);
-        // Cast before the evaluation below, which then settles both values read
-        // here: one wait for the device per token.
+        let scores = mlxcel_core::add(&mlxcel_core::log(probs), &noise);
         let index = mlxcel_core::astype(&mlxcel_core::argmax(&scores, -1, true), dtype::INT32);
-        let chosen = mlxcel_core::take_along_axis(&probs, &index, -1);
-        mlxcel_core::try_eval(&chosen).map_err(|error| error.to_string())?;
-        let probability = mlxcel_core::item_f32(&chosen);
-        // NaN logits reach here as NaN, an empty distribution as 0.
-        if !probability.is_finite() || probability <= 0.0 {
-            return Err("the model's scores give no token to draw".to_string());
-        }
-        usize::try_from(mlxcel_core::item_i32(&index)).map_err(|error| error.to_string())
+        let probability = mlxcel_core::take_along_axis(probs, &index, -1);
+        Self { index, probability }
     }
+}
+
+/// `Err` when a draw had nothing to draw from: NaN logits reach here as NaN,
+/// an empty distribution as 0.
+pub(crate) fn check_probability(probability: f32) -> Result<(), String> {
+    if !probability.is_finite() || probability <= 0.0 {
+        return Err("the model's scores give no token to draw".to_string());
+    }
+    Ok(())
 }
 
 /// One well-mixed key seed per position, so that neighboring stage seeds do
 /// not share draws at shifted positions.
 fn position_seed(draw: Draw) -> u64 {
     splitmix64(splitmix64(draw.seed).wrapping_add(draw.position as u64))
+}
+
+/// What the next call of [`StageModel::advance`] continues.
+pub(crate) struct Step<'a, V> {
+    /// The newest token, which the model has not run yet. `None` right after
+    /// [`StageModel::start`].
+    pub unfed: Option<i32>,
+    pub vocabulary: V,
+    pub sampling: &'a StageSampling,
+    /// The stage's own tokens, `unfed` included, never the prompt's.
+    pub history: &'a [i32],
+    /// Where the first new token draws from; the ones after it follow.
+    pub draw: Draw,
+    /// Most tokens the stage can still take; at least 1.
+    pub most: usize,
 }
 
 /// A model that writes one sequence at a time.
@@ -134,6 +196,27 @@ pub(crate) trait StageModel {
         history: &[i32],
         draw: Draw,
     ) -> Result<i32, String>;
+
+    /// Told which vocabulary the sequence started next is for.
+    fn enter(&mut self, _vocabulary: Self::Vocabulary) {}
+
+    /// The next tokens of the stage, at least one and at most `step.most`.
+    ///
+    /// A model that drafts returns several. They are the ones `feed` and
+    /// `sample` give one at a time, and the caller may stop at any of them;
+    /// it then starts a new sequence.
+    fn advance(&mut self, step: Step<'_, Self::Vocabulary>) -> Result<Vec<i32>, String> {
+        if let Some(token) = step.unfed {
+            self.feed(token)?;
+        }
+        let token = self.sample(step.vocabulary, step.sampling, step.history, step.draw)?;
+        Ok(vec![token])
+    }
+
+    /// What drafting did since the last call.
+    fn take_counts(&mut self) -> DraftCounts {
+        DraftCounts::default()
+    }
 }
 
 /// Text to token ids and back, special tokens written out.
@@ -168,10 +251,11 @@ pub(crate) enum StageEnd {
 impl<V: Copy> Stage<'_, V> {
     /// Continue the stage's tokens `ids` until it ends.
     ///
-    /// Samples at most `limit - ids.len()` tokens, whatever the model writes.
+    /// Takes at most `limit - ids.len()` tokens, whatever the model writes.
     /// `before_evaluation` runs ahead of every piece of the prefill and of
-    /// every further token with the number of tokens the stage holds; an error
-    /// from it ends the stage and is returned, which is how a caller cancels.
+    /// every further step, which is one token unless the model drafts, with
+    /// the number of tokens the stage holds; an error from it ends the stage
+    /// and is returned, which is how a caller cancels.
     pub(crate) fn decode<M, E>(
         &self,
         model: &mut M,
@@ -195,32 +279,46 @@ impl<V: Copy> Stage<'_, V> {
             return Ok(StageEnd::Length);
         }
         let held = ids.len();
+        model.enter(self.vocabulary);
         model.start(&[self.prompt, ids.as_slice()].concat(), || {
             before_evaluation(held)
         })?;
+        let mut unfed = None;
         loop {
-            let draw = Draw {
-                seed: self.seed,
-                position: ids.len(),
-            };
-            let token = model.sample(self.vocabulary, &self.sampling, ids, draw)?;
-            if self.stop_tokens.contains(&token) {
-                return Ok(StageEnd::StopToken);
-            }
-            ids.push(token);
-            if let Some(marker) = self.marker {
-                // Every token adds at least one byte, so a marker that ends in
-                // the newest token starts within the last `marker.len()`.
-                let tail = &ids[ids.len().saturating_sub(marker.len())..];
-                if codec.decode(tail)?.contains(marker) {
-                    return Ok(StageEnd::Marker);
+            let drawn = model.advance(Step {
+                unfed,
+                vocabulary: self.vocabulary,
+                sampling: &self.sampling,
+                history: ids,
+                draw: Draw {
+                    seed: self.seed,
+                    position: ids.len(),
+                },
+                most: limit - ids.len(),
+            })?;
+            unfed = Some(
+                *drawn
+                    .last()
+                    .ok_or_else(|| "no token was drawn".to_string())?,
+            );
+            for token in drawn {
+                if self.stop_tokens.contains(&token) {
+                    return Ok(StageEnd::StopToken);
+                }
+                ids.push(token);
+                if let Some(marker) = self.marker {
+                    // Every token adds at least one byte, so a marker that ends
+                    // in the newest token starts within the last `marker.len()`.
+                    let tail = &ids[ids.len().saturating_sub(marker.len())..];
+                    if codec.decode(tail)?.contains(marker) {
+                        return Ok(StageEnd::Marker);
+                    }
+                }
+                if ids.len() >= limit {
+                    return Ok(StageEnd::Length);
                 }
             }
-            if ids.len() >= limit {
-                return Ok(StageEnd::Length);
-            }
             before_evaluation(ids.len())?;
-            model.feed(token)?;
         }
     }
 }

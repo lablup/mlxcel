@@ -79,6 +79,7 @@ impl MusicGenerationModel for StubModel {
                 count: EVALUATIONS,
                 unit: "steps",
                 elapsed: std::time::Duration::from_millis(1),
+                drafts: None,
             }],
             warnings: Vec::new(),
         })

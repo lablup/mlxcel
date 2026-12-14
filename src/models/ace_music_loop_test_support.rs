@@ -58,7 +58,7 @@ pub(crate) fn max_error(actual: &[f32], expected: &[f32]) -> f32 {
 }
 
 /// Write `weights` as a safetensors file.
-fn save(path: &Path, weights: &WeightMap) {
+pub(crate) fn save(path: &Path, weights: &WeightMap) {
     let mut header = serde_json::Map::new();
     let mut data: Vec<u8> = Vec::new();
     for (name, tensor) in weights {

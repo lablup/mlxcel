@@ -949,6 +949,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         music_load_options: mlxcel::musicgen::MusicLoadOptions {
             lm_variant: args.music_lm_variant.clone(),
             loop_depth: args.music_loop_depth,
+            draft: args.music_draft.clone(),
         },
         music_request_timeout_secs: args.music_request_timeout_secs,
         embedding_batch_size: args.embedding_batch_size,

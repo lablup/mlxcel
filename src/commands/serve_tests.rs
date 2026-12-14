@@ -70,6 +70,7 @@ fn sample_args() -> crate::ServeArgs {
         music_model: None,
         music_lm_variant: None,
         music_loop_depth: None,
+        music_draft: None,
         music_request_timeout_secs: 1800,
         embedding_batch_size: 16,
         embedding_max_length: None,
@@ -677,6 +678,7 @@ fn music_flags_reach_the_startup_input() {
     args.music_model = Some(std::env::temp_dir().to_string_lossy().into_owned());
     args.music_lm_variant = Some("small".to_string());
     args.music_loop_depth = Some(1);
+    args.music_draft = Some("music=4".to_string());
     args.music_request_timeout_secs = 7;
     let input = build_startup_input(args).expect("music-only input resolves");
     assert!(input.model_path.as_os_str().is_empty());
@@ -686,6 +688,7 @@ fn music_flags_reach_the_startup_input() {
         Some("small")
     );
     assert_eq!(input.music_load_options.loop_depth, Some(1));
+    assert_eq!(input.music_load_options.draft.as_deref(), Some("music=4"));
     assert_eq!(input.music_request_timeout_secs, 7);
 }
 

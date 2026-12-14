@@ -96,7 +96,10 @@ pub(super) fn load(
 ) -> Result<Box<dyn MusicGenerationModel>> {
     let checkpoint = Checkpoint::open(root, options)?;
     let precision = checkpoint.precision()?;
-    let lm = AceMusicLm::load(&checkpoint.lm, options.loop_depth)?;
+    let mut lm = AceMusicLm::load(&checkpoint.lm, options.loop_depth)?;
+    if let Some((dir, options)) = &checkpoint.drafter {
+        lm.load_drafter(dir, options)?;
+    }
     let dit = AceMusicDit::load(&checkpoint.dit, precision)?;
     let decoder = AceMusicDecoder::load(&checkpoint.decoder)
         .map_err(anyhow::Error::msg)
@@ -144,6 +147,7 @@ impl AceMusic {
             count: evaluations,
             unit: "evaluations",
             elapsed: started.elapsed(),
+            drafts: None,
         });
 
         let started = Instant::now();
@@ -176,6 +180,7 @@ impl AceMusic {
             count: chunks,
             unit: "chunks",
             elapsed: started.elapsed(),
+            drafts: None,
         });
         Ok(samples)
     }
@@ -205,6 +210,7 @@ impl MusicGenerationModel for AceMusic {
                 count: report.tokens,
                 unit: "tokens",
                 elapsed: report.elapsed,
+                drafts: report.drafts,
             })
             .collect();
         let samples =

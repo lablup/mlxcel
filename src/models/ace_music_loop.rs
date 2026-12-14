@@ -246,6 +246,43 @@ fn visit_plan(text_config: &Value, depth: usize) -> Result<LayerVisitPlan, Strin
     Ok(LayerVisitPlan::looped(&kinds, core, depth))
 }
 
+/// What a drafter has to match in the language model it drafts for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LmShape {
+    pub depth: usize,
+    pub visits: usize,
+    pub width: usize,
+    pub vocabulary: usize,
+}
+
+impl LmShape {
+    /// The shape of a loaded model with `visits` visits.
+    pub(crate) fn new(visits: usize, width: usize, vocabulary: usize) -> Self {
+        let depth = visits.saturating_sub(LAYOUT[0] + LAYOUT[2]) / LAYOUT[1];
+        Self {
+            depth,
+            visits,
+            width,
+            vocabulary,
+        }
+    }
+
+    /// The shape of the model in `model_dir` at `depth`, from its configs.
+    ///
+    /// Used by: `musicgen::ace_music`, to check a drafter before anything is
+    /// loaded.
+    pub(crate) fn read(model_dir: &Path, depth: Option<usize>) -> Result<Self, String> {
+        let depth = resolve_depth(depth, &read_loop_config(model_dir)?)?;
+        let config = crate::execution::config_fields::read_config(model_dir)
+            .ok_or_else(|| err("cannot read config.json"))?;
+        let text = text_section(&config);
+        let visits = visit_plan(text, depth)?.plan.len();
+        let config: Qwen35Config = serde_json::from_value(text.clone())
+            .map_err(|error| err(format!("config.json: {error}")))?;
+        Ok(Self::new(visits, config.hidden_size, config.vocab_size))
+    }
+}
+
 /// Load the looped model. `depth` overrides the checkpoint's own depth.
 ///
 /// Used by: `loading::nonstandard` (`ModelType::AceMusicLM`) and the parity

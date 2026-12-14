@@ -15,6 +15,8 @@
 //! A restricted head against the same drafter's full head, dense and
 //! quantized.
 
+use std::slice::from_ref;
+
 use super::*;
 use crate::drafter::dflash::model::DFlashDraftModel;
 use crate::dtype;
@@ -141,7 +143,11 @@ fn greedy(_: usize, scores: &MlxArray) -> UniquePtr<MlxArray> {
 /// feeds the target id, not the position, to the next step.
 #[test]
 fn the_chain_is_the_full_chain_over_the_allowed_tokens() {
-    let subsets: [&[Range<i32>]; 3] = [&[0..60], &[3..4, 9..10, 40..90], &[70..100]];
+    let subsets: [&[Range<i32>]; 3] = [
+        from_ref(&(0..60)),
+        &[3..4, 9..10, 40..90],
+        from_ref(&(70..100)),
+    ];
     for (name, weights) in precisions() {
         let model = DFlashDraftModel::from_weights(&weights, config()).expect("load");
         let markov = model.markov_head().expect("a Markov head");
@@ -209,7 +215,7 @@ fn a_quantized_drafter_scores_as_the_dense_one() {
 #[test]
 fn a_drafter_without_its_own_head_is_refused() {
     let mut weights = drafter_weights(dtype::BFLOAT16);
-    let error = RestrictedHead::from_weights(&weights, &config(), &[50..101])
+    let error = RestrictedHead::from_weights(&weights, &config(), from_ref(&(50..101)))
         .err()
         .expect("refused");
     assert!(
@@ -217,7 +223,7 @@ fn a_drafter_without_its_own_head_is_refused() {
         "{error}"
     );
     weights.remove("lm_head.weight");
-    let error = RestrictedHead::from_weights(&weights, &config(), &[0..50])
+    let error = RestrictedHead::from_weights(&weights, &config(), from_ref(&(0..50)))
         .err()
         .expect("refused");
     assert!(error.contains("own full-vocabulary"), "{error}");

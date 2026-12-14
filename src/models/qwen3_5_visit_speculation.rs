@@ -171,11 +171,16 @@ impl Qwen35Model {
         Ok(())
     }
 
+    /// How many visits one token takes, which taps count in.
+    pub(crate) fn visit_count(&self) -> usize {
+        self.execution_plan.len()
+    }
+
     /// `Ok` when this model can run the speculative forwards and every tap is
     /// one of its visits.
     pub(crate) fn check_taps(&self, taps: &[usize]) -> Result<(), String> {
         self.speculative_support()?;
-        let visits = self.execution_plan.len();
+        let visits = self.visit_count();
         match taps.iter().find(|&&tap| tap >= visits) {
             Some(tap) => Err(format!(
                 "Qwen 3.5 speculation: tap {tap} is outside the model's {visits} visits"

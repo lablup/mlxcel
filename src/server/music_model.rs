@@ -185,12 +185,15 @@ impl AudioEngine for MusicEngine {
                 },
             )?;
         for stage in &music.output.stages {
+            let drafts = stage.drafts.unwrap_or_default();
             tracing::info!(
                 target: "mlxcel::audio",
                 stage = stage.name,
                 count = stage.count,
                 unit = stage.unit,
                 elapsed = ?stage.elapsed,
+                draft_rounds = drafts.rounds,
+                drafts_accepted = drafts.accepted,
                 "music stage done"
             );
         }

@@ -29,12 +29,13 @@ mod python_text;
 pub mod registry;
 pub mod run;
 mod stage_decode;
+mod stage_draft;
 #[cfg(test)]
 pub(crate) mod testing;
 mod yaml_fields;
 
 pub use pipeline::{
-    InvalidMusicRequest, MusicCancelled, MusicControl, MusicError, MusicField,
+    DraftCounts, InvalidMusicRequest, MusicCancelled, MusicControl, MusicError, MusicField,
     MusicGenerationModel, MusicOutput, MusicProgress, MusicRequest, MusicStage,
 };
 pub use probe::{detect_music_family, music_checkpoint_redirect_error};
