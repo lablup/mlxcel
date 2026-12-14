@@ -24,6 +24,7 @@ pub mod dit;
 mod memory;
 mod model;
 pub mod stages;
+mod streaming;
 
 use crate::musicgen::registry::{MusicFamily, MusicLimits};
 

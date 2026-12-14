@@ -19,6 +19,8 @@
 
 use std::time::Duration;
 
+use super::streaming::{MusicSink, StreamedMusic};
+
 /// A song to write. Values left `None` are the model's choice.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MusicRequest {
@@ -192,6 +194,21 @@ pub trait MusicGenerationModel {
         request: &MusicRequest,
         control: MusicControl<'_>,
     ) -> Result<MusicOutput, MusicError>;
+
+    /// Make the song and give its audio to `sink` in order while it is being
+    /// made. Otherwise as [`Self::generate`]: the same request gives the same
+    /// music tokens, though not necessarily the same samples.
+    ///
+    /// # Errors
+    ///
+    /// See [`MusicError`]; also whatever `sink` returns. The model must stay
+    /// usable after an error.
+    fn stream(
+        &mut self,
+        request: &MusicRequest,
+        control: MusicControl<'_>,
+        sink: MusicSink<'_>,
+    ) -> Result<StreamedMusic, MusicError>;
 }
 
 #[cfg(test)]
