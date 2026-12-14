@@ -111,7 +111,7 @@ A finding corrected in one place (`docs/environment-variables.md`) was still wro
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+Orchestrator gate on 57ce0b6b9 (main merged in): `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, `check_technical_reports_layout.py` and `cargo fmt --check` pass. `check_env_var_docs.py` passes now because main fixed both variables in PR #4016 and PR #4029. The edited `scaled_dot_product_attention.cpp` was compiled with `cargo build --profile test-fast --features cuda -p mlxcel --lib` on GB10 (exit 0); the change is comment-only.
 
 ## Appendix
 

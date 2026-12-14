@@ -111,7 +111,7 @@
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+오케스트레이터 게이트 (57ce0b6b9, main 병합 후): `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, `check_technical_reports_layout.py`, `cargo fmt --check`가 통과한다. `check_env_var_docs.py`는 main이 PR #4016과 PR #4029에서 두 변수를 고쳐서 이제 통과한다. 수정한 `scaled_dot_product_attention.cpp`는 GB10에서 `cargo build --profile test-fast --features cuda -p mlxcel --lib`로 컴파일했다 (exit 0). 변경은 주석뿐이다.
 
 ## 부록
 
