@@ -107,6 +107,17 @@ fn quiet_audio_keeps_its_shape_and_loud_audio_stays_in_range() {
 }
 
 #[test]
+fn the_largest_samples_do_not_overflow() {
+    let samples: Vec<f32> = (0..400)
+        .map(|index| f32::MAX.copysign((index as f32 * 0.5).sin()))
+        .collect();
+    for gain in [1.0, 500.0] {
+        let result = clipped(samples.clone(), 2, gain, 128);
+        assert!(result.iter().all(|sample| sample.abs() <= 1.0), "{gain}");
+    }
+}
+
+#[test]
 fn nothing_to_clip_is_fine() {
     assert!(clipped(vec![], 2, 2.0, 8).is_empty());
     assert_eq!(clipped(vec![0.0; 10], 2, 2.0, 8), [0.0; 10]);

@@ -16,7 +16,7 @@
 //!
 //! Both resamplers use a Hann-windowed sinc of 271 taps at the high rate (32
 //! zero crossings to each side, rolloff 0.95), so a sample depends on the 67
-//! before it and the 68 after it. The signal counts as zero outside its ends.
+//! before it and the 67 after it. The signal counts as zero outside its ends.
 //!
 //! Derived from `soft_clip` and `processed_range` in ACE-Music's
 //! `acemusic/audio_output.py` (Apache License 2.0).
@@ -41,6 +41,10 @@ const UP_AFTER: usize = 34;
 const DOWN_FRAMES: usize = HALF.div_ceil(OVERSAMPLING);
 /// Input frames before a frame that it depends on.
 const HISTORY: usize = DOWN_FRAMES + UP_BEFORE;
+
+/// Far above any real amplitude, and low enough that no inner product overflows
+/// to an infinity or a NaN.
+const INPUT_LIMIT: f32 = 1e30;
 
 /// Width of the inner products. Their taps are padded with zeros to it.
 const LANES: usize = 16;
@@ -68,7 +72,8 @@ impl SoftClip {
     ///
     /// The resampling touches samples under the knee too: it removes what is
     /// above 0.95 of the Nyquist frequency. It can also ring past the
-    /// threshold, so the result is limited to [-1, 1].
+    /// threshold, so the result is limited to [-1, 1]. That holds for every
+    /// finite input, however large.
     ///
     /// # Errors
     ///
@@ -102,7 +107,7 @@ impl SoftClip {
                 let needed = block + DOWN_FRAMES - 1 + UP_AFTER;
                 let source = rest[channel..].iter().step_by(channels).take(needed);
                 for (value, sample) in input[HISTORY..].iter_mut().zip(source) {
-                    *value = sample * gain;
+                    *value = (sample * gain).clamp(-INPUT_LIMIT, INPUT_LIMIT);
                 }
                 history.copy_from_slice(&input[block..block + HISTORY]);
 

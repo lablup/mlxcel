@@ -143,7 +143,8 @@ pub struct MusicProgress {
 }
 
 /// Called before every evaluation of a model (a token, a solver step, a
-/// decoder chunk). An error ends the request.
+/// decoder chunk), and by [`super::run_request`] before every chunk of the
+/// loudness stage. An error ends the request.
 pub type MusicControl<'a> = &'a mut dyn FnMut(MusicProgress) -> Result<(), MusicCancelled>;
 
 /// One stage that ran.
