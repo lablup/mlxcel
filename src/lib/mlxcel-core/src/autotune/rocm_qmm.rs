@@ -51,7 +51,7 @@ impl Shape {
             && self.n % 16 == 0
             && (64..=32768).contains(&self.k)
             && self.k % 64 == 0
-            && matches!((quant,self.group), ("affine4",32|64|128) | ("nvfp4",16))
+            && matches!((quant, self.group), ("affine4", 32 | 64 | 128) | ("nvfp4", 16))
             && self.k % self.group == 0
             // Up to 256 MiB of BF16 scratch per dense dequantization.
             && i64::from(self.k) * i64::from(self.n) <= 1 << 27
@@ -84,6 +84,10 @@ pub struct QmmProfile {
     transpose: bool,
     stride: String,
     pub cells: Vec<(Shape, Route)>,
+}
+
+pub(super) fn clear() {
+    ffi::rocm_qmm_set(0, 0, 0, 0, 0);
 }
 
 fn overridden(key: &str) -> bool {
@@ -165,13 +169,13 @@ impl QmmProfile {
     }
 
     fn check(&self, current: &Self) -> Result<(), &'static str> {
+        if self.cells.len() > MAX_CELLS {
+            return Err("too many QMM entries");
+        }
         let mut metadata = self.clone();
         metadata.cells.clear();
         if &metadata != current {
             return Err("incompatible architecture, runtime, layout or kernel ABI");
-        }
-        if self.cells.len() > MAX_CELLS {
-            return Err("too many QMM entries");
         }
         let mut seen = HashSet::new();
         for &(s, r) in &self.cells {

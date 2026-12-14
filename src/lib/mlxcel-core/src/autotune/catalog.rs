@@ -639,6 +639,9 @@ pub fn plan_env(
 /// `main`, before any MLX work or worker thread exists (the knobs are read
 /// once, and the environment must not change under other threads).
 pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
+    // An embedding may initialize a new checkpoint in the same process.
+    // Missing, disabled and rejected profiles must also retire prior QMM cells.
+    super::rocm_qmm::clear();
     let (profiles, errors) = collect_profiles(model_dir);
     let mut lines: Vec<String> = errors
         .into_iter()
