@@ -213,7 +213,7 @@ GB10(sm_121, CUDA graph 사용, 별도 표기가 없으면 기본 환경)에서 
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+GB10 오케스트레이터 게이트 (14fa0d561, main 병합 후), `--profile test-fast --features cuda`, `--test-threads=1`: CI 스크립트, `cargo fmt --check`, clippy (`--lib --tests -D warnings`)가 통과한다. 통합 테스트 `cuda_gemm_rows_cp_smem` 1, `gemv_rows_direct_layouts` 1, `cuda_sdpa_determinism` 7 통과. lib 필터 nemotron_h 118, mtp_block_verify 10, mtp_policy 68, mellum 34, mtp_b1 4, speculative_burst 76, speculative_exactness 28, scheduler_burst_snapshot 8, prompt_cache 436, server::batch::scheduler 415, qwen3_5 79가 abort 없이 통과한다. ring 변경이 GB10의 2~8행 bf16/f16 matmul 전체에 닿기 때문에 필터 범위를 넓혔다.
 
 ---
 

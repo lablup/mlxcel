@@ -213,7 +213,7 @@ Not run: release profile, `mlxcel-core` unit tests, the 3-stage path, ROCm, Meta
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+Orchestrator gate on GB10 at 14fa0d561 (main merged in), `--profile test-fast --features cuda`, `--test-threads=1`: CI scripts, `cargo fmt --check` and clippy (`--lib --tests -D warnings`) pass. Integration tests `cuda_gemm_rows_cp_smem` 1, `gemv_rows_direct_layouts` 1 and `cuda_sdpa_determinism` 7 pass. Lib filters nemotron_h 118, mtp_block_verify 10, mtp_policy 68, mellum 34, mtp_b1 4, speculative_burst 76, speculative_exactness 28, scheduler_burst_snapshot 8, prompt_cache 436, server::batch::scheduler 415 and qwen3_5 79 pass with no abort. The wider filters were added because the ring change reaches every 2 to 8 row bf16/f16 matmul on GB10.
 
 ---
 
