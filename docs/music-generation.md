@@ -160,6 +160,7 @@ Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint and the de
 | Music | 10.8 s | 114.4 s |
 | Diffusion transformer | 4.2 s | 51.1 s |
 | Decoder | 4.3 s | 42.1 s |
+| Loudness | 0.3 s | 3.0 s |
 | Peak memory (MLX) | 8.9 GiB | 9.8 GiB |
 | `--estimate-memory` | 10.2 GiB | 11.6 GiB |
 
