@@ -1,0 +1,256 @@
+diff --git a/src/lib/mlxcel-core/src/ffi_tests.rs b/src/lib/mlxcel-core/src/ffi_tests.rs
+index d9949bb6..16db4c45 100644
+--- a/src/lib/mlxcel-core/src/ffi_tests.rs
++++ b/src/lib/mlxcel-core/src/ffi_tests.rs
+@@ -5659,6 +5659,59 @@ fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
+     }
+ }
+ 
++/// Two to eight activation rows against a 16-bit weight take the multi-row
++/// direct GEMV on compute capability 10.x (`gemv_direct_rows`, one weight row
++/// per CTA held in registers). Every row sums in the one-row kernel's order,
++/// so each row of a batched product is bit for bit that row's own vector
++/// product, whatever the batch; elsewhere the call goes to cuBLAS and only
++/// the reference bound is checked. Nine rows is past the kernel and is
++/// checked against the reference the same way.
++#[test]
++fn multi_row_vector_matmul_matches_each_row_alone() {
++    random_seed(3651);
++    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
++    let sm100 = crate::cuda_arch::cuda_compute_capability().is_some_and(|(major, _)| major >= 10);
++    for (k, dt) in [(5376, dtype::BFLOAT16), (8192, dtype::BFLOAT16), (4096, dtype::FLOAT16)] {
++        let n = 384;
++        let w = astype(&normal(&[n, k]), dt);
++        for m in [2, 3, 8, 9] {
++            let x = astype(&normal(&[m, k]), dt);
++            let out = matmul(&x, &transpose(&w));
++            let reference = matmul(
++                &astype(&x, dtype::FLOAT32),
++                &transpose(&astype(&w, dtype::FLOAT32)),
++            );
++            eval(&out);
++            eval(&reference);
++            let got = crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32));
++            let want = crate::utils::array_to_vec_f32(&reference);
++            assert_eq!(got.len(), (m * n) as usize);
++            let scale = want.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
++            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
++                assert!(
++                    (g - r).abs() <= 1.0e-2 * scale,
++                    "K={k} M={m} element {i}: {g} against reference {r}"
++                );
++            }
++            if sm100 && m <= 8 {
++                for row in 0..m {
++                    let xr = slice(&x, &[row, 0], &[row + 1, k]);
++                    let alone = matmul(&contiguous(&xr, false), &transpose(&w));
++                    eval(&alone);
++                    let alone = crate::utils::array_to_vec_f32(&astype(&alone, dtype::FLOAT32));
++                    let batched = &got[(row * n) as usize..((row + 1) * n) as usize];
++                    let differing = alone
++                        .iter()
++                        .zip(batched)
++                        .filter(|(a, b)| a.to_bits() != b.to_bits())
++                        .count();
++                    assert_eq!(differing, 0, "K={k} M={m} row {row}: {differing} of {n} differ");
++                }
++            }
++        }
++    }
++}
++
+ #[test]
+ fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
+     if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+index 3328a2e4..2a550967 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+@@ -465,6 +465,69 @@ inline RowLayout pick_row_layout(int K) {
+   return {0, 0};
+ }
+ 
++// [mlxcel] Up to eight activation rows against one contiguous weight: one
++// weight row per CTA in `pick_row_layout`'s layout, held in registers and
++// dotted with every activation row, so the weight is read once per step
++// instead of once per row (cuBLAS split-K reads it with a reduction pass at
++// these widths). Each output's summation order is `gemv_direct<T, bs, kt,
++// 1>`'s, so every row is bit for bit what that row alone gives.
++constexpr int kMultiRowMax = 8;
++template <typename T, int bs, int kt>
++__global__ __launch_bounds__(bs) void gemv_direct_rows(
++    const T* __restrict__ mat,
++    const T* __restrict__ vec,
++    T* __restrict__ out,
++    int rows,
++    int m_rows) {
++  constexpr int K = bs * kt * 8;
++  constexpr int warps = bs / WARP_SIZE;
++  __shared__ float partial[kMultiRowMax][warps];
++  const int row = blockIdx.x;
++  const int tid = threadIdx.x;
++  uint4 w[kt];
++  const T* r = mat + size_t(row) * K;
++#pragma unroll
++  for (int t = 0; t < kt; ++t) {
++    w[t] = load_stream(r + (t * bs + tid) * 8);
++  }
++#pragma unroll
++  for (int m = 0; m < kMultiRowMax; ++m) {
++    if (m < m_rows) {
++      const T* x = vec + size_t(m) * K;
++      float acc = 0.0f;
++#pragma unroll
++      for (int t = 0; t < kt; ++t) {
++        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (t * bs + tid) * 8));
++        acc += dot8<T>(w[t], xv);
++      }
++#pragma unroll
++      for (int k = WARP_SIZE / 2; k > 0; k /= 2) {
++        acc += __shfl_xor_sync(0xffffffff, acc, k);
++      }
++      if (tid % WARP_SIZE == 0) {
++        partial[m][tid / WARP_SIZE] = acc;
++      }
++    }
++  }
++  __syncthreads();
++  if (tid < m_rows) {
++    float v = 0.0f;
++#pragma unroll
++    for (int i = 0; i < warps; ++i) {
++      v += partial[tid][i];
++    }
++    out[size_t(tid) * rows + row] = static_cast<T>(v);
++  }
++}
++
++inline bool multi_row_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("MLXCEL_GEMV_MULTI_ROW");
++    return !(e && e[0] == '0' && e[1] == '\0');
++  }();
++  return on;
++}
++
+ inline bool row_layout_enabled() {
+   static const bool on = [] {
+     const char* e = std::getenv("MLXCEL_GEMV_ROW_CTA");
+@@ -513,6 +576,73 @@ bool can_use_gemv(int M, int N, int K, bool a_transposed, bool b_transposed) {
+   return (M == 1 && b_transposed) || (N == 1 && !a_transposed);
+ }
+ 
++// [mlxcel] `gemv_direct_rows` for 2 to 8 rows of `a` ([M, K], row-major)
++// against `b` stored as [N, K] (`b_transposed`), on sm_100 in
++// `pick_row_layout`'s layout. Returns false, encoding nothing, when the call
++// does not fit; the caller then takes cuBLAS. `MLXCEL_GEMV_MULTI_ROW=0`
++// turns it off.
++bool mlxcel_gemv_multi_row(
++    const array& a,
++    const array& b,
++    array& out,
++    int M,
++    int N,
++    int K,
++    bool a_transposed,
++    int64_t lda,
++    bool b_transposed,
++    int64_t ldb,
++    int64_t batch_count,
++    CommandEncoder& encoder) {
++  if (M < 2 || M > mlxcel_gemv::kMultiRowMax || batch_count != 1 || a_transposed ||
++      !b_transposed || lda != K || ldb != K || !out.flags().row_contiguous ||
++      !mlxcel_gemv::enabled() || !mlxcel_gemv::multi_row_enabled() ||
++      !mlxcel_gemv::row_layout_enabled() ||
++      encoder.device().compute_capability_major() < 10) {
++    return false;
++  }
++  if (out.dtype() != bfloat16 && out.dtype() != float16) {
++    return false;
++  }
++  if (a.dtype() != out.dtype() || b.dtype() != out.dtype()) {
++    return false;
++  }
++  const auto layout = mlxcel_gemv::pick_row_layout(K);
++  if (layout.bs == 0) {
++    return false;
++  }
++  bool done = false;
++  dispatch_inexact_types(out.dtype(), "gemv_multi_row", [&](auto type_tag) {
++    using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
++    if constexpr (
++        std::is_same_v<DataType, __nv_bfloat16> ||
++        std::is_same_v<DataType, __half>) {
++      const DataType* mat = gpu_ptr<DataType>(b);
++      const DataType* vec = gpu_ptr<DataType>(a);
++      if (!is_aligned<16>(mat) || !is_aligned<16>(vec)) {
++        return;
++      }
++      encoder.set_input_array(a);
++      encoder.set_input_array(b);
++      encoder.set_output_array(out);
++      done = mlxcel_gemv::dispatch_row_layout(layout, [&](auto bs_c, auto kt_c) {
++        constexpr int BS = decltype(bs_c)::value;
++        constexpr int KT = decltype(kt_c)::value;
++        encoder.add_kernel_node(
++            mlxcel_gemv::gemv_direct_rows<DataType, BS, KT>,
++            dim3(N),
++            dim3(BS),
++            mat,
++            vec,
++            gpu_ptr<DataType>(out),
++            N,
++            M);
++      });
++    }
++  });
++  return done;
++}
++
+ template <typename F>
+ void dispatch_n_per_thread(int n_per_thread, F&& f) {
+   switch (n_per_thread) {
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/matmul.cpp b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/matmul.cpp
+index 0c5d71ad..46935cbd 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/matmul.cpp
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/matmul.cpp
+@@ -21,6 +21,23 @@
+ #include <cstdlib>
+ #include <numeric>
+ 
++namespace mlx::core::cu {
++// [mlxcel] Defined in gemms/gemv.cu.
++bool mlxcel_gemv_multi_row(
++    const array& a,
++    const array& b,
++    array& out,
++    int M,
++    int N,
++    int K,
++    bool a_transposed,
++    int64_t lda,
++    bool b_transposed,
++    int64_t ldb,
++    int64_t batch_count,
++    CommandEncoder& encoder);
++} // namespace mlx::core::cu
++
+ namespace mlx::core {
+ 
+ namespace {
+@@ -130,6 +147,15 @@ void gemm_and_bias(
+     return;
+   }
+ 
++  // [mlxcel] 2 to 8 rows against a contiguous 16-bit weight on sm_100: the
++  // multi-row direct GEMV (gemms/gemv.cu), which reads the weight once.
++  if (!bias && !disable_gemv && alpha == 1.0f &&
++      cu::mlxcel_gemv_multi_row(
++          a, b, out, M, N, K, a_transposed, lda, b_transposed, ldb,
++          batch_count, encoder)) {
++    return;
++  }
++
+   // Invoke cublasLt
+   CublasGemm gemm(
+       encoder.device(),

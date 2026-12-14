@@ -116,8 +116,28 @@ impl BatchScheduler {
             seq.prefill_start_offset,
             self.snapshot_splits(seq),
             seq.prefill_offset,
-            self.prefill_chunk_for_tick(),
+            self.prefill_chunk_for_seq(seq),
             caps,
+        )
+    }
+
+    /// [`Self::prefill_chunk_for_tick`] for `seq`'s remaining span: while
+    /// others decode, a prompt just over the contended chunk runs as one
+    /// piece instead of being cut into a sliver tail
+    /// (`PrefillChunkPolicy::chunk_for_span`, Gemma 4 sm_100 report Step 65).
+    /// An override and a token budget size the piece as the tick does.
+    ///
+    /// Used by: `prefill_plan_for`, `start_chunked_prefill`.
+    pub(super) fn prefill_chunk_for_seq(&self, seq: &SequenceInfo) -> PrefillChunk {
+        if self.prefill_chunk_override.is_some() || self.budget_engaged() {
+            return self.prefill_chunk_for_tick();
+        }
+        let done = seq.prefill_offset.max(seq.prefill_start_offset);
+        let remaining = seq.prompt_tokens.len().saturating_sub(done);
+        self.prefill_chunk_policy.planned_chunk_for_span(
+            !self.active_batch.is_empty(),
+            remaining,
+            tail_merge_backend(),
         )
     }
 
@@ -340,7 +360,7 @@ impl BatchScheduler {
                 // Return the segment's intermediates to the allocator before
                 // the next piece runs; without this they stay resident through
                 // the rest of the prefill.
-                mlxcel_core::clear_memory_cache();
+                mlxcel_core::memory::clear_cache_between_steps();
                 continue;
             }
             if !all {
@@ -372,7 +392,7 @@ impl BatchScheduler {
     /// first piece starts after it.
     pub(super) fn start_chunked_prefill(&mut self, mut seq: SequenceInfo) {
         let plan = self.prefill_plan_for(&seq);
-        let selected_chunk = self.prefill_chunk_for_tick();
+        let selected_chunk = self.prefill_chunk_for_seq(&seq);
         let _span = tracing::info_span!(
             "chunked_prefill_start",
             seq_id = %seq.seq_id,
@@ -399,7 +419,7 @@ impl BatchScheduler {
                 return;
             }
         };
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
 
         tracing::debug!(
             "Chunked prefill: seq {} pieces {:?}..{}/{} tokens",
@@ -495,7 +515,7 @@ impl BatchScheduler {
         );
 
         if !decode_batch_live {
-            mlxcel_core::clear_memory_cache();
+            mlxcel_core::memory::clear_cache_between_steps();
         }
 
         if seq.prefill_offset < seq.prompt_tokens.len() {

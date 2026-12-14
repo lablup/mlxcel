@@ -2685,10 +2685,18 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
     let (scale2_dtype, scale2_shape, scale2_bytes) = bytes(&device, "layer.global_scale");
     assert_eq!((scale2_dtype, scale2_shape), (dtype::FLOAT32, vec![1]));
     assert_eq!(scale2_bytes, 0.37f32.to_le_bytes());
+    // The static activation scale stays for the W4A4 MLP where that is on
+    // (compute capability 10.x by default), and is dropped elsewhere.
+    let w4a4 = super::sanitize::nvfp4_w4a4_mlp_enabled();
     for weights in [&device, &host] {
-        for gone in ["weight_scale", "weight_scale_2", "input_scale", "biases"] {
+        for gone in ["weight_scale", "weight_scale_2", "biases"] {
             assert!(!weights.contains_key(&format!("layer.{gone}")), "{gone}");
         }
+        assert_eq!(
+            weights.contains_key("layer.input_scale"),
+            w4a4,
+            "input_scale"
+        );
     }
 
     // The negative NaN code stays as stored on the device route; the host
@@ -2750,6 +2758,41 @@ fn nvfp4_device_transcode_declines_a_scale_plane_of_the_wrong_shape() {
     let weight = weights.get("layer.weight").expect("weight kept");
     assert_eq!(mlxcel_core::array_dtype(weight), dtype::UINT8);
     assert!(!weights.contains_key("layer.global_scale"));
+}
+
+#[test]
+fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
+    use super::sanitize::{DenseAttnQuant, dense_attention_quant_mode_from};
+    assert_eq!(
+        dense_attention_quant_mode_from(Some("mxfp8")),
+        Some(DenseAttnQuant::Mxfp8)
+    );
+    assert_eq!(
+        dense_attention_quant_mode_from(Some(" NVFP4 ")),
+        Some(DenseAttnQuant::Nvfp4)
+    );
+    assert_eq!(dense_attention_quant_mode_from(Some("bf16")), None);
+    assert_eq!(dense_attention_quant_mode_from(Some("")), None);
+    assert_eq!(dense_attention_quant_mode_from(None), None);
+}
+
+/// W4A4 is the default for NVFP4 on compute capability 10.x (B200, B300),
+/// the only architecture its CUTLASS kernels are built for, and the switch
+/// turns it off.
+#[test]
+fn w4a4_mlp_is_on_by_default_on_sm100_only() {
+    use super::sanitize::w4a4_mlp_switch;
+    assert!(w4a4_mlp_switch(None, Some((10, 0))));
+    assert!(w4a4_mlp_switch(None, Some((10, 3))));
+    assert!(w4a4_mlp_switch(Some("1"), Some((10, 0))));
+    for off in ["0", "false", "OFF", " no "] {
+        assert!(!w4a4_mlp_switch(Some(off), Some((10, 0))), "{off}");
+    }
+    // GB10 (12.1), Hopper, and every non-CUDA backend keep W4A16.
+    assert!(!w4a4_mlp_switch(None, Some((12, 1))));
+    assert!(!w4a4_mlp_switch(None, Some((9, 0))));
+    assert!(!w4a4_mlp_switch(Some("1"), Some((12, 1))));
+    assert!(!w4a4_mlp_switch(None, None));
 }
 
 /// Issue #3239: both bf16-to-f16 funnels (`load_text_weights` and the VLM

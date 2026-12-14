@@ -20,6 +20,7 @@
 //! | [`paged_decode_v2_chunk`] | Metal + CUDA + ROCm | v2 paged-decode `pages_per_chunk` | Wired end to end (issue #898); reachable only when `MLXCEL_PAGED_ATTENTION_V2=1` selects the v2 path. |
 //! | [`cuda_kernel_knobs::QmmTileOp`] | CUDA | Blackwell qmm CTA `tile_m` | Wired, **unvalidated** (no CUDA host was available). |
 //! | [`cuda_kernel_knobs::QmvMultirowOp`] | CUDA | multirow-qmv row-window ceiling | Wired, **unvalidated** (no CUDA host was available). |
+//! | [`kernel_tactic_ops`] | CUDA | per-row-bucket head norm blocks, FP8 paged ring launch, Gemma norm layout | `mlxcel tune --kernels`; entries travel in tuning profiles. |
 //!
 //! [`paged_decode_v2_chunk`] is the consumer the reserved
 //! [`crate::autotune::OP_PAGED_DECODE_V2_KV_CHUNK`] name was held for. Nothing
@@ -29,6 +30,7 @@
 //! default tactic.
 
 pub mod cuda_kernel_knobs;
+pub mod kernel_tactic_ops;
 pub mod paged_decode_splits;
 pub mod paged_decode_v2_chunk;
 

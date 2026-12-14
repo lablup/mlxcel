@@ -136,6 +136,12 @@ impl QuantizationArgs {
     /// falling back to the root defaults for that field, rather than
     /// silently mis-routing the load (issue #691).
     fn quant_params_for(&self, prefix: &str) -> QuantizationParams {
+        // A dense projection requantized at load (`MLXCEL_DENSE_ATTN_QUANT`)
+        // uses its new block-float layout whatever the checkpoint declares.
+        if let Some((group_size, bits)) = crate::models::sanitize::dense_requantized_params(prefix)
+        {
+            return QuantizationParams { group_size, bits };
+        }
         let mut params = QuantizationParams {
             group_size: self.group_size as i32,
             bits: self.bits as i32,
@@ -429,6 +435,10 @@ impl TextConfig {
     }
 
     pub(crate) fn quant_params_for(&self, prefix: &str) -> QuantizationParams {
+        if let Some((group_size, bits)) = crate::models::sanitize::dense_requantized_params(prefix)
+        {
+            return QuantizationParams { group_size, bits };
+        }
         self.quantization
             .as_ref()
             .map(|q| q.quant_params_for(prefix))
@@ -690,6 +700,10 @@ impl RMSNormNoScale {
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         mlxcel_core::fast_rms_norm_no_weight(x, self.eps)
     }
+
+    pub(crate) fn eps(&self) -> f32 {
+        self.eps
+    }
 }
 
 struct SwitchGeGLU {
@@ -926,6 +940,96 @@ pub struct MLP {
     pub(crate) gate_proj: UnifiedLinear,
     pub(crate) up_proj: UnifiedLinear,
     pub(crate) down_proj: UnifiedLinear,
+    /// The W4A4 decode MLP's stacked gate/up plane and scalars,
+    /// present only on compute capability 10.x without `MLXCEL_NVFP4_W4A4_MLP=0`, and only when the checkpoint carries
+    /// ModelOpt input scales with gate and up sharing theirs.
+    pub(crate) w4a4: Option<W4a4Mlp>,
+}
+
+/// The W4A4 MLP's gate and up NVFP4 planes stacked into one (gate rows
+/// first), so one block-scaled GEMM computes both; `gate_proj` and `up_proj`
+/// become views into it, so the weights are not held twice. Also the static
+/// activation scales and the GEMM epilogue factors
+/// `alpha = input_scale * weight_scale_2` (gate and up share one).
+pub(crate) struct W4a4Mlp {
+    gate_up_w: UniquePtr<MlxArray>,
+    gate_up_s: UniquePtr<MlxArray>,
+    input_gate_up: UniquePtr<MlxArray>,
+    input_down: UniquePtr<MlxArray>,
+    alpha_gate_up: UniquePtr<MlxArray>,
+    alpha_down: UniquePtr<MlxArray>,
+}
+
+impl W4a4Mlp {
+    fn build(
+        weights: &WeightMap,
+        prefixes: [&str; 3],
+        gate_proj: &mut UnifiedLinear,
+        up_proj: &mut UnifiedLinear,
+    ) -> Option<Self> {
+        if !crate::models::sanitize::nvfp4_w4a4_mlp_enabled() {
+            return None;
+        }
+        let [gate, up, down] = prefixes;
+        let scalar = |key: String| -> Option<f32> {
+            let a = mlxcel_core::astype(weights.get(&key)?, mlxcel_core::dtype::FLOAT32);
+            mlxcel_core::eval(&a);
+            mlxcel_core::utils::array_to_vec_f32(&a).first().copied()
+        };
+        let in_gate = scalar(format!("{gate}.input_scale"))?;
+        let in_up = scalar(format!("{up}.input_scale"))?;
+        let in_down = scalar(format!("{down}.input_scale"))?;
+        let gs_gate = scalar(format!("{gate}.global_scale"))?;
+        let gs_up = scalar(format!("{up}.global_scale"))?;
+        let gs_down = scalar(format!("{down}.global_scale"))?;
+        // One GEMM epilogue factor serves gate and up only when they share it.
+        if in_gate != in_up || gs_gate != gs_up {
+            return None;
+        }
+        let (g, u) = (gate_proj.quantized_weight()?, up_proj.quantized_weight()?);
+        if g.mode != "nvfp4" || u.mode != "nvfp4" || g.biases.is_some() || u.biases.is_some() {
+            return None;
+        }
+        let (gw, uw) = (
+            mlxcel_core::array_shape(&g.weight),
+            mlxcel_core::array_shape(&u.weight),
+        );
+        let (gs, us) = (
+            mlxcel_core::array_shape(&g.scales),
+            mlxcel_core::array_shape(&u.scales),
+        );
+        if gw.len() != 2 || gw != uw || gs != us || gs.len() != 2 || gw[0] != gs[0] {
+            return None;
+        }
+        let rows = gw[0];
+        let gate_up_w = mlxcel_core::concatenate(&g.weight, &u.weight, 0);
+        let gate_up_s = mlxcel_core::concatenate(&g.scales, &u.scales, 0);
+        mlxcel_core::eval(&gate_up_w);
+        mlxcel_core::eval(&gate_up_s);
+        let view = |a: &MlxArray, lo: i32, hi: i32| {
+            let v = mlxcel_core::utils::slice_axis(a, 0, lo, hi);
+            mlxcel_core::eval(&v);
+            v
+        };
+        let gate_qw = gate_proj.quantized_weight_mut()?;
+        gate_qw.weight = view(&gate_up_w, 0, rows);
+        gate_qw.scales = view(&gate_up_s, 0, rows);
+        let up_qw = up_proj.quantized_weight_mut()?;
+        up_qw.weight = view(&gate_up_w, rows, 2 * rows);
+        up_qw.scales = view(&gate_up_s, rows, 2 * rows);
+        // Read through a pointer by the quantization kernel and the GEMM
+        // epilogue every decode step.
+        let f =
+            |v: f32| mlxcel_core::utils::device_resident(&mlxcel_core::from_slice_f32(&[v], &[1]));
+        Some(Self {
+            gate_up_w,
+            gate_up_s,
+            input_gate_up: f(in_gate),
+            input_down: f(in_down),
+            alpha_gate_up: f(in_gate * gs_gate),
+            alpha_down: f(in_down * gs_down),
+        })
+    }
 }
 
 fn dense_mlp_shared_quant_layout(
@@ -1064,6 +1168,28 @@ impl MLP {
             // because their bridge fallback remains eager rather than compiled.
             let single_token = mlxcel_core::array_shape(x)[1] == 1;
 
+            // W4A4 MLP (FP4 activations, on by default for ModelOpt NVFP4 on
+            // sm_100) at every row count: decode, batched decode and prefill,
+            // as vLLM and SGLang serve the checkpoint. Prefill took twice as
+            // long through dequantize + bf16 GEMM (Report Step 48). A shape
+            // or backend the kernels refuse falls through to W4A16.
+            if let Some(w) = &self.w4a4
+                && gate_qw.mode == "nvfp4"
+                && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
+                    x,
+                    &w.gate_up_w,
+                    &w.gate_up_s,
+                    &down_qw.weight,
+                    &down_qw.scales,
+                    &w.input_gate_up,
+                    &w.input_down,
+                    &w.alpha_gate_up,
+                    &w.alpha_down,
+                )
+            {
+                return out;
+            }
+
             if dense_mlp_scaled_fused_path_eligible(
                 any_sidecar,
                 !fused_global_scale_disabled(),
@@ -1141,25 +1267,30 @@ impl MLP {
         let gate_quant = config.quant_params_for(&gate_prefix);
         let up_quant = config.quant_params_for(&up_prefix);
         let down_quant = config.quant_params_for(&down_prefix);
+        let mut gate_proj = UnifiedLinear::from_weights(
+            weights,
+            &gate_prefix,
+            gate_quant.group_size,
+            gate_quant.bits,
+        )?;
+        let mut up_proj =
+            UnifiedLinear::from_weights(weights, &up_prefix, up_quant.group_size, up_quant.bits)?;
+        let w4a4 = W4a4Mlp::build(
+            weights,
+            [&gate_prefix, &up_prefix, &down_prefix],
+            &mut gate_proj,
+            &mut up_proj,
+        );
         Ok(Self {
-            gate_proj: UnifiedLinear::from_weights(
-                weights,
-                &gate_prefix,
-                gate_quant.group_size,
-                gate_quant.bits,
-            )?,
-            up_proj: UnifiedLinear::from_weights(
-                weights,
-                &up_prefix,
-                up_quant.group_size,
-                up_quant.bits,
-            )?,
+            gate_proj,
+            up_proj,
             down_proj: UnifiedLinear::from_weights(
                 weights,
                 &down_prefix,
                 down_quant.group_size,
                 down_quant.bits,
             )?,
+            w4a4,
         })
     }
 }
@@ -1328,6 +1459,40 @@ impl Experts {
             )?,
         })
     }
+}
+
+/// Whether a layer's q/k/v load as one concatenated plane. On by default on
+/// CUDA when the attention planes are dense (bf16 or f16, as in the ModelOpt
+/// NVFP4 checkpoints, which leave attention unquantized): one GEMM from
+/// 16 decode rows was 3 to 5% faster serving on Gemma 4 31B (B200, Report
+/// Step 88), and [`fused_qkv_min_rows`] keeps smaller batches on three GEMMs.
+/// Elsewhere, and for quantized planes, the separate projections stay the
+/// default: on Apple Silicon a concatenated projection measured slower on
+/// 26B/31B decode. `MLXCEL_GEMMA4_FUSED_QKV=1` or `=0` forces either way;
+/// the older `MLXCEL_GEMMA4_ENABLE_FUSED_QKV` (presence) still forces it on.
+fn fused_qkv_enabled(weights: &WeightMap, prefix: &str) -> bool {
+    if let Ok(v) = std::env::var("MLXCEL_GEMMA4_FUSED_QKV") {
+        return v == "1";
+    }
+    if std::env::var_os("MLXCEL_GEMMA4_ENABLE_FUSED_QKV").is_some() {
+        return true;
+    }
+    mlxcel_core::cuda_arch::cuda_compute_capability().is_some()
+        && weights.contains_key(&format!("{prefix}.q_proj.weight"))
+        && !weights.contains_key(&format!("{prefix}.q_proj.scales"))
+}
+
+/// Rows (batch x tokens) from which a fused q/k/v plane runs as one GEMM;
+/// fewer take three GEMMs on views of it ([`FusedQKVLinear::forward_rows`]).
+/// `MLXCEL_GEMMA4_FUSED_QKV_MIN_ROWS` overrides the default of 16.
+pub(crate) fn fused_qkv_min_rows() -> i64 {
+    static MIN_ROWS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *MIN_ROWS.get_or_init(|| {
+        std::env::var("MLXCEL_GEMMA4_FUSED_QKV_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+    })
 }
 
 enum AttentionProjection {
@@ -2354,9 +2519,14 @@ impl Attention {
         };
         let rope_offsets: Option<&[i32]> = divergent_rows.map(|ctx| ctx.ve);
 
+        // A fused projection yields k and v with q; keep them so the k/v
+        // branch below does not run the whole GEMV a second time (MLX does
+        // not merge two identical matmul nodes).
+        let mut fused_kv = None;
         let q_proj_out = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, _, _) = proj.forward(x);
+                let (q, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
+                fused_kv = Some((k, v));
                 q
             }
             AttentionProjection::Separate { q_proj, .. }
@@ -2381,7 +2551,21 @@ impl Attention {
             && l > 1
             && tree_positions.is_none()
             && rope_offsets.is_none();
-        let queries = if row_rope {
+        // The uniform path's head norms and rotation in two launches where
+        // the kernel runs (CUDA): q in one, k and v in the other, written in
+        // the `[B, H, L, D]` layout the cache and attention take.
+        let fused_heads = if !row_rope && tree_positions.is_none() && rope_offsets.is_none() {
+            self.fused_uniform_heads(x, &q_proj_out, fused_kv.as_ref(), b, offset)
+        } else {
+            None
+        };
+        let (fused_queries, fused_new_kv) = match fused_heads {
+            Some((q, k, v)) => (Some(q), Some((k, v))),
+            None => (None, None),
+        };
+        let queries = if let Some(queries) = fused_queries {
+            queries
+        } else if row_rope {
             self.head_rows_like_decode(&q_proj_out, &self.q_norm, self.n_heads, offset)
         } else if let Some(positions) = tree_positions {
             // Draft-tree verify: each node rotates at its own depth. Runs of
@@ -2464,8 +2648,19 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
 
-        let (new_keys, new_values) =
-            self.project_kv_tensors(x, b, l, offset, rope_offsets, tree_positions, row_rope);
+        let (new_keys, new_values) = match fused_new_kv {
+            Some(kv) => kv,
+            None => self.project_kv_tensors(
+                x,
+                fused_kv,
+                b,
+                l,
+                offset,
+                rope_offsets,
+                tree_positions,
+                row_rope,
+            ),
+        };
         if l == 1
             && mask.is_none()
             && !mtp_verify
@@ -2560,10 +2755,70 @@ impl Attention {
         self.o_proj.forward(&attn_out)
     }
 
+    /// [`mlxcel_core::layers::head_norm_rope_batched`] over the uniform path's
+    /// q, k and v at `offset`: `None` on a KV-shared layer, when the kernel
+    /// cannot run, or when `MLXCEL_HEAD_NORM_ROPE=0`. The k and v projections
+    /// built here for a separate-projection layer are lazy and only run when
+    /// the kernel does.
+    fn fused_uniform_heads(
+        &self,
+        x: &MlxArray,
+        q_proj_out: &MlxArray,
+        fused_kv: Option<&(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        b: i32,
+        offset: i32,
+    ) -> Option<(
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    )> {
+        if self.is_kv_shared_layer {
+            return None;
+        }
+        let k_norm = self.k_norm.as_ref()?;
+        let separate;
+        let (raw_keys, raw_values): (&MlxArray, &MlxArray) = match (&self.projection, fused_kv) {
+            (AttentionProjection::Fused(_), Some((k, v))) => (k, v),
+            (AttentionProjection::Separate { k_proj, v_proj, .. }, _) => {
+                let keys = k_proj.forward(x);
+                let values = if self.use_k_eq_v {
+                    None
+                } else {
+                    Some(v_proj.as_ref()?.forward(x))
+                };
+                separate = (keys, values);
+                (&*separate.0, separate.1.as_deref().unwrap_or(&*separate.0))
+            }
+            _ => return None,
+        };
+        let rope = match self.proportional_rope_freqs.as_deref() {
+            Some(freqs) => mlxcel_core::layers::HeadRope::Freqs(freqs),
+            None => mlxcel_core::layers::HeadRope::Base {
+                dims: self.rope_dims,
+                base: self.rope_theta,
+                scale: 1.0,
+            },
+        };
+        mlxcel_core::layers::head_norm_rope_batched(
+            q_proj_out,
+            raw_keys,
+            raw_values,
+            &self.q_norm,
+            k_norm,
+            Some(self.v_norm.eps()),
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            rope,
+            &vec![offset; b.max(0) as usize],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn project_kv_tensors(
         &self,
         x: &MlxArray,
+        fused_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
         b: i32,
         l: i32,
         offset: i32,
@@ -2573,7 +2828,10 @@ impl Attention {
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let (raw_keys, raw_values) = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (_, k, v) = proj.forward(x);
+                let (k, v) = fused_kv.unwrap_or_else(|| {
+                    let (_, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
+                    (k, v)
+                });
                 (k, Some(v))
             }
             AttentionProjection::Separate { k_proj, v_proj, .. } => {
@@ -2719,9 +2977,13 @@ impl Attention {
         let b = shape[0];
         let l = shape[1];
 
+        // One projection call for q, k and v (MLX does not merge two
+        // identical matmul nodes, so a second call would run it again).
+        let mut fused_kv = None;
         let q_proj_out = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, _, _) = proj.forward(x);
+                let (q, k, v) = proj.forward_rows(x, fused_qkv_min_rows());
+                fused_kv = Some((k, v));
                 q
             }
             AttentionProjection::Separate { q_proj, .. }
@@ -2751,8 +3013,8 @@ impl Attention {
         };
 
         let (raw_keys, raw_values) = match &self.projection {
-            AttentionProjection::Fused(proj) => {
-                let (_, k, v) = proj.forward(x);
+            AttentionProjection::Fused(_) => {
+                let (k, v) = fused_kv.take().expect("the q projection kept k and v");
                 (k, Some(v))
             }
             AttentionProjection::Separate { k_proj, v_proj, .. } => {
@@ -2909,24 +3171,25 @@ impl Attention {
             false
         };
 
-        // Gemma 4 matches mlx-lm's separate Q/K/V projection path by default.
-        // A concatenated QKV projection reduces QuantizedMatmul count, but on
-        // 26B/31B decode it adds slice-heavy graphs and measures slower.
+        // Separate Q/K/V projections by default, as in mlx-lm, except for
+        // dense planes on CUDA; see `fused_qkv_enabled`.
         //
         // KV-shared layers never compute their own K/V — they reuse the
         // full-length cache entries from an earlier non-shared layer (passed
         // in via the `shared_kv` argument to `forward`).  Constructing
         // k_proj/v_proj/k_norm for these layers wastes VRAM and mirrors what
         // upstream mlx-lm fixed in PR #1158 (commit 4f5cbd2).
-        let enable_fused_qkv = std::env::var_os("MLXCEL_GEMMA4_ENABLE_FUSED_QKV").is_some();
+        let enable_fused_qkv = fused_qkv_enabled(weights, prefix);
         let projection = if is_kv_shared_layer {
             // Only q_proj is needed; K/V come from the shared KV cache.
             AttentionProjection::KvShared {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
             }
         } else if use_k_eq_v {
@@ -2934,14 +3197,18 @@ impl Attention {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
                 k_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.k_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.k_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.k_proj", prefix)).bits,
                 )?,
                 v_proj: None,
             }
@@ -2960,20 +3227,26 @@ impl Attention {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
                 k_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.k_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.k_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.k_proj", prefix)).bits,
                 )?,
                 v_proj: Some(UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.v_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.v_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.v_proj", prefix)).bits,
                 )?),
             }
         };
@@ -2994,8 +3267,10 @@ impl Attention {
             o_proj: UnifiedLinear::from_weights(
                 weights,
                 &format!("{}.o_proj", prefix),
-                config.group_size(),
-                config.bits(),
+                config
+                    .quant_params_for(&format!("{}.o_proj", prefix))
+                    .group_size,
+                config.quant_params_for(&format!("{}.o_proj", prefix)).bits,
             )?,
             q_norm: RMSNorm::new(
                 get_weight_copy(weights, &format!("{}.q_norm.weight", prefix))?,
@@ -3199,7 +3474,7 @@ impl DecoderLayer {
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
     ) {
-        self.forward_with_profile(
+        let (h, stored_kv, _) = self.forward_with_profile(
             x,
             mask,
             cache,
@@ -3211,7 +3486,10 @@ impl DecoderLayer {
             None,
             false,
             false,
-        )
+            None,
+            None,
+        );
+        (h, stored_kv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3228,9 +3506,12 @@ impl DecoderLayer {
         tree_positions: Option<&[i32]>,
         mtp_verify: bool,
         capture_probe: bool,
+        normed_input: Option<UniquePtr<MlxArray>>,
+        next_norm: Option<&RMSNorm>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        Option<UniquePtr<MlxArray>>,
     ) {
         let mut timer = SubopTimer::new(profile_subops, layer_idx);
         // Mirror mlx-lm's `residual = x` aliasing by holding a reference to
@@ -3238,7 +3519,12 @@ impl DecoderLayer {
         // `mlxcel_core::copy` calls produced a MLX Copy primitive and a fresh
         // UniquePtr<MlxArray> per layer; both are wasted work since the
         // residual is only *read* by the final `add`.
-        let h_attn = self.input_layernorm.forward(x);
+        // The previous layer's fused post-feed-forward kernel may already have
+        // applied this layer's input norm to `x`.
+        let h_attn = match normed_input {
+            Some(normed) => normed,
+            None => self.input_layernorm.forward(x),
+        };
         timer.tick("input_layernorm", &h_attn);
         let (h_attn, stored_kv) = self.self_attn.forward_mtp(
             &h_attn,
@@ -3253,7 +3539,7 @@ impl DecoderLayer {
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "attention output", &h_attn);
         }
-        let h = self.finish_layer(
+        let (h, normed) = self.finish_layer_with_next(
             x,
             &h_attn,
             per_layer_input,
@@ -3261,8 +3547,9 @@ impl DecoderLayer {
             capture_probe,
             layer_idx,
             mtp_verify,
+            next_norm,
         );
-        (h, stored_kv)
+        (h, stored_kv, normed)
     }
 
     /// Everything after self-attention: post-attention norm and residual, the
@@ -3281,19 +3568,98 @@ impl DecoderLayer {
         layer_idx: usize,
         verify_block: bool,
     ) -> UniquePtr<MlxArray> {
-        let h_attn = self.post_attention_layernorm.forward(h_attn);
-        timer.tick("post_attention_layernorm", &h_attn);
-        let after_attn = mlxcel_core::add(x, &h_attn);
-        timer.tick("attn_residual_add", &after_attn);
-
-        let ffn_out = self.ffn_branch(
-            &after_attn,
+        self.finish_layer_with_next(
+            x,
+            h_attn,
+            per_layer_input,
             timer,
-            capture_probe.then_some(layer_idx),
+            capture_probe,
+            layer_idx,
             verify_block,
-        );
+            None,
+        )
+        .0
+    }
+
+    /// [`Self::finish_layer`] that, given the next decoder layer's input norm,
+    /// may also return that norm of the output, computed by the same fused
+    /// kernel as the post-feed-forward norm (CUDA). `None` in the second slot
+    /// means the next layer has to normalize its input itself.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_layer_with_next(
+        &self,
+        x: &MlxArray,
+        h_attn: &MlxArray,
+        per_layer_input: Option<&MlxArray>,
+        timer: &mut SubopTimer,
+        capture_probe: bool,
+        layer_idx: usize,
+        verify_block: bool,
+        next_norm: Option<&RMSNorm>,
+    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
+        // A dense layer on CUDA runs the post-attention norm, the residual add
+        // and the pre-feed-forward norm as one kernel, and the post-feed-forward
+        // norm, add and layer scalar as another (`gemma_norm.cpp`). The
+        // per-op timer and probe split is kept on the unfused path, which also
+        // serves every other backend and the MoE layers.
+        let fused_ok = self.router.is_none() && !timer.enabled && !capture_probe;
+        let fused_pre = if fused_ok {
+            mlxcel_core::layers::gemma_norm_add_norm(
+                h_attn,
+                x,
+                &self.post_attention_layernorm,
+                &self.pre_feedforward_layernorm,
+            )
+        } else {
+            None
+        };
+        let (after_attn, ffn_out) = if let Some((after_attn, h_norm)) = fused_pre {
+            let out = self.mlp.forward(&h_norm);
+            (after_attn, out)
+        } else {
+            let h_attn = self.post_attention_layernorm.forward(h_attn);
+            timer.tick("post_attention_layernorm", &h_attn);
+            let after_attn = mlxcel_core::add(x, &h_attn);
+            timer.tick("attn_residual_add", &after_attn);
+            let ffn_out = self.ffn_branch(
+                &after_attn,
+                timer,
+                capture_probe.then_some(layer_idx),
+                verify_block,
+            );
+            (after_attn, ffn_out)
+        };
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "MLP output", &ffn_out);
+        }
+
+        let has_per_layer_gate = self.per_layer_input_gate.is_some()
+            && self.per_layer_projection.is_some()
+            && self.post_per_layer_input_norm.is_some()
+            && per_layer_input.is_some();
+        if fused_ok
+            && !has_per_layer_gate
+            && let Some(next_norm) = next_norm
+            && let Some((h, normed)) = mlxcel_core::layers::gemma_norm_add_scale_norm(
+                &ffn_out,
+                &after_attn,
+                &self.post_feedforward_layernorm,
+                &self.layer_scalar,
+                next_norm,
+            )
+        {
+            return (h, Some(normed));
+        }
+        if fused_ok
+            && !has_per_layer_gate
+            && let Some(h) = mlxcel_core::layers::gemma_norm_add_scale(
+                &ffn_out,
+                &after_attn,
+                &self.post_feedforward_layernorm,
+                &self.layer_scalar,
+            )
+        {
+            return (h, None);
         }
 
         let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
@@ -3367,7 +3733,7 @@ impl DecoderLayer {
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "layer output", &h);
         }
-        h
+        (h, None)
     }
 
     /// Shared feed-forward stage: dense MLP branch plus (when present) the
@@ -3623,7 +3989,11 @@ impl DecoderLayer {
             } else {
                 None
             },
-            layer_scalar: get_weight_copy(weights, &format!("{}.layer_scalar", prefix))?,
+            // Read by the fused post-feed-forward norm every decode step.
+            layer_scalar: mlxcel_core::utils::device_resident(&*get_weight_copy(
+                weights,
+                &format!("{}.layer_scalar", prefix),
+            )?),
             layer_type: config.layer_type(layer_idx).to_string(),
         })
     }
@@ -4361,6 +4731,9 @@ impl Gemma4TextModel {
 
         let mut cur_l = l;
         let mut tail_trimmed = false;
+        // The next layer's input norm of `h`, when the layer that produced `h`
+        // computed it in its fused post-feed-forward kernel.
+        let mut normed_h: Option<UniquePtr<MlxArray>> = None;
 
         for (i, layer) in self.layers.iter().enumerate() {
             let mut shared_placeholder = SharedKvCachePlaceholder::default();
@@ -4392,6 +4765,7 @@ impl Gemma4TextModel {
                 )
             {
                 h = slice_axis(&h, 1, p, p + 1);
+                normed_h = None;
                 if let Some(inputs) = per_layer_inputs.as_mut() {
                     *inputs = slice_axis(inputs, 1, p, p + 1);
                 }
@@ -4445,7 +4819,18 @@ impl Gemma4TextModel {
             } else {
                 None
             };
-            let (next_h, stored_kv) = if let Some(offsets) = row_offsets.as_deref() {
+            // The fused norm is bit-identical to the next layer's own
+            // `input_layernorm` (same launch shape and reduction as MLX's
+            // kernel). Not handed to the layer that may trim the tail first
+            // (its input changes shape there), nor across the per-row verify
+            // path.
+            let next_norm = self.layers.get(i + 1).and_then(|next| {
+                let trims = trim_row.is_some() && i + 1 == self.config.first_kv_shared_layer_idx();
+                (!trims && row_offsets.is_none() && !profile_per_layer)
+                    .then_some(&next.input_layernorm)
+            });
+            let normed_input = normed_h.take();
+            let (next_h, stored_kv, next_normed) = if let Some(offsets) = row_offsets.as_deref() {
                 let (next_h, stored_kv, inexact) = layer.forward_verify_rows(
                     &h,
                     cache,
@@ -4457,7 +4842,7 @@ impl Gemma4TextModel {
                 if inexact && let Some(s) = sinks.as_mut() {
                     s.row_verify_inexact = true;
                 }
-                (next_h, stored_kv)
+                (next_h, stored_kv, None)
             } else {
                 layer.forward_with_profile(
                     &h,
@@ -4477,9 +4862,12 @@ impl Gemma4TextModel {
                             has_padding || divergent_verify,
                         ),
                     sinks.as_ref().is_some_and(|s| s.capture_probe),
+                    normed_input,
+                    next_norm,
                 )
             };
             h = next_h;
+            normed_h = next_normed;
             if let Some(start) = layer_build_start {
                 eprintln!(
                     "[LAYER_BUILD {:02}] type={} seq_len={} ms={:.3}",
@@ -5007,6 +5395,18 @@ fn text_prefill_masks<C: Gemma4LayerCache>(
 /// `MLXCEL_GEMMA4_NO_KV_SHARED_TAIL_TRIM=1` disables the issue #2410 trim,
 /// matching the `MLXCEL_*` kill switches the rest of the Gemma 4 runtime keeps
 /// for A/B traces of a branch that should be numerically neutral.
+/// The server prefills a cohort of concurrent prompts as one `[B, L]`
+/// forward; `MLXCEL_GEMMA4_COHORT_PREFILL=0` turns that off. Off by default
+/// until Step 81 of the Gemma 4 sm_100 report: on its own it lowered c=8
+/// throughput by about 5% (Step 59), because a wave's first request was
+/// prefilled alone and every later wave stayed split. With the idle-wake
+/// admission window (Step 80) and the cohort prefill caps, c=8 512x128 went
+/// from about 811 to 844.5 tok/s and 2048x128 from 211.6 to 388.5 tok/s.
+pub(crate) fn cohort_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MLXCEL_GEMMA4_COHORT_PREFILL").as_deref() != Ok("0"))
+}
+
 fn kv_shared_tail_trim_disabled() -> bool {
     std::env::var("MLXCEL_GEMMA4_NO_KV_SHARED_TAIL_TRIM").as_deref() == Ok("1")
 }
@@ -5353,6 +5753,34 @@ impl Gemma4Model {
     /// Tied LM head plus the optional final-logit softcap, applied to the
     /// `last_pos` row of `hidden` only. Both are per-position operations, so
     /// the row equals the same row of the full-sequence logits.
+    /// Logits `[B, 1, vocab]` of a multi-row prefill, row `r` at
+    /// `positions[r]`: the full text forward, then each row's hidden state at
+    /// its own position through the LM head (a right-padded cohort whose rows
+    /// end at different positions).
+    ///
+    /// Used by: Gemma 4 batched prefill (`forward_layer_state_with_vlm_inputs`).
+    fn forward_rows_last_with_caches<C: Gemma4LayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [C],
+        positions: &[usize],
+    ) -> UniquePtr<MlxArray> {
+        let hidden = self.text_model.forward_with_speculative_sinks(
+            input_ids, None, caches, None, None, None, None, false, None, None, None, None,
+        );
+        let width = *mlxcel_core::array_shape(&hidden).last().unwrap_or(&0);
+        let rows: Vec<UniquePtr<MlxArray>> = positions
+            .iter()
+            .enumerate()
+            .map(|(r, &p)| {
+                let (r, p) = (r as i32, p as i32);
+                mlxcel_core::slice(&hidden, &[r, p, 0], &[r + 1, p + 1, width])
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = rows.iter().map(|row| row.as_ref().unwrap()).collect();
+        self.logits_at(&mlxcel_core::concatenate_many(&refs, 0), 0)
+    }
+
     fn logits_at(&self, hidden: &MlxArray, last_pos: usize) -> UniquePtr<MlxArray> {
         let last = mlxcel_core::generate::logits_at_position(hidden, last_pos);
         let mut logits = self.text_model.embed_tokens.as_linear(&last);
@@ -6301,14 +6729,51 @@ impl Gemma4Wrapper {
         }
         if shape[1] != 1 || request.mask.is_some() {
             if request.input_embeddings.is_some()
-                || request.last_pos.is_some()
                 || per_layer_inputs.is_some()
                 || bidirectional_block_ids.is_some()
             {
-                return Err(
-                    "Gemma 4 forward: a multi-row batch takes token ids and returns every position"
-                        .to_string(),
-                );
+                return Err("Gemma 4 forward: a multi-row batch takes token ids only".to_string());
+            }
+            // A cold, unmasked cohort (equal-length prompts with no adopted
+            // prefix) runs as one `[B, L]` forward: every dense op sees
+            // `B * L` rows and only the cache write splits by row.
+            // A right-padded cohort needs no mask (the pads follow every real
+            // token and the scheduler rewinds them); each row is then sampled
+            // at its own last real position.
+            let row_last_pos = request
+                .row_last_pos
+                .filter(|positions| positions.len() == rows.len());
+            let shared_last = match row_last_pos {
+                Some([first, rest @ ..]) if rest.iter().all(|p| p == first) => Some(*first),
+                Some(_) => None,
+                None => request.last_pos,
+            };
+            if shape[1] != 1
+                && request.mask.is_none()
+                && let Some(mut layers) = batched::CohortLayer::transpose(rows)
+            {
+                return Ok(match (shared_last, row_last_pos) {
+                    (Some(last_pos), _) => self.model.forward_last_with_caches_and_embeddings(
+                        request.input_ids,
+                        None,
+                        &mut layers,
+                        None,
+                        None,
+                        last_pos,
+                    ),
+                    (None, Some(positions)) => self.model.forward_rows_last_with_caches(
+                        request.input_ids,
+                        &mut layers,
+                        positions,
+                    ),
+                    (None, None) => self.model.forward_with_caches_and_embeddings(
+                        request.input_ids,
+                        None,
+                        &mut layers,
+                        None,
+                        None,
+                    ),
+                });
             }
             let mut result: Option<UniquePtr<MlxArray>> = None;
             for (row_idx, state) in rows.iter_mut().enumerate() {
@@ -6317,7 +6782,12 @@ impl Gemma4Wrapper {
                     &[row_idx as i32, 0],
                     &[row_idx as i32 + 1, shape[1]],
                 );
-                let logits = self.forward_layer_state_row(&input, request, state, None, None);
+                let row_request = request.with_last_pos(
+                    row_last_pos
+                        .map(|positions| positions[row_idx])
+                        .or(request.last_pos),
+                );
+                let logits = self.forward_layer_state_row(&input, &row_request, state, None, None);
                 result = Some(match result {
                     Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
                     None => logits,
@@ -7550,6 +8020,33 @@ impl LanguageModel for Gemma4Wrapper {
     /// norms, dense/MoE feed-forward work and the LM head across the batch;
     /// only cache append and attention reduction stay row-local.
     fn supports_batching(&self) -> bool {
+        true
+    }
+
+    /// Cold cohorts run as one `[B, L]` forward over the rows' layer state
+    /// (`CohortLayer`, Report Step 59); anything else in a cohort falls back
+    /// to the row loop. Opt-in, see [`cohort_prefill_enabled`].
+    fn supports_batched_prefill(&self) -> bool {
+        cohort_prefill_enabled()
+    }
+
+    fn supports_cohort_last_row(&self) -> bool {
+        true
+    }
+
+    /// Cohorts of different prompt lengths right-pad to one length: the
+    /// scheduler rewinds each row's pad positions out of its layer state
+    /// (`LayerState::rewind_padded_prefill`), which the model-owned caches of
+    /// #1335 could not do. Single-prompt tile padding stays off
+    /// (`supports_padded_prefill` below).
+    fn supports_padded_cohort_prefill(&self) -> bool {
+        true
+    }
+
+    /// Right padding needs no mask: causal attention never lets a real
+    /// position see a later pad. Read only where padding is allowed, which
+    /// for Gemma 4 is the batched-prefill cohort.
+    fn supports_maskless_padded_prefill(&self) -> bool {
         true
     }
 

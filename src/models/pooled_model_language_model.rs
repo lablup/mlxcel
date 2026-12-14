@@ -535,6 +535,14 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         self.model.supports_batched_prefill()
     }
 
+    fn supports_cohort_last_row(&self) -> bool {
+        self.model.supports_cohort_last_row()
+    }
+
+    fn supports_padded_cohort_prefill(&self) -> bool {
+        self.model.supports_padded_cohort_prefill()
+    }
+
     fn supports_padded_prefill(&self) -> bool {
         self.model.supports_padded_prefill()
     }

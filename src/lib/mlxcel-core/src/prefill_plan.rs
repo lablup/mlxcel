@@ -134,6 +134,42 @@ impl PrefillChunkPolicy {
     ) -> PrefillChunk {
         PrefillChunk::decide_on(self.chunk(others_decoding), !self.is_adaptive(), backend)
     }
+
+    /// [`Self::chunk`] for a prefill with `remaining` tokens still to
+    /// forward. While others decode, a span no longer than one and a half
+    /// contended chunks takes the alone chunk instead: cutting it would leave
+    /// a tail under half a chunk, which saves the live rows almost nothing
+    /// but parks the sequence for a grant interval of decode ticks before
+    /// that tail runs. A 526-token prompt admitted next to seven decoding
+    /// rows went 512 + 14 and trailed its wave by about 130 ms on B200,
+    /// which kept every later wave split 7 + 1 (Gemma 4 report, Step 65).
+    #[must_use]
+    pub fn chunk_for_span(&self, others_decoding: bool, remaining: usize) -> usize {
+        let chunk = self.chunk(others_decoding);
+        if others_decoding && chunk > 0 && remaining <= chunk + chunk / 2 {
+            self.alone.max(chunk)
+        } else {
+            chunk
+        }
+    }
+
+    /// [`Self::planned_chunk`] sized by [`Self::chunk_for_span`]: the span
+    /// rule picks the length and [`PrefillChunk::decide_on`] the short-tail
+    /// merge, so a span that runs at the alone chunk merges exactly as an
+    /// idle tick's plan would.
+    #[must_use]
+    pub fn planned_chunk_for_span(
+        &self,
+        others_decoding: bool,
+        remaining: usize,
+        backend: crate::hardware::GpuBackendKind,
+    ) -> PrefillChunk {
+        PrefillChunk::decide_on(
+            self.chunk_for_span(others_decoding, remaining),
+            !self.is_adaptive(),
+            backend,
+        )
+    }
 }
 
 /// The share of a chunk a trailing piece must fill to stay a piece of its

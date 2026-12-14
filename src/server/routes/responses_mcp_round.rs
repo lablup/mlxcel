@@ -232,16 +232,17 @@ pub(super) struct RoundOutput {
 }
 
 /// Generate one model turn on the calling (blocking) thread, streaming its
-/// reasoning and message items through `events`. `parse_tools` says whether
-/// the turn's tool calls are parsed, so a bare `<function=` block is
-/// suppressed from the streamed message as the parse drops it (#3959).
+/// reasoning and message items through `events`. `parse_tools` holds the
+/// request's tools when the turn's tool calls are parsed, so a bare
+/// `<function=` block is suppressed from the streamed message as the parse
+/// drops it (#3959, #3968).
 pub(super) fn run_round(
     state: &AppState,
     live: &LiveSettings,
     generation: PreparedGeneration,
     cancelled: CancellationToken,
     events: &mut LoopEvents<'_>,
-    parse_tools: bool,
+    parse_tools: Option<&[crate::server::types::request::Tool]>,
 ) -> anyhow::Result<RoundOutput> {
     let PreparedGeneration {
         prepared,

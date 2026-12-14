@@ -1,0 +1,47 @@
+diff --git a/src/lib/mlxcel-core/src/utils.rs b/src/lib/mlxcel-core/src/utils.rs
+index f6127304..7425db67 100644
+--- a/src/lib/mlxcel-core/src/utils.rs
++++ b/src/lib/mlxcel-core/src/utils.rs
+@@ -195,6 +195,39 @@ pub fn materialized_axis_tail(x: &MlxArray, axis: usize, n_keep: i32) -> UniqueP
+     tail
+ }
+ 
++/// Starts evaluating a prefill's hidden state every
++/// `MLXCEL_PREFILL_EVAL_EVERY` layers (off at 0, the default), so the GPU runs
++/// the front of the stack while the host is still building the graph for the
++/// rest of it. A long prefill otherwise left the GPU idle for the whole graph
++/// build (about 2 ms for Gemma 4 31B's 60 layers). Forwards under
++/// [`PREFILL_EVAL_MIN_ROWS`] rows and the last layer are left alone; a failure
++/// is deferred to the next [`crate::try_eval`] like [`schedule_prefill_state`].
++///
++/// Used by: Gemma4
++pub fn schedule_prefill_layer_output(hidden: &MlxArray, rows: i32, layer_idx: usize, total_layers: usize) {
++    static EVERY: OnceLock<usize> = OnceLock::new();
++    let every = *EVERY.get_or_init(|| {
++        std::env::var("MLXCEL_PREFILL_EVAL_EVERY")
++            .ok()
++            .and_then(|v| v.trim().parse::<usize>().ok())
++            .unwrap_or(PREFILL_EVAL_EVERY_DEFAULT)
++    });
++    if every == 0 || rows < PREFILL_EVAL_MIN_ROWS || layer_idx + 1 >= total_layers {
++        return;
++    }
++    if (layer_idx + 1).is_multiple_of(every) {
++        crate::deferred_eval::async_eval_or_defer(hidden);
++    }
++}
++
++/// Layers between the evaluations [`schedule_prefill_layer_output`] starts.
++pub const PREFILL_EVAL_EVERY_DEFAULT: usize = 0;
++
++/// Fewest rows a forward needs before [`schedule_prefill_layer_output`]
++/// starts evaluating mid-forward: decode steps and short verify blocks run as
++/// one graph (and inside captured step graphs), so they never split.
++pub const PREFILL_EVAL_MIN_ROWS: i32 = 64;
++
+ /// Starts evaluating a recurrent state computed from a long prefill so its
+ /// full-length inputs are released once the layer's consumers run (see
+ /// [`materialized_state_tail`]). No-op below [`STATE_TAIL_EAGER_MIN_ROWS`] rows.
+# Plus, in Gemma 4's layer loop (src/models/gemma4.rs, after `pipeline_hint(&h, i, n_layers);`):
+#     mlxcel_core::utils::schedule_prefill_layer_output(&h, cur_l, i, n_layers);
+# Parked (Report Step 69): every 8 or 15 layers measured within noise at c=8 (805/805 and 808/808 tok/s against 797/806), prefill-step GPU idle 7.5 to 8.8 ms on every arm.

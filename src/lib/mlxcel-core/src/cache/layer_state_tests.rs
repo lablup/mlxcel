@@ -433,3 +433,50 @@ fn attention_over_a_composite_layer_is_a_table_mismatch() {
     let q = kv(1, 0.0);
     let _ = KvAttention::attend(&mut composite, &q, kv(1, 0.0), kv(1, 0.0), 1.0, None);
 }
+
+fn values_f32(arr: &MlxArray) -> Vec<f32> {
+    crate::utils::array_to_vec_f32(arr)
+}
+
+fn batch_kv(rows: i32, len: i32) -> UniquePtr<MlxArray> {
+    let data: Vec<f32> = (0..rows * len * 4).map(|i| i as f32).collect();
+    crate::from_slice_f32(&data, &[rows, 1, len, 4])
+}
+
+#[test]
+fn a_cohort_write_lands_each_batch_row_in_its_own_layer_state() {
+    for kind in [LayerStateKind::Full, LayerStateKind::sliding(WINDOW)] {
+        let mut a = LayerState::new(&kind, KVCacheMode::Fp16);
+        let mut b = LayerState::new(&kind, KVCacheMode::Fp16);
+        assert!(LayerState::rows_are_cold_and_alike(&[&a, &b]));
+        let keys = batch_kv(2, 3);
+        let values = crate::multiply_scalar(&keys, 2.0);
+        let (k, v) = LayerState::update_and_fetch_rows(&mut [&mut a, &mut b], &keys, &values)
+            .expect("attention storage");
+        assert_eq!(crate::array_shape(&k), vec![2, 1, 3, 4], "{kind:?}");
+        assert_eq!(values_f32(&k), values_f32(&keys), "{kind:?}");
+        assert_eq!(values_f32(&v), values_f32(&values), "{kind:?}");
+        assert_eq!((a.offset(), b.offset()), (3, 3), "{kind:?}");
+
+        // The next single-row append sees exactly its own row's prefix.
+        let (k_b, _) = b.update_and_fetch(kv(1, 100.0), kv(1, 100.0)).unwrap();
+        let mut expected = values_f32(&keys)[12..].to_vec();
+        expected.extend((0..4).map(|i| 100.0 + i as f32));
+        assert_eq!(values_f32(&k_b), expected, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_cohort_needs_cold_rows_of_one_storage() {
+    let mut warm = LayerState::new(&LayerStateKind::Full, KVCacheMode::Fp16);
+    warm.update_and_fetch(kv(2, 0.0), kv(2, 0.0)).unwrap();
+    let cold = LayerState::new(&LayerStateKind::Full, KVCacheMode::Fp16);
+    let sliding = LayerState::new(&LayerStateKind::sliding(WINDOW), KVCacheMode::Fp16);
+    assert!(!LayerState::rows_are_cold_and_alike(&[&cold, &warm]));
+    assert!(!LayerState::rows_are_cold_and_alike(&[&cold, &sliding]));
+    assert!(!LayerState::rows_are_cold_and_alike(&[]));
+    let mut empty = LayerState::Empty;
+    assert!(
+        LayerState::update_and_fetch_rows(&mut [&mut empty], &kv(1, 0.0), &kv(1, 0.0)).is_none()
+    );
+}

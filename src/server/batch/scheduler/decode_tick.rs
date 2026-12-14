@@ -476,8 +476,10 @@ impl BatchScheduler {
     /// already rejects penalties/token-history, token bias, structured-output
     /// masks, thinking-budget overrides, and per-token logprobs) and further
     /// requires a trimmable KV tail (dense or pool-backed paged; model-owned
-    /// SSM / hybrid / mixed-cache backends stay synchronous), no
-    /// `--max-kv-size`, no kind-specific speculative dispatch (MTP / DFlash
+    /// SSM / hybrid / mixed-cache backends stay synchronous), no KV bound
+    /// that trims (`--max-kv-size` or the per-slot context with
+    /// `--context-shift`; a bound that only stops the row keeps the
+    /// pipeline), no kind-specific speculative dispatch (MTP / DFlash
     /// drive their own loop; prompt lookup keeps the pipeline for ticks where
     /// no row proposes, #2255), and `MLXCEL_FORCE_SYNC` unset.
     pub(super) fn lookahead_params(&self, seq_ids: &[SequenceId]) -> Option<FusedSampleParams> {
@@ -512,9 +514,17 @@ impl BatchScheduler {
         if self.lookahead_force_sync {
             return false;
         }
-        // --max-kv-size trims the live window mid-decode (trim_front); keep
-        // those runs synchronous so the speculative +1 accounting stays simple.
-        if self.max_kv_size.is_some() {
+        // With context shifting on, the KV bound trims the live window
+        // mid-decode (trim_front); keep those runs synchronous so the
+        // speculative +1 accounting stays simple. Without it (the default)
+        // the bound never trims: the finish step stops the row at the bound
+        // (`ContextBound::stop_due`), which the pipeline runs on every
+        // committed token, and the one speculative append past the stopping
+        // token stays below the bound and is unwound like any other. The
+        // server sets the bound from `--ctx-size / --parallel` whenever
+        // slots are split, so gating on the bound alone kept every such
+        // deployment off the pipeline, decode graphs included.
+        if self.max_kv_size.is_some() && self.context_retention.context_shift {
             return false;
         }
         for &seq_id in seq_ids {
@@ -1407,10 +1417,14 @@ impl BatchScheduler {
             .collect();
 
         let has_completed = !finished_ids.is_empty();
+        // Every finished row's result goes out before any row's KV is donated
+        // to the prompt cache: a donation costs about 0.13 ms a sequence on
+        // this thread (Gemma 4 31B), so interleaving them held the last of 64
+        // rows finishing on one step back by about 8 ms, which the client's
+        // next requests then waited for (Gemma 4 sm_100 report, Step 99).
+        let mut sent = Vec::with_capacity(finished_ids.len());
         for id in finished_ids {
             if let Some(mut seq) = self.active_batch.remove(id) {
-                let tokens_generated = seq.generated_tokens.len();
-
                 // Forward the incremental detokenizer's held tail as one final
                 // token event before Done, so streaming clients are not missing
                 // text the non-streaming result.text still carries (issue #633).
@@ -1436,7 +1450,12 @@ impl BatchScheduler {
                     seq.close_text_stream(tail);
                     self.send_finished_result(&mut seq, cached, speculative);
                 }
-
+                sent.push((id, seq));
+            }
+        }
+        for (id, seq) in sent {
+            {
+                let tokens_generated = seq.generated_tokens.len();
                 // donate the full KV cache back to
                 // the prompt-cache store on *healthy* finishes (Stop /
                 // StopSequence / Length / Cancelled) so the next turn of the

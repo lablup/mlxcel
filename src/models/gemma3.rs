@@ -557,6 +557,44 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
+    /// `h = clip_residual(x, post_attention_layernorm(attn))` and
+    /// `pre_feedforward_layernorm(h)`, as one fused CUDA kernel when it can
+    /// run. The fused add rounds an f16 overflow to infinity where the clip
+    /// saturates at 65504, so f16 activations keep the separate ops; at every
+    /// other dtype the clip is a plain add and the kernel is bit-identical.
+    pub(crate) fn post_attention(
+        &self,
+        x: &MlxArray,
+        attn: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if mlxcel_core::array_dtype(x) != mlxcel_core::dtype::FLOAT16
+            && let Some(fused) = mlxcel_core::layers::gemma_rms_norm_add_norm(
+                attn,
+                x,
+                &self.post_attention_layernorm,
+                &self.pre_feedforward_layernorm,
+            )
+        {
+            return fused;
+        }
+        let h =
+            mlxcel_core::compiled_clip_residual(x, &self.post_attention_layernorm.forward(attn));
+        let normed = self.pre_feedforward_layernorm.forward(&h);
+        (h, normed)
+    }
+
+    /// `clip_residual(h, post_feedforward_layernorm(ff))`, fused under the
+    /// same conditions as [`Self::post_attention`].
+    pub(crate) fn post_feedforward(&self, h: &MlxArray, ff: &MlxArray) -> UniquePtr<MlxArray> {
+        if mlxcel_core::array_dtype(h) != mlxcel_core::dtype::FLOAT16
+            && let Some(out) =
+                mlxcel_core::layers::gemma_rms_norm_add(ff, h, &self.post_feedforward_layernorm)
+        {
+            return out;
+        }
+        mlxcel_core::compiled_clip_residual(h, &self.post_feedforward_layernorm.forward(ff))
+    }
+
     pub(crate) fn forward(
         &self,
         x: &MlxArray,
@@ -566,14 +604,11 @@ impl TransformerBlock {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
-        let post_attn_normed = self.post_attention_layernorm.forward(&attn_out);
-        let h = mlxcel_core::compiled_clip_residual(x, &post_attn_normed);
+        let (h, normed) = self.post_attention(x, &attn_out);
 
         // Pre-norm FFN
-        let normed = self.pre_feedforward_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
-        let post_ff_normed = self.post_feedforward_layernorm.forward(&ff_out);
-        mlxcel_core::compiled_clip_residual(&h, &post_ff_normed)
+        self.post_feedforward(&h, &ff_out)
     }
 
     fn forward_batched_decode<C: SlidingLayerCache>(
@@ -583,13 +618,9 @@ impl TransformerBlock {
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_batched_decode(&normed, caches);
-        let post_attn_normed = self.post_attention_layernorm.forward(&attn_out);
-        let h = mlxcel_core::compiled_clip_residual(x, &post_attn_normed);
-
-        let normed = self.pre_feedforward_layernorm.forward(&h);
+        let (h, normed) = self.post_attention(x, &attn_out);
         let ff_out = self.mlp.forward(&normed);
-        let post_ff_normed = self.post_feedforward_layernorm.forward(&ff_out);
-        mlxcel_core::compiled_clip_residual(&h, &post_ff_normed)
+        self.post_feedforward(&h, &ff_out)
     }
 
     pub fn from_weights(

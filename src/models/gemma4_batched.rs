@@ -20,11 +20,13 @@
 
 use std::collections::HashMap;
 
+use mlxcel_core::cache::LayerState;
+use mlxcel_core::layers::RotatingKVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{
-    Attention, AttentionProjection, DecoderLayer, Gemma4LayerCache, Gemma4Model, Gemma4TextModel,
-    SubopTimer, slice_layer_input,
+    Attention, AttentionProjection, CacheInterface, DecoderLayer, Gemma4LayerCache, Gemma4Model,
+    Gemma4TextModel, SubopTimer, slice_layer_input,
 };
 
 struct SharedKvRow {
@@ -86,7 +88,7 @@ impl Attention {
         };
         let (raw_queries, raw_keys, raw_values) = match &self.projection {
             AttentionProjection::Fused(projection) => {
-                let (q, k, v) = projection.forward(x);
+                let (q, k, v) = projection.forward_rows(x, super::fused_qkv_min_rows());
                 (q, Some(k), Some(v))
             }
             AttentionProjection::Separate {
@@ -101,7 +103,41 @@ impl Attention {
             }
             AttentionProjection::KvShared { q_proj } => (q_proj.forward(x), None, None),
         };
-        let queries = self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets);
+        // Q/K/V head norms and the Q/K rotation in one launch where the
+        // kernel runs (CUDA); the separate ops below otherwise.
+        let mut fused_heads = None;
+        if shared_kv.is_none()
+            && let (Some(raw_keys), Some(k_norm)) = (raw_keys.as_deref(), self.k_norm.as_ref())
+        {
+            let rope = match self.proportional_rope_freqs.as_deref() {
+                Some(freqs) => mlxcel_core::layers::HeadRope::Freqs(freqs),
+                None => mlxcel_core::layers::HeadRope::Base {
+                    dims: self.rope_dims,
+                    base: self.rope_theta,
+                    scale: 1.0,
+                },
+            };
+            fused_heads = mlxcel_core::layers::head_norm_rope_batched(
+                &raw_queries,
+                raw_keys,
+                raw_values.as_deref().unwrap_or(raw_keys),
+                &self.q_norm,
+                k_norm,
+                Some(self.v_norm.eps()),
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                rope,
+                &offsets,
+            );
+        }
+        let (queries, mut fused_kv) = match fused_heads {
+            Some((q, k, v)) => (q, Some((k, v))),
+            None => (
+                self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets),
+                None,
+            ),
+        };
 
         // A decode-graph step of a checkpoint with no KV-shared layer does not
         // keep the donor rows: nothing reads them, and producing them takes
@@ -120,19 +156,25 @@ impl Attention {
             }
             concatenate_rows(outputs)
         } else {
-            let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
-            let k_norm = self
-                .k_norm
-                .as_ref()
-                .expect("non-shared Gemma 4 attention needs k_norm");
-            let keys = self.heads_batched_decode(&raw_keys, k_norm, self.n_kv_heads, &offsets);
-            let raw_values = raw_values.as_deref().unwrap_or(&raw_keys);
-            let values = mlxcel_core::reshape(
-                raw_values,
-                &[shape[0], shape[1], self.n_kv_heads, self.head_dim],
-            );
-            let values = self.v_norm.forward(&values);
-            let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
+            let (keys, values) = match fused_kv.take() {
+                Some(kv) => kv,
+                None => {
+                    let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
+                    let k_norm = self
+                        .k_norm
+                        .as_ref()
+                        .expect("non-shared Gemma 4 attention needs k_norm");
+                    let keys =
+                        self.heads_batched_decode(&raw_keys, k_norm, self.n_kv_heads, &offsets);
+                    let raw_values = raw_values.as_deref().unwrap_or(&raw_keys);
+                    let values = mlxcel_core::reshape(
+                        raw_values,
+                        &[shape[0], shape[1], self.n_kv_heads, self.head_dim],
+                    );
+                    let values = self.v_norm.forward(&values);
+                    (keys, mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]))
+                }
+            };
 
             if !store_rows
                 && let Some(batched) = C::attend_batch(&queries, &keys, &values, caches, self.scale)
@@ -178,15 +220,23 @@ impl DecoderLayer {
         shared_kv: Option<&BatchedSharedKv>,
         layer_idx: usize,
         profile_subops: bool,
-    ) -> (UniquePtr<MlxArray>, Option<BatchedSharedKv>) {
+        normed_input: Option<UniquePtr<MlxArray>>,
+        next_norm: Option<&mlxcel_core::layers::RMSNorm>,
+    ) -> (
+        UniquePtr<MlxArray>,
+        Option<BatchedSharedKv>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
         let mut timer = SubopTimer::new(profile_subops, layer_idx);
-        let attention_input = self.input_layernorm.forward(x);
+        // The previous layer's fused kernel may already have normalized `x`
+        // with this layer's input norm (bit-identical to the norm below).
+        let attention_input = normed_input.unwrap_or_else(|| self.input_layernorm.forward(x));
         timer.tick("input_layernorm", &attention_input);
         let (attention, stored_kv) =
             self.self_attn
                 .forward_batched_decode(&attention_input, caches, shared_kv);
         timer.tick("self_attn", &attention);
-        let hidden = self.finish_layer(
+        let (hidden, next_normed) = self.finish_layer_with_next(
             x,
             &attention,
             per_layer_input,
@@ -194,8 +244,9 @@ impl DecoderLayer {
             false,
             layer_idx,
             false,
+            next_norm,
         );
-        (hidden, stored_kv)
+        (hidden, stored_kv, next_normed)
     }
 }
 
@@ -224,6 +275,7 @@ impl Gemma4TextModel {
         let profile_subops = std::env::var_os("MLXCEL_PROFILE_LAYER_SUBOPS").is_some();
         let mut shared_kv_store: HashMap<usize, BatchedSharedKv> = HashMap::new();
         let layer_count = self.layers.len();
+        let mut normed: Option<UniquePtr<MlxArray>> = None;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let shared_kv = layer
                 .self_attn
@@ -243,15 +295,27 @@ impl Gemma4TextModel {
                 .map(|caches| &mut caches.as_mut()[layer_idx])
                 .collect();
             let started = profile_per_layer.then(std::time::Instant::now);
-            let (next_hidden, stored_kv) = layer.forward_batched_decode(
+            // The next layer's input norm, or the final norm after the last
+            // layer, runs in this layer's post-feed-forward kernel where it
+            // can (`gemma_norm_add_scale_norm`); not when the per-layer timing
+            // evaluates each layer on its own.
+            let next_norm = (!profile_per_layer).then(|| {
+                self.layers
+                    .get(layer_idx + 1)
+                    .map_or(&self.norm, |next| &next.input_layernorm)
+            });
+            let (next_hidden, stored_kv, next_normed) = layer.forward_batched_decode(
                 &hidden,
                 &mut layer_caches,
                 layer_input.as_deref(),
                 shared_kv,
                 layer_idx,
                 profile_subops,
+                normed.take(),
+                next_norm,
             );
             hidden = next_hidden;
+            normed = next_normed;
             if let Some(started) = started {
                 mlxcel_core::eval(&hidden);
                 eprintln!(
@@ -265,7 +329,7 @@ impl Gemma4TextModel {
             }
             mlxcel_core::utils::pipeline_hint(&hidden, layer_idx, layer_count);
         }
-        self.norm.forward(&hidden)
+        normed.unwrap_or_else(|| self.norm.forward(&hidden))
     }
 }
 
@@ -303,4 +367,100 @@ fn concatenate_rows(rows: Vec<UniquePtr<MlxArray>>) -> UniquePtr<MlxArray> {
         })
         .collect();
     mlxcel_core::concatenate_many(&rows, 0)
+}
+
+/// One decoder layer of a cold batched-prefill cohort: the layer state of
+/// every row, written and read as one `[B, H, L, D]` batch.
+///
+/// The text forward is generic over [`Gemma4LayerCache`], so a cohort runs
+/// through the same forward as a single row. Embeddings, projections, norms,
+/// the feed-forward and the LM head then see `B * L` rows at once, and only
+/// the cache write splits by row (through the shared
+/// [`LayerState::update_and_fetch_rows`]). Built only for rows that pass
+/// [`LayerState::rows_are_cold_and_alike`], so every row sits at offset 0 and
+/// returns a window of the same shape, and the masks the forward derives from
+/// row 0 hold for all of them.
+pub(crate) struct CohortLayer<'a> {
+    rows: Vec<&'a mut LayerState>,
+}
+
+impl<'a> CohortLayer<'a> {
+    /// Transpose `rows` (one layer-state stack per sequence) into one
+    /// [`CohortLayer`] per decoder layer, or `None` when some layer's rows
+    /// cannot share a batched write.
+    pub(crate) fn transpose(rows: &'a mut [&mut [LayerState]]) -> Option<Vec<CohortLayer<'a>>> {
+        let n_layers = rows.first()?.len();
+        let mut layers: Vec<CohortLayer<'a>> = (0..n_layers)
+            .map(|_| CohortLayer {
+                rows: Vec::with_capacity(rows.len()),
+            })
+            .collect();
+        for row in rows.iter_mut() {
+            for (layer, state) in layers.iter_mut().zip(row.iter_mut()) {
+                layer.rows.push(state);
+            }
+        }
+        layers
+            .iter()
+            .all(|layer| {
+                let views: Vec<&LayerState> = layer.rows.iter().map(|r| &**r).collect();
+                LayerState::rows_are_cold_and_alike(&views)
+            })
+            .then_some(layers)
+    }
+
+    fn first(&self) -> &LayerState {
+        self.rows[0]
+    }
+}
+
+impl CacheInterface for CohortLayer<'_> {
+    fn offset(&self) -> i32 {
+        self.first().offset()
+    }
+
+    fn set_offset(&mut self, offset: i32) {
+        for row in &mut self.rows {
+            if let Some(cache) = Gemma4LayerCache::as_interface_opt(&mut **row) {
+                cache.set_offset(offset);
+            }
+        }
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        LayerState::update_and_fetch_rows(&mut self.rows, &keys, &values)
+            .expect("Gemma 4 cohort prefill wrote K/V into a layer that holds none")
+    }
+}
+
+impl Gemma4LayerCache for CohortLayer<'_> {
+    fn as_interface_opt(&mut self) -> Option<&mut dyn CacheInterface> {
+        if matches!(self.first(), LayerState::Empty) {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    fn layer_offset(&self) -> i32 {
+        self.first().offset()
+    }
+
+    fn set_shared_offset(&mut self, _offset: i32) {}
+
+    fn offset_for_type(&self, layer_type: &str) -> Option<i32> {
+        self.first().offset_for_type(layer_type)
+    }
+
+    fn live_len_for_type(&self, layer_type: &str) -> Option<i32> {
+        self.first().live_len_for_type(layer_type)
+    }
+
+    fn as_rotating(&self) -> Option<&RotatingKVCache> {
+        LayerState::as_rotating(self.first())
+    }
 }

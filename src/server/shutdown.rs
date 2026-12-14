@@ -323,8 +323,11 @@ impl SocketIdentity {
 
 /// The filesystem identity of the socket file at `path`: device, inode and
 /// change time. The change time guards against inode reuse, since a
-/// filesystem such as ext4 may hand a path re-created right after an unlink
-/// the inode number it just freed.
+/// filesystem such as ext4 (or an overlay on it) may hand a path re-created
+/// right after an unlink the inode number it just freed. It only separates
+/// sockets created in different kernel ticks (ctime comes from the coarse
+/// clock, 1 to 10 ms); a replacement cannot bind while this server's listener
+/// is open, and binds after its drain, so it lands in a later tick.
 ///
 /// Captured right after the bind, so [`remove_own_socket`] can tell this
 /// server's socket from one a replacement server bound on the same path

@@ -49,7 +49,7 @@ pub mod observability;
 /// Off-thread detokenization and streaming on CUDA (issue #3669): the
 /// per-worker output thread routed decode rows stream through.
 pub(crate) mod output_thread;
-mod prefill_cohort;
+pub(crate) mod prefill_cohort;
 mod queue;
 #[path = "scheduler/mod.rs"]
 pub(crate) mod scheduler;

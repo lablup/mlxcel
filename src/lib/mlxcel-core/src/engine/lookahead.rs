@@ -97,7 +97,17 @@ impl<M: LanguageModel> Engine<M> {
             .backend
             .keeps_state_outside_kv_slice();
         let needs_model_rewind = model_owned || !self.model.kv_cache_captures_sequence_state();
-        if needs_model_rewind && !self.model.supports_decode_lookahead_rewind() {
+        // A scheduler-owned state whose every layer lives in the paged pool
+        // (Gemma 4 with paged sliding layers, the CUDA default since #3668)
+        // rewinds through the pool trim, the same rule the scheduler's
+        // pipelined decode-graph ticks use (`pool_layer_state_unwinds`).
+        // Without it such a sequence decoded on the synchronous chain: the
+        // host waited for each token before building the next forward, and
+        // Gemma 4 31B NVFP4 on a B200 fell from 126 to 79 tok/s.
+        if needs_model_rewind
+            && !self.model.supports_decode_lookahead_rewind()
+            && !self.pool_layer_state_unwinds(id)
+        {
             return false;
         }
         match self.pool.get(id) {

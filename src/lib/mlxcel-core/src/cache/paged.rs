@@ -25,6 +25,33 @@ use super::KVCacheMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PagedBlockId(u64);
 
+/// Hasher for maps keyed by [`PagedBlockId`]: one multiply by the 64-bit
+/// golden ratio, whose high bits (the ones `HashMap` buckets and tags by) mix
+/// every bit of the sequential ids. Releasing a finished Gemma 4 31B sequence
+/// touches about 2500 blocks, and with SipHash that cost 0.2 ms a sequence on
+/// the scheduler thread, 13 ms when 64 rows finished on one step (Gemma 4
+/// sm_100 report, Step 99).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BlockIdHasher(u64);
+
+impl std::hash::Hasher for BlockIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A `HashMap` keyed by block id, hashed with [`BlockIdHasher`].
+pub(crate) type BlockIdMap<V> =
+    HashMap<PagedBlockId, V, std::hash::BuildHasherDefault<BlockIdHasher>>;
+
 impl PagedBlockId {
     pub fn from_raw(id: u64) -> Self {
         Self(id)
@@ -320,6 +347,9 @@ pub use window::REWIND_RESERVE_BLOCKS;
 #[path = "paged_batch_write.rs"]
 mod batch_write;
 
+#[path = "paged_prefill_rows.rs"]
+mod prefill_rows;
+
 #[path = "paged_fp8.rs"]
 pub(super) mod paged_fp8;
 pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
@@ -468,6 +498,15 @@ impl PagedTurboPageSidecars {
 
     /// Drop all sidecar tensors for a specific block id.
     pub fn forget(&mut self, block_id: PagedBlockId) {
+        // Outside the Turbo4 modes every map is empty; skip the five hashes.
+        if self.v_packed.is_empty()
+            && self.v_norms.is_empty()
+            && self.k_packed.is_empty()
+            && self.k_norms.is_empty()
+            && self.cold_keys.is_empty()
+        {
+            return;
+        }
         self.v_packed.remove(&block_id);
         self.v_norms.remove(&block_id);
         self.k_packed.remove(&block_id);
@@ -515,7 +554,7 @@ struct PagedPoolMeta {
 pub struct PagedBlockPool {
     layout: PagedKvLayout,
     next_block_id: u64,
-    blocks: HashMap<PagedBlockId, PagedBlockRecord>,
+    blocks: BlockIdMap<PagedBlockRecord>,
     free_lists: Vec<Vec<PagedBlockId>>,
     /// Per-page Turbo4 sidecar tensors, keyed by `PagedBlockId`. Empty for
     /// `Fp16`/`Int8` cache modes; populated by Turbo4 sequences via
@@ -537,12 +576,16 @@ pub struct PagedBlockPool {
     /// Per-layer `block_id -> physical row` map keeping the pool tensors
     /// compact. Global `PagedBlockId`s remain unique across layers; rows are
     /// layer-local and assigned lazily on first write to a block.
-    block_rows: Vec<HashMap<PagedBlockId, usize>>,
+    block_rows: Vec<BlockIdMap<usize>>,
     /// Per-layer free row list. A row is pushed here when its block hits
     /// refcount 0 and is reused by the next first-write to a fresh block.
     free_rows: Vec<Vec<usize>>,
     /// Per-layer monotonic next-row cursor for rows never yet handed out.
     next_row: Vec<usize>,
+    /// Device copies of the most recent cohort prefill write pairs, reused
+    /// while the next layer writes the same rows (see
+    /// `PagedBlockPool::write_prefill_rows`).
+    prefill_pairs_cache: Vec<(Vec<i32>, cxx::UniquePtr<MlxArray>)>,
     /// Optional cap on the total number of distinct physical blocks the pool
     /// may allocate (summed across all layers). `None` = unbounded (the pool
     /// lazily grows on demand, the historical behaviour). When `Some(max)`,
@@ -654,6 +697,24 @@ fn launch_v2(
 ) -> Result<UniquePtr<MlxArray>, String> {
     let q_dtype = ffi::array_dtype(q);
     let ctx = crate::paged_v2::V2Context::build(q, pool_k, pool_v, view, plan.geometry, scale)?;
+    // On CUDA a single-query step at head dim 256 or 512 takes the paged
+    // split/combine kernels, which return q's dtype directly; the v2
+    // partial kernel walked each page's keys one at a time on two warps and
+    // took 12 to 27 us a Gemma 4 31B layer on a B200 against about 9 us here
+    // (`MLXCEL_PAGED_DECODE_SPLIT=0` keeps v2).
+    if ffi::paged_decode_split_eligible(q, pool_k, pool_v) {
+        return ffi::paged_decode_split(
+            q,
+            pool_k,
+            pool_v,
+            &ctx.indices,
+            &ctx.indptr,
+            &ctx.last_page_len,
+            &ctx.first_page_offset,
+            scale,
+        )
+        .map_err(|e| format!("paged decode split: launch failed: {e}"));
+    }
     let out_f32 = ctx.launch(plan)?;
     Ok(if q_dtype == crate::dtype::FLOAT32 {
         out_f32
@@ -747,13 +808,14 @@ impl PagedBlockPool {
             free_lists: vec![Vec::new(); num_layers],
             layout,
             next_block_id: 0,
-            blocks: HashMap::new(),
+            blocks: BlockIdMap::default(),
             turbo_sidecars: PagedTurboPageSidecars::default(),
             pool_k: (0..num_layers).map(|_| Vec::new()).collect(),
             pool_v: (0..num_layers).map(|_| Vec::new()).collect(),
             pool_meta: vec![None; num_layers],
-            block_rows: vec![HashMap::new(); num_layers],
+            block_rows: vec![BlockIdMap::default(); num_layers],
             free_rows: vec![Vec::new(); num_layers],
+            prefill_pairs_cache: Vec::new(),
             next_row: vec![0; num_layers],
             block_budget: None,
             grow_events: 0,
@@ -1807,6 +1869,25 @@ impl PagedBlockPool {
             k_dtype,
         )?;
 
+        // A span of two or more blocks goes in as contiguous runs, one write
+        // per run and side, instead of one write per block: a 417-token prompt on a
+        // 60-layer model made 1680 slab writes, evaluated in the first decode
+        // step after the prefill, and their host cost (about 30 command
+        // buffer commits) made that step 45 ms on a B200 (Report Step 49).
+        // An MLX `scatter` per slab measured 19 ms worse TTFT in serving, so
+        // the writes stay `slice_update`s.
+        // Decode-graph steps keep the per-block writes and their structure
+        // notes.
+        if last_block > first_block
+            && !crate::step_graph::structure_active()
+            && self.pool_meta[layer_idx].is_some_and(|meta| {
+                meta.n_kv_heads == n_kv_heads && meta.head_dim == head_dim && meta.dtype == k_dtype
+            })
+        {
+            return self
+                .write_prefill_runs(state, layer_idx, k_prefill, v_prefill, first_abs, last_abs);
+        }
+
         for block_index in first_block..=last_block {
             let block_start_abs = block_index as i32 * block_size;
             let slot_start = (first_abs.max(block_start_abs) - block_start_abs) as usize;
@@ -1844,6 +1925,144 @@ impl PagedBlockPool {
             let v_slice = ffi::slice(v_prefill, &starts, &stops);
 
             self.write_block(target_id, layer_idx, slot_start, &k_slice, &v_slice)?;
+        }
+        Ok(())
+    }
+
+    /// Queue every pool slab for evaluation. A prefill's slab writes are not
+    /// inputs of its logits, so evaluating the logits leaves them lazy and
+    /// the next decode step would evaluate them: that step then walks a
+    /// graph no captured decode graph matches and runs eagerly (46 ms on a
+    /// B200 serving Gemma 4 31B, against 7.3 ms replayed; Report Step 49).
+    /// Slabs already evaluated cost nothing.
+    ///
+    /// Used by: `Engine::prefill`.
+    pub fn schedule_slab_writes(&self) {
+        let slabs: Vec<*const MlxArray> = self
+            .pool_k
+            .iter()
+            .chain(self.pool_v.iter())
+            .flatten()
+            .filter(|slab| !slab.is_null())
+            .map(|slab| slab.as_ref().expect("checked non-null") as *const MlxArray)
+            .collect();
+        if !slabs.is_empty() {
+            // SAFETY: every pointer refers to a slab owned by `self`, which
+            // outlives the call; `async_eval_all` only reads them.
+            unsafe { ffi::async_eval_all(&slabs) };
+        }
+    }
+
+    /// [`Self::write_prefill`]'s multi-block span written as runs: blocks
+    /// whose rows follow each other in one slab form one contiguous range of
+    /// the slab's token-row view (`[slab_blocks * block_size, Hkv, D]`), and
+    /// each range takes one `slice_update` per side. A fresh prefill's blocks
+    /// usually get consecutive rows, so a layer costs one or two writes
+    /// rather than one per block. The bookkeeping per block (copy-on-write of
+    /// a shared block, the row assignment) is the per-block path's, and so
+    /// are the stored bytes and the copying semantics. Expects the span sized
+    /// by `presize_for_span` and the pool geometry checked by the caller.
+    fn write_prefill_runs(
+        &mut self,
+        state: &mut PagedSequenceState,
+        layer_idx: usize,
+        k_prefill: &MlxArray,
+        v_prefill: &MlxArray,
+        first_abs: i32,
+        last_abs: i32,
+    ) -> Result<(), String> {
+        let block_size = self.layout.block_size as i32;
+        let n_new = last_abs - first_abs;
+        let first_block = (first_abs / block_size) as usize;
+        let last_block = ((last_abs - 1) / block_size) as usize;
+        // Freed rows are pushed in release order and popped last-in first-out,
+        // so a span drawing on rows a finished sequence released gets them in
+        // descending order and every block becomes its own run: 17 writes per
+        // layer and side for a 525-token prompt instead of one, about 8600
+        // copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
+        // eager step after the prefill. Popping the smallest free row first
+        // (the list kept in descending order) hands the span ascending rows,
+        // so recycled rows that were contiguous merge again.
+        let free = &mut self.free_rows[layer_idx];
+        if !free.is_sorted_by(|a, b| a >= b) {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        // (slab, first token row in the slab, first prefill token, length)
+        let mut runs: Vec<(usize, i32, i32, i32)> = Vec::new();
+        for block_index in first_block..=last_block {
+            let block_start_abs = block_index as i32 * block_size;
+            let abs_begin = first_abs.max(block_start_abs);
+            let abs_end = last_abs.min(block_start_abs + block_size);
+            if abs_end <= abs_begin {
+                continue;
+            }
+            let layer = &mut state.layers[layer_idx];
+            let slot = block_index.checked_sub(layer.block_base).ok_or_else(|| {
+                format!(
+                    "PagedBlockPool::write_prefill: block {block_index} on layer {layer_idx} is before the live table"
+                )
+            })?;
+            let block_id = layer.block_ids[slot];
+            let target_id = if self.refcount(block_id) > 1 {
+                let fresh = self.copy_on_write_block(layer_idx, block_id)?;
+                state.layers[layer_idx].block_ids[slot] = fresh;
+                fresh
+            } else {
+                block_id
+            };
+            let row = self.assign_row(target_id, layer_idx)?;
+            let (slab, row_in_slab) = self.slab_coords(layer_idx, row);
+            let dst = row_in_slab * block_size + (abs_begin - block_start_abs);
+            let src = abs_begin - first_abs;
+            let len = abs_end - abs_begin;
+            match runs.last_mut() {
+                Some(run) if run.0 == slab && run.1 + run.3 == dst && run.2 + run.3 == src => {
+                    run.3 += len;
+                }
+                _ => runs.push((slab, dst, src, len)),
+            }
+        }
+        // `[n_new, Hkv, D]`: one token row per prefill token.
+        let k_shape = ffi::array_shape(k_prefill);
+        let (n_kv_heads, head_dim) = (k_shape[1], k_shape[3]);
+        let rows_of = |a: &MlxArray| {
+            ffi::reshape(
+                &ffi::transpose_axes(a, &[0, 2, 1, 3]),
+                &[n_new, n_kv_heads, head_dim],
+            )
+        };
+        let (k_rows, v_rows) = (rows_of(k_prefill), rows_of(v_prefill));
+        for (slab, dst, src, len) in runs {
+            for (pool, rows) in [(&mut self.pool_k, &k_rows), (&mut self.pool_v, &v_rows)] {
+                let upd = if len == n_new {
+                    None
+                } else {
+                    Some(ffi::slice(
+                        rows,
+                        &[src, 0, 0],
+                        &[src + len, n_kv_heads, head_dim],
+                    ))
+                };
+                let upd: &MlxArray = upd.as_deref().unwrap_or(rows);
+                let old = std::mem::replace(&mut pool[layer_idx][slab], UniquePtr::null());
+                let shape = ffi::array_shape(&old);
+                let flat = ffi::reshape(&old, &[shape[0] * shape[1], shape[2], shape[3]]);
+                drop(old);
+                let written =
+                    ffi::slice_update(&flat, upd, &[dst, 0, 0], &[dst + len, n_kv_heads, head_dim]);
+                drop(flat);
+                // A run that covers the whole slab makes MLX's `slice_update`
+                // return the update itself, here a transposed view of the
+                // prefill keys or values. The slab must own row-contiguous
+                // storage: the in-place decode writes (`inplace_scatter_rows`,
+                // `inplace_slice_write`) adopt its buffer and index it by row.
+                let written = if len == shape[0] * shape[1] {
+                    ffi::contiguous(&written, false)
+                } else {
+                    written
+                };
+                pool[layer_idx][slab] = ffi::reshape(&written, &shape);
+            }
         }
         Ok(())
     }

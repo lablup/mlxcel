@@ -8,7 +8,11 @@
 #include "turbo_packed_attention.h"
 #include "paged_attention.h"        // fused paged-attention decode kernel (#123).
 #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
-#include "fused_norm.h"             // fused residual-add + RMSNorm kernel (#905).
+#include "paged_decode_split.h"     // CUDA single-query paged decode.
+#include "fused_norm.h"
+#include "head_norm_rope.h"        // per-head norm + RoPE for batched decode (CUDA).
+#include "kernel_tactics.h"        // per-row-bucket launch tactics.
+#include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
 #include "kv_inplace_scatter.h"     // in-place batched decode KV row write (#3665).
@@ -41,6 +45,13 @@ uint64_t counted_input_elements(
 // Defined in the allocator.cpp overlay (lablup/mlxcel#3667).
 void mlxcel_unified_alloc_stats(uint64_t* out);
 } // namespace mlx::core::cu
+// Defined in the mlxcel overlay of MLX's CUDA qmm/qmv.cu.
+namespace mlx::core {
+int affine_qmv_tc_max_rows();
+int affine_qmv_tc_rule(uint32_t N, uint32_t K);
+int affine_qmv_tc_config(uint32_t N, uint32_t K);
+int affine_qmv_tc_geometry(uint32_t N, uint32_t K);
+}  // namespace mlx::core
 #endif
 
 namespace mlx_cxx {
@@ -316,6 +327,33 @@ void paged_attention_merge_states(
     lse_out = std::make_unique<MlxArray>(std::move(outs[1]));
 }
 
+bool paged_decode_split_eligible(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool) {
+    return mlxcel::turbo::paged_decode_split_eligible(q.inner, k_pool.inner, v_pool.inner);
+}
+
+std::unique_ptr<MlxArray> paged_decode_split(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool,
+    const MlxArray& indices,
+    const MlxArray& indptr,
+    const MlxArray& last_page_len,
+    const MlxArray& first_page_offset,
+    float scale) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::paged_decode_split(
+        q.inner,
+        k_pool.inner,
+        v_pool.inner,
+        indices.inner,
+        indptr.inner,
+        last_page_len.inner,
+        first_page_offset.inner,
+        scale));
+}
+
 bool paged_attention_kernels_available() {
     return mlxcel::turbo::paged_attention_decode_available() &&
         mlxcel::turbo::paged_attention_v2_partial_available() &&
@@ -366,6 +404,150 @@ void fused_add_rms_norm(
 
 bool fused_add_rms_norm_available() {
     return mlxcel::turbo::fused_add_rms_norm_available();
+}
+
+bool gemma_norm_add_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w1,
+    float eps1,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& new_residual_out,
+    std::unique_ptr<MlxArray>& normed_out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_norm(
+        h.inner, residual.inner, w1.inner, eps1, w2.inner, eps2);
+    if (outs.size() != 2) {
+        return false;
+    }
+    new_residual_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    normed_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    return true;
+}
+
+bool gemma_norm_add_scale(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    std::unique_ptr<MlxArray>& out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_scale(
+        h.inner, residual.inner, w.inner, eps, scale.inner);
+    if (outs.size() != 1) {
+        return false;
+    }
+    out = std::make_unique<MlxArray>(std::move(outs[0]));
+    return true;
+}
+
+bool gemma_norm_add_scale_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& out,
+    std::unique_ptr<MlxArray>& normed_out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_scale_norm(
+        h.inner, residual.inner, w.inner, eps, scale.inner, w2.inner, eps2);
+    if (outs.size() != 2) {
+        return false;
+    }
+    out = std::make_unique<MlxArray>(std::move(outs[0]));
+    normed_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    return true;
+}
+
+bool gemma_norm_fused_available() {
+    return mlxcel::turbo::gemma_norm_fused_available();
+}
+
+bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value) {
+    return mlxcel::tactics::kernel_tactic_set(op, geometry, rows, value);
+}
+
+int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows) {
+    if (op < 0 || op >= static_cast<int>(mlxcel::tactics::Op::Count)) {
+        return -1;
+    }
+    return mlxcel::tactics::kernel_tactic(
+        static_cast<mlxcel::tactics::Op>(op), geometry, rows);
+}
+
+void kernel_tactic_clear() {
+    mlxcel::tactics::kernel_tactic_clear();
+}
+
+int32_t paged_split_sm_count() {
+    return mlxcel::turbo::paged_split_sm_count();
+}
+
+
+bool affine_qmv_tc_layouts(uint32_t n, uint32_t k, rust::Slice<int32_t> out) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    if (out.size() < 4 || n == 0 || k == 0) {
+        return false;
+    }
+    out[0] = ::mlx::core::affine_qmv_tc_rule(n, k);
+    out[1] = ::mlx::core::affine_qmv_tc_config(n, k);
+    out[2] = ::mlx::core::affine_qmv_tc_geometry(n, k);
+    out[3] = ::mlx::core::affine_qmv_tc_max_rows();
+    return true;
+#else
+    (void)n;
+    (void)k;
+    (void)out;
+    return false;
+#endif
+}
+
+bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out) {
+    if (out.size() < 5 || n_rep < 1 || hq < 1 || b < 1) {
+        return false;
+    }
+    int plan[5];
+    mlxcel::turbo::paged_ring_plan(n_rep, hq, d, b, plan);
+    for (int i = 0; i < 5; ++i) {
+        out[i] = plan[i];
+    }
+    return true;
+}
+
+bool head_norm_rope_batched(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    bool v_norm,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out) {
+    auto outs = mlxcel::turbo::head_norm_rope_batched(
+        q.inner, k.inner, v.inner, q_w.inner, k_w.inner, eps, eps_v, n_heads,
+        n_kv_heads, head_dim, rope_dims, base, scale, offsets.inner, freqs.inner,
+        use_freqs, v_norm);
+    if (outs.size() != 3) {
+        return false;
+    }
+    q_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    k_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    v_out = std::make_unique<MlxArray>(std::move(outs[2]));
+    return true;
 }
 
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
@@ -532,13 +714,14 @@ bool cuda_graph_commit_stats(rust::Slice<uint64_t> out) {
 }
 
 // Unified (host-visible) buffer counters of the CUDA allocator overlay
-// (lablup/mlxcel#3667): requests, moves to unified memory, driver allocations.
+// (lablup/mlxcel#3667): requests, moves to unified memory, driver allocations,
+// and cached unified buffers dropped instead of serving a GPU output.
 bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out) {
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     if (!mlx::core::cu::is_available()) {
         return false;
     }
-    uint64_t fields[3] = {0, 0, 0};
+    uint64_t fields[4] = {0, 0, 0, 0};
     mlx::core::cu::mlxcel_unified_alloc_stats(fields);
     const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
     for (size_t i = 0; i < n; ++i) {
@@ -587,6 +770,35 @@ std::unique_ptr<MlxArray> inplace_scatter_rows(
     const MlxArray& pairs) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::inplace_scatter_rows(dst.inner, src.inner, pairs.inner));
+}
+
+std::unique_ptr<MlxArray> scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs) {
+    return std::make_unique<MlxArray>(
+        mlxcel::turbo::scatter_rows(dst.inner, src.inner, pairs.inner));
+}
+
+void inplace_scatter_rows_pair(
+    const MlxArray& dst_k,
+    const MlxArray& dst_v,
+    const MlxArray& k_rows,
+    const MlxArray& v_rows,
+    const MlxArray& pairs,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out) {
+    auto fused = mlxcel::turbo::kv_norm_rope_scatter(
+        dst_k.inner, dst_v.inner, k_rows.inner, v_rows.inner, pairs.inner);
+    if (fused.size() == 2) {
+        k_out = std::make_unique<MlxArray>(std::move(fused[0]));
+        v_out = std::make_unique<MlxArray>(std::move(fused[1]));
+        return;
+    }
+    k_out = std::make_unique<MlxArray>(
+        mlxcel::turbo::inplace_scatter_rows(dst_k.inner, k_rows.inner, pairs.inner));
+    v_out = std::make_unique<MlxArray>(
+        mlxcel::turbo::inplace_scatter_rows(dst_v.inner, v_rows.inner, pairs.inner));
 }
 
 // Persistent decode step inputs (#3667).

@@ -1,0 +1,422 @@
+--- a/src/lib/mlxcelverse/kernels/head_norm_rope.cpp
++++ b/src/lib/mlxcelverse/kernels/head_norm_rope.cpp
+@@ -58,161 +58,243 @@
+ constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
+ #include <cooperative_groups.h>
+ #include <cooperative_groups/reduce.h>
++
++template <typename T>
++struct HeadRow {
++    const T* src;
++    const T* w;
++    T* dst;
++    float e;
++    bool plain;
++    int pos;
++};
+ )";
+ 
+ // Section selection of the two launches. The queries take one launch and
+ // the keys and values another, so the key path still runs beside the longer
+ // query projection on its own stream, as the separate ops did; one launch for
+ // all three waited for every projection and made the step slower.
++//
++// Each prelude defines `total` (head rows in the launch) and `locate(i)`,
++// which places head row `i`: its source, weight, destination, epsilon,
++// whether it is rotated, and its position. Head row `i` is (row, token, head)
++// in that order of significance, token `t` at position offsets[row] + t.
+ constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
+-    // Block (row, token, head); token `t` sits at position offsets[row] + t.
+     const uint32_t tokens = (uint32_t)q_shape[1];
+-    const uint32_t bt = blockIdx.x / (uint32_t)Heads;
+-    const uint32_t h = blockIdx.x % (uint32_t)Heads;
+-    const uint32_t row = bt / tokens;
+-    const uint32_t t = bt % tokens;
+-    const T* src = q + (int64_t)row * q_strides[0] + (int64_t)t * q_strides[1] +
+-        (int64_t)h * (uint32_t)Dim;
+-    const T* w = q_w;
+-    T* dst = q_out + (((uint64_t)row * (uint32_t)Heads + h) * tokens + t) * (uint32_t)Dim;
+-    const float e = __int_as_float(EpsBits);
+-    const bool plain = false;
++    const uint64_t total = (uint64_t)q_shape[0] * tokens * (uint32_t)Heads;
++    auto locate = [&](uint64_t i) {
++        HeadRow<T> r;
++        const uint32_t bt = (uint32_t)(i / (uint32_t)Heads);
++        const uint32_t h = (uint32_t)(i % (uint32_t)Heads);
++        const uint32_t row = bt / tokens;
++        const uint32_t t = bt % tokens;
++        r.src = q + (int64_t)row * q_strides[0] + (int64_t)t * q_strides[1] +
++            (int64_t)h * (uint32_t)Dim;
++        r.w = q_w;
++        r.dst = q_out + (((uint64_t)row * (uint32_t)Heads + h) * tokens + t) * (uint32_t)Dim;
++        r.e = __int_as_float(EpsBits);
++        r.plain = false;
++        r.pos = offsets[row] + (int)t;
++        return r;
++    };
+ )";
+ 
+ constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
+     const uint32_t hk = (uint32_t)Heads;
+     const uint32_t tokens = (uint32_t)k_shape[1];
+-    const uint32_t bt = blockIdx.x / (2u * hk);
+-    const uint32_t h = blockIdx.x % (2u * hk);
+-    const uint32_t row = bt / tokens;
+-    const uint32_t t = bt % tokens;
+-    const bool plain = h >= hk;
+-    const T* src;
+-    const T* w;
+-    T* dst;
+-    float e;
+-    if (!plain) {
+-        src = k + (int64_t)row * k_strides[0] + (int64_t)t * k_strides[1] +
+-            (int64_t)h * (uint32_t)Dim;
+-        w = k_w;
+-        dst = k_out + (((uint64_t)row * hk + h) * tokens + t) * (uint32_t)Dim;
+-        e = __int_as_float(EpsBits);
+-    } else {
+-        const uint32_t hh = h - hk;
+-        src = v + (int64_t)row * v_strides[0] + (int64_t)t * v_strides[1] +
+-            (int64_t)hh * (uint32_t)Dim;
+-        w = nullptr;
+-        dst = v_out + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
+-        e = __int_as_float(EpsVBits);
+-    }
++    const uint64_t total = (uint64_t)k_shape[0] * tokens * 2u * hk;
++    auto locate = [&](uint64_t i) {
++        HeadRow<T> r;
++        const uint32_t bt = (uint32_t)(i / (2u * hk));
++        const uint32_t h = (uint32_t)(i % (2u * hk));
++        const uint32_t row = bt / tokens;
++        const uint32_t t = bt % tokens;
++        r.plain = h >= hk;
++        if (!r.plain) {
++            r.src = k + (int64_t)row * k_strides[0] + (int64_t)t * k_strides[1] +
++                (int64_t)h * (uint32_t)Dim;
++            r.w = k_w;
++            r.dst = k_out + (((uint64_t)row * hk + h) * tokens + t) * (uint32_t)Dim;
++            r.e = __int_as_float(EpsBits);
++            r.pos = offsets[row] + (int)t;
++        } else {
++            const uint32_t hh = h - hk;
++            r.src = v + (int64_t)row * v_strides[0] + (int64_t)t * v_strides[1] +
++                (int64_t)hh * (uint32_t)Dim;
++            r.w = nullptr;
++            r.dst = v_out + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
++            r.e = __int_as_float(EpsVBits);
++            r.pos = 0;
++        }
++        return r;
++    };
+ )";
+ 
++// One warp per head row, `RowsPerWarp` head rows per warp. Every row's
++// vectors are loaded before any of them is reduced, so a warp keeps all of
++// its rows' loads in flight at once: with one block of 64 threads per head
++// row the loads stopped at the first reduction, and the kernel moved 0.7 to
++// 0.8 TB/s on a B200 (25 us for the 525-token queries of a Gemma 4 sliding
++// layer, Report Step 73). Lane `l` owns vectors `l` and `l + 32`, which are
++// the vectors MLX's `rms_norm_small` gives lane `l` of its first and second
++// warp, and the two warp sums are combined by the same second reduction
++// MLX's block reduction runs, so the normalizer is unchanged bit for bit.
+ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
+-    const uint32_t lid = threadIdx.x;
++    const uint32_t lane = threadIdx.x % 32u;
++    const uint32_t wib = threadIdx.x / 32u;
+     constexpr uint32_t dim = (uint32_t)Dim;
+     constexpr int NR = 16 / (int)sizeof(T);
+     constexpr uint32_t nvec = dim / (uint32_t)NR;
+     constexpr uint32_t half = (uint32_t)RopeHalf;
+-    __shared__ float red[2];
+-    __shared__ T sx[dim];
+-    auto cta = cooperative_groups::this_thread_block();
+-    auto warp = cooperative_groups::tiled_partition<32>(cta);
+-
+-    // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
+-    // squares added in order within the vector, then the block reduction.
+-    const AlignedVector<T, NR> xv = load_vector<NR>(src, lid, dim, T(0));
+-    float acc = 0.0f;
++    constexpr int R = RowsPerWarp;
++    constexpr int WPB = WarpsPerBlock;
++    __shared__ T sx[WPB][dim];
++    __shared__ float cos_t[WPB][half];
++    __shared__ float sin_t[WPB][half];
++    auto warp = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
++    const uint64_t first = ((uint64_t)blockIdx.x * WPB + wib) * R;
++
++    HeadRow<T> hr[R];
++    AlignedVector<T, NR> xa[R];
++    AlignedVector<T, NR> xb[R];
+     #pragma unroll
+-    for (int j = 0; j < NR; j++) {
+-        const float t = (float)xv[j];
+-        acc += t * t;
+-    }
+-    float r = cooperative_groups::reduce(warp, acc, cooperative_groups::plus<float>());
+-    if (warp.thread_rank() == 0) {
+-        red[warp.meta_group_rank()] = r;
+-    }
+-    cta.sync();
+-    r = warp.thread_rank() < 2u ? red[warp.thread_rank()] : 0.0f;
+-    r = cooperative_groups::reduce(warp, r, cooperative_groups::plus<float>());
+-    const float n = rsqrtf(r / (float)dim + e);
+-
+-    AlignedVector<T, NR> y;
+-    if (w != nullptr) {
+-        const AlignedVector<T, NR> g = load_vector<NR>(w, lid, dim, T(0));
+-        #pragma unroll
+-        for (int j = 0; j < NR; j++) {
+-            const T t = (T)((float)xv[j] * n);
+-            y[j] = (T)((float)g[j] * (float)t);
+-        }
+-    } else {
+-        #pragma unroll
+-        for (int j = 0; j < NR; j++) {
+-            y[j] = (T)((float)xv[j] * n);
++    for (int r = 0; r < R; r++) {
++        const uint64_t i = first + r;
++        if (i < total) {
++            hr[r] = locate(i);
++            xa[r] = load_vector<NR>(hr[r].src, lane, dim, T(0));
++            xb[r] = load_vector<NR>(hr[r].src, lane + 32u, dim, T(0));
+         }
+     }
+-    if (plain) {
+-        if (lid < nvec) {
+-            store_vector<NR>(dst, lid, y, dim);
++    const T* wptr = nullptr;
++    #pragma unroll
++    for (int r = 0; r < R; r++) {
++        if (first + r < total && hr[r].w != nullptr) {
++            wptr = hr[r].w;
+         }
+-        return;
++    }
++    AlignedVector<T, NR> ga;
++    AlignedVector<T, NR> gb;
++    if (wptr != nullptr) {
++        ga = load_vector<NR>(wptr, lane, dim, T(0));
++        gb = load_vector<NR>(wptr, lane + 32u, dim, T(0));
+     }
+ 
+-    if (lid < nvec) {
++    #pragma unroll
++    for (int r = 0; r < R; r++) {
++        if (first + r >= total) {
++            break;
++        }
++        float sa = 0.0f;
++        float sb = 0.0f;
+         #pragma unroll
+         for (int j = 0; j < NR; j++) {
+-            sx[lid * NR + j] = y[j];
++            const float ta = (float)xa[r][j];
++            sa += ta * ta;
++            const float tb = (float)xb[r][j];
++            sb += tb * tb;
+         }
+-    }
+-    // Each angle once per block, shared by the pair's two outputs and spread
+-    // over every thread (the angles depend only on the row's position).
+-    __shared__ float cos_t[half];
+-    __shared__ float sin_t[half];
+-    const float L = __int_as_float(ScaleBits) * (float)(offsets[row] + (int)t);
+-    for (uint32_t p = lid; p < half; p += blockDim.x) {
+-        float inv_freq;
+-        if constexpr (UseFreqs) {
+-            inv_freq = 1.0 / (double)(float)freqs[p];
++        const float r0 = cooperative_groups::reduce(warp, sa, cooperative_groups::plus<float>());
++        const float r1 = cooperative_groups::reduce(warp, sb, cooperative_groups::plus<float>());
++        float rr = lane == 0u ? r0 : (lane == 1u ? r1 : 0.0f);
++        rr = cooperative_groups::reduce(warp, rr, cooperative_groups::plus<float>());
++        const float n = rsqrtf(rr / (float)dim + hr[r].e);
++
++        AlignedVector<T, NR> ya;
++        AlignedVector<T, NR> yb;
++        if (hr[r].w != nullptr) {
++            #pragma unroll
++            for (int j = 0; j < NR; j++) {
++                const T ta = (T)((float)xa[r][j] * n);
++                ya[j] = (T)((float)ga[j] * (float)ta);
++                const T tb = (T)((float)xb[r][j] * n);
++                yb[j] = (T)((float)gb[j] * (float)tb);
++            }
+         } else {
+-            const float d = (float)p / (float)half;
+-            inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
++            #pragma unroll
++            for (int j = 0; j < NR; j++) {
++                ya[j] = (T)((float)xa[r][j] * n);
++                yb[j] = (T)((float)xb[r][j] * n);
++            }
+         }
+-        const float theta = L * inv_freq;
+-        cos_t[p] = cos(theta);
+-        sin_t[p] = sin(theta);
+-    }
+-    __syncthreads();
+-    if (lid >= nvec) {
+-        return;
+-    }
+-    AlignedVector<T, NR> o;
+-    #pragma unroll
+-    for (int j = 0; j < NR; j++) {
+-        const uint32_t i = lid * NR + j;
+-        if (i < 2u * half) {
+-            const uint32_t p = i < half ? i : i - half;
+-            const float costheta = cos_t[p];
+-            const float sintheta = sin_t[p];
+-            const float x1 = (float)sx[p];
+-            const float x2 = (float)sx[p + half];
+-            // Contracted as nvcc contracts MLX's own kernels, so the result
+-            // matches them bit for bit (NVRTC left to itself picked a
+-            // different fma for a few elements in 10^4). One row without a
+-            // table runs MLX's `rope_single`, which contracts the second
+-            // output the other way round from the batched `rope`.
+-            float rx;
+-            if (i < half) {
+-                rx = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
+-            } else if constexpr (SingleRow) {
+-                rx = __fmaf_rn(x2, costheta, __fmul_rn(x1, sintheta));
++        if (hr[r].plain) {
++            if (lane < nvec) {
++                store_vector<NR>(hr[r].dst, lane, ya, dim);
++            }
++            if (lane + 32u < nvec) {
++                store_vector<NR>(hr[r].dst, lane + 32u, yb, dim);
++            }
++            continue;
++        }
++
++        // The pair partner of an element can sit in another lane's vector,
++        // so the rotation reads the normalized row from this warp's shared
++        // row. Each angle is computed once per head row.
++        warp.sync();
++        if (lane < nvec) {
++            #pragma unroll
++            for (int j = 0; j < NR; j++) {
++                sx[wib][lane * NR + j] = ya[j];
++            }
++        }
++        if (lane + 32u < nvec) {
++            #pragma unroll
++            for (int j = 0; j < NR; j++) {
++                sx[wib][(lane + 32u) * NR + j] = yb[j];
++            }
++        }
++        const float L = __int_as_float(ScaleBits) * (float)hr[r].pos;
++        for (uint32_t p = lane; p < half; p += 32u) {
++            float inv_freq;
++            if constexpr (UseFreqs) {
++                inv_freq = 1.0 / (double)(float)freqs[p];
+             } else {
+-                rx = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
++                const float d = (float)p / (float)half;
++                inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
+             }
+-            o[j] = (T)rx;
+-        } else {
+-            o[j] = sx[i];
++            const float theta = L * inv_freq;
++            cos_t[wib][p] = cos(theta);
++            sin_t[wib][p] = sin(theta);
++        }
++        warp.sync();
++        #pragma unroll
++        for (int part = 0; part < 2; part++) {
++            const uint32_t vec = lane + 32u * (uint32_t)part;
++            if (vec >= nvec) {
++                continue;
++            }
++            AlignedVector<T, NR> o;
++            #pragma unroll
++            for (int j = 0; j < NR; j++) {
++                const uint32_t i = vec * NR + j;
++                if (i < 2u * half) {
++                    const uint32_t p = i < half ? i : i - half;
++                    const float costheta = cos_t[wib][p];
++                    const float sintheta = sin_t[wib][p];
++                    const float x1 = (float)sx[wib][p];
++                    const float x2 = (float)sx[wib][p + half];
++                    // Contracted as nvcc contracts MLX's own kernels, so the
++                    // result matches them bit for bit (NVRTC left to itself
++                    // picked a different fma for a few elements in 10^4). One
++                    // row without a table runs MLX's `rope_single`, which
++                    // contracts the second output the other way round from
++                    // the batched `rope`.
++                    float rx;
++                    if (i < half) {
++                        rx = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
++                    } else if constexpr (SingleRow) {
++                        rx = __fmaf_rn(x2, costheta, __fmul_rn(x1, sintheta));
++                    } else {
++                        rx = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
++                    }
++                    o[j] = (T)rx;
++                } else {
++                    o[j] = sx[wib][i];
++                }
++            }
++            store_vector<NR>(hr[r].dst, vec, o, dim);
+         }
+     }
+-    store_vector<NR>(dst, lid, o, dim);
+ )";
+ 
+ int float_bits(float f) {
+@@ -316,7 +398,23 @@
+          freqs.shape(0) != head_dim / 2 || !freqs.flags().row_contiguous)) {
+         return {};
+     }
+-    const int threads = 64;
++    // Rows per warp and warps per block (Report Step 73). Override with
++    // MLXCEL_HNR_ROWS_PER_WARP / MLXCEL_HNR_WARPS_PER_BLOCK for a sweep.
++    static const int rows_per_warp = [] {
++        const char* v = std::getenv("MLXCEL_HNR_ROWS_PER_WARP");
++        const int n = v ? std::atoi(v) : 0;
++        return n >= 1 && n <= 8 ? n : 4;
++    }();
++    static const int warps_per_block = [] {
++        const char* v = std::getenv("MLXCEL_HNR_WARPS_PER_BLOCK");
++        const int n = v ? std::atoi(v) : 0;
++        return n >= 1 && n <= 8 ? n : 4;
++    }();
++    const int threads = 32 * warps_per_block;
++    const int rows_per_block = rows_per_warp * warps_per_block;
++    auto blocks_for = [&](int64_t head_rows) {
++        return static_cast<int>((head_rows + rows_per_block - 1) / rows_per_block);
++    };
+     auto args = [&](int heads) {
+         return std::vector<std::pair<std::string, TemplateArg>>{
+             // Every input whose dtype can vary names it (`make
+@@ -333,6 +431,8 @@
+             {"EpsVBits", float_bits(eps_v)},
+             {"Log2BaseBits", float_bits(std::log2(base))},
+             {"ScaleBits", float_bits(scale)},
++            {"RowsPerWarp", rows_per_warp},
++            {"WarpsPerBlock", warps_per_block},
+         };
+     };
+     auto& ks = kernels();
+@@ -340,7 +440,8 @@
+         {q, q_w, offsets, freqs},
+         {{batch, n_heads, tokens, head_dim}},
+         {t},
+-        std::make_tuple(threads * batch * tokens * n_heads, 1, 1),
++        std::make_tuple(
++            threads * blocks_for(static_cast<int64_t>(batch) * tokens * n_heads), 1, 1),
+         std::make_tuple(threads, 1, 1),
+         args(n_heads),
+         std::nullopt,
+@@ -350,7 +451,10 @@
+         {k, v, k_w, offsets, freqs},
+         {{batch, n_kv_heads, tokens, head_dim}, {batch, n_kv_heads, tokens, head_dim}},
+         {t, t},
+-        std::make_tuple(threads * batch * tokens * 2 * n_kv_heads, 1, 1),
++        std::make_tuple(
++            threads * blocks_for(static_cast<int64_t>(batch) * tokens * 2 * n_kv_heads),
++            1,
++            1),
+         std::make_tuple(threads, 1, 1),
+         args(n_kv_heads),
+         std::nullopt,

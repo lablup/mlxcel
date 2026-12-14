@@ -106,6 +106,11 @@ impl DecodeStorageBackend {
     }
 }
 
+/// The default `--max-batch-prefill`. A model that prefills padded cohorts
+/// raises it, and the token cap, when both are left at their defaults
+/// (`prefill_cohort::resolve_prefill_caps`).
+pub const DEFAULT_MAX_BATCH_PREFILL: usize = 4;
+
 /// Per-request metadata that the scheduler needs to compose a
 /// [`crate::server::prompt_cache::key::PromptCacheKey`] without re-running
 /// the chat template pipeline on the worker thread.
@@ -1391,7 +1396,7 @@ impl Default for ServerConfig {
             no_batch: false,
             // Serving-throughput default: batched prefill of up to 4 pending
             // requests (#628). No-ops for families without batched prefill.
-            max_batch_prefill: 4,
+            max_batch_prefill: DEFAULT_MAX_BATCH_PREFILL,
             // #715: unset -> scheduler derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`.
             max_batch_prefill_tokens: None,
             decode_storage_backend: DecodeStorageBackend::Auto,

@@ -110,7 +110,12 @@
 // `MLXCEL_TRACE_BATCH_ROWS=N` runs every traced position as a width-one
 // `forward_batched_with_ids` decode over N independently prefixed rows with
 // fresh `SequenceId`s. Only row zero is emitted, so traces from N=1 and N=4
-// compare directly. With `MLXCEL_TRACE_IMAGE`, row zero is the real image
+// compare directly. `MLXCEL_TRACE_PAGED_KV_FP8=1` stores that pool's
+// paged K/V as E4M3, the server's `--kv-cache-mode fp8` storage. Rows
+// shorter than `MLXCEL_PAGED_V2_MIN_KV_TOKENS_PER_REQUEST` (512) take the
+// gather path at full-attention layers, while a server step under the decode
+// graph always takes the fused paged kernel; set it to 0 to trace that kernel.
+// With `MLXCEL_TRACE_IMAGE`, row zero is the real image
 // prompt and the companion rows are text-only.
 //
 // `MLXCEL_TRACE_REASONING_EFFORT=LEVEL` steers a reasoning-effort model
@@ -268,6 +273,17 @@ fn main() -> Result<()> {
     // something unrelated" without making the trace large; anything past the
     // cut is reported as `>k`, which is already the interesting verdict.
     let topk: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
+    // A trace runs without tuning profiles unless one is named explicitly, so
+    // a tuned table (`mlxcel tune --kernels`) can be traced as its own arm.
+    if std::env::var_os(mlxcel_core::autotune::catalog::TUNING_PROFILE_ENV)
+        .is_some_and(|v| v != "off")
+    {
+        for line in mlxcel_core::autotune::catalog::apply_tuning_profile(Some(
+            std::path::Path::new(model_dir),
+        )) {
+            eprintln!("{line}");
+        }
+    }
     // Context to establish before the traced forward, so forward width and
     // context length can be varied independently.
     let prefill: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -768,6 +784,16 @@ fn trace_batched_chunks(
     // the by-id forwards below go through a pool (issue #3254). Every other
     // family is passed through.
     let model = &mlxcel::models::pooled_model::Pooled::new(model);
+    // `MLXCEL_TRACE_PAGED_KV_FP8=1` stores the pool's paged K/V as E4M3 at
+    // unit scale, as `--kv-cache-mode fp8` does on the server, so the arm
+    // reaches the FP8 paged decode kernels.
+    if std::env::var("MLXCEL_TRACE_PAGED_KV_FP8").as_deref() == Ok("1") {
+        model
+            .with_pool(|pool| {
+                pool.set_paged_kv_dtype(mlxcel_core::cache::PagedKvDtype::Fp8E4m3, None)
+            })
+            .map_err(|e| anyhow::anyhow!("MLXCEL_TRACE_PAGED_KV_FP8: {e}"))?;
+    }
     for chunk in 0..n_chunks {
         let traced_start = trace_start + chunk * chunk_tokens;
         let rows = batched_trace_rows(ids.len(), traced_start, chunk_tokens, prefill, batch_rows)?;

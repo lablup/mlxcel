@@ -23,7 +23,7 @@ fn exact(actual: &MlxArray, expected: &MlxArray, name: &str) -> Result<()> {
 /// `cos`) and so carry the capture host's math library.
 const LIBM_FIELDS: [&str; 4] = ["body_params", "hand_params", "fk_state", "fk_global_rot"];
 /// Largest distance from the x86_64 Linux capture allowed in [`LIBM_FIELDS`]
-/// on any other host.
+/// on any host, the capture host's own architecture included.
 ///
 /// The fixture was captured with MLX's CPU stream on x86_64 Linux (glibc
 /// `std::atan2`/`sin`/`cos`). On aarch64 Linux, glibc's own implementations
@@ -39,8 +39,10 @@ const LIBM_FIELDS: [&str; 4] = ["body_params", "hand_params", "fk_state", "fk_gl
 /// stream of that host returns exactly mlxcel's values for them (and differs
 /// from the fixture at exactly those seven). The other 20 come from longer
 /// rotation and FK chains and were not recaptured upstream on macOS. The bound
-/// is the larger of the two measured aarch64 hosts; only x86_64 Linux, the
-/// capture host, stays bit-exact.
+/// is the larger of the two measured aarch64 hosts. x86_64 Linux is not one
+/// math library either: on a B200 host (x86_64, Ubuntu glibc 2.39) element 0
+/// of `body_params` already differs from the capture, so these four fields
+/// take the same bound on every host, and every other field stays bit-exact.
 const NON_CAPTURE_HOST_MAX_ULP: i64 = 2;
 
 fn within_ulp(actual: &MlxArray, expected: &MlxArray, name: &str, max_ulp: i64) -> Result<()> {
@@ -64,10 +66,10 @@ fn within_ulp(actual: &MlxArray, expected: &MlxArray, name: &str, max_ulp: i64) 
     Ok(())
 }
 
-/// Bit-exact on the capture host's math library, ULP-bounded elsewhere for
-/// the transcendental fields only.
+/// Bit-exact, except the transcendental fields, which carry the host's math
+/// library and are ULP-bounded.
 fn geometry(actual: &MlxArray, expected: &MlxArray, name: &str) -> Result<()> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) || !LIBM_FIELDS.contains(&name) {
+    if !LIBM_FIELDS.contains(&name) {
         exact(actual, expected, name)
     } else {
         within_ulp(actual, expected, name, NON_CAPTURE_HOST_MAX_ULP)
