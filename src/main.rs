@@ -1967,7 +1967,9 @@ pub(crate) struct ServeArgs {
     /// Number of parallel request slots (default: -1, -1 = auto)
     ///
     /// b10621's `-1` (the default) lets the server choose; the automatic
-    /// count resolves to 4 slots, which is also what upstream's auto picks.
+    /// count resolves to 4 slots, which is also what upstream's auto picks,
+    /// except on a discrete CUDA GPU, where it takes the largest of 64, 48,
+    /// 32, 16 or 8 slots that fits the startup memory estimate.
     /// Auto also enables unified context budgeting by default: every slot can
     /// use the whole --ctx-size window, while all live sequences share that
     /// total token budget. An explicit --parallel N keeps split windows unless

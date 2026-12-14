@@ -1897,8 +1897,9 @@ pub const SLIDING_SLAB_EXTRA_BLOCKS: usize = 2 + mlxcel_core::cache::REWIND_RESE
 /// Per-layer slab sizes for one layer geometry table (issue #3664).
 ///
 /// * `Full` layers: `ceil(per_slot_ctx / block_size) * batch`.
-/// * `Sliding { window }`: `(ceil(min(window + prefill_piece, ctx) / block_size)
-///   + 2) * batch`. A prefill piece is written into the layer before the
+/// * `Sliding { window }`: `(ceil(min(window + piece, ctx) / block) + extra) *
+///   batch`, with `extra` = [`SLIDING_SLAB_EXTRA_BLOCKS`]. A prefill piece is
+///   written into the layer before the
 ///   window trims it, so a sequence briefly holds its window plus one whole
 ///   piece; a slab sized for the window alone spilled into a second slab as
 ///   soon as a prompt longer than the window prefilled, and decode attention

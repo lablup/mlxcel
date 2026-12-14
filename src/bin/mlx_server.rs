@@ -488,7 +488,9 @@ struct ServerArgs {
     /// Number of parallel request slots (default: -1, -1 = auto)
     ///
     /// b10621's `-1` (the default) lets the server choose; the automatic
-    /// count resolves to 4 slots, which is also what upstream's auto picks.
+    /// count resolves to 4 slots, which is also what upstream's auto picks,
+    /// except on a discrete CUDA GPU, where it takes the largest of 64, 48,
+    /// 32, 16 or 8 slots that fits the startup memory estimate.
     /// Auto also enables unified context budgeting by default: every slot can
     /// use the whole --ctx-size window, while all live sequences share that
     /// total token budget. An explicit --parallel N keeps split windows unless
@@ -3121,6 +3123,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         })
         .transpose()?;
 
+    let n_parallel = mlxcel::server::resolve_n_parallel_for_model(args.parallel, &model_path)
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
     Ok(ServerStartupInput {
         chat_compat,
         reasoning_alias_field: args.reasoning_alias_field,
@@ -3135,8 +3139,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         port: args.port,
         api_keys: args.api_key,
         api_key_files: args.api_key_file,
-        n_parallel: mlxcel::server::resolve_n_parallel(args.parallel)
-            .map_err(|message| anyhow::anyhow!("{message}"))?,
+        n_parallel,
         parallel_auto: args.parallel == -1,
         ctx_size: args.ctx_size,
         n_predict: args.predict,

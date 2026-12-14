@@ -3517,3 +3517,40 @@ fn budget_below_parallel_is_accepted_with_a_warning() {
             && notice.message.contains("runs decode only")
     }));
 }
+
+/// Auto `--parallel` keeps upstream's 4 slots except on a discrete CUDA
+/// device, which takes the largest candidate that fits its memory. With no
+/// flags, Gemma 4 31B on a B200 served 490 tok/s from c=8 up on 4 slots and
+/// rejected requests at c=64.
+#[test]
+fn auto_parallel_sizes_slots_from_memory_only_on_discrete_cuda() {
+    use super::{AUTO_PARALLEL_CANDIDATES, auto_parallel_slots, resolve_n_parallel};
+    // Apple Silicon and unified-memory CUDA keep upstream's auto.
+    assert_eq!(auto_parallel_slots(false, |_| true), 4);
+    // A discrete device takes the largest candidate that fits.
+    assert_eq!(
+        auto_parallel_slots(true, |_| true),
+        AUTO_PARALLEL_CANDIDATES[0]
+    );
+    assert_eq!(auto_parallel_slots(true, |n| n <= 40), 32);
+    assert_eq!(auto_parallel_slots(true, |n| n <= 8), 8);
+    // Nothing above 4 fits: upstream's 4, never fewer.
+    assert_eq!(auto_parallel_slots(true, |_| false), 4);
+    // The model-free resolution stays upstream's.
+    assert_eq!(resolve_n_parallel(-1), Ok(4));
+}
+
+/// An explicit `--parallel N`, and a modelless server, never consult memory.
+#[test]
+fn explicit_parallel_and_modelless_auto_keep_their_slot_count() {
+    use super::resolve_n_parallel_for_model;
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(resolve_n_parallel_for_model(7, tmp.path()), Ok(7));
+    assert_eq!(
+        resolve_n_parallel_for_model(-1, std::path::Path::new("")),
+        Ok(4)
+    );
+    // A directory with no checkpoint gives no exact weight figure: 4.
+    assert_eq!(resolve_n_parallel_for_model(-1, tmp.path()), Ok(4));
+    assert!(resolve_n_parallel_for_model(0, tmp.path()).is_err());
+}

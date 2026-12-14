@@ -831,8 +831,11 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         port: args.port,
         api_keys: args.api_key,
         api_key_files: args.api_key_file,
-        n_parallel: mlxcel::server::resolve_n_parallel(args.n_parallel)
-            .map_err(|message| anyhow::anyhow!("{message}"))?,
+        n_parallel: mlxcel::server::resolve_n_parallel_for_model(
+            args.n_parallel,
+            args.model.as_deref().unwrap_or(std::path::Path::new("")),
+        )
+        .map_err(|message| anyhow::anyhow!("{message}"))?,
         parallel_auto: args.n_parallel == -1,
         ctx_size: args.ctx_size,
         n_predict: args.n_predict,

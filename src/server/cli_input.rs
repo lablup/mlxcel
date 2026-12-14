@@ -1543,15 +1543,6 @@ pub fn resolve_max_num_batched_tokens(
     Ok(Some(budget))
 }
 
-/// Resolve b10621's `--parallel` value domain (#1472).
-///
-/// `-1`, the upstream default, means "let the server choose"; b10621's auto
-/// resolves it to 4 slots (`server.cpp`: "n_parallel is set to auto, using
-/// n_parallel = 4 and kv_unified = true") and mlxcel resolves the slot count
-/// identically. The `kv_unified` half of upstream's auto is resolved from the
-/// raw auto bit and the slot compatibility flags during startup (#1815).
-/// Zero and values below `-1` are refused: upstream would fail to allocate a
-/// zero-slot context, and refusing at the flag names the domain.
 /// Prefill-queue bound when `--max-queue-depth` is not given: 32, or the slot
 /// count when that is larger. A closed-loop client at concurrency `--parallel`
 /// resubmits a whole wave at once, and with a bound below the slot count the
@@ -1561,6 +1552,17 @@ pub fn default_max_queue_depth(slots: usize) -> usize {
     32usize.max(slots)
 }
 
+/// Resolve b10621's `--parallel` value domain (#1472), without the model.
+///
+/// `-1`, the upstream default, means "let the server choose"; b10621's auto
+/// resolves it to 4 slots (`server.cpp`: "n_parallel is set to auto, using
+/// n_parallel = 4 and kv_unified = true"), and so does this. The server
+/// resolves auto with [`resolve_n_parallel_for_model`], which picks more slots
+/// on a discrete CUDA device that has the memory for them. The `kv_unified`
+/// half of upstream's auto is resolved from the raw auto bit and the slot
+/// compatibility flags during startup (#1815). Zero and values below `-1` are
+/// refused: upstream would fail to allocate a zero-slot context, and refusing
+/// at the flag names the domain.
 pub fn resolve_n_parallel(raw: i64) -> Result<usize, String> {
     match raw {
         -1 => Ok(4),
@@ -1571,6 +1573,71 @@ pub fn resolve_n_parallel(raw: i64) -> Result<usize, String> {
              -1 to let the server choose (4 slots, matching llama-server b10621's auto)"
         )),
     }
+}
+
+/// Slot counts auto `--parallel` tries on a discrete CUDA device, largest
+/// first. 64 is the concurrency the serving comparison runs at.
+pub const AUTO_PARALLEL_CANDIDATES: [usize; 5] = [64, 48, 32, 16, 8];
+
+/// The slot count auto `--parallel` resolves to, given whether the device is a
+/// discrete CUDA GPU and whether `n` slots fit its memory.
+///
+/// Upstream's auto is 4 slots, sized for a desktop GPU or a laptop. On a
+/// discrete data-center GPU that caps serving far below what the memory
+/// holds: Gemma 4 31B NVFP4 on a B200 with no flags plateaued at 490 tok/s
+/// from 8 concurrent requests up, and rejected requests at 64, against 2895
+/// tok/s with 64 slots. So a discrete CUDA device takes the largest of
+/// [`AUTO_PARALLEL_CANDIDATES`] that fits; Apple Silicon and unified-memory
+/// CUDA devices (Jetson, GB10), where the memory is shared with the host,
+/// keep upstream's 4.
+#[must_use]
+pub fn auto_parallel_slots(discrete_cuda: bool, fits: impl Fn(usize) -> bool) -> usize {
+    if !discrete_cuda {
+        return 4;
+    }
+    AUTO_PARALLEL_CANDIDATES
+        .into_iter()
+        .find(|&slots| fits(slots))
+        .unwrap_or(4)
+}
+
+/// [`resolve_n_parallel`], with auto (`-1`) resolved for `model_dir` on this
+/// device by [`auto_parallel_slots`]: `n` slots fit when the startup memory
+/// estimate at the default 8192-token context per slot does, and the weights
+/// were read from the checkpoint (an analytical guess never raises the
+/// count). A modelless server (empty path) keeps 4.
+pub fn resolve_n_parallel_for_model(
+    raw: i64,
+    model_dir: &std::path::Path,
+) -> Result<usize, String> {
+    let slots = resolve_n_parallel(raw)?;
+    if raw != -1 || model_dir.as_os_str().is_empty() {
+        return Ok(slots);
+    }
+    let backend = mlxcel_core::hardware::gpu_backend_kind();
+    let discrete_cuda = backend == mlxcel_core::hardware::GpuBackendKind::Cuda
+        && !crate::server::memory_plan::is_unified_memory_cuda_device(
+            mlxcel_core::gpu_compute_capability(0),
+        );
+    let slots = auto_parallel_slots(discrete_cuda, |n| {
+        use crate::memory_estimate as est;
+        let estimate = est::estimate_total_memory(
+            model_dir,
+            est::DEFAULT_CTX_LEN,
+            n as u64,
+            est::QuantHint::Default,
+            mlxcel_core::cache::KVCacheMode::default(),
+        );
+        estimate.fits && estimate.weights_source == est::WeightsSource::ExactSafetensors
+    });
+    if slots != 4 {
+        tracing::info!(
+            slots,
+            "--parallel auto: {slots} slots fit this discrete CUDA device's memory (llama-server's \
+             auto is 4; pass --parallel N to choose)"
+        );
+    }
+    Ok(slots)
 }
 
 /// H1: validate `--max-kv-size` (and `LLAMA_ARG_MAX_KV_SIZE`)
