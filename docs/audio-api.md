@@ -26,7 +26,8 @@ Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The music model on an `AudioWorker`, and its route. |
 | `src/server/audio_reply.rs` | Bounded reply from the worker to the client: byte chunks, backpressure, the limits for slow clients. Music uses it for streamed PCM and for the finished WAV. |
 | `src/audio/crossfade_timeline.rs` | Window and crossfade bookkeeping for streamed audio (music generation). |
-| `src/audio/peak.rs` | `limit_peak`: one gain for a whole clip whose peak is above full scale (music generation). |
+| `src/audio/loudness.rs` | `LoudnessMeter`: BS.1770 integrated loudness at 48 kHz, and `LoudnessGain`: the gain to a target (music generation). |
+| `src/audio/soft_clip.rs` | `SoftClip`: exponential soft clip with four times oversampling, in place (music generation). |
 | `src/server/routes/audio.rs` | HTTP handlers, multipart parser, format resolution, binary/JSON response builders. |
 | `src/server/types/request.rs` | `AudioSpeechRequest`, `AudioTranscriptionRequest` (schema reference). |
 | `src/server/types/response.rs` | `AudioTranscriptionResponse`, `ErrorResponse` (including `not_implemented`). |

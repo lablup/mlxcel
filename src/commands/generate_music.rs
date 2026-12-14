@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use mlxcel::audio::encode_wav_pcm16;
+use mlxcel::audio::loudness::ABSOLUTE_GATE_LUFS;
 use mlxcel::downloader::resolve_model_source;
 use mlxcel::execution::memory_estimate::{enforce_preflight, format_pipeline_estimate};
 use mlxcel::imagegen::run::{prepare_output_dir, random_seed};
@@ -268,10 +269,14 @@ fn report(music: &GeneratedMusic) -> String {
         song.sample_rate,
         song.channels
     );
+    let measured = match music.level.loudness {
+        Some(loudness) => format!("{loudness:.2} LUFS"),
+        None => format!("below {ABSOLUTE_GATE_LUFS} LUFS"),
+    };
     let _ = writeln!(
         text,
-        "raw peak: {:.4}, gain: {:.4}",
-        music.level.peak, music.level.gain
+        "measured loudness: {measured}, gain: {:.4}",
+        music.level.gain
     );
     text
 }

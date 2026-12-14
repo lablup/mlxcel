@@ -50,7 +50,7 @@ mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \
 | `-o, --output` | WAV path, by default `outputs/music-<seed>.wav`. |
 | `--estimate-memory`, `--force` | Estimate the memory first and stop when the song does not fit; `--force` continues anyway. |
 
-The command prints the seed, the plan, the score, the number of music tokens, the time of each stage, the peak of the decoded audio with the gain applied to it, and the peak memory.
+The command prints the seed, the plan, the score, the number of music tokens, the time of each stage, the loudness of the decoded audio with the gain applied to it, and the peak memory.
 
 Good to know:
 
@@ -116,7 +116,7 @@ The reply is `audio/wav`. `x-mlxcel-seed` holds the seed, and `x-mlxcel-music-to
 | 503 | The queue is full, or the server is shutting down. |
 | 504 | The timeout passed. |
 
-Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation or decoder chunk, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
+Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation, or chunk of the decoder or the loudness stage, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
 
 When the model's score is cut or left out, or a plan has to be written again, the song is still made. The command prints a warning after the song; the server writes it to its log and not to the reply.
 
@@ -140,7 +140,7 @@ The music tokens are those of the same request without `stream`, with and withou
 
 A slow client can therefore keep the only worker much longer than the song takes to make: a 600 s song read at the slowest speed allowed needs it for about 28 minutes after the first audio. `--music-request-timeout-secs` is the upper limit. The server does not limit the requests of one client, so a few clients can keep all others waiting, with or without `stream`. Put a limit per client in front of it when you do not trust them.
 
-**Levels.** A stream cannot know the peak of the song in advance, so it has no gain: samples above full scale are clipped. A reply without `stream` lowers the whole song when its peak is above full scale (see [Loudness](#loudness)), so the two differ in level by that gain. The server's log has the number of clipped samples for each song.
+**Levels.** A stream cannot know the loudness of the song in advance, so it has the level the decoder gives it, without a gain: samples above full scale are clipped. A reply without `stream` is brought to -16 LUFS (see [Loudness](#loudness)), so the two differ in level. The server's log has the number of clipped samples for each stream.
 
 ## Drafting
 
@@ -167,7 +167,11 @@ The plan and the score are drafted with the drafter's best token. For the music,
 
 ## Loudness
 
-The audio of a file is written as the decoder gives it, as 16-bit samples. Only a song whose peak is above full scale is changed: one gain for the whole song brings the peak to full scale, so nothing is clipped. The original normalizes to -16 LUFS, applies a soft clip and writes 24-bit samples; mlxcel does neither, so songs differ in loudness. Normalize the file with an audio tool if you need a fixed level.
+A finished song is brought to -16 LUFS, as the original does it. The integrated loudness of the decoded audio is measured as ITU-R BS.1770 describes, and one gain for the whole song moves it to -16 LUFS. A soft clip at four times the sample rate then bends what is above -2 dB of full scale towards -0.01 dB. It only lowers peaks, so a song with many of them can end a little under -16 LUFS. The resampling around the clip also removes what is above about 22.8 kHz.
+
+A song with nothing above -70 LUFS is taken as silent and gets no gain. The command then prints `measured loudness: below -70 LUFS, gain: 1.0000`. There is no option to turn this step off.
+
+The file has 16-bit samples, where the original writes 24-bit ones.
 
 ## Time and memory
 
@@ -181,6 +185,7 @@ Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint, the defau
 | Music | 10.8 s | 114.4 s |
 | Diffusion transformer | 4.2 s | 51.1 s |
 | Decoder | 4.3 s | 42.1 s |
+| Loudness | 0.3 s | 3.0 s |
 | Peak memory (MLX) | 8.9 GiB | 9.8 GiB |
 | `--estimate-memory` | 10.2 GiB | 11.6 GiB |
 
@@ -201,7 +206,7 @@ Streamed by the server with `--music-draft off`, three runs each on the same mac
 
 A window of 512 new tokens takes 8.5 s here and plays for 20.5 s. On a machine that is more than about 2.4 times slower, a player that starts at once will run dry, and has to buffer.
 
-**Replies in memory.** Without `stream` the server builds the whole WAV before it sends the first byte: 115 MB for a 600 s song (600 s at 48 kHz, two channels, 16 bits), 11.5 MB for 60 s. While it is encoded, the 230 MB of 32-bit samples it comes from exist too, for a moment. The memory is given back while the client reads. The limits for slow clients bound how long that takes: at most 30 s plus one second for each 64 KiB, about 30 minutes for 115 MB. This is separate from the model memory above and counts once for each reply that is being read; the queue limit does not cover it, because a request leaves the queue when its song starts. Because songs are made one at a time, the sum is bounded too. Calculated for the machine above, where a 600 s song without a score and with one solver step takes about 160 s: clients that all read at the slowest speed allowed hold about eleven such songs, each partly read, 0.7 GB together, and below 1 GB while the next one is encoded. With the default settings it is 0.44 GB. A faster machine holds more in proportion.
+**Replies in memory.** Without `stream` the server builds the whole WAV before it sends the first byte: 115 MB for a 600 s song (600 s at 48 kHz, two channels, 16 bits), 11.5 MB for 60 s. The 230 MB of 32-bit samples it comes from exist too until it is encoded. The loudness is set in these samples in place, so that step needs no second copy of the song. The memory is given back while the client reads. The limits for slow clients bound how long that takes: at most 30 s plus one second for each 64 KiB, about 30 minutes for 115 MB. This is separate from the model memory above and counts once for each reply that is being read; the queue limit does not cover it, because a request leaves the queue when its song starts. Because songs are made one at a time, the sum is bounded too. Calculated for the machine above, where a 600 s song without a score and with one solver step takes about 160 s: clients that all read at the slowest speed allowed hold about eleven such songs, each partly read, 0.7 GB together, and below 1 GB while the next one is encoded. With the default settings it is 0.44 GB. A faster machine holds more in proportion.
 
 With `stream` a reply holds at most 8 MiB. That is the song being made and the ends of songs that are complete but not yet read, about 0.1 GB together by the same calculation.
 
@@ -214,6 +219,7 @@ With `stream` a reply holds at most 8 MiB. That is the song being made and the e
 | `src/musicgen/stage_decode.rs`, `src/musicgen/stage_draft.rs` | Sampling of one language model stage, and its drafted rounds. They name no model. |
 | `src/audio/crossfade_timeline.rs` | Which window comes next, and the crossfade. It names no model. |
 | `src/commands/generate_music.rs` | The command. |
+| `src/audio/loudness.rs`, `src/audio/soft_clip.rs` | Loudness measurement and soft clip. They name no model. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The server's model and route, on the audio worker (`src/server/audio_worker.rs`). |
 | `src/server/audio_reply.rs` | The bounded reply between the worker and the client. |
 

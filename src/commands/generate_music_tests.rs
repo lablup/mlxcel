@@ -243,7 +243,7 @@ fn the_language_model_and_loop_depth_reach_the_checkpoint_check() {
 
 #[test]
 fn the_report_holds_what_was_made() {
-    let music = GeneratedMusic {
+    let mut music = GeneratedMusic {
         output: MusicOutput {
             samples: vec![0.0; 96_000],
             sample_rate: 48_000,
@@ -265,16 +265,24 @@ fn the_report_holds_what_was_made() {
             warnings: vec!["repeated".into()],
         },
         seed: 9,
-        level: mlxcel::audio::peak::PeakGain {
-            peak: 1.25,
-            gain: 0.8,
+        level: mlxcel::audio::loudness::LoudnessGain {
+            loudness: Some(-14.336),
+            gain: 0.825_6,
         },
     };
+    let text = report(&music);
     assert_eq!(
-        report(&music),
+        text,
         "plan:\nthe plan\nscore:\nK:C\nwarning: repeated\nmusic tokens: 3\n\
          music: 3 tokens in 1.50 s, 2 draft rounds, 0.50 of 3.00 drafts accepted per \
          round\naudio: 48000 samples per channel, 1.00 s, 48000 Hz, \
-         2 channels\nraw peak: 1.2500, gain: 0.8000\n"
+         2 channels\nmeasured loudness: -14.34 LUFS, gain: 0.8256\n"
+    );
+    music.level.loudness = None;
+    music.level.gain = 1.0;
+    let silent = report(&music);
+    assert_eq!(
+        silent.lines().last(),
+        Some("measured loudness: below -70 LUFS, gain: 1.0000")
     );
 }
