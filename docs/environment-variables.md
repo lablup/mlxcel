@@ -366,6 +366,7 @@ How `quantized_matmul` handles many rows: the fused WMMA kernel, or dequantize f
 
 | Variable | Values | Default | Purpose |
 |----------|--------|---------|---------|
+| `MLXCEL_ROCM_QMM_TRACE` | presence | off | Log exact ROCm [QMM profile](tuning-profiles.md#rocm-quantized-matmul-profiles) hits and the selected route on stderr. Disable for timing. |
 | `MLX_ROCM_QMM_DEQUANT_GEMM` | unset or exactly `1` enables; any other value, including `true` and the empty string, disables | on | The dequantize + hipBLASLt route for affine layouts. |
 | `MLX_ROCM_WMMA_QMM` | first character `0` off, `1` forced on; anything else or unset keeps the default | on where the device has native WMMA and is not a low-CU iGPU | The fused WMMA qmm kernel for bf16 affine GEMMs with more than one row (4-, 6- or 8-bit, group 64); unset, 4- and 8-bit GEMMs of at most 8 rows with biases take qmv instead. |
 | `MLX_ROCM_WMMA_QMM_MAX_M` | integer from 1 to 2147483647; an invalid value warns on stderr and keeps the default | `128` on RDNA 3.5 (`gfx1150` to `gfx1152`), no ceiling elsewhere | Row count from which such a GEMM goes to dequantize + hipBLASLt instead; ignored when `MLX_ROCM_WMMA_QMM=1`. |
