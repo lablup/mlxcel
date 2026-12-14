@@ -1059,6 +1059,23 @@ until each path has explicit mixed-cache and multimodal validation.
 Use auto-detection by default. Override only when you know the target and drafter
 checkpoint pair are compatible.
 
+A DFlash drafter without a Markov head, for a Qwen 3.5, Qwen3 or Llama target, is
+checked against that target before the first draft. A pairing is refused, with
+both numbers in the error, when:
+
+- the drafter's `hidden_size` is not the target's, or a table or head it borrows
+  has another width;
+- `target_layer_ids` names a layer the target does not have;
+- the drafter's own `embed_tokens` has fewer rows than the target emits logits;
+- `mask_token_id` is outside the table, whether it is its own or borrowed.
+
+`mlxcel-server` answers such a request with the error and keeps running;
+`mlxcel generate` exits with it. More rows than the target has are padding: the
+table loads, and those ids are never proposed. Qwen3 and Llama targets also need
+the drafter's declared `vocab_size` to be their own. A `num_target_layers` that
+differs from the target's is not an error. The tables and matrices of a drafter
+may be dense, affine, NVFP4, MXFP4 or MXFP8.
+
 A DFlash, DSpark or Muse Glimmer assistant drafter checkpoint is not a
 standalone model: it ships no `embed_tokens` and no `lm_head`, borrowing both
 from the target when it binds (the Speculators DSpark drafter ships both and

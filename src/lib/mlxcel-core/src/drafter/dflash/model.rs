@@ -37,8 +37,9 @@ use super::layer::DFlashDecoderLayer;
 use super::markov::{DraftToTarget, VanillaMarkovHead};
 use super::tensors::{self, Backbone};
 
-/// The group size of a quantized drafter's matrices. Their width in bits is
-/// read from the tensors; this is not.
+/// The group size of a quantized drafter's affine matrices. Their width in bits
+/// is read from the tensors; this is not. A bias-free one is read in the
+/// block-float layout its shapes name.
 pub const DRAFTER_GROUP_SIZE: i32 = 64;
 
 /// LM head selector: own checkpoint weights, embedding-tied projection, or
@@ -112,6 +113,10 @@ pub struct DFlashDraftModel {
     /// LM head dispatch: own, tied, or target-bound untied.
     lm_head: LmHead,
 
+    /// Whether `embed_tokens` is the target's table
+    /// ([`Self::bind_target_embedding`]) and not the checkpoint's.
+    borrows_table: bool,
+
     /// DSpark Markov token-transition head (issue #1339). `Some` iff
     /// `config.is_dspark()`; it chains the block's all-position logits
     /// into sequential proposals in [`Self::draft_block_dspark_array`].
@@ -174,8 +179,8 @@ impl DFlashDraftModel {
     /// on either at the first draft and end the process (issue #4048). The
     /// rows of a plain DFlash drafter's own embedding table and head are not
     /// held to `vocab_size`, since another count runs ([`Self::check_mask_token`]
-    /// is the one bound on them), and the confidence head is not checked, since
-    /// nothing evaluates it.
+    /// and the pairing check at bind bound them), and the confidence head is
+    /// not checked, since nothing evaluates it.
     pub fn from_weights(weights: &WeightMap, config: DFlashConfig) -> Result<Self, String> {
         let backbone = Backbone::new(&config)?;
         if config.is_dspark() {
@@ -185,7 +190,8 @@ impl DFlashDraftModel {
 
         // Every matrix may be dense or quantized: the unified loaders detect
         // a quantized triple and read its width from its shape, so `bits` is
-        // only the starting guess. The group size is not inferred.
+        // only the starting guess. The group size is inferred for the
+        // block-float layouts alone.
         let group_size = DRAFTER_GROUP_SIZE;
         let bits = 4;
 
@@ -358,6 +364,7 @@ impl DFlashDraftModel {
             layers,
             norm,
             lm_head,
+            borrows_table: false,
             markov,
             confidence_head,
         };
@@ -374,10 +381,8 @@ impl DFlashDraftModel {
         Ok(model)
     }
 
-    /// Check that the drafter's own embedding table, when it has one, has a
-    /// row for `mask_token_id`, which every draft looks up. MLX range-checks no
-    /// positive index and adds the row count to a negative one, so any other id
-    /// reads outside the table.
+    /// Check that the drafter's embedding table, when it has one, has a row for
+    /// `mask_token_id`. A drafter without its own has none until it is bound.
     ///
     /// Used by: [`super::drafter::DFlashDrafter::load`]
     ///
@@ -385,9 +390,22 @@ impl DFlashDraftModel {
     ///
     /// Names the table and the id.
     pub(super) fn check_mask_token(&self) -> Result<(), String> {
-        let Some(table) = &self.embed_tokens else {
-            return Ok(());
-        };
+        self.embed_tokens
+            .as_ref()
+            .map_or(Ok(()), |table| self.check_mask_token_in(table))
+    }
+
+    /// Check that `table` has a row for `mask_token_id`, which every draft
+    /// looks up. MLX range-checks no positive index and adds the row count to a
+    /// negative one, so any other id reads outside the table.
+    ///
+    /// Used by: [`Self::check_mask_token`], [`super::pairing`] for the target's
+    /// table
+    ///
+    /// # Errors
+    ///
+    /// Names the table and the id.
+    pub(super) fn check_mask_token_in(&self, table: &UnifiedEmbedding) -> Result<(), String> {
         let rows = ffi::array_shape(table.weight())[0];
         let mask = self.config.mask_token_id;
         if (-rows..rows).contains(&mask) {
@@ -437,6 +455,14 @@ impl DFlashDraftModel {
     /// [`Self::needs_embed_binding`] is `true`.
     pub fn bind_target_embedding(&mut self, embed: UnifiedEmbedding) {
         self.embed_tokens = Some(embed);
+        self.borrows_table = true;
+    }
+
+    /// The embedding table the checkpoint shipped, if it did.
+    ///
+    /// Used by: [`super::pairing`]
+    pub(super) fn own_table(&self) -> Option<&UnifiedEmbedding> {
+        self.embed_tokens.as_ref().filter(|_| !self.borrows_table)
     }
 
     /// Install the target's untied LM head into an `lm_head.weight` tombstone.
@@ -582,15 +608,7 @@ impl DFlashDraftModel {
     ///
     /// Used by: the pairing checks of [`super::drafter::DFlashDrafter`]
     pub fn context_features(&self) -> usize {
-        let width = |weight: &MlxArray| ffi::array_shape(weight).last().copied().unwrap_or(0);
-        let features = match self.fc.as_quantized_weight() {
-            Some(packed) => width(&packed.weight) * 32 / packed.bits.max(1),
-            None => match &self.fc {
-                UnifiedLinear::Regular(dense) => width(&dense.weight),
-                _ => 0,
-            },
-        };
-        usize::try_from(features).unwrap_or(0)
+        usize::try_from(tensors::matrix_width(&self.fc)).unwrap_or(0)
     }
 
     /// One DSpark draft round as a `[1, verify_width - 1]` int32 device

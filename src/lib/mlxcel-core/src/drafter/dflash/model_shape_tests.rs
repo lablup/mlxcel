@@ -239,10 +239,9 @@ fn every_accepted_form_loads_and_drafts() {
 }
 
 /// The same for the block-float layouts, with the per-tensor scale a ModelOpt
-/// NVFP4 export carries. A table is read as MXFP4 whatever it is, so the other
-/// two layouts are refused there: MLX throws at the first lookup.
+/// NVFP4 export carries.
 #[test]
-fn block_float_matrices_draft_and_tables_must_be_mxfp4() {
+fn block_float_matrices_and_tables_draft() {
     for (mode, kind, group, bits) in [
         ("nvfp4", QuantMode::Nvfp4, 16, 4),
         ("mxfp4", QuantMode::Mxfp4, 32, 4),
@@ -276,13 +275,9 @@ fn block_float_matrices_draft_and_tables_must_be_mxfp4() {
         for table in tables {
             let mut weights = self_contained();
             pack(&mut weights, table);
-            let loaded = DFlashDraftModel::from_weights(&weights, dspark());
-            match loaded {
-                Ok(model) if mode == "mxfp4" => assert_eq!(draft(model).len(), 6),
-                Err(error) if mode != "mxfp4" => assert!(error.contains(table), "{error}"),
-                Ok(_) => panic!("{mode} {table} loads"),
-                Err(error) => panic!("{mode}: {error}"),
-            }
+            let model = DFlashDraftModel::from_weights(&weights, dspark())
+                .unwrap_or_else(|error| panic!("{mode} {table}: {error}"));
+            assert_eq!(draft(model).len(), 6, "{mode} {table}");
         }
         if mode == "nvfp4" {
             put(&mut weights, &[("fc.global_scale", &[2])]);
