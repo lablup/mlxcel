@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmDialog, type ConfirmDialogProps } from './primitives';
+import { isDisabled } from './disabled';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -39,7 +40,7 @@ describe('ConfirmDialog', () => {
   it('disables confirm while busy instead of confirming or closing', () => {
     render({ busy: true });
     const confirm = node<HTMLButtonElement>('probe-confirm');
-    expect(confirm.disabled).toBe(true);
+    expect(isDisabled(confirm)).toBe(true);
     act(() => confirm.click());
     expect(onConfirm).not.toHaveBeenCalled(); expect(onClose).not.toHaveBeenCalled(); expect(node<HTMLDialogElement>('probe').open).toBe(true);
   });

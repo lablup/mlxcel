@@ -10,6 +10,7 @@ import { validateOperationsList, validateRuntime } from '../../api/validation';
 import { t } from '../../i18n/catalog';
 import { ActivityPage, modelOptions } from './index';
 import { SlotTable } from './slots';
+import { isDisabled } from '../../design-system/disabled';
 
 let snapshot: WebUiSnapshot = initialSnapshot();
 const actions = { refresh: vi.fn(async () => undefined), cancelOperation: vi.fn(async () => undefined), selectModel: vi.fn() };
@@ -79,7 +80,7 @@ describe('Activity page', () => {
     expect(element.textContent).toContain('Observations are stale');
     expect(element.textContent).not.toContain('SECRET');
     const cancel = [...element.querySelectorAll('button')].find((button) => button.textContent?.includes('Request cancellation'));
-    expect(cancel?.disabled).toBe(true);
+    expect(cancel && isDisabled(cancel)).toBe(true);
   });
   it.each(['en', 'ko'] as const)('shows a failed operation by a localized reason for its error code, keeping the code in details (%s)', async (locale) => {
     snapshot = { ...initialSnapshot(), connection: 'ready', operations: new Map([['op', { ...operation, state: 'failed', error: { code: 'stale_revision', message: '/Users/private SECRET', retryable: false } }]]) };

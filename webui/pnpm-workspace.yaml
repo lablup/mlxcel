@@ -3,6 +3,9 @@
 allowBuilds:
   "@astryxdesign/core": false
   "@astryxdesign/cli": false
+  # The Astryx cli bundles with esbuild, whose binary comes from its platform package; the
+  # postinstall only checks it and swaps the launcher for the binary.
+  "esbuild": false
 
 # Optional peers stay uninstalled unless declared: ui-common lists @astryxdesign/lab, which
 # peers on a canary of Astryx core and is not used.

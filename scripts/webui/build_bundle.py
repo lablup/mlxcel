@@ -36,7 +36,7 @@ MAX_TOTAL_JS_GZIP = 700 * 1024
 MAX_EMBEDDED_BYTES = 5 * 1024 * 1024
 LICENSE_PATH = "third-party-licenses.txt"
 REQUIRED_NODE_VERSION = "v26.5.1"
-REQUIRED_PNPM_VERSION = "12.23.0"
+REQUIRED_PNPM_VERSION = "12.29.0"
 SOURCE_FILES = [
     ROOT / "scripts" / "webui" / "build_bundle.py",
     WEBUI / "package.json",
@@ -157,7 +157,7 @@ def manifest_for(out_dir: Path, manifest_bytes: int = 0) -> dict[str, object]:
     files.sort(key=lambda item: item["path"])
     manifest: dict[str, object] = {
         "schema_version": 1,
-        "package_manager": "pnpm@12.23.0",
+        "package_manager": "pnpm@12.29.0",
         "node_version": node_version,
         "pnpm_version": pnpm_version,
         "source_digest_sha256": digest_sources(),
@@ -259,7 +259,7 @@ def assert_index_html(root: Path) -> None:
 
 def assert_license_notice(root: Path) -> None:
     notice = (root / LICENSE_PATH).read_text()
-    for required in ("react 19.3.0", "react-dom 19.3.0", "scheduler 0.28.0", "MIT License", "Copyright (c) Meta Platforms, Inc. and affiliates."):
+    for required in ("react 19.3.1", "react-dom 19.3.1", "scheduler 0.28.0", "MIT License", "Copyright (c) Meta Platforms, Inc. and affiliates."):
         if required not in notice:
             raise SystemExit(f"WebUI license notice is missing: {required}")
 
@@ -350,7 +350,7 @@ def placeholder_manifest(manifest_bytes: int = 0) -> dict[str, object]:
     return {
         "schema_version": 1,
         "placeholder": True,
-        "package_manager": "pnpm@12.23.0",
+        "package_manager": "pnpm@12.29.0",
         "node_version": None,
         "pnpm_version": None,
         "source_digest_sha256": None,

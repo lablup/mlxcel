@@ -34,6 +34,11 @@
  * family's Astryx theme has a built stylesheet scoped to its name under
  * src/design-system/themes/.
  *
+ * One host query passes unannotated: `astryx theme build` emits a
+ * `prefers-color-scheme` fallback for a theme root that carries neither scheme,
+ * which the document root never is. It is skipped in the built stylesheets only,
+ * and only when every selector in the block excludes both schemes.
+ *
  * Escape hatch: a genuine host-OS concern can keep its query by carrying a
  * written reason on the same line or the line before it, for example
  *
@@ -149,6 +154,47 @@ function isAllowed(lines, line) {
   return Boolean(match && match[1].trim().length > 0);
 }
 
+/** The theme root without an applied scheme, as `astryx theme build` writes it. */
+const UNSCHEMED_SCOPE = ':scope:not([data-theme="light"], [data-theme="dark"])';
+
+/** Splits a selector list on its top-level commas. */
+function splitSelectors(list) {
+  const selectors = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < list.length; index += 1) {
+    const char = list[index];
+    if (char === '(' || char === '[') depth += 1;
+    else if (char === ')' || char === ']') depth -= 1;
+    else if (char === ',' && depth === 0) {
+      selectors.push(list.slice(start, index));
+      start = index + 1;
+    }
+  }
+  selectors.push(list.slice(start));
+  return selectors;
+}
+
+/** True when the at-rule at `offset` holds only flat rules that need a theme root with no scheme applied. */
+function isUnschemedFallback(source, offset) {
+  const open = source.indexOf('{', offset);
+  if (open === -1) return false;
+  let cursor = open + 1;
+  let rules = 0;
+  for (;;) {
+    const close = source.indexOf('}', cursor);
+    const body = source.indexOf('{', cursor);
+    if (close === -1) return false;
+    if (body === -1 || close < body) return rules > 0 && source.slice(cursor, close).trim() === '';
+    if (!splitSelectors(source.slice(cursor, body)).every((selector) => selector.includes(UNSCHEMED_SCOPE))) return false;
+    const nested = source.indexOf('{', body + 1);
+    const end = source.indexOf('}', body);
+    if (end === -1 || (nested !== -1 && nested < end)) return false;
+    rules += 1;
+    cursor = end + 1;
+  }
+}
+
 function describeIds(ids) {
   return ids.join(', ');
 }
@@ -208,6 +254,7 @@ export function findThemeSelectorViolations(sources, options = {}) {
 
     if (extension === '.css') {
       for (const match of source.matchAll(MEDIA_COLOR_SCHEME_RE)) {
+        if (path.startsWith(BUILT_THEMES_DIR) && isUnschemedFallback(source, match.index)) continue;
         report(match.index, 'prefers-color-scheme', '@media (prefers-color-scheme) follows the host OS, not the applied theme: it lands on a light surface under a dark OS and never fires for a dark theme under a light OS. Gate on [data-theme="dark"] or [data-theme="light"], or annotate a genuine OS-level concern with "theme-selector-allow: <reason>".');
       }
       for (const match of source.matchAll(CSS_IMPORT_RE)) {

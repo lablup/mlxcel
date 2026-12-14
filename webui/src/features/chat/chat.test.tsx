@@ -13,6 +13,7 @@ import { clockTime } from '../activity/format';
 import { consumeNewConversationRequest, newConversation, replaceConversations, requestNewConversation, useConversations } from './session';
 import type { ChatConversation, ChatTurn } from './history';
 import { useGenerationDefaults } from '../settings/generation-preferences';
+import { isDisabled } from '../../design-system/disabled';
 let preferences: ReturnType<typeof useGenerationDefaults>;
 function DefaultsControl(): null { preferences = useGenerationDefaults(); return null; }
 let conversationCount = 0;
@@ -279,7 +280,7 @@ describe('conversation view', () => {
   mocked.stream.mockImplementation(() => new Promise<void>(() => undefined));
   input('Hello'); await act(async () => button('Send').click());
   expect(heading()).toBe('Hello');
-  expect(rows().every((row) => row.disabled)).toBe(true);
+  expect(rows().every(isDisabled)).toBe(true);
   act(() => rows().find((row) => row.textContent?.includes('Other'))?.click());
   expect(heading()).toBe('Hello');
  });
@@ -328,7 +329,7 @@ describe('conversation view', () => {
  });
  it('explains the 50-conversation cap next to the disabled New conversation button', () => {
   act(() => replaceConversations(Array.from({ length: 50 }, (_, index) => conversation(`Chat ${index}`, index))));
-  expect(button(t('en', 'chat.new_conversation')).disabled).toBe(true);
+  expect(isDisabled(button(t('en', 'chat.new_conversation')))).toBe(true);
   expect(host.querySelector('[data-testid="chat-list-limit"]')?.textContent).toBe(t('en', 'chat.list.limit'));
  });
  it('marks the Parameters tool with a dot while overrides or a system prompt differ from the defaults, and says so in its description', async () => {
