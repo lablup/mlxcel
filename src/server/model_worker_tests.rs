@@ -1770,3 +1770,16 @@ fn unified_budgeting_plans_the_shared_context_once() {
     assert_eq!(unified_plan_ctx(false, Some(2048), 64), Some(2048));
     assert_eq!(unified_plan_ctx(false, None, 64), None);
 }
+
+/// The startup plan profiles the largest prefill forward, not one chunk: a
+/// padded cohort of 64 rows at the 16384-token cap runs 16384 tokens at once.
+#[test]
+fn the_memory_plan_profiles_the_largest_prefill_step() {
+    use super::prefill_step_tokens;
+    assert_eq!(prefill_step_tokens(2048, 64, Some(16384)), 16384);
+    assert_eq!(prefill_step_tokens(2048, 4, None), 8192);
+    assert_eq!(prefill_step_tokens(2048, 1, None), 2048);
+    // A cap below one chunk bounds the forward.
+    assert_eq!(prefill_step_tokens(2048, 4, Some(512)), 512);
+    assert_eq!(prefill_step_tokens(0, 0, Some(0)), 1);
+}

@@ -158,14 +158,24 @@ pub struct MemoryPlanInputs {
 }
 
 impl MemoryPlanInputs {
-    /// Memory the plan reserves for transient buffers: the larger of the
-    /// activation peak and the buffer-cache bound, not their sum. The buffers
-    /// the cache keeps are freed activations that the next forward reuses, so
-    /// the two occupy the same bytes; an unbounded cache (0) leaves the
+    /// Memory the plan reserves for transient buffers: the activation peak
+    /// plus the buffer-cache bound; an unbounded cache (0) leaves the
     /// activation peak.
+    ///
+    /// They are a sum, not the larger of the two. The allocator admits a new
+    /// buffer only while active memory, the cache and the request fit under
+    /// the limit, and evicts cached buffers otherwise, so a forward at its
+    /// peak needs room for the cache it would reuse next step as well. With
+    /// only the larger reserved, a pool sized to the rest of the budget left
+    /// the cache no room: Gemma 4 31B NVFP4 on a B200 with no flags (a 111 GiB
+    /// pool) evicted it on every step, re-allocated each step's buffers (5870
+    /// `cudaMallocAsync` calls inside GPU idle gaps over one c=64 run) and
+    /// served 2470 tok/s against 2830 with a pool small enough to leave the
+    /// cache its room.
     #[must_use]
     pub fn transient_bytes(&self) -> u64 {
-        self.activation_peak_bytes.max(self.cache_limit_bytes)
+        self.activation_peak_bytes
+            .saturating_add(self.cache_limit_bytes)
     }
 }
 

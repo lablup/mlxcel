@@ -1966,6 +1966,38 @@ pub fn planned_layer_slab_blocks(
         .collect()
 }
 
+/// Sliding-layer rows the server's prefill writes before the windows trim
+/// them, reserved once per layer rather than per sequence.
+///
+/// A prefill step writes at most `max_batch_prefill` pieces of `piece`
+/// tokens, or `max_batch_prefill_tokens` when that cap is lower (a padded
+/// cohort writes whole prompts up to it), and never less than one piece. A
+/// sequence's window trims those rows only at its next append, so the rows
+/// one step wrote are still there while the next step writes: two steps'
+/// worth, plus the block each written sequence straddles. Reserving a piece
+/// per sequence instead gave 64 slots a 92 GB sliding plan on a B200 (Gemma 4
+/// 31B, 116 of a 120 GB budget), which squeezed the full-attention slabs and
+/// cost 7% of c=64 throughput against a 4-slot-sized prefill reserve.
+#[must_use]
+pub fn prefill_step_rows(
+    piece: usize,
+    max_batch_prefill: usize,
+    max_batch_prefill_tokens: Option<usize>,
+    batch: usize,
+    block_size: usize,
+) -> usize {
+    let piece = piece.max(1);
+    let writers = max_batch_prefill.max(1).min(batch.max(1));
+    let all = writers.saturating_mul(piece);
+    let step_tokens = max_batch_prefill_tokens
+        .map_or(all, |cap| all.min(cap))
+        .max(piece);
+    step_tokens
+        .div_ceil(block_size.max(1))
+        .saturating_add(writers)
+        .saturating_mul(2)
+}
+
 /// Blocks per sliding layer that live sequences can keep pinned after they
 /// leave the window, for donation to the prompt cache (issue #3256): the
 /// scheduler caps each sequence at the store's byte capacity, shared across
