@@ -263,6 +263,7 @@ pub fn redact_url_userinfo(value: &str) -> Cow<'_, str> {
 
 /// Build the actionable diagnostic for an unsupported reference.
 fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> anyhow::Error {
+    let guide = "https://github.com/lablup/mlxcel/blob/main/docs/choosing-a-checkpoint.md";
     let example = mlx_replacement_example(value, kind);
     let value = redact_url_userinfo(value);
     match kind {
@@ -271,7 +272,7 @@ fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> 
              backend and no GGUF reader, so it cannot load one; it loads an MLX \
              SafeTensors checkpoint directory or the HuggingFace repo id of one.\n\
              Use an MLX build of the same model, for example:\n  {example}\n\
-             `mlxcel list` reports the architectures this binary can load."
+             See {guide}"
         ),
         UnsupportedModelReference::GgufSplit => anyhow!(
             "'{value}' is one shard of a split GGUF file. mlxcel is an MLX \
@@ -280,7 +281,7 @@ fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> 
              directory (whose shards are described by \
              `model.safetensors.index.json`) or the HuggingFace repo id of one.\n\
              Use an MLX build of the same model, for example:\n  {example}\n\
-             `mlxcel list` reports the architectures this binary can load."
+             See {guide}"
         ),
         UnsupportedModelReference::HuggingFaceUrl => anyhow!(
             "'{value}' is a HuggingFace web URL. mlxcel does not download from \

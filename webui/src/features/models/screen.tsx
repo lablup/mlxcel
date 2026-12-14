@@ -41,6 +41,7 @@ import {
 import { RootsDialog } from './roots';
 import { AFTER_LOAD, AFTER_UNLOAD, useRowFocus } from './row-focus';
 import { LibraryToolbar } from './toolbar';
+import { isDisabled } from '../../design-system/disabled';
 
 const PAGE_SIZE = 25;
 /** Where an action started, so focus can follow it once the lifecycle settles. */
@@ -237,7 +238,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
       const detail = document.querySelector<HTMLDialogElement>(`dialog[data-testid="${DETAIL_TEST_ID}"]`);
       if (!detail?.open || detail.contains(document.activeElement)) return;
       const control = detail.querySelector<HTMLButtonElement>(`[data-testid="${opener}"]`);
-      (control && !control.disabled ? control : detail.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
+      (control && !isDisabled(control) ? control : detail.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
     }, 0);
   };
   const retryDownload = (op: Operation): void => {

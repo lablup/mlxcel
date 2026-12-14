@@ -6,6 +6,7 @@ import { chatStrings } from './strings';
 import { t } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
 import { MessageList } from './message-list';
+import { isDisabled } from '../../design-system/disabled';
 
 const STARTED = Date.UTC(2026, 8, 19, 5, 30, 0);
 const turn = (id: string, patch: Partial<ChatTurn> = {}): ChatTurn => ({ id, modelId: 'opaque', modelRevision: 1, inferenceId: 'model', modelName: 'qwen3-0.6b-4bit', prompt: `Prompt ${id}`, content: `Answer ${id}`, reasoning: '', tools: [], status: 'complete', finishReason: 'stop', usage: null, ttftMs: null, elapsedMs: 1500, error: null, parameters: {}, images: [], startedAt: STARTED, ...patch });
@@ -93,13 +94,13 @@ describe('MessageList', () => {
     act(() => named(regenerate)[0].click());
     expect(onRegenerate).toHaveBeenLastCalledWith('a');
     render([turn('a'), turn('b', { status: 'error' })], true);
-    expect(named(retry)[0].disabled).toBe(true);
-    expect(named(regenerate)[0].disabled).toBe(true);
+    expect(isDisabled(named(retry)[0])).toBe(true);
+    expect(isDisabled(named(regenerate)[0])).toBe(true);
     // Regenerate sends, so without a model Send would accept it is disabled like Send.
     render([turn('a'), turn('b', { status: 'error' })], false, 'en', false);
-    expect(named(retry)[0].disabled).toBe(true);
-    expect(named(regenerate)[0].disabled).toBe(true);
-    expect(named(t('en', 'chat.transcript.edit'))[1].disabled).toBe(false);
+    expect(isDisabled(named(retry)[0])).toBe(true);
+    expect(isDisabled(named(regenerate)[0])).toBe(true);
+    expect(isDisabled(named(t('en', 'chat.transcript.edit'))[1])).toBe(false);
   });
   it('keeps one action bar per message: copy, its own action and an overflow menu, named by what they act on', () => {
     render([turn('a'), turn('b')]);

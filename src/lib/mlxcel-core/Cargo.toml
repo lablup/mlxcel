@@ -11,6 +11,7 @@ crate-type = ["lib"]
 
 [features]
 default = []
+test-utils = []
 metal = []
 accelerate = []
 cuda = []

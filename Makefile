@@ -434,9 +434,9 @@ WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--m
 
 # The compiled WebUI bundle is generated into src/webui/assets/ and never
 # committed (issue #3683). Without it, Cargo embeds the placeholder page in
-# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.23.0.
+# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.29.0.
 .PHONY: webui
-webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.23.0)
+webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.29.0)
 	@echo "$(CYAN)Building the WebUI bundle into src/webui/assets/ ...$(RESET)"
 	@pnpm --dir webui install --frozen-lockfile
 	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py

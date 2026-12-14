@@ -86,8 +86,11 @@ fn networked_decode_role_rejects_unauthenticated_frame() {
             "unauthenticated socket must be closed: {closed:?}"
         );
         // ...and the frame never reaches the decode loop.
-        let next =
-            tokio::time::timeout(Duration::from_millis(500), decode.next_decode_meta()).await;
+        let next = tokio::time::timeout(
+            Duration::from_millis(500),
+            decode.next_decode_frame(&mut super::DecodeIntake::default()),
+        )
+        .await;
         assert!(
             next.is_err(),
             "an unauthenticated DecodeMetaFrame reached the decode role: {next:?}"
@@ -163,6 +166,161 @@ fn coordinator_round_trips_a_handoff_frame() {
             "the decode coordinator must receive the prefill bytes unchanged"
         );
     });
+}
+
+fn decode_metadata(request_id: u64) -> DecodeMetaFrame {
+    DecodeMetaFrame {
+        request_id,
+        max_tokens: 4,
+        sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+        reply_to: "router".to_owned(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_metadata_expires_and_late_payload_does_not_block_next_request() {
+    let (prefill, decode) = two_coordinators().await;
+    prefill
+        .transport()
+        .send("decode", decode_metadata(1).encode().unwrap())
+        .await
+        .unwrap();
+    let wait = super::HANDOFF_WAIT + Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(wait, decode.next_decode_handoff())
+            .await
+            .is_err()
+    );
+    assert!(decode.intake.lock().await.pending.is_empty());
+
+    prefill.send_handoff(b"late").await.unwrap();
+    prefill
+        .forward_handoff_to("decode", &decode_metadata(2), b"fresh")
+        .await
+        .unwrap();
+    let (meta, bytes) = tokio::time::timeout(Duration::from_secs(1), decode.next_decode_handoff())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.request_id, 2);
+    assert_eq!(bytes, b"fresh");
+}
+
+#[test]
+fn incomplete_handoffs_are_bounded_and_duplicate_metadata_is_not_a_payload() {
+    let mut intake = super::DecodeIntake::default();
+    let message = decode_metadata(1).encode().unwrap();
+    for id in 0..=super::MAX_PENDING_HANDOFFS {
+        assert!(
+            intake
+                .accept(id.to_string(), message.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(intake.pending.len(), super::MAX_PENDING_HANDOFFS);
+    assert!(
+        !intake
+            .pending
+            .contains_key(&super::MAX_PENDING_HANDOFFS.to_string())
+    );
+    let err = intake.accept("0".into(), message).unwrap_err();
+    assert!(format!("{err:#}").contains("got Control"));
+    assert!(!intake.pending.contains_key("0"));
+}
+
+/// Hold one prefill between metadata and KV while another completes over
+/// the same decode listener. Use a receive barrier, not a wall-clock delay.
+#[tokio::test]
+async fn slow_tcp_prefill_does_not_block_another_peer() {
+    let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
+    let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
+    let transport = TcpTransport::bind(bind()).await.unwrap();
+    let addr = transport.local_addr().unwrap();
+    let decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), "");
+    let slow = TcpTransport::bind(bind()).await.unwrap();
+    let fast = ServingCoordinator::new(
+        ServingMode::PrefillOnly,
+        Box::new(TcpTransport::bind(bind()).await.unwrap()),
+        &addr,
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        slow.send(&addr, decode_metadata(11).encode().unwrap())
+            .await
+            .unwrap();
+        {
+            let mut intake = decode.intake.lock().await;
+            let (from, msg) = decode
+                .next_decode_frame(&mut intake)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, slow.local_addr().unwrap());
+            assert!(intake.accept(from, msg).unwrap().is_none());
+        }
+        fast.forward_handoff_to(&addr, &decode_metadata(22), b"fast")
+            .await
+            .unwrap();
+        let (meta, bytes) = decode.next_decode_handoff().await.unwrap().unwrap();
+        assert_eq!(meta.request_id, 22);
+        assert_eq!(bytes, b"fast");
+
+        super::send_handoff_payload(&slow, &addr, b"slow")
+            .await
+            .unwrap();
+        let (meta, bytes) = decode.next_decode_handoff().await.unwrap().unwrap();
+        assert_eq!(meta.request_id, 11);
+        assert_eq!(bytes, b"slow");
+        assert!(decode.intake.lock().await.pending.is_empty());
+    })
+    .await
+    .expect("a complete handoff must not wait for a different peer");
+}
+
+/// Each prefill connection preserves FIFO order, but two different prefill
+/// workers can finish sending their KV in the opposite order to their metadata.
+#[tokio::test]
+async fn decode_pairs_interleaved_handoffs_by_prefill_peer() {
+    let router = MockRouter::new();
+    let endpoint = |name: &str| {
+        MockTransport::new(
+            name.to_owned(),
+            router.clone(),
+            MockTransportConfig::default(),
+        )
+    };
+    let decode = ServingCoordinator::new(
+        ServingMode::DecodeOnly,
+        Box::new(endpoint("decode").await),
+        "a",
+    );
+    let a = endpoint("a").await;
+    let b = endpoint("b").await;
+    for (peer, request_id) in [(&a, 11), (&b, 22)] {
+        peer.send("decode", decode_metadata(request_id).encode().unwrap())
+            .await
+            .unwrap();
+    }
+    for (peer, payload) in [(&b, b"kv-b"), (&a, b"kv-a")] {
+        super::send_handoff_payload(peer, "decode", payload)
+            .await
+            .unwrap();
+    }
+
+    let mut pairs = Vec::new();
+    for _ in 0..2 {
+        let (meta, bytes) =
+            tokio::time::timeout(Duration::from_secs(2), decode.next_decode_handoff())
+                .await
+                .expect("both handoffs have all their frames")
+                .expect("one prefill must not interrupt another")
+                .expect("decode intake is still open");
+        pairs.push((meta.request_id, bytes));
+    }
+    pairs.sort_unstable_by_key(|pair| pair.0);
+    assert_eq!(pairs, [(11, b"kv-a".to_vec()), (22, b"kv-b".to_vec())]);
 }
 
 #[test]
@@ -339,4 +497,87 @@ fn result_drain_preserves_token_provenance_across_empty_pieces() {
     let drained = super::drain_generation_events(&rx);
     assert_eq!(drained.tokens, ["<think>", "</think>", "tail"]);
     assert_eq!(drained.token_ids, [248068, 248069, -1]);
+}
+
+#[tokio::test]
+async fn unsupported_decode_rejects_each_probe_without_legacy_fallback() {
+    use super::Control;
+    let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
+    let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
+    let p = TcpTransport::bind(bind()).await.unwrap();
+    let d = TcpTransport::bind(bind()).await.unwrap();
+    let addr = d.local_addr().unwrap();
+    let decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(d), String::new());
+    let probes = async {
+        for attempt in [1, u128::MAX] {
+            p.send(&addr, Control::Probe(attempt).encode().unwrap())
+                .await
+                .unwrap();
+            let (from, msg) = p.recv().await.unwrap();
+            assert_eq!(from, addr);
+            assert!(matches!(Control::decode(msg), Ok(Control::Reject(id)) if id == attempt));
+        }
+    };
+    tokio::select! {
+        result = decode.reject_unsupported_handoffs() => panic!("unexpected exit: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), probes) => result.unwrap(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_result_listener_does_not_hold_the_decode_loop() {
+    let router = MockRouter::new();
+    let endpoint = |name: &str| {
+        MockTransport::new(
+            name.to_owned(),
+            router.clone(),
+            MockTransportConfig {
+                channel_buffer: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let decode = endpoint("decode").await;
+    let stalled = endpoint("stalled").await;
+    let healthy = endpoint("healthy").await;
+    let stream = |id, peer: &str| super::DecodeStream {
+        request_id: id,
+        reply_to: peer.into(),
+        rx: std::sync::mpsc::channel().1,
+        next_sequence: 1,
+        grant: None,
+    };
+
+    // Fill the first listener's only slot. The next send must fail before
+    // the outer watchdog and leave the loop free to finish another row.
+    stream(1, "stalled")
+        .finish(&decode, None, Some(1))
+        .await
+        .unwrap();
+    let blocked = stream(2, "stalled");
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        blocked.finish(&decode, None, Some(1)),
+    )
+    .await
+    .expect("a blocked result send stalled the decode loop")
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("reply deadline"));
+    stream(3, "healthy")
+        .finish(&decode, None, Some(1))
+        .await
+        .unwrap();
+    for (peer, id) in [(&healthy, 3), (&stalled, 1)] {
+        let (_, TransportMessage::Control { payload, .. }) = peer.recv().await.unwrap() else {
+            panic!()
+        };
+        let result = super::ResultFrame::decode(&payload).unwrap();
+        assert_eq!(result.request_id, id);
+        assert!(result.done);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stalled.recv())
+            .await
+            .is_err()
+    );
 }

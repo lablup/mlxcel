@@ -1455,19 +1455,184 @@ fn hub_requests_use_normalized_hf_endpoint() {
         // SAFETY: serialized via the crate-wide ENV_LOCK acquired above.
         unsafe { std::env::set_var("HF_ENDPOINT", value) };
         let endpoint = hf_endpoint();
-        let api = build_api(Some("hf_test".to_string()));
         restore_env("HF_ENDPOINT", prev_endpoint.clone());
 
         assert_eq!(endpoint, expected, "HF_ENDPOINT={value:?}");
-        let request = api
-            .expect("build hf-hub api")
-            .model("owner/repo".to_string())
-            .info_request();
         assert_eq!(
-            request.uri_ref().expect("manifest URI").to_string(),
+            repo_info_url(&endpoint, "owner/repo", "main"),
             format!("{expected}/api/models/owner/repo/revision/main"),
             "HF_ENDPOINT={value:?}"
         );
+    }
+}
+
+/// The Hub API answers 404 for a revision whose slashes are not encoded.
+#[test]
+fn repo_info_url_encodes_the_revision_as_one_segment() {
+    assert_eq!(
+        repo_info_url("https://huggingface.co", "owner/repo", "refs/pr/1"),
+        "https://huggingface.co/api/models/owner/repo/revision/refs%2Fpr%2F1"
+    );
+}
+
+/// Serve `responses` (status line, body) one per connection on loopback.
+/// Joining the thread returns the request heads it saw.
+fn serve_responses(
+    responses: Vec<(&'static str, Vec<u8>)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read request");
+            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .expect("write head");
+            stream.write_all(&body).expect("write body");
+        }
+        requests
+    });
+    (endpoint, server)
+}
+
+/// The manifest request sends the resolved token, never the one saved under
+/// `HF_HOME`, refuses a plaintext endpoint for it, and words HTTP failures.
+#[test]
+fn manifest_request_token_and_status_handling() {
+    let _env_guard = env_lock();
+    let keys = [
+        "HF_HOME",
+        "HF_ENDPOINT",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        INSECURE_ENDPOINT_OPT_OUT,
+    ];
+    let saved = keys.map(|key| std::env::var(key).ok());
+    let home = tempfile::tempdir().expect("hf home");
+    std::fs::write(home.path().join("token"), "hf_saved_token").expect("token file");
+    let manifest = br#"{"siblings":[],"sha":"0123456789abcdef0123456789abcdef01234567"}"#;
+    let (endpoint, server) = serve_responses(vec![
+        ("200 OK", manifest.to_vec()),
+        ("200 OK", manifest.to_vec()),
+        ("401 Unauthorized", Vec::new()),
+    ]);
+    // SAFETY: serialized via the crate-wide ENV_LOCK acquired above.
+    unsafe {
+        std::env::set_var("HF_HOME", home.path());
+        std::env::set_var("HF_ENDPOINT", &endpoint);
+        std::env::remove_var("HF_TOKEN");
+        std::env::remove_var("HUGGING_FACE_HUB_TOKEN");
+        std::env::remove_var(INSECURE_ENDPOINT_OPT_OUT);
+    }
+    let without_token = probe_repo("owner/model", None);
+    let refused = fetch_manifest_blocking("owner/model", None, Some("hf_test"));
+    // SAFETY: as above.
+    unsafe { std::env::set_var(INSECURE_ENDPOINT_OPT_OUT, "1") };
+    // Callable from a thread that already drives a runtime (issue #463).
+    let with_token = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async { fetch_manifest_blocking("owner/model", None, Some("hf_test")) });
+    let unauthorized = fetch_manifest_blocking("owner/model", Some("v1"), Some("hf_test"));
+    for (key, value) in keys.into_iter().zip(saved) {
+        restore_env(key, value);
+    }
+
+    without_token.expect("anonymous manifest");
+    let refused = refused.expect_err("plaintext endpoint with a token");
+    assert!(refused.to_string().contains("must use HTTPS"), "{refused}");
+    with_token.expect("manifest with a token");
+    let unauthorized = unauthorized.expect_err("401").to_string();
+    assert!(
+        unauthorized.contains("rev 'v1'") && unauthorized.contains("HTTP 401"),
+        "{unauthorized}"
+    );
+    let requests = server.join().expect("server thread");
+    let heads: Vec<String> = requests.iter().map(|r| r.to_ascii_lowercase()).collect();
+    assert!(!heads[0].contains("authorization:"), "{}", heads[0]);
+    assert!(
+        heads[1].contains("authorization: bearer hf_test"),
+        "{}",
+        heads[1]
+    );
+}
+
+/// A file is fetched once into the HF layout and then served from it.
+#[test]
+fn fetch_into_hub_cache_writes_the_hf_layout_and_reuses_it() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let info =
+        format!(r#"{{"sha":"{commit}","siblings":[{{"rfilename":"tokenizer.json","size":4}}]}}"#);
+    let (endpoint, server) = serve_responses(vec![
+        ("200 OK", info.into_bytes()),
+        ("200 OK", b"data".to_vec()),
+    ]);
+    let hub = tempfile::tempdir().expect("hub");
+    let fetch = || fetch_into_hub_cache(&endpoint, hub.path(), "owner/model", "tokenizer.json");
+
+    let first = fetch().expect("fetched");
+    let requests = server.join().expect("server thread");
+    // The server is gone, so this one can only come from the cache.
+    let second = fetch().expect("cached");
+
+    let repo = hub.path().join("models--owner--model");
+    assert_eq!(
+        first,
+        repo.join("snapshots").join(commit).join("tokenizer.json")
+    );
+    assert_eq!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), b"data");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("refs/main")).unwrap(),
+        commit
+    );
+    assert_eq!(
+        std::fs::read_dir(first.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert!(requests[1].contains(&format!("/owner/model/resolve/{commit}/tokenizer.json")));
+}
+
+/// Nothing is cached from an answer that fails verification, and a commit id
+/// that is not a hash never becomes a path.
+#[test]
+fn fetch_into_hub_cache_rejects_unverified_answers() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let info = |sha: &str, size: u64| {
+        format!(
+            r#"{{"sha":"{sha}","siblings":[{{"rfilename":"tokenizer.json","lfs":{{"sha256":"{}","size":{size}}}}}]}}"#,
+            "0".repeat(64)
+        )
+        .into_bytes()
+    };
+    for (responses, expected) in [
+        (
+            vec![("200 OK", info("../../escape", 4))],
+            "invalid commit id",
+        ),
+        (
+            vec![("200 OK", info(commit, 9)), ("200 OK", b"data".to_vec())],
+            "size mismatch",
+        ),
+        (
+            vec![("200 OK", info(commit, 4)), ("200 OK", b"data".to_vec())],
+            "checksum mismatch",
+        ),
+    ] {
+        let (endpoint, server) = serve_responses(responses);
+        let hub = tempfile::tempdir().expect("hub");
+        let err = fetch_into_hub_cache(&endpoint, hub.path(), "owner/model", "tokenizer.json")
+            .expect_err(expected);
+        server.join().expect("server thread");
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(std::fs::read_dir(hub.path()).unwrap().count(), 0);
     }
 }
 

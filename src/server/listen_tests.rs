@@ -322,7 +322,7 @@ async fn a_tls_listener_completes_a_handshake_and_answers() {
         roots.add(cert.expect("cert der")).expect("trust anchor");
     }
     let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("protocol versions")

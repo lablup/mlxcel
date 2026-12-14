@@ -99,36 +99,42 @@ struct Reader {
 impl Reader {
     fn read(&mut self, event: Event<'_>, span: Range<usize>) -> Result<(), String> {
         match event {
-            Event::DocumentStart(..) => {
+            Event::DocumentStart { .. } => {
                 self.documents += 1;
                 if self.documents > 1 {
                     return Err("more than one YAML document".to_string());
                 }
             }
-            Event::Scalar(text, style, anchor, tag) => {
-                let scalar = scalar(text.into_owned(), style, tag.as_deref())?;
-                if anchor != 0 {
-                    self.anchors.insert(anchor, scalar.clone());
+            Event::Scalar {
+                value,
+                style,
+                anchor_id,
+                tag,
+                ..
+            } => {
+                let scalar = scalar(value.into_owned(), style, tag.as_deref())?;
+                if anchor_id != 0 {
+                    self.anchors.insert(anchor_id, scalar.clone());
                 }
                 self.node(Some(scalar), span)?;
             }
-            Event::Alias(anchor) => {
-                let scalar = self.anchors.get(&anchor).cloned();
+            Event::Alias { anchor_id, .. } => {
+                let scalar = self.anchors.get(&anchor_id).cloned();
                 self.node(scalar, span)?;
             }
-            Event::SequenceStart(_, _, tag) => {
+            Event::SequenceStart { tag, .. } => {
                 check_collection_tag(tag.as_deref(), "seq")?;
                 self.node(None, span)?;
                 self.depth += 1;
             }
-            Event::MappingStart(_, _, tag) => {
+            Event::MappingStart { tag, .. } => {
                 check_collection_tag(tag.as_deref(), "map")?;
                 if self.depth > 0 {
                     self.node(None, span)?;
                 }
                 self.depth += 1;
             }
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 self.depth = self.depth.saturating_sub(1);
             }
             _ => {}
@@ -156,7 +162,7 @@ impl Reader {
 }
 
 fn scalar(text: String, style: ScalarStyle, tag: Option<&Tag>) -> Result<Scalar, String> {
-    let mut plain = matches!(style, ScalarStyle::Plain);
+    let mut plain = matches!(style, ScalarStyle::Plain { .. });
     match tag.map(core_suffix).transpose()? {
         None => {
             // YAML 1.1's merge key and default value, which need a mapping.

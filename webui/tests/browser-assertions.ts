@@ -72,6 +72,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if (element.matches('.astryx-selector, .astryx-button')) return properties.join(',') !== 'anchor-name' || !/^--/.test(element.style.getPropertyValue('anchor-name'));
       // StyleX dynamic values (field and skeleton sizes) travel as custom properties.
       if (element.matches('.astryx-field, .astryx-skeleton')) return onlyCustom();
+      // Astryx's text-size probe (theme/dynamicType, 0.7.17): one hidden, empty 1em box on <body>, only where `font: -apple-system-body` is supported (WebKit).
+      if (element.matches('body > span[data-astryx-text-size-probe][aria-hidden="true"]:empty')) return element.style.visibility !== 'hidden' || element.style.position !== 'fixed' || element.style.pointerEvents !== 'none' || element.style.inlineSize !== '1em' || element.style.blockSize !== '1em';
       // A layer's anchor marker: a decorative box placed for CSS anchor positioning. Since Astryx
       // 0.7.11 it carries its `anchor-name` only while its layer is shown.
       if (element.matches('span[aria-hidden="true"]:empty')) {

@@ -120,13 +120,13 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
 
   // Each pane's focus target skips controls a running request disables, so focus never drops to <body>.
   const focusList = (): void => {
-    (listRef.current?.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)') ?? listPaneRef.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+    (listRef.current?.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)') ?? listPaneRef.current?.querySelector<HTMLElement>('button:not(:disabled, [aria-disabled="true"])'))?.focus();
   };
   const focusConversation = (): void => {
     const field = composer.current;
     if (field && !field.disabled) { field.focus(); return; }
     const pane = conversationRef.current;
-    (pane?.querySelector<HTMLElement>('.chat-composer-bar > button:not(:disabled)') ?? pane?.querySelector<HTMLElement>('.chat-messages'))?.focus();
+    (pane?.querySelector<HTMLElement>('.chat-composer-bar > button:not(:disabled, [aria-disabled="true"])') ?? pane?.querySelector<HTMLElement>('.chat-messages'))?.focus();
   };
   // At one pane a time, the pane switch moves focus into the pane that is now shown.
   const showPane = (next: Pane): void => {

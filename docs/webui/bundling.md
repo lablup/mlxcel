@@ -24,7 +24,7 @@ Existing checkouts: pulling the change that stopped committing the bundle (#3683
 
 ## Canonical build pipeline
 
-Run commands from the repository root, with Python 3, Node **26.5.1**, and pnpm **12.23.0** installed:
+Run commands from the repository root, with Python 3, Node **26.5.1**, and pnpm **12.29.0** installed:
 
 ```bash
 pnpm --dir webui install --frozen-lockfile

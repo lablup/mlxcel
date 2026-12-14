@@ -33,7 +33,7 @@ function panel(section: SettingsSection, locale: Locale, appearance: AppearanceP
 const FOCUS_FRAMES = 240;
 // A row that needs a Ready model while none is Ready will not appear: fall back on the next frames.
 const NO_MODEL_FRAMES = 2;
-const FOCUSABLE = 'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), button:not([disabled]), [role="combobox"]:not([aria-disabled="true"]), summary, a[href]';
+const FOCUSABLE = 'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), button:not(:disabled, [aria-disabled="true"]), [role="combobox"]:not([aria-disabled="true"]), summary, a[href]';
 
 /** Moves focus into a row once it is rendered and visible; a row with no control of its own takes focus itself. */
 function focusRow(anchor: string): boolean {

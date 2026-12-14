@@ -161,6 +161,10 @@ fn gguf_diagnostic_names_the_value_the_reason_and_a_replacement() {
         text.contains("-m mlx-community/gemma-3-4b-it-4bit"),
         "diagnostic must offer a concrete MLX replacement: {text}"
     );
+    assert!(
+        text.contains("https://github.com/lablup/mlxcel/blob/main/docs/choosing-a-checkpoint.md"),
+        "diagnostic must link the checkpoint guide: {text}"
+    );
 }
 
 #[test]
@@ -176,6 +180,10 @@ fn split_diagnostic_says_splits_are_not_reassembled() {
     assert!(
         text.contains("-m mlx-community/DeepSeek-V3-4bit"),
         "diagnostic must offer a concrete MLX replacement: {text}"
+    );
+    assert!(
+        text.contains("https://github.com/lablup/mlxcel/blob/main/docs/choosing-a-checkpoint.md"),
+        "diagnostic must link the checkpoint guide: {text}"
     );
 }
 

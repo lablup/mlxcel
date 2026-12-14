@@ -417,9 +417,6 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // with 4 it took 155 us per call instead of 173 on Llama-3.2-1B. head_dim 128
 // was already at about 220 GB/s and did not change (301 against 297 us on
 // Qwen3-4B).
-#ifndef SDPAV_GQA_READ_AHEAD
-#define SDPAV_GQA_READ_AHEAD 4
-#endif
 
 // mlxcel (#3928): pass 1 of the two-pass kernel for grouped-query attention.
 // `kernel_sdpav_2pass_1` launches one block set per QUERY head and reads K and
@@ -429,7 +426,7 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // engine with 2 query heads per KV head and 3 to 9 percent of decode
 // throughput at 7K to 16K keys with 4. This variant launches one block set per
 // KV head, serves its G query heads from one read of each key and value row,
-// and requests SDPAV_GQA_READ_AHEAD rows at a time.
+// and requests multiple rows at a time.
 //
 // It is taken for one query row only (the decode step), where the causal mode
 // masks nothing, so it has no causal variant; two and three query rows keep
@@ -438,8 +435,8 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // Per query head the arithmetic and its order are those of
 // `kernel_sdpav_2pass_1`: the same key partition (32 blocks of BN warps, a
 // warp per key, every 256th key to the same warp), the same running max and
-// rescale, the same fixed-order reduction of the BN warp partials into block
-// 0's lanes, so the output has the same bits. The intermediates have the same
+// rescale, the same fixed-order reduction of the BN warp partials for each
+// component, so the output has the same bits. The intermediates have the same
 // layout, so `kernel_sdpav_2pass_2` is shared.
 template <typename T, int D, int G>
 __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
@@ -564,7 +561,14 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
   // For each key. The rows of RA keys are requested before the first of them
   // is used, so a warp has RA reads in flight instead of one; the keys are
   // still added one at a time in the same order.
+#ifdef SDPAV_GQA_READ_AHEAD
   constexpr int RA = SDPAV_GQA_READ_AHEAD;
+#else
+  // Four 128-wide heads share each KV row on Qwen3-4B. Keep two rows
+  // in flight to reduce register pressure without changing key order.
+  constexpr int RA = (D == 128 && G == 4) ? 2 : 4;
+#endif
+  static_assert(RA > 0, "read-ahead must advance the key loop");
   const int key_step = blocks * BN;
   int i = kv_seq_idx;
   for (; i + (RA - 1) * key_step < params.kL; i += RA * key_step) {
@@ -599,51 +603,96 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
     V += inner_v_stride;
   }
 
-  // Reduce each head of the group in turn through the same shared tiles.
-  for (int g = 0; g < G; g++) {
+  if constexpr (D == 128 && G == 4) {
+    // Keep all four heads in shared memory so that just two block
+    // barriers suffice. Each component still sums warps in order.
+    __shared__ U tile[G][BN][D];
+    __shared__ U head_max[G][BN];
+    __shared__ U head_sum[G][BN];
     if (lane_idx == 0) {
-      max_scores[warp_idx] = max_score[g];
-      sum_exp_scores[warp_idx] = sum_exp_score[g];
-    }
-
-    block.sync();
-
-    U ms = (lane_idx < BN) ? max_scores[lane_idx] : -1e9;
-    U new_max = cg::reduce(warp, ms, cg::greater<U>());
-    U factor = exp2f(ms - new_max);
-    U ses = (lane_idx < BN) ? sum_exp_scores[lane_idx] : 0.f;
-    ses = cg::reduce(warp, ses * factor, cg::plus<U>());
-
-    // Write the sum and new max
-    if (warp_idx == 0) {
-      sums[g * p_stride_h] = ses;
-      maxs[g * p_stride_h] = new_max;
-    }
-
-    // Now we need to aggregate all the outputs
-    auto ff = exp2f(max_scores[warp_idx] - new_max);
-    PRAGMA_LOOP_UNROLL
-    for (int i = 0; i < v_per_thread; i++) {
-      outputs[warp_idx][lane_idx] = o[g][i] * ff;
-      block.sync();
-
-      if (warp_idx == 0) {
-        U ot = outputs[0][lane_idx];
-        PRAGMA_LOOP_UNROLL
-        for (int j = 1; j < BN; j++) {
-          ot += outputs[j][lane_idx];
-          warp.sync();
-        }
-        o[g][i] = ot;
+      PRAGMA_LOOP_UNROLL
+      for (int g = 0; g < G; ++g) {
+        head_max[g][warp_idx] = max_score[g];
+        head_sum[g][warp_idx] = sum_exp_score[g];
       }
-      block.sync();
     }
-
-    if (warp_idx == 0) {
-      float* pg = partials + g * p_stride_h * D;
+    block.sync();
+    PRAGMA_LOOP_UNROLL
+    for (int g = 0; g < G; ++g) {
+      U ms = lane_idx < BN ? head_max[g][lane_idx] : -1e9;
+      U new_max = cg::reduce(warp, ms, cg::greater<U>());
+      if (warp_idx == g) {
+        U ses = lane_idx < BN ? head_sum[g][lane_idx] : 0.f;
+        ses = cg::reduce(warp, ses * exp2f(ms - new_max), cg::plus<U>());
+        if (lane_idx == 0) {
+          sums[g * p_stride_h] = ses;
+          maxs[g * p_stride_h] = new_max;
+        }
+      }
+      const U ff = exp2f(max_score[g] - new_max);
       PRAGMA_LOOP_UNROLL
       for (int i = 0; i < v_per_thread; i++) {
-        pg[v_per_thread * lane_idx + i] = o[g][i];
+        tile[g][warp_idx][i * BD + lane_idx] = o[g][i] * ff;
+      }
+    }
+    block.sync();
+    PRAGMA_LOOP_UNROLL
+    for (int t = warp_idx; t < G * v_per_thread; t += BN) {
+      int g = t / v_per_thread;
+      int i = t % v_per_thread;
+      int c = i * BD + lane_idx;
+      U total = tile[g][0][c];
+      PRAGMA_LOOP_UNROLL
+      for (int j = 1; j < BN; j++) total += tile[g][j][c];
+      partials[g * p_stride_h * D + lane_idx * v_per_thread + i] = total;
+    }
+  } else {
+    // Reduce each head of the group in turn through the same shared tiles.
+    for (int g = 0; g < G; g++) {
+      if (lane_idx == 0) {
+        max_scores[warp_idx] = max_score[g];
+        sum_exp_scores[warp_idx] = sum_exp_score[g];
+      }
+
+      block.sync();
+
+      U ms = (lane_idx < BN) ? max_scores[lane_idx] : -1e9;
+      U new_max = cg::reduce(warp, ms, cg::greater<U>());
+      U factor = exp2f(ms - new_max);
+      U ses = (lane_idx < BN) ? sum_exp_scores[lane_idx] : 0.f;
+      ses = cg::reduce(warp, ses * factor, cg::plus<U>());
+
+      // Write the sum and new max
+      if (warp_idx == 0) {
+        sums[g * p_stride_h] = ses;
+        maxs[g * p_stride_h] = new_max;
+      }
+
+      // Now we need to aggregate all the outputs
+      auto ff = exp2f(max_scores[warp_idx] - new_max);
+      PRAGMA_LOOP_UNROLL
+      for (int i = 0; i < v_per_thread; i++) {
+        outputs[warp_idx][lane_idx] = o[g][i] * ff;
+        block.sync();
+
+        if (warp_idx == 0) {
+          U ot = outputs[0][lane_idx];
+          PRAGMA_LOOP_UNROLL
+          for (int j = 1; j < BN; j++) {
+            ot += outputs[j][lane_idx];
+            warp.sync();
+          }
+          o[g][i] = ot;
+        }
+        block.sync();
+      }
+
+      if (warp_idx == 0) {
+        float* pg = partials + g * p_stride_h * D;
+        PRAGMA_LOOP_UNROLL
+        for (int i = 0; i < v_per_thread; i++) {
+          pg[v_per_thread * lane_idx + i] = o[g][i];
+        }
       }
     }
   }
