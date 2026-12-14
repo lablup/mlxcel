@@ -152,6 +152,43 @@ enum Progress {
     NeedMore,
 }
 
+/// The streamed families the final dispatcher tries after Gemma 4,
+/// FunctionGemma, LongCat and MiniMax M3 (everything but DSML and Inkling).
+const AFTER_EARLY_BLOCKS: &[Family] = &[
+    Family::HermesJson,
+    Family::Mistral,
+    Family::Qwen3Coder,
+    Family::Llama3,
+];
+/// The streamed families the final dispatcher tries after MiniMax M2 and
+/// Kimi K2.
+const AFTER_LATE_BLOCKS: &[Family] = &[Family::Mistral, Family::Qwen3Coder, Family::Llama3];
+/// The streamed families Kimi K3 and ATEM claim ahead of (all but Inkling,
+/// whose calls are taken before any other parser runs).
+const AFTER_FIRST_BLOCKS: &[Family] = &[
+    Family::DeepSeekV4,
+    Family::HermesJson,
+    Family::Mistral,
+    Family::Qwen3Coder,
+    Family::Llama3,
+];
+
+/// Call openers of families this streamer does not stream, each with the
+/// streamed families the final dispatcher tries after it. Once one appears
+/// in visible text, a later call of those families would be dropped by the
+/// final parse, so it is not streamed and `plan_final` has nothing to
+/// re-send under a new index (#3968).
+const UNSTREAMED_OPENERS: [(&str, &[Family]); 8] = [
+    ("<atem:function_calls>", AFTER_FIRST_BLOCKS),
+    ("<|open|>tools<|sep|>", AFTER_FIRST_BLOCKS),
+    ("]<]minimax[>[<tool_call>", AFTER_EARLY_BLOCKS),
+    ("<longcat_tool_call>", AFTER_EARLY_BLOCKS),
+    ("<|tool_call>", AFTER_EARLY_BLOCKS),
+    ("<start_function_call>", AFTER_EARLY_BLOCKS),
+    ("<invoke name=", AFTER_LATE_BLOCKS),
+    ("<|tool_calls_section_begin|>", AFTER_LATE_BLOCKS),
+];
+
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const TOOL_CALLS_MARKER: &str = "[TOOL_CALLS]";
@@ -186,12 +223,13 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
-    /// The reply's first `<tool_call>` body, read before any Qwen3-Coder
-    /// call, was not `<function=`: `try_hermes` (or GLM-4.7, MiniMax M2)
-    /// claims the reply in the final parse even when that call is invalid
-    /// or names an unknown tool, so no later Qwen3-Coder block, bare or
-    /// wrapped, can add a call (#3959).
-    hermes_reply: bool,
+    /// Families that can no longer add a call, because a call the final
+    /// dispatcher prefers to theirs came first, even one that is invalid or
+    /// names an unknown tool: a first `<tool_call>` body that is not
+    /// `<function=` (#3959), a call of a family this streamer does not
+    /// stream ([`UNSTREAMED_OPENERS`], #3968), or a first Qwen3-Coder call,
+    /// which owns the reply against a later Hermes or Llama 3 call.
+    locked_out: Vec<Family>,
     /// Completed DSML invokes, before tool filtering and across all blocks.
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
@@ -234,7 +272,7 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
-            hermes_reply: false,
+            locked_out: Vec::new(),
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             events: Vec::new(),
@@ -537,9 +575,30 @@ impl IncrementalToolCallStreamer {
                 i += rest.chars().next().map_or(1, char::len_utf8);
                 continue 'scan;
             }
+            // A call of a family this streamer does not stream claims the
+            // reply ahead of the families listed with it.
+            let unstreamed: &[(&str, &[Family])] = if b == b'<' || b == b']' {
+                &UNSTREAMED_OPENERS
+            } else {
+                &[]
+            };
+            for &(marker, families) in unstreamed {
+                match prefix_state(rest, marker) {
+                    Prefix::Full => {
+                        self.lock_out(families);
+                        self.at_start = false;
+                        i += marker.len();
+                        continue 'scan;
+                    }
+                    Prefix::Partial => partial = true,
+                    Prefix::No => {}
+                }
+            }
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
-            let open_to = |f: Family| self.family.is_none_or(|locked| locked == f);
+            let open_to = |f: Family| {
+                self.family.is_none_or(|locked| locked == f) && !self.locked_out.contains(&f)
+            };
             let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(5);
             if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
                 openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
@@ -547,11 +606,7 @@ impl IncrementalToolCallStreamer {
             // A bare Qwen3-Coder `<function=` block, without the `<tool_call>`
             // wrapper, is a call to `try_qwen3_coder` too (#3959). Under Qwen4
             // provenance only a structural `<tool_call>` opens a call.
-            if b == b'<'
-                && !self.literal_tool_calls
-                && !self.hermes_reply
-                && open_to(Family::Qwen3Coder)
-            {
+            if b == b'<' && !self.literal_tool_calls && open_to(Family::Qwen3Coder) {
                 openers.push((qwen::FUNCTION_OPEN, Mode::Qwen(Box::default())));
             }
             if b == b'<' && open_to(Family::Inkling) {
@@ -619,10 +674,12 @@ impl IncrementalToolCallStreamer {
         };
         let function_body = prefix_state(rest, qwen::FUNCTION_OPEN);
         if function_body == Prefix::No && self.qwen_calls == 0 {
-            self.hermes_reply = true;
+            self.lock_out(&[Family::Qwen3Coder]);
         }
         if rest.starts_with('{') {
-            if self.family.is_some_and(|f| f != Family::HermesJson) {
+            if self.family.is_some_and(|f| f != Family::HermesJson)
+                || self.locked_out.contains(&Family::HermesJson)
+            {
                 return (skip, Progress::Consumed(lead));
             }
             let state = JsonCallState::new(
@@ -634,7 +691,8 @@ impl IncrementalToolCallStreamer {
         }
         match function_body {
             Prefix::Full
-                if !self.hermes_reply && self.family.is_none_or(|f| f == Family::Qwen3Coder) =>
+                if !self.locked_out.contains(&Family::Qwen3Coder)
+                    && self.family.is_none_or(|f| f == Family::Qwen3Coder) =>
             {
                 (
                     Mode::Qwen(Box::default()),
@@ -643,6 +701,15 @@ impl IncrementalToolCallStreamer {
             }
             Prefix::Partial => (Mode::HermesBody, consumed_or_more(lead)),
             _ => (skip, Progress::Consumed(lead)),
+        }
+    }
+
+    /// Keep `families` from adding calls from here on.
+    fn lock_out(&mut self, families: &[Family]) {
+        for &family in families {
+            if !self.locked_out.contains(&family) {
+                self.locked_out.push(family);
+            }
         }
     }
 

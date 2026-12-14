@@ -352,7 +352,9 @@ impl ToolLoop<'_> {
                 generation,
                 self.cancelled.clone(),
                 &mut self.events,
-                tool_calls::should_parse_tool_calls(&chat),
+                chat.tools
+                    .as_deref()
+                    .filter(|_| tool_calls::should_parse_tool_calls(&chat)),
             ) {
                 Ok(round) => round,
                 Err(_) if self.is_cancelled() => return Stop::Cancelled,

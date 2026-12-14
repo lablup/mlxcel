@@ -1136,3 +1136,44 @@ fn a_qwen_first_reply_keeps_streaming_later_bare_blocks() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[&1].name, "get_time");
 }
+
+/// A call of a family this streamer does not stream (Gemma 4, MiniMax M2 and
+/// M3, Kimi K2) claims the reply in the final parse ahead of Qwen3-Coder, so
+/// a later bare block streams no deltas and the final plan has nothing to
+/// re-send under a new index (#3968). The same holds for a Hermes call
+/// after a bare Qwen3-Coder block, which owns the reply.
+#[test]
+fn an_unstreamed_family_call_keeps_later_bare_blocks_from_streaming() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    for first in [
+        "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+        "<|tool_call>call:unknown_tool{}<tool_call|>",
+        "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n</invoke>\n</minimax:tool_call>",
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">\n]<]minimax[>[<city>Paris]<]minimax[>[</city>\n]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>",
+    ] {
+        let text = format!("{first}\n{bare}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert!(
+            parsed.tool_calls.iter().all(|call| call.name != "get_time"),
+            "{text:?}: {parsed:?}"
+        );
+        for pieces in chunkings(&text) {
+            let (_, events) = feed_pieces(&pieces, &tools(), None, false);
+            assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+        }
+    }
+    let unknown = "<function=unknown_tool>\n<parameter=x>\n1\n</parameter>\n</function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    let text = format!("{unknown}\n{hermes}");
+    assert!(
+        parse_tool_calls(&text, Some(&tools()))
+            .tool_calls
+            .is_empty()
+    );
+    for pieces in chunkings(&text) {
+        let (_, events) = feed_pieces(&pieces, &tools(), None, false);
+        assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+    }
+}

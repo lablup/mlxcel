@@ -23,6 +23,7 @@
 mod atem;
 mod deepseek_v4;
 mod formats;
+mod function_tags;
 pub mod incremental;
 mod inkling;
 mod json_scan;

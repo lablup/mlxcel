@@ -83,7 +83,7 @@ fn streamed_with(
     // The routes enable bare `<function=` calls when they parse tool calls.
     let mut filter = StreamFilter::new()
         .with_answer_wrapper(answer_wrapper)
-        .with_bare_function_calls(tools.is_some());
+        .with_bare_function_calls(tools);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut accumulated = String::new();
@@ -1426,8 +1426,13 @@ fn bare_function_mentions_agree_streamed_and_non_streamed() {
             0,
         ),
         ("Ends with <functio".to_string(), "Ends with <functio", 0),
-        ("Use <function=NAME> tags.".to_string(), "Use", 0),
-        ("A <function=> B".to_string(), "A", 0),
+        // A mention Functionary v3.1 does not claim stays text (#3968).
+        (
+            "Use <function=NAME> tags.".to_string(),
+            "Use <function=NAME> tags.",
+            0,
+        ),
+        ("A <function=> B".to_string(), "A <function=> B", 0),
         ("A <function=x> B </function> C".to_string(), "A  C", 0),
         (format!("A\n{BARE_G}\nB <function=> C"), "A\n\nB  C", 1),
         (
@@ -1587,4 +1592,207 @@ fn first_wrapper_body_decides_later_bare_blocks_under_every_chunking() {
     for raw in cases {
         assert_parity(&raw, Some(&tools));
     }
+}
+
+// -- #3968: the remaining family gaps --
+
+/// A bare block that comes before a `<tool_call>` owns the reply: the stream
+/// has suppressed it by the time the wrapper arrives, so the final parse
+/// yields to its family instead of handing the reply to `try_hermes`.
+#[test]
+fn bare_block_before_a_hermes_call_owns_the_reply_on_both_paths() {
+    let tools = [tool("f"), tool("g")];
+    let hermes = r#"<tool_call>{"name": "g", "arguments": {}}</tool_call>"#;
+    let cases = [
+        (format!("A\n{BARE_F}\nB\n{hermes}\nC"), "A\n\nB\n\nC"),
+        (
+            format!("A <function=f>{{\"x\": 1}}</function> B {hermes} C"),
+            "A  B  C",
+        ),
+    ];
+    for (raw, want) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        let calls = calls.unwrap_or_default();
+        assert_eq!(calls.len(), 1, "{raw:?}");
+        assert_eq!(calls[0].name, "f", "{raw:?}");
+    }
+}
+
+/// A Pythonic or Llama 3.x call region suppresses the stream through its end
+/// marker (or the end), before or after a bare block, so the content of the
+/// bare block's parser drops the same region instead of keeping its markup.
+#[test]
+fn later_family_regions_around_bare_blocks_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let pythonic = "<|tool_call_start|>[g()]<|tool_call_end|>";
+    let llama = r#"<|python_tag|>{"name": "g", "parameters": {}}"#;
+    let cases = [
+        (format!("A {pythonic} B\n{BARE_F}\nC"), "A"),
+        (
+            format!("A {pythonic} B <function=f>{{\"x\": 1}}</function> C"),
+            "A",
+        ),
+        (format!("A\n{BARE_F}\nB {pythonic} C"), "A\n\nB"),
+        (format!("A {llama}<|eom_id|> B\n{BARE_F}\nC"), "A  B\n\nC"),
+        (format!("A {llama} B\n{BARE_F}\nC"), "A"),
+        (format!("A\n{BARE_F}\nB {llama}<|eom_id|> C"), "A\n\nB  C"),
+    ];
+    for (raw, want) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert!(
+            calls
+                .unwrap_or_default()
+                .iter()
+                .any(|call| call.name == "f"),
+            "{raw:?}"
+        );
+    }
+}
+
+/// Every decision about an opener reads the same bounded window on both
+/// paths: a Qwen3-Coder name longer than the window is a name, a first bare
+/// opener undecided inside it is text, and a first wrapper whose header runs
+/// past it is Qwen3-Coder's. Whitespace after the first `<tool_call>` is
+/// not bounded on either path.
+#[test]
+fn bounded_bare_decisions_agree_streamed_and_non_streamed() {
+    let tools = [tool("f"), tool("g")];
+    let long = "x".repeat(300);
+    let hermes = "{\"name\": \"f\", \"arguments\": {}}";
+    let cases = [
+        // A later opener whose name runs past the window.
+        (
+            format!("A\n{BARE_G}\nB <function={long}>\n</function> C"),
+            "A\n\nB  C".to_string(),
+        ),
+        // A first opener whose body starts past the window is text.
+        (
+            format!(
+                "<function=f>{}<parameter=x>1</parameter></function> tail",
+                " ".repeat(300)
+            ),
+            format!(
+                "<function=f>{}<parameter=x>1</parameter></function> tail",
+                " ".repeat(300)
+            ),
+        ),
+        // Whitespace past the old 512-byte peek before a Hermes body: the
+        // later bare block stays text.
+        (
+            format!(
+                "<tool_call>{}{hermes}</tool_call>\nSee {BARE_G} done.",
+                " ".repeat(600)
+            ),
+            format!("See {BARE_G} done."),
+        ),
+        // A first wrapped header that runs past the window: Qwen3-Coder.
+        (
+            format!(
+                "<tool_call><function={}>{{}}</function></tool_call>\nA <function=> B",
+                "f".repeat(600)
+            ),
+            "A  B".to_string(),
+        ),
+    ];
+    for (raw, want) in cases {
+        let (content, _, _) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+    }
+}
+
+/// Openers inside a suppressed `<tool_call>` count toward the call cap on
+/// the stream as they do in the final parse, whether the next opener past
+/// the cap is bare or wrapped. Fed whole and per character only.
+#[test]
+fn wrapped_openers_count_toward_the_call_cap_on_both_paths() {
+    use crate::server::tool_calls::formats::QWEN3_CODER_MAX_CALLS;
+    let tools = [tool("g")];
+    let wrapped = format!("{QWEN_G} x ").repeat(QWEN3_CODER_MAX_CALLS);
+    for raw in [
+        format!("Intro.\n{wrapped}\nmiddle\n{BARE_G}\ntail"),
+        format!("Intro.\n{wrapped}\nmiddle\n{QWEN_G}\ntail"),
+    ] {
+        let expected = non_streamed(&raw, Some(&tools));
+        let chars: Vec<String> = raw.chars().map(String::from).collect();
+        let per_char: Vec<&str> = chars.iter().map(String::as_str).collect();
+        for pieces in [vec![raw.as_str()], per_char] {
+            let got = streamed(&pieces, Some(&tools));
+            assert_eq!(
+                got.0,
+                expected.0,
+                "content differs ({} pieces)",
+                pieces.len()
+            );
+            assert_eq!(got.2, expected.2);
+        }
+        assert!(expected.0.ends_with("middle"), "{raw:.40}");
+        assert_eq!(expected.2.map(|c| c.len()), Some(QWEN3_CODER_MAX_CALLS));
+    }
+}
+
+/// With tools declared, Functionary v3.1 claims a reply only for a block
+/// that names a declared tool or reaches `</function>`: a mention of the
+/// tag is text on both paths, and the next opener decides.
+#[test]
+fn function_tag_mentions_stay_text_on_both_paths() {
+    let tools = [tool("f"), tool("g")];
+    let cases = [
+        (
+            "Use <function=NAME> tags.".to_string(),
+            "Use <function=NAME> tags.".to_string(),
+            0,
+        ),
+        (
+            "A <function=> B".to_string(),
+            "A <function=> B".to_string(),
+            0,
+        ),
+        (
+            format!("Use <function=NAME> tags, then\n{BARE_F}\ndone."),
+            "Use <function=NAME> tags, then\n\ndone.".to_string(),
+            1,
+        ),
+        (
+            "Use <function=NAME> here. <function=f>{\"x\": 1}</function> ok".to_string(),
+            "Use <function=NAME> here.  ok".to_string(),
+            1,
+        ),
+        // A declared name or a terminated block is still a Functionary call.
+        (
+            "Call <function=f>{\"x\": 1} now".to_string(),
+            "Call".to_string(),
+            0,
+        ),
+        (
+            "A <function=x> B </function> C".to_string(),
+            "A  C".to_string(),
+            0,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+}
+
+/// The final parse ends a later-family region where the stream filter
+/// leaves its tool-call state: at any `ExitToolCall` row.
+#[test]
+fn later_family_region_ends_follow_the_stream_exit_rows() {
+    use super::{CHAT_DELIMITERS, DelimiterAction};
+    use crate::server::tool_calls::function_tags::TOOL_CALL_EXIT_MARKERS;
+    let mut exits: Vec<&str> = CHAT_DELIMITERS
+        .iter()
+        .filter(|(_, action)| matches!(action, DelimiterAction::ExitToolCall))
+        .map(|(marker, _)| *marker)
+        // Ends where its embedded `</tool_call>` does.
+        .filter(|marker| !marker.starts_with("]<]minimax[>["))
+        .collect();
+    let mut listed = TOOL_CALL_EXIT_MARKERS.to_vec();
+    exits.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(exits, listed);
 }

@@ -91,6 +91,10 @@ pub(super) fn step_qwen(
                 return (Mode::Done, Progress::Consumed(s.len()));
             };
             st.qwen_calls += 1;
+            // The reply's first call owns it: `try_hermes` yields to a bare
+            // block and declines a wrapped one, and Llama 3 runs after
+            // Qwen3-Coder (#3968).
+            st.lock_out(&[Family::HermesJson, Family::Llama3]);
             state.fn_schema = minimax_m3_function_schema(Some(&st.tools), &name).cloned();
             st.resolve_call(&mut state.ctx, &name, Family::Qwen3Coder);
             state.phase = Phase::BodyPeek;
