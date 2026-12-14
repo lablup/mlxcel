@@ -203,7 +203,7 @@ ROCm 할당자 변경은 빌드하거나 실행하지 않았으며, 이를 위�
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+GB10 오케스트레이터 게이트. af5b0b151에서 1차: clippy (`--features cuda --lib --tests -D warnings`) 경고 없음, `cuda_clear_cache_at_exit` 3회 모두 2/2, `--lib prompt_cache` 4회 모두 436 통과 및 abort 없음, `model_provider` 94, `memory` 194, `server::batch::scheduler` 412, `server::routes` 769, `reasoning_echo` 33, `cuda_sdpa_determinism` 7 통과. main이 7개 커밋 진행한 뒤 2af36cf2e에서 재게이트: CI 스크립트와 `cargo fmt --check` 통과, clippy 경고 없음, `cuda_clear_cache_at_exit` 2/2, `prompt_cache` 436, `model_provider` 94, `server::routes` 769 통과, abort 없음. CUDA 테스트는 모두 `--test-threads=1`로 실행했다. ROCm allocator 변경은 빌드하거나 실행하지 않았다.
 
 ---
 

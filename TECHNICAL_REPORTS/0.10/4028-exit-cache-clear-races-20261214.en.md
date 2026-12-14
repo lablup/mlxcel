@@ -203,7 +203,7 @@ The ROCm allocator change was not built or run, and there is no ROCm test for it
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+Orchestrator gate on GB10. First pass on af5b0b151: clippy (`--features cuda --lib --tests -D warnings`) clean; `cuda_clear_cache_at_exit` 2/2 in each of 3 runs; `--lib prompt_cache` 436 passed in each of 4 runs with no abort; `model_provider` 94, `memory` 194, `server::batch::scheduler` 412, `server::routes` 769, `reasoning_echo` 33 and `cuda_sdpa_determinism` 7 passed. After main moved 7 commits, re-gate on 2af36cf2e: CI scripts and `cargo fmt --check` pass, clippy clean, `cuda_clear_cache_at_exit` 2/2, `prompt_cache` 436, `model_provider` 94 and `server::routes` 769 passed with no abort. All CUDA tests ran with `--test-threads=1`. The ROCm allocator change was not built or run.
 
 ---
 
