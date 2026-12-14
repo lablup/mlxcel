@@ -24,6 +24,7 @@
 //! Used by: tool_calls::parser
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use super::formats::TOOL_CALLS_MARKER;
 use super::function_tags::later_family_region_end;
@@ -129,12 +130,57 @@ const CALL_OPENERS: usize = ENCLOSING_BLOCKS.len() + 2;
 
 /// The tool-call blocks of a text that the stream filter enters wherever
 /// they open in content: inside one, a thinking marker is call text.
-struct CallBlocks {
+///
+/// Bare `<function=` / `<invoke name=` blocks are calls only by the
+/// filter's in-order decisions (declared tools, the decision window, the
+/// family of the reply's first call), so they come from the filter itself
+/// ([`BareSpans`], #4044).
+struct CallBlocks<'s> {
     openers: [(NextMatch, CallEnd); CALL_OPENERS],
+    bare: BareSpans<'s>,
 }
 
-impl CallBlocks {
-    fn new() -> Self {
+/// The bare call blocks the stream filter entered, as byte ranges of the
+/// reply, and where the text being scanned starts in it. `offset` is `None`
+/// once the text is no longer a slice of the reply.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BareSpans<'s> {
+    spans: &'s [Range<usize>],
+    offset: Option<usize>,
+}
+
+impl<'s> BareSpans<'s> {
+    /// The blocks of the reply that the text to scan is.
+    pub(super) fn new(spans: &'s [Range<usize>]) -> Self {
+        Self {
+            spans,
+            offset: Some(0),
+        }
+    }
+
+    /// The text now starts `n` bytes further into the reply.
+    fn advance(&mut self, n: usize) {
+        self.offset = self.offset.map(|offset| offset + n);
+    }
+
+    /// The first block that opens at or after `from` and before `before`, as
+    /// `(open, end)` offsets of the text, dropping the blocks before `from`.
+    fn block_before(&mut self, from: usize, before: usize) -> Option<(usize, usize)> {
+        let offset = self.offset?;
+        while self
+            .spans
+            .first()
+            .is_some_and(|span| span.start < offset + from)
+        {
+            self.spans = &self.spans[1..];
+        }
+        let span = self.spans.first()?;
+        (span.start < offset + before).then(|| (span.start - offset, span.end - offset))
+    }
+}
+
+impl<'s> CallBlocks<'s> {
+    fn new(bare: BareSpans<'s>) -> Self {
         let mut i = 0;
         let openers = std::array::from_fn(|_| {
             let opener = match ENCLOSING_BLOCKS.get(i) {
@@ -147,21 +193,28 @@ impl CallBlocks {
             i += 1;
             opener
         });
-        Self { openers }
+        Self { openers, bare }
     }
 
     /// The end of the first call block of `text` that opens at or after
     /// `from` and before `before`. Each opener is searched forward only, so
     /// a scan whose positions only grow reads the text once per opener.
     fn block_before(&mut self, text: &str, from: usize, before: usize) -> Option<usize> {
-        let (at, open, end) = self
+        let bare = self.bare.block_before(from, before);
+        let opener = self
             .openers
             .iter_mut()
             .filter_map(|(next, end)| {
                 let at = next.at_or_after(text, from)?;
                 (at < before).then_some((at, next.needle(), *end))
             })
-            .min_by_key(|&(at, _, _)| at)?;
+            .min_by_key(|&(at, _, _)| at);
+        let (at, open, end) = match (opener, bare) {
+            (Some(opener), Some((open, _))) if opener.0 < open => opener,
+            (_, Some((open, end))) => return Some(end.max(open + 1)),
+            (Some(opener), None) => opener,
+            (None, None) => return None,
+        };
         let body = at + open.len();
         let end = match end {
             CallEnd::Block(end) => block_end(text, body, end),
@@ -175,6 +228,34 @@ impl CallBlocks {
     }
 }
 
+/// Where the first `close` of `text` outside a tool-call block
+/// ([`CallBlocks`], with the `bare` blocks the stream filter entered)
+/// starts. A request whose prompt did not prime a thinking block starts the
+/// stream filter in content, which enters a call block wherever it opens,
+/// so a close inside one is call text there (#4044).
+pub(super) fn first_close_outside_calls(
+    text: &str,
+    close: &str,
+    bare: BareSpans<'_>,
+) -> Option<usize> {
+    let mut blocks = CallBlocks::new(bare);
+    let mut pos = 0;
+    // A found close is kept while the scan skips the call blocks before it,
+    // so many blocks ahead of it do not rescan the text for it once each.
+    let mut next: Option<usize> = None;
+    loop {
+        let at = match next {
+            Some(at) if at >= pos => at,
+            _ => pos + text[pos..].find(close)?,
+        };
+        next = Some(at);
+        match blocks.block_before(text, pos, at) {
+            Some(end) => pos = end,
+            None => return Some(at),
+        }
+    }
+}
+
 /// Remove thinking blocks; with `seam`, mark where a removed block kept a
 /// Granite wrapper tag from forming ([`seam_for`]).
 ///
@@ -184,6 +265,14 @@ impl CallBlocks {
 /// inside the block and carries only the close. Everything up to and
 /// including that first bare close is stripped, for every family, before the
 /// balanced pass, so later `open...close` blocks are still handled uniformly.
+/// When `primed` is false the prompt opened no block, and a bare close
+/// inside a tool-call block is call text, as on the stream
+/// ([`first_close_outside_calls`], #4044); a primed reply's reasoning can
+/// mention an unclosed call opener, so there the first close counts
+/// wherever it is.
+///
+/// `bare` are the bare call blocks the stream filter entered in `text`
+/// ([`BareSpans`]); inside one a thinking marker is call text too (#4044).
 ///
 /// A balanced block is removed only when its open marker is in content: an
 /// open marker inside a tool-call block ([`CallBlocks`]) is call text, as on
@@ -191,21 +280,32 @@ impl CallBlocks {
 /// newlines right after a removed block's close are removed with it, as the
 /// stream filter trims them (#4040). An unclosed block removes the rest of
 /// the text.
-pub(super) fn strip_thinking_with(text: &str, seam: Option<char>) -> String {
+pub(super) fn strip_thinking_with(
+    text: &str,
+    seam: Option<char>,
+    primed: bool,
+    mut bare: BareSpans<'_>,
+) -> String {
     let mut result = text.to_string();
     for &(open, close) in &THINKING_MARKER_PAIRS {
-        if let Some(close_pos) = result.find(close)
+        let bare_close = if primed {
+            result.find(close)
+        } else {
+            first_close_outside_calls(&result, close, bare)
+        };
+        if let Some(close_pos) = bare_close
             && !result[..close_pos].contains(open)
             && (open != "<|content_thinking|>" || has_inkling_primed_boundary(&result))
         {
             result = result[close_pos + close.len()..].to_string();
+            bare.advance(close_pos + close.len());
         }
     }
     for &(open, close) in &THINKING_MARKER_PAIRS {
         if !result.contains(open) {
             continue;
         }
-        let mut blocks = CallBlocks::new();
+        let mut blocks = CallBlocks::new(bare);
         let mut out = String::with_capacity(result.len());
         // `result[copied..]` is not in `out` yet; the next open marker is
         // searched from `pos`. A found marker is kept while the scan skips
@@ -242,6 +342,10 @@ pub(super) fn strip_thinking_with(text: &str, seam: Option<char>) -> String {
             }
         }
         out.push_str(&result[copied..]);
+        // A removed block shifts the text: the spans no longer map onto it.
+        if out.len() != result.len() {
+            bare.offset = None;
+        }
         result = out;
     }
     result
@@ -263,16 +367,25 @@ mod tests {
     fn a_thinking_marker_inside_a_call_block_is_call_text() {
         let call =
             r#"<tool_call>{"name": "f", "arguments": {"a": "<think>x</think>"}}</tool_call>"#;
-        assert_eq!(strip_thinking_with(call, None), call);
+        assert_eq!(
+            strip_thinking_with(call, None, true, BareSpans::default()),
+            call
+        );
         let text = format!("<think>r</think>{call}<think>s</think>t");
-        assert_eq!(strip_thinking_with(&text, None), format!("{call}t"));
+        assert_eq!(
+            strip_thinking_with(&text, None, true, BareSpans::default()),
+            format!("{call}t")
+        );
         // Call markup inside a thinking block is reasoning.
         let text = "<think>see <tool_call>{}</tool_call></think>\nA";
-        assert_eq!(strip_thinking_with(text, None), "A");
+        assert_eq!(
+            strip_thinking_with(text, None, true, BareSpans::default()),
+            "A"
+        );
         let list =
             r#"<|tool_call|>[{"name": "f", "arguments": {"a": "<think>"}}] <think>r</think>B"#;
         assert_eq!(
-            strip_thinking_with(list, None),
+            strip_thinking_with(list, None, true, BareSpans::default()),
             r#"<|tool_call|>[{"name": "f", "arguments": {"a": "<think>"}}] B"#
         );
     }
@@ -280,11 +393,16 @@ mod tests {
     #[test]
     fn newlines_after_a_close_go_with_the_block() {
         assert_eq!(
-            strip_thinking_with("Q\n<think>r</think>\n\r\nA", None),
+            strip_thinking_with(
+                "Q\n<think>r</think>\n\r\nA",
+                None,
+                true,
+                BareSpans::default()
+            ),
             "Q\nA"
         );
         assert_eq!(
-            strip_thinking_with("Q <think>r</think> \nA", None),
+            strip_thinking_with("Q <think>r</think> \nA", None, true, BareSpans::default()),
             "Q  \nA"
         );
     }
@@ -295,9 +413,15 @@ mod tests {
         // them all, which read the text once per block.
         let calls = "<tool_call>x</tool_call>".repeat(40_000);
         let text = format!("{calls}<think>a</think>");
-        assert_eq!(strip_thinking_with(&text, None), calls);
+        assert_eq!(
+            strip_thinking_with(&text, None, true, BareSpans::default()),
+            calls
+        );
         let calls = "<|python_tag|>{}".repeat(40_000);
         let text = format!("{calls}<think>a</think>");
-        assert_eq!(strip_thinking_with(&text, None), calls);
+        assert_eq!(
+            strip_thinking_with(&text, None, true, BareSpans::default()),
+            calls
+        );
     }
 }

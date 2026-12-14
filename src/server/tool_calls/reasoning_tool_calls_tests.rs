@@ -345,3 +345,12 @@ fn many_reasoning_blocks_are_scanned_in_linear_time() {
         "{blocks} blocks took {elapsed:?}"
     );
 }
+
+/// #4044 guard: a primed reply whose reasoning mentions an unclosed call
+/// opener still ends its reasoning at the first close, on both paths.
+#[test]
+fn a_primed_reasoning_mention_of_a_call_opener_ends_at_the_close() {
+    let got = reply("I could use <tool_call> here</think>Answer", true);
+    assert_eq!(got.content, "Answer", "{got:?}");
+    assert!(got.calls.is_empty(), "{got:?}");
+}

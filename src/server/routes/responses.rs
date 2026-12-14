@@ -545,8 +545,16 @@ async fn non_stream_create_response(
     } else {
         None
     };
-    let (mut visible_text, mut reasoning_text) =
-        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking);
+    let (mut visible_text, mut reasoning_text) = split_tool_reply_reasoning(
+        parse_text,
+        parsed_tools.as_ref(),
+        primed_open_thinking,
+        translated
+            .chat_request
+            .tools
+            .as_deref()
+            .filter(|_| parse_tools),
+    );
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = reasoning_text.as_mut() {
         shaping.unmask_in_place(reasoning);
@@ -841,11 +849,23 @@ pub(crate) fn split_reasoning(
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
     primed_open_thinking: bool,
 ) -> (String, Option<String>) {
+    split_tool_reply_reasoning(raw, parsed, primed_open_thinking, None)
+}
+
+/// [`split_reasoning`] for a request that parses tool calls with `tools`,
+/// whose reasoning replay treats bare call blocks as the streaming filter
+/// does (`chat::extract_tool_reply_reasoning`, #4044).
+pub(crate) fn split_tool_reply_reasoning(
+    raw: &str,
+    parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> (String, Option<String>) {
     // Recover the reasoning chunk from the *raw* output before any
     // thinking-block stripping. `clean_structural_tokens` (and the tool
     // parser's internal `strip_thinking`) erase `<think>...</think>`
     // entirely, which would otherwise mask reasoning from this helper.
-    let reasoning = super::chat::extract_reasoning_content(raw, primed_open_thinking)
+    let reasoning = super::chat::extract_tool_reply_reasoning(raw, primed_open_thinking, tools)
         .or_else(|| parsed.and_then(|p| p.reasoning_content.clone()))
         .or_else(|| extract_reasoning_from_raw(raw))
         .map(|r| r.trim().to_string())
