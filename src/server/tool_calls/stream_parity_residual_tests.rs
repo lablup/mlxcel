@@ -173,3 +173,21 @@ fn the_thinking_seam_character_is_never_added_or_dropped() {
         );
     }
 }
+
+/// Item 6: the slices a long fragment is drained in never split a character,
+/// whatever the byte offset of a multi-byte one.
+#[test]
+fn a_long_fragment_of_multibyte_text_is_sliced_on_character_boundaries() {
+    for pad in 0..4 {
+        let raw = format!(
+            "{}{}<think>r</think>{}",
+            "a".repeat(pad),
+            "\u{1F600}\u{00e9}\u{4e2d}".repeat(300),
+            "\u{1F600}".repeat(100)
+        );
+        let mut filter = StreamFilter::new();
+        let mut out = filter.feed(&raw).content.unwrap_or_default();
+        out.push_str(&filter.flush().content.unwrap_or_default());
+        assert_eq!(out, raw.replace("<think>r</think>", ""), "pad {pad}");
+    }
+}

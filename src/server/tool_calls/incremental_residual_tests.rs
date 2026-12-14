@@ -245,3 +245,17 @@ fn a_truncated_call_with_a_repeated_name_is_never_orphaned() {
         0,
     );
 }
+
+/// Trailing whitespace of a JSON call body is held back, up to the bound.
+#[test]
+fn trailing_whitespace_is_held_up_to_the_bound() {
+    use crate::server::tool_calls::incremental::{MAX_TRAILING_WS, hold_trailing_ws};
+    assert_eq!(hold_trailing_ws("ab"), Some("ab"));
+    assert_eq!(hold_trailing_ws("ab \n"), Some("ab"));
+    assert_eq!(hold_trailing_ws("  "), None);
+    assert_eq!(hold_trailing_ws(""), Some(""));
+    let at_bound = format!("ab{}", " ".repeat(MAX_TRAILING_WS));
+    assert_eq!(hold_trailing_ws(&at_bound), Some("ab"));
+    let past_bound = format!("ab{}", " ".repeat(MAX_TRAILING_WS + 1));
+    assert_eq!(hold_trailing_ws(&past_bound), Some(past_bound.as_str()));
+}
