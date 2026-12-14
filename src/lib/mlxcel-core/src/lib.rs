@@ -2120,6 +2120,9 @@ mod ffi {
         fn gemma_norm_fused_available() -> bool;
         fn head_norm_rope_available() -> bool;
 
+        fn rocm_qmm_caps() -> u64;
+        fn rocm_qmm_set(m: i32, n: i32, k: i32, group: i32, route: i32) -> bool;
+
         /// Set the launch tactic for (op, geometry, row bucket of `rows`) in the
         /// in-tree kernels' table (`kernel_tactics.h`); false when the op is
         /// unknown or its geometry slots are full.

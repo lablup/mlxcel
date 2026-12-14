@@ -81,18 +81,70 @@ pub fn apply_count_scaled_penalty(
         }
     }
     let shape = [rows, width as i32];
-    let index = ffi::from_slice_i32(&index, &shape);
-    let occurrences = ffi::from_slice_f32(&occurrences, &shape);
-    let multiplier = ffi::power(&ffi::full_f32(&[1], penalty, dtype::FLOAT32), &occurrences);
+    scale_by_count(
+        logits,
+        &ffi::from_slice_i32(&index, &shape),
+        &ffi::from_slice_f32(&occurrences, &shape),
+        penalty,
+    )
+}
+
+/// [`apply_count_scaled_penalty`] for one row whose window is on the device:
+/// drafted tokens can be penalized before they are read back.
+///
+/// `logits` is `[1, vocab]` and `window` the int32 `[1, length]` tokens to
+/// count, every one of them inside the vocabulary; no window at all is `None`.
+/// The result is the host version's, bit for bit.
+///
+/// # Panics
+///
+/// When `logits` is not one row or `window` is not `[1, length]`.
+#[must_use]
+pub fn apply_count_scaled_penalty_to_window(
+    logits: &MlxArray,
+    window: Option<&MlxArray>,
+    penalty: f32,
+) -> UniquePtr<MlxArray> {
+    let shape = ffi::array_shape(logits);
+    assert!(
+        matches!(shape.as_slice(), [1, _]),
+        "logits must be [1, vocab]"
+    );
+    let Some(window) = window.filter(|_| penalty != 1.0) else {
+        return ffi::copy(logits);
+    };
+    let shape = ffi::array_shape(window);
+    let [1, length] = *shape.as_slice() else {
+        panic!("the window must be [1, length], got {shape:?}");
+    };
+    if length == 0 {
+        return ffi::copy(logits);
+    }
+    // A token that occurs twice is listed twice, each time with its full
+    // count, and so writes the same value twice.
+    let same = ffi::equal(window, &ffi::reshape(window, &[length, 1]));
+    let occurrences = ffi::sum_axis(&ffi::astype(&same, dtype::FLOAT32), 0, true);
+    scale_by_count(logits, window, &occurrences, penalty)
+}
+
+/// Move the logits at `index` away from being chosen by
+/// `penalty ** occurrences`, both `[rows, entries]`.
+fn scale_by_count(
+    logits: &MlxArray,
+    index: &MlxArray,
+    occurrences: &MlxArray,
+    penalty: f32,
+) -> UniquePtr<MlxArray> {
+    let multiplier = ffi::power(&ffi::full_f32(&[1], penalty, dtype::FLOAT32), occurrences);
 
     let logits = ffi::astype(logits, dtype::FLOAT32);
-    let values = ffi::take_along_axis(&logits, &index, -1);
+    let values = ffi::take_along_axis(&logits, index, -1);
     let scaled = ffi::where_cond(
         &ffi::less(&values, &ffi::full_f32(&[1], 0.0, dtype::FLOAT32)),
         &ffi::multiply(&values, &multiplier),
         &ffi::divide(&values, &multiplier),
     );
-    ffi::put_along_axis(&logits, &index, &scaled, -1)
+    ffi::put_along_axis(&logits, index, &scaled, -1)
 }
 
 #[cfg(test)]

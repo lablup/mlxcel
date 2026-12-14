@@ -63,16 +63,16 @@ impl NemotronHModel {
         })
     }
 
-    /// Whether a verify block of `block_size` rows is proven to run with its
-    /// dense projections and LM head batched, which is what made the B = 1
-    /// burst beat classic decode on GB10 (issue #3929). `false` before the
-    /// gate has run at that width.
+    /// Whether a verify block of `block_size` rows is proven to run the fully
+    /// batched plan, the configuration that made the B = 1 burst beat
+    /// classic decode on GB10 (issue #3929). The lower rungs that also batch
+    /// the dense projections and LM head (`ROW_ROUTER`, `ROW_ROPE`) were not
+    /// measured and answer `false` (issue #3960). `false` before the gate has
+    /// run at that width.
     ///
     /// Used by: `speculative_burst::mtp_verify_batches_weight_reads`.
     pub(crate) fn mtp_verify_batches_weight_reads(&self, block_size: usize) -> bool {
-        self.mtp_block_widths
-            .proven_plan(block_size)
-            .is_some_and(|plan| plan.batches_weight_reads())
+        self.mtp_block_widths.runs_measured_batched_plan(block_size)
     }
 
     /// The mode a verify forward of `width` rows runs in.

@@ -1,0 +1,61 @@
+[
+  {
+    "case": [
+      "gemma-4-e2b-it-4bit",
+      "direct",
+      "greedy",
+      512,
+      false,
+      1,
+      1
+    ],
+    "pairs": 5,
+    "tok_s": {
+      "before": 78.25,
+      "after": 77.46,
+      "delta_pct": -1.411315956770498,
+      "range_pct": [
+        -2.7731629392971247,
+        0.32308089945722873
+      ],
+      "null_max_pct": 2.2213612294976093,
+      "resolved": false
+    },
+    "pp_tok_s": {
+      "before": 8221.41,
+      "after": 8196.53,
+      "delta_pct": -1.2380712893694579,
+      "range_pct": [
+        -8.066002570400144,
+        9.260682207569705
+      ],
+      "null_max_pct": 12.233298116107072,
+      "resolved": false
+    }
+  },
+  {
+    "case": [
+      "gemma-4-e2b-it-4bit",
+      "serve",
+      "greedy",
+      512,
+      false,
+      1,
+      4
+    ],
+    "pairs": 5,
+    "tok_s": {
+      "before": 74.85449963559032,
+      "after": 75.22583639464197,
+      "delta_pct": 1.9034804420456908,
+      "range_pct": [
+        -0.5543561740570913,
+        2.4853408894702556
+      ],
+      "null_max_pct": 4.7110193945167245,
+      "resolved": false
+    },
+    "greedy_mismatches": 0,
+    "incomplete_traces": 0
+  }
+]

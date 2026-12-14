@@ -229,6 +229,7 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            wait_for_watcher_on_drop: true,
         }
     }
 
@@ -279,6 +280,7 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            wait_for_watcher_on_drop: true,
         }
     }
 
@@ -319,6 +321,7 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            wait_for_watcher_on_drop: false,
         }
     }
 
@@ -531,6 +534,7 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            wait_for_watcher_on_drop: true,
         };
         (
             provider,

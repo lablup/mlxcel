@@ -56,7 +56,8 @@ pub enum ToolCallFormat {
     FunctionaryV32,
     /// Command R7B: `Action: fn_name\nAction Input: {"key": "val"}`
     CommandR,
-    /// Granite 3.3: `<response><tool_call>...</tool_call></response>`
+    /// Granite 3.x: the native `<|tool_call|>[{"name": ..., "arguments": ...}]`
+    /// list, or `<response><tool_call>...</tool_call></response>`
     Granite,
     /// Gemma 4: `<|tool_call>call:name{key:<|"|>val<|"|>}<tool_call|>`
     Gemma4,

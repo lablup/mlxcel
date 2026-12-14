@@ -20,8 +20,8 @@
 //! per-hardware rule ([`super::speculative_burst::mtp_b1_default`], issue
 //! #165, revised by #1217): non-batchable 12B targets default on everywhere,
 //! batch-capable 31B targets default on from Apple GPU generation 15 (and,
-//! since #3929, off Apple Silicon when the verify block batches its weight
-//! reads, which is Nemotron-H). Those
+//! since #3929, off Apple Silicon when the verify block runs the measured
+//! fully batched plan, which is Nemotron-H, #3960). Those
 //! static gates are correct for the
 //! pairings they were measured on, but they leave performance on the table
 //! when a new (target, drafter, hardware) pairing is favorable yet the static
@@ -115,7 +115,13 @@ pub(crate) const DECLINE_SPEEDUP_CEIL: f64 = 1.0;
 /// batches its weight reads (issue #3929). v3 verdicts for Nemotron-H on
 /// CUDA were settled before that, and most of them before the batched
 /// verify of #3912 existed, so they say decline and must re-profile.
-const HINT_VERSION: u32 = 4;
+/// v5: the hint records `verify_batches_weight_reads`, the static-default
+/// input it was settled under (issue #3960). A hint whose recorded value
+/// differs from the current one is not reused, so turning the batched plan
+/// off (`MLXCEL_GEMV_ROWS=0`, `MLXCEL_MTP_VERIFY_BLOCK=0`) or on retires the
+/// verdict and the pairing re-profiles. v4 hints carry no plan and are
+/// ignored once.
+const HINT_VERSION: u32 = 5;
 
 /// Subdirectory under the mlxcel cache root that holds per-pairing hints.
 const HINT_SUBDIR: &str = "mtp-policy";
@@ -676,10 +682,20 @@ pub(crate) struct PolicyHint {
     pub acceptance_rate: f64,
     /// Qualifying samples behind the verdict.
     pub samples: usize,
+    /// Whether the target's verify block ran the measured batched plan when
+    /// the verdict settled (issue #3960). A hint is only reused when the
+    /// current value matches; a different plan re-profiles.
+    pub verify_batches_weight_reads: bool,
 }
 
 impl PolicyHint {
-    fn new(key: &PolicyKey, verdict: Verdict, acceptance_rate: f64, samples: usize) -> Self {
+    fn new(
+        key: &PolicyKey,
+        verdict: Verdict,
+        acceptance_rate: f64,
+        samples: usize,
+        verify_batches_weight_reads: bool,
+    ) -> Self {
         Self {
             version: HINT_VERSION,
             target: key.target.clone(),
@@ -690,6 +706,7 @@ impl PolicyHint {
             // Round to two decimals so the persisted value stays coarse.
             acceptance_rate: (acceptance_rate * 100.0).round() / 100.0,
             samples,
+            verify_batches_weight_reads,
         }
     }
 }
@@ -1090,12 +1107,19 @@ impl MtpPolicy {
     /// `block_size` is the resolved draft block size (K) for this pairing. It
     /// is part of the key so a verdict profiled at one K is never reused when K
     /// changes (acceptance length and verify latency both depend on K).
+    ///
+    /// `verify_batches_weight_reads` is the per-family half of the static
+    /// default (issue #3929), read by the scheduler after the exactness gate
+    /// has run at the served width. It is passed here, before the persisted
+    /// hint is consulted, so a hint settled under a different value is
+    /// discarded rather than restored (issue #3960).
     #[must_use]
     pub(crate) fn initialize(
         target_id: String,
         drafter_id: String,
         block_size: u32,
         target_supports_batching: bool,
+        verify_batches_weight_reads: bool,
     ) -> Option<Self> {
         if !adaptive_enabled(std::env::var("MLXCEL_MTP_ADAPTIVE").ok().as_deref()) {
             return None;
@@ -1118,6 +1142,7 @@ impl MtpPolicy {
             key,
             target_supports_batching,
             wide_quantized_projections,
+            verify_batches_weight_reads,
             compute_bound,
             force,
             store,
@@ -1132,13 +1157,28 @@ impl MtpPolicy {
         key: PolicyKey,
         target_supports_batching: bool,
         wide_quantized_projections: bool,
+        verify_batches_weight_reads: bool,
         compute_bound: bool,
         force: Option<bool>,
         store: PolicyStore,
     ) -> Self {
+        let hint = store.load(&key).filter(|hint| {
+            let same_plan = hint.verify_batches_weight_reads == verify_batches_weight_reads;
+            if !same_plan && force.is_none() {
+                tracing::info!(
+                    "adaptive MTP policy: ignoring persisted verdict {:?} for {}: it was \
+                     settled with verify_batches_weight_reads={}, now {}; re-profiling",
+                    hint.verdict,
+                    key.display(),
+                    hint.verify_batches_weight_reads,
+                    verify_batches_weight_reads,
+                );
+            }
+            same_plan
+        });
         let state = if let Some(forced) = force {
             PolicyState::Forced(forced)
-        } else if let Some(hint) = store.load(&key) {
+        } else if let Some(hint) = hint {
             tracing::info!(
                 "adaptive MTP policy: loaded persisted verdict {:?} (acceptance≈{:.2}) for {}",
                 hint.verdict,
@@ -1157,7 +1197,7 @@ impl MtpPolicy {
             key,
             target_supports_batching,
             wide_quantized_projections,
-            verify_batches_weight_reads: false,
+            verify_batches_weight_reads,
             compute_bound,
             state,
             store,
@@ -1192,16 +1232,6 @@ impl MtpPolicy {
             PolicyState::Profiling(_) => PROFILE_PROBE_ROUNDS_PER_BURST,
             PolicyState::Forced(_) | PolicyState::Settled { .. } => 0,
         }
-    }
-
-    /// Record whether the target's verify block batches its weight reads
-    /// (issue #3929), which the static default consults when a profile comes
-    /// out ambiguous. The scheduler sets it once at attach time, after the
-    /// exactness gate has proven the block plan.
-    #[must_use]
-    pub(crate) fn with_verify_batches_weight_reads(mut self, batched: bool) -> Self {
-        self.verify_batches_weight_reads = batched;
-        self
     }
 
     /// The static per-hardware default ([`super::speculative_burst::mtp_b1_default`]
@@ -1379,7 +1409,13 @@ impl MtpPolicy {
             mean_prompt_len,
             max_prompt_len,
         );
-        let hint = PolicyHint::new(&self.key, Verdict::from_run(run), acceptance_rate, samples);
+        let hint = PolicyHint::new(
+            &self.key,
+            Verdict::from_run(run),
+            acceptance_rate,
+            samples,
+            self.verify_batches_weight_reads,
+        );
         if let Err(e) = self.store.save(&hint) {
             tracing::warn!(
                 "adaptive MTP policy: failed to persist verdict for {}: {e}; \

@@ -7570,11 +7570,40 @@ std::unique_ptr<MlxArray> softplus(const MlxArray& a) {
 // Uses mlx::core::compile to fuse all operations into a single Metal kernel dispatch.
 // This matches Python mlx-lm's gated_delta_kernel which uses a custom Metal kernel.
 namespace {
+    // Step operands in the dtype upstream promotion computes the step in.
+    //
+    // Upstream MLX promotes bf16 or f16 with float32 to float32, so once the
+    // carried state or the gate is float32 the whole step, and the returned
+    // state, is float32. mlxcel's CUDA dtype overlay
+    // (overlays/cuda/mlx/dtype.cpp, issues #2087/#2093) types bf16 with f32
+    // as bf16, which returned a bf16 state from `state + k * delta` and
+    // rounded long-memory heads (decay about 0.999, a 2^-8 step in bf16) on
+    // every decode step (issue #3961). Casting first is exact and is the cast
+    // MLX already inserts where promotion gives float32 (Metal, CPU), so the
+    // graph there is unchanged; with no float32 operand nothing is cast.
+    static std::vector<array> gated_delta_step_operands(
+        const std::vector<array>& inputs) {
+        bool any_float32 = false;
+        for (const auto& x : inputs) {
+            any_float32 = any_float32 || x.dtype() == mlx::core::float32;
+        }
+        if (!any_float32) {
+            return inputs;
+        }
+        std::vector<array> cast;
+        cast.reserve(inputs.size());
+        for (const auto& x : inputs) {
+            cast.push_back(mlx::core::astype(x, mlx::core::float32));
+        }
+        return cast;
+    }
+
     // Compiled version for scalar gate (g_ndim == 2): [B, H]
     static std::function<std::vector<array>(const std::vector<array>&)>
     get_compiled_gated_delta_step_scalar_gate() {
-        auto fn = [](const std::vector<array>& inputs) -> std::vector<array> {
+        auto fn = [](const std::vector<array>& raw) -> std::vector<array> {
             using namespace mlx::core;
+            const auto inputs = gated_delta_step_operands(raw);
             const auto& q = inputs[0];      // [B, H, Dk]
             const auto& k = inputs[1];      // [B, H, Dk]
             const auto& v = inputs[2];      // [B, H, Dv]
@@ -7605,8 +7634,9 @@ namespace {
     // Compiled version for per-dim gate (g_ndim == 3): [B, H, Dk]
     static std::function<std::vector<array>(const std::vector<array>&)>
     get_compiled_gated_delta_step_dim_gate() {
-        auto fn = [](const std::vector<array>& inputs) -> std::vector<array> {
+        auto fn = [](const std::vector<array>& raw) -> std::vector<array> {
             using namespace mlx::core;
+            const auto inputs = gated_delta_step_operands(raw);
             const auto& q = inputs[0];
             const auto& k = inputs[1];
             const auto& v = inputs[2];
@@ -7637,8 +7667,13 @@ namespace {
 
 // Fused gated-delta single-token decode step using compiled kernels.
 // Uses mlx::core::compile for kernel fusion matching Python's gated_delta_kernel.
+// With a float32 state or gate (every model caller) the step and the returned
+// state are float32 on every backend; see `gated_delta_step_operands`.
 //
-// Used by: Qwen3.5, Qwen3Next, KimiLinear (GatedDeltaNet T=1 decode)
+// Used by: `gated_delta_step` (src/models/gated_delta.rs), and through it the
+// gated-delta families' T=1 decode and sequential fallback (Qwen3.5 including
+// SenseNova Loop, Qwen3Next, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3,
+// OlmoHybrid, Omoikane, Raon)
 void fused_gated_delta_decode_step(
     const MlxArray& q,
     const MlxArray& k,

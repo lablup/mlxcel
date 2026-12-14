@@ -30,6 +30,9 @@
 //! - Lyrics whose language neither the request nor the plan names are an
 //!   error; upstream runs a classifier.
 //! - Equal seeds repeat a song here, but do not give upstream's song.
+//! - A drafted stage takes its own draws and stops at the first that is not
+//!   the draft ([`crate::musicgen::stage_draft`]); upstream accepts with
+//!   probability `p / q` and draws again from the residual.
 //! - `SongRequest::use_abc` is off by default; upstream's `abc` is on.
 //! - A tempo read from a supplied score must lie in 0.08 to 300, like a
 //!   requested one.
@@ -39,6 +42,8 @@
 //!
 //! `musicgen::ace_music::model` runs it ahead of the DiT and the decoder.
 
+mod draft_options;
+mod drafter;
 mod driver;
 mod language;
 mod lm;
@@ -51,11 +56,14 @@ mod tokens;
 use std::path::Path;
 use std::time::Duration;
 
+pub use draft_options::DraftOptions;
+pub(super) use drafter::{DRAFTER_DIR, check as check_drafter};
 pub use plan::PlanMetadata;
 pub use request::SongRequest;
 pub(super) use request::{BPM, MAX_DURATION_SECONDS, MAX_SCORE_BYTES, MIN_DURATION_SECONDS};
 
 use super::condition::Condition;
+use crate::musicgen::pipeline::DraftCounts;
 
 /// Why no song was written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -147,6 +155,8 @@ pub struct StageReport {
     /// Tokens the model wrote, those of rejected plans included.
     pub tokens: usize,
     pub elapsed: Duration,
+    /// `None` for a stage that did not draft.
+    pub drafts: Option<DraftCounts>,
 }
 
 /// What the language model wrote for one request.
@@ -185,6 +195,19 @@ impl AceMusicLm {
         let tokenizer = tokens::StageTokenizer::load(dir).map_err(StageError::Load)?;
         let model = lm::StageLm::load(dir, depth, tokenizer.ids()).map_err(StageError::Load)?;
         Ok(Self { model, tokenizer })
+    }
+
+    /// Load the checkpoint's `drafter` directory and draft as `options` say.
+    /// Songs follow the same distribution, faster.
+    ///
+    /// # Errors
+    ///
+    /// When the directory holds no drafter for this language model at the
+    /// loop depth it was loaded with.
+    pub fn load_drafter(&mut self, dir: &Path, options: &DraftOptions) -> Result<(), StageError> {
+        self.model
+            .load_drafter(dir, options, self.tokenizer.ids())
+            .map_err(StageError::Load)
     }
 
     /// Write the plan, the score and the music codes for `request`.
@@ -228,6 +251,8 @@ impl Drop for Released<'_> {
     }
 }
 
+#[cfg(test)]
+pub(super) mod drafter_test_support;
 #[cfg(test)]
 mod driver_test_support;
 #[cfg(test)]

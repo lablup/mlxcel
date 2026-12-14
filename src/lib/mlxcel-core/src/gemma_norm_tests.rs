@@ -13,10 +13,9 @@
 // limitations under the License.
 
 //! Fused Gemma sandwich norms (`gemma_norm.cpp`) against the unfused ops they
-//! replace. The kernels follow the unfused rounding, so the outputs should be
-//! byte-identical except where the differently ordered sum of squares moves a
-//! normalizer's last bit; the tests require at least 99% identical elements
-//! and a bf16-sized deviation on the rest.
+//! replace. Both ports follow their own backend's rounding and reduction.
+//! Require identical bits in every output, including signed zero. Set
+//! MLXCEL_GEMMA_FUSED_NORMS=1 to include the opt-in wave32 HIP port.
 
 use super::*;
 use crate::layers::{
@@ -24,10 +23,10 @@ use crate::layers::{
     gemma_rms_norm_add, gemma_rms_norm_add_norm,
 };
 
-fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
+fn gpu_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
     let lock = crate::streams::lock_default_device();
     if !crate::gemma_norm_fused_available() {
-        eprintln!("skipping: the fused Gemma norms are CUDA only");
+        eprintln!("skipping: no enabled Gemma norm port for this device");
         return None;
     }
     Some(lock)
@@ -92,7 +91,7 @@ fn norm(seed: u64, dim: i32, dt: i32, eps: f32) -> RMSNorm {
 
 #[test]
 fn gemma_norm_add_norm_matches_the_unfused_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         for &(rows, dim) in &[
             (1, 5376),
@@ -124,7 +123,7 @@ fn gemma_norm_add_norm_matches_the_unfused_ops() {
 
 #[test]
 fn gemma_norm_add_scale_matches_the_unfused_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         for &(rows, dim) in &[
             (1, 5376),
@@ -149,7 +148,7 @@ fn gemma_norm_add_scale_matches_the_unfused_ops() {
 
 #[test]
 fn gemma_norm_add_scale_norm_matches_the_unfused_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         for &(rows, dim) in &[
             (1, 5376),
@@ -180,7 +179,7 @@ fn gemma_norm_add_scale_norm_matches_the_unfused_ops() {
 
 #[test]
 fn gemma_norm_fusion_declines_mixed_dtypes() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     let h = random(31, &[1, 1, 1024], dtype::BFLOAT16, 0.0, 1.0);
     let x = random(32, &[1, 1, 1024], dtype::BFLOAT16, 0.0, 1.0);
     let n_f32 = norm(33, 1024, dtype::FLOAT32, 1e-6);
@@ -192,7 +191,7 @@ fn gemma_norm_fusion_declines_mixed_dtypes() {
 
 #[test]
 fn gemma_norm_fusion_declines_rows_wider_than_8192() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     let h = random(41, &[1, 1, 16384], dtype::BFLOAT16, 0.0, 1.0);
     let x = random(42, &[1, 1, 16384], dtype::BFLOAT16, 0.0, 1.0);
     let n = norm(43, 16384, dtype::BFLOAT16, 1e-6);
@@ -206,7 +205,7 @@ fn gemma_norm_fusion_declines_rows_wider_than_8192() {
 /// size (the lane layout).
 #[test]
 fn gemma_norms_on_unaligned_views_match_the_unfused_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     let dt = dtype::BFLOAT16;
     let dim = 5376;
     for &rows in &[3, 300] {
@@ -254,7 +253,7 @@ fn gemma_norms_on_unaligned_views_match_the_unfused_ops() {
 /// residual add, each bit for bit what the separate ops give.
 #[test]
 fn gemma_rms_norm_sandwich_matches_the_unfused_ops() {
-    let Some(_lock) = cuda_or_skip() else { return };
+    let Some(_lock) = gpu_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
         // Gemma 3 4B / 27B and Gemma 2 9B widths.
         for &(rows, dim) in &[(1, 2560), (16, 2560), (300, 2560), (8, 5376), (5, 3584)] {
@@ -273,4 +272,38 @@ fn gemma_rms_norm_sandwich_matches_the_unfused_ops() {
             assert_matches(&format!("{label} add"), &out, &add(&x, &n3.forward(&h)));
         }
     }
+}
+
+#[test]
+fn gemma_norms_preserve_intermediate_rounding_on_partial_blocks() {
+    let Some(_lock) = gpu_or_skip() else { return };
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+        // Two full 1024-element strides and a final eight-element tail.
+        let dim = 2056;
+        let shape = [2, 3, dim];
+        let norm1 = norm(61, dim, dt, 1e-6);
+        let norm2 = norm(62, dim, dt, 1e-4);
+        let residual = random(63, &shape, dt, 0.0, 0.25);
+        let scale = full_f32(&[1], -0.75, dt);
+        for spread in [0.0, 1e-5, 1024.0] {
+            let h = random(64, &shape, dt, 0.0, spread);
+            let want = multiply(&add(&residual, &norm1.forward(&h)), &scale);
+            let (out, normed) = gemma_norm_add_scale_norm(&h, &residual, &norm1, &scale, &norm2)
+                .expect("eligible partial block runs fused");
+            assert_matches("partial residual", &out, &want);
+            assert_matches("partial next norm", &normed, &norm2.forward(&want));
+        }
+    }
+}
+
+#[test]
+fn gemma_norms_decline_non_vector_widths() {
+    let Some(_lock) = gpu_or_skip() else { return };
+    let dt = dtype::FLOAT16;
+    let h = random(71, &[2, 1025], dt, 0.0, 1.0);
+    let n = norm(72, 1025, dt, 1e-6);
+    let scale = full_f32(&[1], 1.0, dt);
+    assert!(gemma_norm_add_norm(&h, &h, &n, &n).is_none());
+    assert!(gemma_norm_add_scale(&h, &h, &n, &scale).is_none());
+    assert!(gemma_norm_add_scale_norm(&h, &h, &n, &scale, &n).is_none());
 }

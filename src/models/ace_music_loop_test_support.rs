@@ -58,7 +58,7 @@ pub(crate) fn max_error(actual: &[f32], expected: &[f32]) -> f32 {
 }
 
 /// Write `weights` as a safetensors file.
-fn save(path: &Path, weights: &WeightMap) {
+pub(crate) fn save(path: &Path, weights: &WeightMap) {
     let mut header = serde_json::Map::new();
     let mut data: Vec<u8> = Vec::new();
     for (name, tensor) in weights {
@@ -66,6 +66,7 @@ fn save(path: &Path, weights: &WeightMap) {
             dtype::BFLOAT16 => "BF16",
             dtype::FLOAT32 => "F32",
             dtype::INT32 => "I32",
+            dtype::UINT32 => "U32",
             other => panic!("dtype {other} is not used by these tests"),
         };
         let start = data.len();
@@ -137,6 +138,22 @@ impl Checkpoint {
         for tensor in self.weights.values_mut() {
             *tensor = mlxcel_core::astype(tensor, kind);
         }
+        self
+    }
+
+    /// Pack every matrix wide enough for a group of 32 to `bits`. The model is
+    /// 16 wide, so that is the output projections of the attention, linear
+    /// attention and MLP blocks; the rest stays dense.
+    pub(crate) fn quantized(mut self, bits: i32) -> Self {
+        const GROUP: i32 = 32;
+        let (mut wide, rest) = self.weights.drain().partition(|(_, tensor)| {
+            let shape = mlxcel_core::array_shape(tensor);
+            shape.len() == 2 && shape[1] % GROUP == 0
+        });
+        mlxcel_core::weights::quantize_matrices_in_place(&mut wide, GROUP, bits).expect("pack");
+        self.weights = rest;
+        self.weights.extend(wide);
+        self.config["quantization"] = json!({"group_size": GROUP, "bits": bits});
         self
     }
 

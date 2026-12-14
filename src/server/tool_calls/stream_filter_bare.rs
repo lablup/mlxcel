@@ -57,6 +57,7 @@
 
 use std::collections::HashSet;
 
+use super::super::deepseek_v4::DSML_BLOCK_OPEN;
 use super::super::formats::{
     QWEN3_CODER_MAX_CALLS, decide_qwen_name, match_qwen_name, qwen_nameless_run,
 };
@@ -64,11 +65,14 @@ use super::super::function_tags::{
     BareDecision, DECISION_WINDOW, FUNCTION_CLOSE, FUNCTION_OPEN, FunctionFamily,
     LATER_FAMILY_OPENERS, decide_bare, decide_wrapped, head,
 };
+use super::super::wrapper_tags::MINIMAX_BLOCK_OPEN;
 use super::{DelimiterAction, Drained, FilterState, MAX_HEADER_HOLD, StreamFilter};
 use crate::server::types::request::Tool;
 
 const WRAP_OPEN: &str = "<tool_call>";
 const WRAP_CLOSE: &str = "</tool_call>";
+/// A `<tool_call>` body `try_hermes` leaves to MiniMax M2.
+const MINIMAX_BODY: &str = "<invoke ";
 
 /// The parser that claims a reply's bare blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +81,9 @@ pub(super) enum BareFamily {
     Functionary,
     /// A parser ahead of both claims the reply: bare blocks are text.
     Foreign,
+    /// MiniMax M2 claims the reply (#3973): bare blocks are text, and a
+    /// bare `<invoke name=` is a call.
+    MinimaxM2,
 }
 
 impl From<FunctionFamily> for BareFamily {
@@ -95,12 +102,24 @@ pub(super) enum BareMarker {
     Wrapper,
     /// A block of a family the dispatcher tries ahead of Functionary v3.1.
     Foreign,
+    /// A MiniMax M2 `<minimax:tool_call>` block.
+    Minimax,
+    /// A Granite `<|tool_call|>` list (#4019).
+    GraniteList,
+    /// A DeepSeek-V4 DSML block, which claims the reply only when it holds a
+    /// DSML invoke (#4040).
+    Dsml,
 }
 
 /// Classify the delimiter `marker` matched with `action`.
 pub(super) fn classify_marker(marker: &str, action: DelimiterAction) -> Option<BareMarker> {
     match action {
         DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(BareMarker::Wrapper),
+        DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(BareMarker::Minimax),
+        DelimiterAction::EnterToolCall if marker == super::granite::TOOL_CALL_LIST => {
+            Some(BareMarker::GraniteList)
+        }
+        DelimiterAction::EnterToolCall if marker == DSML_BLOCK_OPEN => Some(BareMarker::Dsml),
         DelimiterAction::EnterToolCall if LATER_FAMILY_OPENERS.contains(&marker) => None,
         DelimiterAction::EnterToolCall
         | DelimiterAction::EnterInklingInvoke
@@ -158,7 +177,7 @@ pub(super) struct OpenerScan {
 }
 
 /// The longest tail of `s` that is a proper prefix of `marker`.
-fn partial_tail(s: &str, marker: &str) -> usize {
+pub(super) fn partial_tail(s: &str, marker: &str) -> usize {
     (1..marker.len())
         .rev()
         .find(|&len| s.as_bytes().ends_with(&marker.as_bytes()[..len]))
@@ -231,7 +250,10 @@ impl StreamFilter {
         self.bare_function_calls
             && !self.literal_tool_calls
             && !self.bare_capped
-            && self.bare_family != Some(BareFamily::Foreign)
+            && !matches!(
+                self.bare_family,
+                Some(BareFamily::Foreign | BareFamily::MinimaxM2)
+            )
             && self.state == FilterState::Content
             && !self.harmony_active
             && self.reasoning_tool.is_none()
@@ -251,7 +273,7 @@ impl StreamFilter {
             let pos = from + rel;
             let rest = &self.buffer[pos + FUNCTION_OPEN.len()..];
             let family = match self.bare_family {
-                Some(BareFamily::Foreign) => return None,
+                Some(BareFamily::Foreign | BareFamily::MinimaxM2) => return None,
                 Some(family) => family,
                 None => {
                     match decide_bare(rest, end_of_stream, |name| self.tool_names.declares(name)) {
@@ -273,7 +295,7 @@ impl StreamFilter {
                     Some((DelimiterAction::EnterBareCapped, FUNCTION_OPEN.len()))
                 }
                 BareFamily::Qwen3Coder => qwen_opener(rest, end_of_stream),
-                BareFamily::Foreign => None,
+                BareFamily::Foreign | BareFamily::MinimaxM2 => None,
             };
             return Some(match decided {
                 Some((action, len)) => BareOpener::Delimiter(pos, len, action),
@@ -298,6 +320,13 @@ impl StreamFilter {
                 self.wrapper_peek = self.state == FilterState::ToolCall;
             }
             Some(BareMarker::Foreign) => self.bare_family = Some(BareFamily::Foreign),
+            Some(BareMarker::GraniteList) => {
+                self.bare_family = Some(BareFamily::Foreign);
+                self.granite_list_first = true;
+            }
+            Some(BareMarker::Minimax) => self.bare_family = Some(BareFamily::MinimaxM2),
+            // Decided by the block's body (`scan_dsml_block`).
+            Some(BareMarker::Dsml) => self.dsml_scan = Some(String::new()),
             None => {}
         }
     }
@@ -317,7 +346,12 @@ impl StreamFilter {
         let body = self.buffer.as_str();
         let decided = if let Some(rest) = body.strip_prefix(FUNCTION_OPEN) {
             decide_wrapped(rest, end_of_stream).map(BareFamily::from)
-        } else if end_of_stream || !FUNCTION_OPEN.starts_with(body) {
+        } else if body.starts_with(MINIMAX_BODY) {
+            // `try_hermes` declines it, and MiniMax M2 claims it (#3973).
+            Some(BareFamily::MinimaxM2)
+        } else if end_of_stream
+            || !(FUNCTION_OPEN.starts_with(body) || MINIMAX_BODY.starts_with(body))
+        {
             Some(BareFamily::Foreign)
         } else {
             None
@@ -326,6 +360,7 @@ impl StreamFilter {
             return true;
         };
         self.bare_family = Some(family);
+        self.bare_by_wrapper = true;
         self.wrapper_peek = false;
         false
     }

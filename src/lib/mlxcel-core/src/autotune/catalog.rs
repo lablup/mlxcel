@@ -348,6 +348,21 @@ pub struct Measured {
     pub baseline_tok_s: f64,
 }
 
+/// Independently validated ROCm serving measurements. A normal serving
+/// tune optimizes knobs at a fixed parallelism and cannot issue this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RocmSlots {
+    pub uma: bool,
+    pub ctx_size: usize,
+    pub kv_unified: bool,
+    pub pairs: u32,
+    pub greedy_matches: bool,
+    pub slab_plan: bool,
+    pub prefill_rows: bool,
+    pub kv_scatter: bool,
+}
+
 /// One tuning profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TuningProfile {
@@ -370,6 +385,12 @@ pub struct TuningProfile {
     /// measured on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_tactics: Vec<super::kernel_tactics::KernelTactic>,
+    /// Exact HIP matmul cells include the runtime and capability signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rocm_qmm: Option<super::rocm_qmm::QmmProfile>,
+    /// Opt-in eligibility for workload.parallel on a matching ROCm server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rocm_slots: Option<RocmSlots>,
 }
 
 impl TuningProfile {
@@ -636,6 +657,9 @@ pub fn plan_env(
 /// `main`, before any MLX work or worker thread exists (the knobs are read
 /// once, and the environment must not change under other threads).
 pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
+    // An embedding may initialize a new checkpoint in the same process.
+    // Missing, disabled and rejected profiles must also retire prior QMM cells.
+    super::rocm_qmm::clear();
     let (profiles, errors) = collect_profiles(model_dir);
     let mut lines: Vec<String> = errors
         .into_iter()
@@ -660,7 +684,7 @@ pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
     for (name, value) in &plan.set {
         // SAFETY: called from `main` before any other thread exists (see the
         // function docs), so no thread can be reading the environment.
-        unsafe { std::env::set_var(name, value) };
+        unsafe { crate::native_env::set_native_var(name, value) };
     }
     let set: Vec<String> = plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect();
     lines.push(format!(
@@ -684,6 +708,17 @@ pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
         });
     }
     lines.extend(apply_profile_kernel_tactics(&profile));
+    if let Some(qmm) = &profile.rocm_qmm {
+        let result = if profile.device.arch.is_none() || profile.model.quantization.is_none() {
+            Err("profile must name its device architecture and quantization")
+        } else {
+            qmm.apply(&device, &model)
+        };
+        lines.push(match result {
+            Ok(n) => format!("tuning profile: {n} ROCm QMM tactics set"),
+            Err(reason) => format!("tuning profile: skipped ROCm QMM ({reason})"),
+        });
+    }
     lines
 }
 

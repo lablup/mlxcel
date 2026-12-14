@@ -324,6 +324,7 @@ pub(super) fn mellum_burst_scheduler(
         PolicyKey::new("tiny-mellum".into(), "tiny-mellum".into(), "test".into(), 2),
         sched.engine.model().supports_batching(),
         false,
+        false,
         true,
         Some(true),
         PolicyStore::with_dir(None),

@@ -24,12 +24,16 @@ mod atem;
 mod deepseek_v4;
 mod formats;
 mod function_tags;
+mod granite_native;
 pub mod incremental;
 mod inkling;
+mod json_calls;
 mod json_scan;
 pub mod parser;
 pub mod stream_filter;
+mod thinking;
 pub mod types;
+mod wrapper_tags;
 
 pub use atem::render_muse_channels_for_display;
 pub(crate) use inkling::{
