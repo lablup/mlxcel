@@ -29,16 +29,15 @@ use crate::server::router_models::{
 };
 
 use super::catalog_detection::BoundedCatalogDetectionProbes;
-use super::catalog_fs::{
-    completeness, content_fingerprint, disk_size, format_for, read_json_bounded,
-};
+use super::catalog_files::{CatalogFiles, truncate_reason};
+use super::catalog_fs::{completeness, content_fingerprint, disk_size, format_for};
 use super::catalog_metadata_config::{
     declared_architectures_from_config, declared_model_type_from_config, dtype_from_config,
 };
 
 use super::catalog_types::{
     Capability, CatalogEntry, CatalogMetadata, CatalogMetadataUnknownReasons, CatalogSourceKind,
-    MAX_CONFIG_BYTES, ModelIdentity, RemovalStatus, SupportStatus, TaskKind,
+    MAX_QUANTIZATION_CHARS, ModelIdentity, RemovalStatus, SupportStatus, TaskKind,
 };
 
 #[path = "catalog_provider_capabilities.rs"]
@@ -49,7 +48,8 @@ use provider_capabilities::apply_provider_confirmed_capabilities;
 /// column decides `runnable_on_backend`; production passes the runtime-resolved
 /// `gpu_backend_kind()` and tests pin one so assertions do not depend on the host.
 pub(super) fn catalog_entry(model: RouterCatalogModel, backend: GpuBackendKind) -> CatalogEntry {
-    let metadata = metadata_for(&model.path, backend);
+    let files = CatalogFiles::read(&model.path);
+    let metadata = metadata_for(&model.path, &files, backend);
     let complete = metadata.support.complete;
     let supported = metadata.support.architecturally_supported
         && metadata.support.runnable_on_backend
@@ -68,7 +68,7 @@ pub(super) fn catalog_entry(model: RouterCatalogModel, backend: GpuBackendKind) 
             source_key_hash: model.source_key_hash,
             generation: model.generation,
             revision: model.revision,
-            content_fingerprint: content_fingerprint(&model.path),
+            content_fingerprint: content_fingerprint(&model.path, &files),
         },
         capabilities: capabilities_for(&metadata, supported),
         lifecycle: model.lifecycle,
@@ -83,7 +83,7 @@ pub(super) fn catalog_entry(model: RouterCatalogModel, backend: GpuBackendKind) 
 }
 
 pub(super) fn catalog_content_signature(path: &Path) -> Option<String> {
-    content_fingerprint(path)
+    content_fingerprint(path, &CatalogFiles::read(path))
 }
 
 pub(super) fn apply_runtime_fields(entry: &mut CatalogEntry, model: &RouterCatalogModel) {
@@ -178,7 +178,8 @@ pub(super) fn single_model_entry_with_provider(
         "single_model:redacted-path",
         &inference_id,
     );
-    let metadata = metadata_for(&model_path, backend);
+    let files = CatalogFiles::read(&model_path);
+    let metadata = metadata_for(&model_path, &files, backend);
     let complete = metadata.support.complete;
     let supported = metadata.support.architecturally_supported
         && metadata.support.runnable_on_backend
@@ -192,7 +193,7 @@ pub(super) fn single_model_entry_with_provider(
             source_key_hash,
             generation: 1,
             revision: 1,
-            content_fingerprint: content_fingerprint(&model_path),
+            content_fingerprint: content_fingerprint(&model_path, &files),
         },
         capabilities: capabilities_for(&metadata, supported),
         lifecycle,
@@ -213,26 +214,30 @@ pub(super) fn single_model_entry_with_provider(
     entry
 }
 
-fn metadata_for(path: &Path, backend: GpuBackendKind) -> CatalogMetadata {
+fn metadata_for(path: &Path, files: &CatalogFiles, backend: GpuBackendKind) -> CatalogMetadata {
     let mut reasons = CatalogMetadataUnknownReasons::default();
-    let (config, config_error) = read_json_bounded(&path.join("config.json"), MAX_CONFIG_BYTES);
-    let declared_model_type =
-        declared_model_type_from_config(config.as_ref(), config_error.as_deref(), &mut reasons);
+    let config = files.config.value.as_ref();
+    let config_error = files.config.error.as_deref();
+    let declared_model_type = declared_model_type_from_config(config, config_error, &mut reasons);
     let declared_architectures =
-        declared_architectures_from_config(config.as_ref(), config_error.as_deref(), &mut reasons);
-    let detected_model_type = match (config.as_ref(), declared_model_type.as_ref()) {
-        (Some(config), Some(_)) => {
-            detect_model_type_with_probes(path, config, &BoundedCatalogDetectionProbes)
-                .map(|model_type| model_type.registry_id().to_string())
-                .map_err(|err| sanitize_detection_error(path, &err.to_string()))
-        }
+        declared_architectures_from_config(config, config_error, &mut reasons);
+    let detected_model_type = match (config, declared_model_type.as_ref()) {
+        (Some(config), Some(_)) => detect_model_type_with_probes(
+            path,
+            config,
+            &BoundedCatalogDetectionProbes {
+                index: &files.index,
+            },
+        )
+        .map(|model_type| model_type.registry_id().to_string())
+        .map_err(|err| sanitize_detection_error(path, &err.to_string())),
         (Some(_), None) => Err(reasons
             .model_type
             .clone()
             .unwrap_or_else(|| "model_type is unknown".to_string())),
         (None, _) => Err(config_error
-            .clone()
-            .unwrap_or_else(|| "config.json is unavailable in bounded metadata".to_string())),
+            .unwrap_or("config.json is unavailable in bounded metadata")
+            .to_string()),
     };
     let family = detected_model_type
         .as_ref()
@@ -248,15 +253,15 @@ fn metadata_for(path: &Path, backend: GpuBackendKind) -> CatalogMetadata {
                 .unwrap_or_else(|| "model_type is unknown".to_string()),
         );
     }
-    let complete = completeness(path);
+    let complete = completeness(path, files);
     let (disk_bytes, disk_reason) = disk_size(path);
     reasons.disk_bytes = disk_reason;
-    let quantization = config.as_ref().and_then(quantization_from_config);
-    let dtype = config.as_ref().and_then(dtype_from_config);
+    let quantization = config.and_then(quantization_from_config);
+    let dtype = config.and_then(dtype_from_config);
     if quantization.is_none() {
         reasons.quantization = Some("quantization is not declared in bounded metadata".to_string());
     }
-    let (format, format_reason) = format_for(path);
+    let (format, format_reason) = format_for(path, &files.index);
     if format.is_none() {
         reasons.format = Some(
             format_reason.unwrap_or_else(|| "no SafeTensors metadata file was found".to_string()),
@@ -269,11 +274,18 @@ fn metadata_for(path: &Path, backend: GpuBackendKind) -> CatalogMetadata {
     let runnable = family
         .as_ref()
         .is_some_and(|family| runnable_on_backend(family, backend));
+    // A refused file decides the architecture when its message is the detection
+    // error; otherwise the registry really lacks the architecture.
+    let too_large_reason = files.too_large_reason();
+    let undecided_reason = too_large_reason
+        .filter(|reason| family.is_none() && reasons.architecture.as_deref() == Some(*reason));
     let support = SupportStatus {
         architecturally_supported: family.is_some(),
         runnable_on_backend: runnable,
         complete: complete.ok,
-        reason: support_reason(family.is_some(), runnable, &complete.reason),
+        reason: undecided_reason
+            .map(ToString::to_string)
+            .or_else(|| support_reason(family.is_some(), runnable, &complete.reason)),
         architecturally_supported_reason: family
             .is_none()
             .then(|| reasons.architecture.clone())
@@ -286,6 +298,7 @@ fn metadata_for(path: &Path, backend: GpuBackendKind) -> CatalogMetadata {
         tested_checkpoint_reason: Some(
             "No catalog-specific tested-checkpoint evidence is available.".to_string(),
         ),
+        metadata_too_large: too_large_reason.is_some(),
     };
     let (input_tasks, output_tasks) = family
         .as_ref()
@@ -315,17 +328,8 @@ fn sanitize_detection_error(path: &Path, message: &str) -> String {
     } else {
         message.replace(&path_text, "model directory")
     };
-    // JSON Schema maxLength counts Unicode scalar values, not UTF-8 bytes.
     // Redact first so truncation cannot leave a partial private path behind.
-    if redacted.chars().count() > 512 {
-        redacted
-            .chars()
-            .take(511)
-            .chain(std::iter::once('…'))
-            .collect()
-    } else {
-        redacted
-    }
+    truncate_reason(redacted)
 }
 
 fn family_for_registry_id(registry_id: &str) -> Option<ArchitectureFamily> {
@@ -429,6 +433,7 @@ fn quantization_from_config(config: &Value) -> Option<String> {
     config
         .get("quantization")
         .and_then(Value::as_str)
+        .filter(|name| name.chars().count() <= MAX_QUANTIZATION_CHARS)
         .map(ToString::to_string)
         .or_else(|| {
             config

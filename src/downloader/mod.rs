@@ -100,7 +100,7 @@ pub use cli::DownloadArgs;
 /// the WebUI catalog so the two cannot disagree about which checkpoints load.
 /// Only the catalog consumes it, so a build without `webui` would see it unused.
 #[cfg(feature = "webui")]
-pub(crate) use completeness::missing_indexed_shards;
+pub(crate) use completeness::missing_shards_with_sidecar;
 pub use errors::map_hf_error;
 pub use filters::{is_wanted_file, repo_basename};
 pub(crate) use hf_cache_trust::trusted_hub_file_bytes;

@@ -133,6 +133,12 @@ export const modelStrings = [
     test_id: 'models-library-incomplete',
   },
   {
+    key: 'models.library.metadata_too_large',
+    en: 'Not checked: metadata file too large',
+    ko: '확인하지 못함: 메타데이터 파일이 너무 큼',
+    test_id: 'models-library-metadata-too-large',
+  },
+  {
     key: 'models.library.architecture',
     en: 'Architecture',
     ko: '아키텍처',
@@ -545,6 +551,12 @@ export const modelStrings = [
     en: 'Incomplete',
     ko: '불완전',
     test_id: 'models-library-flag-incomplete',
+  },
+  {
+    key: 'models.library.flag_metadata_too_large',
+    en: 'Metadata too large',
+    ko: '메타데이터 크기 초과',
+    test_id: 'models-library-flag-metadata-too-large',
   },
   {
     key: 'models.source.cache',

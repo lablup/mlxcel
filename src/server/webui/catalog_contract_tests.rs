@@ -103,7 +103,7 @@ fn symlink_loop_and_large_config_are_bounded_metadata() {
             .unknown_reasons
             .model_type
             .unwrap()
-            .contains("bounded metadata limit")
+            .contains("above the catalog limit")
     );
 }
 
