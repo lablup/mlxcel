@@ -1397,5 +1397,5 @@ fn granite_tool_call_lists_stream_without_orphans() {
     }
     // Every list that owns the reply streams all of its calls; the list
     // after a Hermes call does not stream.
-    assert_eq!(streamed, [1, 2, 1, 1, 0, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(streamed, [1, 2, 1, 1, 0, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
 }

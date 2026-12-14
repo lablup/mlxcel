@@ -105,6 +105,13 @@ pub(in crate::server::tool_calls) const CASES: &[(&str, &str, &[(&str, &str)])] 
         "done",
         &[("get_weather", r#"{"city": "<tool_call>]</tool_call>"}"#)],
     ),
+    // An escaped quote, a `]` and a marker inside a string, then an escaped
+    // backslash right before the closing quote, stay inside the value.
+    (
+        r#"<|tool_call|>[{"name": "get_weather", "arguments": {"city": "a\"]<|tool_call|>\\"}}] tail"#,
+        "tail",
+        &[("get_weather", r#"{"city": "a\"]<|tool_call|>\\"}"#)],
+    ),
     // A first Hermes call owns the reply; the later list is dropped.
     (
         concat!(
