@@ -233,3 +233,153 @@ async fn a_timeout_longer_than_the_clock_is_none() {
     let (worker, _) = worker(1, Duration::MAX);
     start(&worker, "song").await.expect("a start");
 }
+
+const CHUNK: usize = REPLY_LIMITS.chunk_bytes;
+/// Twice what a reply holds, so the worker waits for the first half.
+const SONG: usize = 2 * REPLY_LIMITS.queue_bytes;
+const STEREO: PcmFormat = PcmFormat {
+    sample_rate: 48_000,
+    channels: 2,
+};
+
+/// Sends [`SONG`] for the prompt `long` and counts the bytes; makes nothing
+/// else.
+struct LongSongs {
+    notes: Notes,
+    sent: Arc<std::sync::atomic::AtomicUsize>,
+    /// The test's runtime, whose paused clock the reply is to read.
+    clock: tokio::runtime::Handle,
+}
+
+impl AudioEngine for LongSongs {
+    fn generate_music(
+        &mut self,
+        request: MusicRequest,
+        _cancel: &MusicCancel,
+    ) -> Result<GeneratedMusic, AudioModelError> {
+        lock(&self.notes.started).push(request.prompt);
+        Err(AudioModelError::Cancelled)
+    }
+
+    fn stream_music(
+        &mut self,
+        request: MusicRequest,
+        _cancel: &MusicCancel,
+        reply: &mut ReplyProducer,
+    ) -> Result<(), AudioModelError> {
+        lock(&self.notes.started).push(request.prompt.clone());
+        if request.prompt != "long" {
+            return Err(AudioModelError::Cancelled);
+        }
+        let _clock = self.clock.enter();
+        reply.start(STEREO);
+        for _ in 0..SONG / CHUNK {
+            reply.send(&[0; CHUNK])?;
+            self.sent.fetch_add(CHUNK, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Blocks the runtime's only thread, so that its paused clock stands still
+/// while the worker, a real thread, does its part.
+fn block_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..60_000 {
+        if done() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    panic!("waited too long: {what}");
+}
+
+/// Keeps a request that waits alive.
+enum Waiter {
+    Streamed(#[allow(dead_code)] AudioReply),
+    Whole(#[allow(dead_code)] mpsc::Receiver<Result<GeneratedMusic, AudioModelError>>),
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_holds_the_worker_only_while_its_song_plays_if_another_waits() {
+    let _guard = mlx_test_guard();
+    // 72 KiB/s is above the slowest rate allowed at any time, and falls 30 s
+    // behind playback after 49 s.
+    let (slow, playback) = (72 << 10, 192_000);
+    // The speed, whether the next request is streamed, if there is one, and
+    // whether its client stays.
+    for (speed, streamed, stays) in [
+        (slow, Some(true), true),
+        (slow, Some(false), true),
+        (slow, Some(true), false),
+        (slow, Some(false), false),
+        (slow, None, false),
+        (playback, Some(true), true),
+    ] {
+        let case = format!("{speed} {streamed:?} {stays}");
+        let cut = speed == slow && stays;
+        let (notes, sent) = (Notes::default(), Arc::default());
+        let engine = LongSongs {
+            notes: notes.clone(),
+            sent: Arc::clone(&sent),
+            clock: tokio::runtime::Handle::current(),
+        };
+        let worker = AudioWorker::spawn("stream-test", 2, Duration::MAX, move || Ok(engine));
+        let worker = worker.expect("spawn");
+        let mut reply = stream(&worker, "long").expect("room");
+        let made = |taken: usize| {
+            let bytes = SONG.min(taken + REPLY_LIMITS.queue_bytes);
+            block_until("the queue is full", || sent.load(Ordering::SeqCst) == bytes);
+        };
+        made(0);
+        assert_eq!(reply.started().await.expect("a start"), STEREO);
+
+        let gone = Arc::new(AtomicBool::new(false));
+        let waiter = streamed.map(|streamed| {
+            if streamed {
+                return Waiter::Streamed(stream(&worker, "next").expect("room"));
+            }
+            let (respond, reply) = mpsc::channel();
+            let job = MusicJob {
+                request: MusicRequest::new("next", 1),
+                cancel: MusicCancel::for_test(&gone),
+                reply: MusicReply::Whole(respond),
+            };
+            worker.dispatch_music(job).expect("room");
+            Waiter::Whole(reply)
+        });
+        // Its place in the queue stays taken.
+        let waiter = waiter.filter(|_| stays);
+        gone.store(!stays, Ordering::Release);
+
+        let (mut taken, mut seconds) = (0, 0);
+        let complete = 'song: loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            seconds += 1;
+            while taken + CHUNK <= seconds * speed {
+                match next(&mut reply).await {
+                    Some(Ok(chunk)) => taken += chunk.len(),
+                    Some(Err(())) => break 'song false,
+                    None => break 'song true,
+                }
+                made(taken);
+            }
+        };
+        assert_eq!(complete, !cut, "{case}: after {seconds} s");
+        if cut {
+            assert!((48..=51).contains(&seconds), "{case}: after {seconds} s");
+        } else {
+            assert_eq!(taken, SONG, "{case}");
+        }
+        if stays {
+            block_until("the next one starts", || lock(&notes.started).len() == 2);
+        }
+        // Waits for the worker to exit.
+        drop((waiter, worker));
+        let started = lock(&notes.started).clone();
+        assert_eq!(
+            started,
+            ["long", "next"][..1 + usize::from(stays)],
+            "{case}"
+        );
+    }
+}
