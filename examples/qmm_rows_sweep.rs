@@ -25,7 +25,10 @@
 //! Usage: cargo run --profile test-fast --features cuda --example qmm_rows_sweep
 //!          [ ROWS,ROWS,... ] [ T ] [ ROUNDS ] [ SHAPE_INDEX ]
 //! Defaults: 1,8,9,16,32,64, T=64, ROUNDS=3. `SHAPE=OUT,IN` replaces the
-//! shape table, `MODE=nvfp4` quantizes to NVFP4 instead of affine 4-bit.
+//! shape table, `MODE=nvfp4` and `MODE=mxfp4` select group 16 and 32.
+//! `GROUP_SIZE=32|64|128` controls affine only. `QMM_REPEAT_ROW=1`
+//! exercises a repeated input. `QMM_REPORT=1` adds layout and memory data.
+//! For a ROCm dispatch trace see scripts/bench_rocm_qmm.py.
 
 use mlxcel_core::{
     MlxArray, UniquePtr, abs, add, astype, dequantize, dtype, eval, from_slice_f32, item_f32,
@@ -35,12 +38,23 @@ use mlxcel_core::{
 };
 use std::time::Instant;
 
-/// `MODE=nvfp4` compares against the NVFP4 kernels (group 16).
+/// Each process measures one quantization layout.
 fn mode() -> (&'static str, i32) {
-    match std::env::var("MODE").as_deref() {
+    static LAYOUT: std::sync::OnceLock<(&'static str, i32)> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| match std::env::var("MODE").as_deref() {
         Ok("nvfp4") => ("nvfp4", 16),
-        _ => ("affine", 64),
-    }
+        Ok("mxfp4") => ("mxfp4", 32),
+        Ok("affine") | Err(_) => {
+            let group = std::env::var("GROUP_SIZE")
+                .map_or(64, |s| s.parse::<i32>().expect("invalid GROUP_SIZE"));
+            assert!(
+                matches!(group, 32 | 64 | 128),
+                "unsupported affine GROUP_SIZE"
+            );
+            ("affine", group)
+        }
+        _ => panic!("expected MODE=affine, nvfp4 or mxfp4"),
+    })
 }
 const BITS: i32 = 4;
 
@@ -179,22 +193,54 @@ fn main() {
         if only.is_some_and(|o| o != i) {
             continue;
         }
+        let (layout, group) = mode();
+        assert!(
+            out > 0 && inp > 0 && inp % group == 0,
+            "invalid projection shape"
+        );
+        assert!(t > 0 && rounds > 0 && rows.iter().all(|&m| m > 0));
+        let sidecar = if layout == "affine" { 4 } else { 1 };
         let bytes =
-            i64::from(out) * i64::from(inp) / 2 + i64::from(out) * i64::from(inp / mode().1) * 4;
+            i64::from(out) * i64::from(inp) / 2 + i64::from(out) * i64::from(inp / group) * sidecar;
         let copies = ((256 * 1024 * 1024) / bytes).clamp(2, 32) as usize;
         let weights: Vec<QuantizedWeight> =
             (0..copies).map(|s| quantize(out, inp, s + 1)).collect();
         for &m in &rows {
-            let x = make(&[m, inp], 0);
+            let x = if std::env::var("QMM_REPEAT_ROW").as_deref() == Ok("1") {
+                mlxcel_core::tile(&make(&[1, inp], 0), &[m, 1])
+            } else {
+                make(&[m, inp], 0)
+            };
             eval(&x);
             if std::env::var_os("CHECK").is_some() {
                 let (err, mag) = check(&x, &weights[0]);
                 println!("{name:<20} rows {m:>3}: max |err| {err:.3e} of max |ref| {mag:.3e}");
             }
             let _ = run(&x, &weights, t);
+            let report = std::env::var("QMM_REPORT").as_deref() == Ok("1");
+            let active = report.then(|| {
+                mlxcel_core::reset_peak_memory();
+                mlxcel_core::get_active_memory()
+            });
             let best = (0..rounds)
                 .map(|_| run(&x, &weights, t))
                 .fold(f64::MAX, f64::min);
+            if let Some(active) = active {
+                let peak = mlxcel_core::get_peak_memory();
+                let w = &weights[0];
+                println!(
+                    "QMM_REPORT {}",
+                    serde_json::json!({
+                        "layout": layout, "group": group, "transpose": true,
+                        "x_strides": mlxcel_core::array_strides(&x),
+                        "w_strides": mlxcel_core::array_strides(&w.w),
+                        "scale_strides": mlxcel_core::array_strides(&w.scales),
+                        "bias": w.biases.is_some(), "scales": true, "weight_copies": copies,
+                        "active_bytes": active,
+                        "peak_bytes": peak, "extra_peak_bytes": peak.saturating_sub(active),
+                    })
+                );
+            }
             let us = best * 1e6 / t as f64;
             println!(
                 "{name:<20} {out:>6} {inp:>6} {m:>5} {us:>10.2} {:>9.0}",
