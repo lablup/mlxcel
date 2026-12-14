@@ -1,0 +1,730 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Decode-side admission for native TCP. The coordinator supplies the peer
+//! reported by the transport, not a peer name read from a control frame.
+use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
+use crate::distributed::transport::{Transport, TransportMessage};
+use anyhow::{Context, ensure};
+use bytes::Bytes;
+use mlxcel_core::sampling_row_step::AcceptedFeedback;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub(super) struct Request {
+    pub router_epoch: u128,
+    pub id: u64,
+    pub tenant: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
+pub(super) struct Offer {
+    pub request: Request,
+    pub attempt: u128,
+    pub receiver_epoch: u128,
+    pub version: u16,
+    pub model_layout: [u8; 32],
+    pub prompt_tokens: u32,
+    pub payload_bytes: u64,
+    pub payload_digest: [u8; 32],
+    pub metadata_digest: [u8; 32],
+    pub expires_ms: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Phase {
+    Reserved,
+    Imported,
+    Active,
+    Released,
+    Cancelled,
+}
+
+struct Entry {
+    offer: Offer,
+    peer: String,
+    until: Instant,
+    phase: Phase,
+    ticket: Ticket,
+    metadata: Bytes,
+}
+
+pub(super) struct Reservations {
+    epoch: u128,
+    model_layout: [u8; 32],
+    max_entries: usize,
+    max_transfers: usize,
+    byte_limit: u64,
+    payload_limit: u64,
+    entries: HashMap<Request, Entry>,
+    cancelled: HashMap<Request, Instant>,
+    clock: Option<(Instant, u64)>,
+}
+
+impl Reservations {
+    pub fn new(
+        epoch: u128,
+        model_layout: [u8; 32],
+        max_entries: usize,
+        max_transfers: usize,
+        byte_limit: u64,
+    ) -> Self {
+        Self {
+            epoch,
+            model_layout,
+            max_entries,
+            max_transfers,
+            byte_limit,
+            payload_limit: byte_limit,
+            entries: HashMap::new(),
+            cancelled: HashMap::new(),
+            clock: None,
+        }
+    }
+
+    // Keep terminal records through ticket expiry. Never evict an unexpired
+    // replay fence to make room for a new request.
+    pub fn expire(&mut self, now: Instant) {
+        self.cancelled.retain(|_, until| now < *until);
+        self.entries
+            .retain(|_, e| e.phase == Phase::Active || now < e.until);
+    }
+
+    fn reserve(
+        &mut self,
+        peer: &str,
+        offer: Offer,
+        wall_ms: u64,
+        now: Instant,
+    ) -> Result<Phase, &'static str> {
+        self.expire(now);
+        // A wall-clock correction must not resurrect an expired ticket.
+        let floor = self.clock.map_or(wall_ms, |(start, base)| {
+            base.saturating_add(now.saturating_duration_since(start).as_millis() as u64)
+        });
+        if self.clock.is_none() || wall_ms > floor {
+            self.clock = Some((now, wall_ms));
+        }
+        let ttl = offer.expires_ms.saturating_sub(wall_ms.max(floor));
+        if !(1..=60_000).contains(&ttl)
+            || offer.version != 1
+            || offer.receiver_epoch != self.epoch
+            || offer.model_layout != self.model_layout
+            || peer.is_empty()
+            || offer.attempt == 0
+            || offer.request.router_epoch == 0
+            || offer.prompt_tokens == 0
+            || offer.payload_bytes == 0
+            || offer.payload_bytes > self.payload_limit
+        {
+            return Err("expired or incompatible handoff");
+        }
+        if self.cancelled.contains_key(&offer.request) {
+            return Err("router cancelled request");
+        }
+        if let Some(e) = self.entries.get(&offer.request) {
+            return if e.peer == peer && e.offer == offer {
+                Ok(e.phase)
+            } else {
+                Err("request already owned")
+            };
+        }
+        let mut remaining = self.byte_limit;
+        let mut slots = self.max_transfers;
+        for e in self
+            .entries
+            .values()
+            .filter(|e| matches!(e.phase, Phase::Reserved | Phase::Imported))
+        {
+            remaining -= e.offer.payload_bytes;
+            slots -= 1;
+        }
+        if self.entries.len() >= self.max_entries || slots == 0 || offer.payload_bytes > remaining {
+            return Err("handoff capacity exceeded");
+        }
+        self.entries.insert(
+            offer.request,
+            Entry {
+                ticket: Ticket {
+                    epoch: self.epoch,
+                    nonce: uuid::Uuid::new_v4().as_u128(),
+                    attempt: offer.attempt,
+                    request: offer.request,
+                },
+                metadata: Bytes::new(),
+                peer: peer.to_owned(),
+                offer,
+                until: now + Duration::from_millis(ttl),
+                phase: Phase::Reserved,
+            },
+        );
+        Ok(Phase::Reserved)
+    }
+
+    // true means the caller owns the transition. A repeated import ACK
+    // cannot activate a second scheduler row.
+    fn advance(
+        &mut self,
+        peer: &str,
+        offer: &Offer,
+        next: Phase,
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        let e = self
+            .entries
+            .get_mut(&offer.request)
+            .ok_or("unknown handoff")?;
+        if e.peer != peer || e.offer != *offer || (now >= e.until && e.phase != Phase::Active) {
+            return Err("handoff owner or deadline mismatch");
+        }
+        use Phase::*;
+        match (e.phase, next) {
+            (Reserved, Imported | Cancelled)
+            | (Imported, Active | Cancelled)
+            | (Active, Released | Cancelled) => {
+                e.phase = next;
+                Ok(true)
+            }
+            (Released | Active, Imported) => Ok(false),
+            (a, b) if a == b => Ok(false),
+            _ => Err("invalid handoff transition"),
+        }
+    }
+}
+
+const OP: &str = "serve.native_handoff.v1";
+const OFFER_TTL_MS: u64 = 58_000;
+const MAX_CONTROL: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Ticket {
+    pub(super) epoch: u128,
+    pub(super) nonce: u128,
+    pub(super) attempt: u128,
+    pub(super) request: Request,
+}
+
+// Externally tagged so serde_json can deserialize full-width u128 IDs.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Control {
+    Probe(u128),
+    Capabilities(u128, u128, [u8; 32], u64),
+    Reserve(Offer, String),
+    Reject(u128),
+    Status(Ticket, Phase),
+    Cancel(Ticket),
+}
+
+impl Control {
+    pub fn encode(&self) -> anyhow::Result<TransportMessage> {
+        let payload = serde_json::to_vec(self)?;
+        ensure!(payload.len() <= MAX_CONTROL, "oversized handoff control");
+        Ok(TransportMessage::Control {
+            operation: OP.into(),
+            payload: payload.into(),
+        })
+    }
+    pub fn decode(frame: TransportMessage) -> anyhow::Result<Self> {
+        let TransportMessage::Control { operation, payload } = frame else {
+            anyhow::bail!("expected handoff control")
+        };
+        ensure!(
+            operation == OP && payload.len() <= MAX_CONTROL,
+            "invalid handoff control"
+        );
+        Ok(serde_json::from_slice(&payload)?)
+    }
+}
+
+impl Ticket {
+    // The frame header names the grant, not just the worker or request.
+    // The actual serialized KV in data is unchanged.
+    fn tag(self) -> String {
+        format!(
+            "kv-cache-handoff/v1/{:032x}/{:032x}",
+            self.epoch, self.nonce
+        )
+    }
+    pub fn payload(self, data: Bytes) -> TransportMessage {
+        TransportMessage::TensorData {
+            tensor_id: self.tag(),
+            shape: vec![data.len()],
+            data,
+        }
+    }
+}
+
+impl Reservations {
+    pub fn prepare(
+        &mut self,
+        peer: &str,
+        offer: Offer,
+        wall_ms: u64,
+        now: Instant,
+    ) -> anyhow::Result<Control> {
+        let key = offer.request;
+        let phase = self
+            .reserve(peer, offer, wall_ms, now)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Control::Status(self.entries[&key].ticket, phase))
+    }
+
+    pub fn transition(
+        &mut self,
+        peer: &str,
+        ticket: Ticket,
+        phase: Phase,
+        now: Instant,
+    ) -> anyhow::Result<bool> {
+        let e = self
+            .entries
+            .get(&ticket.request)
+            .context("unknown request")?;
+        ensure!(ticket == e.ticket, "wrong grant");
+        let offer = e.offer.clone();
+        self.advance(peer, &offer, phase, now)
+            .map_err(anyhow::Error::msg)
+    }
+
+    // Called synchronously with the scheduler's import operation. Only mark a
+    // successful restore as Imported. Duplicate deliveries return the prior
+    // status without allocating another sequence. The caller must roll back
+    // an imported sequence on ACK failure, before returning to intake.
+    pub fn import<T>(
+        &mut self,
+        peer: &str,
+        metadata: &[u8],
+        frame: TransportMessage,
+        now: Instant,
+        restore: impl FnOnce(Header<DecodeMetaFrame>, &[u8], u32) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(Control, Option<T>)> {
+        let TransportMessage::TensorData {
+            tensor_id,
+            shape,
+            data,
+        } = frame
+        else {
+            anyhow::bail!("expected KV payload")
+        };
+        let nonce = self.parse_tag(&tensor_id);
+        let e = self
+            .entries
+            .values()
+            .find(|e| e.peer == peer && Some(e.ticket.nonce) == nonce)
+            .context("unreserved payload")?;
+        let ticket = e.ticket;
+        ensure!(
+            now < e.until && e.phase != Phase::Cancelled,
+            "inactive ticket"
+        );
+        // Hash the exact frame, not a JSON round trip of sampling parameters.
+        let meta = (metadata.len() <= MAX_CONTROL
+            && blake3::hash(metadata).as_bytes() == &e.offer.metadata_digest)
+            .then(|| serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata).ok())
+            .flatten();
+        let valid = meta
+            .as_ref()
+            .is_some_and(|m| m.meta.request_id == e.offer.request.id)
+            && shape == [data.len()]
+            && data.len() as u64 == e.offer.payload_bytes
+            && blake3::hash(&data).as_bytes() == &e.offer.payload_digest;
+        if e.phase != Phase::Reserved {
+            ensure!(valid, "conflicting duplicate");
+            return Ok((Control::Status(ticket, e.phase), None));
+        }
+        if !valid {
+            self.transition(peer, ticket, Phase::Cancelled, now)?;
+            anyhow::bail!("mismatched handoff");
+        }
+        match restore(
+            meta.context("missing metadata")?,
+            &data,
+            e.offer.prompt_tokens,
+        ) {
+            Ok(id) => {
+                self.transition(peer, ticket, Phase::Imported, now)?;
+                Ok((Control::Status(ticket, Phase::Imported), Some(id)))
+            }
+            Err(err) => {
+                self.transition(peer, ticket, Phase::Cancelled, now)?;
+                Err(err)
+            }
+        }
+    }
+}
+
+pub(super) type Inbox = VecDeque<(String, TransportMessage)>;
+
+pub(crate) struct Checkpoint<'a> {
+    pub model: &'a std::path::Path,
+    pub adapter: Option<&'a std::path::Path>,
+    pub adapters: &'a [crate::lora::LoraAdapterSpec],
+}
+
+impl Checkpoint<'_> {
+    fn digest(&self) -> anyhow::Result<blake3::Hash> {
+        use crate::distributed::external_prefix::identity::ModelIdentity;
+        let model = ModelIdentity::from_model_dir(
+            self.model,
+            "native-v1",
+            None,
+            self.adapter,
+            "checkpoint",
+        )?;
+        let mut hash = blake3::Hasher::new();
+        for field in [
+            model.weights_revision,
+            model.tokenizer_revision,
+            model.adapter_revision,
+        ] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(&field);
+        }
+        // A generation_config sidecar can override the model's stop IDs.
+        let eos = crate::read_eos_token_ids(self.model);
+        hash.update(&(eos.len() as u64).to_le_bytes());
+        for id in eos {
+            hash.update(&id.to_le_bytes());
+        }
+        for spec in self.adapters.iter().filter(|spec| spec.apply) {
+            hash.update(&ModelIdentity::adapter_digest(Some(&spec.path))?);
+            hash.update(&spec.scale.to_le_bytes());
+        }
+        Ok(hash.finalize())
+    }
+}
+
+pub(super) fn layout(
+    checkpoint: Checkpoint<'_>,
+    scheduler: &mut crate::server::batch::BatchScheduler,
+) -> anyhow::Result<[u8; 32]> {
+    let g = scheduler.ensure_handoff_geometry()?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(
+        format!(
+            "native-v1/{}/{}/{}/{}/{}",
+            g.num_layers, g.block_size, g.n_kv_heads, g.head_dim, g.dtype
+        )
+        .as_bytes(),
+    );
+    hash.update(checkpoint.digest()?.as_bytes());
+    Ok(*hash.finalize().as_bytes())
+}
+
+fn wall_ms() -> anyhow::Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+impl Request {
+    pub fn routed(payload: &[u8], id: u64, router: &str) -> anyhow::Result<Self> {
+        #[derive(Deserialize)]
+        struct Origin {
+            router_epoch: u64,
+        }
+        let origin: Origin = serde_json::from_slice(payload)?;
+        // The native router currently exposes one trust domain per listener.
+        Ok(Self {
+            router_epoch: origin.router_epoch.into(),
+            id,
+            tenant: *blake3::hash(router.as_bytes()).as_bytes(),
+        })
+    }
+}
+
+async fn reply(
+    transport: &dyn Transport,
+    peer: &str,
+    inbox: &mut Inbox,
+    attempt: u128,
+) -> anyhow::Result<Control> {
+    loop {
+        let (from, frame) = transport.recv().await?;
+        if matches!(&frame,TransportMessage::Control{operation,..} if operation==PrefillRequestFrame::OPERATION)
+        {
+            if inbox.len() < 64 {
+                inbox.push_back((from, frame));
+            } else if let TransportMessage::Control { payload, .. } = frame
+                && let Ok(request) = PrefillRequestFrame::decode(&payload)
+                && request.reply_to == from
+            {
+                // This request is unrelated to the in-flight grant. Reject it
+                // directly rather than aborting the transfer and losing both.
+                let rejection = ResultFrame {
+                    request_id: request.request_id,
+                    phase: ResultPhase::FirstToken,
+                    start_sequence: 0,
+                    tokens: Vec::new(),
+                    token_ids: Vec::new(),
+                    done: true,
+                    error: Some("prefill queue full".into()),
+                    generated_tokens: None,
+                    prompt_cache_enabled: None,
+                };
+                if let Ok(msg) = rejection.encode() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        transport.send(&from, msg),
+                    )
+                    .await;
+                }
+            }
+            continue;
+        }
+        if from != peer {
+            continue;
+        }
+        match Control::decode(frame)? {
+            Control::Reject(a) if a == attempt => anyhow::bail!("handoff refused"),
+            c @ Control::Capabilities(a, ..) if a == attempt => return Ok(c),
+            Control::Status(t, p) if t.attempt == attempt => return Ok(Control::Status(t, p)),
+            _ => continue,
+        }
+    }
+}
+
+// Only the native ticket envelope carries feedback. The metadata digest binds
+// it to the request without changing the public control frame or KV format.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Header<T> {
+    #[serde(flatten)]
+    pub meta: T,
+    pub feedback: Option<AcceptedFeedback>,
+}
+
+pub(super) struct Transfer<'a> {
+    pub request: Request,
+    pub layout: [u8; 32],
+    pub prompt: u32,
+    pub metadata: &'a DecodeMetaFrame,
+    pub feedback: Option<AcceptedFeedback>,
+    pub bytes: Bytes,
+}
+
+impl Transfer<'_> {
+    pub async fn send(
+        self,
+        transport: &dyn Transport,
+        peer: &str,
+        inbox: &mut Inbox,
+    ) -> anyhow::Result<()> {
+        let attempt = uuid::Uuid::new_v4().as_u128();
+        let metadata = serde_json::to_string(&Header {
+            meta: self.metadata,
+            feedback: self.feedback,
+        })?;
+        let (epoch, layout, max_payload) = tokio::time::timeout(Duration::from_secs(10), async {
+            transport
+                .send(peer, Control::Probe(attempt).encode()?)
+                .await?;
+            let Control::Capabilities(_, epoch, layout, max_payload) =
+                reply(transport, peer, inbox, attempt).await?
+            else {
+                anyhow::bail!("expected capabilities")
+            };
+            Ok::<_, anyhow::Error>((epoch, layout, max_payload))
+        })
+        .await??;
+        ensure!(layout == self.layout, "incompatible native model/layout");
+        ensure!(
+            self.bytes.len() as u64 <= max_payload,
+            "KV exceeds decode frame limit"
+        );
+        let offer = Offer {
+            request: self.request,
+            attempt,
+            receiver_epoch: epoch,
+            version: 1,
+            model_layout: layout,
+            prompt_tokens: self.prompt,
+            payload_bytes: self.bytes.len() as u64,
+            payload_digest: *blake3::hash(&self.bytes).as_bytes(),
+            metadata_digest: *blake3::hash(metadata.as_bytes()).as_bytes(),
+            // Leave headroom for clock skew in either direction between
+            // the sender timeout (55 s) and the receiver ceiling (60 s).
+            expires_ms: wall_ms()? + OFFER_TTL_MS,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+        let ticket = tokio::time::timeout_at(deadline, async {
+            transport
+                .send(peer, Control::Reserve(offer, metadata).encode()?)
+                .await?;
+            let Control::Status(ticket, Phase::Reserved) =
+                reply(transport, peer, inbox, attempt).await?
+            else {
+                anyhow::bail!("missing handoff grant")
+            };
+            ensure!(
+                ticket.epoch == epoch && ticket.request == self.request,
+                "unexpected grant"
+            );
+            Ok::<_, anyhow::Error>(ticket)
+        })
+        .await??;
+        let result = tokio::time::timeout_at(deadline, async {
+            transport.send(peer, ticket.payload(self.bytes)).await?;
+            loop {
+                match reply(transport, peer, inbox, attempt).await? {
+                    // Ignore only an exact repeat under the original deadline.
+                    Control::Status(t, Phase::Reserved) if t == ticket => continue,
+                    Control::Status(t, Phase::Imported) => {
+                        ensure!(t == ticket, "wrong import acknowledgement");
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    _ => anyhow::bail!("missing import acknowledgement"),
+                }
+            }
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if result.is_err() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                transport.send(peer, Control::Cancel(ticket).encode()?),
+            )
+            .await;
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Endpoint {
+    pub layout: [u8; 32],
+    pub max_frame: usize,
+}
+
+impl Reservations {
+    pub fn live(endpoint: Endpoint) -> Self {
+        // The cache codec ceiling is not the TCP frame ceiling. The frame
+        // includes two u32 lengths, the fixed-width ticket tag and one u64
+        // shape dimension. Keep the aggregate in-flight budget separate.
+        const OVERHEAD: usize = 4 + "kv-cache-handoff/v1/".len() + 32 + 1 + 32 + 4 + 8;
+        let limit =
+            crate::distributed::kv_cache_serde::CacheIngestLimits::default().max_frame_bytes;
+        let mut leases = Self::new(
+            uuid::Uuid::new_v4().as_u128(),
+            endpoint.layout,
+            4096,
+            64,
+            limit as u64,
+        );
+        leases.payload_limit = limit.min(endpoint.max_frame.saturating_sub(OVERHEAD)) as u64;
+        leases
+    }
+    fn parse_tag(&self, tag: &str) -> Option<u128> {
+        let tail = tag.strip_prefix("kv-cache-handoff/v1/")?;
+        let (epoch, nonce) = tail.split_once('/')?;
+        if epoch.len() != 32
+            || nonce.len() != 32
+            || u128::from_str_radix(epoch, 16).ok()? != self.epoch
+        {
+            return None;
+        }
+        u128::from_str_radix(nonce, 16).ok()
+    }
+    // Restoring the KV row can itself run past the deadline. Check again
+    // before sending an import acknowledgement, while the row is reversible.
+    pub fn import_deadline(&self, ticket: Ticket, now: Instant) -> Option<Instant> {
+        let e = self.entries.get(&ticket.request)?;
+        (e.ticket == ticket && e.phase == Phase::Imported && now < e.until).then_some(e.until)
+    }
+
+    pub fn metadata(&self, peer: &str, tag: &str) -> anyhow::Result<(Ticket, Bytes)> {
+        let nonce = self.parse_tag(tag).context("invalid ticket tag")?;
+        let e = self
+            .entries
+            .values()
+            .find(|e| e.ticket.nonce == nonce && e.peer == peer)
+            .context("unknown ticket")?;
+        Ok((e.ticket, e.metadata.clone()))
+    }
+    // The router may disconnect before prefill has even requested a grant.
+    // Match using its transport identity, not a return address in the frame.
+    pub fn cancel_router(&mut self, peer: &str, payload: &[u8]) -> anyhow::Result<Option<Ticket>> {
+        ensure!(payload.len() == 16, "invalid cancellation");
+        let key = Request {
+            router_epoch: u64::from_le_bytes(payload[..8].try_into()?).into(),
+            id: u64::from_le_bytes(payload[8..].try_into()?),
+            tenant: *blake3::hash(peer.as_bytes()).as_bytes(),
+        };
+        let now = Instant::now();
+        self.expire(now);
+        if let Some(e) = self.entries.get_mut(&key) {
+            if matches!(e.phase, Phase::Released | Phase::Cancelled) {
+                return Ok(None);
+            }
+            e.phase = Phase::Cancelled;
+            return Ok(Some(e.ticket));
+        }
+        // A duplicate must neither consume a slot nor extend the fence.
+        if self.cancelled.contains_key(&key) {
+            return Ok(None);
+        }
+        ensure!(
+            self.cancelled.len() < self.max_entries,
+            "cancellation queue full"
+        );
+        self.cancelled.insert(key, now + Duration::from_secs(60));
+        Ok(None)
+    }
+    pub fn handle(&mut self, peer: &str, frame: TransportMessage) -> anyhow::Result<Control> {
+        let now = Instant::now();
+        self.expire(now);
+        match Control::decode(frame)? {
+            Control::Probe(a) => Ok(Control::Capabilities(
+                a,
+                self.epoch,
+                self.model_layout,
+                self.payload_limit,
+            )),
+            Control::Reserve(offer, metadata) => {
+                let request = offer.request;
+                let attempt = offer.attempt;
+                let valid = blake3::hash(metadata.as_bytes()).as_bytes() == &offer.metadata_digest
+                    && serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata.as_bytes())
+                        .is_ok_and(|m| {
+                            m.meta.request_id == request.id
+                                && m.meta.max_tokens > 1
+                                && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes()
+                                    == request.tenant
+                        });
+                if !valid {
+                    return Ok(Control::Reject(attempt));
+                }
+                let Ok(reply) = self.prepare(peer, offer, wall_ms()?, now) else {
+                    return Ok(Control::Reject(attempt));
+                };
+                if let Control::Status(_, Phase::Reserved) = reply {
+                    self.entries.get_mut(&request).unwrap().metadata = metadata.into();
+                }
+                Ok(reply)
+            }
+            Control::Cancel(t) => {
+                self.transition(peer, t, Phase::Cancelled, now)?;
+                Ok(Control::Status(t, Phase::Cancelled))
+            }
+            _ => anyhow::bail!("unexpected handoff control"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "native_handoff_tests.rs"]
+mod tests;

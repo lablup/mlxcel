@@ -305,6 +305,19 @@ fn multi_layer_state_round_trip() {
     assert_eq!(recovered.metadata.num_layers, num_layers);
     assert_eq!(recovered.sequence_id, 7);
 
+    let limits = CacheIngestLimits::default();
+    let strict = |frame: &[u8]| deserialize::decode_cache_frame(frame, &limits, true);
+    strict(&bytes).unwrap();
+    let mut partial = bytes.clone();
+    partial.pop();
+    assert!(strict(&partial).is_err());
+    deserialize_cache_state(&partial).expect("legacy JSON-only reader");
+    partial.push(0);
+    assert!(strict(&partial).is_err());
+    partial = bytes.clone();
+    partial.push(1);
+    assert!(strict(&partial).is_err());
+
     // Verify all layers have data
     for entry in &recovered.entries {
         assert!(entry.keys.is_some());

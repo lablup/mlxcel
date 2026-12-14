@@ -225,7 +225,41 @@ macro_rules! json_control_frame {
     };
 }
 
-json_control_frame!(PrefillRequestFrame, OP_PREFILL_REQUEST);
+pub(crate) const CANCEL_REQUEST: &str = "serve.cancel_request.v1";
+static ROUTER_EPOCH: std::sync::LazyLock<u64> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u64);
+
+pub(crate) fn cancel_request(id: u64) -> TransportMessage {
+    TransportMessage::Control {
+        operation: CANCEL_REQUEST.into(),
+        payload: Bytes::from([ROUTER_EPOCH.to_le_bytes(), id.to_le_bytes()].concat()),
+    }
+}
+
+impl PrefillRequestFrame {
+    // Extend the JSON object without changing the public frame literal API.
+    pub const OPERATION: &'static str = OP_PREFILL_REQUEST;
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(payload)?)
+    }
+    pub fn encode(&self) -> Result<TransportMessage> {
+        let router_epoch = *ROUTER_EPOCH;
+        #[derive(Serialize)]
+        struct Routed<'a> {
+            router_epoch: u64,
+            #[serde(flatten)]
+            request: &'a PrefillRequestFrame,
+        }
+        Ok(TransportMessage::Control {
+            operation: Self::OPERATION.into(),
+            payload: serde_json::to_vec(&Routed {
+                router_epoch,
+                request: self,
+            })?
+            .into(),
+        })
+    }
+}
 json_control_frame!(DecodeMetaFrame, OP_DECODE_META);
 json_control_frame!(ResultFrame, OP_RESULT);
 

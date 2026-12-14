@@ -308,7 +308,7 @@ The bundled WebUI assets (generated into src/webui/assets/ and embedded in relea
 @lablup/ui-common (WebUI shared components)
 -------------------------------------------
 
-The bundled WebUI assets (generated into src/webui/assets/) include compiled code and stylesheets of @lablup/ui-common 0.2.0-alpha.19 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
+The bundled WebUI assets (generated into src/webui/assets/) include compiled code and stylesheets of @lablup/ui-common 0.2.2 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
 
     @lablup/ui-common
     Copyright 2026 Lablup Inc.
@@ -383,11 +383,22 @@ The bundled WebUI assets (generated into src/webui/assets/) include compiled cod
     SOFTWARE.
     --------------------------------------------------------------------------------
 
+    The Board component's layout model and engine (src/components/Board/layout.ts
+    and src/components/Board/engine.ts, shipped in dist/components/Board) are
+    adapted from @cloudscape-design/board-components
+    (https://github.com/cloudscape-design/board-components), with modifications
+    by Lablup Inc. It is licensed under the Apache License, Version 2.0, the
+    licence in this package's LICENSE file, and its NOTICE reads:
+
+    --------------------------------------------------------------------------------
+    Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+    --------------------------------------------------------------------------------
+
 
 Astryx and other WebUI runtime packages
 ---------------------------------------
 
-Through @lablup/ui-common, the bundled WebUI assets (generated into src/webui/assets/) also include code and stylesheets from @astryxdesign/core 0.7.11 and @astryxdesign/theme-neutral 0.7.11 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
+Through @lablup/ui-common, the bundled WebUI assets (generated into src/webui/assets/) also include code and stylesheets from @astryxdesign/core 0.7.17 and @astryxdesign/theme-neutral 0.7.17 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.2 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.91.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
 
 
 backend.ai-go (WebUI themes, palette and shared tokens)

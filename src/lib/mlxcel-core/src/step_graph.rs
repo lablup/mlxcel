@@ -420,8 +420,8 @@ impl StepGraph {
         })
     }
 
-    #[cfg(test)]
-    fn launch_with_record_failure(&self) -> Result<PendingTokens, String> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn launch_with_record_failure(&self) -> Result<PendingTokens, String> {
         let inner = ffi::step_graph_launch_async(&self.inner, true).map_err(|e| e.to_string())?;
         Ok(PendingTokens {
             inner,

@@ -320,7 +320,7 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
         .allocate_sequence_state()
         .expect("allocate handoff prefill sequence");
     let (prefill_seq, _pfx_rx) = make_request(prefill_id, &seq_tokenizer);
-    let wire = sched
+    let (wire, _) = sched
         .prefill_request_for_handoff(prefill_seq)
         .expect("prefill-role extract")
         .expect("prefill produced a handoff frame (not an immediate EOS)");
@@ -329,6 +329,60 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
         delivered, wire,
         "the coordinator transport must deliver the handoff frame unchanged"
     );
+    // Count live pages, not retained slab capacity. A truncated transfer,
+    // a rejected boundary and a cancelled row must all return to baseline.
+    let usage = |scheduler: &BatchScheduler| {
+        let stats = scheduler.engine.pool().paged_stats().expect("paged pool");
+        (stats.live_blocks, stats.bytes_in_use)
+    };
+    let baseline = usage(&sched);
+    let boundary = PROMPT_TOKENS.len() as u32;
+    for (bytes, n) in [
+        (&delivered[..delivered.len() - 1], boundary),
+        (&delivered[..], boundary + 1),
+    ] {
+        let (tx, _rx) = mpsc::channel();
+        let err = sched
+            .ingest_bound_handoff(
+                bytes,
+                MAX_TOKENS,
+                SamplingConfig::greedy(),
+                -1,
+                false,
+                tx,
+                Some((n, None)),
+            )
+            .expect_err("invalid transfer");
+        if n != boundary {
+            assert!(err.to_string().contains("prefill boundary"));
+        }
+        assert!(sched.active_batch.is_empty());
+        assert_eq!(usage(&sched), baseline);
+    }
+    for steps in [0, 2] {
+        let (tx, _rx) = mpsc::channel();
+        let id = sched
+            .ingest_bound_handoff(
+                &delivered,
+                MAX_TOKENS,
+                SamplingConfig::greedy(),
+                -1,
+                false,
+                tx,
+                Some((boundary, None)),
+            )
+            .expect("restore a matching reservation");
+        for _ in 0..steps {
+            assert!(sched.decode_handoff_step());
+        }
+        let live = usage(&sched);
+        assert!(live.0 > baseline.0 && live.1 > baseline.1);
+        assert!(sched.active_batch.get(id).is_some());
+        sched.cancel_handoff(id);
+        assert!(sched.active_batch.is_empty());
+        assert_eq!(usage(&sched), baseline);
+        eprintln!("handoff cancel: steps={steps}, live={live:?}, released={baseline:?}");
+    }
     let (resp_tx, _resp_rx) = mpsc::channel();
     let decode_id = sched
         .ingest_handoff_as_active(
@@ -403,7 +457,7 @@ fn serving_handoff_parity_chunked_prefill_matches_single_node_qwen3() {
         .allocate_sequence_state()
         .expect("allocate handoff prefill sequence");
     let (prefill_seq, _pfx_rx) = make_request(prefill_id, &seq_tokenizer);
-    let wire = sched
+    let (wire, _) = sched
         .prefill_request_for_handoff(prefill_seq)
         .expect("chunked prefill-role extract")
         .expect("chunked prefill produced a handoff frame (not an immediate EOS)");
@@ -848,7 +902,7 @@ fn serving_handoff_parity_stops_on_config_eos_minicpm() {
     // ---- HANDOFF: prefill node extracts, decode node ingests with the empty
     // stop list the router sends, then decodes to completion. ----
     let (prefill_tx, prefill_rx) = mpsc::channel();
-    let wire = sched
+    let (wire, _) = sched
         .prefill_text_request_for_handoff(
             prompt_tokens,
             SamplingConfig::greedy(),
@@ -931,7 +985,7 @@ fn check_networked_decode(bad_frame: bool) {
     let mut scheduler = build_paged_scheduler(model, tokenizer, crate::read_eos_token_ids(&dir));
     let id = scheduler.allocate_sequence_state().unwrap();
     let (seq, _rx) = make_request(id, &crate::tokenizer::load_tokenizer(&dir).unwrap());
-    let wire = scheduler.prefill_request_for_handoff(seq).unwrap().unwrap();
+    let (wire, _) = scheduler.prefill_request_for_handoff(seq).unwrap().unwrap();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1043,4 +1097,92 @@ fn check_networked_decode(bad_frame: bool) {
     assert!(metrics.total_decode_tokens >= committed);
     assert!(ticks >= budgets[0] - 1 && ticks < committed);
     assert!(scheduler.active_batch.is_empty());
+}
+
+#[test]
+#[ignore = "loads Qwen3 and checks sampler state immediately after real prefill"]
+fn serving_handoff_preserves_sampler_feedback_qwen3() {
+    use mlxcel_core::sampling_row_step::RowSampler;
+
+    let _runtime = crate::initialize_runtime();
+    let dir = repo_model_dir(QWEN3_DIR);
+    if !dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let (model, tokenizer) = crate::load_model(&dir).unwrap();
+    let seq_tokenizer = crate::tokenizer::load_tokenizer(&dir).unwrap();
+    let mut sched = build_paged_scheduler(model, tokenizer, crate::read_eos_token_ids(&dir));
+    for sampling in [
+        SamplingConfig {
+            temperature: 0.8,
+            mirostat: 2,
+            mirostat_tau: 5.0,
+            mirostat_eta: 0.1,
+            seed: Some(42),
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 0.8,
+            adaptive_target: 0.25,
+            adaptive_decay: 0.9,
+            seed: Some(42),
+            ..SamplingConfig::default()
+        },
+    ] {
+        let id = sched.allocate_sequence_state().unwrap();
+        let (mut reference, _rx) = make_request_with(
+            id,
+            &seq_tokenizer,
+            PROMPT_TOKENS.to_vec(),
+            sampling.clone(),
+            MAX_TOKENS,
+        );
+        reference.sampler = RowSampler::new(&sampling);
+
+        BatchScheduler::begin_prefill(&mut reference).unwrap();
+        sched.execute_full_prefill(reference);
+        let reference = sched.active_batch.get(id).unwrap();
+        let expected = reference.sampler.accepted_feedback().unwrap().unwrap();
+        let tokens = reference.generated_tokens.clone();
+        assert_eq!(tokens.len(), 1);
+
+        sched.cancel_handoff(id);
+
+        let (tx, _prefill) = mpsc::channel();
+        let (wire, feedback) = sched
+            .prefill_text_request_for_handoff(
+                PROMPT_TOKENS.to_vec(),
+                sampling.clone(),
+                MAX_TOKENS,
+                -1,
+                false,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+            .unwrap();
+        let feedback = serde_json::from_slice(&serde_json::to_vec(&feedback).unwrap()).unwrap();
+        let (tx, _decode) = mpsc::channel();
+        let restored = sched
+            .ingest_bound_handoff(
+                &wire,
+                MAX_TOKENS,
+                sampling,
+                -1,
+                false,
+                tx,
+                Some((PROMPT_TOKENS.len() as u32, feedback)),
+            )
+            .unwrap();
+        let row = sched.active_batch.get(restored).unwrap();
+        assert_eq!(
+            row.generated_tokens, tokens,
+            "compare the same accepted draw"
+        );
+        let actual = row.sampler.accepted_feedback().unwrap().unwrap();
+        sched.cancel_handoff(restored);
+        eprintln!("feedback: prefill={expected:?}, restored={actual:?}");
+        assert_eq!(actual, expected, "handoff reset the feedback state");
+    }
 }

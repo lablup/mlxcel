@@ -227,7 +227,8 @@ None.
 
 ### Related PRs/Issues
 - Issue #3878: this work; closed by the PR.
-- Issue #3912: row-invariant NVFP4 `fp_qmv`; would make Nemotron-H block-4 verify about 1.5 times classic. Quoted as filed: PR #3924 found the `fp_qmv` premise wrong (the projections are BF16 and the divergence is the dense `matmul`).
+- Issue #3912: row-invariant NVFP4 `fp_qmv`; would make Nemotron-H block-4 verify about 1.5 times classic.
+  **Correction:** PR #3924 disproved the premise of #3912 as filed. The mismatch was in dense BF16 `matmul`, not `fp_qmv`.
 - PR #3868 and PR #3869: the Mellum and Nemotron-H drafters whose reports named batched verify as the follow-up.
 - Issue #1201: MTP byte-identity contract.
 - Issue #2128, issue #3898, PR #3908: cuDNN one-row decode SDPA and its non-determinism.
@@ -267,7 +268,8 @@ None.
 ## 8. Follow-up Actions
 
 ### Required
-- [ ] #3912 (as filed; its `fp_qmv` premise was found wrong by PR #3924): row-invariant NVFP4 `fp_qmv`, with a kernel-level bitwise test and a ladder rung if the gate then accepts `ROW_ROUTER` or `BATCHED` on the Nemotron-H pack.
+- [ ] #3912: row-invariant NVFP4 `fp_qmv`, with a kernel-level bitwise test and a ladder rung if the gate then accepts `ROW_ROUTER` or `BATCHED` on the Nemotron-H pack.
+  **Correction:** PR #3924 disproved the premise of #3912 as filed. The mismatch was in dense BF16 `matmul`, not `fp_qmv`.
 
 ### Monitoring Required
 - Drafter tok/s against classic in `speculative_bench` with n >= 3 interleaved rounds and a null arm; do not recommend either drafter for speed on GB10 until #3912 or an equivalent lands.

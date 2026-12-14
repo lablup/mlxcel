@@ -228,7 +228,7 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 /// HuggingFace's on-disk repo-folder name for a model: `models--<owner>--<name>`,
 /// with every `/` in the repo id replaced by `--`.
-fn hf_repo_folder(repo_id: &str) -> String {
+pub(super) fn hf_repo_folder(repo_id: &str) -> String {
     format!("models--{}", repo_id.replace('/', "--"))
 }
 

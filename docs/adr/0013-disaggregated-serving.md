@@ -22,6 +22,64 @@ Bind the transfer ticket to protocol version, authenticated peer identities, mod
 
 The prefill/decode boundary must identify who sampled the first output token, the effective prompt length, token history and sampling state. Carry the existing handoff semantics into the versioned envelope. In managed mode account for the sidecar's prefill max_tokens override separately from the client's output budget. The client observes one first token, one usage total and one terminal stream event. A retry before response bytes may choose another compatible pair or ordinary local prefill. After the first output byte, propagate a stream failure and release resources. Never replay visible output. Duplicate import of an attempt is idempotent; cancellation and expiry fence late completions.
 
+### Native TCP v1 worker contract
+
+The router, P and D run without a manager. Use matching builds and a shared
+cluster secret. The native trust domain is **one router listener**, not an
+HTTP user or API key. Do not share a listener between isolated tenants.
+The router epoch changes on restart. P checks the return listener against
+the transport sender. D keys an operation by listener digest, router epoch
+and request ID; a second P or a different attempt cannot take it over.
+
+* **Prepare.** P owns sequence zero. If prefill terminates there, it reports
+  the actual generated count and never requests a ticket. Otherwise it
+  returns the first piece and probes the selected D over authenticated TCP.
+  The v1 capability identifies the decoder epoch, checkpoint and pool layout,
+  and maximum KV bytes after the tensor header. The digest covers weights,
+  config, tokenizer, stop IDs, applied adapters and the pool geometry.
+  It is computed at role startup, not per request.
+* **Reserve and transfer.** P offers a fresh attempt, the prompt length,
+  exact metadata and payload digests, byte count and expiry. D caps the
+  lifetime at 60 seconds, uses a monotonic deadline locally and issues a
+  random grant. P offers 58 seconds and waits up to 55 seconds; keep clocks
+  within 2 seconds. At most 64 transfers share the cache ingest byte budget.
+  Up to 4096 request records, including replay
+  fences, are retained; saturation rejects new work rather than evicting
+  an unexpired fence. The tensor ID carries D's epoch and nonce. Its body
+  uses the existing paged KV encoding, not a second serialization format.
+* **Import and activate.** D checks the sender, grant, shape, lengths and
+  digests before restoring. Token history must end at the offered prompt
+  boundary with exactly one generated token. D rebuilds history-dependent
+  penalties and reasoning state using that history and the original budget.
+  The ticket covers P's accepted Mirostat target or adaptive-p EMA in the
+  metadata digest. D validates it against the policy before allocating KV.
+  This preserves feedback, not the process-global random generator: matching
+  stochastic continuations across independently scheduled workers are not
+  guaranteed. D starts decoding only after sending the import acknowledgement.
+  Duplicate data returns the stored status without another restore.
+  Continuations begin at sequence one; the router sums worker counts once, even
+  when the first token did not produce a text fragment.
+* **Release.** A failed restore or acknowledgement does not start decoding.
+  Incomplete reservations expire without a payload. Completion, cancellation
+  or a broken return path releases the active row. Each small result or
+  control reply has a three-second send deadline so a stalled listener
+  cannot block the scheduler indefinitely. A terminal record fences
+  late packets until expiry. On HTTP cancellation the router drops the
+  pending result channel and sends a best-effort cancellation to the selected
+  D, which can arrive before P's offer. When P selects its static target,
+  the router notifies its configured decode peers (up to eight sends at a
+  time). P's target must be listed there for both results and cancellation.
+  D retains at most 4096 separate pre-reservation cancellation records for
+  60 seconds. A full cancellation table never blocks release of an existing
+  row, and duplicate cancellations do not extend the deadline.
+
+Only the initial prefill dispatch can fail over to another healthy P on
+send failure. Once dispatched, assume output may already be visible. Never
+retry an incompatible grant, partial transfer or lost acknowledgement by
+replaying the prompt or downgrading to unversioned KV. Fail the request;
+a new request can select a healthy pair. This version does not negotiate
+a second data plane or support mixed-version rolling upgrades.
+
 ## Transfer options and capability negotiation
 
 Keep native framed TCP as the parity oracle and default. Put an async bulk-transfer interface behind the real coordinator with offer, accept/reserve, start, completion, cancel and release operations. Carry control and error messages on the authenticated control channel. Senders hold source buffers until transfer completion and receivers fence device copies before activating a sequence. Bound concurrent transfers and bytes separately from prefix-store I/O. Negotiate data-plane version, codec, trust policy, transfer sizes, memory kind, P/D layout and deadline. A failure before transfer can renegotiate TCP when policy allows. A partial transfer must discard provisional state before retry.

@@ -175,27 +175,35 @@ impl CatalogProjectionCache {
             .unwrap_or_else(|| "missing-config".to_string())
     }
 
+    /// Signatures of the listed models as the catalog last showed them, for
+    /// comparison with [`Self::catalog_change_signatures`] after a rescan.
+    ///
+    /// The files may have been edited since, so the fingerprint is the cached
+    /// one even when its projection is stale. Files are read only for a model
+    /// that has no cached projection.
+    pub fn catalog_baseline_signatures(
+        &self,
+        models: Vec<RouterCatalogModel>,
+    ) -> BTreeMap<String, String> {
+        change_signatures(models, |model| {
+            let shown = lock(&self.entries)
+                .get(&model.ui_model_id)
+                .map(|(_, entry)| entry.identity.content_fingerprint.clone());
+            shown.unwrap_or_else(|| Some(self.content_signature(model)))
+        })
+    }
+
+    /// Signatures of the listed models as they are now. Projects them into the
+    /// cache, which makes them the baseline of the next refresh.
     pub fn catalog_change_signatures(
         &self,
         models: Vec<RouterCatalogModel>,
     ) -> BTreeMap<String, String> {
-        models
-            .into_iter()
-            .take(MAX_INVENTORY)
-            .filter(|model| !model.hidden)
-            .map(|model| {
-                let fingerprint = self.content_signature(&model);
-                let signature = format!(
-                    "{}:{}:{}:{}:{}",
-                    model.source.as_str(),
-                    model.path.display(),
-                    model.name,
-                    model.generation,
-                    fingerprint
-                );
-                (model.ui_model_id, signature)
-            })
-            .collect()
+        change_signatures(models, |model| {
+            self.cached_catalog_entry(model.clone())
+                .identity
+                .content_fingerprint
+        })
     }
 
     pub fn single_model_entry_from_state(&self, state: &AppState) -> CatalogEntry {
@@ -269,6 +277,30 @@ impl CatalogProjectionCache {
             .filter(|(cached_key, _)| cached_key == key)
             .map(|(_, entry)| entry.clone())
     }
+}
+
+/// Change signature of every listed model by name, which is unique in the pool
+/// and, unlike the id, survives a move to another source. Lifecycle counters are
+/// left out: a rescan renews them without any file change.
+fn change_signatures(
+    models: Vec<RouterCatalogModel>,
+    fingerprint: impl Fn(&RouterCatalogModel) -> Option<String>,
+) -> BTreeMap<String, String> {
+    models
+        .into_iter()
+        .take(MAX_INVENTORY)
+        .filter(|model| !model.hidden)
+        .map(|model| {
+            let signature = format!(
+                "{}:{}:{}:{}",
+                model.source.as_str(),
+                model.path.display(),
+                model.name,
+                fingerprint(&model).as_deref().unwrap_or("missing-config")
+            );
+            (model.name, signature)
+        })
+        .collect()
 }
 
 /// Cache key under which a router entry's projection is current.

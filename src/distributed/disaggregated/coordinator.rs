@@ -12,45 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Serving-role coordinator skeleton for disaggregated paged KV handoff (#126
-//! B2a).
+//! Native prefill and decode workers for disaggregated paged KV handoff.
 //!
-//! A [`ServingCoordinator`] binds a node's [`ServingMode`] to a concrete
-//! [`Transport`] and the address of the peer it hands off to (a decode peer for
-//! a prefill node) or receives from (a prefill peer for a decode node). It is
-//! the seam between the local execution engine (the batch scheduler, which owns
-//! the model and the `CachePool`) and the cross-node transport: a prefill node
-//! extracts a finished sequence's KV and sends the frame to its decode peer; a
-//! decode node receives the frame and ingests it onto a fresh local pool slot.
+//! Network role startup binds TCP and configures the coordinator with the
+//! local model and cache layout. P owns the first token, then negotiates a
+//! ticket with D before sending the existing cache payload. D owns admission,
+//! acknowledgement, activation and release on its scheduler thread.
 //!
-//! # Scope of this skeleton (B2a)
-//!
-//! This is the additive skeleton. It carries the serving mode and owns the
-//! transport seam through [`ServingCoordinator::send_handoff`] /
-//! [`ServingCoordinator::recv_handoff`] (thin role-aware wrappers over the
-//! [`super::handoff_impl`] async byte bridge, which already round-trips a
-//! serialized cache frame over any [`Transport`]). What it deliberately does
-//! NOT yet hold is a [`BatchScheduler`]: the scheduler-driving run loop (pull a
-//! finished prefill -> `extract_sequence_handoff` -> [`Self::send_handoff`] on
-//! the prefill side; [`Self::recv_handoff`] -> `ingest_sequence_handoff` ->
-//! decode -> emit on the decode side) is the next step (B2b), where the
-//! scheduler serving-role driver entry points land. Keeping the scheduler out
-//! of this skeleton lets it stay model-free and unit-testable over an in-process
-//! [`MockTransport`].
-//!
-//! The CLI/startup branch that constructs a coordinator for a non-hybrid
-//! `--node-role` is plumbed separately ([`ServingMode`] now threads from
-//! `--node-role` to the worker), but the live worker still runs the standard
-//! single-node scheduler loop: a coordinator only becomes the live serving path
-//! once B2b supplies the scheduler driver and B3 supplies a real network
-//! transport (the in-process [`MockTransport`] connects two roles only within a
-//! single process, which is how B2c exercises a real-model 2-role handoff).
-//!
-//! [`BatchScheduler`]: crate::server::batch::BatchScheduler
-//! [`MockTransport`]: crate::distributed::mock_transport::MockTransport
-//! [`Transport`]: crate::distributed::transport::Transport
+//! The standalone byte bridge and in-process role drivers remain usable
+//! without a router, role discovery or an external manager.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,13 +32,14 @@ use anyhow::{Context, Result};
 use mlxcel_core::generate::SamplingConfig;
 
 use super::handoff_impl::{recv_handoff_payload, send_handoff_payload};
+use super::native_handoff::{self, Control, Phase, Reservations, Ticket};
 use super::serving::ServingMode;
 use super::serving_protocol::{
     DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, control_parts,
     sampling_from_serializable,
 };
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
-use crate::distributed::transport::Transport;
+use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
 use crate::server::model_provider::GenerateEvent;
 
@@ -176,6 +149,52 @@ pub(crate) fn decode_allowlist_from_env(raw: Option<&str>) -> DecodeAllowlist {
     DecodeAllowlist::from_peers(&peers)
 }
 
+// The legacy TCP sender serializes one metadata/KV pair per peer. Bound
+// incomplete pairs independently of the scheduler's active sequence slots.
+const MAX_PENDING_HANDOFFS: usize = 512;
+const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct DecodeIntake {
+    pending: HashMap<String, (tokio::time::Instant, DecodeMetaFrame)>,
+}
+
+impl DecodeIntake {
+    /// Only a matching peer can complete a pending handoff. Keep strict
+    /// framing on each individual FIFO, including a second control before KV.
+    fn accept(
+        &mut self,
+        from: String,
+        message: TransportMessage,
+    ) -> Result<Option<(DecodeMetaFrame, Vec<u8>)>> {
+        if let Some((_, meta)) = self.pending.remove(&from) {
+            let bytes = super::handoff_impl::handoff_payload(message)
+                .context("decode role: receive the KV handoff after its metadata")?;
+            return Ok(Some((meta, bytes)));
+        }
+        let (operation, payload) = match control_parts(message) {
+            Ok(parts) => parts,
+            Err(e) => {
+                tracing::warn!("decode role: ignoring non-control frame before KV: {e}");
+                return Ok(None);
+            }
+        };
+        if operation != DecodeMetaFrame::OPERATION {
+            tracing::warn!("decode role: ignoring unexpected control op '{operation}'");
+            return Ok(None);
+        }
+        if self.pending.len() >= MAX_PENDING_HANDOFFS {
+            tracing::warn!("decode role: too many incomplete handoffs");
+            return Ok(None);
+        }
+        let meta =
+            DecodeMetaFrame::decode(&payload).context("decode role: decode metadata frame")?;
+        self.pending
+            .insert(from, (tokio::time::Instant::now() + HANDOFF_WAIT, meta));
+        Ok(None)
+    }
+}
+
 /// Binds a serving role to a transport and its handoff peer.
 ///
 /// Constructed by the startup serving-role branch (for a `PrefillOnly` or
@@ -213,6 +232,10 @@ pub struct ServingCoordinator {
     /// router-chosen `decode_target` is validated before the prefill connects to
     /// it. Empty (env unset) means permissive-with-warning, never a hard reject.
     decode_allowlist: DecodeAllowlist,
+
+    // One reader owns the transport until a complete pair is ready.
+    intake: tokio::sync::Mutex<DecodeIntake>,
+    native: Option<native_handoff::Endpoint>,
 }
 
 impl std::fmt::Debug for ServingCoordinator {
@@ -234,6 +257,8 @@ impl ServingCoordinator {
             transport,
             peer: peer.into(),
             decode_allowlist: DecodeAllowlist::default(),
+            intake: Default::default(),
+            native: None,
         }
     }
 
@@ -316,7 +341,7 @@ impl ServingCoordinator {
                 req.response_tx,
                 req.cancelled,
             )?;
-            if let Some(bytes) = frame {
+            if let Some((bytes, _)) = frame {
                 self.send_handoff(&bytes)
                     .await
                     .context("prefill role loop: send handoff frame to the decode peer")?;
@@ -412,11 +437,16 @@ impl ServingCoordinator {
                  llama3) for disaggregated prefill."
             );
         }
+        let mut inbox = native_handoff::Inbox::new();
         loop {
-            let message = match self.transport.recv().await {
+            let next = match inbox.pop_front() {
+                Some(frame) => Ok(frame),
+                None => self.transport.recv().await,
+            };
+            let (router, message) = match next {
                 Ok((from, message)) => {
                     tracing::debug!(%from, "prefill role: received a transport frame");
-                    message
+                    (from, message)
                 }
                 // Inbound channel closed: the node is shutting down. A graceful
                 // return rather than a hard error.
@@ -451,6 +481,11 @@ impl ServingCoordinator {
                 }
             };
 
+            if self.native.is_some() && request.reply_to != router {
+                tracing::warn!("prefill role: return listener differs from authenticated router");
+                continue;
+            }
+
             // Node-level rejection for a model-owned paged family (#708): return a
             // clean per-request error frame and keep serving, rather than driving a
             // prefill whose extracted KV cannot be pool-transferred. The router
@@ -483,7 +518,7 @@ impl ServingCoordinator {
                         continue;
                     }
                 };
-                if let Err(e) = self.transport.send(&request.reply_to, encoded).await {
+                if let Err(e) = send_reply(self.transport(), &request.reply_to, encoded).await {
                     tracing::warn!(
                         request_id = request.request_id,
                         reply_to = %request.reply_to,
@@ -497,6 +532,7 @@ impl ServingCoordinator {
             // Drive the standard full-prefill + extract entry, capturing the
             // first token on a local channel so it can be returned over the wire.
             let (token_tx, token_rx) = mpsc::channel();
+            let prompt_len = request.prompt_tokens.len();
             let reasoning_budget = request.sampling.reasoning_budget;
             let thinking_enter_block_on_start = request.sampling.thinking_enter_block_on_start;
             let sampling = sampling_from_serializable(&request.sampling);
@@ -542,7 +578,9 @@ impl ServingCoordinator {
                             continue;
                         }
                     };
-                    if let Err(send_err) = self.transport.send(&request.reply_to, encoded).await {
+                    if let Err(send_err) =
+                        send_reply(self.transport(), &request.reply_to, encoded).await
+                    {
                         tracing::warn!(
                             request_id = request.request_id,
                             reply_to = %request.reply_to,
@@ -593,7 +631,7 @@ impl ServingCoordinator {
                     continue;
                 }
             };
-            if let Err(e) = self.transport.send(&request.reply_to, first_encoded).await {
+            if let Err(e) = send_reply(self.transport(), &request.reply_to, first_encoded).await {
                 tracing::warn!(
                     request_id = request.request_id,
                     reply_to = %request.reply_to,
@@ -602,9 +640,9 @@ impl ServingCoordinator {
                 continue;
             }
 
-            // Forward the handoff to the decode node: the coordination metadata
-            // first, then the KV frame (the decode loop reads them in that
-            // order). The router picks the decode node and ships it in
+            // Native workers reserve with metadata before sending ticketed
+            // KV. The standalone path sends a metadata/KV pair directly.
+            // The router picks the decode node and ships it in
             // `decode_target` (issue #201); a frame without it (an older router)
             // falls back to this node's statically configured `--decode-peers`
             // peer. A router-chosen target is validated against this node's
@@ -616,7 +654,7 @@ impl ServingCoordinator {
             // continuation that never comes, and keeps serving the rest. The
             // router's health monitor then marks the dead decode node down so
             // later requests route elsewhere.
-            if let Some(bytes) = frame {
+            if let Some((bytes, feedback)) = frame {
                 // Resolve the decode handoff target. A router-chosen
                 // `decode_target` is validated against the allowlist; an absent
                 // target falls back to this node's own configured peer, which
@@ -670,7 +708,8 @@ impl ServingCoordinator {
                                 prompt_cache_enabled: None,
                             };
                             if let Ok(encoded) = err_result.encode() {
-                                let _ = self.transport.send(&request.reply_to, encoded).await;
+                                let _ =
+                                    send_reply(self.transport(), &request.reply_to, encoded).await;
                             }
                             continue;
                         }
@@ -683,7 +722,29 @@ impl ServingCoordinator {
                     sampling: request.sampling,
                     reply_to: request.reply_to.clone(),
                 };
-                if let Err(e) = self.forward_handoff_to(&decode_peer, &meta, &bytes).await {
+                let forwarded = async {
+                    if let Some(endpoint) = self.native {
+                        let request = native_handoff::Request::routed(
+                            &payload,
+                            meta.request_id,
+                            &meta.reply_to,
+                        )?;
+                        native_handoff::Transfer {
+                            request,
+                            layout: endpoint.layout,
+                            prompt: prompt_len.try_into()?,
+                            metadata: &meta,
+                            feedback,
+                            bytes: bytes.into(),
+                        }
+                        .send(self.transport(), &decode_peer, &mut inbox)
+                        .await
+                    } else {
+                        self.forward_handoff_to(&decode_peer, &meta, &bytes).await
+                    }
+                }
+                .await;
+                if let Err(e) = forwarded {
                     tracing::warn!(
                         request_id = request.request_id,
                         decode_peer = %decode_peer,
@@ -701,7 +762,7 @@ impl ServingCoordinator {
                         prompt_cache_enabled: None,
                     };
                     if let Ok(encoded) = err_result.encode() {
-                        let _ = self.transport.send(&request.reply_to, encoded).await;
+                        let _ = send_reply(self.transport(), &request.reply_to, encoded).await;
                     }
                 }
             }
@@ -729,49 +790,194 @@ impl ServingCoordinator {
         Ok(())
     }
 
-    /// Wait for the next [`DecodeMetaFrame`] on the decode role's transport,
-    /// skipping frames that are not one. `Ok(None)` when the transport's
-    /// inbound channel closed. Everything the decode loop processes enters
-    /// through here, so a test can prove a frame never reaches the role
-    /// without a scheduler (#2655).
-    pub(crate) async fn next_decode_meta(&self) -> Result<Option<DecodeMetaFrame>> {
+    /// Receive one frame, expiring incomplete pairs even on an idle connection.
+    async fn next_decode_frame(
+        &self,
+        intake: &mut DecodeIntake,
+    ) -> Result<Option<(String, TransportMessage)>> {
         loop {
-            let message = match self.transport.recv().await {
-                Ok((_from, message)) => message,
-                Err(_) => return Ok(None),
+            let earliest = intake.pending.values().map(|(until, _)| *until).min();
+            let received = match earliest {
+                None => Some(self.transport.recv().await),
+                Some(until) => tokio::time::timeout_at(until, self.transport.recv())
+                    .await
+                    .ok(),
             };
-            let (operation, payload) = match control_parts(message) {
-                Ok(parts) => parts,
-                Err(e) => {
-                    tracing::warn!("decode role: ignoring non-control frame before KV: {e}");
-                    continue;
-                }
-            };
-            if operation != DecodeMetaFrame::OPERATION {
-                tracing::warn!(
-                    "decode role: ignoring unexpected control op '{operation}' \
-                     (expected '{}')",
-                    DecodeMetaFrame::OPERATION
-                );
-                continue;
+            // A ready frame can win even at the deadline. Expire its metadata
+            // before pairing, not just when the timer wins.
+            let now = tokio::time::Instant::now();
+            if earliest.is_some_and(|until| until <= now) {
+                intake.pending.retain(|_, (deadline, _)| *deadline > now);
             }
-            return DecodeMetaFrame::decode(&payload)
-                .context("decode role: decode metadata frame")
-                .map(Some);
+            let Some(next) = received else { continue };
+            return match next {
+                Ok(frame) => Ok(Some(frame)),
+                Err(_) if intake.pending.is_empty() => Ok(None),
+                Err(e) => Err(e).context("decode role: incomplete KV handoff"),
+            };
         }
     }
 
-    /// Treat the metadata and KV frames as one receive operation. Its future
-    /// stays pinned across decode ticks, including when only metadata has arrived.
+    /// Stay pinned across decode ticks. Other peers can finish while one is
+    /// still sending its payload; never buffer completed KV behind a slow peer.
     async fn next_decode_handoff(&self) -> Result<Option<(DecodeMetaFrame, Vec<u8>)>> {
-        let Some(meta) = self.next_decode_meta().await? else {
-            return Ok(None);
+        let mut intake = self.intake.lock().await;
+        while let Some((from, message)) = self.next_decode_frame(&mut intake).await? {
+            if let Some(pair) = intake.accept(from, message)? {
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
+    }
+
+    // Do not drop an unsupported D into the standalone metadata/KV path:
+    // that path cannot answer probes and would stall P until its timeout.
+    async fn reject_unsupported_handoffs(&self) -> Result<()> {
+        while let Ok((peer, frame)) = self.transport.recv().await {
+            if let Ok(Control::Probe(attempt)) = Control::decode(frame) {
+                self.native_reply(&peer, Control::Reject(attempt)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn native_reply(&self, peer: &str, reply: Control) -> bool {
+        let Ok(msg) = reply.encode() else {
+            return false;
         };
-        let (_, bytes) = self
-            .recv_handoff()
-            .await
-            .context("decode role: receive the KV handoff after its metadata")?;
-        Ok(Some((meta, bytes)))
+        send_reply(self.transport(), peer, msg).await.is_ok()
+    }
+
+    async fn handle_native_frame(
+        &self,
+        scheduler: &mut BatchScheduler,
+        leases: &mut Reservations,
+        streams: &mut Vec<(mlxcel_core::cache::SequenceId, DecodeStream)>,
+        peer: String,
+        frame: TransportMessage,
+    ) {
+        if let TransportMessage::Control {
+            ref operation,
+            ref payload,
+        } = frame
+            && operation == super::serving_protocol::CANCEL_REQUEST
+        {
+            if let Ok(Some(ticket)) = leases.cancel_router(&peer, payload)
+                && let Some(i) = streams
+                    .iter()
+                    .position(|(_, s)| s.grant.as_ref().is_some_and(|(_, t)| *t == ticket))
+            {
+                let (id, _) = streams.swap_remove(i);
+                scheduler.cancel_handoff(id);
+            }
+        } else if let TransportMessage::TensorData { ref tensor_id, .. } = frame {
+            let Ok((ticket, metadata)) = leases.metadata(&peer, tensor_id) else {
+                return;
+            };
+            let import = leases.import(
+                &peer,
+                &metadata,
+                frame,
+                std::time::Instant::now(),
+                |header, bytes, prompt| {
+                    let meta = header.meta;
+                    anyhow::ensure!(scheduler.can_admit_handoff(), "decode batch full");
+                    let (tx, rx) = mpsc::channel();
+                    let id = scheduler.ingest_bound_handoff(
+                        bytes,
+                        meta.max_tokens as usize,
+                        sampling_from_serializable(&meta.sampling),
+                        meta.sampling.reasoning_budget,
+                        meta.sampling.thinking_enter_block_on_start,
+                        tx,
+                        Some((prompt, header.feedback)),
+                    )?;
+                    Ok((
+                        id,
+                        DecodeStream {
+                            request_id: meta.request_id,
+                            reply_to: meta.reply_to,
+                            rx,
+                            next_sequence: 1,
+                            grant: Some((peer.clone(), ticket)),
+                        },
+                    ))
+                },
+            );
+            let (reply, row) = match import {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!("native handoff import failed: {e:#}");
+                    (Control::Reject(ticket.attempt), None)
+                }
+            };
+            let Some((id, stream)) = row else {
+                self.native_reply(&peer, reply).await;
+                return;
+            };
+            // An import is not scheduled until its ACK is committed. No decode
+            // tick or other control can race this single-owner operation.
+            let now = std::time::Instant::now();
+            let Some(until) = leases.import_deadline(ticket, now) else {
+                scheduler.cancel_handoff(id);
+                leases.expire(now);
+                self.native_reply(&peer, Control::Reject(ticket.attempt))
+                    .await;
+                return;
+            };
+            let sent = tokio::time::timeout_at(until.into(), self.native_reply(&peer, reply)).await;
+            let now = std::time::Instant::now();
+            let acknowledged = matches!(sent, Ok(true));
+            if acknowledged
+                && matches!(
+                    leases.transition(&peer, ticket, Phase::Active, now),
+                    Ok(true)
+                )
+            {
+                streams.push((id, stream));
+            } else {
+                scheduler.cancel_handoff(id);
+                let _ = leases.transition(&peer, ticket, Phase::Cancelled, now);
+                leases.expire(now);
+                if acknowledged {
+                    // P has already seen success (or may see it). D owns
+                    // the terminal error; never strand the router on expiry.
+                    let error = "handoff expired during import acknowledgement".to_owned();
+                    if let Err(e) = stream.finish(&*self.transport, Some(error), None).await {
+                        tracing::warn!("native handoff: status send failed: {e}");
+                    }
+                }
+            }
+        } else {
+            match leases.handle(&peer, frame) {
+                Ok(reply) => {
+                    if let Control::Status(ticket, Phase::Cancelled) = &reply
+                        && let Some(i) = streams.iter().position(|(_, s)| {
+                            s.grant
+                                .as_ref()
+                                .is_some_and(|(p, t)| p == &peer && t == ticket)
+                        })
+                    {
+                        let (id, _) = streams.swap_remove(i);
+                        scheduler.cancel_handoff(id);
+                    }
+                    if let Control::Status(ticket, Phase::Reserved) = &reply {
+                        let t = *ticket;
+                        if !self.native_reply(&peer, reply).await {
+                            let _ = leases.transition(
+                                &peer,
+                                t,
+                                Phase::Cancelled,
+                                std::time::Instant::now(),
+                            );
+                        }
+                    } else {
+                        self.native_reply(&peer, reply).await;
+                    }
+                }
+                Err(e) => tracing::warn!("invalid native handoff: {e:#}"),
+            }
+        }
     }
 
     /// Drive the networked decode role on the scheduler's current thread.
@@ -782,7 +988,10 @@ impl ServingCoordinator {
         &self,
         scheduler: &mut BatchScheduler,
     ) -> Result<()> {
-        let mut streams = Vec::new();
+        let mut streams: Vec<(_, DecodeStream)> = Vec::new();
+        let mut leases = self.native.map(Reservations::live);
+        let mut sweep = tokio::time::interval(std::time::Duration::from_secs(1));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut intake_result = None;
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
@@ -794,7 +1003,23 @@ impl ServingCoordinator {
             }
             tokio::select! {
                 biased;
-                handoff = &mut incoming, if intake_result.is_none() && scheduler.can_admit_handoff() => {
+                _ = sweep.tick(), if leases.is_some() => {
+                    if let Some(r) = &mut leases {
+                        r.expire(std::time::Instant::now());
+                    }
+                    if streams.is_empty() { continue; }
+                }
+                // Keep receiving cancellations even at the batch limit.
+                packet = self.transport.recv(), if leases.is_some() && intake_result.is_none() => {
+                    let Ok((peer, frame)) = packet else {
+                        intake_result = Some(Ok(()));
+                        continue;
+                    };
+                    let leases = leases.as_mut().expect("native branch");
+                    self.handle_native_frame(scheduler, leases, &mut streams, peer, frame).await;
+                    if streams.is_empty() { continue; }
+                }
+                handoff = &mut incoming, if leases.is_none() && intake_result.is_none() && scheduler.can_admit_handoff() => {
                     let (meta, bytes) = match handoff {
                         Ok(Some(pair)) => pair,
                         // A broken frame ends intake, but earlier requests still
@@ -810,6 +1035,7 @@ impl ServingCoordinator {
                         request_id: meta.request_id,
                         reply_to: meta.reply_to,
                         rx,
+                        grant: None,
                         next_sequence: 1, // prefill owns sequence zero
                     };
                     match scheduler.ingest_handoff_as_active(
@@ -859,15 +1085,36 @@ impl ServingCoordinator {
                         scheduler.cancel_handoff(*id);
                     }
                 }
+                if let (Some(r), Some((peer, ticket))) = (&mut leases, &stream.grant) {
+                    let _ = r.transition(peer, *ticket, Phase::Released, std::time::Instant::now());
+                }
                 streams.swap_remove(i);
             }
         }
     }
 }
 
+// Role loops run on the scheduler thread. A peer that stops reading
+// must not pin a KV row or block cancellation and unrelated requests.
+// Use the same deadline for small result frames and control replies;
+// the bulk KV transfer has its own, longer deadline.
+async fn send_reply(
+    transport: &dyn Transport,
+    peer: &str,
+    message: TransportMessage,
+) -> Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        transport.send(peer, message),
+    )
+    .await
+    .context("serving role: reply deadline exceeded")?
+}
+
 /// Each request has its own channel and wire sequence, independent of the
 /// scheduler's row order and of when other requests finish.
 struct DecodeStream {
+    grant: Option<(String, Ticket)>,
     request_id: u64,
     reply_to: String,
     rx: mpsc::Receiver<GenerateEvent>,
@@ -891,8 +1138,7 @@ impl DecodeStream {
                 generated_tokens: None,
                 prompt_cache_enabled: None,
             };
-            transport
-                .send(&self.reply_to, frame.encode()?)
+            send_reply(transport, &self.reply_to, frame.encode()?)
                 .await
                 .context("decode role: stream a continuation frame to reply_to")?;
             self.next_sequence += count;
@@ -924,8 +1170,7 @@ impl DecodeStream {
             generated_tokens,
             prompt_cache_enabled: None,
         };
-        transport
-            .send(&self.reply_to, terminal.encode()?)
+        send_reply(transport, &self.reply_to, terminal.encode()?)
             .await
             .context("decode role: return the terminal continuation frame to reply_to")
     }
@@ -1153,6 +1398,7 @@ pub(crate) fn serve_prefill_role_networked_blocking(
     bind: TcpTransportConfig,
     decode_peers: Vec<SocketAddr>,
     scheduler: &mut BatchScheduler,
+    checkpoint: native_handoff::Checkpoint<'_>,
     ready: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1160,6 +1406,14 @@ pub(crate) fn serve_prefill_role_networked_blocking(
         .build()
         .context("serve prefill role: build current-thread runtime")?;
     runtime.block_on(async move {
+        let endpoint = if scheduler.handoff_supported() {
+            Some(native_handoff::Endpoint {
+                layout: native_handoff::layout(checkpoint, scheduler)?,
+                max_frame: bind.max_frame_size,
+            })
+        } else {
+            None
+        };
         let transport = TcpTransport::bind(bind)
             .await
             .context("serve prefill role: bind transport")?;
@@ -1178,9 +1432,10 @@ pub(crate) fn serve_prefill_role_networked_blocking(
         // #389).
         let allowlist =
             decode_allowlist_from_env(std::env::var("MLXCEL_DECODE_ALLOWLIST").ok().as_deref());
-        let coordinator =
+        let mut coordinator =
             ServingCoordinator::new(ServingMode::PrefillOnly, Box::new(transport), static_peer)
                 .with_decode_allowlist(allowlist);
+        coordinator.native = endpoint;
         coordinator.run_prefill_role_networked(scheduler).await
     })
 }
@@ -1188,17 +1443,13 @@ pub(crate) fn serve_prefill_role_networked_blocking(
 /// Drive the decode serving role over a real network transport on a fresh
 /// current-thread runtime (#126 B3b2a).
 ///
-/// The live counterpart of [`serve_decode_role_blocking`]: handoff frames (a
-/// [`DecodeMetaFrame`] then the KV frame) arrive over the bound transport and the
-/// continuation is returned to each request's `reply_to`. A decode node has no
-/// fixed handoff peer (it replies per request), so the coordinator is built with
-/// an empty peer. See [`serve_prefill_role_networked_blocking`] for the runtime
-/// and `ready` rationale.
-///
-/// [`DecodeMetaFrame`]: super::serving_protocol::DecodeMetaFrame
+/// Bind the native decode listener. Each grant belongs to its sending
+/// prefill peer and carries the return listener for the continuation.
+/// Unsupported models stay reachable but reject negotiation before KV.
 pub(crate) fn serve_decode_role_networked_blocking(
     bind: TcpTransportConfig,
     scheduler: &mut BatchScheduler,
+    checkpoint: native_handoff::Checkpoint<'_>,
     ready: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1206,14 +1457,26 @@ pub(crate) fn serve_decode_role_networked_blocking(
         .build()
         .context("serve decode role: build current-thread runtime")?;
     runtime.block_on(async move {
+        let endpoint = if scheduler.handoff_supported() {
+            Some(native_handoff::Endpoint {
+                layout: native_handoff::layout(checkpoint, scheduler)?,
+                max_frame: bind.max_frame_size,
+            })
+        } else {
+            None
+        };
         let transport = TcpTransport::bind(bind)
             .await
             .context("serve decode role: bind transport")?;
         if let Some(ready) = ready {
             let _ = ready.send(transport.local_addr()?);
         }
-        let coordinator =
+        let mut coordinator =
             ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), String::new());
+        if endpoint.is_none() {
+            return coordinator.reject_unsupported_handoffs().await;
+        }
+        coordinator.native = endpoint;
         coordinator.run_decode_role_networked(scheduler).await
     })
 }

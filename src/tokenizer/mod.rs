@@ -1245,7 +1245,7 @@ fn download_remote_tokenizer(repo_id: &str) -> Result<tokenizers::Tokenizer> {
     // an air-gapped `--offline` run of a starmie-era moondream2 checkpoint
     // still tried to reach huggingface.co and failed to start.
     crate::downloader::ensure_online(&format!("the tokenizer for '{repo_id}'"))?;
-    // Read through hf-hub's cache only when another account cannot have
+    // Read through the HuggingFace cache only when another account cannot have
     // planted or changed the cached copy (issue #3570); otherwise it is
     // fetched again into a private temporary directory.
     let bytes = crate::downloader::trusted_hub_file_bytes(repo_id, "tokenizer.json")?;
@@ -2498,7 +2498,7 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
     // Model-specific override: some official checkpoints ship a stale
     // tokenizer.json that does not match their weights (starmie-era
     // moondream2). The real tokenizer must be resolved from the Hub (cached
-    // by hf-hub after the first fetch) before the local file is considered.
+    // in the HuggingFace cache after the first fetch) before the local file is considered.
     if let Some(repo_id) = remote_tokenizer_override_for_model(model_path) {
         let tokenizer = download_remote_tokenizer(repo_id).map_err(|err| {
             anyhow::anyhow!(

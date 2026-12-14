@@ -260,6 +260,28 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+// The scheduler is rebuilt on every idle wake, but the checkpoint is
+// fixed for this worker. Cache even a missing context window, without
+// reading the config at all when no budget check is needed.
+fn check_worker_budget(
+    window: &std::cell::OnceCell<Option<usize>>,
+    read_window: impl FnOnce() -> Option<usize>,
+    warned: &AtomicBool,
+    budget: Option<usize>,
+    ctx_size: usize,
+    parallel: usize,
+) {
+    if ctx_size == 0 && budget.is_some() && !warned.load(Ordering::Relaxed) {
+        warn_budget_above_model_context_once(
+            warned,
+            budget,
+            ctx_size,
+            *window.get_or_init(read_window),
+            parallel,
+        );
+    }
+}
+
 fn warn_budget_above_model_context_once(
     warned: &AtomicBool,
     budget: Option<usize>,
@@ -337,6 +359,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let budget_inactive_warned = Arc::new(AtomicBool::new(false));
             let budget_above_model_context_warned = AtomicBool::new(false);
+            let model_context_window = std::cell::OnceCell::new();
             let swa_full_no_effect_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
@@ -1194,18 +1217,14 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
-                if sched_config.context_size_total == 0
-                    && sched_config.max_num_batched_tokens.is_some()
-                    && !budget_above_model_context_warned.load(Ordering::Relaxed)
-                {
-                    warn_budget_above_model_context_once(
-                        &budget_above_model_context_warned,
-                        sched_config.max_num_batched_tokens,
-                        sched_config.context_size_total,
-                        crate::read_model_context_window(&model_path),
-                        sched_config.max_batch_size.max(1),
-                    );
-                }
+                check_worker_budget(
+                    &model_context_window,
+                    || crate::read_model_context_window(&model_path),
+                    &budget_above_model_context_warned,
+                    sched_config.max_num_batched_tokens,
+                    sched_config.context_size_total,
+                    sched_config.max_batch_size.max(1),
+                );
 
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
                     model,
@@ -1363,6 +1382,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 match sched_config.serving_mode {
                     ServingMode::PrefillOnly | ServingMode::DecodeOnly => {
                         if !run_disaggregated_serving_role(
+                            crate::distributed::disaggregated::Checkpoint {
+                                model: &model_path,
+                                adapter: adapter_path.as_deref(),
+                                adapters: &sched_config.lora_adapters,
+                            },
                             &mut scheduler,
                             sched_config.serving_mode,
                             sched_config.serving_bind,
@@ -1577,6 +1601,7 @@ fn log_kv_capacity(
 /// [`serve_prefill_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_prefill_role_networked_blocking
 /// [`serve_decode_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_decode_role_networked_blocking
 fn run_disaggregated_serving_role(
+    checkpoint: crate::distributed::disaggregated::Checkpoint<'_>,
     scheduler: &mut crate::server::batch::BatchScheduler,
     serving_mode: crate::distributed::disaggregated::ServingMode,
     serving_bind: Option<std::net::SocketAddr>,
@@ -1628,11 +1653,17 @@ fn run_disaggregated_serving_role(
             // handoff fallback used when the router omits `decode_target`. The
             // router-target allowlist is read separately from the dedicated
             // MLXCEL_DECODE_ALLOWLIST env input in the coordinator (issue #389).
-            serve_prefill_role_networked_blocking(bind, decode_peers.to_vec(), scheduler, None)
+            serve_prefill_role_networked_blocking(
+                bind,
+                decode_peers.to_vec(),
+                scheduler,
+                checkpoint,
+                None,
+            )
         }
         ServingMode::DecodeOnly => {
             tracing::info!(bind = %bind_addr, "Starting the disaggregated decode serving role");
-            serve_decode_role_networked_blocking(bind, scheduler, None)
+            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, None)
         }
         // The caller only invokes this for a non-hybrid serving role.
         ServingMode::Hybrid | ServingMode::Router => return false,

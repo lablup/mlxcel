@@ -15,6 +15,7 @@ import { exportConversations, type ChatConversation } from './history';
 import type { MediaImageLimits } from './images';
 import { HistoryControls } from './privacy';
 import { replaceConversations, updateConversation, useConversations } from './session';
+import { isDisabled } from '../../design-system/disabled';
 
 const repository = vi.hoisted(() => ({ setEnabled: vi.fn(), load: vi.fn(), save: vi.fn(), clear: vi.fn(), close: vi.fn() }));
 vi.mock('./history', async () => ({ ...await vi.importActual<typeof import('./history')>('./history'), createHistoryRepository: () => repository }));
@@ -149,7 +150,7 @@ describe('replace with saved history confirmation', () => {
   async function open(): Promise<HTMLInputElement> {
     const loading = deferred<ChatConversation[]>(); repository.load.mockReturnValue(loading.promise);
     const trigger = checkbox(); await press(trigger);
-    expect(trigger.disabled).toBe(true); await focusFixup();
+    expect(isDisabled(trigger)).toBe(true); await focusFixup();
     await act(async () => { loading.resolve(saved); await loading.promise; }); await settle();
     expect(dialog('chat-replace-saved-dialog')?.open).toBe(true);
     return trigger;
@@ -236,7 +237,7 @@ describe('Clear All confirmation', () => {
       vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     }
     await settle();
-    expect(trigger.disabled).toBe(false);
+    expect(isDisabled(trigger)).toBe(false);
     expect(document.activeElement).toBe(trigger);
   });
 });
@@ -246,7 +247,7 @@ describe('replace with imported history confirmation', () => {
   beforeEach(() => { render(<Harness />); });
   it('keeps memory and returns focus to the import field on Escape', async () => {
     const reading = deferred<string>(); await importFile(reading.promise);
-    expect(fileInput().disabled).toBe(true); await focusFixup();
+    expect(isDisabled(fileInput())).toBe(true); await focusFixup();
     await act(async () => { reading.resolve(exportConversations(imported)); await reading.promise; }); await settle();
     expect(dialog('chat-replace-import-dialog')?.open).toBe(true);
     await escape('chat-replace-import-dialog');

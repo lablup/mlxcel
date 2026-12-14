@@ -9,6 +9,7 @@ import { NextLoadProfile } from './next-load-profile';
 import { bytes, canChat, canDelete, quantizationValue } from './policy';
 import { RootsHelp, RootsList } from './roots';
 import { RunStopPill } from './run-stop';
+import { isDisabled } from '../../design-system/disabled';
 
 export type ModelAction = 'load' | 'unload' | 'delete';
 type DetailTab = 'overview' | 'capabilities' | 'advanced';
@@ -57,7 +58,7 @@ export function ModelDetailDialog({ entry, profile, state, locale, busy, onActio
     const dialog = document.querySelector<HTMLDialogElement>(`dialog[data-testid="${DETAIL_TEST_ID}"]`);
     if (!dialog?.open || document.querySelector(`dialog[open]:not([data-testid="${DETAIL_TEST_ID}"])`)) return;
     const pill = dialog.querySelector<HTMLButtonElement>('[data-testid="models-load"], [data-testid="models-unload"]');
-    (pill && !pill.disabled ? pill : dialog.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
+    (pill && !isDisabled(pill) ? pill : dialog.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
   });
   const footer = (
     // No box of its own (display: contents): it only notes which footer control last had focus.

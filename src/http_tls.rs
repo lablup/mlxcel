@@ -14,25 +14,25 @@
 
 //! Process-wide rustls crypto provider for `reqwest` clients.
 //!
-//! `reqwest` is built with `rustls-no-provider` so that `aws-lc-rs` (a C/cmake
-//! build) stays out of the dependency tree; the server's own HTTPS listener
-//! already pins the `ring` provider. With that feature `reqwest` panics while
+//! `reqwest` is built with `rustls-no-provider`, so this module decides which
+//! provider its clients use: `aws-lc-rs`, the one the server's own HTTPS
+//! listener pins. With that feature `reqwest` panics while
 //! building a client unless a process default [`CryptoProvider`] is installed,
 //! TLS or not. Every `reqwest::Client` in this crate is therefore created
 //! through [`client_builder`] (or after [`install_default_crypto_provider`]).
 //!
 //! [`CryptoProvider`]: tokio_rustls::rustls::crypto::CryptoProvider
 
-use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 
-/// Install `ring` as the process default rustls provider, if none is set.
+/// Install `aws-lc-rs` as the process default rustls provider, if none is set.
 ///
 /// Idempotent and thread-safe: later calls, and calls racing with another
 /// installer, are no-ops. A provider installed by someone else is left alone.
 pub fn install_default_crypto_provider() {
     if CryptoProvider::get_default().is_none() {
         // `Err` only means another thread installed a provider first.
-        let _ = ring::default_provider().install_default();
+        let _ = aws_lc_rs::default_provider().install_default();
     }
 }
 
@@ -42,12 +42,12 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
-/// Equivalent of [`reqwest::Client::new`] for a process using the `ring`
+/// Equivalent of [`reqwest::Client::new`] for a process using the `aws-lc-rs`
 /// provider. Panics when the client cannot be built, like `Client::new`.
 pub fn client() -> reqwest::Client {
     client_builder()
         .build()
-        .expect("reqwest client builds with the ring provider installed")
+        .expect("reqwest client builds with the aws-lc-rs provider installed")
 }
 
 #[cfg(test)]

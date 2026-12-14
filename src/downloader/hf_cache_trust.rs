@@ -205,7 +205,7 @@ pub(crate) fn trusted_snapshot(
     Ok(snapshot.to_path_buf())
 }
 
-/// Check a file that `hf_hub`'s own cache returned for revision `main`
+/// Check a file of the HuggingFace cache selected through revision `main`
 /// (`<hub>/<repo>/snapshots/<sha>/<file>`) by the same rule as
 /// [`trusted_snapshot`], applied to the snapshot holding it. Returns the
 /// canonical path of the file.
@@ -249,12 +249,12 @@ fn warn_once(key: &Path, message: impl FnOnce() -> String) {
     }
 }
 
-/// Read `filename` of the Hub model `repo_id` through `hf_hub`'s own cache,
-/// gated by the same ownership rule as [`trusted_snapshot`].
+/// Read `filename` of the public Hub model `repo_id` through the HuggingFace
+/// cache, gated by the same ownership rule as [`trusted_snapshot`].
 ///
-/// The cache is the one `hf_hub::api::sync::Api::new()` uses,
-/// `$HOME/.cache/huggingface/hub` (it ignores `HF_HOME` and `HF_HUB_CACHE`),
-/// made explicit so the directory checked is the directory read. When the
+/// The cache is always `$HOME/.cache/huggingface/hub` and the endpoint always
+/// `https://huggingface.co`; `HF_HOME`, `HF_HUB_CACHE` and `HF_ENDPOINT` are
+/// not consulted. When the
 /// cached copy fails the check, the file is fetched again into a private
 /// temporary cache that is removed afterwards, so the caller still gets the
 /// file and never one another account could have planted. Used for the
@@ -262,13 +262,7 @@ fn warn_once(key: &Path, message: impl FnOnce() -> String) {
 pub(crate) fn trusted_hub_file_bytes(repo_id: &str, filename: &str) -> anyhow::Result<Vec<u8>> {
     let hub = dirs::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub"));
     hub_file_bytes_with(hub.as_deref(), |cache_dir| {
-        let api =
-            hf_hub::api::sync::ApiBuilder::from_cache(hf_hub::Cache::new(cache_dir.to_path_buf()))
-                .build()
-                .map_err(|err| anyhow::anyhow!("Failed to initialize Hugging Face API: {err}"))?;
-        api.model(repo_id.to_string())
-            .get(filename)
-            .map_err(|err| anyhow::anyhow!("Failed to download {filename} from {repo_id}: {err}"))
+        super::fetch_into_hub_cache("https://huggingface.co", cache_dir, repo_id, filename)
     })
 }
 
