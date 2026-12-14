@@ -81,7 +81,7 @@ fn sample_input() -> ServerStartupInput {
         prompt_lookup_max_batch:
             crate::server::speculative_dispatch::DEFAULT_PROMPT_LOOKUP_MAX_BATCH,
         max_batch_size: Some(4),
-        max_queue_depth: 32,
+        max_queue_depth: Some(32),
         audio_queue_depth: 8,
         audio_request_timeout_secs: 120,
         embedding_model_path: None,
@@ -128,6 +128,7 @@ fn sample_input() -> ServerStartupInput {
         top_k_was_set: false,
         top_p: 0.9,
         top_p_was_set: false,
+        min_p_was_set: false,
         min_p: 0.1,
         typical_p: 1.0,
         top_n_sigma: -1.0,
@@ -3475,6 +3476,39 @@ fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
     );
 }
 
+/// Without `--max-queue-depth` the prefill queue holds at least one wave of
+/// `--parallel` requests; an explicit value is kept as given, smaller or not.
+#[test]
+fn max_queue_depth_defaults_to_the_slot_count_when_that_is_larger() {
+    let mut wide = sample_input();
+    wide.max_batch_size = None;
+    wide.n_parallel = 64;
+    wide.max_queue_depth = None;
+    let startup = wide.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 64);
+
+    let mut narrow = sample_input();
+    narrow.max_batch_size = None;
+    narrow.n_parallel = 8;
+    narrow.max_queue_depth = None;
+    let startup = narrow.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 32);
+
+    let mut batch = sample_input();
+    batch.max_batch_size = Some(48);
+    batch.n_parallel = 4;
+    batch.max_queue_depth = None;
+    let startup = batch.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 48);
+
+    let mut explicit = sample_input();
+    explicit.max_batch_size = None;
+    explicit.n_parallel = 64;
+    explicit.max_queue_depth = Some(16);
+    let startup = explicit.into_startup_config().expect("valid input");
+    assert_eq!(startup.max_queue_depth, 16);
+}
+
 #[test]
 fn budget_with_no_batch_warns_only_when_both_are_set() {
     for (budget, no_batch, expected) in [
@@ -3509,4 +3543,41 @@ fn budget_below_parallel_is_accepted_with_a_warning() {
             .contains("--max-num-batched-tokens 3 is below --parallel 4")
             && notice.message.contains("runs decode only")
     }));
+}
+
+/// Auto `--parallel` keeps upstream's 4 slots except on a discrete CUDA
+/// device, which takes the largest candidate that fits its memory. With no
+/// flags, Gemma 4 31B on a B200 served 490 tok/s from c=8 up on 4 slots and
+/// rejected requests at c=64.
+#[test]
+fn auto_parallel_sizes_slots_from_memory_only_on_discrete_cuda() {
+    use super::{AUTO_PARALLEL_CANDIDATES, auto_parallel_slots, resolve_n_parallel};
+    // Apple Silicon and unified-memory CUDA keep upstream's auto.
+    assert_eq!(auto_parallel_slots(false, |_| true), 4);
+    // A discrete device takes the largest candidate that fits.
+    assert_eq!(
+        auto_parallel_slots(true, |_| true),
+        AUTO_PARALLEL_CANDIDATES[0]
+    );
+    assert_eq!(auto_parallel_slots(true, |n| n <= 40), 32);
+    assert_eq!(auto_parallel_slots(true, |n| n <= 8), 8);
+    // Nothing above 4 fits: upstream's 4, never fewer.
+    assert_eq!(auto_parallel_slots(true, |_| false), 4);
+    // The model-free resolution stays upstream's.
+    assert_eq!(resolve_n_parallel(-1), Ok(4));
+}
+
+/// An explicit `--parallel N`, and a modelless server, never consult memory.
+#[test]
+fn explicit_parallel_and_modelless_auto_keep_their_slot_count() {
+    use super::resolve_n_parallel_for_model;
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(resolve_n_parallel_for_model(7, tmp.path()), Ok(7));
+    assert_eq!(
+        resolve_n_parallel_for_model(-1, std::path::Path::new("")),
+        Ok(4)
+    );
+    // A directory with no checkpoint gives no exact weight figure: 4.
+    assert_eq!(resolve_n_parallel_for_model(-1, tmp.path()), Ok(4));
+    assert!(resolve_n_parallel_for_model(0, tmp.path()).is_err());
 }

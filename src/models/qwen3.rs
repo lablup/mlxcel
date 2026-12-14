@@ -967,6 +967,23 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         self.apply_rope_batched(q, k, offsets)
     }
+
+    /// The base-frequency rotation only: a scheme with a frequency table
+    /// (YaRN and the like) scales q and k first and keeps the separate ops.
+    fn fused_head_norm_rope(&self) -> Option<mlxcel_core::batched_decode::FusedHeadNormRope<'_>> {
+        if self.rope_freqs.is_some() {
+            return None;
+        }
+        Some(mlxcel_core::batched_decode::FusedHeadNormRope {
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            rope: mlxcel_core::layers::HeadRope::Base {
+                dims: self.rope_dims,
+                base: self.rope_base,
+                scale: self.rope_scale,
+            },
+        })
+    }
 }
 
 impl LanguageModel for Qwen3Model {

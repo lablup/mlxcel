@@ -499,12 +499,18 @@
       "default": "0.05, 0.0 = disabled",
       "description": "min-p sampling (default: 0.05, 0.0 = disabled)",
       "discovery": "help-entry-head",
-      "state": "supported",
+      "state": "by_design",
       "issue": 1436,
-      "test": "tests/llama_compat_manifest.rs",
-      "notes": "Default aligned to 0.05 by #1430.",
-      "divergence": [],
-      "rationale": null,
+      "test": "src/server/startup_tests.rs::model_sampler_fields_it_leaves_out_are_off_unless_a_flag_sets_them",
+      "notes": "Default aligned to 0.05 by #1430. When the flag is absent and the checkpoint's generation_config.json names any of temperature, top_p, top_k or min_p, the server default is that file's min_p, or 0.0 (off) when it names none, matching SGLang's --sampling-defaults model and vLLM's --generation-config auto (resolve_generation_sampling_defaults, src/server/startup.rs). A checkpoint that declares no sampler keeps 0.05. The flag-present behavior matches b10621.",
+      "divergence": [
+        "With the flag absent, a checkpoint whose generation_config.json declares a sampler gets min_p from that file, or 0.0 when the file names none, rather than the 0.05 clap default; b10621 always uses its compiled default."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "mlxcel's core contract is loading mlx-community checkpoints with mlx-lm-parity behavior, and mlx-lm resolves absent sampling knobs from the checkpoint's own generation_config.json; overriding the checkpoint author's declared default with b10621's compiled constant would silently change generation quality for every checkpoint that ships one. An operator who wants the b10621 default passes the flag, which then behaves identically to upstream.",
+        "revisit_if": "the project decides checkpoint generation_config.json defaults should not steer server-wide sampling, for example behind an explicit flag that restores b10621's compiled defaults."
+      },
       "mlxcel": {
         "accepted_spellings": [
           "--min-p"

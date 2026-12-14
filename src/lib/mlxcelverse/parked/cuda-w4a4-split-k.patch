@@ -1,0 +1,164 @@
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+index fe154d8b..793d2bd1 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+@@ -1293,7 +1293,7 @@ void mlxcel_nvfp4_act_prep(
+ // 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
+ namespace cu {
+ 
+-template <typename TD>
++template <typename TD, typename Scheduler = void>
+ struct W4A4Gemm {
+   using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+   using Tile = cute::Shape<cute::_128, cute::_64, cute::_256>;
+@@ -1328,10 +1328,37 @@ struct W4A4Gemm {
+       cutlass::gemm::collective::StageCountAutoCarveout<
+           static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
+       cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>::CollectiveOp;
+-  using Kernel = cutlass::gemm::kernel::
+-      GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
++  using Kernel = cutlass::gemm::kernel::GemmUniversal<
++      cute::Shape<int, int, int, int>,
++      Mainloop,
++      Epilogue,
++      Scheduler>;
+ };
+ 
++// Zeroes a stream-K workspace before each launch: the split-K barriers are
++// counters the kernel only increments, so a reused buffer would carry the
++// last step's counts.
++__global__ void w4a4_zero_workspace(uint4* p, size_t n) {
++  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n;
++       i += size_t(gridDim.x) * blockDim.x) {
++    p[i] = make_uint4(0, 0, 0, 0);
++  }
++}
++
++// Number of K splits for a W4A4 GEMM whose output tiles cannot fill the GPU
++// (the down projection: 5376 outputs are 42 tiles of 128 on a 148-SM B200).
++// MLXCEL_NVFP4_W4A4_SPLITK sets it; 1 (the default) keeps the plain kernel.
++int w4a4_splits(int tiles, int k_tiles, int sm_count) {
++  static const int env = [] {
++    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_SPLITK");
++    return e ? std::atoi(e) : 1;
++  }();
++  if (env <= 1 || tiles * 2 > sm_count) {
++    return 1;
++  }
++  return std::max(1, std::min(env, k_tiles));
++}
++
+ // Packed strides for the (rows, cols, batch) operands, as CUTLASS's
+ // make_cute_packed_stride sets them: a K-major or row-major operand takes
+ // `cols` as its leading stride, a column-major output its row count.
+@@ -1372,9 +1399,16 @@ bool mlxcel_nvfp4_w4a4_gemm(
+     return false;
+   }
+   bool launched = false;
+-  auto run = [&](auto tag) {
++  static const int sm_count =
++      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
++          encoder.device().cuda_device());
++  const int splits = cu::w4a4_splits(
++      (M / 128) * ((rows + 63) / 64), K / 256, sm_count);
++  auto run = [&](auto tag, auto sched_tag) {
+     using TD = decltype(tag);
+-    using Kernel = typename cu::W4A4Gemm<TD>::Kernel;
++    using Sched = typename decltype(sched_tag)::type;
++    constexpr bool kSplit = !std::is_void_v<Sched>;
++    using Kernel = typename cu::W4A4Gemm<TD, Sched>::Kernel;
+     using Main = typename Kernel::CollectiveMainloop;
+     using Sm = typename Main::Sm1xxBlkScaledConfig;
+     using EA = typename cutlass::float_e2m1_t;
+@@ -1385,9 +1419,6 @@ bool mlxcel_nvfp4_w4a4_gemm(
+     auto shape = cute::make_shape(M, rows, K, 1);
+     auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
+     auto lSFB = Sm::tile_atom_to_shape_SFB(shape);
+-    static const int sm_count =
+-        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+-            encoder.device().cuda_device());
+     typename Kernel::Arguments args{
+         cutlass::gemm::GemmUniversalMode::kGemm,
+         {M, rows, K, 1},
+@@ -1404,10 +1435,42 @@ bool mlxcel_nvfp4_w4a4_gemm(
+     args.epilogue.thread.beta = 0.0f;
+     args.hw_info.device_id = encoder.device().cuda_device();
+     args.hw_info.sm_count = sm_count;
++    void* workspace = nullptr;
++    if constexpr (kSplit) {
++      using SKP =
++          cutlass::gemm::kernel::detail::PersistentTileSchedulerSm90StreamKParams;
++      args.scheduler.splits = splits;
++      args.scheduler.decomposition_mode = SKP::DecompositionMode::SplitK;
++      // Deterministic: each split adds its partial in K order, so the result
++      // does not depend on which CTA finishes first.
++      args.scheduler.reduction_mode = SKP::ReductionMode::Deterministic;
++    }
+     if (!Kernel::can_implement(args)) {
+       return;
+     }
+-    auto params = Kernel::to_underlying_arguments(args, nullptr);
++    if constexpr (kSplit) {
++      const size_t ws = Kernel::get_workspace_size(args);
++      if (ws > 0) {
++        const size_t bytes = (ws + 15) / 16 * 16;
++        array buf({static_cast<int>(bytes)}, uint8, nullptr, {});
++        buf.set_data(cu::malloc_async(bytes, encoder));
++        encoder.add_temporary(buf);
++        workspace = gpu_ptr<uint8_t>(buf);
++        // The zeroing node comes first; the GEMM's own inputs and output are
++        // registered after it, so they attach to the GEMM node.
++        encoder.set_output_array(buf);
++        uint4* p = reinterpret_cast<uint4*>(workspace);
++        size_t n = bytes / 16;
++        encoder.add_kernel_node(
++            cu::w4a4_zero_workspace,
++            dim3(std::min<size_t>(148, (n + 255) / 256)),
++            dim3(256),
++            p,
++            n);
++        encoder.set_input_array(buf);
++      }
++    }
++    auto params = Kernel::to_underlying_arguments(args, workspace);
+     const dim3 grid = Kernel::get_grid_shape(params);
+     const dim3 block = Kernel::get_block_shape();
+     constexpr int smem = Kernel::SharedStorageSize;
+@@ -1418,20 +1481,28 @@ bool mlxcel_nvfp4_w4a4_gemm(
+       return true;
+     }();
+     (void)attr_set;
++    encoder.set_input_array(xq);
++    encoder.set_input_array(scales_x_tiled);
++    encoder.set_input_array(w);
++    encoder.set_input_array(scales_w_tiled);
++    encoder.set_input_array(alpha);
++    encoder.set_output_array(out);
+     encoder.add_kernel_node_ex(
+         kernel, grid, block, dim3{1, 1, 1}, uint32_t(smem), params);
+     launched = true;
+   };
+-  encoder.set_input_array(xq);
+-  encoder.set_input_array(scales_x_tiled);
+-  encoder.set_input_array(w);
+-  encoder.set_input_array(scales_w_tiled);
+-  encoder.set_input_array(alpha);
+-  encoder.set_output_array(out);
+-  if (out.dtype() == bfloat16) {
+-    run(cutlass::bfloat16_t{});
++  struct NoSched { using type = void; };
++  struct SkSched { using type = cutlass::gemm::StreamKScheduler; };
++  if (splits > 1) {
++    if (out.dtype() == bfloat16) {
++      run(cutlass::bfloat16_t{}, SkSched{});
++    } else {
++      run(cutlass::half_t{}, SkSched{});
++    }
++  } else if (out.dtype() == bfloat16) {
++    run(cutlass::bfloat16_t{}, NoSched{});
+   } else {
+-    run(cutlass::half_t{});
++    run(cutlass::half_t{}, NoSched{});
+   }
+   return launched;
+ #else

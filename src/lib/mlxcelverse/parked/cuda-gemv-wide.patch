@@ -1,0 +1,87 @@
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+index f6fa911d..73c87f8d 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+@@ -351,6 +351,60 @@ __global__ __launch_bounds__(bs) void gemv_direct32(
+   }
+ }
+ 
++// One 16-byte slice per thread and `opb` rows per CTA, with the block as wide
++// as the row (K / 8 threads, up to 1024). Each thread has `opb` independent
++// loads in flight and the CTA count is rows / opb. Measured on a B200 with a
++// cold L2 against gemv_direct's layouts: 16384 x 5376 in 25.6 against
++// 27.2 us, 8192 x 5376 in 14.0 against 14.4, 2048 x 5376 in 4.9 against 5.8,
++// 5376 x 8192 in 14.2 against 15.8 (and 14.4 for gemv_direct32), 14336 x 4096
++// in 17.9 against 18.4. Summation order differs from gemv_direct's.
++template <typename T, int opb>
++__global__ __launch_bounds__(1024) void gemv_wide(
++    const T* __restrict__ mat,
++    const T* __restrict__ vec,
++    T* __restrict__ out,
++    int rows) {
++  __shared__ float partial[opb][32];
++  const int K = blockDim.x * 8;
++  const int warps = blockDim.x / WARP_SIZE;
++  const int row0 = blockIdx.x * opb;
++  const int tid = threadIdx.x;
++  uint4 w[opb];
++#pragma unroll
++  for (int o = 0; o < opb; ++o) {
++    w[o] = load_stream(mat + size_t(row0 + o) * K + tid * 8);
++  }
++  const uint4 xv = __ldg(reinterpret_cast<const uint4*>(vec + tid * 8));
++  float acc[opb];
++#pragma unroll
++  for (int o = 0; o < opb; ++o) {
++    acc[o] = dot8<T>(w[o], xv);
++#pragma unroll
++    for (int m = WARP_SIZE / 2; m > 0; m /= 2) {
++      acc[o] += __shfl_xor_sync(0xffffffff, acc[o], m);
++    }
++    if (tid % WARP_SIZE == 0) {
++      partial[o][tid / WARP_SIZE] = acc[o];
++    }
++  }
++  __syncthreads();
++  if (tid < opb) {
++    float v = 0.0f;
++    for (int i = 0; i < warps; ++i) {
++      v += partial[tid][i];
++    }
++    out[row0 + tid] = static_cast<T>(v);
++  }
++}
++
++inline bool wide_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("MLXCEL_GEMV_WIDE");
++    return !(e && e[0] == '0' && e[1] == '\0');
++  }();
++  return on;
++}
++
+ // Slices per thread for gemv_direct32 at 128 threads, or 0 when K is not
+ // 128 * 16 * (4 to 8).
+ inline int pick_kt32(int K) {
+@@ -472,6 +526,21 @@ void gemv(
+         const int opb =
+             (int64_t(rows) * cols >= (int64_t(1) << 21) && rows % 2 == 0) ? 2
+                                                                            : 1;
++        // A row of 256 to 1024 16-byte slices (K = 2048 to 8192 in steps of
++        // 256) on a weight large enough for four rows per CTA: gemv_wide.
++        if (cols % 256 == 0 && cols / 8 <= 1024 && rows % 4 == 0 &&
++            int64_t(rows) * cols >= (int64_t(1) << 21) &&
++            mlxcel_gemv::wide_enabled()) {
++          encoder.add_kernel_node(
++              mlxcel_gemv::gemv_wide<DataType, 4>,
++              dim3(rows / 4),
++              dim3(cols / 8),
++              mat,
++              vec,
++              gpu_ptr<DataType>(out),
++              rows);
++          return;
++        }
+         const int kt32 = mlxcel_gemv::pick_kt32(cols);
+         if (kt32 != 0 && opb == 2 && mlxcel_gemv::direct32_enabled() &&
+             encoder.device().compute_capability_major() >= 10 &&

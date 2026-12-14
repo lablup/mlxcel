@@ -1,0 +1,117 @@
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+@@ -1530,7 +1530,7 @@
+ // latency; the group amax is combined with two shuffles.
+ constexpr int quant_static_lanes = 4;
+ 
+-template <typename T, bool kGeluMul>
++template <typename T, bool kGeluMul, int Lanes = quant_static_lanes>
+ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_static(
+     const T* __restrict__ a,
+     int64_t lda,
+@@ -1542,22 +1542,25 @@
+     uint8_t* __restrict__ scales_tiled,
+     int tiled_cols) {
+   const int64_t t = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
+-  const int64_t gi = t / quant_static_lanes;
+-  const int lane = static_cast<int>(t % quant_static_lanes);
++  // Lanes threads share a 16-value group, VPL = 16 / Lanes values each.
++  constexpr int VPL = 16 / Lanes;
++  const int64_t gi = t / Lanes;
++  const int lane = static_cast<int>(t % Lanes);
+   // Whole groups per warp, so a group's lanes leave together.
+   if (gi >= groups) {
+     return;
+   }
+   const int64_t row = gi / k_groups;
+   const int col = static_cast<int>(gi % k_groups);
+-  const T* src = a + row * lda + int64_t(col) * 16 + lane * 4;
+-  alignas(8) T v[4];
+-  *reinterpret_cast<uint2*>(v) = *reinterpret_cast<const uint2*>(src);
++  using LoadT = std::conditional_t<VPL == 8, uint4, uint2>;
++  const T* src = a + row * lda + int64_t(col) * 16 + lane * VPL;
++  alignas(16) T v[VPL];
++  *reinterpret_cast<LoadT*>(v) = *reinterpret_cast<const LoadT*>(src);
+   if constexpr (kGeluMul) {
+-    alignas(8) T u[4];
+-    *reinterpret_cast<uint2*>(u) = *reinterpret_cast<const uint2*>(src + up_offset);
++    alignas(16) T u[VPL];
++    *reinterpret_cast<LoadT*>(u) = *reinterpret_cast<const LoadT*>(src + up_offset);
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) {
++    for (int j = 0; j < VPL; ++j) {
+       const float g = static_cast<float>(v[j]);
+       const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+       v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
+@@ -1565,21 +1568,31 @@
+   }
+   float bmax = 0.0f;
+ #pragma unroll
+-  for (int j = 0; j < 4; ++j) {
++  for (int j = 0; j < VPL; ++j) {
+     bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
+   }
+   const unsigned mask = __activemask();
+   bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 1));
+-  bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 2));
++  if constexpr (Lanes == 4) {
++    bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 2));
++  }
+   const float scale_enc = 1.0f / *input_scale;
+   const float scale_dec_b = fminf(bmax / F4E2M1_MAX * scale_enc, F8E4M3_MAX);
+   auto sc = cutlass::float_e4m3_t(scale_dec_b);
+   const float scf = float(sc);
+   const float scale_enc_b = scf > 0.0f ? scale_enc / scf : 0.0f;
+   using Tx4 = Vector4_t<T>;
+-  const uint16_t q = scale_cvt_Tx4_to_fp4x4<T, false>(
+-      *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
+-  *reinterpret_cast<uint16_t*>(xq + gi * 8 + lane * 2) = q;
++  if constexpr (VPL == 8) {
++    const uint32_t q0 = scale_cvt_Tx4_to_fp4x4<T, false>(
++        *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
++    const uint32_t q1 = scale_cvt_Tx4_to_fp4x4<T, false>(
++        *reinterpret_cast<const Tx4*>(v + 4), scale_enc_b, 0u);
++    *reinterpret_cast<uint32_t*>(xq + gi * 8 + lane * 4) = q0 | (q1 << 16);
++  } else {
++    const uint16_t q = scale_cvt_Tx4_to_fp4x4<T, false>(
++        *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
++    *reinterpret_cast<uint16_t*>(xq + gi * 8 + lane * 2) = q;
++  }
+   if (lane == 0) {
+     const int64_t word = ((row / 128) * (tiled_cols / 4) + col / 4) * 128 +
+         (row % 32) * 4 + ((row / 32) % 4);
+@@ -1608,8 +1621,19 @@
+   int k_groups = static_cast<int>(width / 16);
+   int64_t groups = (a.size() / lda) * k_groups;
+   int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
++  // Prefill-sized inputs give each lane eight values (16-byte loads and two
++  // lanes per group): at four values a lane the 525 x 21504 GeGLU
++  // quantization of a Gemma 4 prompt ran at about 1.6 TB/s. A decode row keeps
++  // four lanes per group so its few hundred groups still spread over enough
++  // warps. MLXCEL_NVFP4_QUANT_WIDE_LANES=0 keeps four lanes everywhere.
++  static const bool wide_lanes = [] {
++    const char* e = std::getenv("MLXCEL_NVFP4_QUANT_WIDE_LANES");
++    return !(e && e[0] == '0' && e[1] == '\0');
++  }();
++  const bool two_lanes = wide_lanes && (a.size() / lda) >= 64;
++  const int lanes = two_lanes ? 2 : cu::quant_static_lanes;
+   const uint32_t blocks = static_cast<uint32_t>(
+-      (groups * cu::quant_static_lanes + cu::quant_static_threads - 1) /
++      (groups * lanes + cu::quant_static_threads - 1) /
+       cu::quant_static_threads);
+   dispatch_float_types(a.dtype(), "mlxcel_nvfp4_quant_static", [&](auto type_tag) {
+     using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+@@ -1630,9 +1654,11 @@
+             tiled_cols);
+       };
+       if (gelu_mul) {
+-        launch(cu::mlxcel_nvfp4_quant_static<T, true>);
++        two_lanes ? launch(cu::mlxcel_nvfp4_quant_static<T, true, 2>)
++                  : launch(cu::mlxcel_nvfp4_quant_static<T, true>);
+       } else {
+-        launch(cu::mlxcel_nvfp4_quant_static<T, false>);
++        two_lanes ? launch(cu::mlxcel_nvfp4_quant_static<T, false, 2>)
++                  : launch(cu::mlxcel_nvfp4_quant_static<T, false>);
+       }
+     }
+   });

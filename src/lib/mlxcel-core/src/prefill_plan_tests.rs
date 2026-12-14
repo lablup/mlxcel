@@ -640,6 +640,34 @@ fn embedding_input_ignores_every_boundary() {
     assert!(plan.splits().is_empty());
 }
 
+#[test]
+fn contended_chunk_does_not_cut_a_sliver_tail() {
+    let policy = PrefillChunkPolicy::resolve(None);
+    let contended = policy.contended;
+    // Just over one contended chunk: the whole span runs as one piece.
+    assert_eq!(policy.chunk_for_span(true, contended + 14), policy.alone);
+    assert_eq!(
+        policy.chunk_for_span(true, contended + contended / 2),
+        policy.alone
+    );
+    // A tail of half a chunk or more is still worth protecting the live rows.
+    assert_eq!(
+        policy.chunk_for_span(true, contended + contended / 2 + 1),
+        contended
+    );
+    assert_eq!(policy.chunk_for_span(true, 8192), contended);
+    // Nobody decoding: the alone chunk as before.
+    assert_eq!(policy.chunk_for_span(false, contended + 14), policy.alone);
+    // An explicit size pins both states, and the rule keeps it.
+    let pinned = PrefillChunkPolicy::resolve(Some(512));
+    assert_eq!(pinned.chunk_for_span(true, 526), 512);
+    // `0` (single pass) stays 0.
+    assert_eq!(
+        PrefillChunkPolicy::resolve(Some(0)).chunk_for_span(true, 526),
+        0
+    );
+}
+
 use crate::hardware::GpuBackendKind;
 
 /// The default chunk with the short-tail merge on, as the Metal default

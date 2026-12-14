@@ -333,3 +333,228 @@ fn fp8_pool_declines_v1() {
             .is_none()
     );
 }
+
+/// Head dims 256 and 512 on CUDA take the paged split/combine kernels
+/// (`paged_decode_split`) instead of the v2 partial and merge. Each must give
+/// the attention of the gathered visible window, for a bf16 pool and an FP8
+/// pool, with GQA groups of 2 and 8, a sliding window start that is not page
+/// aligned, and lengths on both sides of a page boundary.
+#[test]
+fn paged_decode_split_matches_the_gathered_window() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let lens = [70usize, 582, 17, 1024];
+    let starts = [0usize, 37, 0, 300];
+    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
+        for kv_dtype in [PagedKvDtype::Native, PagedKvDtype::Fp8E4m3] {
+            let mut p = pool(1, kv_dtype);
+            p.set_slab_blocks(512).unwrap();
+            let mut states = Vec::new();
+            for (i, &n) in lens.iter().enumerate() {
+                let k = random(40 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+                let v = random(60 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+                let mut s = PagedSequenceState::new(p.layout());
+                p.write_prefill(&mut s, 0, &k, &v).unwrap();
+                s.layer_mut(0).unwrap().logical_start = starts[i];
+                states.push(s);
+            }
+            let q = random(7, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+            let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+            let (pk, pv) = p.single_slab_tensors(0).expect("single slab");
+            assert!(
+                ffi::paged_decode_split_eligible(&q, pk, pv),
+                "d {d} {kv_dtype:?} should take the split kernels"
+            );
+            let scale = 1.0 / (d as f32).sqrt();
+            let refs: Vec<&PagedSequenceState> = states.iter().collect();
+            let (out, outcome) = p
+                .paged_decode_batched_with_floor(&q, &refs, 0, scale, 0)
+                .unwrap();
+            let out = out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}"));
+            assert_eq!(ffi::array_dtype(&out), dtype::BFLOAT16);
+            let mut want = Vec::new();
+            for (b, state) in refs.iter().enumerate() {
+                let qb = ffi::slice(&q, &[b as i32, 0, 0, 0], &[b as i32 + 1, hq, 1, d]);
+                let (k, v) = p.gather_visible(state, 0).unwrap().unwrap();
+                let k = ffi::astype(&ffi::repeat(&k, hq / hkv, 1), dtype::FLOAT32);
+                let v = ffi::astype(&ffi::repeat(&v, hq / hkv, 1), dtype::FLOAT32);
+                let s = ffi::multiply(
+                    &ffi::matmul(
+                        &ffi::astype(&qb, dtype::FLOAT32),
+                        &ffi::transpose_axes(&k, &[0, 1, 3, 2]),
+                    ),
+                    &ffi::full_f32(&[1], scale, dtype::FLOAT32),
+                );
+                want.extend(to_f32(&ffi::matmul(&ffi::softmax(&s, -1), &v)));
+            }
+            let e = rms(&to_f32(&out), &want);
+            eprintln!("split d {d} {kv_dtype:?}: RMS against the gathered window {e:.3e}");
+            assert!(e < 4e-3, "split d {d} {kv_dtype:?} RMS {e}");
+        }
+    }
+}
+
+/// Forty rows put more than one wave of CTAs on a B200 at both head dims
+/// (640 sliding, 160 global), which takes the narrow four-warp ring
+/// (Report Step 84) instead of the eight-warp one. It must still give the
+/// attention of the gathered visible window, also where a row's pages are
+/// not consecutive in the pool (Report Step 92). Sixty-four rows (1024
+/// sliding CTAs) take the three-warp ring at head dim 256 (Step 96).
+#[test]
+fn paged_decode_split_past_one_wave_matches_the_gathered_window() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    for (rows, hq, hkv, d) in [(40, 32, 16, 256), (40, 32, 4, 512), (64, 32, 16, 256)] {
+        let lens: Vec<usize> = (0..rows).map(|i| 17 + (i * 97) % 1000).collect();
+        let mut p = pool(1, PagedKvDtype::Fp8E4m3);
+        p.set_slab_blocks(4096).unwrap();
+        // Each row is written in two halves, every row's first half before
+        // any second half, so a row's pages are not consecutive pool rows
+        // past its midpoint: a kernel that steps from one page into the
+        // next pool row instead of the row's next page reads another row's
+        // keys there.
+        let mut states = Vec::new();
+        let mut kv = Vec::new();
+        for (i, &n) in lens.iter().enumerate() {
+            let k = random(140 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let v = random(260 + i as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let half = (n / 2) as i32;
+            let mut s = PagedSequenceState::new(p.layout());
+            p.write_prefill(
+                &mut s,
+                0,
+                &ffi::slice(&k, &[0, 0, 0, 0], &[1, hkv, half, d]),
+                &ffi::slice(&v, &[0, 0, 0, 0], &[1, hkv, half, d]),
+            )
+            .unwrap();
+            states.push(s);
+            kv.push((k, v, half, n as i32));
+        }
+        for (i, (k, v, half, n)) in kv.iter().enumerate() {
+            let s = &mut states[i];
+            p.write_prefill(
+                s,
+                0,
+                &ffi::slice(k, &[0, 0, *half, 0], &[1, hkv, *n, d]),
+                &ffi::slice(v, &[0, 0, *half, 0], &[1, hkv, *n, d]),
+            )
+            .unwrap();
+            s.layer_mut(0).unwrap().logical_start = (i * 13) % 50;
+        }
+        let q = random(9, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+        let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let refs: Vec<&PagedSequenceState> = states.iter().collect();
+        let (out, outcome) = p
+            .paged_decode_batched_with_floor(&q, &refs, 0, scale, 0)
+            .unwrap();
+        let out = out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}"));
+        let mut want = Vec::new();
+        for (b, state) in refs.iter().enumerate() {
+            let qb = ffi::slice(&q, &[b as i32, 0, 0, 0], &[b as i32 + 1, hq, 1, d]);
+            let (k, v) = p.gather_visible(state, 0).unwrap().unwrap();
+            let k = ffi::astype(&ffi::repeat(&k, hq / hkv, 1), dtype::FLOAT32);
+            let v = ffi::astype(&ffi::repeat(&v, hq / hkv, 1), dtype::FLOAT32);
+            let s = ffi::multiply(
+                &ffi::matmul(
+                    &ffi::astype(&qb, dtype::FLOAT32),
+                    &ffi::transpose_axes(&k, &[0, 1, 3, 2]),
+                ),
+                &ffi::full_f32(&[1], scale, dtype::FLOAT32),
+            );
+            want.extend(to_f32(&ffi::matmul(&ffi::softmax(&s, -1), &v)));
+        }
+        let e = rms(&to_f32(&out), &want);
+        eprintln!("split d {d} {rows} rows: RMS against the gathered window {e:.3e}");
+        assert!(e < 4e-3, "split d {d} {rows} rows RMS {e}");
+    }
+}
+
+/// The FP8 split kernel decodes E4M3 with the hardware pair conversion on
+/// sm_89 and later. Every E4M3 value is exact in bf16, so a native pool
+/// holding the decoded keys and values must give bit-identical attention at
+/// either head dim when the CUDA-core kernel runs (`MLXCEL_PAGED_SPLIT_RING=0`):
+/// the decode is the only step where the two kernels differ. By default the
+/// FP8 pool takes the tensor-core ring kernel (Report Steps 56 and 57),
+/// whose f16 softmax weights bound the difference instead.
+#[test]
+fn paged_decode_split_fp8_is_bit_identical_to_its_decoded_values() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let lens = [70i32, 582, 17, 1024];
+    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
+        let mut fp8 = pool(1, PagedKvDtype::Fp8E4m3);
+        let mut native = pool(1, PagedKvDtype::Native);
+        fp8.set_slab_blocks(512).unwrap();
+        native.set_slab_blocks(512).unwrap();
+        let (mut fp8_states, mut native_states) = (Vec::new(), Vec::new());
+        for (i, &n) in lens.iter().enumerate() {
+            // Scaled so some values land in E4M3's subnormal range.
+            let k = ffi::multiply(
+                &random(40 + i as u32, hkv, n, d, dtype::BFLOAT16),
+                &ffi::full_f32(&[1], 0.05, dtype::BFLOAT16),
+            );
+            let v = random(60 + i as u32, hkv, n, d, dtype::BFLOAT16);
+            let mut s = PagedSequenceState::new(fp8.layout());
+            fp8.write_prefill(&mut s, 0, &k, &v).unwrap();
+            let (dk, dv) = fp8.gather_visible(&s, 0).unwrap().unwrap();
+            assert_eq!(ffi::array_dtype(&dk), dtype::BFLOAT16);
+            let mut t = PagedSequenceState::new(native.layout());
+            native.write_prefill(&mut t, 0, &dk, &dv).unwrap();
+            fp8_states.push(s);
+            native_states.push(t);
+        }
+        let q = random(7, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+        let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut outs = Vec::new();
+        for (p, states) in [(&mut fp8, &fp8_states), (&mut native, &native_states)] {
+            let (pk, pv) = p.single_slab_tensors(0).expect("single slab");
+            assert!(ffi::paged_decode_split_eligible(&q, pk, pv));
+            let refs: Vec<&PagedSequenceState> = states.iter().collect();
+            let (out, outcome) = p
+                .paged_decode_batched_with_floor(&q, &refs, 0, scale, 0)
+                .unwrap();
+            outs.push(to_f32(
+                &out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}")),
+            ));
+        }
+        let ring_off = |name: &str| std::env::var(name).is_ok_and(|v| v == "0");
+        let cuda_core = ring_off("MLXCEL_PAGED_SPLIT_RING")
+            || (d == 512 && ring_off("MLXCEL_PAGED_SPLIT_RING512"));
+        if !cuda_core {
+            // The FP8 pool takes the tensor-core ring kernel where the device
+            // has it (Report Steps 56 and 57), which rounds the softmax
+            // weights to f16 for the second product; the native pool stays on
+            // the CUDA-core kernel. The decode is still exact, so the two
+            // differ only by that rounding.
+            let e = rms(&outs[0], &outs[1]);
+            eprintln!("d {d}: FP8 ring against native split RMS {e:.3e}");
+            assert!(e < 1e-3, "d {d}: RMS {e}");
+            continue;
+        }
+        let differing = outs[0]
+            .iter()
+            .zip(&outs[1])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing,
+            0,
+            "d {d}: {differing} of {} outputs differ",
+            outs[0].len()
+        );
+    }
+}

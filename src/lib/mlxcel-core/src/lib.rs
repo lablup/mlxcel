@@ -644,8 +644,22 @@ mod ffi {
         /// Equal comparison
         fn equal(a: &MlxArray, b: &MlxArray) -> UniquePtr<MlxArray>;
 
-        /// Seed the global MLX random number generator
+        /// Seed the global MLX random number generator (and the host key
+        /// stream of [`next_sample_key`]).
         fn random_seed(seed: u64);
+
+        /// The next word of this thread's host key stream: splitmix64,
+        /// reseeded by [`random_seed`]. A decode-graph step stages it as
+        /// its sampler key.
+        fn next_sample_key() -> u64;
+
+        /// Make every sampler on this thread draw from `key` (a `[2]` int32
+        /// array, reinterpreted as the uint32 Philox key) instead of MLX's
+        /// default key sequence, until [`clear_sample_key_override`].
+        fn set_sample_key_override(key: &MlxArray);
+
+        /// Restore the default key sequence for this thread's samplers.
+        fn clear_sample_key_override();
 
         /// Force every quantized matmul with `M >= 2` onto plain `qmv`
         /// instead of `qmv_wide`, which is what restores block-vs-chain
@@ -1145,6 +1159,25 @@ mod ffi {
             bits: i32,
             mode: &str,
         ) -> UniquePtr<MlxArray>;
+
+        /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
+        /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate
+        /// and up stacked into one plane (gate rows first) as one block-scaled
+        /// FP4 GEMM, GELU x up fused into the down
+        /// projection's quantization, and `alpha` (input_scale x
+        /// weight_scale_2) in each GEMM's epilogue. Errors on a build without
+        /// the CUDA backend or on a shape the kernels do not take.
+        fn nvfp4_w4a4_gelu_mlp(
+            x: &MlxArray,
+            gate_up_w: &MlxArray,
+            gate_up_scales: &MlxArray,
+            down_w: &MlxArray,
+            down_scales: &MlxArray,
+            input_scale_gate_up: &MlxArray,
+            input_scale_down: &MlxArray,
+            alpha_gate_up: &MlxArray,
+            alpha_down: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
@@ -1938,6 +1971,29 @@ mod ffi {
             lse_out: &mut UniquePtr<MlxArray>,
         ) -> Result<()>;
 
+        /// Whether [`paged_decode_split`] takes this query and pool pair:
+        /// CUDA, head dim 256 or 512, whole GQA groups, a bf16, f16 or f32
+        /// query and a pool of the same dtype, a 16-bit pool under an f32
+        /// query, or FP8 E4M3 bytes.
+        fn paged_decode_split_eligible(q: &MlxArray, k_pool: &MlxArray, v_pool: &MlxArray) -> bool;
+
+        /// Single-query paged decode attention on CUDA, the paged
+        /// counterpart of the dense SDPA overlay's split/combine kernels.
+        /// Reads the v2 CSR page table and returns `[B, Hq, 1, D]` in `q`'s
+        /// dtype. `scale` carries an FP8 pool's K scale as for v2; its V
+        /// scale stays with the caller.
+        #[allow(clippy::too_many_arguments)]
+        fn paged_decode_split(
+            q: &MlxArray,
+            k_pool: &MlxArray,
+            v_pool: &MlxArray,
+            indices: &MlxArray,
+            indptr: &MlxArray,
+            last_page_len: &MlxArray,
+            first_page_offset: &MlxArray,
+            scale: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// True when the resolved GPU backend has ports of all three
         /// paged-attention kernels: the v1 decode kernel, the v2 partial kernel
         /// and the merge kernel. Answered from the kernels' own `KernelPorts`
@@ -2017,6 +2073,100 @@ mod ffi {
         /// build and on the CPU device of a GPU build, where a custom kernel
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
+
+        /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
+        /// `new_residual = residual + rms_norm(h, w1)` and
+        /// `normed = rms_norm(new_residual, w2)` in one kernel. Returns false,
+        /// leaving the outputs alone, when the inputs are not eligible.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w1: &MlxArray,
+            eps1: f32,
+            w2: &MlxArray,
+            eps2: f32,
+            new_residual_out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// `out = (residual + rms_norm(h, w)) * scale` in one kernel, CUDA
+        /// only. Returns false when the inputs are not eligible.
+        fn gemma_norm_add_scale(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// `gemma_norm_add_scale` plus `normed = rms_norm(out, w2)`, the next
+        /// decoder layer's input norm, in the same kernel. CUDA only.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_scale_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            w2: &MlxArray,
+            eps2: f32,
+            out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// Whether the fused Gemma sandwich-norm kernels can run.
+        fn gemma_norm_fused_available() -> bool;
+
+        /// Set the launch tactic for (op, geometry, row bucket of `rows`) in the
+        /// in-tree kernels' table (`kernel_tactics.h`); false when the op is
+        /// unknown or its geometry slots are full.
+        fn kernel_tactic_set(op: i32, geometry: i32, rows: i64, value: i32) -> bool;
+        /// The table's value for (op, geometry, row bucket), or -1.
+        fn kernel_tactic_get(op: i32, geometry: i32, rows: i64) -> i32;
+        /// Clear the kernel tactic table.
+        fn kernel_tactic_clear();
+        /// SM count the paged split decode sizes its grid by (132 when unknown).
+        fn paged_split_sm_count() -> i32;
+        /// The affine 4-bit tensor-core kernel's block layout for an N x K
+        /// weight (CUDA overlay `qmm/qmv.cu`): its built-in rule, the layout a
+        /// launch takes now (after the override and the tactic table), the
+        /// shape's table geometry (-1 when it does not fit) and the row
+        /// ceiling (0 when disabled). False on other backends or when `out`
+        /// is shorter than 4.
+        fn affine_qmv_tc_layouts(n: u32, k: u32, out: &mut [i32]) -> bool;
+        /// The FP8 ring launch a paged split decode of `b` rows would take
+        /// (after env overrides and the tactic table): heads per CTA, splits,
+        /// narrow, three warps, quad. False when `out` is shorter than 5.
+        fn paged_ring_plan(n_rep: i32, hq: i32, d: i32, b: i32, out: &mut [i32]) -> bool;
+
+        /// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA
+        /// only (`head_norm_rope.cpp`). Returns false, leaving the outputs
+        /// alone, when the inputs are not eligible.
+        #[allow(clippy::too_many_arguments)]
+        fn head_norm_rope_batched(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            q_w: &MlxArray,
+            k_w: &MlxArray,
+            eps: f32,
+            eps_v: f32,
+            n_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            rope_dims: i32,
+            base: f32,
+            scale: f32,
+            offsets: &MlxArray,
+            freqs: &MlxArray,
+            use_freqs: bool,
+            v_norm: bool,
+            q_out: &mut UniquePtr<MlxArray>,
+            k_out: &mut UniquePtr<MlxArray>,
+            v_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
 
         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
         ///
@@ -2277,6 +2427,28 @@ mod ffi {
             src: &MlxArray,
             pairs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
+
+        /// [`inplace_scatter_rows`] as a functional op: the result shares
+        /// `dst`'s buffer only when MLX may donate it (no other array holds
+        /// `dst`), as `slice_update` does, and is a copy of `dst` with the
+        /// rows written otherwise. Safe for fresh or recycled rows.
+        fn scatter_rows(dst: &MlxArray, src: &MlxArray, pairs: &MlxArray) -> UniquePtr<MlxArray>;
+
+        /// [`inplace_scatter_rows`] for both sides of a decode step's KV
+        /// write. When `k_rows` and `v_rows` are the `[B, 1, Hk, D]`
+        /// transposes of a single-token `head_norm_rope_batched` key/value
+        /// launch and the slabs are FP8, one kernel runs that launch's
+        /// arithmetic and writes the encoded rows into the slabs (Gemma 4
+        /// sm_100 report, Step 97); otherwise two scatters.
+        fn inplace_scatter_rows_pair(
+            dst_k: &MlxArray,
+            dst_v: &MlxArray,
+            k_rows: &MlxArray,
+            v_rows: &MlxArray,
+            pairs: &MlxArray,
+            k_out: &mut UniquePtr<MlxArray>,
+            v_out: &mut UniquePtr<MlxArray>,
+        );
 
         fn sdpa_supports_fast_path(
             q: &MlxArray,
@@ -4884,8 +5056,110 @@ pub fn causal_attention(
         return layers::metal4_causal_attention(q, k, v, scale);
     }
 
+    if let Some(out) = batch_folded_causal_attention(q, k, v, scale) {
+        return out;
+    }
+
     ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
 }
+
+/// A multi-row causal prefill on CUDA, run as one row whose heads are the
+/// rows' heads side by side: `[B, H, L, D]` becomes `[1, B*H, L, D]`, and the
+/// keys and values `[1, B*Hkv, L, D]`. Query head `b*H + h` then reads key head
+/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had, so the result is
+/// bit-identical. cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
+/// over the same total work (a 526-token Gemma 4 cohort: 388 against 71 us at
+/// head_dim 256, 540 against 245 us at head_dim 512, Gemma 4 sm_100 report
+/// Step 71). `None` off CUDA, for one row, and for a single query.
+///
+/// Used by: [`causal_attention`] (batched prefill of every family that takes
+/// the maskless causal route, such as the Gemma 4 cohort prefill)
+fn batch_folded_causal_attention(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+) -> Option<UniquePtr<MlxArray>> {
+    let (qs, ks, vs) = (
+        ffi::array_shape(q),
+        ffi::array_shape(k),
+        ffi::array_shape(v),
+    );
+    if qs.len() != 4 || qs[0] <= 1 || qs[2] <= 1 || batch_fold_disabled() {
+        return None;
+    }
+    if hardware::gpu_backend_kind() != hardware::GpuBackendKind::Cuda {
+        return None;
+    }
+    let fold = |a: &MlxArray, s: &[i32]| reshape(a, &[1, s[0] * s[1], s[2], s[3]]);
+    let folded = |q: &MlxArray, k: &MlxArray, v: &MlxArray, rows: i32| {
+        let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
+            &fold(q, &[rows, qs[1], qs[2], qs[3]]),
+            &fold(k, &[rows, ks[1], ks[2], ks[3]]),
+            &fold(v, &[rows, vs[1], vs[2], vs[3]]),
+            scale,
+        );
+        reshape(&out, &[rows, qs[1], qs[2], vs[3]])
+    };
+    let rows = qs[0];
+    if (rows as u32).is_power_of_two() || fold_pow2_disabled() {
+        return Some(folded(q, k, v, rows));
+    }
+    // cuDNN plans one SDPA graph per shape, and the folded head count carries
+    // the row count, so every new cohort size cost a plan build on the host
+    // (about 22 ms each, one per head dim) in the middle of a prefill. Runs of
+    // power-of-two rows (31 = 16 + 8 + 4 + 2 + 1) limit the shapes to seven
+    // row counts per length. The pieces are joined in `[B, L, H, D]` order and
+    // handed back as a transposed view, so the copy the join makes is the
+    // one the caller's transpose to `[B, L, H * D]` would have made (Gemma 4
+    // sm_100 report, Step 101).
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut bit = 1 << (31 - (rows as u32).leading_zeros());
+    while start < rows {
+        if rows - start >= bit {
+            let take = |a: &MlxArray| {
+                ffi::slice(
+                    a,
+                    &[start, 0, 0, 0],
+                    &[start + bit, i32::MAX, i32::MAX, i32::MAX],
+                )
+            };
+            let out = folded(&take(q), &take(k), &take(v), bit);
+            pieces.push(ffi::transpose_axes(&out, &[0, 2, 1, 3]));
+            start += bit;
+        }
+        bit >>= 1;
+    }
+    let refs: Vec<&MlxArray> = pieces.iter().map(|p| p.as_ref().unwrap()).collect();
+    Some(ffi::transpose_axes(
+        &concatenate_many(&refs, 0),
+        &[0, 2, 1, 3],
+    ))
+}
+
+/// `MLXCEL_SDPA_FOLD_POW2=0` runs a folded prefill of any row count as one
+/// call (one cuDNN plan per row count), for A/B runs of
+/// [`batch_folded_causal_attention`]'s power-of-two pieces.
+fn fold_pow2_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_FOLD_POW2").as_deref() == Ok("0"))
+}
+
+/// `MLXCEL_SDPA_BATCH_FOLD=0` keeps a multi-row causal prefill as one cuDNN
+/// call over the batch axis, for A/B traces of
+/// [`batch_folded_causal_attention`].
+fn batch_fold_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_BATCH_FOLD").as_deref() == Ok("0"))
+}
+
+#[cfg(test)]
+#[path = "causal_attention_batch_fold_tests.rs"]
+mod causal_attention_batch_fold_tests;
+#[cfg(test)]
+#[path = "strided_copy_tests.rs"]
+mod strided_copy_tests;
 
 /// Causal SDPA wrapper with transparent M5 Neural Accelerator routing.
 ///
@@ -4936,6 +5210,10 @@ pub mod native_env;
 #[cfg(test)]
 #[path = "native_env_tests.rs"]
 mod native_env_tests;
+
+#[cfg(test)]
+#[path = "affine_qmv_tc_tests.rs"]
+mod affine_qmv_tc_tests;
 
 pub mod attention_budget;
 /// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
@@ -5374,6 +5652,11 @@ mod sampling_gumbel_tests;
 #[path = "sampling_rejection_tests.rs"]
 mod sampling_rejection_tests;
 
+// Support and chi-square tests for the small-top-k sampling kernel (CUDA).
+#[cfg(test)]
+#[path = "sampling_topk_tests.rs"]
+mod sampling_topk_tests;
+
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
 // two-sample test against the graph sampler. GPU-only; they skip without a port.
@@ -5411,6 +5694,12 @@ mod cuda_test_serialization_tests;
 #[cfg(test)]
 #[path = "fused_norm_parity_tests.rs"]
 mod fused_norm_parity_tests;
+#[cfg(test)]
+#[path = "gemma_norm_tests.rs"]
+mod gemma_norm_tests;
+#[cfg(test)]
+#[path = "head_norm_rope_tests.rs"]
+mod head_norm_rope_tests;
 
 // Experimental cuda-oxide route behind the fused residual-add RMSNorm kernel
 // (#2833). Present only in a build made with
@@ -5520,6 +5809,10 @@ mod fused_rope_parity_tests;
 #[cfg(test)]
 #[path = "tf32_pin_tests.rs"]
 mod tf32_pin_tests;
+// cuBLASLt row bucketing (MLXCEL_CUBLAS_M_BUCKET) against an f64 reference.
+#[cfg(test)]
+#[path = "cublas_m_bucket_tests.rs"]
+mod cublas_m_bucket_tests;
 
 #[cfg(test)]
 #[ctor::ctor(unsafe)]

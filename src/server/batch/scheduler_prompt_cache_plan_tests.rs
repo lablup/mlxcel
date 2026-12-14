@@ -184,8 +184,10 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
         GpuBackendKind::None,
     ] {
         let _backend = TailMergeBackend::pin(backend);
-        // A live decode row selects 512 for every executed piece, including
-        // the one-token terminal continuation.
+        // A live decode row selects 512 for every executed piece until the
+        // rest is at most one and a half chunks; that rest runs as one piece
+        // instead of 512 plus a one-token sliver
+        // (`PrefillChunkPolicy::chunk_for_span`).
         {
             let mut sched = adaptive_plan_scheduler();
             let (live, _live_rx) = queued_prompt(&mut sched, 8);
@@ -193,7 +195,7 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
             let (contended, rx) = queued_prompt(&mut sched, 1537);
             start_recorded_prefill(&mut sched, contended);
             finish_recorded_prefill(&mut sched, &rx);
-            assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 512, 1]);
+            assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 513]);
         }
 
         // With no other row decoding, the same execution path selects 2048.
@@ -254,7 +256,8 @@ fn the_adaptive_policy_folds_a_short_tail_on_metal() {
         vec![2048, 2048, 1024]
     );
 
-    // A live decode row keeps every piece at the contended chunk.
+    // A live decode row keeps every piece at the contended chunk, except a
+    // rest of at most one and a half chunks, which runs whole.
     {
         let mut sched = adaptive_plan_scheduler();
         let (live, _live_rx) = queued_prompt(&mut sched, 8);
@@ -262,7 +265,7 @@ fn the_adaptive_policy_folds_a_short_tail_on_metal() {
         let (contended, rx) = queued_prompt(&mut sched, 1537);
         start_recorded_prefill(&mut sched, contended);
         finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 512, 1]);
+        assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 513]);
     }
 
     // A chunk change mid-prefill: the cursor parks at 512, and the tail of

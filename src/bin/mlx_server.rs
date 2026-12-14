@@ -488,7 +488,9 @@ struct ServerArgs {
     /// Number of parallel request slots (default: -1, -1 = auto)
     ///
     /// b10621's `-1` (the default) lets the server choose; the automatic
-    /// count resolves to 4 slots, which is also what upstream's auto picks.
+    /// count resolves to 4 slots, which is also what upstream's auto picks,
+    /// except on a discrete CUDA GPU, where it takes the largest of 64, 48,
+    /// 32, 16 or 8 slots that fits the startup memory estimate.
     /// Auto also enables unified context budgeting by default: every slot can
     /// use the whole --ctx-size window, while all live sequences share that
     /// total token budget. An explicit --parallel N keeps split windows unless
@@ -790,9 +792,11 @@ struct ServerArgs {
     #[arg(long = "no-batch")]
     no_batch: bool,
 
-    /// Maximum number of requests waiting in the prefill queue (default: 32)
-    #[arg(long = "max-queue-depth", default_value_t = 32)]
-    max_queue_depth: usize,
+    /// Maximum number of requests waiting in the prefill queue (default: the
+    /// larger of 32 and the slot count, so one burst of `--parallel` requests
+    /// is admitted)
+    #[arg(long = "max-queue-depth")]
+    max_queue_depth: Option<usize>,
 
     /// Bound on the audio worker command queue; a full queue returns 503 (default: 8)
     ///
@@ -1157,7 +1161,10 @@ struct ServerArgs {
     /// Neural Accelerator utilization and lower time-to-first-token under
     /// concurrent arrivals. Only engages for model families that opt into
     /// batched prefill (`supports_batched_prefill()`); other families fall back
-    /// to sequential prefill automatically. Set to 1 to disable.
+    /// to sequential prefill automatically. Set to 1 to disable. A model
+    /// that prefills padded cohorts (Gemma 4) raises this to 64 rows and the
+    /// token cap to 16384 when both are left at their defaults
+    /// (`MLXCEL_PREFILL_COHORT_CAPS=0` keeps them).
     #[arg(long = "max-batch-prefill", default_value_t = 4)]
     max_batch_prefill: usize,
 
@@ -2518,6 +2525,15 @@ fn main() -> anyhow::Result<()> {
             ))
         })
         .collect();
+    // The matching tuning profile (`mlxcel tune --serving`, the model
+    // directory, a shared or the built-in catalog); operator-set variables
+    // win. Same contract: before any MLX op or worker thread.
+    let mut autotune_notices = autotune_notices;
+    autotune_notices.extend(
+        mlxcel_core::autotune::catalog::apply_tuning_profile(cli.server.model.as_deref())
+            .into_iter()
+            .map(StartupNotice::info),
+    );
 
     // The Tokio runtime is built here rather than by `#[tokio::main]` so
     // `--threads-http` can size its worker pool (#1432); llama-server b10621
@@ -3163,6 +3179,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         })
         .transpose()?;
 
+    let n_parallel = mlxcel::server::resolve_n_parallel_for_model(args.parallel, &model_path)
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
     Ok(ServerStartupInput {
         chat_compat,
         reasoning_alias_field: args.reasoning_alias_field,
@@ -3177,8 +3195,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         port: args.port,
         api_keys: args.api_key,
         api_key_files: args.api_key_file,
-        n_parallel: mlxcel::server::resolve_n_parallel(args.parallel)
-            .map_err(|message| anyhow::anyhow!("{message}"))?,
+        n_parallel,
         parallel_auto: args.parallel == -1,
         ctx_size: args.ctx_size,
         n_predict: args.predict,
@@ -3275,6 +3292,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         top_p: args.top_p,
         top_p_was_set: long_cli_flag_was_set("top-p"),
         min_p: args.min_p,
+        min_p_was_set: long_cli_flag_was_set("min-p"),
         typical_p: args.typical_p,
         top_n_sigma: args.top_n_sigma,
         xtc_probability: args.xtc_probability,

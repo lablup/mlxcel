@@ -408,14 +408,38 @@ impl TransformerBlock {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
-        let post_attn_normed = self.post_attention_layernorm.forward(&attn_out);
-        let h = mlxcel_core::add(x, &post_attn_normed);
+        let (h, normed) = self.post_attention(x, &attn_out);
 
         // Pre-norm FFN
-        let normed = self.pre_feedforward_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
-        let post_ff_normed = self.post_feedforward_layernorm.forward(&ff_out);
-        mlxcel_core::add(&h, &post_ff_normed)
+        self.post_feedforward(&h, &ff_out)
+    }
+
+    /// `h = x + post_attention_layernorm(attn)` and
+    /// `pre_feedforward_layernorm(h)`, one fused CUDA kernel when it can run
+    /// (bit-identical to the separate ops).
+    fn post_attention(
+        &self,
+        x: &MlxArray,
+        attn: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if let Some(fused) = mlxcel_core::layers::gemma_rms_norm_add_norm(
+            attn,
+            x,
+            &self.post_attention_layernorm,
+            &self.pre_feedforward_layernorm,
+        ) {
+            return fused;
+        }
+        let h = mlxcel_core::add(x, &self.post_attention_layernorm.forward(attn));
+        let normed = self.pre_feedforward_layernorm.forward(&h);
+        (h, normed)
+    }
+
+    /// `h + post_feedforward_layernorm(ff)`, fused like [`Self::post_attention`].
+    fn post_feedforward(&self, h: &MlxArray, ff: &MlxArray) -> UniquePtr<MlxArray> {
+        mlxcel_core::layers::gemma_rms_norm_add(ff, h, &self.post_feedforward_layernorm)
+            .unwrap_or_else(|| mlxcel_core::add(h, &self.post_feedforward_layernorm.forward(ff)))
     }
 
     pub fn forward_batched(
@@ -441,12 +465,9 @@ impl TransformerBlock {
             mask,
         );
         let attn = self.self_attn.o_proj.forward(&attn);
-        let attn = self.post_attention_layernorm.forward(&attn);
-        let h = mlxcel_core::add(x, &attn);
-        let normed = self.pre_feedforward_layernorm.forward(&h);
+        let (h, normed) = self.post_attention(x, &attn);
         let ff = self.mlp.forward(&normed);
-        let ff = self.post_feedforward_layernorm.forward(&ff);
-        mlxcel_core::add(&h, &ff)
+        self.post_feedforward(&h, &ff)
     }
 
     pub fn from_weights(

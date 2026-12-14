@@ -543,3 +543,68 @@ fn a_batch_eval_failure_counts_once_for_every_row() {
         );
     }
 }
+
+/// A KV bound that only stops rows (context shifting off, the server's
+/// per-slot `--ctx-size / --parallel` default) keeps the lookahead pipeline:
+/// the bound never trims, and the row stops at the same token as the
+/// synchronous run. With context shifting on, the bound trims mid-decode and
+/// the tick stays synchronous.
+#[test]
+fn a_stopping_kv_bound_keeps_the_lookahead_pipeline() {
+    const PROMPT: usize = 6;
+    const BOUND: usize = PROMPT + 9;
+    let bounded = |force_sync: bool| {
+        scheduler(tiny_gemma3(), DecodeStorageBackend::Paged, force_sync)
+            .with_max_kv_size(Some(BOUND))
+    };
+    let mut piped = bounded(false);
+    let mut synced = bounded(true);
+    let piped_rx = enqueue(&mut piped, PROMPT, 0, 64);
+    let synced_rx = enqueue(&mut synced, PROMPT, 0, 64);
+    assert!(tick(&mut piped), "prefill");
+    let ids = piped.active_batch.sequence_ids();
+    assert!(
+        piped.lookahead_params(&ids).is_some(),
+        "a bound that only stops the row keeps the pipeline"
+    );
+    let mut pipelined_ticks = 0;
+    for _ in 0..64 {
+        let busy = tick(&mut piped);
+        if piped.decode_lookahead.is_some() {
+            pipelined_ticks += 1;
+        }
+        piped.finalize_completed();
+        if !busy {
+            break;
+        }
+    }
+    while tick(&mut synced) {
+        synced.finalize_completed();
+    }
+    let got = finish(&piped_rx);
+    let want = finish(&synced_rx);
+    assert_eq!(got, want, "pipelined and synchronous rows stop alike");
+    assert_eq!(
+        PROMPT + want.len() + 1,
+        BOUND,
+        "the bound, not max_tokens, ended the row"
+    );
+    assert!(
+        pipelined_ticks >= 3,
+        "the pipeline ran ({pipelined_ticks} ticks)"
+    );
+
+    let mut shifting = bounded(false).with_context_retention(ContextRetentionPolicy {
+        context_shift: true,
+        n_keep: 0,
+    });
+    let _rx = enqueue(&mut shifting, PROMPT, 0, 64);
+    assert!(tick(&mut shifting), "prefill");
+    let ids = shifting.active_batch.sequence_ids();
+    if shifting.context_retention().context_shift {
+        assert!(
+            shifting.lookahead_params(&ids).is_none(),
+            "a bound that trims keeps the tick synchronous"
+        );
+    }
+}

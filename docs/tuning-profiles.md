@@ -1,0 +1,99 @@
+# Tuning profiles
+
+mlxcel has two kinds of tuning, for two kinds of knobs.
+
+| | Kernel tactics (issue #906) | Tuning profiles |
+|---|---|---|
+| Decides | one launch's configuration per shape bucket (a tile, a split count) | process-wide knobs read once at startup (scheduler windows, kernel thresholds, attention buckets) |
+| Measured by | micro-benchmarks of the kernel alone, `mlxcel tune --op ...` | serving the model, `mlxcel tune --serving` |
+| Stored | `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/autotune/` | `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/tuning/`, the model directory, shared catalogs, the binary |
+| Applied | with `MLXCEL_AUTOTUNE=cache` or `1` | at every start whose device and checkpoint match a profile |
+
+The W4A4 NVFP4 GEMM also tunes its own tactic the first time it sees a weight shape (`MLXCEL_W4A4_AUTOTUNE`, on by default); that cache lives beside the tactic cache.
+
+This page covers tuning profiles, which carry two things: process-wide knobs, and a per-row-bucket table of launch parameters for mlxcel's own CUDA kernels (see [Kernel tactics in a profile](#kernel-tactics-in-a-profile)).
+
+## What a profile is
+
+A JSON file that names a device, a checkpoint and a set of knob values:
+
+```json
+{
+  "schema": 1,
+  "name": "NVIDIA B200 gemma4 (nvfp4)",
+  "device": {"name": "NVIDIA B200", "arch": "sm_100"},
+  "model": {"model_type": "gemma4", "quantization": "nvfp4", "hidden_size": 5376, "num_hidden_layers": 60},
+  "workload": {"parallel": 64, "concurrency": 64, "input_len": 512, "output_len": 128},
+  "env": {"MLXCEL_ADMISSION_COALESCE_US": "2000"},
+  "measured": {"mlxcel_version": "0.10.0", "date": "2026-12-12", "output_tok_s": 3000.0, "baseline_tok_s": 2950.0}
+}
+```
+
+The model is matched by what decides which kernels run (`model_type`, the quantization label, and the layer shape), not by path or repository name, so every copy of a checkpoint and every fine-tune of the same architecture and format matches. Absent fields match anything. The quantization label is `nvfp4`, `mxfp4`, `fp8` and so on for checkpoints with a `quantization_config`, `affine4` / `affine8` for MLX affine checkpoints, and `none` for unquantized ones. `mlxcel tune --show-profile -m <model>` prints the signature of a checkpoint and the device.
+
+A file may hold one profile or a list of them (one per device, for example).
+
+## Where profiles are found
+
+Every `mlxcel` and `mlxcel-server` start looks, in this order, and takes the first source holding a match; within a source the most specific match (most matched fields) wins:
+
+1. `MLXCEL_TUNING_PROFILE=<file>`: that file only. `MLXCEL_TUNING_PROFILE=off` disables profiles entirely.
+2. Your own measurements: `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/tuning/*.json`, which is where `mlxcel tune --serving` writes.
+3. Shared catalogs: every `*.json` in the directories of `MLXCEL_TUNING_CATALOG` (`:`-separated), for a team's NFS directory or a checked-out catalog repository.
+4. The checkpoint's own `mlxcel-tuning.json`, published in the model repository. `mlxcel download` fetches it like any other file, so a publisher can ship measured settings for the devices they tested.
+5. The catalog built into the binary (`src/lib/mlxcel-core/tuning-catalog/`).
+
+The startup log names the profile, its source and every value it set.
+
+## What a profile may set
+
+Only the registered knobs (`KNOBS` in `src/lib/mlxcel-core/src/autotune/catalog.rs`), each only to one of its allowed values, and only where it applies (a CUDA knob on CUDA, an NVFP4 knob on an NVFP4 checkpoint). A profile can come from a file you did not write, so anything else is logged and skipped: it cannot set `LD_PRELOAD`, a cache path, or an out-of-range value. A variable you set yourself always wins over the profile.
+
+| Knob | Values | Scope |
+|---|---|---|
+| `MLXCEL_PREFILL_CHUNK` | 1024, 2048, 4096 | any |
+| `MLXCEL_PREFILL_GRANT_INTERVAL` | 8, 16, 32 | any |
+| `MLXCEL_ADMISSION_COALESCE_US` | 0, 2000, 5000, 10000 | any |
+| `MLXCEL_SDPA_PREFILL_BUCKET` | 0, 64, 128, 256 | CUDA |
+| `MLXCEL_SDPA_FOLD_POW2` | 0, 1 | CUDA |
+| `MLXCEL_HEAD_NORM_ROPE_HPB` | 1, 2, 4, 8 | CUDA |
+| `MLXCEL_GEMMA_NORM_LANE_ROWS` | 64, 128, 256 | CUDA |
+| `MLXCEL_QUANT_ROWS_MIN` | 0, 64, 128, 256 | CUDA sm_100, NVFP4 |
+| `MLXCEL_PAGED_SPLIT_LPT` | 8, 16, 32 | CUDA, changes arithmetic |
+| `MLXCEL_PAGED_RING_NARROW` | 0, 1 | CUDA, changes arithmetic |
+
+Each knob is documented in [`environment-variables.md`](environment-variables.md). Adding a knob means adding its registry entry (the `every_knob_is_documented` test requires a row there).
+
+## Measuring a profile
+
+```bash
+mlxcel tune --serving -m models/<model> --parallel 64 --ctx-size 131072
+```
+
+Each candidate is a fresh `mlxcel serve` child (the knobs are read once per process) driven by a built-in streaming load: `--clients` concurrent clients (default `--parallel`), `--prompts` requests (default twice the clients), prompts of about `--input-len` tokens made of random words that share no prefix, `--output-len` greedy tokens with `ignore_eos`. One round of requests warms each child before it is measured. The search is coordinate descent from the defaults: each knob tries its values on top of the best set so far, and a value is kept only when output tokens per second improve by more than `--min-gain` (1.5%). The winner and the defaults are then measured again, and the winner is written only if the two-run means still differ by the gain; otherwise the profile records the defaults. Knobs that change arithmetic are left out unless `--include-numeric` is given, `--knob NAME` restricts the search, `--serve-arg` passes extra arguments to every child, and `--dry-run` prints the plan.
+
+The profile goes to the user tuning directory (or `--output`), so the next start on this machine uses it. To share it, copy it into the model repository as `mlxcel-tuning.json`, into a `MLXCEL_TUNING_CATALOG` directory, or propose it for the built-in catalog with the measurement it records.
+
+A full search over the eight exact knobs on Gemma 4 31B NVFP4 at 64 clients takes about 30 server starts. When the output profile already holds kernel tactics (below), every serving child applies them, so the knobs are searched on top of the tuned kernels, and the written profile keeps them.
+
+## Kernel tactics in a profile
+
+Some launch parameters of mlxcel's CUDA kernels depend on how many rows a launch has (a decode step's batch, a prefill chunk's tokens) and on the device (its SM count, shared memory, clocks), so one process-wide value cannot be right everywhere. Each launcher reads a table keyed by (op, geometry, row bucket) before falling back to its built-in rule (`src/lib/mlxcelverse/kernels/kernel_tactics.h`). Rows round up to the next power of two, so an entry for 64 rows serves 33 to 64; a bucket with no entry keeps the rule, and an explicitly set environment variable for the same knob still wins.
+
+| Op | Geometry | Values | Replaces |
+|---|---|---|---|
+| `head_norm_rope_hpb` | heads, head dim | 1, 2, 4, 8 | 4 heads a block (`MLXCEL_HEAD_NORM_ROPE_HPB`) |
+| `paged_ring_group` | GQA group, head dim | divisors of the group up to 8 | the largest such divisor |
+| `paged_ring_splits` | GQA group, head dim | 1 to 256 | one wave of CTAs |
+| `paged_ring_narrow` | GQA group, head dim | 0, 1 | narrow ring beyond one wave (`MLXCEL_PAGED_RING_NARROW`) |
+| `paged_ring_w3` | GQA group, head dim 256 | 0, 1 | the whole-wave rule of Step 96 (`MLXCEL_PAGED_RING_W3`) |
+| `gemma_norm_lane` | hidden width | 0, 1 | lane layout from 128 rows (`MLXCEL_GEMMA_NORM_LANE_ROWS`) |
+| `affine_qmv_layout` | weight shape, `(N / 16) << 10 \| (K / 128)` | 21, 22, 41, 42, 81, 82, 83, 84, 161, 162, 321 (10 x warps + steps a load) | eight warps from 512 blocks of 16 rows, else sixteen (`MLXCEL_AFFINE_QMV_TC_CONFIG`) |
+
+The `paged_ring_*` ops are the FP8 paged decode tensor-core ring (`paged_decode_split.cpp`). A profile lists entries as `"kernel_tactics": [{"op": "paged_ring_narrow", "geometry": 131328, "rows": 1, "value": 1}, ...]` (geometry is `heads_or_group << 16 | head_dim`). `affine_qmv_layout` is the block layout of the affine 4-bit tensor-core matrix-vector kernel (`affine_qmv_tc` in the CUDA overlay's `qmm/qmv.cu`); its entries use `rows` 1, and the launcher reads that entry for every row count from 1 to 64, so a shape keeps one layout and a row's result stays independent of the batch. Entries are validated like knobs (known op, allowed value, power-of-two bucket) and applied only from a profile that names the device arch it was measured on.
+
+```bash
+mlxcel tune --kernels -m models/<model> --parallel 64
+```
+
+measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), the Gemma norms at the hidden width, and, for an affine 4-bit checkpoint, the affine tensor-core kernel at each dense projection shape (q, k/v, o, gate/up, down, vocabulary), for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The affine layout is the exception: every layout sums the same products in fp32 in another order, so none is bit-identical to another, and a layout is admitted when each output is within one bf16 rounding step (2^-7 relative, plus 1e-4 of the largest output) of the rule's. One layout serves all row counts, so a candidate is timed over the whole decode bucket set at once, one launch of each row count per sample. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.

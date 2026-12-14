@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "sampling_rejection.h"
+#include "sampling.h" // sample_key_override
 #include "gpu_backend.h"
 #include "kernel_port.h"
 #include "sampling_rejection_hip.h"
@@ -847,7 +848,7 @@ RejectionSampleResult rejection_sample(
     // therefore advances the shared random state once and
     // `mlx::core::random::seed(...)` reproduces it. Two u32 words are the
     // Philox key; the counter carries the (round, row) pair.
-    auto rng_key = mlx::core::random::bits(Shape{2}, 4);
+    auto rng_key = mlx::core::random::bits(Shape{2}, 4, sample_key_override());
 
     // `ProbsType`/`DrawType`/`ParamsType` key the JIT cache on the input
     // dtypes and are deliberately unreferenced by the kernel body (issue

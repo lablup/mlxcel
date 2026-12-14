@@ -328,7 +328,7 @@ fn a_failed_forward_is_engine_error_forward() {
         .expect("a failed verify forward fails the verify");
     assert!(matches!(err, EngineError::Forward(_)), "{err}");
     let err = engine
-        .prefill_cohort(&[a, b], &pair, None)
+        .prefill_cohort(&[a, b], &pair, None, None)
         .err()
         .expect("a failed cohort forward fails the cohort");
     assert!(matches!(err, EngineError::Forward(_)), "{err}");
@@ -962,7 +962,7 @@ fn prefill_cohort_covers_every_row() {
     let a = engine.open(SequenceSpec::default()).unwrap();
     let b = engine.open(SequenceSpec::default()).unwrap();
     let input = from_slice_i32(&[1, 2, 3, 4, 5, 0], &[2, 3]);
-    let logits = engine.prefill_cohort(&[a, b], &input, None).unwrap();
+    let logits = engine.prefill_cohort(&[a, b], &input, None, None).unwrap();
     assert_eq!(ffi::array_shape(&logits), vec![2, 3, 8]);
     assert_eq!(seq_len(&engine, a), 3);
     assert_eq!(seq_len(&engine, b), 3);
