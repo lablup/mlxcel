@@ -869,11 +869,13 @@ async fn ui_catalog_refresh(State(state): State<RouterServerState>) -> Response 
                 return;
             }
         };
-        catalog_cache.clear();
         let pool_for_rescan = pool.clone();
         let result = tokio::task::spawn_blocking(move || pool_for_rescan.rescan()).await;
         match result {
             Ok(Ok(())) => {
+                // Not before the rescan: a failed one must leave the baseline
+                // of the next refresh in place.
+                catalog_cache.clear();
                 let after = match catalog_signatures_blocking(
                     pool.clone(),
                     catalog_cache.clone(),

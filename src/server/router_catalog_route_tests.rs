@@ -45,6 +45,12 @@ async fn paginate_catalog_ids(app: Router) -> BTreeSet<String> {
 }
 
 async fn wait_for_refresh_success(app: Router, operation_id: &str) -> serde_json::Value {
+    let body = wait_for_refresh_end(app, operation_id).await;
+    assert_eq!(body["state"], "succeeded", "{body}");
+    body
+}
+
+async fn wait_for_refresh_end(app: Router, operation_id: &str) -> serde_json::Value {
     for _ in 0..100 {
         let (status, body) = send(
             app.clone(),
@@ -55,7 +61,7 @@ async fn wait_for_refresh_success(app: Router, operation_id: &str) -> serde_json
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        if body["state"] == "succeeded" {
+        if body["state"] == "succeeded" || body["state"] == "failed" {
             return body;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -74,6 +80,11 @@ async fn small_catalog_page(app: Router) -> serde_json::Value {
 }
 
 async fn refresh_catalog(app: Router) -> serde_json::Value {
+    let operation_id = start_refresh(app.clone()).await;
+    wait_for_refresh_success(app, &operation_id).await
+}
+
+async fn start_refresh(app: Router) -> String {
     let (status, accepted) = send(
         app.clone(),
         Method::POST,
@@ -83,11 +94,10 @@ async fn refresh_catalog(app: Router) -> serde_json::Value {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    let operation_id = accepted["operation_id"]
+    accepted["operation_id"]
         .as_str()
         .expect("operation id")
-        .to_string();
-    wait_for_refresh_success(app, &operation_id).await
+        .to_string()
 }
 
 fn item_by_inference_id<'a>(
@@ -351,6 +361,38 @@ async fn refresh_counts_each_changed_model_once() {
     assert_eq!(refresh_counts(&app).await, (3, 1), "removed model");
 
     assert_eq!(refresh_counts(&app).await, (3, 0), "nothing left to report");
+}
+
+/// An edit stays reportable until a refresh has reported it.
+#[tokio::test]
+async fn refresh_counts_an_edit_after_a_reload_or_a_failed_refresh() {
+    let root = temp_models_dir("ui-catalog-pending-edit");
+    for name in ["alpha", "beta"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let app = models_dir_app(&root);
+    small_catalog_page(app.clone()).await;
+
+    add_catalog_model(&root, "alpha", "qwen2");
+    let (status, models) = send(
+        app.clone(),
+        Method::GET,
+        "/models?reload=1",
+        "",
+        Some(ROUTER_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert_eq!(refresh_counts(&app).await, (2, 1), "reload");
+
+    add_catalog_model(&root, "beta", "qwen2");
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).expect("move models dir away");
+    let operation_id = start_refresh(app.clone()).await;
+    let failed = wait_for_refresh_end(app.clone(), &operation_id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    std::fs::rename(&away, &root).expect("restore models dir");
+    assert_eq!(refresh_counts(&app).await, (2, 1), "failed refresh");
 }
 
 #[tokio::test]
