@@ -1416,3 +1416,6 @@ mod residual;
 
 #[path = "incremental_divergence_tests.rs"]
 mod divergence;
+
+#[path = "incremental_thinking_tests.rs"]
+mod thinking_residuals;

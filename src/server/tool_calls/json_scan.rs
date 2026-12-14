@@ -363,8 +363,10 @@ pub(super) fn object_members(text: &str) -> Option<Vec<(Option<String>, &str)>> 
 }
 
 /// The raw text of the first member named `key` in the JSON object `text`:
-/// a repeated call key keeps its first value (`json_calls::call_member`,
-/// #4040).
+/// a repeated call key keeps its first value (#4040). The parsers read every
+/// member in one walk through `json_calls::CallObject` (#4044); the tests
+/// pin the member rule here.
+#[cfg(test)]
 pub(super) fn raw_member<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     object_members(text)?
         .into_iter()

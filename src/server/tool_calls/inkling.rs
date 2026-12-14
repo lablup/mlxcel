@@ -27,7 +27,7 @@
 
 use std::ops::Range;
 
-use super::json_calls::call_member;
+use super::json_calls::CallObject;
 use super::types::ParsedToolCall;
 
 pub(super) const MESSAGE: &str = "<|message_model|>";
@@ -127,8 +127,9 @@ fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
     let value: serde_json::Value = serde_json::from_str(body.trim())
         .map_err(|error| format!("invalid invoke JSON: {error}"))?;
     // A repeated `name` keeps its first value, as the streamer reads it
-    // (`json_calls::call_member`, #4040).
-    let name = call_member(&value, Some(body), "name");
+    // (`json_calls::CallObject`, #4040).
+    let call = CallObject::new(&value, Some(body));
+    let name = call.member("name");
     let name = name
         .as_deref()
         .and_then(serde_json::Value::as_str)
@@ -136,7 +137,7 @@ fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
         .ok_or("invoke requires a nonempty string name")?;
     // A repeated `args` keeps its first value too: the streamer has sent
     // the first one's text as the call's arguments (#4040).
-    let arguments = match call_member(&value, Some(body), "args") {
+    let arguments = match call.member("args") {
         None => serde_json::Value::Object(serde_json::Map::new()),
         Some(args) if args.is_object() => args.into_owned(),
         Some(_) => return Err("invoke args must be an object".into()),
