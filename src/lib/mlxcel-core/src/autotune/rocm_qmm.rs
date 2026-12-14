@@ -98,6 +98,7 @@ fn overridden(key: &str) -> bool {
         "MLX_ROCM_NVFP4_",
         "MLX_ROCM_FORCE_",
         "MLX_ROCM_HIPBLAS",
+        "MLX_ROCM_GEMM_BF16",
         "MLX_ROCM_ROCBLAS",
     ]
     .iter()
