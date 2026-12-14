@@ -99,28 +99,26 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
     static_assert(dim % (uint32_t)NR == 0u, "rows are whole 16-byte vectors");
     __shared__ float red[32];
     __shared__ AlignedVector<T, NR> xs[pt == 1u ? lanes * chunks : 1u];
-    auto cta = cooperative_groups::this_thread_block();
-    auto warp = cooperative_groups::tiled_partition<32>(cta);
+    const uint32_t wrank = threadIdx.x % 32u;
+    const uint32_t wgroup = threadIdx.x / 32u;
     auto block_sum = [&](float acc) -> float {
-        float r = cooperative_groups::reduce(
-            warp, acc, cooperative_groups::plus<float>());
+        float r = mlxcel_warp_sum(acc);
         if constexpr (lanes > 32u) {
-            if (warp.thread_rank() == 0 && warp.meta_group_rank() < lanes / 32u) {
-                red[warp.meta_group_rank()] = r;
+            if (wrank == 0 && wgroup < lanes / 32u) {
+                red[wgroup] = r;
             }
-            cta.sync();
-            r = warp.thread_rank() < lanes / 32u ? red[warp.thread_rank()] : 0.0f;
-            r = cooperative_groups::reduce(
-                warp, r, cooperative_groups::plus<float>());
+            __syncthreads();
+            r = wrank < lanes / 32u ? red[wrank] : 0.0f;
+            r = mlxcel_warp_sum(r);
         }
-        cta.sync();
+        __syncthreads();
         return r;
     };
     auto sumsq = [&](const AlignedVector<T, NR>* x) -> float {
         float acc = 0.0f;
         if constexpr (pt == 1u) {
             xs[lid] = x[0];
-            cta.sync();
+            __syncthreads();
             if (lid < lanes) {
                 #pragma unroll
                 for (uint32_t i = 0; i < chunks; i++) {
@@ -178,7 +176,7 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
     // from global memory in the same lane and chunk order as `sumsq`, after
     // a barrier, so a row this block has just written is visible to it.
     auto sumsq_g = [&](const T* p) -> float {
-        cta.sync();
+        __syncthreads();
         float acc = 0.0f;
         if (lid < lanes) {
             #pragma unroll 1
@@ -421,8 +419,16 @@ constexpr const char* GEMMA_NORM_ADD_SCALE_NORM_BODY = R"(
 )";
 
 constexpr const char* GEMMA_NORM_HEADER = R"(
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
+__device__ __forceinline__ float mlxcel_warp_sum(float v) {
+    // Butterfly over the 32 lanes with __shfl_xor_sync, the same order and
+    // operand order as cooperative_groups::reduce on a 32-wide tile (no
+    // toolkit header needed at run time, see scripts/ci/check_nvrtc_headers.py).
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        v = v + __shfl_xor_sync(0xffffffffu, v, m);
+    }
+    return v;
+}
 )";
 
 int float_bits(float f) {
