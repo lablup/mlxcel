@@ -62,7 +62,7 @@ fn the_search_space_follows_device_checkpoint_and_numerics() {
     };
     let apple_knobs = names(search_space(&[], false, &apple, &affine).unwrap());
     assert!(
-        apple_knobs.iter().all(|k| !k.starts_with("MLXCEL_SDPA")),
+        apple_knobs.iter().all(|k| !k.contains("SDPA")),
         "{apple_knobs:?}"
     );
     assert!(apple_knobs.contains(&"MLXCEL_PREFILL_CHUNK"));
