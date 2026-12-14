@@ -1269,3 +1269,27 @@ fn a_granite_response_keeps_a_bare_block_from_streaming() {
         assert_eq!(assert_no_orphan(&text), 1, "{text:?}");
     }
 }
+
+/// The final parse finds Granite's `<response>` anywhere before the first
+/// bare block, so the streamer does too: inside a region another mode reads
+/// (a DSML block that yields no call), and split around a thinking block the
+/// final parse strips (#3968).
+#[test]
+fn a_granite_response_outside_the_outer_scan_keeps_a_bare_block_from_streaming() {
+    let bare = "<function=get_weather><parameter=city>Seoul</parameter></function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for lead in [
+        "<\u{ff5c}DSML\u{ff5c}tool_calls><response></\u{ff5c}DSML\u{ff5c}tool_calls> ",
+        "<respo<think>x</think>nse> ",
+    ] {
+        let text = format!("{lead}{bare} {hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        assert_eq!(
+            parsed.tool_calls[0].arguments, r#"{"city": "Paris"}"#,
+            "{text:?}"
+        );
+        assert_no_orphan(&text);
+    }
+}

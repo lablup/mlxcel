@@ -231,6 +231,10 @@ pub struct IncrementalToolCallStreamer {
     /// [`GRANITE_RESPONSE`] came before any Qwen3-Coder call: a bare
     /// `<function=` opener is text from here on.
     bare_openers_are_text: bool,
+    /// The last visible bytes consumed, short of a whole
+    /// [`GRANITE_RESPONSE`], so a marker split across steps (or across a
+    /// thinking block the final parse strips) is still found.
+    visible_tail: Vec<u8>,
     /// Families that can no longer add a call, because a call the final
     /// dispatcher prefers to theirs came first, even one that is invalid or
     /// names an unknown tool: a first `<tool_call>` body that is not
@@ -281,6 +285,7 @@ impl IncrementalToolCallStreamer {
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
             bare_openers_are_text: false,
+            visible_tail: Vec::new(),
             locked_out: Vec::new(),
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
@@ -407,6 +412,7 @@ impl IncrementalToolCallStreamer {
                     consumed
                 };
                 self.dsml_bytes_left = self.dsml_bytes_left.saturating_sub(visible.len());
+                self.note_visible(consumed);
             }
             self.mode = mode;
             match progress {
@@ -431,6 +437,37 @@ impl IncrementalToolCallStreamer {
             self.literal_spans.pop_front();
         }
         std::mem::take(&mut self.events)
+    }
+
+    /// Find [`GRANITE_RESPONSE`] in visible text consumed by any mode, not
+    /// only the outer scan: the final parse looks for it anywhere before the
+    /// reply's first bare call (`bare_call_owns_reply`), including inside a
+    /// DSML or other region that yields no call (#3968). Reads a few bytes
+    /// past the seam plus one substring search per step, so it stays linear.
+    fn note_visible(&mut self, consumed: &str) {
+        const KEEP: usize = GRANITE_RESPONSE.len() - 1;
+        if self.bare_openers_are_text || self.qwen_calls > 0 {
+            return;
+        }
+        let bytes = consumed.as_bytes();
+        let mut seam = std::mem::take(&mut self.visible_tail);
+        seam.extend_from_slice(&bytes[..bytes.len().min(KEEP)]);
+        if consumed.contains(GRANITE_RESPONSE)
+            || seam
+                .windows(GRANITE_RESPONSE.len())
+                .any(|w| w == GRANITE_RESPONSE.as_bytes())
+        {
+            self.bare_openers_are_text = true;
+            return;
+        }
+        if bytes.len() >= KEEP {
+            seam.clear();
+            seam.extend_from_slice(&bytes[bytes.len() - KEEP..]);
+        } else {
+            let excess = seam.len().saturating_sub(KEEP);
+            seam.drain(..excess);
+        }
+        self.visible_tail = seam;
     }
 
     fn is_literal_at(&self, pos: usize) -> bool {
