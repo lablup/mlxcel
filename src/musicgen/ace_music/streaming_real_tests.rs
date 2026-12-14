@@ -323,6 +323,6 @@ fn the_estimate_covers_the_peak_of_streamed_songs() {
             song.tokens.len(),
             estimate.total_bytes
         );
-        assert!(estimate.total_bytes >= peak as u64, "{peak}");
+        assert!(estimate.total_bytes >= peak, "{peak}");
     }
 }
