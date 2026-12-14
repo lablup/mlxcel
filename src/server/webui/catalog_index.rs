@@ -24,7 +24,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::models::VLM_VISION_WEIGHT_PREFIXES;
+use crate::models::{INKLING2_TARGET_PREFIXES, VLM_VISION_WEIGHT_PREFIXES};
 
 use super::catalog_types::MAX_DISK_FILES;
 
@@ -61,6 +61,7 @@ pub(super) struct WeightKeyFacts {
     pub(super) inkling_mtp: bool,
     pub(super) inkling_target: bool,
     pub(super) inkling_vision: bool,
+    pub(super) inkling2_target: bool,
     pub(super) kimi_k3_vision: bool,
     pub(super) vlm_vision: bool,
 }
@@ -79,6 +80,7 @@ impl WeightKeyFacts {
             || key == "model.embed_tokens.weight"
             || under(&["model.llm.layers.", "model.layers."]);
         self.inkling_vision |= under(&["model.visual."]);
+        self.inkling2_target |= under(INKLING2_TARGET_PREFIXES);
         self.kimi_k3_vision |= under(&["vision_tower."]);
         self.vlm_vision |= under(VLM_VISION_WEIGHT_PREFIXES);
     }

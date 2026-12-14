@@ -149,10 +149,30 @@ fn tensor_names_answer_the_detection_questions() {
             "{key}"
         );
     }
+    assert_eq!(
+        facts("model.llm.layers.0.a"),
+        WeightKeyFacts {
+            inkling_target: true,
+            inkling2_target: true,
+            ..Default::default()
+        }
+    );
+    for key in [
+        "model.language_model.layers.0.a",
+        "language_model.model.layers.0.a",
+    ] {
+        assert_eq!(
+            facts(key),
+            WeightKeyFacts {
+                inkling2_target: true,
+                ..Default::default()
+            },
+            "{key}"
+        );
+    }
     for key in [
         "model.llm.embed.weight",
         "model.embed_tokens.weight",
-        "model.llm.layers.0.a",
         "model.layers.0.a",
     ] {
         assert_eq!(

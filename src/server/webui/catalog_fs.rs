@@ -302,7 +302,7 @@ fn push_path_state(facts: &mut Vec<String>, label: &str, path: &Path) {
     facts.push(format!("{label}:{kind}:{}:{mtime}", meta.len()));
 }
 
-fn bounded_read_dir_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn bounded_read_dir_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
     let entries =
         fs::read_dir(path).map_err(|err| format!("{} is unreadable: {err}", path_label(path)))?;
     let mut paths = Vec::new();

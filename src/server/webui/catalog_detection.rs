@@ -23,6 +23,7 @@ use crate::models::{
 };
 
 use super::catalog_files::{IndexFile, read_bounded};
+use super::catalog_fs::bounded_read_dir_paths;
 use super::catalog_index::WeightKeyFacts;
 use super::catalog_types::MAX_SIDECAR_BYTES;
 
@@ -70,6 +71,23 @@ impl ModelDetectionProbes for BoundedCatalogDetectionProbes<'_> {
             "Inkling MTP-vs-target classification requires a bounded SafeTensors index",
         )?;
         Ok(keys.inkling_mtp && !keys.inkling_target)
+    }
+
+    /// Decided without shard headers: the head is the only weight file, and no
+    /// index names a decoder layer.
+    fn inkling2_dir_is_mtp_only(&self, model_path: &Path) -> bool {
+        let head = model_path.join("mtp.safetensors");
+        let index_allows = match self.index.weight_keys() {
+            Ok(keys) => keys.is_none_or(|keys| !keys.inkling2_target),
+            Err(_) => false,
+        };
+        index_allows
+            && regular_file_exists(&head)
+            && bounded_read_dir_paths(model_path).is_ok_and(|entries| {
+                entries.iter().all(|entry| {
+                    *entry == head || entry.extension().is_none_or(|ext| ext != "safetensors")
+                })
+            })
     }
 
     fn inkling_has_vision_weights(

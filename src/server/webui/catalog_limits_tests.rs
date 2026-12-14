@@ -296,6 +296,40 @@ fn reasons_that_quote_file_content_fit_the_schema_limit() {
     }
 }
 
+/// Detection must decide an Inkling 2 MTP head without the unbounded index and
+/// header readers: the shard here has no readable header.
+#[test]
+fn inkling2_mtp_head_is_decided_from_names_alone() {
+    let root = temp_dir("inkling2");
+    let dir = write_model(&root, "head", "inkling2");
+    fs::rename(dir.join("model.safetensors"), dir.join("mtp.safetensors")).unwrap();
+    let architecture = || project("head", dir.clone())["metadata"]["architecture"].clone();
+    assert!(architecture().is_null());
+    let reason = support(&project("head", dir.clone()))["architecturally_supported_reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.contains("only an Inkling 2 MTP head"), "{reason}");
+
+    // A target layer in the index, even of a missing shard, or another weight
+    // file makes it a target model.
+    let index = |tensor: &str| json!({"weight_map": {tensor: "model.safetensors"}}).to_string();
+    fs::write(dir.join(INDEX), index("layers.0.weight")).unwrap();
+    assert!(architecture().is_null());
+    fs::write(dir.join(INDEX), index("model.llm.layers.0.weight")).unwrap();
+    assert!(architecture().is_string());
+    fs::remove_file(dir.join(INDEX)).unwrap();
+    fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+    assert!(architecture().is_string());
+
+    // An unusable index keeps the config's answer.
+    fs::remove_file(dir.join("model.safetensors")).unwrap();
+    write_sparse(&dir.join(INDEX), MAX_INDEX_BYTES + 1);
+    let entry = project("head", dir.clone());
+    assert!(entry["metadata"]["architecture"].is_string());
+    assert_eq!(support(&entry)["metadata_too_large"], true);
+}
+
 /// The larger config limit must not let one string grow the cached entry or
 /// break the response schema.
 #[test]
