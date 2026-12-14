@@ -148,7 +148,7 @@ The audio is written as the decoder gives it, as 16-bit samples. Only a song who
 
 ## Time and memory
 
-Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint and the default settings:
+Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint, the default settings and `--draft off`:
 
 | | 60 s instrumental | 600 s instrumental |
 |---|---|---|
@@ -160,6 +160,8 @@ Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint and the de
 | Decoder | 4.3 s | 42.1 s |
 | Peak memory (MLX) | 8.9 GiB | 9.8 GiB |
 | `--estimate-memory` | 10.2 GiB | 11.6 GiB |
+
+With drafting, the same two requests took 1.2 s, 4.5 s and 8.8 s for plan, score and music of the 60 s song, and 1.2 s, 23.5 s and 88.8 s for the 600 s song. These are other songs than in the table: the long one has 14,151 music tokens. The drafter adds memory: the peak was 10.5 GiB and 11.5 GiB, and the estimate 12.4 GiB and 13.9 GiB.
 
 The server's default timeout of 1,800 s is more than six times what the longest song took here. Raise `--music-request-timeout-secs` on a slower machine, or when several songs wait for each other: the time in the queue counts.
 
