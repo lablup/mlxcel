@@ -93,8 +93,14 @@ pub(crate) fn search_space<'a>(
         return args_knobs
             .iter()
             .map(|name| {
-                mlxcel_core::autotune::catalog::knob(name)
-                    .with_context(|| format!("--knob {name}: not a tunable knob"))
+                let k = mlxcel_core::autotune::catalog::knob(name)
+                    .with_context(|| format!("--knob {name}: not a tunable knob"))?;
+                if device.arch.as_deref().is_some_and(|a| a.starts_with("gfx"))
+                    && (!knob_applies(k, device, model) || (k.changes_numerics && !include_numeric))
+                {
+                    bail!("--knob {name} is unavailable for this ROCm tuning run");
+                }
+                Ok(k)
             })
             .collect();
     }
@@ -454,24 +460,43 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let device = DeviceSignature::current();
     let knobs = search_space(&args.knobs, args.include_numeric, &device, &model_sig)?;
+    if !args.dry_run
+        && mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Rocm
+    {
+        // Child parallelism is explicit, so unified KV is opt-in. Use the
+        // more conservative full-window estimate for any override spelling.
+        let unified = std::env::var_os("LLAMA_ARG_KV_UNIFIED").is_some()
+            || args
+                .serve_args
+                .iter()
+                .any(|arg| arg.starts_with("--kv-unified"));
+        mlxcel::server::rocm_serving_budget(
+            &model,
+            args.parallel as usize,
+            args.ctx_size as usize,
+            unified,
+        )
+        .map_err(|why| anyhow::anyhow!("ROCm serving preflight: {why}"))?;
+    }
     let output = profile_output(args, &device, &model_sig)?;
     let log_dir = std::env::temp_dir().join(format!("mlxcel-tune-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
     // Kernel tactics measured earlier (`--kernels`) stay in the profile and
     // apply to every serving arm.
-    let kernel_tactics = existing_profile(&output, &device, &model_sig)
-        .map(|p| p.kernel_tactics)
+    let (kernel_tactics, rocm_qmm) = existing_profile(&output, &device, &model_sig)
+        .map(|p| (p.kernel_tactics, p.rocm_qmm))
         .unwrap_or_default();
-    let child = if kernel_tactics.is_empty() {
+    let child = if kernel_tactics.is_empty() && rocm_qmm.is_none() {
         None
     } else {
         let mut p = empty_profile(&device, &model_sig);
         p.kernel_tactics = kernel_tactics.clone();
+        p.rocm_qmm = rocm_qmm.clone();
         let path = log_dir.join("kernel-tactics.json");
         std::fs::write(&path, serde_json::to_string_pretty(&p)?)?;
         println!(
             "  serving arms apply the {} kernel tactics already in {}",
-            kernel_tactics.len(),
+            kernel_tactics.len() + rocm_qmm.as_ref().map_or(0, |q| q.cells.len()),
             output.display()
         );
         Some(path)
@@ -551,6 +576,7 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     }
     let profile = TuningProfile {
         kernel_tactics,
+        rocm_qmm,
         workload: Some(Workload {
             parallel: Some(args.parallel),
             concurrency: Some(args.concurrency()),

@@ -190,3 +190,29 @@ fn hip_head_tuning_rejects_fixed_or_unsupported_layouts() {
         assert!(hip_norm_shapes(&mut heads, &mut Some(w), false, true).is_err());
     }
 }
+
+#[test]
+fn rocm_qmm_exact_qwen_kv_and_nvfp4_mlp_only() {
+    let qwen = json!({"hidden_size":4096,"num_attention_heads":32,"num_key_value_heads":8,
+        "head_dim":128,"quantization":{"bits":4,"group_size":64}});
+    assert_eq!(
+        rocm_shapes(&qwen, "affine4", 9, true),
+        [Shape {
+            m: 9,
+            n: 1024,
+            k: 4096,
+            group: 64
+        }]
+    );
+    assert!(rocm_shapes(&qwen, "mxfp4", 9, true).is_empty());
+    let gemma = json!({"text_config":{"hidden_size":5376,"intermediate_size":21504}});
+    assert_eq!(
+        rocm_shapes(&gemma, "nvfp4", 16, true),
+        [Shape {
+            m: 16,
+            n: 21504,
+            k: 5376,
+            group: 16
+        }]
+    );
+}

@@ -1011,7 +1011,8 @@ impl Default for GatedDeltaOptions {
 /// `beta_scale == 1.0` skips the multiply, so the default path stays
 /// byte-identical to the pre-options `sigmoid(b)` call.
 ///
-/// Used by: [`gated_delta_update_with_options`]
+/// Used by: [`gated_delta_update_with_options`],
+/// [`gated_delta_update_chain_parity_with_options`]
 pub(crate) fn scaled_beta(b: &MlxArray, beta_scale: f32) -> UniquePtr<MlxArray> {
     let beta = mlxcel_core::sigmoid(b);
     if beta_scale == 1.0 {
@@ -1167,9 +1168,8 @@ pub fn gated_delta_update_with_lower_bound(
 /// every in-block step, making `T = K` bit-equal to `K` consecutive `T = 1`
 /// calls. For `T = 1` it is byte-identical to [`gated_delta_update`].
 ///
-/// Used by: `Qwen35GatedDeltaNet::forward_hidden_internal_with_capture`
-/// (the speculative verify pass), `Qwen35Model::rollback_speculative_cache`
-/// (the GDN replay).
+/// Used by: the parity tests; Qwen3.5 calls
+/// [`gated_delta_update_chain_parity_with_options`].
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_chain_parity(
     q: &MlxArray,
@@ -1182,8 +1182,45 @@ pub fn gated_delta_update_chain_parity(
     state: Option<&MlxArray>,
     mask: Option<&MlxArray>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-    let beta = mlxcel_core::sigmoid(b);
-    let g = compute_g(a_log, a, dt_bias);
+    gated_delta_update_chain_parity_with_options(
+        q,
+        k,
+        v,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        state,
+        mask,
+        GatedDeltaOptions::default(),
+    )
+}
+
+/// [`gated_delta_update_chain_parity`] for a layer that runs with options.
+///
+/// With `preserve_precision` a decode step keeps the state in float32, so a
+/// block must too: the precise Metal kernel carries and stores float32 and
+/// needs no rounding between steps, and the ops fallback runs a short block as
+/// the same precise single steps. The default options are
+/// [`gated_delta_update_chain_parity`] exactly.
+///
+/// Used by: Qwen3.5 (the verify pass and the rollback replay),
+/// [`gated_delta_update_chain_parity`]
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_update_chain_parity_with_options(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    a: &MlxArray,
+    b: &MlxArray,
+    a_log: &MlxArray,
+    dt_bias: &MlxArray,
+    state: Option<&MlxArray>,
+    mask: Option<&MlxArray>,
+    options: GatedDeltaOptions,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let beta = scaled_beta(b, options.beta_scale);
+    let g = compute_g_lower_bounded(a_log, a, dt_bias, options.lower_bound);
     gated_delta_ops_with_parity(
         q,
         k,
@@ -1193,7 +1230,7 @@ pub fn gated_delta_update_chain_parity(
         state,
         mask,
         chain_parity_enabled(),
-        false,
+        options.preserve_precision,
     )
 }
 

@@ -54,7 +54,7 @@ fn prefill_scatter() -> Option<PrefillScatter> {
 // Inputs are staged once per slab for both sides. When a slab receives a
 // contiguous interval of source tokens (including every single-slab cohort),
 // narrowing the source is a view. Only interleaved slabs need a gather.
-struct HipRows {
+pub(super) struct HipRows {
     destinations: cxx::UniquePtr<MlxArray>,
     sources: Option<cxx::UniquePtr<MlxArray>>,
     first: i32,
@@ -62,7 +62,7 @@ struct HipRows {
 }
 
 impl HipRows {
-    fn new(pairs: &MlxArray, first: i32, count: i32, consecutive: bool) -> Self {
+    pub(super) fn new(pairs: &MlxArray, first: i32, count: i32, consecutive: bool) -> Self {
         let column = |i| ffi::reshape(&ffi::slice(pairs, &[0, i], &[count, i + 1]), &[count]);
         Self {
             destinations: column(1),
@@ -72,7 +72,7 @@ impl HipRows {
         }
     }
 
-    fn write(&self, slab: &MlxArray, rows: &MlxArray) -> cxx::UniquePtr<MlxArray> {
+    pub(super) fn write(&self, slab: &MlxArray, rows: &MlxArray) -> cxx::UniquePtr<MlxArray> {
         let shape = ffi::array_shape(slab);
         let (h, d) = (shape[2], shape[3]);
         let src = match &self.sources {
@@ -276,7 +276,7 @@ impl PagedBlockPool {
     // pre-existing destination is a partial tail. Multiple owners of a tail
     // require enough live references for copy_on_write_block to split them.
     // Check all rows before settling any windows or acquiring any blocks.
-    fn hip_prefill_span_valid(
+    pub(super) fn hip_prefill_span_valid(
         &self,
         states: &[&mut PagedSequenceState],
         layer_idx: usize,

@@ -58,6 +58,14 @@ std::vector<array> moe_swiglu_sorted_vjp(
   throw std::runtime_error("moe_swiglu_sorted_vjp requires ROCm");
 }
 
+uint64_t qmm_tactic_caps() {
+  return 0;
+}
+
+bool qmm_tactic_set(int, int, int, int, int) {
+  return false;
+}
+
 bool quantized_matmul_runs_dequant_gemm(
     int,
     int,

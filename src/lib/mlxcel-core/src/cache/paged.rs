@@ -349,6 +349,7 @@ pub use window::REWIND_RESERVE_BLOCKS;
 
 #[path = "paged_batch_write.rs"]
 mod batch_write;
+pub(super) use batch_write::hip_decode_scatter_enabled;
 
 #[path = "paged_prefill_rows.rs"]
 mod prefill_rows;

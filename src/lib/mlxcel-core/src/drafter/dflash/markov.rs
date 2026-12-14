@@ -251,8 +251,15 @@ impl VanillaMarkovHead {
     /// through `d2t`), as a host-built id array or a device-side result;
     /// either way the gather runs on the device.
     pub fn transition_logits(&self, prev: &MlxArray) -> UniquePtr<MlxArray> {
-        let embedded = self.w1.forward(prev);
-        self.w2.forward(&embedded)
+        self.w2.forward(&self.embed_previous(prev))
+    }
+
+    /// What [`Self::transition_logits`] projects: the rank-wide embedding of
+    /// the previous token, a target id.
+    ///
+    /// Used by: [`super::restricted::RestrictedHead`]
+    pub fn embed_previous(&self, prev: &MlxArray) -> UniquePtr<MlxArray> {
+        self.w1.forward(prev)
     }
 
     /// Chain `base_logits` (`[1, gamma, draft_vocab]`) into `gamma`

@@ -95,11 +95,6 @@ pub(super) fn step_qwen(
             // more than `DECISION_WINDOW` bytes follow, and each step reads at
             // most that many bytes.
             if state.undecided_bare && st.qwen_calls == 0 {
-                // A `<response>` completed in the step that opened this block
-                // (across a stripped thinking block) makes it text too.
-                if st.bare_openers_are_text {
-                    return (Mode::Outer, Progress::Consumed(0));
-                }
                 match decide_bare(s, false, |_| true) {
                     None => {
                         state.phase = Phase::FunctionName;
