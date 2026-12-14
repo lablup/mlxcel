@@ -140,7 +140,9 @@ fn assert_streams_like_final(
     primed: bool,
 ) -> BTreeMap<usize, Call> {
     let tools = tools();
-    let parsed = parse_tool_calls(text, Some(&tools));
+    // The final parse gets the prompt state the streamer gets (#4067).
+    let parsed =
+        crate::server::tool_calls::parse_tool_calls_with_context(text, Some(&tools), primed);
     let mut first: Option<BTreeMap<usize, Call>> = None;
     for pieces in chunkings(text) {
         let (_, events) = feed_pieces(&pieces, &tools, choice, primed);
@@ -465,6 +467,30 @@ fn llama3_python_tag_and_bare_json_stream() {
     let bare = r#"{"name": "get_weather", "parameters": {"city": "Seoul"}}"#;
     let calls = assert_streams_like_final(bare, None, false);
     assert_eq!(calls[&0].arguments, r#"{"city": "Seoul"}"#);
+}
+
+/// A reply that is one bare JSON value streams every call the final parse
+/// returns, in every shape the stream filter holds as a call (#4067).
+#[test]
+fn whole_reply_bare_json_streams_every_final_call() {
+    for (text, count) in [
+        (r#"{"name": "get_time", "arguments": {"tz": "UTC"}}"#, 1),
+        (
+            r#"  {"name": "get_time", "parameters": {"tz": "UTC"}}  "#,
+            1,
+        ),
+        (
+            r#"[{"name": "get_time", "arguments": {}}, {"name": "get_weather", "arguments": {}}]"#,
+            2,
+        ),
+        (
+            r#"<think>r</think>{"name": "get_time", "arguments": {"tz": "UTC"}}"#,
+            1,
+        ),
+    ] {
+        let calls = assert_streams_like_final(text, None, false);
+        assert_eq!(calls.len(), count, "{text}");
+    }
 }
 
 #[test]

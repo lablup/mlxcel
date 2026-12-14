@@ -41,10 +41,11 @@ pub(crate) use inkling::{
 };
 pub(crate) use parser::parse_tool_calls_for_stream;
 pub use parser::{
-    clean_structural_tokens, content_with_thinking_block, generate_tool_call_id, parse_tool_calls,
-    parse_tool_calls_with_context, strip_answer_wrapper, thinking_marker_pair,
-    thinking_marker_pair_for_close,
+    clean_structural_tokens, clean_structural_tokens_with, content_with_thinking_block,
+    generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, strip_answer_wrapper,
+    thinking_marker_pair, thinking_marker_pair_for_close,
 };
+pub(crate) use thinking::lone_think_close;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 
 use super::types::request::{ChatCompletionRequest, Tool, ToolChoice};

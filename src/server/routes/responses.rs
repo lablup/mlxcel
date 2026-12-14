@@ -875,14 +875,14 @@ pub(crate) fn split_tool_reply_reasoning(
             if holds_calls {
                 None
             } else {
-                extract_reasoning_from_raw(raw)
+                extract_reasoning_from_raw(raw, primed_open_thinking)
             }
         })
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty());
     let visible_source = match parsed {
         Some(p) => p.content.clone(),
-        None => tool_calls::clean_structural_tokens(raw),
+        None => tool_calls::clean_structural_tokens_with(raw, primed_open_thinking),
     };
     // A primed thinking block that never closed is reasoning only: the
     // StreamFilter fallback above already returns all of it, so the visible
@@ -906,7 +906,11 @@ pub(crate) fn split_tool_reply_reasoning(
 /// inline `<think>...</think>` form and the open-primed close-only
 /// `<reasoning text></think>...` form. Returns `None` if no reasoning
 /// can be recovered.
-fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
+///
+/// The close-only form ends where the content cleanup cuts the reply
+/// (`tool_calls::lone_think_close`): with `primed` false, a close inside a
+/// call block is call text, not the end of reasoning (#4067).
+pub(super) fn extract_reasoning_from_raw(raw: &str, primed: bool) -> Option<String> {
     // Inline `<think>...</think>` block.
     if let Some(rest) = raw.strip_prefix("<think>")
         && let Some(end) = rest.find("</think>")
@@ -922,7 +926,7 @@ fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
     // emitted text begins with the reasoning trace followed by
     // `</think>`. Anything before the close tag is the reasoning chunk;
     // we ignore content past the tag (the visible text path handles it).
-    if let Some(end) = raw.find("</think>") {
+    if let Some(end) = tool_calls::lone_think_close(raw, primed) {
         let reason = raw[..end].trim();
         return if reason.is_empty() {
             None
