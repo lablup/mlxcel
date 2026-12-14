@@ -455,4 +455,56 @@ mod tests {
         assert!(!leading_value_is_call("{note}"));
         assert!(!leading_value_is_call("plain"));
     }
+
+    #[test]
+    fn a_call_object_reads_the_first_value_of_a_repeated_key() {
+        let raw = r#"{"name": "a", "arguments": {"x": 1}, "name": "b", "arguments": "{}"}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let call = CallObject::new(&value, Some(raw));
+        assert_eq!(call.raw("name"), Some(r#""a""#));
+        assert_eq!(call.member("name").unwrap().as_str(), Some("a"));
+        assert_eq!(
+            call.arguments_text("arguments").as_deref(),
+            Some(r#"{"x": 1}"#)
+        );
+        // Without source text the value serde kept is used.
+        let call = CallObject::new(&value, None);
+        assert_eq!(call.raw("name"), None);
+        assert_eq!(call.member("name").unwrap().as_str(), Some("b"));
+        assert_eq!(call.arguments_text("arguments").as_deref(), Some("{}"));
+        assert!(call.member("missing").is_none());
+    }
+
+    #[test]
+    fn call_object_arguments_text_accepts_objects_and_object_strings_only() {
+        let read = |raw: &str| {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            CallObject::new(&value, Some(raw)).arguments_text("arguments")
+        };
+        assert_eq!(
+            read(r#"{"arguments": {"a":  1}}"#).as_deref(),
+            Some(r#"{"a":  1}"#)
+        );
+        assert_eq!(
+            read(r#"{"arguments": "{\"a\": 1}"}"#).as_deref(),
+            Some(r#"{"a": 1}"#)
+        );
+        assert_eq!(read(r#"{"arguments": "text"}"#), None);
+        assert_eq!(read(r#"{"arguments": [1]}"#), None);
+        assert_eq!(read(r#"{"arguments": 3}"#), None);
+        assert_eq!(read(r#"{"name": "f"}"#), None);
+    }
+
+    #[test]
+    fn call_object_llama3_key_is_the_first_written() {
+        let key = |raw: &str, source: bool| {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            CallObject::new(&value, source.then_some(raw)).llama3_args_key()
+        };
+        let both = r#"{"arguments": {}, "parameters": {}}"#;
+        assert_eq!(key(both, true), "arguments");
+        assert_eq!(key(both, false), "parameters");
+        assert_eq!(key(r#"{"parameters": {}}"#, true), "parameters");
+        assert_eq!(key(r#"{"name": "f"}"#, true), "arguments");
+    }
 }

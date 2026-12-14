@@ -424,4 +424,57 @@ mod tests {
             calls
         );
     }
+
+    #[test]
+    fn a_close_inside_a_call_block_ends_no_reasoning_unless_primed() {
+        let call = r#"<tool_call>{"name": "f", "arguments": {"a": "</think>U"}}</tool_call>"#;
+        let none = BareSpans::default();
+        // Not primed: the close is argument text, so there is none outside.
+        assert_eq!(first_close_outside_calls(call, "</think>", none), None);
+        assert_eq!(strip_thinking_with(call, None, false, none), call);
+        // A close after the call counts, and a close before it ends the reasoning.
+        let text = format!("{call}x</think>A");
+        assert_eq!(
+            first_close_outside_calls(&text, "</think>", none),
+            Some(call.len() + 1)
+        );
+        assert_eq!(strip_thinking_with(&text, None, false, none), "A");
+        assert_eq!(
+            strip_thinking_with(&format!("r</think>{call}"), None, false, none),
+            call
+        );
+        // Primed: the first close ends the reasoning wherever it is.
+        assert_eq!(
+            strip_thinking_with(call, None, true, none),
+            "U\"}}</tool_call>"
+        );
+        // No close at all.
+        assert_eq!(first_close_outside_calls("plain", "</think>", none), None);
+    }
+
+    #[test]
+    fn a_close_inside_a_bare_span_is_call_text() {
+        let text = "A <function=f><parameter=a></think>U</parameter></function> B";
+        let open = text.find("<function").unwrap();
+        let end = text.find(" B").unwrap();
+        let spans = vec![Range { start: open, end }];
+        let bare = BareSpans::new(&spans);
+        assert_eq!(first_close_outside_calls(text, "</think>", bare), None);
+        assert_eq!(strip_thinking_with(text, None, false, bare), text);
+        // Without the span, the close is a lone close and strips the prefix.
+        assert_eq!(
+            strip_thinking_with(text, None, false, BareSpans::default()),
+            "U</parameter></function> B"
+        );
+        // A thinking block inside the span is call text too.
+        let text = "<function=f><think>x</think></function>";
+        let spans = vec![Range {
+            start: 0,
+            end: text.len(),
+        }];
+        assert_eq!(
+            strip_thinking_with(text, None, false, BareSpans::new(&spans)),
+            text
+        );
+    }
 }
