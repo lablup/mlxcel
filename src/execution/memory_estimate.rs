@@ -1392,6 +1392,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::TeleChat3 => "telechat3",
         ModelType::MiniCPM => "minicpm",
         ModelType::MiniCPM3 => "minicpm3",
+        ModelType::MiniCPM5Moe => "minicpm5_moe",
         ModelType::StableLM => "stablelm",
         ModelType::SmolLM3 => "smollm3",
         ModelType::Ministral3 => "ministral3",

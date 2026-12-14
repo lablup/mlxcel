@@ -266,6 +266,7 @@ pub enum LoadedModel {
     Ricursive(models::RicursiveWrapper),
     MiniCPM(models::MiniCPMModel),
     MiniCPM3(models::MiniCPM3Model),
+    MiniCPM5Moe(models::MiniCPM5MoeModel),
     StableLM(models::StableLMModel),
     SmolLM3(models::SmolLM3Model),
     // Sliding window model uses wrapper
@@ -491,6 +492,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Ricursive(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM3(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::MiniCPM5Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StableLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::SmolLM3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Ministral3(inner) => LanguageModel::$method(inner, $($arg),*),

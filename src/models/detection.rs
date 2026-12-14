@@ -1231,6 +1231,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "ricursive" => Ok(ModelType::Ricursive),
         "minicpm" => Ok(ModelType::MiniCPM),
         "minicpm3" => Ok(ModelType::MiniCPM3),
+        "minicpm5_moe" => Ok(ModelType::MiniCPM5Moe),
         "stablelm" => Ok(ModelType::StableLM),
         "smollm3" => Ok(ModelType::SmolLM3),
         "ministral3" => Ok(ModelType::Ministral3),

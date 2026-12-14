@@ -942,6 +942,7 @@ impl ModelType {
             ModelType::TeleChat3 => "telechat3",
             ModelType::MiniCPM => "minicpm",
             ModelType::MiniCPM3 => "minicpm3",
+            ModelType::MiniCPM5Moe => "minicpm5_moe",
             ModelType::StableLM => "stablelm",
             ModelType::SmolLM3 => "smollm3",
             ModelType::Ministral3 => "ministral3",
@@ -1195,6 +1196,7 @@ impl ModelType {
             | ModelType::PhiMoe
             | ModelType::Phixtral
             | ModelType::Step3p5
+            | ModelType::MiniCPM5Moe
             | ModelType::Flint
             | ModelType::MiMo
             | ModelType::MiMoV2Flash => "moe",
@@ -1406,6 +1408,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Ricursive => &["ricursive"],
         ModelType::MiniCPM => &["minicpm"],
         ModelType::MiniCPM3 => &["minicpm3"],
+        ModelType::MiniCPM5Moe => &["minicpm5_moe"],
         ModelType::StableLM => &["stablelm"],
         ModelType::SmolLM3 => &["smollm3"],
         ModelType::Ministral3 => &["ministral3"],
@@ -1610,6 +1613,7 @@ fn supports_turbo_kv(model_type: ModelType) -> bool {
             | ModelType::Qwen2
             | ModelType::Qwen3
             | ModelType::Qwen3Moe
+            | ModelType::MiniCPM5Moe
             | ModelType::Qwen3VL
             | ModelType::Qwen3VLMoe
             | ModelType::Qwen35

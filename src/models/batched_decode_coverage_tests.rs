@@ -220,6 +220,7 @@ const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "HyV4Model@src/models/hy_v4.rs",
     "Lfm3Model@src/models/lfm3.rs",
     "Llama4CxxModel@src/models/llama4.rs",
+    "MiniCPM5MoeModel@src/models/minicpm5_moe.rs",
     "MuseGlimmerTextWrapper@src/models/muse_glimmer.rs",
     "NemotronParseV35VlModel@src/vision/nemotron_parse_v35.rs",
     "OlmoHybridModel@src/models/olmo_hybrid.rs",

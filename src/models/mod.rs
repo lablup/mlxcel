@@ -308,6 +308,7 @@ pub mod mimo_v2_flash;
 pub(crate) mod mimo_v2_weights;
 pub mod minicpm;
 pub mod minicpm3;
+pub mod minicpm5_moe;
 pub mod minimax;
 pub mod minimax_m3;
 pub mod ministral3;
@@ -536,6 +537,7 @@ pub use mimo::MiMoModel;
 pub use mimo_v2_flash::MiMoV2FlashModel;
 pub use minicpm::MiniCPMModel;
 pub use minicpm3::MiniCPM3Model;
+pub use minicpm5_moe::MiniCPM5MoeModel;
 pub use minimax::MiniMaxModel;
 pub use minimax_m3::MiniMaxM3Model;
 pub use ministral3::{Ministral3Model, Ministral3Wrapper};
@@ -911,6 +913,7 @@ pub enum ModelType {
     TeleChat3, // TeleAI TeleChat3 (Llama-shaped dense decoder with YaRN RoPE scaling)
     MiniCPM,
     MiniCPM3,
+    MiniCPM5Moe,
     StableLM,
     SmolLM3,
     Ministral3,
@@ -1227,6 +1230,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::TeleChat3,
     ModelType::MiniCPM,
     ModelType::MiniCPM3,
+    ModelType::MiniCPM5Moe,
     ModelType::StableLM,
     ModelType::SmolLM3,
     ModelType::Ministral3,
@@ -1729,6 +1733,7 @@ impl ModelType {
             ModelType::Baichuan => ("Baichuan", "Specialized"),
             ModelType::MiniCPM => ("MiniCPM 1", "Specialized"),
             ModelType::MiniCPM3 => ("MiniCPM 3", "Specialized"),
+            ModelType::MiniCPM5Moe => ("MiniCPM5 MoE", "Specialized"),
             ModelType::SmolLM3 => ("SmolLM 3", "Specialized"),
             ModelType::MiMo => ("MiMo (multi-token prediction)", "Specialized"),
             ModelType::MiMoV2Flash => (
@@ -2057,6 +2062,7 @@ mod metadata_tests {
             TeleChat3,
             MiniCPM,
             MiniCPM3,
+            MiniCPM5Moe,
             StableLM,
             SmolLM3,
             Ministral3,
