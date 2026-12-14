@@ -173,7 +173,7 @@ GB10, `--profile test-fast --features cuda`, under gpu-lock, `--test-threads=1`.
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+Orchestrator gate on GB10 at 75ce788d2 (main merged in), `--test-threads=1`: CI scripts and `cargo fmt --check` pass, clippy clean. mtp_policy 68, speculative_burst 76, mtp_block_verify 10, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 8 and speculative_exactness 28 pass. The live Nemotron re-measurement stays blocked by the burst crash filed as #4036.
 
 ---
 

@@ -173,7 +173,7 @@ GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`. 통�
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+GB10 오케스트레이터 게이트 (75ce788d2, main 병합 후), `--test-threads=1`: CI 스크립트와 `cargo fmt --check` 통과, clippy 경고 없음. mtp_policy 68, speculative_burst 76, mtp_block_verify 10, nemotron_h 118, mellum 34, mtp_b1 4, scheduler_burst_snapshot_tests 8, speculative_exactness 28 통과. 실서버 Nemotron 재측정은 #4036으로 등록한 burst crash 때문에 여전히 막혀 있다.
 
 ---
 
