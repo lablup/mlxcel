@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Per-head RMSNorm plus RoPE for batched single-token decode (CUDA only). See
+// Per-head RMSNorm plus RoPE for batched single-token decode (CUDA and wave32 HIP). See
 // head_norm_rope.cpp.
 
 #pragma once
@@ -22,6 +22,8 @@
 #include <vector>
 
 namespace mlxcel::turbo {
+
+bool head_norm_rope_available();
 
 // q: [B, 1, Hq * D], k and v: [B, 1, Hk * D] (column slices of one fused
 // projection are fine; only the last axis has to be dense). Returns

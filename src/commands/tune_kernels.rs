@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `mlxcel tune --kernels`: per-row-bucket launch tactics of the in-tree CUDA
+//! `mlxcel tune --kernels`: per-row-bucket launch tactics of the in-tree GPU
 //! kernels for one checkpoint's shapes on this device, written into the
 //! checkpoint's tuning profile (`docs/tuning-profiles.md`).
 //!
@@ -157,6 +157,25 @@ fn print_row(r: &KernelTuneRow) {
     );
 }
 
+/// Filter before allocating synthetic tensors. Environment overrides take
+/// precedence over the table and would make every candidate identical.
+fn hip_norm_shapes(
+    attention: &mut Vec<AttnGeometry>,
+    norm_width: &mut Option<usize>,
+    head_available: bool,
+    gemma_available: bool,
+) -> Result<()> {
+    attention.retain(|g| head_available && matches!(g.dim, 128 | 256 | 512));
+    *norm_width =
+        norm_width.filter(|w| gemma_available && (8..=8192).contains(w) && w.is_multiple_of(8));
+    if attention.is_empty() && norm_width.is_none() {
+        bail!(
+            "no tunable HIP normalization kernels for this model. Enable MLXCEL_HEAD_NORM_ROPE=1 or MLXCEL_GEMMA_FUSED_NORMS=1 on wave32 and unset fixed layout overrides"
+        );
+    }
+    Ok(())
+}
+
 /// `mlxcel tune --kernels`.
 pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let model = args
@@ -173,14 +192,23 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
         // thread exists; the variable is read once, at the first encode.
         unsafe { mlxcel_core::native_env::set_native_var("MLX_USE_CUDA_GRAPHS", "0") };
     }
-    if !mlxcel_core::cuda_is_available() {
-        bail!("--kernels tunes CUDA kernels; the CUDA backend is not available");
-    }
+    let cuda = mlxcel_core::cuda_is_available();
     let config: Value = serde_json::from_str(
         &std::fs::read_to_string(model.join("config.json"))
             .with_context(|| format!("reading {}/config.json", model.display()))?,
     )?;
-    let (attention, norm_width, v_norm) = kernel_shapes(&config)?;
+    let (mut attention, mut norm_width, v_norm) = kernel_shapes(&config)?;
+    if !cuda {
+        hip_norm_shapes(
+            &mut attention,
+            &mut norm_width,
+            mlxcel_core::head_norm_rope_available()
+                && std::env::var_os("MLXCEL_HEAD_NORM_ROPE_HPB").is_none(),
+            mlxcel_core::gemma_norm_fused_available()
+                && std::env::var_os("MLXCEL_GEMMA_NORM_LANE_ROWS").is_none(),
+        )?;
+        println!("HIP experimental normalization tuning with eager launches and exact admission");
+    }
     let model_sig = ModelSignature::from_model_dir(&model)
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let device = DeviceSignature::current();
@@ -193,14 +221,14 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let spec = KernelTuneSpec {
         attention,
         norm_width,
-        affine: affine_shapes(&config),
+        affine: if cuda { affine_shapes(&config) } else { vec![] },
         v_norm,
         decode_rows: decode_buckets(args.parallel),
         prefill_rows: vec![512, 2048],
         context: args
             .context
             .unwrap_or((args.input_len + args.output_len / 2) as usize),
-        include_numeric: args.include_numeric,
+        include_numeric: cuda && args.include_numeric,
         launches: 16,
         profile: cfg,
     };
@@ -230,8 +258,21 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     if args.dry_run {
         return Ok(());
     }
-    let tactics = tune_kernels(&spec, print_row);
-    write_tactics(&output, &device, &model_sig, tactics)
+    let mut measured = std::collections::HashSet::new();
+    let tactics = tune_kernels(&spec, |row| {
+        measured.insert(row.op);
+        print_row(row);
+    });
+    if !cuda && measured.is_empty() {
+        bail!("HIP normalization tuning measured no supported cells, profile unchanged");
+    }
+    write_tactics(
+        &output,
+        &device,
+        &model_sig,
+        tactics,
+        (!cuda).then_some(&measured),
+    )
 }
 
 fn write_tactics(
@@ -239,11 +280,19 @@ fn write_tactics(
     device: &DeviceSignature,
     model_sig: &ModelSignature,
     tactics: Vec<mlxcel_core::autotune::kernel_tactics::KernelTactic>,
+    measured: Option<&std::collections::HashSet<&str>>,
 ) -> Result<()> {
     let mut profile = existing_profile(output, device, model_sig)
         .unwrap_or_else(|| empty_profile(device, model_sig));
     let n = tactics.len();
-    profile.kernel_tactics = tactics;
+    if let Some(ops) = measured {
+        profile
+            .kernel_tactics
+            .retain(|t| !ops.contains(t.op.as_str()));
+        profile.kernel_tactics.extend(tactics);
+    } else {
+        profile.kernel_tactics = tactics;
+    }
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)?;
     }

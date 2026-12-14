@@ -2118,6 +2118,7 @@ mod ffi {
 
         /// Whether the fused Gemma sandwich-norm kernels can run.
         fn gemma_norm_fused_available() -> bool;
+        fn head_norm_rope_available() -> bool;
 
         /// Set the launch tactic for (op, geometry, row bucket of `rows`) in the
         /// in-tree kernels' table (`kernel_tactics.h`); false when the op is
@@ -2141,8 +2142,8 @@ mod ffi {
         /// narrow, three warps, quad. False when `out` is shorter than 5.
         fn paged_ring_plan(n_rep: i32, hq: i32, d: i32, b: i32, out: &mut [i32]) -> bool;
 
-        /// Per-head RMSNorm plus RoPE for batched single-token decode, CUDA
-        /// only (`head_norm_rope.cpp`). Returns false, leaving the outputs
+        /// Per-head RMSNorm plus RoPE for batched decode on CUDA
+        /// and wave32 HIP (`head_norm_rope.cpp`). Returns false, leaving the outputs
         /// alone, when the inputs are not eligible.
         #[allow(clippy::too_many_arguments)]
         fn head_norm_rope_batched(
