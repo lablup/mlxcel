@@ -13,10 +13,20 @@
 // larger than the scalar pool's block (whether the buffer cache or the driver
 // served them), the device buffers moved to unified memory for a host read,
 // and the driver allocations behind both.
-// Modified by mlxcel: a GPU output is never served from a cached unified
-// buffer of a page or more (one a host read moved out of device memory); the
-// buffer is freed and the output gets device memory, because writing into
-// host-resident managed pages page-faulted on every kernel that reused one.
+// Modified by mlxcel: host-visible and device buffers are cached apart, so a
+// GPU output never takes a cached host-visible buffer and a host request
+// never takes a device one. Mixed, a host request turned a cached device
+// buffer into a new managed one (allocation plus a synchronous copy), and a
+// GPU output that later took it back freed it again, and freeing managed or
+// pinned memory waits for the whole device: on a B200 serving Gemma 4 31B
+// those frees and copies blocked the host for about 3 s of a 10 s c=64 run.
+// Writing into host-resident managed pages had also page-faulted every kernel
+// that reused one; a GPU output under a page may still take a cached
+// host-visible buffer, which is pinned. A full cache or memory pressure frees
+// device buffers only.
+// A host array of up to 64 MiB moved to device memory is copied from pinned
+// staging on a private stream, waiting for that copy only, and its host
+// buffer returns to the cache (lablup/mlxcel#3976).
 // Modified by mlxcel: host-visible buffers of at most 64 KiB, the scalar pool
 // included, come from pinned host memory instead of managed memory
 // (`MLXCEL_CUDA_PINNED_MAX`), so a decode step's small host buffers no longer
@@ -48,6 +58,9 @@
 #include <cstdlib>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <map>
+#include <vector>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -65,6 +78,38 @@ constexpr int small_block_size = 8;
 // The small pool size in bytes. This should be a multiple of the host page
 // size and small_block_size.
 constexpr int small_pool_size = 4 * page_size;
+
+// mlxcel: the cache for host-visible (`device == -1`) buffers; device buffers
+// stay in `buffer_cache_` (see the file header). Built by the allocator's
+// constructor and guarded by its mutex. The allocator is a leaked singleton,
+// so this one is too.
+BufferCache<CudaBuffer>* unified_cache_ = nullptr;
+
+// mlxcel: both caches' bytes. Must be called with mutex_ acquired.
+size_t cache_size_locked_impl(const BufferCache<CudaBuffer>& device_cache) {
+  return device_cache.cache_size() +
+      (unified_cache_ ? unified_cache_->cache_size() : 0);
+}
+
+// mlxcel: host-visible bytes the cache keeps; beyond this a returned
+// host-visible buffer is freed (which waits for the device). Memory pressure
+// does not release them (see `release_cached_locked_impl`), so this bounds
+// them instead.
+constexpr size_t kUnifiedCacheCap = size_t{1} << 30;
+
+// mlxcel: release up to `bytes` of device buffers from the cache. Only
+// device buffers are released for memory pressure: freeing them is
+// asynchronous and returns pool memory, while the host-visible cache holds
+// little device memory and freeing from it waits for the whole device; it is
+// emptied by `clear_cache`. Must be called with mutex_ acquired.
+void release_cached_locked_impl(
+    BufferCache<CudaBuffer>& device_cache,
+    size_t bytes) {
+  size_t from_device = std::min(bytes, device_cache.cache_size());
+  if (from_device > 0) {
+    device_cache.release_cached_buffers(from_device);
+  }
+}
 
 // Unified buffer counters (lablup/mlxcel#3667); see the file header.
 std::atomic<uint64_t> unified_requests_{0};
@@ -238,6 +283,10 @@ CudaAllocator::CudaAllocator()
   memory_limit_ = total_memory_ * 0.95;
   free_limit_ = total_memory_ - memory_limit_;
   max_pool_size_ = memory_limit_;
+  unified_cache_ = new BufferCache<CudaBuffer>(
+      page_size,
+      [](CudaBuffer* buf) { return buf->size; },
+      [this](CudaBuffer* buf) { free_cuda_buffer(buf); });
 
   int device_count = gpu::device_count();
   free_streams_.resize(device_count);
@@ -296,29 +345,42 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   std::unique_lock lock(mutex_);
   // A capture takes fresh buffers: the cache can hand out a managed buffer
   // a host array freed, which the graph would then keep reading.
-  CudaBuffer* buf =
-      capturing ? nullptr : buffer_cache_.reuse_from_cache(size);
-  // mlxcel: the cache matches on size alone, so a GPU output could be handed
-  // a unified buffer that a host read had moved out of device memory
-  // (`Buffer::raw_ptr`). Its pages sit on the host after that read, and the
-  // kernel writing into it page-faults: plain copies and custom kernels of a
-  // few microseconds took 1 to 7 ms. Such a buffer is freed here and the
-  // output gets device memory. Unified buffers stay cached for host requests.
-  if (buf && device >= 0 && buf->device == -1 && buf->size >= page_size) {
-    free_cuda_buffer(buf);
-    buf = nullptr;
-    unified_dropped_.fetch_add(1, std::memory_order_relaxed);
+  // mlxcel: a host-visible request reuses only host-visible buffers and a
+  // device request of a page or more only device ones (see the file header).
+  // A smaller GPU output takes a cached host-visible buffer first, as
+  // upstream's shared cache let it: such outputs are mostly read back (the
+  // sampled tokens), and a device buffer would be moved to host-visible
+  // memory on every read. Buffers this small are pinned, so the kernel
+  // writes them without page faults.
+  auto& cache = device == -1 ? *unified_cache_ : buffer_cache_;
+  CudaBuffer* buf = nullptr;
+  if (!capturing) {
+    if (device >= 0 && size < page_size) {
+      buf = unified_cache_->reuse_from_cache(size);
+    }
+    if (!buf) {
+      buf = cache.reuse_from_cache(size);
+    }
+  }
+  // A shared cache would have served this GPU output a host-visible buffer
+  // (one a host read moved out of device memory, whose pages page-fault when
+  // a kernel writes them); count it, and leave the buffer for host requests.
+  if (!buf && !capturing && device >= 0 && size >= page_size) {
+    if (CudaBuffer* host = unified_cache_->reuse_from_cache(size)) {
+      unified_cache_->recycle_to_cache(host);
+      unified_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   if (!buf) {
     // If we have a lot of memory pressure try to reclaim memory from the cache.
-    auto cache_size = buffer_cache_.cache_size();
+    auto cache_size = cache_size_locked_impl(buffer_cache_);
     assert(active_memory_ <= std::numeric_limits<size_t>::max() - cache_size);
     assert(
         size <=
         std::numeric_limits<size_t>::max() - active_memory_ - cache_size);
     size_t mem_required = active_memory_ + cache_size + size;
     if (auto limit = memory_limit_locked(); mem_required > limit) {
-      buffer_cache_.release_cached_buffers(mem_required - limit);
+      release_cached_locked_impl(buffer_cache_, mem_required - limit);
     }
 
     // Try the scalar pool first
@@ -335,6 +397,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
     // If any cuda memory pool has too much reserved memory, clear some
     // memory from the cache. This prevents graph / kernel execution failing
     // from OOM
+    // mlxcel: only device buffers hold pool memory.
     if (buffer_cache_.cache_size() > 0) {
       for (auto p : mem_pools_) {
         if (p) {
@@ -353,9 +416,9 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   peak_memory_ = std::max(active_memory_, peak_memory_);
 
   // Maintain the cache below the requested limit.
-  if (buffer_cache_.cache_size() > max_pool_size_) {
-    buffer_cache_.release_cached_buffers(
-        buffer_cache_.cache_size() - max_pool_size_);
+  if (auto cached = cache_size_locked_impl(buffer_cache_);
+      cached > max_pool_size_) {
+    release_cached_locked_impl(buffer_cache_, cached - max_pool_size_);
   }
   lock.unlock();
   // Copy to unified memory here if the buffer is not on the right device.
@@ -396,8 +459,20 @@ void CudaAllocator::free(Buffer buffer) {
     free_cuda_buffer(buf);
     return;
   }
-  if (buffer_cache_.cache_size() < max_pool_size_) {
-    buffer_cache_.recycle_to_cache(buf);
+  if (buf->device == -1 &&
+      unified_cache_->cache_size() + buf->size > kUnifiedCacheCap) {
+    free_cuda_buffer(buf);
+  } else if (cache_size_locked_impl(buffer_cache_) < max_pool_size_) {
+    (buf->device == -1 ? *unified_cache_ : buffer_cache_)
+        .recycle_to_cache(buf);
+  } else if (
+      buf->device == -1 && buffer_cache_.cache_size() >= buf->size &&
+      unified_cache_->cache_size() + buf->size <= kUnifiedCacheCap) {
+    // mlxcel: a full cache makes room for a host-visible buffer by freeing
+    // device buffers, which is asynchronous, rather than freeing this one,
+    // which waits for the device (see the file header).
+    buffer_cache_.release_cached_buffers(buf->size);
+    unified_cache_->recycle_to_cache(buf);
   } else {
     free_cuda_buffer(buf);
   }
@@ -437,11 +512,139 @@ void CudaAllocator::move_to_unified_memory(
   buf.device = -1;
 }
 
+// mlxcel: helpers for `CudaAllocator::move_to_device_memory`.
+namespace {
+
+// Pinned staging buffers for host-to-device moves, in power-of-two size
+// classes so arrays of nearby sizes share them (prefill inputs change size
+// with every cohort), up to `kStagingCap` bytes. Guarded by
+// `staging_mutex()`.
+constexpr size_t kStagingCap = size_t{256} << 20;
+
+// Arrays above this size (weights at load time) keep the upstream move.
+constexpr size_t kStagingMaxArray = size_t{64} << 20;
+
+std::mutex& staging_mutex() {
+  static auto* m = new std::mutex();
+  return *m;
+}
+
+std::multimap<size_t, void*>& staging_pool() {
+  static auto* pool = new std::multimap<size_t, void*>();
+  return *pool;
+}
+
+size_t& staging_bytes() {
+  static size_t bytes = 0;
+  return bytes;
+}
+
+void* take_staging(size_t size) {
+  {
+    std::lock_guard lk(staging_mutex());
+    auto& pool = staging_pool();
+    auto it = pool.find(size);
+    if (it != pool.end()) {
+      void* p = it->second;
+      pool.erase(it);
+      staging_bytes() -= size;
+      return p;
+    }
+  }
+  void* p = nullptr;
+  if (cudaMallocHost(&p, size) != cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  return p;
+}
+
+void give_staging(void* p, size_t size) {
+  {
+    std::lock_guard lk(staging_mutex());
+    if (staging_bytes() + size <= kStagingCap) {
+      staging_pool().emplace(size, p);
+      staging_bytes() += size;
+      return;
+    }
+  }
+  cudaFreeHost(p);
+}
+
+cudaStream_t staging_stream(int device) {
+  static std::mutex m;
+  static std::vector<cudaStream_t> streams;
+  std::lock_guard lk(m);
+  if (streams.size() <= static_cast<size_t>(device)) {
+    streams.resize(device + 1, nullptr);
+  }
+  if (!streams[device]) {
+    CHECK_CUDA_ERROR(
+        cudaStreamCreateWithFlags(&streams[device], cudaStreamNonBlocking));
+  }
+  return streams[device];
+}
+
+} // namespace
+
 void CudaAllocator::move_to_device_memory(
     CudaBuffer& buf,
     CommandEncoder& encoder) {
   // Allocate device buffer and copy to it.
   int device = encoder.device().cuda_device();
+  // mlxcel: with memory pools, the copy runs on a private stream from pinned
+  // memory and the host waits for that copy alone; the host buffer goes back
+  // to the cache. Upstream copied on the compute stream and synchronized it,
+  // so the host waited for every queued kernel, and from a managed source the
+  // copy itself blocked as long; it then freed the host buffer, which waits
+  // for the whole device. Each host array of a page or more (prefill inputs,
+  // block tables, index pairs) paid both: on a B200 serving Gemma 4 31B at
+  // c=64, about 5 ms per array (lablup/mlxcel#3976). An array built on the
+  // host has no producer, so a kernel on another stream would not wait for
+  // an asynchronous copy; the host wait keeps that safe.
+  if (mem_pools_[device] && buf.size <= kStagingMaxArray) {
+    cu::device(device).make_current();
+    cudaStream_t stream = staging_stream(device);
+    void* dbuf = cuda_malloc_async(buf.size, device, stream);
+#ifndef NDEBUG
+    swap_allocation(buf.data, dbuf);
+#endif
+    const void* src = buf.data;
+    void* staging = nullptr;
+    size_t staging_size = 0;
+    if (!unified_is_pinned(buf.size)) {
+      staging_size = next_power_of_2(buf.size);
+      staging = take_staging(staging_size);
+      // Without a pinned buffer the copy reads the managed one directly.
+      if (staging) {
+        std::memcpy(staging, buf.data, buf.size);
+        src = staging;
+      }
+    }
+    CHECK_CUDA_ERROR(cudaMemcpyAsync(
+        dbuf, src, buf.size, cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+    if (staging) {
+      give_staging(staging, staging_size);
+    }
+    auto* host = new CudaBuffer{buf.data, buf.size, -1};
+    buf.data = dbuf;
+    buf.device = device;
+    std::lock_guard lock(mutex_);
+    if (unified_cache_->cache_size() + host->size > kUnifiedCacheCap) {
+      free_cuda_buffer(host);
+    } else if (
+        cache_size_locked_impl(buffer_cache_) + host->size <=
+        max_pool_size_) {
+      unified_cache_->recycle_to_cache(host);
+    } else if (buffer_cache_.cache_size() >= host->size) {
+      buffer_cache_.release_cached_buffers(host->size);
+      unified_cache_->recycle_to_cache(host);
+    } else {
+      free_cuda_buffer(host);
+    }
+    return;
+  }
   void* dbuf = cuda_malloc_async(buf.size, device, encoder.stream());
   // Retarget the tracker entry before the old pointer can be reallocated
   // (lablup/mlxcel#3660).
@@ -461,6 +664,8 @@ void CudaAllocator::move_to_device_memory(
   buf.data = dbuf;
   buf.device = device;
 }
+
+
 
 // This must be called with mutex_ acquired
 void CudaAllocator::free_cuda_buffer(CudaBuffer* buf) {
@@ -557,7 +762,7 @@ size_t CudaAllocator::set_memory_limit(size_t limit) {
 
 size_t CudaAllocator::get_cache_memory() const {
   std::lock_guard lock(mutex_);
-  return buffer_cache_.cache_size();
+  return cache_size_locked_impl(buffer_cache_);
 }
 
 size_t CudaAllocator::set_cache_limit(size_t limit) {
@@ -604,6 +809,7 @@ void CudaAllocator::clear_cache() {
   {
     std::lock_guard lk(mutex_);
     buffer_cache_.clear();
+    unified_cache_->clear();
   }
   for (size_t i = 0; i < mem_pools_.size(); ++i) {
     if (mem_pools_[i]) {

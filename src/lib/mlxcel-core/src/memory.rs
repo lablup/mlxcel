@@ -501,9 +501,10 @@ pub struct UnifiedAllocStats {
     pub moves: u64,
     /// Driver allocations of unified memory behind both.
     pub driver_allocs: u64,
-    /// Cached unified buffers of a page or more that a GPU output would have
-    /// reused, freed instead so the kernel writes device memory (a host read
-    /// leaves their pages on the host, and writing them page-faulted).
+    /// GPU outputs of a page or more that a cached unified buffer would have
+    /// served under one shared cache. They get device memory, since a host
+    /// read leaves such a buffer's pages on the host and writing them
+    /// page-faulted; the buffer stays cached for host requests.
     pub dropped: u64,
 }
 
