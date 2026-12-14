@@ -877,6 +877,44 @@ inline int wmma_qmm_max_m(rocm::Device& d) {
       : std::numeric_limits<int>::max();
 }
 
+// Exact shapes only. Group 16 identifies NVFP4, the other groups identify
+// biased affine4. All inputs are dense BF16 after matrix normalization.
+// The profile loader publishes before serving. The offline tuner replaces
+// one cell only after synchronizing its previous run.
+constexpr int kMaxQmmTactics = 128;
+std::atomic<uint64_t> qmm_tactics[kMaxQmmTactics]{};
+std::atomic<int> qmm_count{0};
+
+inline uint64_t qmm_key(int m, int n, int k, int group) {
+  return (uint64_t(m) << 48) | (uint64_t(n) << 32) | (uint64_t(k) << 16) |
+      uint64_t(group);
+}
+
+inline int qmm_tactic(const QmmRouteInputs& in, rocm::Device& d) {
+  const int count = qmm_count.load(std::memory_order_acquire);
+  if (!count || !in.transpose || in.x_dtype != bfloat16 || in.bits != 4 ||
+      in.M < 2 || in.M > 512 || in.N < 1 || in.N > 32768 || in.K < 1 ||
+      in.K > 32768 || d.hip_device() != 0 || !wmma_qmm_wavefront_ok()) {
+    return 0;
+  }
+  const bool affine = in.mode == QuantizationMode::Affine &&
+      in.group_size != 16 && in.scales_dtype == bfloat16 &&
+      in.biases_dtype == bfloat16;
+  const bool nv = in.mode == QuantizationMode::Nvfp4 && in.group_size == 16 &&
+      !in.biases_dtype && in.scales_dtype == uint8;
+  if (!affine && !nv) {
+    return 0;
+  }
+  const uint64_t key = qmm_key(in.M, in.N, in.K, in.group_size);
+  for (int i = 0; i < count; ++i) {
+    const uint64_t cell = qmm_tactics[i].load(std::memory_order_relaxed);
+    if ((cell & ~uint64_t(3)) == key) {
+      return int(cell & 3);
+    }
+  }
+  return 0;
+}
+
 inline QmmRoute select_qmm_route(const QmmRouteInputs& in, rocm::Device& d) {
   const bool single =
       in.batch_count == 1 && in.x_batch_count == 1 && in.w_batch_count == 1;
@@ -912,6 +950,28 @@ inline QmmRoute select_qmm_route(const QmmRouteInputs& in, rocm::Device& d) {
       (in.K % 64 == 0) &&
       (in.bits == 4 || in.bits == 6 || in.bits == 8) && d.has_native_wmma() &&
       wmma_qmm_wavefront_ok();
+  if (single) {
+    const int tactic = qmm_tactic(in, d);
+    if (tactic != 0) {
+      std::optional<QmmRoute> selected;
+      if (tactic == 1) {
+        selected = QmmRoute::Other;
+      } else if (tactic == 2 && wmma_shape && want_wmma) {
+        selected = QmmRoute::WmmaDense;
+      } else if (tactic == 3 && d.is_rocblas_available() &&
+                 use_rocblas_dequant_path()) {
+        selected = QmmRoute::DequantGemm;
+      }
+      if (selected) {
+        static const bool trace = std::getenv("MLXCEL_ROCM_QMM_TRACE") != nullptr;
+        if (trace) {
+          std::fprintf(stderr, "[mlx-rocm] QMM tactic=%d M=%d N=%d K=%d g=%d\n",
+                       tactic, in.M, in.N, in.K, in.group_size);
+        }
+        return *selected;
+      }
+    }
+  }
   // Up to 8 rows of a 4- or 8-bit shape with biases, qmv_wide_kernel reads the
   // weight once for all rows. On gfx1151 the fused kernel cost 7 to 8 times
   // the one-row GEMV there (Meta-Llama-3.1-8B shapes, bf16, 2 to 8 rows:
@@ -3493,6 +3553,43 @@ __global__ void __launch_bounds__(128) qmm_wmma_dense_kernel(
 
 namespace rocm {
 
+uint64_t qmm_tactic_caps() {
+  int version = 0;
+  if (hipRuntimeGetVersion(&version) != hipSuccess || version <= 0 ||
+      !wmma_qmm_wavefront_ok()) {
+    return 0;
+  }
+  auto& d = rocm::device(mlx::core::Device(mlx::core::Device::gpu, 0));
+  const bool wmma = d.has_native_wmma() && !detect_rocm_hw_info(d).is_low_cu_igpu;
+  return (uint64_t(version) << 8) | (wmma ? 1 : 0) |
+      (d.is_rocblas_available() ? 2 : 0) | (is_hipblaslt_available() ? 4 : 0);
+}
+
+bool qmm_tactic_set(int m, int n, int k, int group, int route) {
+  if (!route) {
+    qmm_count.store(0, std::memory_order_release);
+    return true;
+  }
+  if (m < 2 || m > 512 || n < 16 || n > 32768 || n % 16 ||
+      k < 64 || k > 32768 || k % 64 ||
+      !(group == 16 || group == 32 || group == 64 || group == 128) ||
+      k % group || route < 1 || route > 3 || (route == 2 && group != 64)) {
+    return false;
+  }
+  const int count = qmm_count.load(std::memory_order_acquire);
+  const uint64_t key = qmm_key(m, n, k, group);
+  for (int i = 0; i <= count && i < kMaxQmmTactics; ++i) {
+    if (i == count || (qmm_tactics[i].load() & ~uint64_t(3)) == key) {
+      qmm_tactics[i].store(key | route);
+      if (i == count) {
+        qmm_count.store(count + 1, std::memory_order_release);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool quantized_matmul_runs_dequant_gemm(
     int device_index,
     int M,
@@ -3962,7 +4059,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // mlxcelverse: NVFP4 below the dequantize + GEMM crossover (or with no
-  // rocBLAS) runs nvfp4_qmv_kernel, eight rows per block from two rows up so
+  // rocBLAS) defaults to nvfp4_qmv_kernel with eight rows from two up so
   // a speculative-decode verify width or a short prefill reads each weight
   // group once per eight rows (lablup/mlxcel#2617). None of the qmv kernels
   // below decodes E4M3 block scales.
@@ -3987,6 +4084,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (x_batch_count == 1) ? 0 : static_cast<int64_t>(M) * K;
     a.w_batched = w_batch_count > 1;
     a.multi_row = M > 1;
+    static const bool small_rows =
+        parse_warp_kernel_env("MLX_ROCM_NVFP4_QMV_SMALL_ROWS", false);
+    a.small_rows = small_rows && batch_count == 1 && !a.w_batched &&
+        M >= 2 && M <= 4 && (x.dtype() == float16 || x.dtype() == bfloat16) &&
+        rocm::device_warp_size() == 32;
     nvfp4_qmv(enc, x, w, scales, nullptr, out, a);
     return;
   }

@@ -459,19 +459,20 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
     // Kernel tactics measured earlier (`--kernels`) stay in the profile and
     // apply to every serving arm.
-    let kernel_tactics = existing_profile(&output, &device, &model_sig)
-        .map(|p| p.kernel_tactics)
+    let (kernel_tactics, rocm_qmm) = existing_profile(&output, &device, &model_sig)
+        .map(|p| (p.kernel_tactics, p.rocm_qmm))
         .unwrap_or_default();
-    let child = if kernel_tactics.is_empty() {
+    let child = if kernel_tactics.is_empty() && rocm_qmm.is_none() {
         None
     } else {
         let mut p = empty_profile(&device, &model_sig);
         p.kernel_tactics = kernel_tactics.clone();
+        p.rocm_qmm = rocm_qmm.clone();
         let path = log_dir.join("kernel-tactics.json");
         std::fs::write(&path, serde_json::to_string_pretty(&p)?)?;
         println!(
             "  serving arms apply the {} kernel tactics already in {}",
-            kernel_tactics.len(),
+            kernel_tactics.len() + rocm_qmm.as_ref().map_or(0, |q| q.cells.len()),
             output.display()
         );
         Some(path)
@@ -551,6 +552,7 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     }
     let profile = TuningProfile {
         kernel_tactics,
+        rocm_qmm,
         workload: Some(Workload {
             parallel: Some(args.parallel),
             concurrency: Some(args.concurrency()),

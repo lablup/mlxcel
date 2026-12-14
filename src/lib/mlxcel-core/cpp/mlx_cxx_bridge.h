@@ -3078,6 +3078,8 @@ bool head_norm_rope_available();
 
 // Per-row-bucket kernel launch tactics, see
 // `src/lib/mlxcelverse/kernels/kernel_tactics.h`.
+uint64_t rocm_qmm_caps();
+bool rocm_qmm_set(int32_t m, int32_t n, int32_t k, int32_t group, int32_t route);
 bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value);
 int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows);
 void kernel_tactic_clear();

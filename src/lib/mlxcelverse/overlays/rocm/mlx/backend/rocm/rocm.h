@@ -14,6 +14,9 @@
 
 namespace mlx::core::rocm {
 
+MLX_API uint64_t qmm_tactic_caps();
+MLX_API bool qmm_tactic_set(int m, int n, int k, int group, int route);
+
 /* Check if the ROCm backend is available. */
 MLX_API bool is_available();
 

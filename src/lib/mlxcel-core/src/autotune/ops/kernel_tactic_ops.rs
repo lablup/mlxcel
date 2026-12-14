@@ -40,6 +40,9 @@ use crate::autotune::tactic::{Tactic, TunableOp, TuneError};
 use crate::step_graph::{self, StepGraph, StepWalk};
 use crate::{MlxArray, UniquePtr, dtype, ffi};
 
+#[path = "rocm_qmm_ops.rs"]
+pub mod rocm_qmm_ops;
+
 /// Page size of the serving pool (`DEFAULT_PAGED_BLOCK_SIZE`), a template
 /// argument of the ring kernels.
 pub const PAGE_SIZE: usize = 32;
