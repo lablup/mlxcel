@@ -14,7 +14,7 @@ static binaries: platform GPU/runtime libraries are still required.
 |----------|--------|-----------------------|-------|
 | macOS on Apple Silicon | primary | `metal,accelerate` | Main development and validation target. |
 | Linux with NVIDIA CUDA | secondary | `cuda` | Release builds currently target CUDA 13-era systems; other versions depend on MLX/CUDA compatibility. |
-| Linux with AMD ROCm | supported (since 0.8) | `rocm` | Source build only. Validated on RDNA 3.5 (`gfx1151`, Strix Halo) with ROCm 10.0 / HIP 7.15; tracked in lablup/mlxcel#1801. See [Linux with AMD ROCm](#linux-with-amd-rocm). |
+| Linux with AMD ROCm | supported (since 0.8) | `rocm` | Prebuilt x86_64 archives or source build. Validated on RDNA 3.5 (`gfx1151`, Strix Halo) with ROCm 10.0 / HIP 7.15; tracked in lablup/mlxcel#1801. See [Linux with AMD ROCm](#linux-with-amd-rocm). |
 | Linux CPU-only | not a release target | none | May compile in limited configurations, but it is not a useful or validated inference target for this project. |
 | Windows with NVIDIA CUDA | experimental | `cuda` | Source build only, single node (no tensor or pipeline parallelism). Validated natively on `aarch64-pc-windows-msvc` (NVIDIA RTX Spark N1X); the build glue also covers `x86_64-pc-windows-msvc`. See [Windows with NVIDIA CUDA](#windows-with-nvidia-cuda-experimental). |
 | Windows with AMD ROCm | supported (since 0.8) | `rocm` | Source build only, single node. Validated natively on `x86_64-pc-windows-msvc` with a Radeon 8060S (`gfx1151`) and ROCm 10.1.0; runs without the ROCm `bin` directory on `PATH` or `ROCM_PATH` set. See [Windows with AMD ROCm](#windows-with-amd-rocm). |
@@ -337,7 +337,14 @@ reason above, with the hardware converter added to one translation unit by
 CMake. For each target the `mlxcel` CLI and the
 `mlxcel-server` are published as separate archives (`mlxcel-...` and
 `mlxcel-server-...`, each roughly 347 MB) so a consumer downloads only the one
-it needs. A third Linux target, x86_64 ROCm, is built on a self-hosted gfx1151 runner for the seven RDNA targets listed under [GPU targets for distributable builds](#gpu-targets-for-distributable-builds) (`mlxcel-linux-x86_64-rocm` and `mlxcel-server-linux-x86_64-rocm`). Those archives carry only `bin/` and a `BUILD_INFO.txt` naming the HIP version and ROCm libraries they were built against: the deployment host needs a ROCm 10 install at `/opt/rocm`, which the binaries find through their RPATH and whose headers the hiprtc JIT compiles against, plus the system OpenBLAS (`libopenblas.so.0`, Debian and Ubuntu package `libopenblas0`) and OpenSSL 3. Only `gfx1151` is run in the release job. Every published release also ships a CycloneDX SBOM named
+it needs.
+
+The third Linux target, [x86_64 ROCm](#linux-with-amd-rocm), covers seven
+[RDNA targets](#gpu-targets-for-distributable-builds). Its archives contain
+`bin/` and a `BUILD_INFO.txt` listing the HIP version and ROCm libraries used
+at build time.
+
+Every published release also ships a CycloneDX SBOM named
 `sbom-<version>.cyclonedx.json.gz` for supply-chain transparency and
 vulnerability scanning. Treat other GPU/OS combinations as source builds that
 need local validation.
@@ -1112,7 +1119,24 @@ that would fail at the first matrix multiply on that GPU.
 
 ## Linux with AMD ROCm
 
-**Supported since 0.8.** AMD GPU support on Linux was added in lablup/mlxcel#1802 and is tracked by lablup/mlxcel#1801. It is a source build only: there is no release artifact, and the optional ROCm CI job is disabled unless the repository sets `ROCM_CI_ENABLED`. The gaps listed below are open.
+**Supported since 0.8.** AMD GPU support on Linux was added in lablup/mlxcel#1802 and is tracked by lablup/mlxcel#1801.
+
+On x86_64, the [latest release](https://github.com/lablup/mlxcel/releases/latest)
+provides `mlxcel-linux-x86_64-rocm.zip` (CLI) and
+`mlxcel-server-linux-x86_64-rocm.zip` (server), each with a `.sha256` file.
+The release job builds both archives on a self-hosted `gfx1151` runner and
+smoke-tests only that GPU. The separate ROCm CI job requires the repository
+variable `ROCM_CI_ENABLED` to be `true`.
+
+The host must supply a compatible ROCm 10 runtime with headers
+for hipRTC, OpenBLAS (`libopenblas.so.0`, package `libopenblas0` on Debian and
+Ubuntu) and OpenSSL 3. ROCm need not be installed at `/opt/rocm`: the loader
+checks `LD_LIBRARY_PATH` and then `$ORIGIN/../lib` before the release binary's
+last RUNPATH entry, `/opt/rocm/lib`. See [Runtime bundle](#runtime-bundle) for how to supply
+the libraries and matching headers together.
+
+For other GPU targets or distributions incompatible with the prebuilt
+binaries, build from source as described below.
 
 The backend is not part of upstream MLX. mlxcel vendors the ROCm backend from
 the `rocm-support` branch of
