@@ -13,7 +13,7 @@ The checkpoint holds three models that run one after another. A language model w
 | [`mlx-community/ACE-Music-V1-Flash-8bit`](https://huggingface.co/mlx-community/ACE-Music-V1-Flash-8bit) | `lm` (8-bit) |
 | `ACE-Music/ACE-Music-V1-Flash` | `lm` (bfloat16), `lm-mlx-8bit`, `lm-mlx-4bit` |
 
-`lm` is the default; `--lm-variant` selects another. The directories `lm-int8`, `lm-int4`, `lm-fp8` and `lm-mxfp8` are vLLM formats that mlxcel does not read. The two text encoders of the diffusion transformer run at the precision of the language model. The `drafter/` directory is not used.
+`lm` is the default; `--lm-variant` selects another. The directories `lm-int8`, `lm-int4`, `lm-fp8` and `lm-mxfp8` are vLLM formats that mlxcel does not read. The two text encoders of the diffusion transformer run at the precision of the language model. The `drafter/` directory is optional; see [Drafting](#drafting).
 
 Only the 8-bit conversion has been run. Every file that is missing from a checkpoint is named in one error before anything is loaded.
 
@@ -46,6 +46,7 @@ mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \
 | `--steps` | Solver intervals of the diffusion transformer, 1 to 100, default 15. |
 | `--loop-depth` | How often the language model repeats its middle layers: 1, 2 or 3. Defaults to the checkpoint's setting, 2. |
 | `--lm-variant` | Language model directory. |
+| `--draft` | `on`, `off`, or drafted tokens per round by stage, such as `plan=4,score=8,music=3`. See [Drafting](#drafting). |
 | `-o, --output` | WAV path, by default `outputs/music-<seed>.wav`. |
 | `--estimate-memory`, `--force` | Estimate the memory first and stop when the song does not fit; `--force` continues anyway. |
 
@@ -57,7 +58,7 @@ Good to know:
 - The values you give are written into the plan. The model writes the rest of the plan itself.
 - The language model reads at most 4,096 characters of the block that holds the description, the lyrics and their headings, as the original does. A request close to the limit therefore loses its last characters there.
 - If neither the request nor the plan names the language of the lyrics, the command stops with an error that asks for `--language`.
-- The same request, seed and checkpoint give the same music tokens on the same machine, on the command line and through the server.
+- The same request, seed, checkpoint and `--draft` setting give the same music tokens on the same machine, on the command line and through the server.
 
 ## Server
 
@@ -76,6 +77,7 @@ Without `-m` the music checkpoint is the served model, under the same rules as [
 | `--music-model` | `MLXCEL_MUSIC_MODEL` | unset | Checkpoint directory or repository id. |
 | `--music-lm-variant` | | `lm` | Language model directory. |
 | `--music-loop-depth` | | checkpoint | 1, 2 or 3. It fixes the cache layout, so it is not a request field. |
+| `--music-draft` | | on when the checkpoint has a drafter that fits | As `--draft`. |
 | `--music-request-timeout-secs` | `MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS` | `1800` | Longest time from request to reply, waiting included. A streamed song must be written within it too, and the time for which a slow client pauses the song counts. |
 | `--audio-queue-depth` | `MLXCEL_AUDIO_QUEUE_DEPTH` | `8` | Requests that may wait. |
 
@@ -130,7 +132,7 @@ curl -N http://localhost:8080/v1/audio/music -H 'Content-Type: application/json'
 
 The reply is `audio/pcm;rate=48000;channels=2`: interleaved signed 16-bit little-endian samples without a file header, in chunks of at most 64 KiB. `x-mlxcel-seed` holds the seed. There is no `content-length` and no `x-mlxcel-music-tokens`, because the length is not known yet. A complete song has `music tokens * 1920` samples per channel.
 
-The music tokens are those of the same request without `stream`. The audio is not: the diffusion transformer and the decoder work on windows of 768 tokens (30.7 s) that start every 512 tokens, instead of on the whole song, and neighboring windows are crossfaded over 256 tokens. The first audio comes when the first window is full, or when the song ends if it is shorter. The language model waits while a window is rendered.
+The music tokens are those of the same request without `stream`, with and without [drafting](#drafting). The audio is not: the diffusion transformer and the decoder work on windows of 768 tokens (30.7 s) that start every 512 tokens, instead of on the whole song, and neighboring windows are crossfaded over 256 tokens. The first audio comes when the first window is full (with drafting, when the round that fills it ends), or when the song ends if it is shorter. The language model waits while a window is rendered.
 
 **Errors.** While there is no audio to send, an error has its status from the table above. Afterwards the server can only break the connection off: over HTTP/1.1 the final chunk is missing, over HTTP/2 the stream is reset, and the reason is in the server's log. A client that checks how the reply ended can tell a broken song from a complete one. Audio that was finished before the model failed is still sent, to a client that reads it within the limits below; only HTTP/1.1 over TLS can lose the last 64 KiB (0.3 s) when the client is behind. After a timeout or a shutdown it is not sent.
 
@@ -140,13 +142,36 @@ A slow client can therefore keep the only worker much longer than the song takes
 
 **Levels.** A stream cannot know the peak of the song in advance, so it has no gain: samples above full scale are clipped. A reply without `stream` lowers the whole song when its peak is above full scale (see [Loudness](#loudness)), so the two differ in level by that gain. The server's log has the number of clipped samples for each song.
 
+## Drafting
+
+The checkpoint's `drafter/` is a small model that proposes the next tokens of the language model, which then checks several at once. `--draft` and `--music-draft` set how many tokens a round proposes:
+
+| Setting | Effect |
+|---------|--------|
+| omitted | As `on` when the checkpoint has a drafter that fits the language model and the loop depth, otherwise no drafting. A drafter that has a `config.json` and is incomplete, does not fit or cannot be loaded is passed over with a warning. |
+| `on` | 4 tokens for the plan, 8 for the score, 3 for the music. An error when the drafter is missing, incomplete or unusable. |
+| `off` | No drafting. The drafter is not loaded. |
+| `plan=N,score=N,music=N` | 0 to 8 tokens, 0 for none. A stage that is not named keeps the length of `on`. The same errors as `on`, unless every length is 0, which is `off`. |
+
+Every token is still drawn by the language model, with the stage's own sampling and the random numbers its position has without drafting. Drafting therefore does not change how songs are distributed. It does change single songs: checking a block of tokens rounds differently from running them one at a time, a close draw can then fall the other way, and the song continues from there. A seed repeats its song with the same `--draft` setting, and can give another song with a different one.
+
+The drafter's weights must be stored as dense floating point, as in the 8-bit conversion. With an 8-bit or 4-bit language model they are quantized to the same precision at load. Tokens per second on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint at loop depth 2, as the mean of three 60 s requests:
+
+| Stage | Without drafting | Default | Accepted per round |
+|-------|------------------|---------|--------------------|
+| Plan | 123 | 176 | 1.9 of 4 |
+| Score | 124 | 310 | 5.8 of 8 |
+| Music | 143 | 182 | 1.2 of 3 |
+
+The plan and the score are drafted with the drafter's best token. For the music, where that token is rarely the one drawn, the drafter draws with the random number of the position instead.
+
 ## Loudness
 
 The audio of a file is written as the decoder gives it, as 16-bit samples. Only a song whose peak is above full scale is changed: one gain for the whole song brings the peak to full scale, so nothing is clipped. The original normalizes to -16 LUFS, applies a soft clip and writes 24-bit samples; mlxcel does neither, so songs differ in loudness. Normalize the file with an audio tool if you need a fixed level.
 
 ## Time and memory
 
-Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint and the default settings:
+Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint, the default settings and `--draft off`:
 
 | | 60 s instrumental | 600 s instrumental |
 |---|---|---|
@@ -159,11 +184,13 @@ Measured on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint and the de
 | Peak memory (MLX) | 8.9 GiB | 9.8 GiB |
 | `--estimate-memory` | 10.2 GiB | 11.6 GiB |
 
+With drafting, the same two requests took 1.2 s, 4.5 s and 8.8 s for plan, score and music of the 60 s song, and 1.2 s, 23.5 s and 88.8 s for the 600 s song. These are other songs than in the table: the long one has 14,151 music tokens. The drafter adds memory: the peak was 10.5 GiB and 11.5 GiB, and the estimate 12.4 GiB and 13.9 GiB.
+
 The server's default timeout of 1,800 s is more than six times what the longest song took here. Raise `--music-request-timeout-secs` on a slower machine, or when several songs wait for each other: the time in the queue counts.
 
 The models stay loaded between songs.
 
-Streamed by the server, three runs each on the same machine; the request asked for 180 s of the same instrumental and the model ended the song at 4,374 tokens (175.0 s):
+Streamed by the server with `--music-draft off`, three runs each on the same machine; the request asked for 180 s of the same instrumental and the model ended the song at 4,374 tokens (175.0 s):
 
 | | Streamed |
 |---|---|
@@ -184,6 +211,7 @@ With `stream` a reply holds at most 8 MiB. That is the song being made and the e
 |--------|---------|
 | `src/musicgen/{pipeline,registry,probe,run}.rs` | Request, result, family trait and table, detection, checks. They name no model. |
 | `src/musicgen/ace_music/` | The ACE-Music family: checkpoint layout, language model stages, diffusion transformer, decoder, memory estimate. |
+| `src/musicgen/stage_decode.rs`, `src/musicgen/stage_draft.rs` | Sampling of one language model stage, and its drafted rounds. They name no model. |
 | `src/audio/crossfade_timeline.rs` | Which window comes next, and the crossfade. It names no model. |
 | `src/commands/generate_music.rs` | The command. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The server's model and route, on the audio worker (`src/server/audio_worker.rs`). |

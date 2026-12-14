@@ -15,7 +15,7 @@
 use clap::Parser;
 
 use super::*;
-use mlxcel::musicgen::{MusicLimits, MusicOutput, MusicStage};
+use mlxcel::musicgen::{DraftCounts, MusicLimits, MusicOutput, MusicStage};
 
 #[derive(Parser)]
 struct Cli {
@@ -214,21 +214,30 @@ fn the_language_model_and_loop_depth_reach_the_checkpoint_check() {
     const ASKED: MusicFamily = MusicFamily {
         check_checkpoint: |_, options| {
             bail!(
-                "asked for {:?} at {:?}",
+                "asked for {:?} at {:?} with {:?}",
                 options.lm_variant,
-                options.loop_depth
+                options.loop_depth,
+                options.draft
             )
         },
         ..UNLOADABLE
     };
     let dir = tempfile::tempdir().expect("a directory");
     std::fs::write(dir.path().join("config.json"), r#"{"stub": 1}"#).expect("write");
-    let mut args = parse(&["--lm-variant", "lm-mlx-4bit", "--loop-depth", "3"]).expect("parse");
+    let mut args = parse(&[
+        "--lm-variant",
+        "lm-mlx-4bit",
+        "--loop-depth",
+        "3",
+        "--draft",
+        "on",
+    ])
+    .expect("parse");
     args.model = dir.path().to_path_buf();
     let error = run_generate_music_with(args, &[ASKED]).expect_err("must be refused");
     assert_eq!(
         error.to_string(),
-        r#"asked for Some("lm-mlx-4bit") at Some(3)"#
+        r#"asked for Some("lm-mlx-4bit") at Some(3) with Some("on")"#
     );
 }
 
@@ -247,6 +256,11 @@ fn the_report_holds_what_was_made() {
                 count: 3,
                 unit: "tokens",
                 elapsed: std::time::Duration::from_millis(1500),
+                drafts: Some(DraftCounts {
+                    rounds: 2,
+                    drafted: 6,
+                    accepted: 1,
+                }),
             }],
             warnings: vec!["repeated".into()],
         },
@@ -259,7 +273,8 @@ fn the_report_holds_what_was_made() {
     assert_eq!(
         report(&music),
         "plan:\nthe plan\nscore:\nK:C\nwarning: repeated\nmusic tokens: 3\n\
-         music: 3 tokens in 1.50 s\naudio: 48000 samples per channel, 1.00 s, 48000 Hz, \
+         music: 3 tokens in 1.50 s, 2 draft rounds, 0.50 of 3.00 drafts accepted per \
+         round\naudio: 48000 samples per channel, 1.00 s, 48000 Hz, \
          2 channels\nraw peak: 1.2500, gain: 0.8000\n"
     );
 }

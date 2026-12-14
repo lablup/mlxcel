@@ -998,7 +998,8 @@ acemusic/lm/conditions.py in ACE-Music-V1-Flash
 under the Apache License, Version 2.0. No upstream source file is copied or
 redistributed here, and no model weights are part of this repository.
 
-The language model stages under src/musicgen/ace_music/stages/, the penalty
+The language model stages under src/musicgen/ace_music/stages/, the drafted
+rounds in src/musicgen/stage_draft.rs, the penalty
 and the truncation in src/lib/mlxcel-core/src/sampling_window_penalty.rs and
 src/lib/mlxcel-core/src/sampling_exact_truncation.rs, and the fixtures that
 tests/fixtures/generate_ace_music_stages_fixture.py writes are derived from

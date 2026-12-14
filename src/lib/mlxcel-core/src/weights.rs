@@ -994,7 +994,8 @@ where
 ///
 /// Names the tensor when it is missing, misshaped or not floating.
 ///
-/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop.
+/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop, DSpark drafter
+/// tensors.
 pub fn take_float_tensor(
     weights: &mut WeightMap,
     name: &str,
@@ -1065,8 +1066,8 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
 /// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
 /// it stays lazy, and leaves an indivisible or already packed tensor as it is.
 ///
-/// Used by: `Qwen35SequenceTower` and the ACE-Music text embeddings, which
-/// quantize a BF16 checkpoint at load.
+/// Used by: `Qwen35SequenceTower`, the ACE-Music text embeddings and the
+/// ACE-Music drafter, which quantize a BF16 checkpoint at load.
 pub fn quantize_matrices_in_place(
     weights: &mut WeightMap,
     group_size: i32,

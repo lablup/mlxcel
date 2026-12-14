@@ -43,8 +43,9 @@ pub(crate) struct LoopInstall<'a> {
     pub visits: &'a LayerVisitPlan,
     /// The state injection in front of the core entries, when there is one.
     pub boundary: Option<LoopBoundary>,
-    /// Why the speculative paths do not run on this model.
-    pub speculative_refusal: &'static str,
+    /// Why the speculative paths do not run on this model; `None` when they
+    /// do, over the visit plan.
+    pub speculative_refusal: Option<&'static str>,
     /// Run the GatedDeltaNet decay gate and recurrent state in float32 on
     /// every backend. Off, Metal rounds both to the activation dtype at every
     /// call, which is what plain Qwen 3.5 does.
@@ -60,8 +61,8 @@ impl Qwen35Model {
     /// visit in front of the core advances the cache it reads, and only when a
     /// boundary is installed; without one the walk adds no operation.
     ///
-    /// Used by: prefill, chunked prefill, decode, batched decode and the
-    /// hidden-state entry points.
+    /// Used by: prefill, chunked prefill, decode, batched decode, the
+    /// hidden-state entry points and the speculative forwards.
     pub(super) fn run_visits(
         &self,
         mut h: UniquePtr<MlxArray>,
@@ -157,25 +158,24 @@ impl Qwen35Model {
     }
 
     /// `Ok` when the speculative paths (MTP, DFlash, the verify and capture
-    /// forwards and their rollback) may run on this model; the named refusal
-    /// the installed loop brought, whose plan those paths do not run.
+    /// forwards and their rollback) may run on this model; else the named
+    /// refusal the installed loop brought. Those paths run the visit plan,
+    /// but not the routed block of an mHC layer.
     ///
     /// Used by: [`Self::refuse_looped_execution`] and the tiny-model tests;
     /// the CLI and server refuse earlier, from the model family.
     pub(crate) fn speculative_support(&self) -> Result<(), &'static str> {
-        if self.is_looped() {
-            Err(self.speculative_refusal)
-        } else {
-            Ok(())
+        match self.speculative_refusal {
+            Some(reason) if self.is_looped() => Err(reason),
+            _ => Ok(()),
         }
     }
 
-    /// Stop a physical-layer-only entry point before it runs a looped model.
+    /// Stop a speculative entry point on a model whose loop refuses it.
     ///
     /// The speculative verify, capture and rollback paths return no `Result`,
-    /// and the CLI and server refuse a looped family before reaching them, so a
-    /// call that gets here is a caller bug; running it would silently produce
-    /// a decoder without the loop.
+    /// and the CLI and server refuse such a family before reaching them, so a
+    /// call that gets here is a caller bug.
     pub(super) fn refuse_looped_execution(&self, entry: &str) {
         if let Err(reason) = self.speculative_support() {
             panic!("{entry}: {reason}");
@@ -192,6 +192,15 @@ impl Qwen35Model {
     /// (`ace_music_loop`)
     pub(crate) fn install_visits(&mut self, install: LoopInstall<'_>) -> Result<(), String> {
         self.check_visits(install.family, install.visits)?;
+        if install.speculative_refusal.is_none()
+            && self.layers.iter().any(|layer| layer.mhc.is_some())
+        {
+            return Err(format!(
+                "{}: the speculative forwards do not run routed (mHC) layers, so the loop must \
+                 refuse them",
+                install.family
+            ));
+        }
         self.execution_plan = install.visits.plan.clone();
         self.boundary = install.boundary;
         self.speculative_refusal = install.speculative_refusal;

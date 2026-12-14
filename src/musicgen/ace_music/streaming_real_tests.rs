@@ -29,8 +29,11 @@ fn directory(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).expect(name))
 }
 
-fn load(root: &Path) -> Box<dyn MusicGenerationModel> {
-    let options = MusicLoadOptions::default();
+fn load(root: &Path, draft: &str) -> Box<dyn MusicGenerationModel> {
+    let options = MusicLoadOptions {
+        draft: Some(draft.to_string()),
+        ..MusicLoadOptions::default()
+    };
     let family = resolve_family(root, &options, FAMILIES).expect("a family");
     (family.load)(root, &options).expect("load")
 }
@@ -241,41 +244,52 @@ fn the_audio_matches_the_reference_for_the_same_tokens() {
     }
 }
 
+/// With drafting too: rendering between two rounds changes neither the language
+/// model's state nor the drafter's.
 #[test]
 #[ignore = "needs the ACE-Music checkpoint and MLXCEL_ACE_MUSIC_DIR"]
 fn a_streamed_song_has_the_tokens_of_the_whole_one() {
     let _guard = mlx_test_guard();
-    let mut model = load(&directory("MLXCEL_ACE_MUSIC_DIR"));
-    let request = jazz(50.0);
-    let whole = run_request(model.as_mut(), &request, &mut |_| Ok(())).expect("a song");
-    for _ in 0..2 {
-        let (tokens, samples) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-        let first = std::cell::Cell::new(None);
-        let song = stream_request(
-            model.as_mut(),
-            &request,
-            &mut |point| {
-                if point.stage == "music" {
-                    tokens.set(point.index);
-                }
-                Ok(())
-            },
-            &mut |piece| {
-                first.set(first.get().or(Some(tokens.get())));
-                samples.set(samples.get() + piece.samples.len());
-                Ok(())
-            },
-        )
-        .expect("a song");
-        assert_eq!(song.tokens, whole.output.tokens);
-        assert_eq!(
-            (&song.plan, &song.score),
-            (&whole.output.plan, &whole.output.score)
-        );
-        assert_eq!(samples.get(), song.tokens.len() * 1920 * 2);
-        assert_eq!(first.get(), Some(WINDOW_FRAMES), "the first audio");
-        assert!(song.tokens.len() > WINDOW_FRAMES);
-        println!("{} tokens: {:?}", song.tokens.len(), song.stages);
+    // With the most tokens a step can add to the music.
+    for (draft, step) in [("off", 1), ("on", 4)] {
+        let mut model = load(&directory("MLXCEL_ACE_MUSIC_DIR"), draft);
+        let request = jazz(50.0);
+        let whole = run_request(model.as_mut(), &request, &mut |_| Ok(())).expect("a song");
+        for _ in 0..2 {
+            let (tokens, samples) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let first = std::cell::Cell::new(None);
+            let song = stream_request(
+                model.as_mut(),
+                &request,
+                &mut |point| {
+                    if point.stage == "music" {
+                        tokens.set(point.index);
+                    }
+                    Ok(())
+                },
+                &mut |piece| {
+                    first.set(first.get().or(Some(tokens.get())));
+                    samples.set(samples.get() + piece.samples.len());
+                    Ok(())
+                },
+            )
+            .expect("a song");
+            assert_eq!(song.tokens, whole.output.tokens);
+            assert_eq!(
+                (&song.plan, &song.score),
+                (&whole.output.plan, &whole.output.score)
+            );
+            assert_eq!(samples.get(), song.tokens.len() * 1920 * 2);
+            let first = first.get().expect("audio");
+            assert!(
+                (WINDOW_FRAMES..WINDOW_FRAMES + step).contains(&first),
+                "the first audio at {first}"
+            );
+            assert!(song.tokens.len() > WINDOW_FRAMES);
+            let drafted = song.stages.iter().any(|stage| stage.drafts.is_some());
+            assert_eq!(drafted, draft == "on");
+            println!("{draft}, {} tokens: {:?}", song.tokens.len(), song.stages);
+        }
     }
 }
 
@@ -285,9 +299,12 @@ fn the_estimate_covers_the_peak_of_streamed_songs() {
     use mlxcel_core::memory::{peak_memory, reset_peak_memory};
     let _guard = mlx_test_guard();
     let root = directory("MLXCEL_ACE_MUSIC_DIR");
-    let mut model = load(&root);
+    let mut model = load(&root, "on");
     for seconds in [180.0, 600.0] {
-        let options = MusicLoadOptions::default();
+        let options = MusicLoadOptions {
+            draft: Some("on".to_string()),
+            ..MusicLoadOptions::default()
+        };
         let estimate =
             super::super::memory::estimate(&root, &options, Some(seconds)).expect("an estimate");
         let mut peaks = std::collections::BTreeMap::new();

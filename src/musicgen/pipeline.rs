@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+pub use super::stage_draft::DraftCounts;
 use super::streaming::{MusicSink, StreamedMusic};
 
 /// A song to write. Values left `None` are the model's choice.
@@ -155,6 +156,8 @@ pub struct MusicStage {
     /// Plural, such as `tokens`.
     pub unit: &'static str,
     pub elapsed: Duration,
+    /// What drafting did, for a stage that drafted.
+    pub drafts: Option<DraftCounts>,
 }
 
 /// What a model made of a request.

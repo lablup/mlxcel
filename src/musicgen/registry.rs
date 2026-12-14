@@ -36,6 +36,9 @@ pub struct MusicLoadOptions {
     pub lm_variant: Option<String>,
     /// How often the language model repeats its loop.
     pub loop_depth: Option<usize>,
+    /// How the language model drafts tokens ahead, as the family reads it;
+    /// `None` is the family's default.
+    pub draft: Option<String>,
 }
 
 /// What a family accepts in a request.
