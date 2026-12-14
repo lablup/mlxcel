@@ -403,6 +403,11 @@ pub(super) fn stream_song(
         })
     });
     let song = song.map_err(|error| failure.unwrap_or_else(|| music_error(error)))?;
+    tracing::debug!(
+        target: "mlxcel::audio",
+        tokens = song.codes.len(), published = stream.timeline.published(),
+        "ACE-Music tokens complete"
+    );
     stream.finish(&song.codes, &song.condition, control)?;
 
     let mut stages = written_stages(&song);
