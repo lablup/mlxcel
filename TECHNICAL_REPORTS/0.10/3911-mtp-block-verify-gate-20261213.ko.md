@@ -227,7 +227,8 @@ verify:
 
 ### 관련 PR/이슈
 - 이슈 #3878: 이 작업; PR이 닫음.
-- 이슈 #3912: 행 불변 NVFP4 `fp_qmv`; Nemotron-H 블록 4 verify를 classic의 약 1.5배로 만들 수 있음. 제기 당시 그대로 인용한 것이며, PR #3924가 `fp_qmv` 전제가 틀렸음을 확인했다(projection은 BF16이고 차이는 dense `matmul`에서 난다).
+- 이슈 #3912: 행 불변 NVFP4 `fp_qmv`; Nemotron-H 블록 4 verify를 classic의 약 1.5배로 만들 수 있음.
+  **정정:** PR #3924에서 #3912의 전제가 틀렸음을 확인했다. 결과가 달라진 원인은 `fp_qmv`가 아니라 dense BF16 `matmul`이었다.
 - PR #3868, PR #3869: 배치 verify를 후속으로 지목한 Mellum, Nemotron-H drafter.
 - 이슈 #1201: MTP 바이트 동일성 계약.
 - 이슈 #2128, 이슈 #3898, PR #3908: cuDNN one-row decode SDPA와 그 비결정성.
@@ -267,7 +268,8 @@ verify:
 ## 8. 후속 조치
 
 ### 완료 필요
-- [ ] #3912(제기 당시 그대로; `fp_qmv` 전제는 PR #3924가 틀렸다고 확인): 행 불변 NVFP4 `fp_qmv`. 커널 수준 bitwise 테스트와, 게이트가 Nemotron-H 팩에서 `ROW_ROUTER` 또는 `BATCHED`를 받아들이면 사다리 단계를 추가.
+- [ ] #3912: 행 불변 NVFP4 `fp_qmv`. 커널 수준 bitwise 테스트와, 게이트가 Nemotron-H 팩에서 `ROW_ROUTER` 또는 `BATCHED`를 받아들이면 사다리 단계를 추가.
+  **정정:** PR #3924에서 #3912의 전제가 틀렸음을 확인했다. 결과가 달라진 원인은 `fp_qmv`가 아니라 dense BF16 `matmul`이었다.
 
 ### 모니터링 필요
 - `speculative_bench`에서 n >= 3 교차 라운드와 null arm으로 drafter tok/s를 classic과 비교. #3912나 동등한 변경이 들어오기 전에는 GB10에서 속도를 이유로 어느 drafter도 권장하지 않음.
