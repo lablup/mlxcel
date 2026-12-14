@@ -451,3 +451,55 @@ fn batched_prefill_seed_determinism_qwen3() {
          #332 cohort-split mixed window of the same cold composition"
     );
 }
+
+/// An unseeded cohort draws its first tokens in one fused draw
+/// (`finish_cohort_prefill`); each greedy row must get the token it gets when
+/// it is prefilled alone, through the per-row draw.
+#[test]
+#[ignore = "loads qwen3-0.6b-4bit and runs real GPU forwards; run with --ignored"]
+fn fused_cohort_first_tokens_match_rows_prefilled_alone_qwen3() {
+    let _runtime = crate::initialize_runtime();
+    let dir = repo_model_dir(QWEN3_DIR);
+    if !dir.exists() {
+        eprintln!(
+            "Skipping {QWEN3_DIR}: model directory not found at {}",
+            dir.display()
+        );
+        return;
+    }
+    let (model, sched_tokenizer) =
+        crate::load_model(&dir).unwrap_or_else(|e| panic!("load {QWEN3_DIR}: {e:?}"));
+    let seq_tokenizer = crate::tokenizer::load_tokenizer(&dir).expect("load tokenizer");
+    let config_eos = crate::read_eos_token_ids(&dir);
+    let mut sched = build_scheduler(model, sched_tokenizer, config_eos);
+
+    let alone: Vec<i32> = [MEASURED_PROMPT, SIBLING_PROMPT]
+        .iter()
+        .map(|prompt| {
+            first_token_of_row(
+                &mut sched,
+                &seq_tokenizer,
+                &[(prompt, 0, SamplingConfig::greedy())],
+                0,
+            )
+        })
+        .collect();
+    let together: Vec<i32> = (0..2)
+        .map(|idx| {
+            first_token_of_row(
+                &mut sched,
+                &seq_tokenizer,
+                &[
+                    (MEASURED_PROMPT, 0, SamplingConfig::greedy()),
+                    (SIBLING_PROMPT, 0, SamplingConfig::greedy()),
+                ],
+                idx,
+            )
+        })
+        .collect();
+    eprintln!("greedy first tokens alone {alone:?}, in one cohort {together:?}");
+    assert_eq!(
+        together, alone,
+        "a fused cohort draw must give each greedy row the token it gets alone"
+    );
+}

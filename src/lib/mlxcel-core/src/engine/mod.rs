@@ -545,6 +545,23 @@ impl<M: LanguageModel> Engine<M> {
         outcome
     }
 
+    /// [`Engine::complete_prefill`] for a prefill cohort's rows at once:
+    /// `logits` is `[B, 1, vocab]`, row `i` the last-position logits of
+    /// `rows[i]`. Rows that share fused sampling parameters take one fused
+    /// `[B, vocab] -> [B]` draw and one readback, as a decode step does
+    /// ([`sample_and_finish`]); otherwise each row runs the per-row chain.
+    /// The fused draw spends one RNG key for the whole cohort, so a caller
+    /// keeps seeded rows (#347) on [`Engine::complete_prefill`].
+    pub fn complete_prefill_rows<H: StepRowHooks>(
+        &mut self,
+        logits: &MlxArray,
+        rows: &mut [StepRow<'_, H>],
+    ) -> Vec<RowOutcome> {
+        let outcomes = rows::sample_and_finish(logits, rows);
+        self.schedule_pool_writes();
+        outcomes
+    }
+
     /// Queue the paged pool's pending slab writes (a prefill's KV) for
     /// evaluation, so the next decode step does not evaluate them and can
     /// replay a decode graph (`PagedBlockPool::schedule_slab_writes`).
