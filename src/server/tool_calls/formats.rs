@@ -24,7 +24,9 @@ use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
 pub(super) use super::json_calls::is_argument_object;
-use super::json_calls::{ArgsKey, cut_off_call, list_parts, value_end};
+use super::json_calls::{
+    ArgsKey, call_member, cut_off_call, list_parts, llama3_args_key, value_end,
+};
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 use super::wrapper_tags;
 use crate::server::types::request::Tool;
@@ -183,15 +185,14 @@ fn tagged_calls_at(
 /// Parse a single Hermes-format JSON object.
 pub(super) fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = v
-        .get("name")?
+    let name = call_member(&v, Some(json_str), "name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    let arguments = v.get("arguments")?;
+    let arguments = call_member(&v, Some(json_str), "arguments")?;
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(arguments, Some(json_str), "arguments")?,
+        arguments: arguments_text(&arguments, Some(json_str), "arguments")?,
         id: None,
     })
 }
@@ -336,19 +337,16 @@ fn llama3_cut_off(
 /// One Llama 3 call object. `raw` is the object's source text, which keeps
 /// the arguments as the model wrote them (see [`arguments_text`]).
 fn parse_llama3_value(v: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
-    let name = v
-        .get("name")?
+    let name = call_member(v, raw, "name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    // Llama uses "parameters" instead of "arguments"
-    let (key, args) = match v.get("parameters") {
-        Some(args) => ("parameters", args),
-        None => ("arguments", v.get("arguments")?),
-    };
+    // Llama uses "parameters" instead of "arguments"; with both, the first.
+    let key = llama3_args_key(v, raw);
+    let args = call_member(v, raw, key)?;
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(args, raw, key)?,
+        arguments: arguments_text(&args, raw, key)?,
         id: None,
     })
 }
@@ -425,20 +423,17 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         .iter()
         .filter_map(|raw| {
             let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-            let name = v
-                .get("name")?
+            let name = call_member(&v, Some(raw), "name")?
                 .as_str()
                 .filter(|s| !s.trim().is_empty())?
                 .to_string();
-            let arguments = v.get("arguments")?;
-            let id = v
-                .get("id")
-                .and_then(|i| i.as_str())
-                .filter(|i| is_valid_model_call_id(i))
-                .map(str::to_string);
+            let arguments = call_member(&v, Some(raw), "arguments")?;
+            let id = call_member(&v, Some(raw), "id")
+                .and_then(|i| i.as_str().map(str::to_string))
+                .filter(|i| is_valid_model_call_id(i));
             Some(ParsedToolCall {
                 name,
-                arguments: arguments_text(arguments, Some(raw), "arguments")?,
+                arguments: arguments_text(&arguments, Some(raw), "arguments")?,
                 id,
             })
         })

@@ -178,31 +178,18 @@ impl JsonCallState {
             _ => {}
         }
         match (self.family, key.as_str()) {
-            (_, "name") => {
-                if self.name_seen {
-                    // A repeated `name`: the final parse reads the last one,
-                    // and drops the call if the reply ends inside it
-                    // (`json_calls::cut_off_call`). A call not started yet is
-                    // left to the final emission (#4019).
-                    self.ctx.bailed = true;
-                    if self.ctx.started.is_none() {
-                        self.ctx.suppressed = true;
-                    }
-                    return Member::Other;
-                }
-                Member::Name
-            }
+            // A repeated key keeps its first value on both paths
+            // (`json_calls::call_member`, #4040): the streamer has acted on
+            // it already, so the repeat is skipped.
+            (_, "name") if self.name_seen => Member::Other,
+            (_, "name") => Member::Name,
             (JsonFamily::Llama3, "parameters") => match self.args_key {
                 None => {
                     self.args_key = Some("parameters");
                     Member::Args
                 }
-                Some(_) => {
-                    // `parameters` wins over an `arguments` already streamed,
-                    // and a repeat replaces the first value.
-                    self.ctx.bailed = true;
-                    Member::Other
-                }
+                // The first of `parameters` and `arguments` holds them.
+                Some(_) => Member::Other,
             },
             (JsonFamily::Inkling, "args") => {
                 self.inkling_body = None;
@@ -217,10 +204,6 @@ impl JsonCallState {
                 None => {
                     self.args_key = Some("arguments");
                     Member::Args
-                }
-                Some("arguments") => {
-                    self.ctx.bailed = true;
-                    Member::Other
                 }
                 Some(_) => Member::Other,
             },
@@ -262,12 +245,7 @@ pub(super) fn step_json(
         }
         &s[..body_end]
     } else {
-        // Trailing whitespace waits for the next byte that is not whitespace,
-        // so a reply cut off here keeps the arguments the stream sent.
-        match super::hold_trailing_ws(s) {
-            Some(body) => body,
-            None => return (Mode::Json(state), Progress::NeedMore),
-        }
+        s
     };
     let bytes = s.as_bytes();
     let mut i = 0usize;

@@ -19,6 +19,7 @@
 //!
 //! Used by: routes/chat, tool_calls::mod
 
+use super::thinking::{self, SeamScope, without_seams};
 use super::types::{ToolCallFormat, ToolCallParseResult};
 use super::{atem, deepseek_v4, formats, function_tags, granite_native, inkling, wrapper_tags};
 use crate::server::types::request::Tool;
@@ -65,7 +66,7 @@ pub(crate) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
     ("[THINK]", "[/THINK]"),
 ];
 
-fn has_inkling_primed_boundary(text: &str) -> bool {
+pub(super) fn has_inkling_primed_boundary(text: &str) -> bool {
     let Some((first, rest)) = text.split_once(inkling::END_MESSAGE) else {
         return false;
     };
@@ -77,109 +78,7 @@ fn has_inkling_primed_boundary(text: &str) -> bool {
 }
 
 fn strip_thinking(text: &str) -> String {
-    strip_thinking_with(text, false)
-}
-
-/// Stands where a removed thinking block separated text that would read as
-/// a Granite `<response>` / `</response>` tag once joined (#4019). The stream
-/// filter sees the block between them, so the tag is text there; the seam
-/// keeps the parsers from deciding it as a wrapper, and is removed from the
-/// content and calls they return. A Unicode noncharacter: a reply that
-/// spells it itself gets no seam, so the model's own character is kept on
-/// both paths ([`SeamScope`]).
-const THINKING_SEAM: char = '\u{FDD0}';
-
-thread_local! {
-    /// The text the current parse hands the format parsers carries
-    /// [`THINKING_SEAM`]s that [`strip_reasoning`] inserted.
-    static SEAMED_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Marks a parse whose text carries inserted [`THINKING_SEAM`]s for the
-/// cleanup that removes them, and restores the previous mark on drop.
-struct SeamScope {
-    previous: bool,
-    // The guard must restore the mark on the thread where it was installed.
-    _thread: std::marker::PhantomData<*mut ()>,
-}
-
-impl SeamScope {
-    fn enter(seamed: bool) -> Self {
-        Self {
-            previous: SEAMED_PARSE.replace(seamed),
-            _thread: std::marker::PhantomData,
-        }
-    }
-}
-
-impl Drop for SeamScope {
-    fn drop(&mut self) {
-        SEAMED_PARSE.set(self.previous);
-    }
-}
-
-/// `text` without the [`THINKING_SEAM`]s the current parse inserted. Outside
-/// such a parse the character is the model's, and is kept.
-fn without_seams(text: &str) -> std::borrow::Cow<'_, str> {
-    if SEAMED_PARSE.get() && text.contains(THINKING_SEAM) {
-        std::borrow::Cow::Owned(text.replace(THINKING_SEAM, ""))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
-}
-
-/// Whether removing a thinking block right after `before` needs a
-/// [`THINKING_SEAM`]: `before` ends inside a Granite wrapper tag, or with a
-/// `<response>` and whitespace, which the block keeps from wrapping what
-/// follows it on the stream.
-fn needs_thinking_seam(before: &str) -> bool {
-    use super::wrapper_tags::{GRANITE_CLOSE, GRANITE_OPEN};
-    let split = |tag: &str| (2..tag.len()).any(|n| before.ends_with(&tag[..n]));
-    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before.trim_end().ends_with(GRANITE_OPEN)
-}
-
-/// Remove thinking blocks, as [`strip_thinking`]; with `seam`, mark where a
-/// removed block kept a Granite wrapper tag from forming ([`THINKING_SEAM`]).
-fn strip_thinking_with(text: &str, seam: bool) -> String {
-    let pairs: &[(&str, &str)] = &THINKING_MARKER_PAIRS;
-
-    // Prompt-primed pass: when a close marker appears with no opening marker
-    // before it, the generation prompt primed the open (Gemma 4
-    // `<|channel>thought\n` or a Qwen-style `<think>\n`), so the model output
-    // starts inside the block and carries only the close. Strip everything up
-    // to and including that first bare close, for both families. Runs before
-    // the balanced-pair pass so any later `open...close` blocks still get
-    // handled uniformly, and so a primed `</think>` close is stripped on the
-    // non-streaming path the same way `/v1/responses`, `/v1/anthropic`, and the
-    // streaming filter already handle it.
-    let mut result = text.to_string();
-    for &(open, close) in pairs {
-        if let Some(close_pos) = result.find(close)
-            && !result[..close_pos].contains(open)
-            && (open != "<|content_thinking|>" || has_inkling_primed_boundary(&result))
-        {
-            result = result[close_pos + close.len()..].to_string();
-        }
-    }
-    for &(open, close) in pairs {
-        let mut new_result = String::with_capacity(result.len());
-        let mut remaining = result.as_str();
-        while let Some(start) = remaining.find(open) {
-            new_result.push_str(&remaining[..start]);
-            if let Some(end) = remaining[start..].find(close) {
-                remaining = &remaining[start + end + close.len()..];
-                if seam && needs_thinking_seam(&new_result) {
-                    new_result.push(THINKING_SEAM);
-                }
-            } else {
-                // Unclosed tag -- strip everything after it
-                remaining = "";
-            }
-        }
-        new_result.push_str(remaining);
-        result = new_result;
-    }
-    result
+    thinking::strip_thinking_with(text, None)
 }
 
 /// Remove model-specific structural markers from content text.
@@ -659,21 +558,21 @@ const OWN_CHANNEL_MARKERS: &[&str] = &[
 /// are removed whole by [`strip_thinking`] (rules 1 and 2).
 ///
 /// With `seam`, a removed block that keeps a Granite wrapper tag from forming
-/// leaves a [`THINKING_SEAM`] ([`strip_thinking_with`]).
-fn strip_reasoning(raw_output: &str, primed_open_thinking: bool, seam: bool) -> String {
+/// leaves that character ([`thinking::strip_thinking_with`]).
+fn strip_reasoning(raw_output: &str, primed_open_thinking: bool, seam: Option<char>) -> String {
     let Some((open_at, body_at)) = unclosed_reasoning(raw_output, primed_open_thinking) else {
-        return strip_thinking_with(raw_output, seam);
+        return thinking::strip_thinking_with(raw_output, seam);
     };
     let primed_unclosed = open_at == 0 && body_at == 0;
     if primed_unclosed && OWN_CHANNEL_MARKERS.iter().any(|m| raw_output.contains(m)) {
-        return strip_thinking_with(raw_output, seam);
+        return thinking::strip_thinking_with(raw_output, seam);
     }
     // A primed block that never closes is the whole output; `strip_thinking`
     // finds no marker in it and would hand all of it to the parsers.
     let mut visible = if primed_unclosed {
         String::new()
     } else {
-        strip_thinking_with(raw_output, seam)
+        thinking::strip_thinking_with(raw_output, seam)
     };
     if let Some(call) = tail_tool_block(&raw_output[body_at..]) {
         visible.push_str(call);
@@ -769,6 +668,38 @@ fn parse_with_origins(
     raw_output: &str,
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
+    record_origin: impl FnMut(usize),
+) -> ToolCallParseResult {
+    let mut result = parse_reply(raw_output, tools, primed_open_thinking, record_origin);
+    keep_cut_off_whitespace(raw_output, &mut result);
+    result
+}
+
+/// Give a call the reply ends inside the whitespace the reply ends with
+/// (#4040). The parsers read the trimmed reply, so such a call's arguments,
+/// which run to its end (`json_calls::cut_off_call`), lose that whitespace,
+/// while the stream has sent it as argument text. A call whose arguments
+/// are complete JSON ended before the whitespace and keeps them as they are.
+fn keep_cut_off_whitespace(raw_output: &str, result: &mut ToolCallParseResult) {
+    let body = raw_output.trim_end();
+    let tail = &raw_output[body.len()..];
+    let Some(call) = result.tool_calls.last_mut() else {
+        return;
+    };
+    if tail.is_empty()
+        || call.arguments.is_empty()
+        || !body.ends_with(&call.arguments)
+        || serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_ok()
+    {
+        return;
+    }
+    call.arguments.push_str(tail);
+}
+
+fn parse_reply(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
     mut record_origin: impl FnMut(usize),
 ) -> ToolCallParseResult {
     // Inkling (#3228) closes thinking and invoke messages with the same
@@ -817,14 +748,14 @@ fn parse_with_origins(
     }
 
     // Strip thinking blocks first; an unclosed one keeps only a tail call.
-    // A reply that spells the seam character itself gets no seam, so the
-    // cleanup never drops a character the model wrote (#4019).
-    let seam = !raw_output.contains(THINKING_SEAM);
+    // The seam is a character the reply does not contain, so the cleanup
+    // never drops a character the model wrote (#4019, #4040).
+    let seam = thinking::seam_for(raw_output);
     let cleaned = match qwen4_visible {
         Some(visible) => strip_thinking(&visible),
         None => strip_reasoning(raw_output, primed_open_thinking, seam),
     };
-    let _seams = SeamScope::enter(seam && cleaned.contains(THINKING_SEAM));
+    let _seams = SeamScope::enter(seam.filter(|&seam| cleaned.contains(seam)));
     let text = cleaned.trim();
 
     if text.is_empty() {
@@ -1021,7 +952,7 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
     result.content = owner_content(result.content);
     // A seam can land inside a call's text (a `<think>` block in an argument
     // string): the call keeps what the model wrote around the block.
-    if SEAMED_PARSE.get() {
+    if thinking::parse_is_seamed() {
         for call in &mut result.tool_calls {
             for field in [&mut call.name, &mut call.arguments] {
                 if let std::borrow::Cow::Owned(clean) = without_seams(field) {
@@ -1051,7 +982,7 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
 /// The owning family's content without what the stream filter suppresses
 /// whichever family owns the reply (#4019): a DeepSeek-V4 DSML block that
 /// held no DSML call (outside Qwen4 tool-call provenance, where it is text
-/// the model wrote), and any [`THINKING_SEAM`].
+/// the model wrote), and any thinking seam ([`thinking::seam_for`]).
 fn owner_content(content: String) -> String {
     let dsml = !crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance()
         && (content.contains(deepseek_v4::DSML_BLOCK_OPEN)

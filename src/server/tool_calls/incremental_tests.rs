@@ -1413,3 +1413,6 @@ fn a_granite_marker_inside_hermes_arguments_streams_the_hermes_call() {
 
 #[path = "incremental_residual_tests.rs"]
 mod residual;
+
+#[path = "incremental_divergence_tests.rs"]
+mod divergence;
