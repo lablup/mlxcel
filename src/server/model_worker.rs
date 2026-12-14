@@ -308,6 +308,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
         // the server unable to generate. The audio worker and pipeline stage
         // boundaries keep their own `catch_unwind` and are not wrapped.
         run_core_thread_or_abort("model-worker", move || {
+            let _paged_trace = mlxcel_core::cache::PagedDecodeTrace::server();
             // b10621 `--sleep-idle-seconds` (#1440): one pass of this loop is
             // "load the model, serve until idle". With the flag disabled the
             // loop runs exactly once and the body is what it always was; with
