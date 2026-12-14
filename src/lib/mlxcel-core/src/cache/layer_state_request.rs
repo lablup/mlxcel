@@ -114,6 +114,11 @@ pub struct LayerStateForward<'a> {
     /// Project only this position through the LM head (a prefill piece whose
     /// last real row is the one sampled). `None` returns every position.
     pub last_pos: Option<usize>,
+    /// Per-row positions to project through the LM head on a multi-row
+    /// prefill (`[B, 1, vocab]`, row `r` at `row_last_pos[r]`), so a padded
+    /// cohort samples each row at its own last real token. Sent only to a
+    /// family that reports `LanguageModel::supports_cohort_last_row`.
+    pub row_last_pos: Option<&'a [usize]>,
     /// The scheduler's sequence ids of the rows, for per-sequence side state
     /// a model keys by id outside its layers (multimodal position tables).
     /// `None` is the id-less single-sequence run.
@@ -128,6 +133,7 @@ impl<'a> LayerStateForward<'a> {
             input_embeddings: None,
             mask: None,
             last_pos: None,
+            row_last_pos: None,
             seq_ids: None,
         }
     }
@@ -147,6 +153,12 @@ impl<'a> LayerStateForward<'a> {
     #[must_use]
     pub const fn with_last_pos(mut self, last_pos: Option<usize>) -> Self {
         self.last_pos = last_pos;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_row_last_pos(mut self, row_last_pos: Option<&'a [usize]>) -> Self {
+        self.row_last_pos = row_last_pos;
         self
     }
 

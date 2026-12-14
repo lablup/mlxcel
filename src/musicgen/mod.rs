@@ -16,8 +16,9 @@
 //!
 //! What every music model shares: the request and result types, the family
 //! trait ([`pipeline`]), the checkpoint probe, the family table
-//! ([`registry::FAMILIES`]), and request validation with the run function
-//! ([`run`]). A new model adds its module and one row to the table.
+//! ([`registry::FAMILIES`]), request validation with the run function
+//! ([`run`]), and the same for a song that is played while it is made
+//! ([`streaming`]). A new model adds its module and one row to the table.
 //!
 //! The surfaces on top are `mlxcel generate-music` and the
 //! `POST /v1/audio/music` server route. See `docs/music-generation.md`.
@@ -29,6 +30,7 @@ mod python_text;
 pub mod registry;
 pub mod run;
 mod stage_decode;
+pub mod streaming;
 #[cfg(test)]
 pub(crate) mod testing;
 mod yaml_fields;
@@ -40,3 +42,4 @@ pub use pipeline::{
 pub use probe::{detect_music_family, music_checkpoint_redirect_error};
 pub use registry::{FAMILIES, MusicFamily, MusicLimits, MusicLoadOptions, resolve_family};
 pub use run::{GeneratedMusic, run_request, validate_request};
+pub use streaming::{MusicPiece, MusicSink, StreamedMusic, stream_request};

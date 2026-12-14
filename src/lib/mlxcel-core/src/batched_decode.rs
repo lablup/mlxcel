@@ -18,7 +18,17 @@ use cxx::UniquePtr;
 
 use crate::cache::{BatchedAttentionMetadata, attend_batched};
 use crate::ffi::MlxArray;
-use crate::layers::KVCache;
+use crate::layers::{HeadRope, KVCache, RMSNorm};
+
+/// What [`forward_split_attention`] needs to run a family's per-head q/k
+/// norms and RoPE as one fused CUDA launch pair
+/// ([`crate::layers::head_norm_rope_batched`]): the two norms and the
+/// rotation `rope_batched` applies. The values pass through unnormalized.
+pub struct FusedHeadNormRope<'a> {
+    pub q_norm: &'a RMSNorm,
+    pub k_norm: &'a RMSNorm,
+    pub rope: HeadRope<'a>,
+}
 
 /// Static dimensions and scale used by split attention.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,6 +57,16 @@ pub trait SplitAttention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+
+    /// The norms and rotation of `qk_norm_heads` + `rope_batched` when they
+    /// are exactly an `RMSNorm` over each head followed by a non-traditional
+    /// `fast::rope` (base or frequency table, no extra scaling), so the shared
+    /// pipeline may run them fused. `None` (the default) keeps the two hooks.
+    /// The fused kernel reproduces the separate ops bit for bit
+    /// (`head_norm_rope_tests`), so opting in changes speed only.
+    fn fused_head_norm_rope(&self) -> Option<FusedHeadNormRope<'_>> {
+        None
+    }
 
     fn custom_row_attend(&self) -> bool {
         false
@@ -104,20 +124,44 @@ pub fn forward_split_attention<A: SplitAttention + ?Sized>(
 
     let shape = attn.split_shape();
     let seq_len = crate::array_shape(q)[1];
-    let q = crate::reshape(q, &[batch as i32, seq_len, shape.num_heads, shape.head_dim]);
-    let k = crate::reshape(
-        k,
-        &[batch as i32, seq_len, shape.num_kv_heads, shape.head_dim],
-    );
-    let v = crate::reshape(
-        v,
-        &[batch as i32, seq_len, shape.num_kv_heads, shape.head_dim],
-    );
-    let (q, k) = attn.qk_norm_heads(q, k);
-    let q = crate::transpose_axes(&q, &[0, 2, 1, 3]);
-    let k = crate::transpose_axes(&k, &[0, 2, 1, 3]);
-    let v = crate::transpose_axes(&v, &[0, 2, 1, 3]);
-    let (q, k) = attn.rope_batched(&q, &k, &metadata.rope_offsets);
+    // One launch for the queries and one for the keys and values instead of
+    // two norms, two rotations and the head-layout copies (Gemma 4 sm_100
+    // report, Steps 66 and 102).
+    let fused = attn.fused_head_norm_rope().and_then(|f| {
+        crate::layers::head_norm_rope_batched(
+            q,
+            k,
+            v,
+            f.q_norm,
+            f.k_norm,
+            None,
+            shape.num_heads,
+            shape.num_kv_heads,
+            shape.head_dim,
+            f.rope,
+            &metadata.rope_offsets,
+        )
+    });
+    let (q, k, v) = match fused {
+        Some(heads) => heads,
+        None => {
+            let q = crate::reshape(q, &[batch as i32, seq_len, shape.num_heads, shape.head_dim]);
+            let k = crate::reshape(
+                k,
+                &[batch as i32, seq_len, shape.num_kv_heads, shape.head_dim],
+            );
+            let v = crate::reshape(
+                v,
+                &[batch as i32, seq_len, shape.num_kv_heads, shape.head_dim],
+            );
+            let (q, k) = attn.qk_norm_heads(q, k);
+            let q = crate::transpose_axes(&q, &[0, 2, 1, 3]);
+            let k = crate::transpose_axes(&k, &[0, 2, 1, 3]);
+            let v = crate::transpose_axes(&v, &[0, 2, 1, 3]);
+            let (q, k) = attn.rope_batched(&q, &k, &metadata.rope_offsets);
+            (q, k, v)
+        }
+    };
 
     let output = if attn.custom_row_attend() {
         let mut outputs = Vec::with_capacity(batch);

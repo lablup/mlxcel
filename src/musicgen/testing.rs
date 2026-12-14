@@ -26,6 +26,7 @@ use super::pipeline::{
     MusicProgress, MusicRequest, MusicStage,
 };
 use super::registry::{MusicFamily, MusicLimits, MusicLoadOptions};
+use super::streaming::{MusicPiece, MusicSink, StreamedMusic};
 
 /// Evaluations of the stub's one stage.
 pub(crate) const EVALUATIONS: usize = 4;
@@ -81,6 +82,34 @@ impl MusicGenerationModel for StubModel {
                 elapsed: std::time::Duration::from_millis(1),
             }],
             warnings: Vec::new(),
+        })
+    }
+
+    /// The same audio, one sample per channel at a time. The prompt `breaks`
+    /// fails after the first.
+    fn stream(
+        &mut self,
+        request: &MusicRequest,
+        control: MusicControl<'_>,
+        sink: MusicSink<'_>,
+    ) -> Result<StreamedMusic, MusicError> {
+        let song = self.generate(request, control)?;
+        for (index, samples) in song.samples.chunks(usize::from(song.channels)).enumerate() {
+            if index == 1 && request.prompt == "breaks" {
+                return Err(MusicError::Failed("the stub broke".to_string()));
+            }
+            sink(MusicPiece {
+                samples,
+                sample_rate: song.sample_rate,
+                channels: song.channels,
+            })?;
+        }
+        Ok(StreamedMusic {
+            plan: song.plan,
+            score: song.score,
+            tokens: song.tokens,
+            stages: song.stages,
+            warnings: song.warnings,
         })
     }
 }

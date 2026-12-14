@@ -149,10 +149,100 @@ pub(crate) struct TuneArgs {
     /// writes will not be found at startup.
     #[arg(long, default_value_t = TILE_M_CAP_BLACKWELL)]
     pub(crate) qmm_tile_cap: i64,
+
+    /// Tune the process-wide serving knobs end to end instead of kernel
+    /// tactics: serve `-m` once per candidate under a built-in load and write
+    /// the winning set as a tuning profile that later starts apply on their
+    /// own. Loads the weights once per candidate.
+    #[arg(long)]
+    pub(crate) serving: bool,
+
+    /// Measure per-row-bucket launch tactics of the in-tree CUDA kernels
+    /// (head norm blocks, FP8 paged decode ring launch, Gemma norm layout,
+    /// affine 4-bit matrix-vector block layout) for `-m`'s shapes, up to `--parallel` decode rows, and write them into
+    /// the tuning profile. Wave32 HIP tunes head blocks with
+    /// `MLXCEL_HEAD_NORM_ROPE=1`. Reads only `config.json`.
+    #[arg(long)]
+    pub(crate) kernels: bool,
+
+    /// `--kernels`: visible context per row for the paged decode cells
+    /// (default: `--input-len` + `--output-len` / 2).
+    #[arg(long)]
+    pub(crate) context: Option<usize>,
+
+    /// `--kernels`: shorter sampling per candidate (about a quarter of the
+    /// default budget), for a first look.
+    #[arg(long)]
+    pub(crate) quick: bool,
+
+    /// Print the tuning profile a start with `-m` would apply on this device
+    /// (and the candidates it was chosen from), then exit.
+    #[arg(long)]
+    pub(crate) show_profile: bool,
+
+    /// `--serving`: the server's `--parallel`.
+    #[arg(long, default_value_t = 16)]
+    pub(crate) parallel: u32,
+
+    /// `--serving`: the server's `--ctx-size`.
+    #[arg(long, default_value_t = 32768)]
+    pub(crate) ctx_size: u32,
+
+    /// `--serving`: concurrent clients (default: `--parallel`).
+    #[arg(long)]
+    pub(crate) clients: Option<u32>,
+
+    /// `--serving`: measured requests per candidate (default: 2 x clients).
+    #[arg(long)]
+    pub(crate) prompts: Option<u32>,
+
+    /// `--serving`: approximate prompt length in tokens.
+    #[arg(long, default_value_t = 512)]
+    pub(crate) input_len: u32,
+
+    /// `--serving`: generated tokens per request.
+    #[arg(long, default_value_t = 128)]
+    pub(crate) output_len: u32,
+
+    /// `--serving`: search only these knobs (repeatable); default every knob
+    /// that applies to the device and checkpoint.
+    #[arg(long = "knob", value_name = "NAME")]
+    pub(crate) knobs: Vec<String>,
+
+    /// `--serving` / `--kernels`: also search knobs and launch tactics that
+    /// change arithmetic (split counts, reduction order), not only speed.
+    #[arg(long)]
+    pub(crate) include_numeric: bool,
+
+    /// `--serving`: relative throughput gain a value must clear to be kept.
+    #[arg(long, default_value_t = 0.015)]
+    pub(crate) min_gain: f64,
+
+    /// `--serving` / `--kernels`: where to write the profile (default: the user tuning
+    /// directory under the cache root).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+
+    /// `--serving`: extra argument for every `mlxcel serve` child
+    /// (repeatable), e.g. `--serve-arg=--cache-type-k --serve-arg=fp8`.
+    #[arg(long = "serve-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub(crate) serve_args: Vec<String>,
+
+    /// `--serving`: port for the child servers.
+    #[arg(long, default_value_t = 18799)]
+    pub(crate) port: u16,
 }
 
 impl TuneArgs {
-    fn profile_config(&self) -> ProfileConfig {
+    pub(crate) fn concurrency(&self) -> u32 {
+        self.clients.unwrap_or(self.parallel).max(1)
+    }
+
+    pub(crate) fn prompts(&self) -> u32 {
+        self.prompts.unwrap_or(2 * self.concurrency()).max(1)
+    }
+
+    pub(crate) fn profile_config(&self) -> ProfileConfig {
         ProfileConfig {
             warmup: self.warmup,
             warmup_budget_us: self.warmup_ms * 1000.0,
@@ -453,6 +543,15 @@ fn report(
 
 /// Entry point for `mlxcel tune`.
 pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
+    if args.show_profile {
+        return show_profile(args.model.as_deref());
+    }
+    if args.serving {
+        return super::tune_serving::run_serving_tune(&args);
+    }
+    if args.kernels {
+        return super::tune_kernels::run_kernel_tune(&args);
+    }
     let store = TacticStore::from_cache_root();
     match store.dir() {
         Some(dir) => println!("autotune cache: {}", dir.display()),
@@ -494,6 +593,50 @@ pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
         }
     }
     println!("done. Set MLXCEL_AUTOTUNE=cache (or 1) to consume these tactics at runtime.");
+    Ok(())
+}
+
+/// `mlxcel tune --show-profile`: every visible profile that matches, and the
+/// one a start would apply.
+fn show_profile(model: Option<&Path>) -> Result<()> {
+    use mlxcel_core::autotune::catalog::{
+        DeviceSignature, ModelSignature, collect_profiles, plan_env, select_profile,
+    };
+    let device = DeviceSignature::current();
+    let sig = model
+        .and_then(ModelSignature::from_model_dir)
+        .unwrap_or_default();
+    println!(
+        "device: {} ({})",
+        device.name,
+        device.arch.as_deref().unwrap_or("?")
+    );
+    println!(
+        "model:  {} {} {} layers x {}",
+        sig.model_type, sig.quantization, sig.num_hidden_layers, sig.hidden_size
+    );
+    let (profiles, errors) = collect_profiles(model);
+    for e in errors {
+        println!("unreadable: {e}");
+    }
+    for (source, p) in &profiles {
+        if let Some(score) = p.match_score(&device, &sig) {
+            println!("match ({score} fields): '{}' from {source}", p.name);
+        }
+    }
+    match select_profile(profiles, &device, &sig) {
+        Some((source, p)) => {
+            let plan = plan_env(&p, &device, &sig, |n| std::env::var_os(n).is_some());
+            println!("applies: '{}' from {source}", p.name);
+            for (k, v) in plan.set {
+                println!("  {k}={v}");
+            }
+            for s in plan.skipped {
+                println!("  skipped {s:?}");
+            }
+        }
+        None => println!("applies: none (built-in defaults)"),
+    }
     Ok(())
 }
 

@@ -68,15 +68,14 @@ fn layer_forward(
     let attn = layer
         .self_attn
         .forward(&layer.input_layernorm.forward(x), cache, mask);
-    let h = mlxcel_core::compiled_clip_residual(x, &layer.post_attention_layernorm.forward(&attn));
-    let normed = layer.pre_feedforward_layernorm.forward(&h);
+    let (h, normed) = layer.post_attention(x, &attn);
     let mlp = &layer.mlp;
     let gated = mlxcel_core::multiply(
         &BACKBONE_GELU.apply(&mlp.gate_proj.forward(&normed)),
         &mlp.up_proj.forward(&normed),
     );
     let ff = mlp.down_proj.forward(&gated);
-    mlxcel_core::compiled_clip_residual(&h, &layer.post_feedforward_layernorm.forward(&ff))
+    layer.post_feedforward(&h, &ff)
 }
 
 /// Rebuild `norm` so its `1 + w` is the stored-dtype `1 + w` cast to f32.

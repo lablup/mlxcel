@@ -119,7 +119,23 @@ fn weights(sinks: f32) -> WeightMap {
     w
 }
 
+/// f32 products without TF32. MLX's CUDA backend runs f32 matmuls on TF32
+/// tensor cores by default, and cuBLAS picks its algorithm by row count, so a
+/// 3-token and a 4-token prefill of the same prefix differ by about 1.5e-4
+/// in a logit (measured on a B200), above the causality check's 1e-4 and
+/// unrelated to masking. MLX reads the variable once, so it is set before the
+/// first model is built.
+fn exact_f32_matmul() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: set before any MLX work in this test binary; MLX reads it
+        // at its first f32 matmul.
+        unsafe { std::env::set_var("MLX_ENABLE_TF32", "0") };
+    });
+}
+
 fn model(sinks: f32) -> FalconOcrTextModel {
+    exact_f32_matmul();
     FalconOcrTextModel::from_weights(&weights(sinks), &config()).expect("synthetic model builds")
 }
 

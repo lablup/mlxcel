@@ -1,0 +1,29 @@
+[
+  {
+    "schema": 1,
+    "name": "NVIDIA B200 gemma4 (nvfp4)",
+    "device": {
+      "name": "NVIDIA B200",
+      "arch": "sm_100"
+    },
+    "model": {
+      "model_type": "gemma4",
+      "quantization": "nvfp4",
+      "hidden_size": 5376,
+      "num_hidden_layers": 60
+    },
+    "workload": {
+      "parallel": 64,
+      "concurrency": 64,
+      "input_len": 512,
+      "output_len": 128
+    },
+    "env": {},
+    "measured": {
+      "mlxcel_version": "0.10.0-beta.1",
+      "date": "2026-12-12",
+      "output_tok_s": 3648.2,
+      "baseline_tok_s": 3648.2
+    }
+  }
+]

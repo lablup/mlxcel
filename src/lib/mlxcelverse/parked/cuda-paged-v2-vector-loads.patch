@@ -1,0 +1,130 @@
+diff --git a/src/lib/mlxcelverse/kernels/paged_attention_v2.cpp b/src/lib/mlxcelverse/kernels/paged_attention_v2.cpp
+index 9ccc6048..786ee843 100644
+--- a/src/lib/mlxcelverse/kernels/paged_attention_v2.cpp
++++ b/src/lib/mlxcelverse/kernels/paged_attention_v2.cpp
+@@ -363,40 +363,86 @@ constexpr const char* PAGED_ATTENTION_V2_PARTIAL_CUDA_SOURCE = R"(
+     float scale_v = scale[0] * 1.4426950408889634f;
+     uint32_t stride_kv = hkv_count * dim;
+ 
+-    for (uint32_t t = t_begin + sg; t < t_end; t += (uint32_t)NumWarps) {
+-        uint32_t abs_pos = fpo + t;
+-        uint32_t page_off = abs_pos / page_size;
+-        uint32_t entry = abs_pos - page_off * page_size;
+-        uint32_t row = (uint32_t)indices[page_begin + page_off];
+-        // 64-bit: one slab can hold more than 2^32 elements (#2153).
+-        uint64_t base = ((uint64_t)row * page_size + entry) * (uint64_t)stride_kv + kv_head * dim;
+-
+-        float k_reg[DimsPerThread];
+-        float v_reg[DimsPerThread];
+-        for (uint32_t j = 0; j < dpt; j++) {
+-            uint32_t d = d0 + j;
+-            k_reg[j] = (d < dim) ? (float)k_pool[base + d] : 0.0f;
+-            v_reg[j] = (d < dim) ? (float)v_pool[base + d] : 0.0f;
++    // Each warp walks keys t_begin + sg, + NumWarps, + 2 NumWarps, ... in
++    // order, as before, but requests the next key's K and V rows before
++    // scoring the current one (two keys in flight) and reads each lane's
++    // DimsPerThread values as whole 16- or 8-byte vectors. The arithmetic
++    // and its order per key are unchanged, so the output is bit-identical to
++    // the one-key, element-load loop.
++    constexpr uint32_t kKvBytes = (uint32_t)DimsPerThread * (uint32_t)sizeof(k_pool[0]);
++    constexpr bool kVec16 = (kKvBytes % 16u) == 0u && (uint32_t)Dim == 32u * (uint32_t)DimsPerThread;
++    constexpr bool kVec8 = !kVec16 && (kKvBytes % 8u) == 0u && (uint32_t)Dim == 32u * (uint32_t)DimsPerThread;
++    constexpr uint32_t kUnit = kVec16 ? 16u : 8u;
++    constexpr uint32_t kNv = (kVec16 || kVec8) ? kKvBytes / kUnit : 1u;
++    struct alignas(kUnit) kv_vec_t {
++        unsigned int w[kUnit / 4u];
++    };
++    constexpr uint32_t kInFlight = 2u;
++
++    for (uint32_t t = t_begin + sg; t < t_end; t += kInFlight * (uint32_t)NumWarps) {
++        kv_vec_t kraw[kInFlight][kNv];
++        kv_vec_t vraw[kInFlight][kNv];
++        float k_reg[kInFlight][DimsPerThread];
++        float v_reg[kInFlight][DimsPerThread];
++        #pragma unroll
++        for (uint32_t u = 0; u < kInFlight; u++) {
++            uint32_t tt = t + u * (uint32_t)NumWarps;
++            if (tt < t_end) {
++                uint32_t abs_pos = fpo + tt;
++                uint32_t page_off = abs_pos / page_size;
++                uint32_t entry = abs_pos - page_off * page_size;
++                uint32_t row = (uint32_t)indices[page_begin + page_off];
++                // 64-bit: one slab can hold more than 2^32 elements (#2153).
++                uint64_t base = ((uint64_t)row * page_size + entry) * (uint64_t)stride_kv + kv_head * dim;
++                if (kVec16 || kVec8) {
++                    const kv_vec_t* kp = reinterpret_cast<const kv_vec_t*>(k_pool + base + d0);
++                    const kv_vec_t* vp = reinterpret_cast<const kv_vec_t*>(v_pool + base + d0);
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNv; i++) {
++                        kraw[u][i] = kp[i];
++                        vraw[u][i] = vp[i];
++                    }
++                    auto kk = reinterpret_cast<decltype(k_pool)>(&kraw[u][0]);
++                    auto vv = reinterpret_cast<decltype(v_pool)>(&vraw[u][0]);
++                    #pragma unroll
++                    for (uint32_t j = 0; j < (uint32_t)DimsPerThread; j++) {
++                        k_reg[u][j] = (float)kk[j];
++                        v_reg[u][j] = (float)vv[j];
++                    }
++                } else {
++                    for (uint32_t j = 0; j < dpt; j++) {
++                        uint32_t d = d0 + j;
++                        k_reg[u][j] = (d < dim) ? (float)k_pool[base + d] : 0.0f;
++                        v_reg[u][j] = (d < dim) ? (float)v_pool[base + d] : 0.0f;
++                    }
++                }
++            }
+         }
+ 
+-        for (uint32_t g = 0; g < (uint32_t)QHeads; g++) {
+-            float partial = 0.0f;
+-            for (uint32_t j = 0; j < dpt; j++) {
+-                partial += q_reg[g * dpt + j] * k_reg[j];
+-            }
+-            #pragma unroll
+-            for (int o = 16; o > 0; o >>= 1) {
+-                partial += __shfl_xor_sync(0xffffffffu, partial, o);
++        #pragma unroll
++        for (uint32_t u = 0; u < kInFlight; u++) {
++            if (t + u * (uint32_t)NumWarps >= t_end) {
++                continue;
+             }
+-            float score = partial * scale_v;
+-            float m_new = fmaxf(m[g], score);
+-            float corr = exp2f(m[g] - m_new);
+-            float p = exp2f(score - m_new);
+-            l[g] = l[g] * corr + p;
+-            for (uint32_t j = 0; j < dpt; j++) {
+-                acc[g * dpt + j] = acc[g * dpt + j] * corr + p * v_reg[j];
++            for (uint32_t g = 0; g < (uint32_t)QHeads; g++) {
++                float partial = 0.0f;
++                for (uint32_t j = 0; j < dpt; j++) {
++                    partial += q_reg[g * dpt + j] * k_reg[u][j];
++                }
++                #pragma unroll
++                for (int o = 16; o > 0; o >>= 1) {
++                    partial += __shfl_xor_sync(0xffffffffu, partial, o);
++                }
++                float score = partial * scale_v;
++                float m_new = fmaxf(m[g], score);
++                float corr = exp2f(m[g] - m_new);
++                float p = exp2f(score - m_new);
++                l[g] = l[g] * corr + p;
++                for (uint32_t j = 0; j < dpt; j++) {
++                    acc[g * dpt + j] = acc[g * dpt + j] * corr + p * v_reg[u][j];
++                }
++                m[g] = m_new;
+             }
+-            m[g] = m_new;
+         }
+     }
+ 
+@@ -502,6 +548,8 @@ std::string paged_v2_partial_fp8_cuda_source() {
+         body, "(float)k_pool[base + d]", "mlxcel_e4m3_to_f32(k_pool[base + d])");
+     body = replace_once(
+         body, "(float)v_pool[base + d]", "mlxcel_e4m3_to_f32(v_pool[base + d])");
++    body = replace_once(body, "(float)kk[j]", "mlxcel_e4m3_to_f32(kk[j])");
++    body = replace_once(body, "(float)vv[j]", "mlxcel_e4m3_to_f32(vv[j])");
+     return body;
+ }
+ 

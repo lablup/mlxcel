@@ -1891,15 +1891,31 @@ pub fn resolve_paged_block_budget_with_geometry(
 }
 
 /// Slab rows a sliding layer keeps beyond its window: the block the window
-/// straddles at each end (issue #3664).
-pub const SLIDING_SLAB_EXTRA_BLOCKS: usize = 2;
+/// straddles at each end (issue #3664), and the retired blocks a sequence
+/// keeps for a decode lookahead rewind
+/// ([`mlxcel_core::cache::REWIND_RESERVE_BLOCKS`]). Without the reserve, 4
+/// sequences prefilling 2048-token pieces over a 1024 window needed one block
+/// more than the slab held.
+pub const SLIDING_SLAB_EXTRA_BLOCKS: usize = 2 + mlxcel_core::cache::REWIND_RESERVE_BLOCKS;
 
 /// Per-layer slab sizes for one layer geometry table (issue #3664).
 ///
 /// * `Full` layers: `ceil(per_slot_ctx / block_size) * batch`.
-/// * `Sliding { window }`: `(ceil(min(window, ctx) / block_size) + 2) * batch`.
+/// * `Sliding { window }`: `(ceil(min(window + piece, ctx) / block) + extra) *
+///   batch`, with `extra` = [`SLIDING_SLAB_EXTRA_BLOCKS`]. A prefill piece is
+///   written into the layer before the
+///   window trims it, so a sequence briefly holds its window plus one whole
+///   piece; a slab sized for the window alone spilled into a second slab as
+///   soon as a prompt longer than the window prefilled, and decode attention
+///   left the fused paged kernels for a gather of every block (Gemma 4 31B on
+///   a B200: 4 concurrent 4096-token prompts decoded at 30 ms per token).
 /// * Every layer that stores KV also gets `retained_rows`, the rows the prompt
-///   cache may keep pinned (see [`prompt_cache_retained_rows`]).
+///   cache may keep pinned (see [`prompt_cache_retained_rows`]), and a sliding
+///   layer also `sliding_extra_rows`, what it holds beyond each sequence's
+///   window and piece: the blocks live sequences keep pinned after they leave
+///   the window, for donation to the prompt cache (see
+///   [`prompt_cache_live_retired_rows`]), and the rows one padded-cohort
+///   prefill step writes before the window trims them.
 /// * `NoStorage` layers and layers kept outside the pool keep the pool
 ///   default; their pool storage is never written.
 ///
@@ -1911,6 +1927,8 @@ pub fn planned_layer_slab_blocks(
     batch: u64,
     per_slot_ctx: u64,
     retained_rows: usize,
+    prefill_piece: usize,
+    sliding_extra_rows: usize,
 ) -> Vec<usize> {
     let block_size = block_size.max(1) as u64;
     let batch = batch.max(1);
@@ -1929,15 +1947,50 @@ pub fn planned_layer_slab_blocks(
             let per_seq = match layer.kind {
                 PagedLayerKind::Full => ctx.div_ceil(block_size),
                 PagedLayerKind::Sliding { window } => (window as u64)
+                    .saturating_add(prefill_piece as u64)
                     .min(ctx)
                     .div_ceil(block_size)
                     .saturating_add(SLIDING_SLAB_EXTRA_BLOCKS as u64),
                 PagedLayerKind::NoStorage => return floor,
             };
             let rows = usize::try_from(per_seq.saturating_mul(batch)).unwrap_or(usize::MAX);
-            rows.saturating_add(retained_rows).max(floor)
+            let retired = if matches!(layer.kind, PagedLayerKind::Sliding { .. }) {
+                sliding_extra_rows
+            } else {
+                0
+            };
+            rows.saturating_add(retained_rows)
+                .saturating_add(retired)
+                .max(floor)
         })
         .collect()
+}
+
+/// Blocks per sliding layer that live sequences can keep pinned after they
+/// leave the window, for donation to the prompt cache (issue #3256): the
+/// scheduler caps each sequence at the store's byte capacity, shared across
+/// the open sequences, over what one block costs across every sliding layer,
+/// so together they pin at most this many. 0 when the cache is off or no
+/// sliding layer is in the pool.
+#[must_use]
+pub fn prompt_cache_live_retired_rows(
+    geometry: &[PagedLayerGeometry],
+    block_size: usize,
+    kv_dtype_int8: bool,
+    prompt_cache_capacity_bytes: u64,
+) -> usize {
+    let row_bytes: u64 = paged_layer_block_bytes(geometry, block_size, kv_dtype_int8)
+        .iter()
+        .zip(geometry)
+        .filter(|(_, layer)| {
+            layer.in_pool() && matches!(layer.kind, PagedLayerKind::Sliding { .. })
+        })
+        .map(|(bytes, _)| *bytes)
+        .sum();
+    if row_bytes == 0 {
+        return 0;
+    }
+    usize::try_from(prompt_cache_capacity_bytes / row_bytes).unwrap_or(usize::MAX)
 }
 
 /// Rows per layer the prompt cache can keep pinned in the pool (issue
@@ -2036,6 +2089,8 @@ pub fn resolve_paged_layer_slab_blocks(
     block_budget: Option<usize>,
     geometry: Option<&[PagedLayerGeometry]>,
     retained_rows: usize,
+    prefill_piece: usize,
+    sliding_extra_rows: usize,
 ) -> Option<Vec<usize>> {
     let geometry = geometry.filter(|g| g.len() == num_layers && !g.is_empty());
     let env_set = std::env::var_os(PAGED_SLAB_BLOCKS_ENV).is_some();
@@ -2054,8 +2109,15 @@ pub fn resolve_paged_layer_slab_blocks(
     if block_size == 0 {
         return None;
     }
-    let mut slabs =
-        planned_layer_slab_blocks(geometry, block_size, batch, per_slot_ctx, retained_rows);
+    let mut slabs = planned_layer_slab_blocks(
+        geometry,
+        block_size,
+        batch,
+        per_slot_ctx,
+        retained_rows,
+        prefill_piece,
+        sliding_extra_rows,
+    );
     if let Some(budget) = block_budget {
         let per_block = paged_block_bytes_with_geometry(
             model_dir,
@@ -2067,8 +2129,29 @@ pub fn resolve_paged_layer_slab_blocks(
         let budget_bytes = (budget as u64).saturating_mul(per_block);
         let want_bytes = paged_slab_bytes(geometry, &slabs, block_size, kv_dtype_int8);
         if want_bytes > budget_bytes && want_bytes > 0 {
-            let ratio = budget_bytes as f64 / want_bytes as f64;
-            for rows in &mut slabs {
+            // Shrink the full-attention layers first: a sliding layer's slab
+            // is its window (and one prefill piece) per sequence, below which
+            // it spills into a second slab whatever the context, while a full
+            // layer's slab only bounds how much context fits. Scale every
+            // layer together only when the sliding slabs alone exceed the
+            // budget.
+            let is_full = |layer: &PagedLayerGeometry| matches!(layer.kind, PagedLayerKind::Full);
+            let full_only: Vec<usize> = geometry
+                .iter()
+                .zip(&slabs)
+                .map(|(layer, rows)| if is_full(layer) { *rows } else { 0 })
+                .collect();
+            let full_bytes = paged_slab_bytes(geometry, &full_only, block_size, kv_dtype_int8);
+            let rest_bytes = want_bytes - full_bytes;
+            let (ratio, full_layers_only) = if full_bytes > 0 && rest_bytes < budget_bytes {
+                ((budget_bytes - rest_bytes) as f64 / full_bytes as f64, true)
+            } else {
+                (budget_bytes as f64 / want_bytes as f64, false)
+            };
+            for (layer, rows) in geometry.iter().zip(&mut slabs) {
+                if full_layers_only && !is_full(layer) {
+                    continue;
+                }
                 *rows = ((*rows as f64 * ratio).floor() as usize)
                     .max(mlxcel_core::cache::POOL_SLAB_BLOCKS);
             }

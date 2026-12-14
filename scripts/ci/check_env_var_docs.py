@@ -119,6 +119,9 @@ _BRIDGE_DEFINE = (
 # Grouped by reason. Every name must still be in src and must not be on the
 # page; see the module docstring.
 _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("not a variable: a name prefix a tune-serving test asserts no Apple knob starts with", (
+        "MLXCEL_SDPA",
+    )),
     (_BRIDGE_DEFINE, (
         "MLXCEL_BRIDGE_CUDA_BACKEND",
         "MLXCEL_BRIDGE_GPU_BACKEND",
@@ -346,6 +349,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: checkpoint directory of the ignored tests in "
      "src/musicgen/ace_music/real_tests.rs", (
         "MLXCEL_ACE_MUSIC_DIR",
+    )),
+    ("test-only: reference run for the ignored parity test in "
+     "src/musicgen/ace_music/streaming_real_tests.rs", (
+        "MLXCEL_ACE_MUSIC_STREAM_REF",
     )),
     ("test-only: parameter of the embedding-LoRA real-checkpoint test in "
      "adapter_embedding_tests.rs", (

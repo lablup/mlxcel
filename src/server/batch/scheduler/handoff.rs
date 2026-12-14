@@ -44,7 +44,7 @@ impl BatchScheduler {
         }
         self.engine.model().reset_runtime_state();
         self.model_owned_slot_holder = None;
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
     }
 
     /// The sequence that holds the single model-owned slot, if any (tests).
@@ -151,6 +151,8 @@ impl BatchScheduler {
     pub(super) fn begin_prefill(seq: &mut SequenceInfo) -> Result<(), String> {
         seq.state.transition_to(SequenceState::Prefilling)?;
         seq.prefill_start = Some(Instant::now());
+        tracing::debug!(target: "mlxcel::admission_probe",
+            wait_us = seq.created_at.elapsed().as_micros() as u64, "admission_prefill");
         // b10621 opens a `return_progress` stream with one frame stating what
         // the cache already supplied, before any forward runs (#1477). Emitted
         // here because this is the single transition into prefill every

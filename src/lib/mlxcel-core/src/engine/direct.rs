@@ -41,7 +41,7 @@ use std::time::Instant;
 use super::direct_decode::DecodeState;
 use super::lookahead::force_sync_requested;
 use super::{Engine, EngineError, PrefillStep, SequenceSpec, StepRowHooks};
-use crate::cache::{KVCacheMode, SequenceId};
+use crate::cache::{KVCacheMode, POOL_SLAB_BLOCKS, SequenceId};
 use crate::decode_finish::{FinishCause, FinishHooks};
 use crate::ffi::MlxThreadLocalStream;
 use crate::generate::{
@@ -206,6 +206,11 @@ pub struct DirectEngine<M: LanguageModel> {
     /// Print the `[TTFT]` line when `MLXCEL_PROFILE_TTFT` is set; off by
     /// default so a warmup run does not print a cold line of its own.
     report_ttft: bool,
+    /// The persistent step-input buffers the pipelined decode stages its
+    /// per-step index arrays in (CUDA, `MLXCEL_STEP_INPUTS`), created on the
+    /// first pipelined step: `None` until then, `Some(None)` when off or
+    /// unavailable. See [`DirectEngine::begin_step_inputs`].
+    step_inputs: Option<Option<crate::step_inputs::StepInputBuffers>>,
 }
 
 impl<M: LanguageModel> DirectEngine<M> {
@@ -223,6 +228,7 @@ impl<M: LanguageModel> DirectEngine<M> {
             generation_stream: shared_thread_local_generation_stream(),
             force_sync: force_sync_requested(),
             report_ttft: false,
+            step_inputs: None,
         }
     }
 
@@ -256,6 +262,51 @@ impl<M: LanguageModel> DirectEngine<M> {
     /// synchronous loop emit the same stream for every greedy request; see
     /// `direct_decode` for when the pipeline applies.
     #[must_use]
+    /// Open a step-input scope for one pipelined decode step, as the
+    /// scheduler does for each tick (issue #3667): page tables, write slots
+    /// and RoPE offsets are then staged into one device buffer instead of
+    /// becoming host arrays. Host arrays live in managed memory, and with the
+    /// next forward built while the GPU still runs the previous one, a paged
+    /// Gemma 4 31B step (dozens of such arrays a layer) decoded at 93 tok/s
+    /// on a B200 against 126 with staging. `None` off CUDA, with
+    /// `MLXCEL_STEP_INPUTS=0`, or when the buffers cannot be allocated.
+    pub(super) fn begin_step_inputs(&mut self) -> Option<crate::step_inputs::StepInputScope> {
+        if self.step_inputs.is_none() {
+            self.step_inputs = Some(self.create_step_inputs());
+        }
+        let buffers = self.step_inputs.as_ref()?.as_ref()?;
+        match buffers.begin_step() {
+            Ok(scope) => Some(scope),
+            Err(err) => {
+                tracing::warn!("decode step inputs: begin_step failed, using host arrays: {err}");
+                None
+            }
+        }
+    }
+
+    fn create_step_inputs(&self) -> Option<crate::step_inputs::StepInputBuffers> {
+        if !crate::step_inputs::enabled() {
+            return None;
+        }
+        let pool = self.engine.pool();
+        let uniform;
+        let slabs: &[usize] = match pool.paged_layer_slab_blocks() {
+            Some(per_layer) => per_layer,
+            None => {
+                uniform = vec![pool.paged_slab_blocks().unwrap_or(1024); 64];
+                &uniform
+            }
+        };
+        let capacity = crate::step_inputs::capacity_for(1, slabs);
+        match crate::step_inputs::StepInputBuffers::new(capacity) {
+            Ok(buffers) => Some(buffers),
+            Err(err) => {
+                tracing::debug!("decode step inputs unavailable, using host arrays: {err}");
+                None
+            }
+        }
+    }
+
     pub fn with_force_sync(mut self, force_sync: bool) -> Self {
         self.force_sync = force_sync;
         self
@@ -394,6 +445,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         if request.max_tokens == 0 {
             return Ok(DirectRun::empty(request.prompt_tokens.len()));
         }
+        let _paged_trace = crate::cache::PagedDecodeTrace::direct();
         let profile_ttft = self.ttft_profiled();
         let setup_start = Instant::now();
         install_thread_local_default_stream(self.generation_stream.as_ref());
@@ -450,6 +502,43 @@ impl<M: LanguageModel> DirectEngine<M> {
         }
     }
 
+    /// Size the paged pool's slabs for this run before its first write, as the
+    /// server's startup memory plan does (`planned_layer_slab_blocks`): one
+    /// slab per layer that holds the run's `rows` tokens, or for a sliding
+    /// layer its window plus the longest prefill piece (written before the
+    /// window trims it), the blocks it straddles and the rewind reserve,
+    /// never below [`POOL_SLAB_BLOCKS`]. With the pool default every slab held
+    /// 1024 tokens, so past that a layer's KV spanned two slabs, decode
+    /// attention left the single-slab paged kernels for a gather of every
+    /// block (to the exact length on a full-attention layer, a new shape at
+    /// every step): Gemma 4 31B on a B200 decoded at 50 to 60 tok/s after a
+    /// 1024-token prompt against 138 after 512. A plan set before (by an
+    /// operator or a caller) is kept, and a pool that already holds storage
+    /// keeps its slabs.
+    fn plan_paged_slabs(&mut self, id: SequenceId, rows: usize, longest_piece: usize) {
+        let pool = self.engine.pool();
+        if pool.paged_layer_slab_blocks().is_some() || pool.paged_slab_blocks().is_some() {
+            return;
+        }
+        let per_layer = {
+            let Some(state) = pool.get_paged_state(id) else {
+                return;
+            };
+            let windows: Vec<Option<usize>> = state.layers.iter().map(|l| l.window).collect();
+            match direct_slab_plan(&windows, state.block_size, rows, longest_piece) {
+                Some(plan) => plan,
+                None => return,
+            }
+        };
+        if let Err(err) = self
+            .engine
+            .pool_mut()
+            .set_paged_layer_slab_blocks(Some(per_layer))
+        {
+            tracing::debug!("paged slab plan not applied: {err}");
+        }
+    }
+
     /// Turbo4Delegated caches fold their prefill handoff before decode; a
     /// `max_tokens <= 1` run is prefill-only from the cache's point of view.
     fn prepare_turbo4_delegated_before_decode(&mut self, id: SequenceId, max_tokens: usize) {
@@ -476,6 +565,16 @@ impl<M: LanguageModel> DirectEngine<M> {
         let max_tokens = request.max_tokens;
         let eos = merged_eos_token_ids(self.model().eos_token_ids(), &sampling.stop_token_ids);
         let mut state = DecodeState::new(id, prompt_tokens, sampling, eos, max_tokens);
+        let longest_piece = {
+            let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled());
+            PrefillPlan::new(prompt_tokens.len(), self.prefill_chunk, caps)
+                .pieces()
+                .iter()
+                .map(|piece| piece.len())
+                .max()
+                .unwrap_or(0)
+        };
+        self.plan_paged_slabs(id, prompt_tokens.len() + max_tokens, longest_piece);
 
         let prefill_start = Instant::now();
         let build_start = profile_ttft.then(Instant::now);
@@ -731,3 +830,37 @@ impl<M: LanguageModel> DirectEngine<M> {
         Ok(outcome.logits)
     }
 }
+
+/// Per-layer slab sizes, in blocks, for one sequence of `rows` tokens whose
+/// longest prefill piece is `longest_piece` (see
+/// `DirectEngine::plan_paged_slabs`). `windows` holds each layer's sliding
+/// window (`None` for full attention). `None` when every layer fits the pool
+/// default.
+fn direct_slab_plan(
+    windows: &[Option<usize>],
+    block_size: usize,
+    rows: usize,
+    longest_piece: usize,
+) -> Option<Vec<usize>> {
+    let block = block_size.max(1);
+    let full = rows.div_ceil(block);
+    // A sliding layer holds its window plus a whole prefill piece (the piece
+    // is written before the window is trimmed), the blocks it straddles at
+    // each end, and the retired blocks kept for a rewind.
+    let sliding = |window: usize| {
+        (window + longest_piece)
+            .min(rows.max(longest_piece))
+            .div_ceil(block)
+            + 2
+            + crate::cache::REWIND_RESERVE_BLOCKS
+    };
+    let plan: Vec<usize> = windows
+        .iter()
+        .map(|window| window.map_or(full, sliding).max(POOL_SLAB_BLOCKS))
+        .collect();
+    (!plan.iter().all(|&blocks| blocks == POOL_SLAB_BLOCKS)).then_some(plan)
+}
+
+#[cfg(test)]
+#[path = "direct_slab_plan_tests.rs"]
+mod direct_slab_plan_tests;

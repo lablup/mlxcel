@@ -22,7 +22,7 @@ runtime imports this file.
 
 Usage:
     mlx_lm_logit_trace.py MODEL_DIR TEXT_FILE [CHUNK_TOKENS=256] [MAX_CHUNKS=4]
-        [TOPK=8] [PREFILL=0] [--no-prefix-sharing] [--mlx-vlm]
+        [TOPK=8] [PREFILL=0] [--no-prefix-sharing] [--mlx-vlm] [--float32]
         [--inkling2-mlx-community] > reference.tsv
 
 `--mlx-vlm` loads the checkpoint with mlx-vlm instead and traces its language
@@ -157,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
         help="trace the mlx-community Inkling 2 4-bit export through the committed remap "
         "(implies --mlx-vlm)",
     )
+    ap.add_argument(
+        "--float32",
+        action="store_true",
+        help="dequantize every quantized layer and run the model in float32 (a precision "
+        "oracle for kernel changes; mlx-lm loader only)",
+    )
     args = ap.parse_args(argv)
     if args.inkling2_mlx_community:
         args.mlx_vlm = True
@@ -231,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
 
         else:
             model, _ = load(str(model_dir))
+            if args.float32:
+                # A precision oracle: every quantized layer replaced by its
+                # dequantized weight, the whole model in float32, so a kernel
+                # change can be judged by which arm is closer to the weights
+                # rather than only by how far the arms are from each other.
+                from mlx_lm.utils import dequantize_model
+
+                model = dequantize_model(model)
+                model.set_dtype(mx.float32)
+                mx.eval(model.parameters())
         log(
             f"loaded in {time.perf_counter() - started:.0f}s; "
             f"{len(chunks)} chunks in {len(groups)} forward(s)"

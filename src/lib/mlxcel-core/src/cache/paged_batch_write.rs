@@ -29,6 +29,16 @@ use crate::ffi::MlxArray;
 
 use super::{PagedBlockPool, PagedSequenceState};
 
+/// Independent of the CUDA launch bundle and the prefill opt-in.
+pub(in crate::cache) fn hip_decode_scatter_enabled() -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "rocm")
+        && *ENABLE.get_or_init(|| std::env::var("MLXCEL_ROCM_KV_SCATTER").as_deref() == Ok("1"))
+        && super::super::kv_inplace_write_enabled()
+        && ffi::default_device_is_gpu()
+        && !crate::step_graph::structure_active()
+}
+
 /// What [`PagedBlockPool::write_decode_rows`] did with a step's rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecodeRowsWrite {
@@ -50,7 +60,7 @@ impl PagedBlockPool {
     /// takes the batched write only under the test the per-row in-place write
     /// applies ([`Self::write_block`]): its block is held by this sequence
     /// alone and already owned a pool row before the step, the in-place write
-    /// is enabled, and this build has the CUDA port. The others are written
+    /// is enabled, and a scatter port is enabled. The others are written
     /// first, one by one, and the batched write then lands on their result.
     ///
     /// Used by: `paged_batch_decode::paged_decode_rows` when
@@ -84,7 +94,15 @@ impl PagedBlockPool {
         }
         // An FP8 pool encodes the step's rows once, so the batched in-place
         // write below moves E4M3 bytes into the byte slabs (issue #3666).
+        let (k_float, v_float) = (k, v);
         let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k, v)?;
+        // At unit scale the batched write encodes the float rows itself, so
+        // the conversion above only runs (lazily) for rows the per-row write
+        // takes. A scaled pool keeps the separate encode.
+        let encode_in_scatter = k_enc.is_some() && v_enc.is_some() && kv_scatter_encodes_fp8() && {
+            let scale = self.kv_scale(layer_idx);
+            scale.k == 1.0 && scale.v == 1.0
+        };
         let k: &MlxArray = k_enc.as_deref().unwrap_or(k);
         let v: &MlxArray = v_enc.as_deref().unwrap_or(v);
         let dtype = ffi::array_dtype(k);
@@ -94,6 +112,17 @@ impl PagedBlockPool {
             && super::super::kv_inplace_write_enabled()
             && ffi::inplace_scatter_rows_available();
 
+        let hip = hip_decode_scatter_enabled()
+            && self.kv_dtype() == super::PagedKvDtype::Native
+            && !self.is_turbo_mode()
+            && matches!(dtype, crate::dtype::FLOAT16 | crate::dtype::BFLOAT16)
+            && n_kv_heads > 0
+            && head_dim > 0;
+        // Reject an unretained fork or a stale tail before even the first
+        // window moves. A properly retained fork follows normal COW below.
+        if hip && !self.hip_prefill_span_valid(states, layer_idx, 1) {
+            return Err("write_decode_rows: invalid HIP decode block table or span".into());
+        }
         let mut summary = DecodeRowsWrite::default();
         // slab -> (source row, destination token row within the slab)
         let mut batched: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
@@ -158,7 +187,11 @@ impl PagedBlockPool {
             }
             let owned_row = self.block_rows[layer_idx].get(&target_id).copied();
             match owned_row {
-                Some(row) if inplace && exclusive && geometry_matches => {
+                Some(row)
+                    if (inplace || (hip && target_id == block_id))
+                        && exclusive
+                        && geometry_matches =>
+                {
                     let (slab, row_in_slab) = self.slab_coords(layer_idx, row);
                     let token_row = row_in_slab * block_size as i32 + slot_start as i32;
                     batched
@@ -182,10 +215,42 @@ impl PagedBlockPool {
             // `[B, 1, Hkv, D]`: one token row of `Hkv * D` elements per
             // sequence, the slab's own row layout. Swapping a size-1 axis
             // leaves the memory order of the `[B, 1, Hkv, D]` projection.
-            let k_rows = ffi::transpose_axes(k, &[0, 2, 1, 3]);
-            let v_rows = ffi::transpose_axes(v, &[0, 2, 1, 3]);
+            let (k_src, v_src) = if encode_in_scatter {
+                (k_float, v_float)
+            } else {
+                (k, v)
+            };
+            let k_rows = ffi::transpose_axes(k_src, &[0, 2, 1, 3]);
+            let v_rows = ffi::transpose_axes(v_src, &[0, 2, 1, 3]);
             for (slab, pairs) in batched {
                 let n = (pairs.len() / 2) as i32;
+                if hip {
+                    let first = pairs[0];
+                    let consecutive = pairs
+                        .chunks_exact(2)
+                        .enumerate()
+                        .all(|(i, pair)| pair[0] == first + i as i32);
+                    let indices = ffi::from_slice_i32(&pairs, &[n, 2]);
+                    let plan = super::prefill_rows::HipRows::new(&indices, first, n, consecutive);
+                    // Keep the old slabs as graph inputs, including across
+                    // cancellation and row reuse. ROCm Scatter calls copy_gpu
+                    // on its stream. Only MLX can donate at eval time, when
+                    // both descriptor and owned storage are unique. An old
+                    // attention read or view therefore orders before mutation
+                    // on that stream or forces a copy. No host fence needed.
+                    let write = |dst: &MlxArray, src: &MlxArray| {
+                        plan.write(
+                            dst,
+                            &ffi::reshape(src, &[batch as i32, n_kv_heads, head_dim]),
+                        )
+                    };
+                    let k_out = write(&self.pool_k[layer_idx][slab], &k_rows);
+                    let v_out = write(&self.pool_v[layer_idx][slab], &v_rows);
+                    self.pool_k[layer_idx][slab] = k_out;
+                    self.pool_v[layer_idx][slab] = v_out;
+                    summary.batched_launches += 2;
+                    continue;
+                }
                 // A view of the persistent step-input buffer inside a CUDA
                 // decode step (issue #3667), a host-built array otherwise.
                 let pairs = crate::step_inputs::stage_i32(&pairs, &[n, 2]);
@@ -193,8 +258,15 @@ impl PagedBlockPool {
                     std::mem::replace(&mut self.pool_k[layer_idx][slab], cxx::UniquePtr::null());
                 let old_v =
                     std::mem::replace(&mut self.pool_v[layer_idx][slab], cxx::UniquePtr::null());
-                self.pool_k[layer_idx][slab] = ffi::inplace_scatter_rows(&old_k, &k_rows, &pairs);
-                self.pool_v[layer_idx][slab] = ffi::inplace_scatter_rows(&old_v, &v_rows, &pairs);
+                // A float source from the head norm and RoPE launch is
+                // normalized, rotated and encoded by the write itself.
+                let mut new_k = cxx::UniquePtr::null();
+                let mut new_v = cxx::UniquePtr::null();
+                ffi::inplace_scatter_rows_pair(
+                    &old_k, &old_v, &k_rows, &v_rows, &pairs, &mut new_k, &mut new_v,
+                );
+                self.pool_k[layer_idx][slab] = new_k;
+                self.pool_v[layer_idx][slab] = new_v;
                 summary.batched_launches += 2;
             }
         }
@@ -205,3 +277,18 @@ impl PagedBlockPool {
 #[cfg(test)]
 #[path = "paged_batch_write_tests.rs"]
 mod tests;
+
+/// Whether `MLXCEL_KV_SCATTER_FP8_ENCODE` leaves the in-scatter FP8 encode on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
+fn kv_scatter_encodes_fp8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_KV_SCATTER_FP8_ENCODE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}

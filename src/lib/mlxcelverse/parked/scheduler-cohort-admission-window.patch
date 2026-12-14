@@ -1,0 +1,301 @@
+diff --git a/src/server/batch/scheduler/admission.rs b/src/server/batch/scheduler/admission.rs
+index 8f040ebb..5019b5ee 100644
+--- a/src/server/batch/scheduler/admission.rs
++++ b/src/server/batch/scheduler/admission.rs
+@@ -87,19 +87,56 @@ impl BatchScheduler {
+     ///
+     /// Used by: the `Idle` arm of [`Self::run`].
+     pub(super) fn coalesce_after_idle_wake(&mut self) -> bool {
+-        let Some(gap) = admission_coalesce_gap() else {
+-            return false;
+-        };
+         let expected = expected_burst_at(&self.recent_finishes, std::time::Instant::now());
+         self.recent_finishes.clear();
+         if expected == Some(1) {
+             return false;
+         }
+-        let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
+         // A cold wake has no count to wait for and runs on the gap alone.
+-        let mut more = expected.map_or(usize::MAX, |n| n - 1);
++        self.receive_rest_of_burst(expected.map(|n| n - 1))
++    }
++
++    /// The same window, opened when the batch has emptied and the tick is
++    /// about to prefill fewer requests than the rows that just left. The
++    /// first of a burst can reach the scheduler without an idle wake: while
++    /// it finalizes the rows that left, or behind a prompt-cache warm-up that
++    /// woke it first. Prefilled at once, two to four of them ran alone for
++    /// 50 to 170 ms while the other 60 arrived, and the cohort then decoded
++    /// in two parts (Gemma 4 sm_100 report, Step 100). Returns `true` when a
++    /// shutdown arrived.
++    ///
++    /// Used by: [`Self::run`], before a tick's decision.
++    pub(super) fn coalesce_before_cohort_prefill(&mut self) -> bool {
++        if !self.active_batch.is_empty() || self.prefill_queue.is_empty() {
++            return false;
++        }
++        let Some(expected) = expected_burst_at(&self.recent_finishes, std::time::Instant::now())
++        else {
++            return false;
++        };
++        self.recent_finishes.clear();
++        let queued = self.prefill_queue.len();
++        if expected <= queued {
++            return false;
++        }
++        self.receive_rest_of_burst(Some(expected - queued))
++    }
++
++    /// Receive generation requests while each arrives within the admission
++    /// gap of the one before, for at most [`BURST_MAX_GAPS`] gaps, until
++    /// `more` of them arrived (`None`: no count, the gap and the cap only).
++    /// Returns `true` when a shutdown arrived.
++    fn receive_rest_of_burst(&mut self, more: Option<usize>) -> bool {
++        let Some(gap) = admission_coalesce_gap() else {
++            return false;
++        };
++        if more == Some(0) {
++            return false;
++        }
++        let mut more = more.unwrap_or(usize::MAX);
++        let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
+         let mut shutdown = false;
+-        let ended = receive_burst(&rx, gap, |req| {
++        let ended = receive_burst(&rx, gap, BURST_MAX_GAPS, |req| {
+             let counts = opens_admission_window(&req);
+             shutdown = self.handle_incoming(req);
+             if counts {
+@@ -1065,15 +1102,24 @@ pub(super) fn opens_admission_window(req: &ModelRequest) -> bool {
+     matches!(req, ModelRequest::Generate { .. })
+ }
+ 
++/// The longest admission window, in gaps. It ends sooner on a silence of one
++/// gap or, when the rows that just left tell the burst's size, once that
++/// many requests are in. 64 closed-loop requests reached the scheduler over
++/// 30 to 40 ms, each within a gap of the last; a cap of four gaps (20 ms, Step
++/// 80) admitted 24 to 41 of them, and the split lasted the whole run (Gemma 4
++/// sm_100 report, Step 100).
++pub(super) const BURST_MAX_GAPS: u32 = 16;
++
+ /// Receive from `rx` while each message arrives within `gap` of the one
+-/// before, for at most four gaps in all, handing each to `handle`. Returns
+-/// `true` when `handle` asks to stop or the channel closed.
++/// before, for at most `max_gaps` gaps in all, handing each to `handle`.
++/// Returns `true` when `handle` asks to stop or the channel closed.
+ pub(super) fn receive_burst<T>(
+     rx: &mpsc::Receiver<T>,
+     gap: std::time::Duration,
++    max_gaps: u32,
+     mut handle: impl FnMut(T) -> bool,
+ ) -> bool {
+-    let deadline = std::time::Instant::now() + gap * 4;
++    let deadline = std::time::Instant::now() + gap * max_gaps;
+     loop {
+         let now = std::time::Instant::now();
+         if now >= deadline {
+diff --git a/src/server/batch/scheduler/admission_coalesce_tests.rs b/src/server/batch/scheduler/admission_coalesce_tests.rs
+index 44ab215b..e9233e1a 100644
+--- a/src/server/batch/scheduler/admission_coalesce_tests.rs
++++ b/src/server/batch/scheduler/admission_coalesce_tests.rs
+@@ -47,7 +47,7 @@ fn a_burst_spaced_under_the_gap_is_received_whole() {
+         std::thread::sleep(Duration::from_millis(200));
+     });
+     let mut got = Vec::new();
+-    let stopped = receive_burst(&rx, Duration::from_millis(50), |m| {
++    let stopped = receive_burst(&rx, Duration::from_millis(50), 4, |m| {
+         got.push(m);
+         false
+     });
+@@ -65,7 +65,7 @@ fn a_silence_longer_than_the_gap_ends_the_window() {
+     });
+     let start = Instant::now();
+     let mut got = Vec::new();
+-    receive_burst(&rx, Duration::from_millis(5), |m| {
++    receive_burst(&rx, Duration::from_millis(5), 4, |m| {
+         got.push(m);
+         false
+     });
+@@ -87,7 +87,7 @@ fn the_window_is_capped_at_four_gaps_under_a_steady_stream() {
+     });
+     let start = Instant::now();
+     let mut got = 0;
+-    receive_burst(&rx, Duration::from_millis(10), |_| {
++    receive_burst(&rx, Duration::from_millis(10), 4, |_| {
+         got += 1;
+         false
+     });
+@@ -107,7 +107,7 @@ fn a_stop_from_the_handler_or_a_closed_channel_ends_the_window() {
+     tx.send(1).unwrap();
+     tx.send(2).unwrap();
+     let mut seen = Vec::new();
+-    assert!(receive_burst(&rx, Duration::from_millis(20), |m| {
++    assert!(receive_burst(&rx, Duration::from_millis(20), 4, |m| {
+         seen.push(m);
+         m == 1
+     }));
+@@ -115,7 +115,7 @@ fn a_stop_from_the_handler_or_a_closed_channel_ends_the_window() {
+     drop(tx);
+     let (tx2, rx2) = mpsc::channel::<i32>();
+     drop(tx2);
+-    assert!(receive_burst(&rx2, Duration::from_millis(20), |_| false));
++    assert!(receive_burst(&rx2, Duration::from_millis(20), 4, |_| false));
+ }
+ 
+ #[test]
+@@ -146,7 +146,7 @@ fn a_burst_cut_at_the_expected_count_leaves_later_messages_queued() {
+     }
+     let mut more = 3;
+     let mut got = Vec::new();
+-    let ended = receive_burst(&rx, Duration::from_millis(20), |m| {
++    let ended = receive_burst(&rx, Duration::from_millis(20), 4, |m| {
+         got.push(m);
+         more -= 1;
+         more == 0
+@@ -195,3 +195,41 @@ fn only_a_generation_request_opens_the_window() {
+     assert!(!super::opens_admission_window(&warmup));
+     assert!(!super::opens_admission_window(&ModelRequest::Shutdown));
+ }
++
++/// An admission window may take `BURST_MAX_GAPS` gaps: 64 requests arriving over 40 ms all land in one
++/// window of 5 ms gaps, where the cold four-gap cap would have stopped near
++/// 20 ms, and the handler's count still ends it the moment the last arrives.
++#[test]
++fn a_warm_burst_spread_past_four_gaps_lands_in_one_window() {
++    use super::BURST_MAX_GAPS;
++    let (tx, rx) = mpsc::channel();
++    let sender = std::thread::spawn(move || {
++        let start = Instant::now();
++        for i in 0..64u32 {
++            // Even spacing over 40 ms, each well inside the 5 ms gap.
++            let due = Duration::from_micros(625 * u64::from(i));
++            if let Some(wait) = due.checked_sub(start.elapsed()) {
++                std::thread::sleep(wait);
++            }
++            tx.send(i).unwrap();
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    });
++    let start = Instant::now();
++    let mut more = 64;
++    let mut got = 0;
++    let stopped = receive_burst(&rx, Duration::from_millis(5), BURST_MAX_GAPS, |_| {
++        got += 1;
++        more -= 1;
++        more == 0
++    });
++    let took = start.elapsed();
++    assert!(stopped, "the count ends the window");
++    assert_eq!(got, 64);
++    assert!(took >= Duration::from_millis(30), "{took:?}");
++    assert!(
++        took < Duration::from_millis(5 * u64::from(BURST_MAX_GAPS)),
++        "{took:?}"
++    );
++    sender.join().unwrap();
++}
+diff --git a/src/server/batch/scheduler/run_loop.rs b/src/server/batch/scheduler/run_loop.rs
+index 7e1c4500..cb1d9e70 100644
+--- a/src/server/batch/scheduler/run_loop.rs
++++ b/src/server/batch/scheduler/run_loop.rs
+@@ -267,9 +267,14 @@ impl BatchScheduler {
+         self.warn_context_shift_fallback_once();
+         self.warn_swa_full_no_effect_once();
+ 
++        let tmp_tr = std::env::var_os("MLXCEL_TMP_IDLE_TRACE").is_some();
+         loop {
++            let tmp_a = std::time::Instant::now();
++            let tmp_q = self.prefill_queue.len();
+             // 1. Non-blocking drain of all pending requests
+             self.drain_incoming_requests();
++            let tmp_b = std::time::Instant::now();
++            let tmp_q2 = self.prefill_queue.len();
+ 
+             if self.shutdown_requested {
+                 break;
+@@ -277,8 +282,22 @@ impl BatchScheduler {
+ 
+             self.publish_metrics();
+ 
++            // A burst whose first requests came in without an idle wake.
++            if self.coalesce_before_cohort_prefill() {
++                self.shutdown_requested = true;
++                break;
++            }
++
+             // 2. Decide what to do this tick
+             let action = self.decide_action();
++            let tmp_c = std::time::Instant::now();
++            let tmp_kind = format!("{:?}", std::mem::discriminant(&action));
++            let tmp_kind = match &action {
++                BatchSchedulerAction::Prefill(_) => "prefill".to_string(),
++                BatchSchedulerAction::Decode(ids) => format!("decode{}", ids.len()),
++                BatchSchedulerAction::Idle => "idle".to_string(),
++                _ => tmp_kind,
++            };
+ 
+             // 3. Execute
+             match action {
+@@ -399,6 +418,7 @@ impl BatchScheduler {
+                 // in flight to lose.
+                 BatchSchedulerAction::Idle => {
+                     self.batch_observability.scheduler_idle();
++                    let tmp_t0 = std::time::Instant::now();
+                     let received = match self.sleep_idle {
+                         Some(window) => self
+                             .request_rx
+@@ -412,9 +432,21 @@ impl BatchScheduler {
+                             // prompt-cache warm-up arrives as each request
+                             // completes, before the client's next burst.
+                             let opens_window = super::admission::opens_admission_window(&req);
+-                            if self.handle_incoming(req)
+-                                || (opens_window && self.coalesce_after_idle_wake())
+-                            {
++                            let tmp_t1 = std::time::Instant::now();
++                            let tmp_q0 = self.prefill_queue.len();
++                            let tmp_stop = self.handle_incoming(req)
++                                || (opens_window && self.coalesce_after_idle_wake());
++                            if std::env::var_os("MLXCEL_TMP_IDLE_TRACE").is_some() {
++                                eprintln!(
++                                    "[idle-trace] waited {:.2} ms, coalesce {:.2} ms, queue {} -> {}, window {}",
++                                    (tmp_t1 - tmp_t0).as_secs_f64() * 1e3,
++                                    tmp_t1.elapsed().as_secs_f64() * 1e3,
++                                    tmp_q0,
++                                    self.prefill_queue.len(),
++                                    opens_window
++                                );
++                            }
++                            if tmp_stop {
+                                 break;
+                             }
+                             self.publish_metrics();
+@@ -436,9 +468,30 @@ impl BatchScheduler {
+             }
+ 
+             // 4. Clean up completed sequences
++            let tmp_d = std::time::Instant::now();
+             let rows_before = self.active_batch.len();
+             self.finalize_completed();
+             self.note_finished_rows(rows_before.saturating_sub(self.active_batch.len()));
++            if tmp_tr {
++                let e = tmp_d.elapsed().as_secs_f64() * 1e3;
++                let x = (tmp_d - tmp_c).as_secs_f64() * 1e3;
++                let dr = (tmp_b - tmp_a).as_secs_f64() * 1e3;
++                let de = (tmp_c - tmp_b).as_secs_f64() * 1e3;
++                if !tmp_kind.starts_with("decode") || e > 2.0 || dr > 2.0 || de > 2.0 || x > 20.0 {
++                    eprintln!(
++                        "[loop-trace] {} drain {:.2} decide {:.2} exec {:.2} finalize {:.2} (-{} rows) queue {}->{} active {}",
++                        tmp_kind,
++                        dr,
++                        de,
++                        x,
++                        e,
++                        rows_before - self.active_batch.len(),
++                        tmp_q,
++                        tmp_q2,
++                        self.active_batch.len()
++                    );
++                }
++            }
+         }
+         self.batch_observability.scheduler_idle();
+     }

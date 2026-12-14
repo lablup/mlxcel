@@ -520,6 +520,9 @@ std::unique_ptr<MlxArray> equal(const MlxArray& a, const MlxArray& b);
 
 // Seed the global MLX random number generator
 void random_seed(uint64_t seed);
+uint64_t next_sample_key();
+void set_sample_key_override(const MlxArray& key);
+void clear_sample_key_override();
 
 // The qmv_wide off-switch carried by the mlx/backend/metal/quantized.cpp
 // overlay (issue #1187). Disabling it forces every quantized matmul with
@@ -907,6 +910,18 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
     rust::Str mode
 );
 
+// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability 10.x
+// (gate and up stacked into one plane). Used by: Gemma 4 dense MLP.
+std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+    const MlxArray& x,
+    const MlxArray& gate_up_w,
+    const MlxArray& gate_up_scales,
+    const MlxArray& down_w,
+    const MlxArray& down_scales,
+    const MlxArray& input_scale_gate_up,
+    const MlxArray& input_scale_down,
+    const MlxArray& alpha_gate_up,
+    const MlxArray& alpha_down);
 // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
 // sidecars folded in (issues #698/#705). The gate scale is applied before the
 // GeGLU activation, the up scale on the up product, and the down scale on the
@@ -2962,6 +2977,25 @@ void paged_attention_merge_states(
     std::unique_ptr<MlxArray>& v_out,
     std::unique_ptr<MlxArray>& lse_out);
 
+// Single-query paged decode on CUDA (`mlxcel::turbo::paged_decode_split`):
+// `q` `[B, Hq, 1, D]`, pools `[blocks, page_size, Hkv, D]` in q's dtype or
+// FP8 E4M3 bytes, the v2 CSR page table; returns `[B, Hq, 1, D]` in q's
+// dtype. `paged_decode_split_eligible` says whether this build and geometry
+// take it.
+bool paged_decode_split_eligible(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool);
+std::unique_ptr<MlxArray> paged_decode_split(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool,
+    const MlxArray& indices,
+    const MlxArray& indptr,
+    const MlxArray& last_page_len,
+    const MlxArray& first_page_offset,
+    float scale);
+
 // Paged-attention port predicates, read from the kernels' own `KernelPorts`
 // tables through `has_kernel_port`, so a predicate cannot disagree with the
 // dispatch: all three kernels (v1 decode, v2 partial, merge); the merge kernel
@@ -3007,6 +3041,74 @@ void fused_add_rms_norm(
 // backend (Metal, CUDA, ROCm since #2063) and the GPU as the default device.
 // The Rust helper consults this before committing to the fused path.
 bool fused_add_rms_norm_available();
+
+// Fused Gemma sandwich norms (CUDA only), see
+// `src/lib/mlxcelverse/kernels/gemma_norm.cpp`. Each returns false, leaving
+// the outputs untouched, when the inputs are not eligible; the caller then
+// runs the unfused ops.
+bool gemma_norm_add_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w1,
+    float eps1,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& new_residual_out,
+    std::unique_ptr<MlxArray>& normed_out);
+bool gemma_norm_add_scale(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    std::unique_ptr<MlxArray>& out);
+bool gemma_norm_add_scale_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& out,
+    std::unique_ptr<MlxArray>& normed_out);
+bool gemma_norm_fused_available();
+
+bool head_norm_rope_available();
+
+// Per-row-bucket kernel launch tactics, see
+// `src/lib/mlxcelverse/kernels/kernel_tactics.h`.
+bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value);
+int32_t kernel_tactic_get(int32_t op, int32_t geometry, int64_t rows);
+void kernel_tactic_clear();
+int32_t paged_split_sm_count();
+bool affine_qmv_tc_layouts(uint32_t n, uint32_t k, rust::Slice<int32_t> out);
+bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slice<int32_t> out);
+
+// Per-head RMSNorm plus RoPE for batched decode (CUDA only), see
+// `src/lib/mlxcelverse/kernels/head_norm_rope.cpp`. Returns false, leaving the
+// outputs untouched, when the inputs are not eligible.
+bool head_norm_rope_batched(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    bool v_norm,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out);
 
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
 //
@@ -3166,6 +3268,23 @@ std::unique_ptr<MlxArray> inplace_scatter_rows(
     const MlxArray& dst,
     const MlxArray& src,
     const MlxArray& pairs);
+// The functional form, `mlxcel::turbo::scatter_rows`: shares `dst`'s buffer
+// only when MLX may donate it, copies `dst` otherwise.
+std::unique_ptr<MlxArray> scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs);
+// Both sides of a decode step's in-place KV write: the fused key/value norm,
+// RoPE and FP8 write (`mlxcel::turbo::kv_norm_rope_scatter`) when the rows
+// come from that launch, two `inplace_scatter_rows` otherwise.
+void inplace_scatter_rows_pair(
+    const MlxArray& dst_k,
+    const MlxArray& dst_v,
+    const MlxArray& k_rows,
+    const MlxArray& v_rows,
+    const MlxArray& pairs,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

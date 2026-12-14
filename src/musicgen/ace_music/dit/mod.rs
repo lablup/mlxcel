@@ -136,8 +136,8 @@ impl TextEncoder {
 
 /// A [`Condition`] after the text encoders.
 pub struct EncodedCondition {
-    caption: UniquePtr<MlxArray>,
-    lyrics: UniquePtr<MlxArray>,
+    pub(super) caption: UniquePtr<MlxArray>,
+    pub(super) lyrics: UniquePtr<MlxArray>,
 }
 
 /// The ACE-Music DiT with its text encoders.

@@ -62,6 +62,86 @@ impl BatchScheduler {
         }
     }
 
+    /// After an idle scheduler wakes on a request, keep receiving the rest of
+    /// the burst it probably belongs to, so that requests sent together are
+    /// admitted together. Returns `true` when a shutdown arrived.
+    ///
+    /// A blocking `recv` returns on the first request of a burst, and the
+    /// next tick prefilled it alone while the rest was still in flight. A
+    /// closed-loop client whose requests all finish on one decode step
+    /// resubmits them together, so one solo prefill kept every later wave
+    /// split, with prefills interleaved into decode: on Gemma 4 31B NVFP4
+    /// (B200), eight 512-token requests at c=8 (Gemma 4 sm_100 report,
+    /// Step 80).
+    ///
+    /// The window runs while each request arrives within
+    /// [`admission_coalesce_gap`] of the one before. When rows left the batch
+    /// within [`BURST_COLD_AFTER`] of the wake, it also stops once it holds as
+    /// many requests as rows that left within [`BURST_FINISH_SPAN`] of the
+    /// last one, so a lone client, whose last batch was one row, never
+    /// waits. A cold wake (nothing left recently: the first burst of a run,
+    /// or after a pause) runs on the gap alone; it is the one that matters,
+    /// since a first wave split there stays split. A busy scheduler needs no
+    /// window, since its next drain comes a whole step after the first
+    /// arrival.
+    ///
+    /// Used by: the `Idle` arm of [`Self::run`].
+    pub(super) fn coalesce_after_idle_wake(&mut self) -> bool {
+        // A zero expectation denotes a cold wake. Count only requests that
+        // open a window, including the request that woke the scheduler.
+        let record = |expected: Option<usize>, received: usize, depth: usize| {
+            tracing::debug!(target: "mlxcel::admission_probe", expected = expected.unwrap_or(0),
+                received, queue_depth = depth, "admission_wake");
+        };
+        let Some(gap) = admission_coalesce_gap() else {
+            if tracing::enabled!(target: "mlxcel::admission_probe", tracing::Level::DEBUG) {
+                record(
+                    expected_burst_at(&self.recent_finishes, std::time::Instant::now()),
+                    1,
+                    self.prefill_queue.len(),
+                );
+            }
+            return false;
+        };
+        let expected = expected_burst_at(&self.recent_finishes, std::time::Instant::now());
+        self.recent_finishes.clear();
+        if expected == Some(1) {
+            record(expected, 1, self.prefill_queue.len());
+            return false;
+        }
+        let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
+        // A cold wake has no count to wait for and runs on the gap alone.
+        let mut more = expected.map_or(usize::MAX, |n| n - 1);
+        let initial = more;
+        let mut shutdown = false;
+        let ended = receive_burst(&rx, gap, |req| {
+            let counts = opens_admission_window(&req);
+            shutdown = self.handle_incoming(req);
+            if counts {
+                more -= 1;
+            }
+            shutdown || more == 0
+        });
+        self.request_rx = rx;
+        record(expected, (initial - more) + 1, self.prefill_queue.len());
+        // `ended` without a shutdown or a full burst is a closed channel.
+        shutdown || (ended && more > 0)
+    }
+
+    /// Record `rows` sequences that left the batch this tick.
+    pub(super) fn note_finished_rows(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        for _ in 0..rows {
+            if self.recent_finishes.len() == MAX_RECENT_FINISHES {
+                self.recent_finishes.pop_front();
+            }
+            self.recent_finishes.push_back(now);
+        }
+    }
+
     pub(super) fn handle_incoming(&mut self, req: ModelRequest) -> bool {
         match req {
             ModelRequest::Generate {
@@ -957,3 +1037,106 @@ impl BatchScheduler {
         None
     }
 }
+
+/// How close to the last departure a row must leave to count toward the
+/// burst [`BatchScheduler::coalesce_after_idle_wake`] expects: a wave of
+/// equal-length requests finishes on one decode step, or on a few adjacent
+/// ones when admission split it.
+pub(super) const BURST_FINISH_SPAN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long after the last departure a wake still expects that burst; later
+/// wakes are cold.
+pub(super) const BURST_COLD_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The burst a wake at `now` expects: [`expected_burst`] while the last
+/// departure is within [`BURST_COLD_AFTER`], else `None` (cold).
+pub(super) fn expected_burst_at(
+    finishes: &std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<usize> {
+    let last = *finishes.back()?;
+    (now.saturating_duration_since(last) <= BURST_COLD_AFTER).then(|| expected_burst(finishes))
+}
+
+/// Departures kept for [`expected_burst`]; a burst larger than this is
+/// awaited as this many.
+pub(super) const MAX_RECENT_FINISHES: usize = 256;
+
+/// The rows in `finishes` (oldest first) that left within
+/// [`BURST_FINISH_SPAN`] of the last one.
+pub(super) fn expected_burst(finishes: &std::collections::VecDeque<std::time::Instant>) -> usize {
+    let Some(&last) = finishes.back() else {
+        return 0;
+    };
+    finishes
+        .iter()
+        .rev()
+        .take_while(|&&t| last.duration_since(t) <= BURST_FINISH_SPAN)
+        .count()
+}
+
+/// The longest silence [`BatchScheduler::coalesce_after_idle_wake`] waits for
+/// the next request of a burst; `None` turns the window off.
+/// `MLXCEL_ADMISSION_COALESCE_US` sets it in microseconds (`0` is off); the
+/// default, 5 ms, kept the c=8 waves whole in every run where 2 ms lost
+/// half of them (Step 80).
+pub(super) fn admission_coalesce_gap() -> Option<std::time::Duration> {
+    static GAP: std::sync::LazyLock<Option<std::time::Duration>> = std::sync::LazyLock::new(|| {
+        parse_admission_coalesce_us(
+            std::env::var("MLXCEL_ADMISSION_COALESCE_US")
+                .ok()
+                .as_deref(),
+        )
+    });
+    *GAP
+}
+
+/// [`admission_coalesce_gap`]'s rule: unset takes the default, `0` turns the
+/// window off, and anything unparsable keeps the default.
+pub(super) fn parse_admission_coalesce_us(value: Option<&str>) -> Option<std::time::Duration> {
+    const DEFAULT_US: u64 = 5_000;
+    let us = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_US);
+    (us > 0).then(|| std::time::Duration::from_micros(us))
+}
+
+/// Whether `req` opens the idle-wake admission window and counts toward its
+/// burst. A prompt-cache warm-up does neither: the HTTP side sends one as each
+/// request completes, so a closed-loop client's warm-ups reach the idle
+/// scheduler a few milliseconds before its next requests. Counted, they used
+/// up the window and the finished-row count, and the real burst then woke
+/// cold and waited out the whole gap (Gemma 4 sm_100 report, Step 83).
+pub(super) fn opens_admission_window(req: &ModelRequest) -> bool {
+    matches!(req, ModelRequest::Generate { .. })
+}
+
+/// Receive from `rx` while each message arrives within `gap` of the one
+/// before, for at most four gaps in all, handing each to `handle`. Returns
+/// `true` when `handle` asks to stop or the channel closed.
+pub(super) fn receive_burst<T>(
+    rx: &mpsc::Receiver<T>,
+    gap: std::time::Duration,
+    mut handle: impl FnMut(T) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + gap * 4;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        match rx.recv_timeout(gap.min(deadline - now)) {
+            Ok(msg) => {
+                if handle(msg) {
+                    return true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "admission_coalesce_tests.rs"]
+mod admission_coalesce_tests;

@@ -18,6 +18,10 @@ int device_warp_size() {
   return 0;
 }
 
+bool supports_kernel_block(int, int) {
+  return false;
+}
+
 bool train_arena_begin(size_t) {
   return false;
 }

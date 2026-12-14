@@ -62,7 +62,7 @@ fn sample_args() -> crate::ServeArgs {
             mlxcel::server::speculative_dispatch::DEFAULT_PROMPT_LOOKUP_MAX_BATCH,
         max_batch_size: Some(4),
         no_batch: false,
-        max_queue_depth: 32,
+        max_queue_depth: Some(32),
         audio_queue_depth: 8,
         audio_request_timeout_secs: 120,
         embedding_model: None,

@@ -122,14 +122,18 @@ import sys
 EXPECTED_IN_SCOPE = frozenset(
     {
         "src/lib/mlxcelverse/kernels/fused_norm.cpp",
+        "src/lib/mlxcelverse/kernels/gemma_norm.cpp",
+        "src/lib/mlxcelverse/kernels/head_norm_rope.cpp",
         "src/lib/mlxcelverse/kernels/fused_rope_append.cpp",
         "src/lib/mlxcelverse/kernels/gelu_tanh_f32.cpp",
         "src/lib/mlxcelverse/kernels/gemv_rows.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention_v2.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention_v2_merge.cpp",
+        "src/lib/mlxcelverse/kernels/paged_decode_split.cpp",
         "src/lib/mlxcelverse/kernels/sampling.cpp",
         "src/lib/mlxcelverse/kernels/sampling_rejection.cpp",
+        "src/lib/mlxcelverse/kernels/sampling_topk.cpp",
         "src/lib/mlxcelverse/kernels/turbo_packed_attention.cpp",
         # The #1804 ROCm fault probe (`rocm_fault_probe_array`) and the #2149
         # JIT-key probe (`rocm_jit_key_probe`): `fast::hip_kernel` launches in

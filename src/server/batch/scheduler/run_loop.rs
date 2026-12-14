@@ -420,7 +420,13 @@ impl BatchScheduler {
                     };
                     match received {
                         Ok(req) => {
-                            if self.handle_incoming(req) {
+                            // Only a generation request opens the window: a
+                            // prompt-cache warm-up arrives as each request
+                            // completes, before the client's next burst.
+                            let opens_window = super::admission::opens_admission_window(&req);
+                            if self.handle_incoming(req)
+                                || (opens_window && self.coalesce_after_idle_wake())
+                            {
                                 break;
                             }
                             self.publish_metrics();
@@ -442,7 +448,9 @@ impl BatchScheduler {
             }
 
             // 4. Clean up completed sequences
+            let rows_before = self.active_batch.len();
             self.finalize_completed();
+            self.note_finished_rows(rows_before.saturating_sub(self.active_batch.len()));
         }
         // Shutdown: stop reads in flight; nothing waits on the store.
         self.abandon_external_restores();

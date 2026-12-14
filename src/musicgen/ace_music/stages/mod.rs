@@ -109,11 +109,35 @@ pub enum FinishReason {
 }
 
 /// Where the language model is when it runs next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StagePoint {
+#[derive(Debug, Clone, Copy)]
+pub struct StagePoint<'a> {
     pub stage: SongStage,
     /// Tokens the stage holds; a repeated plan starts over.
     pub tokens: usize,
+    /// The unfinished song, in the music stage.
+    pub music: Option<MusicSoFar<'a>>,
+}
+
+/// A song whose music is still being written. What is here stays as it is.
+#[derive(Debug, Clone, Copy)]
+pub struct MusicSoFar<'a> {
+    /// The finished song's [`Song::condition`].
+    pub condition: &'a Condition,
+    tokens: &'a [i32],
+    first_music: i32,
+}
+
+impl MusicSoFar<'_> {
+    /// The finished song's [`Song::codes`] from position `from` on, as far as
+    /// they are written.
+    ///
+    /// # Errors
+    ///
+    /// For a token that is no music token.
+    pub fn codes_from(&self, from: usize) -> Result<Vec<u32>, StageError> {
+        let new = self.tokens.get(from..).unwrap_or_default();
+        tokens::music_codes(new, self.first_music).map_err(StageError::Generation)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +204,7 @@ impl AceMusicLm {
     pub fn write_song(
         &mut self,
         request: &SongRequest,
-        mut before_evaluation: impl FnMut(StagePoint) -> Result<(), StageError>,
+        mut before_evaluation: impl FnMut(StagePoint<'_>) -> Result<(), StageError>,
     ) -> Result<Song, StageError> {
         let request = request::Prepared::new(request)?;
         let ids = self.tokenizer.ids().clone();

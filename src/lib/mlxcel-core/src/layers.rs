@@ -933,6 +933,10 @@ pub struct GemmaRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// Pre-computed (1 + weight) to avoid per-forward allocation
     adjusted_weight: UniquePtr<MlxArray>,
+    /// A one-element `1` in the weight dtype: the layer scalar handed to the
+    /// fused norm + add kernel ([`gemma_rms_norm_add`]), which multiplies by
+    /// it exactly.
+    unit_scale: UniquePtr<MlxArray>,
     pub eps: f32,
 }
 
@@ -942,9 +946,11 @@ impl GemmaRMSNorm {
     pub fn new(weight: UniquePtr<MlxArray>, eps: f32) -> Self {
         let ones = ffi::ones(&[ffi::array_shape(&weight)[0]], ffi::array_dtype(&weight));
         let adjusted_weight = ffi::add(&ones, &weight);
+        let unit_scale = ffi::ones(&[1], ffi::array_dtype(&weight));
         Self {
             weight,
             adjusted_weight,
+            unit_scale,
             eps,
         }
     }
@@ -1473,6 +1479,292 @@ pub fn graph_add_rms_norm<N: FusedAddRmsNormSpec + ?Sized>(
 fn fused_add_rms_norm_backend_available() -> bool {
     static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     gpu_port_available(&PORTED, ffi::fused_add_rms_norm_available)
+}
+
+/// Whether `MLXCEL_GEMMA_FUSED_NORMS` leaves the fused Gemma sandwich norms on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps them on.
+fn gemma_fused_norms_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_GEMMA_FUSED_NORMS")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+fn gemma_fused_norms_available() -> bool {
+    static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    gemma_fused_norms_enabled() && gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+}
+
+/// Whether `MLXCEL_HEAD_NORM_ROPE` leaves the fused per-head norm + RoPE on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
+pub(crate) fn head_norm_rope_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_HEAD_NORM_ROPE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// The rotation [`head_norm_rope_batched`] applies to queries and keys: the
+/// non-traditional `fast::rope` over the first `dims` channels with `base`, or
+/// over the whole head with a per-pair frequency table.
+pub enum HeadRope<'a> {
+    /// `fast_rope(x, dims, false, base, scale, offset)`.
+    Base { dims: i32, base: f32, scale: f32 },
+    /// `fast_rope_with_freqs(x, head_dim, false, 1.0, offset, freqs)`, freqs
+    /// float32 `[head_dim / 2]`.
+    Freqs(&'a MlxArray),
+}
+
+/// Attention heads in two CUDA launches (q, then k and v):
+/// `q = rope(q_norm(q))`, `k = rope(k_norm(k))`, `v = rms_norm(v, v_eps)`
+/// (`v` unchanged when `v_eps` is `None`, the families that normalize only
+/// queries and keys), returned as `[B, H, L, D]`. `q` is `[B, L, n_heads * head_dim]`, `k` and
+/// `v` are `[B, L, n_kv_heads * head_dim]` (column slices of one projection
+/// are fine) and token `t` of row `b` sits at position `offsets[b] + t`:
+/// batched decode at `L = 1`, or a uniform prefill chunk. The rounding follows
+/// `fast::rms_norm` and `fast::rope` (see `head_norm_rope.cpp`). `None` when
+/// the kernel cannot run or the inputs are not eligible (unsupported backend,
+/// head wider than 512, `MLXCEL_HEAD_NORM_ROPE=0`); the caller then runs the
+/// separate ops.
+///
+/// Used by: Gemma 4 (`Attention::forward_batched_decode`, the uniform path
+/// of `Attention::forward`), [`head_norm_rope_split`] (Qwen 3 family and
+/// Gemma 3 batched decode through `batched_decode::forward_split_attention`)
+#[allow(clippy::too_many_arguments)]
+pub fn head_norm_rope_batched(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    q_norm: &RMSNorm,
+    k_norm: &RMSNorm,
+    v_eps: Option<f32>,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rope: HeadRope<'_>,
+    offsets: &[i32],
+) -> Option<(
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+)> {
+    static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if q_norm.keep_input_dtype
+        || k_norm.keep_input_dtype
+        || q_norm.eps != k_norm.eps
+        || !head_norm_rope_enabled()
+        || !gpu_port_available(&PORTED, ffi::head_norm_rope_available)
+    {
+        return None;
+    }
+    let offsets = crate::rope_offsets_array(offsets);
+    let (rope_dims, base, scale, freqs, use_freqs) = match rope {
+        HeadRope::Base { dims, base, scale } => (dims, base, scale, &*q_norm.weight, false),
+        HeadRope::Freqs(freqs) => (head_dim, 1.0, 1.0, freqs, true),
+    };
+    let mut q_out = UniquePtr::null();
+    let mut k_out = UniquePtr::null();
+    let mut v_out = UniquePtr::null();
+    match ffi::head_norm_rope_batched(
+        q,
+        k,
+        v,
+        &q_norm.weight,
+        &k_norm.weight,
+        q_norm.eps,
+        v_eps.unwrap_or(0.0),
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dims,
+        base,
+        scale,
+        &offsets,
+        freqs,
+        use_freqs,
+        v_eps.is_some(),
+        &mut q_out,
+        &mut k_out,
+        &mut v_out,
+    ) {
+        Ok(true) => Some((q_out, k_out, v_out)),
+        _ => None,
+    }
+}
+
+/// `(residual + norm1(h), norm2(residual + norm1(h)))` in one CUDA kernel, the
+/// Gemma post-attention norm, residual add and pre-feed-forward norm. `None`
+/// when the kernel cannot run or the inputs are not eligible (non-CUDA
+/// backend, dtypes that differ, `MLXCEL_GEMMA_FUSED_NORMS=0`); the caller then
+/// runs the three ops.
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm1: &RMSNorm,
+    norm2: &RMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    if norm1.keep_input_dtype || norm2.keep_input_dtype || !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut new_residual = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_norm(
+        h,
+        residual,
+        &norm1.weight,
+        norm1.eps,
+        &norm2.weight,
+        norm2.eps,
+        &mut new_residual,
+        &mut normed,
+    ) {
+        Ok(true) => Some((new_residual, normed)),
+        _ => None,
+    }
+}
+
+/// [`gemma_norm_add_norm`] for [`GemmaRMSNorm`] (`1 + weight`) layers:
+/// `(residual + norm1(h), norm2(residual + norm1(h)))`, the post-attention
+/// norm, residual add and pre-feed-forward norm of a Gemma 2 / Gemma 3
+/// decoder layer. Bit-identical to the three separate ops; `None` under the
+/// same conditions as [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 2 (`TransformerBlock`), Gemma 3 (`gemma3_backbone`)
+pub fn gemma_rms_norm_add_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm1: &GemmaRMSNorm,
+    norm2: &GemmaRMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    if !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut new_residual = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_norm(
+        h,
+        residual,
+        norm1.adjusted_weight(),
+        norm1.eps,
+        norm2.adjusted_weight(),
+        norm2.eps,
+        &mut new_residual,
+        &mut normed,
+    ) {
+        Ok(true) => Some((new_residual, normed)),
+        _ => None,
+    }
+}
+
+/// `residual + norm(h)` for a [`GemmaRMSNorm`] layer in one CUDA kernel, the
+/// post-feed-forward norm and residual add of a Gemma 2 / Gemma 3 decoder
+/// layer (the add-scale kernel with a scale of exactly 1). Bit-identical to
+/// the two separate ops; `None` under the same conditions as
+/// [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 2 (`TransformerBlock`), Gemma 3 (`gemma3_backbone`)
+pub fn gemma_rms_norm_add(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &GemmaRMSNorm,
+) -> Option<UniquePtr<MlxArray>> {
+    if !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    match ffi::gemma_norm_add_scale(
+        h,
+        residual,
+        norm.adjusted_weight(),
+        norm.eps,
+        &norm.unit_scale,
+        &mut out,
+    ) {
+        Ok(true) => Some(out),
+        _ => None,
+    }
+}
+
+/// `(residual + norm(h)) * scale` in one CUDA kernel, the Gemma
+/// post-feed-forward norm, residual add and layer scalar. `None` under the
+/// same conditions as [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_scale(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &RMSNorm,
+    scale: &MlxArray,
+) -> Option<UniquePtr<MlxArray>> {
+    if norm.keep_input_dtype || !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    match ffi::gemma_norm_add_scale(h, residual, &norm.weight, norm.eps, scale, &mut out) {
+        Ok(true) => Some(out),
+        _ => None,
+    }
+}
+
+/// [`gemma_norm_add_scale`] that also returns `next_norm(out)`, the following
+/// decoder layer's input norm, from the same kernel, so that layer skips its
+/// own norm launch. `None` under the same conditions as
+/// [`gemma_norm_add_norm`], or with `MLXCEL_GEMMA_FUSED_NEXT_NORM=0`.
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_scale_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &RMSNorm,
+    scale: &MlxArray,
+    next_norm: &RMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !matches!(
+            std::env::var("MLXCEL_GEMMA_FUSED_NEXT_NORM")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    });
+    if !*ENABLED
+        || norm.keep_input_dtype
+        || next_norm.keep_input_dtype
+        || !gemma_fused_norms_available()
+    {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_scale_norm(
+        h,
+        residual,
+        &norm.weight,
+        norm.eps,
+        scale,
+        &next_norm.weight,
+        next_norm.eps,
+        &mut out,
+        &mut normed,
+    ) {
+        Ok(true) => Some((out, normed)),
+        _ => None,
+    }
 }
 
 /// Whether the fused RoPE + append kernel can run now. Same split between a
@@ -3269,7 +3561,11 @@ impl UnifiedLinear {
             // Emitted by the direct ModelOpt transcode (issue #693); absent for
             // affine, mxfp4, mxfp8, and the dense/affine NVFP4 fallbacks.
             let global_scale_name = format!("{}.global_scale", prefix);
-            let global_scale = weights.get(&global_scale_name).map(|w| ffi::copy(w));
+            // Read by the scaled GEMV epilogue or the global-scale multiply on
+            // every step, so it is placed in device memory on CUDA.
+            let global_scale = weights
+                .get(&global_scale_name)
+                .map(|w| crate::utils::device_resident(w));
 
             // Unfused LoRA terms staged for this layer (issue #1439), pinned to
             // the logical input width, groups times the reconciled group size,
@@ -3666,6 +3962,16 @@ impl UnifiedLinear {
             // fused consumers that take this triple cannot use it.
             Self::HadamardQuantized { .. } => None,
             Self::Regular(_) => None,
+        }
+    }
+
+    /// Mutable access to the packed plane of a plain quantized linear, for a
+    /// load-time relayout that keeps the values (Gemma 4's W4A4 MLP stacks
+    /// gate and up into one plane). `None` for every other variant.
+    pub fn quantized_weight_mut(&mut self) -> Option<&mut QuantizedWeight> {
+        match self {
+            Self::Quantized { weight, .. } => Some(weight),
+            _ => None,
         }
     }
 
@@ -4525,6 +4831,59 @@ impl FusedQKVLinear {
         let k = crate::runtime_lora::apply_terms(&self.lora_k, x, k);
         let v = crate::runtime_lora::apply_terms(&self.lora_v, x, v);
         (q, k, v)
+    }
+
+    /// [`Self::forward`], except that below `min_rows` rows of `x` a dense
+    /// fused plane runs three GEMMs on row views of its weight instead of one
+    /// GEMM and three slices of the output. The views share the fused buffer
+    /// (rows of a row-major weight), so nothing is copied or stored twice.
+    ///
+    /// On Gemma 4 31B (bf16 attention, B200) one fused GEMM wins from 16
+    /// decode rows (+3 to 5% serving at c=16 to 64), but at 8 rows the three
+    /// projections, as independent graph nodes, overlap each other, and the
+    /// strided q/k/v slices of the fused output cost a copy: 868 against 883
+    /// tok/s at c=8 (Report Step 88). Quantized and split planes, a plane
+    /// with a bias and any runtime-LoRA term take [`Self::forward`] at every
+    /// size.
+    ///
+    /// Used by: Gemma4
+    pub fn forward_rows(
+        &self,
+        x: &MlxArray,
+        min_rows: i64,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let shape = ffi::array_shape(x);
+        let rows: i64 = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .map(|&d| d as i64)
+            .product();
+        if rows < min_rows
+            && let QkvProjection::Fused(UnifiedLinear::Regular(lin)) = &self.qkv_proj
+            && lin.bias.is_none()
+            && lin.loras.is_empty()
+            && lin.runtime_loras.is_empty()
+            && self.lora_q.is_empty()
+            && self.lora_k.is_empty()
+            && self.lora_v.is_empty()
+        {
+            let q_size = self.n_heads * self.head_dim;
+            let kv_size = self.n_kv_heads * self.head_dim;
+            let hidden = ffi::array_shape(&lin.weight)[1];
+            let plane = |start: i32, stop: i32| {
+                let w = ffi::slice(&lin.weight, &[start, 0], &[stop, hidden]);
+                ffi::matmul(x, &ffi::transpose(&w))
+            };
+            return (
+                plane(0, q_size),
+                plane(q_size, q_size + kv_size),
+                plane(q_size + kv_size, q_size + 2 * kv_size),
+            );
+        }
+        self.forward(x)
     }
 
     /// Whether any fused-representation runtime-LoRA term is active
@@ -11646,3 +12005,7 @@ mod metal_chunk_tests;
 #[cfg(test)]
 #[path = "layers_scales_axes_tests.rs"]
 mod scales_axes_tests;
+
+#[cfg(test)]
+#[path = "layers_fused_qkv_rows_tests.rs"]
+mod fused_qkv_rows_tests;

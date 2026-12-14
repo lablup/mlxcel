@@ -451,7 +451,6 @@ void gpu_sort(const Stream& s, array in, array& out_, int axis, bool argsort) {
   }
   
   int size_sorted_axis = in.shape(axis);
-  int n_rows = in.size() / size_sorted_axis;
   int last_dim = in.ndim() - 1;
 
   // If we are not sorting the innermost dimension of a contiguous array,
@@ -471,6 +470,12 @@ void gpu_sort(const Stream& s, array in, array& out_, int axis, bool argsort) {
         in.flags());
   }
 
+  // The segmented path keeps broadcast strides and allocates only
+  // data_size() elements. Consecutive physical rows cover the storage
+  // exactly once. Using size() here would copy beyond both buffers for
+  // a batch broadcast from one logits row (#3993). The other path has
+  // already materialized its rows above.
+  int n_rows = in.data_size() / size_sorted_axis;
   encoder.set_input_array(in);
   encoder.set_output_array(out);
   

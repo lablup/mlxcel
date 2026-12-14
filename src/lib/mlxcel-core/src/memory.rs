@@ -345,6 +345,70 @@ pub fn gemma3_paged_sliding_state_default_from(env: Option<&str>, cuda: bool) ->
     }
 }
 
+/// How [`clear_cache_between_steps`] decides whether to release the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepCacheClear {
+    /// Release the cache every time (the behaviour before this policy).
+    Always,
+    /// Release it only when active plus cached memory exceeds
+    /// [`STEP_CACHE_CLEAR_PRESSURE`] of the allocator limit.
+    Pressure,
+}
+
+/// Fraction of [`memory_limit`] above which [`StepCacheClear::Pressure`]
+/// releases the cache.
+pub const STEP_CACHE_CLEAR_PRESSURE: f64 = 0.8;
+
+/// The policy for [`clear_cache_between_steps`]: `MLXCEL_STEP_CACHE_CLEAR`
+/// (`always` or `pressure`, read once), else `Pressure` on CUDA and `Always`
+/// everywhere else.
+///
+/// Releasing the cache between scheduler steps exists to bound the peak of a
+/// unified-memory host. On a CUDA device it makes the next decode step
+/// allocate its buffers again and update every captured graph whose buffer
+/// addresses moved: with a 31B model serving 8 concurrent requests on a B200
+/// the GPU was busy 25% of the time, with 43k `cudaFree` calls and 2.9 s of
+/// `cudaGraphExecUpdate` in 25 s.
+pub fn step_cache_clear_policy() -> StepCacheClear {
+    static POLICY: std::sync::OnceLock<StepCacheClear> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let env = std::env::var("MLXCEL_STEP_CACHE_CLEAR").ok();
+        step_cache_clear_policy_from(
+            env.as_deref(),
+            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        )
+    })
+}
+
+/// Pure policy resolution behind [`step_cache_clear_policy`].
+pub fn step_cache_clear_policy_from(env: Option<&str>, cuda: bool) -> StepCacheClear {
+    match env.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "always" => StepCacheClear::Always,
+        Some(v) if v == "pressure" => StepCacheClear::Pressure,
+        _ if cuda => StepCacheClear::Pressure,
+        _ => StepCacheClear::Always,
+    }
+}
+
+/// Whether `Pressure` releases the cache at these readings.
+pub fn step_cache_clear_needed(active: u64, cache: u64, limit: u64) -> bool {
+    limit == 0 || (active.saturating_add(cache)) as f64 > limit as f64 * STEP_CACHE_CLEAR_PRESSURE
+}
+
+/// Release the allocator cache between scheduler steps under
+/// [`step_cache_clear_policy`]. Used by the server's prefill paths in place of
+/// an unconditional [`clear_cache`].
+pub fn clear_cache_between_steps() {
+    match step_cache_clear_policy() {
+        StepCacheClear::Always => clear_cache(),
+        StepCacheClear::Pressure => {
+            if step_cache_clear_needed(active_memory(), cache_memory(), memory_limit()) {
+                clear_cache();
+            }
+        }
+    }
+}
+
 /// Whether a batched decode step issues its per-row work as one launch per
 /// layer for the whole batch (issue #3665): RoPE with a `[B]` offsets array
 /// instead of a slice, rotate and concatenate per row, and the paged KV write
@@ -394,16 +458,21 @@ pub struct UnifiedAllocStats {
     pub moves: u64,
     /// Driver allocations of unified memory behind both.
     pub driver_allocs: u64,
+    /// Cached unified buffers of a page or more that a GPU output would have
+    /// reused, freed instead so the kernel writes device memory (a host read
+    /// leaves their pages on the host, and writing them page-faulted).
+    pub dropped: u64,
 }
 
 /// [`UnifiedAllocStats`] of this process, or `None` off CUDA.
 #[must_use]
 pub fn unified_alloc_stats() -> Option<UnifiedAllocStats> {
-    let mut raw = [0u64; 3];
+    let mut raw = [0u64; 4];
     ffi::cuda_unified_alloc_stats(&mut raw).then_some(UnifiedAllocStats {
         requests: raw[0],
         moves: raw[1],
         driver_allocs: raw[2],
+        dropped: raw[3],
     })
 }
 
@@ -455,6 +524,40 @@ mod tests {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A device buffer the host read is moved to unified memory and, once
+    /// freed, cached. A GPU output of the same size must not reuse it: its
+    /// pages are on the host, and a kernel writing into them page-faulted
+    /// (custom kernels and copies of a few microseconds took 1 to 7 ms).
+    #[test]
+    fn a_gpu_output_never_reuses_a_buffer_a_host_read_moved() {
+        let _guard = memory_test_lock();
+        let _device = crate::streams::lock_default_device();
+        let Some(before) = unified_alloc_stats() else {
+            eprintln!("skipping: the unified buffer counters are CUDA only");
+            return;
+        };
+        // Empty the buffer cache first: a device buffer of the same size left
+        // there by an earlier test would serve `z` ahead of the moved one, and
+        // the check below would then pass or fail on the suite's order.
+        clear_cache();
+        let data: Vec<f32> = (0..16 * 1024).map(|i| i as f32).collect();
+        let x = from_slice_f32(&data, &[data.len() as i32]);
+        let y = ffi::add(&x, &x);
+        eval(&y);
+        let _ = ffi::array_to_raw_bytes(&y);
+        drop(y);
+        let read = unified_alloc_stats().expect("CUDA backend");
+        assert!(read.moves > before.moves, "the host read moved no buffer");
+        let z = ffi::add(&x, &x);
+        eval(&z);
+        let after = unified_alloc_stats().expect("CUDA backend");
+        assert!(
+            after.dropped > read.dropped,
+            "a GPU output reused a unified buffer a host read had moved ({read:?} -> {after:?})"
+        );
+        assert_eq!(ffi::array_to_raw_bytes(&z)[4..8], 2.0f32.to_le_bytes());
     }
 
     #[test]
@@ -653,6 +756,44 @@ mod tests {
         for off in ["0", "false", " OFF ", "no"] {
             assert!(!paged_sliding_state_default_from(Some(off)), "{off:?}");
         }
+    }
+
+    #[test]
+    fn step_cache_clear_policy_defaults_by_backend_and_env() {
+        assert_eq!(
+            step_cache_clear_policy_from(None, true),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(None, false),
+            StepCacheClear::Always
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("always"), true),
+            StepCacheClear::Always
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some(" Pressure "), false),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("bogus"), true),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("bogus"), false),
+            StepCacheClear::Always
+        );
+    }
+
+    #[test]
+    fn step_cache_clear_needed_only_above_the_pressure_fraction() {
+        let limit = 100_000;
+        assert!(!step_cache_clear_needed(40_000, 30_000, limit));
+        assert!(!step_cache_clear_needed(50_000, 30_000, limit));
+        assert!(step_cache_clear_needed(50_000, 30_001, limit));
+        // An unknown limit keeps the old behaviour.
+        assert!(step_cache_clear_needed(1, 1, 0));
     }
 
     #[test]

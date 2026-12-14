@@ -107,6 +107,11 @@ fn a_replacement_servers_socket_is_left_in_place() {
     let old_identity = super::socket_identity(&path);
     drop(old);
     std::fs::remove_file(&path).expect("clear the stale socket like bind_unix");
+    // A filesystem may hand the re-created path the inode it just freed, and
+    // ctime advances once per kernel tick (1 to 10 ms), so a rebind within
+    // the same tick is indistinguishable by identity. A real replacement
+    // binds after the old server's drain, many ticks later.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     let _replacement = std::os::unix::net::UnixListener::bind(&path).expect("bind replacement");
     super::remove_own_socket(&path, old_identity);
     assert!(
