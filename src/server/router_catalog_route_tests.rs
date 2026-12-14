@@ -236,6 +236,7 @@ async fn catalog_route_cache_is_scoped_per_router_pool() {
 async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     let root = temp_models_dir("ui-catalog-same-size-refresh");
     add_catalog_model(&root, "alpha", "qwen3");
+    add_catalog_model(&root, "untouched", "qwen3");
     let indexed = root.join("indexed");
     std::fs::create_dir_all(&indexed).expect("indexed model dir");
     let config_qwen3 = r#"{"model_type":"qwen3","quantization_config":{"bits":4}}"#;
@@ -270,7 +271,7 @@ async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     std::fs::write(root.join("alpha/config.json"), config_qwen2).expect("edit config");
     std::fs::write(indexed.join("model.safetensors.index.json"), index_b).expect("edit index");
     let terminal = refresh_catalog(app.clone()).await;
-    assert_eq!(terminal["result"]["scanned_entries"], 2);
+    assert_eq!(terminal["result"]["scanned_entries"], 3);
     assert_eq!(terminal["result"]["changed_entries"], 2);
 
     let after = small_catalog_page(app).await;
@@ -283,6 +284,111 @@ async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     assert_ne!(
         indexed_after["identity"]["content_fingerprint"],
         indexed_before_fingerprint
+    );
+}
+
+fn models_dir_app(root: &std::path::Path) -> Router {
+    create_router_app_with_authenticated_ui(router_state_from(
+        RouterSources {
+            models_dir: Some(root.to_path_buf()),
+            cache: None,
+            presets: Default::default(),
+        },
+        keyed_config(),
+        true,
+    ))
+}
+
+/// Refreshes and returns the reported `(scanned_entries, changed_entries)`.
+async fn refresh_counts(app: &Router) -> (u64, u64) {
+    let terminal = refresh_catalog(app.clone()).await;
+    let count = |field: &str| terminal["result"][field].as_u64().expect("count");
+    (count("scanned_entries"), count("changed_entries"))
+}
+
+#[tokio::test]
+async fn refresh_without_file_changes_reports_no_changed_entries() {
+    let root = temp_models_dir("ui-catalog-unchanged-refresh");
+    for name in ["alpha", "beta", "gamma"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let app = models_dir_app(&root);
+    assert_eq!(refresh_counts(&app).await, (3, 0), "never listed");
+    small_catalog_page(app.clone()).await;
+    assert_eq!(refresh_counts(&app).await, (3, 0), "listed");
+    assert_eq!(refresh_counts(&app).await, (3, 0), "refreshed twice");
+}
+
+#[tokio::test]
+async fn refresh_counts_each_changed_model_once() {
+    let root = temp_models_dir("ui-catalog-single-changes");
+    for name in ["alpha", "beta", "gamma"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let index = root.join("beta/model.safetensors.index.json");
+    let index_a = r#"{"weight_map":{"model.embed_tokens.weight":"a.safetensors"}}"#;
+    let index_b = r#"{"weight_map":{"model.embed_tokens.weight":"b.safetensors"}}"#;
+    assert_eq!(index_a.len(), index_b.len());
+    std::fs::write(&index, index_a).expect("index");
+    let app = models_dir_app(&root);
+    small_catalog_page(app.clone()).await;
+
+    let config = root.join("alpha/config.json");
+    let qwen3 = std::fs::read_to_string(&config).expect("config");
+    let qwen2 = qwen3.replace("qwen3", "qwen2");
+    assert_eq!(qwen3.len(), qwen2.len());
+    std::fs::write(&config, qwen2).expect("edit config");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "config edit");
+
+    // No listing in between: the refresh itself sets the next baseline.
+    std::fs::write(&index, index_b).expect("edit index");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "index edit");
+
+    add_catalog_model(&root, "delta", "qwen3");
+    assert_eq!(refresh_counts(&app).await, (4, 1), "added model");
+
+    std::fs::remove_dir_all(root.join("gamma")).expect("remove gamma");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "removed model");
+
+    assert_eq!(refresh_counts(&app).await, (3, 0), "nothing left to report");
+}
+
+#[tokio::test]
+async fn refresh_counts_a_resourced_model_once() {
+    let root = temp_models_dir("ui-catalog-resourced");
+    add_catalog_model(&root, "alpha", "qwen3");
+    add_catalog_model(&root, "beta", "qwen3");
+    let preset_root = temp_models_dir("ui-catalog-resourced-preset");
+    let app = create_router_app_with_authenticated_ui(router_state_from(
+        RouterSources {
+            models_dir: Some(root),
+            cache: None,
+            presets: crate::server::router_presets::RouterPresets {
+                models: std::collections::BTreeMap::from([(
+                    "alpha".to_string(),
+                    crate::server::router_presets::PresetSection {
+                        model_path: Some(preset_root.join("alpha")),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        },
+        keyed_config(),
+        true,
+    ));
+    let before = small_catalog_page(app.clone()).await;
+    assert_eq!(
+        item_by_inference_id(&before, "alpha")["identity"]["source"],
+        "models_dir"
+    );
+
+    add_catalog_model(&preset_root, "alpha", "qwen3");
+    assert_eq!(refresh_counts(&app).await, (2, 1));
+    let after = small_catalog_page(app).await;
+    assert_eq!(
+        item_by_inference_id(&after, "alpha")["identity"]["source"],
+        "preset"
     );
 }
 
