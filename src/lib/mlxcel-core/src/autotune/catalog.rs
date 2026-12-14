@@ -666,7 +666,7 @@ pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
     for (name, value) in &plan.set {
         // SAFETY: called from `main` before any other thread exists (see the
         // function docs), so no thread can be reading the environment.
-        unsafe { std::env::set_var(name, value) };
+        unsafe { crate::native_env::set_native_var(name, value) };
     }
     let set: Vec<String> = plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect();
     lines.push(format!(
