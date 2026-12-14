@@ -87,17 +87,32 @@ impl BatchScheduler {
     ///
     /// Used by: the `Idle` arm of [`Self::run`].
     pub(super) fn coalesce_after_idle_wake(&mut self) -> bool {
+        // A zero expectation denotes a cold wake. Count only requests that
+        // open a window, including the request that woke the scheduler.
+        let record = |expected: Option<usize>, received: usize, depth: usize| {
+            tracing::debug!(target: "mlxcel::admission_probe", expected = expected.unwrap_or(0),
+                received, queue_depth = depth, "admission_wake");
+        };
         let Some(gap) = admission_coalesce_gap() else {
+            if tracing::enabled!(target: "mlxcel::admission_probe", tracing::Level::DEBUG) {
+                record(
+                    expected_burst_at(&self.recent_finishes, std::time::Instant::now()),
+                    1,
+                    self.prefill_queue.len(),
+                );
+            }
             return false;
         };
         let expected = expected_burst_at(&self.recent_finishes, std::time::Instant::now());
         self.recent_finishes.clear();
         if expected == Some(1) {
+            record(expected, 1, self.prefill_queue.len());
             return false;
         }
         let rx = std::mem::replace(&mut self.request_rx, mpsc::channel().1);
         // A cold wake has no count to wait for and runs on the gap alone.
         let mut more = expected.map_or(usize::MAX, |n| n - 1);
+        let initial = more;
         let mut shutdown = false;
         let ended = receive_burst(&rx, gap, |req| {
             let counts = opens_admission_window(&req);
@@ -108,6 +123,7 @@ impl BatchScheduler {
             shutdown || more == 0
         });
         self.request_rx = rx;
+        record(expected, (initial - more) + 1, self.prefill_queue.len());
         // `ended` without a shutdown or a full burst is a closed channel.
         shutdown || (ended && more > 0)
     }
