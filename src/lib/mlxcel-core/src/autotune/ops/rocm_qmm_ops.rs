@@ -19,11 +19,32 @@ use super::*;
 use crate::autotune::rocm_qmm::{QmmProfile, Route, Shape};
 use crate::memory;
 
-fn admitted(error: f32, magnitude: f32, relative_rms: f32, numeric: bool) -> bool {
-    error.is_finite()
-        && magnitude.is_finite()
-        && relative_rms.is_finite()
-        && (error == 0. || (numeric && error <= magnitude * 0.02 && relative_rms <= 0.01))
+/// Error of one route's BF16 product against the exact float32 product of the
+/// same activations and dequantized weights.
+#[derive(Clone, Copy, Debug)]
+struct Accuracy {
+    max_err: f32,
+    relative_rms: f32,
+}
+
+impl Accuracy {
+    fn finite(self) -> bool {
+        self.max_err.is_finite() && self.relative_rms.is_finite()
+    }
+}
+
+/// A route that changes the numbers is admitted only when it is at least as
+/// accurate as the rule against the exact product, up to BF16 rounding noise:
+/// every route rounds its output to BF16, and on Qwen3-8B the rule itself
+/// switches from QMV (relative RMS 2.2e-3) to WMMA (1.7e-3) between 8 and 9
+/// rows. The slack covers that difference and nothing larger.
+fn admitted(candidate: Accuracy, rule: Accuracy, bitwise: bool, numeric: bool) -> bool {
+    candidate.finite()
+        && rule.finite()
+        && (bitwise
+            || (numeric
+                && candidate.relative_rms <= rule.relative_rms * 1.5
+                && candidate.max_err <= rule.max_err * 2.))
 }
 
 fn rms(a: &MlxArray) -> f32 {
@@ -63,12 +84,28 @@ fn benchmark(s: Shape, routes: &[Route], numeric: bool, cfg: ProfileConfig) -> O
     let control = Tactic::new("control", vec![0]);
     let mut kept = vec![default.clone(), control.clone()];
     apply(&default);
-    let reference = ffi::astype(&product(), dtype::FLOAT32);
-    let magnitude = ffi::item_f32(&ffi::max_all(&ffi::abs(&reference)));
-    let scale = rms(&reference);
+    let rule_out = ffi::astype(&product(), dtype::FLOAT32);
+    let b = bias
+        .as_ref()
+        .map_or(std::ptr::null(), |v| &**v as *const MlxArray);
+    // SAFETY: the arrays live through the call, and b is null or a live bias.
+    let dense = unsafe { ffi::dequantize(&w, &scales, b, s.group, 4, mode) };
+    let exact = ffi::matmul(
+        &ffi::astype(&x, dtype::FLOAT32),
+        &ffi::transpose(&ffi::astype(&dense, dtype::FLOAT32)),
+    );
+    let scale = rms(&exact);
     if !scale.is_finite() || scale <= 0. {
         return None;
     }
+    let accuracy = |out: &MlxArray| {
+        let delta = ffi::subtract(out, &exact);
+        Accuracy {
+            max_err: ffi::item_f32(&ffi::max_all(&ffi::abs(&delta))),
+            relative_rms: rms(&delta) / scale,
+        }
+    };
+    let rule = accuracy(&rule_out);
     let peak_limit = (crate::hardware::get_hardware().device_memory_bytes / 16).min(1 << 30);
     for &r in routes {
         let t = Tactic::new(format!("{r:?}"), vec![r as i64]);
@@ -78,12 +115,18 @@ fn benchmark(s: Shape, routes: &[Route], numeric: bool, cfg: ProfileConfig) -> O
         let candidate = product();
         crate::eval(&candidate);
         let scratch = memory::peak_memory().saturating_sub(base);
-        let delta = ffi::subtract(&ffi::astype(&candidate, dtype::FLOAT32), &reference);
-        let error = ffi::item_f32(&ffi::max_all(&ffi::abs(&delta)));
-        let relative_rms = rms(&delta) / scale;
-        let ok = scratch <= peak_limit && admitted(error, magnitude, relative_rms, numeric);
+        let candidate = ffi::astype(&candidate, dtype::FLOAT32);
+        let bitwise = ffi::item_f32(&ffi::max_all(&ffi::abs(&ffi::subtract(
+            &candidate, &rule_out,
+        )))) == 0.;
+        let got = accuracy(&candidate);
+        let ok = scratch <= peak_limit && admitted(got, rule, bitwise, numeric);
         println!(
-            "  {s:?} {r:?} max_err={error} relative_rms={relative_rms} extra_peak={scratch} {}",
+            "  {s:?} {r:?} vs exact: max_err={} relative_rms={} (rule {} / {}) bitwise={bitwise} extra_peak={scratch} {}",
+            got.max_err,
+            got.relative_rms,
+            rule.max_err,
+            rule.relative_rms,
             if ok { "admit" } else { "skip" }
         );
         if ok {
@@ -153,12 +196,26 @@ pub fn tune(profile: &mut QmmProfile, shapes: &[Shape], numeric: bool, cfg: Prof
 mod tests {
     use super::*;
     #[test]
-    fn numeric_admission_is_bounded_even_when_requested() {
-        assert!(admitted(0., 1., 0., false));
-        assert!(!admitted(0.001, 1., 0.001, false));
-        assert!(admitted(0.001, 1., 0.001, true));
-        assert!(!admitted(0.03, 1., 0.001, true));
-        assert!(!admitted(0.001, 1., 0.02, true));
-        assert!(!admitted(f32::NAN, 1., 0., true));
+    fn numeric_admission_is_bounded_by_the_rules_own_accuracy() {
+        let acc = |max_err, relative_rms| Accuracy {
+            max_err,
+            relative_rms,
+        };
+        let rule = acc(0.03, 1.7e-3);
+        // Bitwise-equal routes need no numeric admission.
+        assert!(admitted(rule, rule, true, false));
+        // A numerics-changing route stays out unless numeric admission is on.
+        assert!(!admitted(acc(0.03, 1.7e-3), rule, false, false));
+        // QMV at nine rows on Qwen3-8B: 2.2e-3 against the WMMA rule's 1.7e-3.
+        assert!(admitted(acc(0.044, 2.2e-3), rule, false, true));
+        // More accurate than the rule.
+        assert!(admitted(acc(0.03, 1.2e-3), rule, false, true));
+        // Clearly less accurate than the rule, in RMS or in the worst element.
+        assert!(!admitted(acc(0.03, 2.6e-3), rule, false, true));
+        assert!(!admitted(acc(0.07, 1.7e-3), rule, false, true));
+        // A route that would have passed the old 1% bound against the rule.
+        assert!(!admitted(acc(0.05, 9e-3), rule, false, true));
+        assert!(!admitted(acc(f32::NAN, 0.), rule, false, true));
+        assert!(!admitted(rule, acc(f32::INFINITY, 0.), true, true));
     }
 }

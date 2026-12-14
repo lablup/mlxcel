@@ -115,18 +115,41 @@ so give an exploratory quick run a separate output file.
 model=models/qwen3-8b-4bit
 profile="$PWD/qwen-kv.json"
 mlxcel tune --kernels --rocm-qmm --quick --parallel 9 -m "$model" \
-  --include-numeric --output "$profile"
+  --output "$profile"
 jq '.rocm_qmm' "$profile"
 MLXCEL_TUNING_PROFILE="$profile" MLXCEL_AUTOTUNE=cache \
   MLXCEL_ROCM_QMM_TRACE=1 mlxcel generate -m "$model" \
   --no-chat-template -p 'A B C D E F G H I' --temp 0 -n 8
 ```
 
-The default admission test requires zero maximum absolute difference from the
-untuned BF16 product. The example opts into numerical changes. This permits
-a maximum error up to 2% of peak reference magnitude and a relative RMS
-error up to 1%. Reject nonfinite results in both modes. Check actual model
-outputs before using this option in service.
+Every route rounds its product to BF16, so routes that sum in a different
+order are not bit-identical to each other. The built-in rule already crosses
+such a boundary: between 8 and 9 rows it moves from QMV to WMMA. The tuner
+therefore measures each candidate against the exact float32 product of the
+same activations and dequantized weights, and admits a candidate that differs
+from the rule only when its relative RMS error is at most 1.5 times the
+rule's and its largest element error at most twice the rule's. A
+bit-identical candidate is always admitted, and nonfinite results never are.
+Pass `--rocm-qmm-exact` to admit bit-identical routes only.
+
+On gfx1151 with real Qwen3-8B weights (layers 0, 17 and 35, all seven
+projections, seeded activations with outlier channels, rows 2 to 32; see
+`examples/qmm_route_error.rs`), the relative RMS error against the exact
+product was 2.2e-3 for QMV and 1.7e-3 for WMMA and dequantization plus GEMM
+at every row count. Dequantization plus GEMM differed from WMMA by 1.1e-4.
+QMV and WMMA differed by 2.3e-3, the same difference the rule produces at the
+8 to 9 row boundary. A full profile at nine rows (QMV for gate and up,
+dequantization plus GEMM for the 4096-wide projections) scored 1,800 tokens
+of WikiText-2 in nine-token chunks, so every forward ran at nine rows. Mean
+next-token KL divergence from the untuned run was 1.1e-3 (99th percentile
+5.7e-3), top-1 agreement 98.7%, and perplexity 273.77 against 273.43. Two
+untuned runs were bitwise identical. The same size of change follows from any
+route change at nine rows: forcing only the dequantization plus GEMM cells
+(1.1e-4 from the rule per product) gave KL 1.06e-3 and perplexity 273.44, and
+forcing QMV on every nine-row cell, which is the arithmetic an eight-row batch
+already gets from the rule, gave KL 1.07e-3 and perplexity 273.61. A tuned
+profile therefore changes the output no more than moving a batch from eight
+to nine rows does under the default rule.
 
 The kernel tuner compares QMV, native wave32 WMMA for affine group 64 on
 eligible devices, and BF16 dequantization plus GEMM when rocBLAS is available.

@@ -170,6 +170,13 @@ pub(crate) struct TuneArgs {
     #[arg(long, requires = "kernels", conflicts_with = "serving")]
     pub(crate) rocm_qmm: bool,
 
+    /// `--rocm-qmm`: keep only routes whose output is bit-identical to the
+    /// built-in rule. By default a faster route that changes the BF16 rounding
+    /// is admitted when it is at least as accurate as the rule against the
+    /// exact float32 product (see docs/tuning-profiles.md).
+    #[arg(long, requires = "rocm_qmm")]
+    pub(crate) rocm_qmm_exact: bool,
+
     /// `--kernels`: visible context per row for the paged decode cells
     /// (default: `--input-len` + `--output-len` / 2).
     #[arg(long)]

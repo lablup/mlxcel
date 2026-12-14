@@ -1,6 +1,6 @@
 # Dense NVFP4 QMV row tiles on gfx1151
 
-The process switch `MLX_ROCM_NVFP4_QMV_SMALL_ROWS=1` selects two rows for M=2 and four for M=3 or M=4 after dense dispatch has chosen transposed NVFP4 QMV. The same weight matrix must serve all rows. FP16 and BF16 use the existing width-16 shuffle reduction. M=1, M≥5, FP32, gather, batched weights, non-transposed matrices and the dequantization plus GEMM crossover keep their existing behavior. The physical wave size must equal 32 even with a host override. Leave the switch unset or set it to `0` in a fresh process for the reference.
+The process switch `MLX_ROCM_NVFP4_QMV_SMALL_ROWS` (on by default since the serving results below) selects two rows for M=2 and four for M=3 or M=4 after dense dispatch has chosen transposed NVFP4 QMV. The same weight matrix must serve all rows. FP16 and BF16 use the existing width-16 shuffle reduction. M=1, M≥5, FP32, gather, batched weights, non-transposed matrices and the dequantization plus GEMM crossover keep their existing behavior. The physical wave size must equal 32 even with a host override. Set it to `0` in a fresh process for the eight-row reference.
 
 ## Reproduction
 
@@ -47,3 +47,15 @@ On 2026-12-14 the GPU guard accepted the run on gfx1151, ROCm 10.1.0, wave32. Th
 At M=2,3,4 the compact tile cut median kernel time by 10.6–23.3% on these two projection shapes. Both dtypes used 51 VGPRs for two rows and 53 for four, versus 56 for eight in FP16 and 57 in BF16. HIP reported the same theoretical occupancy of eight blocks for each tile. At N=21504, K=5376 all tiles used 65,511,968 buffer bytes and read 65,028,096 logical weight and scale bytes for these three row counts. Above four rows the four-row tile can reread the weight and the results vary. For example, at M=5 with BF16 and N=4096 the median increased from 95 to 103 µs. Keep the production experiment limited to one weight pass.
 
 The switch remains off by default. These measurements isolate QMV and exclude dispatch, full decode and speculative verification. The 31B NVFP4 model did not finish transcoding within the available model-loading window. No wave64 hardware was available for #2699. The direct probe refuses devices other than wave32, and production falls back to the reference through the physical wave-size check.
+
+## Serving results on 2026-12-15
+
+The kernel numbers above did not cover a full model, so the default stayed off until a served model was measured. On gfx1151 (ROCm 10.1.0) the release build at `3c37fb9d3` served MLX-community NVFP4 checkpoints with `mlxcel serve --parallel 4` and the client in `scripts/bench_rocm_pair.py` (`serve_level`: 64-token prompts, greedy, `ignore_eos`, one warm-up round per process). Each pair ran off and on in fresh processes with alternating order.
+
+| Checkpoint | Clients | Pairs | Off tok/s | On tok/s | Median on/off |
+|---|---:|---:|---|---|---:|
+| mlx-community/Qwen3-4B-Instruct-2507-nvfp4 | 2 | 5 | 40.2 to 45.9 | 43.8 to 54.7 | 1.075 (0.989 to 1.347) |
+| mlx-community/Qwen3-4B-Instruct-2507-nvfp4 | 4 | 5 | 56.8 to 60.9 | 61.6 to 64.9 | 1.075 (1.026 to 1.121) |
+| mlx-community/gemma-4-31b-it-nvfp4 | 4 | 3 | 10.17 to 10.67 | 13.56 to 14.31 | 1.355 (1.270 to 1.395) |
+
+Every Qwen3 greedy stream was token-identical between the arms. On Gemma 4 31B, 11 of 12 streams matched. One stream diverged in the first pair. A Gemma 4 E4B 4-bit pair whose arms differed only by two row copies also diverged on one of four streams, so batched Gemma 4 serving is not token-stable across processes on its own. The switch is now on by default; `0` restores the eight-row tile.
