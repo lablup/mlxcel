@@ -102,7 +102,8 @@ pub(crate) struct GenerateMusicArgs {
     /// Draft tokens ahead with the checkpoint's drafter: `on`, `off`, or a
     /// length per stage such as `plan=4,score=8,music=3`, 0 to 8 each. Defaults
     /// to on when the checkpoint has a drafter that fits. Faster, but a seed
-    /// can give another song than with `off`.
+    /// can give another song than with `off`. A drafter that cannot be used is
+    /// an error when you ask for it, and a warning when you do not.
     #[arg(long, value_name = "SETTING")]
     pub(crate) draft: Option<String>,
 

@@ -125,14 +125,14 @@ The checkpoint's `drafter/` is a small model that proposes the next tokens of th
 
 | Setting | Effect |
 |---------|--------|
-| omitted | As `on` when the checkpoint has a drafter that fits the language model and the loop depth, otherwise no drafting. The log has a warning when a drafter is there and does not fit. |
-| `on` | 4 tokens for the plan, 8 for the score, 3 for the music. An error when there is no usable drafter. |
+| omitted | As `on` when the checkpoint has a drafter that fits the language model and the loop depth, otherwise no drafting. A drafter that has a `config.json` and is incomplete, does not fit or cannot be loaded is passed over with a warning. |
+| `on` | 4 tokens for the plan, 8 for the score, 3 for the music. An error when the drafter is missing, incomplete or unusable. |
 | `off` | No drafting. The drafter is not loaded. |
-| `plan=N,score=N,music=N` | 0 to 8 tokens, 0 for none. A stage that is not named keeps the length of `on`. |
+| `plan=N,score=N,music=N` | 0 to 8 tokens, 0 for none. A stage that is not named keeps the length of `on`. The same errors as `on`, unless every length is 0, which is `off`. |
 
 Every token is still drawn by the language model, with the stage's own sampling and the random numbers its position has without drafting. Drafting therefore does not change how songs are distributed. It does change single songs: checking a block of tokens rounds differently from running them one at a time, a close draw can then fall the other way, and the song continues from there. A seed repeats its song with the same `--draft` setting, and can give another song with a different one.
 
-The drafter runs at the precision of the language model. Tokens per second on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint at loop depth 2, as the mean of three 60 s requests:
+The drafter's weights must be stored as dense floating point, as in the 8-bit conversion. With an 8-bit or 4-bit language model they are quantized to the same precision at load. Tokens per second on a Mac Studio (M3 Ultra, 512 GB) with the 8-bit checkpoint at loop depth 2, as the mean of three 60 s requests:
 
 | Stage | Without drafting | Default | Accepted per round |
 |-------|------------------|---------|--------------------|
@@ -175,6 +175,7 @@ The models stay loaded between songs.
 |--------|---------|
 | `src/musicgen/{pipeline,registry,probe,run}.rs` | Request, result, family trait and table, detection, checks. They name no model. |
 | `src/musicgen/ace_music/` | The ACE-Music family: checkpoint layout, language model stages, diffusion transformer, decoder, memory estimate. |
+| `src/musicgen/stage_decode.rs`, `src/musicgen/stage_draft.rs` | Sampling of one language model stage, and its drafted rounds. They name no model. |
 | `src/commands/generate_music.rs` | The command. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The server's model and route, on the audio worker (`src/server/audio_worker.rs`). |
 

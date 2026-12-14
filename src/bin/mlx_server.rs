@@ -876,7 +876,9 @@ struct ServerArgs {
     /// (default: on when the checkpoint has a drafter that fits)
     ///
     /// Drafting changes the speed and not how songs are distributed, but a
-    /// seed can give another song than without it.
+    /// seed can give another song than without it. Without this option a
+    /// drafter that cannot be used is passed over with a warning; with it,
+    /// that is an error.
     #[arg(long, value_name = "SETTING", requires = "music_model")]
     music_draft: Option<String>,
 

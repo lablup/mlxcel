@@ -994,7 +994,8 @@ where
 ///
 /// Names the tensor when it is missing, misshaped or not floating.
 ///
-/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop.
+/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop, DSpark drafter
+/// tensors.
 pub fn take_float_tensor(
     weights: &mut WeightMap,
     name: &str,

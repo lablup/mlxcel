@@ -139,8 +139,8 @@ fn greedy(_: usize, scores: &MlxArray) -> UniquePtr<MlxArray> {
     ffi::astype(&ffi::argmax(scores, -1, true), dtype::INT32)
 }
 
-/// Every step proposes the best allowed token of the full head's scores, and
-/// feeds the target id, not the position, to the next step.
+/// Every step scores the allowed tokens as the full heads do, proposes the best
+/// of them, and feeds the target id, not the position, to the next step.
 #[test]
 fn the_chain_is_the_full_chain_over_the_allowed_tokens() {
     let subsets: [&[Range<i32>]; 3] = [
@@ -158,15 +158,26 @@ fn the_chain_is_the_full_chain_over_the_allowed_tokens() {
             &mut model.make_cache(),
         );
         let logits = model.forward(&block(12, 6), &target, &mut model.make_cache());
+        let (mut worst, mut largest) = (0.0f32, 0.0f32);
         for ranges in subsets {
             let head = RestrictedHead::from_weights(&weights, &config(), ranges).expect("head");
-            let draft = head.chain(markov, &hidden, 12, greedy);
+            let mut rows = Vec::new();
+            let draft = head.chain(markov, &hidden, 12, |step, scores| {
+                rows.push(floats(scores));
+                greedy(step, scores)
+            });
             let mut previous = 12;
             let mut expected = Vec::new();
             for step in 0..6 {
                 let row = ffi::slice(&logits, &[0, step, 0], &[1, step + 1, VOCAB]);
                 let bias = markov.transition_logits(&ffi::from_slice_i32(&[previous], &[1, 1]));
                 let scores = floats(&ffi::add(&row, &bias));
+                let allowed = ranges.iter().cloned().flatten();
+                assert_eq!(rows[step as usize].len(), head.len());
+                for (token, ours) in allowed.zip(&rows[step as usize]) {
+                    worst = worst.max((ours - scores[token as usize]).abs());
+                    largest = largest.max(ours.abs());
+                }
                 // The first of equal scores, as argmax takes.
                 previous = ranges
                     .iter()
@@ -190,6 +201,9 @@ fn the_chain_is_the_full_chain_over_the_allowed_tokens() {
                     .all(|(&position, token)| allowed[position as usize] == *token)
             );
         }
+        // 0 on an M3 Ultra. One bf16 step is allowed for other backends.
+        println!("{name}: max error {worst} of {largest}");
+        assert!(worst <= largest / 128.0, "{name}: {worst} of {largest}");
     }
 }
 
