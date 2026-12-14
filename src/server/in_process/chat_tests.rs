@@ -152,6 +152,14 @@ fn a_cancelled_or_tool_calling_turn_leaves_no_next_turn_state() {
 }
 
 #[test]
+fn a_turn_cut_off_inside_a_call_still_reports_length() {
+    assert_eq!(turn_finish_reason("stop".into(), true), "tool_calls");
+    assert_eq!(turn_finish_reason("length".into(), true), "length");
+    assert_eq!(turn_finish_reason("stop".into(), false), "stop");
+    assert_eq!(turn_finish_reason("length".into(), false), "length");
+}
+
+#[test]
 fn reasoning_is_echoed_only_when_the_format_emits_reasoning_content() {
     assert_eq!(echoed_reasoning(ReasoningFormat::Auto, "why"), "why");
     assert_eq!(echoed_reasoning(ReasoningFormat::DeepSeek, "why"), "why");
