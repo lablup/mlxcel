@@ -47,6 +47,7 @@ Current GitHub-facing docs:
 31. `docker.md` and `kubernetes.md` (Korean: `docker.ko.md`, `kubernetes.ko.md`) - the CUDA container image and the Helm chart: tags, GPU host requirements, volumes and the kernel cache trust rules, health, shutdown, API keys, router mode, metrics, installing the chart from `oci://ghcr.io/lablup/charts/mlxcel`, and what has not been validated.
 32. `releasing.md` - the maintainer checklist for cutting a release: `make bump-version`, the recipes registry snapshot, the changelog section, the release pointers to update, the annotated tag and the draft GitHub release, and what publishing the draft starts in `release.yml`.
 33. `music-generation.md` - `mlxcel generate-music` and `POST /v1/audio/music`: the ACE-Music checkpoints and language model variants, the options and request fields with their limits, status codes and cancellation, streaming, drafting, loudness, measured time and memory, and the license of the weights.
+34. [Choosing a checkpoint](choosing-a-checkpoint.md) - MLX exports, GGUF alternatives and a memory check before loading.
 
 ## mlxcelverse maintenance
 
