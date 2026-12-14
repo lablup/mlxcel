@@ -22,7 +22,10 @@
 // before the CUDA runtime tears down, and a clear that still finds the runtime
 // unloading returns instead of throwing "driver shutting down". A detached
 // thread that cleared the cache while `main` returned used to abort the
-// process.
+// process. The handler waits at most 5 s for a clear in flight, so a clear
+// stuck in the runtime cannot hang exit (lablup/mlxcel#3962), and the
+// test-only `MLXCEL_TEST_CLEAR_CACHE_HOLD_MS` holds a clear inside the gate
+// so a test can reproduce that.
 
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/device.h"
@@ -41,6 +44,7 @@
 #include <fmt/format.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cassert>
 #include <cstdint>
@@ -48,6 +52,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace mlx::core {
 
@@ -535,9 +540,47 @@ namespace {
 // teardown. Closing it waits for a clear already in flight; every later clear
 // returns without calling CUDA. Both objects are leaked so that they outlive
 // static destruction.
-std::mutex& exit_gate_mutex() {
-  static auto* m = new std::mutex();
+//
+// What else the worker-exit watcher (`observe_worker_exit` in
+// src/server/model_provider.rs) reaches while the process may be exiting
+// (lablup/mlxcel#3962):
+// - `clear_memory_cache` -> `clear_cache`: gated here.
+// - `memory::snapshot()`, twice: `get_active_memory`, `get_peak_memory`,
+//   `get_cache_memory` and `get_memory_limit` read allocator counters under
+//   `mutex_` and call no CUDA API on Linux, and the host-shadow counter is a
+//   ROCm-only bridge stub that returns zeros on CUDA. Not gated, CUDA-free.
+//   Two exceptions are not gated: on Windows `get_memory_limit` queries the
+//   WDDM budget, which calls `cudaMemPoolGetAttribute`; and if the watcher's
+//   call is the process's first use of `allocator()`, constructing it
+//   initializes the CUDA runtime. Production joins every watcher before
+//   `main` returns, and test providers wait for theirs on drop.
+// - `tracing::debug!` and the observer's mutex and condvar: no MLX, no CUDA.
+std::timed_mutex& exit_gate_mutex() {
+  static auto* m = new std::timed_mutex();
   return *m;
+}
+
+// How long the exit handler waits for a clear in flight. A clear stuck in
+// `cudaStreamSynchronize` would otherwise hang exit with it.
+constexpr auto kExitGateWait = std::chrono::seconds(5);
+
+// Test-only: `MLXCEL_TEST_CLEAR_CACHE_HOLD_MS=<ms>` makes each clear sleep
+// that long inside the gate before it calls CUDA, standing in for a stuck
+// stream (tests/cuda_clear_cache_at_exit.rs). Read once; unset means 0.
+std::chrono::milliseconds clear_cache_test_hold() {
+  static const auto hold = [] {
+    const char* e = std::getenv("MLXCEL_TEST_CLEAR_CACHE_HOLD_MS");
+    if (!e || !*e) {
+      return std::chrono::milliseconds(0);
+    }
+    char* end = nullptr;
+    const long long ms = std::strtoll(e, &end, 10);
+    if (*end != '\0' || ms <= 0) {
+      return std::chrono::milliseconds(0);
+    }
+    return std::chrono::milliseconds(ms);
+  }();
+  return hold;
 }
 
 std::atomic<bool>& process_exiting() {
@@ -546,7 +589,13 @@ std::atomic<bool>& process_exiting() {
 }
 
 void close_exit_gate() {
-  std::lock_guard lk(exit_gate_mutex());
+  // Bounded: after kExitGateWait the flag is set without the mutex and exit
+  // proceeds. The clear that still holds the mutex re-checks the flag before
+  // each step that calls CUDA, so only a call already inside the runtime can
+  // still race the teardown.
+  std::unique_lock lk(exit_gate_mutex(), std::defer_lock);
+  const bool locked = lk.try_lock_for(kExitGateWait);
+  (void)locked;
   process_exiting().store(true, std::memory_order_release);
 }
 
@@ -560,11 +609,22 @@ void CudaAllocator::clear_cache() {
   if (process_exiting().load(std::memory_order_acquire)) {
     return;
   }
+  if (const auto hold = clear_cache_test_hold(); hold.count() > 0) {
+    std::this_thread::sleep_for(hold);
+  }
+  // [mlxcel] Re-checked before each step that calls CUDA: the exit handler
+  // stops waiting after kExitGateWait and sets the flag without the mutex.
+  if (process_exiting().load(std::memory_order_acquire)) {
+    return;
+  }
   {
     std::lock_guard lk(mutex_);
     buffer_cache_.clear();
   }
   for (size_t i = 0; i < mem_pools_.size(); ++i) {
+    if (process_exiting().load(std::memory_order_acquire)) {
+      return;
+    }
     if (mem_pools_[i]) {
       try {
         cu::device(static_cast<int>(i)).make_current();
