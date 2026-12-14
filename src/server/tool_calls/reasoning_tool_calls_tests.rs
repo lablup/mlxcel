@@ -345,3 +345,44 @@ fn many_reasoning_blocks_are_scanned_in_linear_time() {
         "{blocks} blocks took {elapsed:?}"
     );
 }
+
+/// #4044 guard: a primed reply whose reasoning mentions an unclosed call
+/// opener still ends its reasoning at the first close, on both paths.
+#[test]
+fn a_primed_reasoning_mention_of_a_call_opener_ends_at_the_close() {
+    let got = reply("I could use <tool_call> here</think>Answer", true);
+    assert_eq!(got.content, "Answer", "{got:?}");
+    assert!(got.calls.is_empty(), "{got:?}");
+}
+
+/// `bare_call_spans` records one range per bare block the stream filter
+/// entered: opener through the block's end, or the reply's end when it never
+/// closes. Undeclared names and primed reasoning record none.
+#[test]
+fn bare_call_spans_cover_entered_blocks_only() {
+    use super::stream_filter::bare_call_spans;
+    let tools = tools();
+    let call = "<function=get_weather><parameter=tz>UTC</parameter></function>";
+    let raw = format!("A {call} B");
+    let spans = bare_call_spans(&raw, &tools, false);
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].start, 2);
+    assert!(raw[spans[0].clone()].starts_with("<function=get_weather>"));
+    assert!(
+        raw[spans[0].clone()].ends_with("</function>"),
+        "{:?}",
+        &raw[spans[0].clone()]
+    );
+    // A block that never closes runs to the end of the reply.
+    let open = "<function=get_weather><parameter=tz>UT";
+    let spans = bare_call_spans(open, &tools, false);
+    assert_eq!(
+        (spans.len(), spans[0].start, spans[0].end),
+        (1, 0, open.len())
+    );
+    // An undeclared name that never closes is text.
+    assert!(bare_call_spans("<function=nope> text", &tools, false).is_empty());
+    // A primed reply's reasoning mention is not a block.
+    assert!(bare_call_spans(&format!("r {call}</think>A"), &tools, true).is_empty());
+    assert!(bare_call_spans("plain", &tools, false).is_empty());
+}

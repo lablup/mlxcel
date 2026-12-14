@@ -120,6 +120,7 @@ impl DFlashDrafter {
         apply_drafter_load_dtype_policy(&mut weights);
 
         let model = DFlashDraftModel::from_weights(&weights, config)
+            .and_then(|model| model.check_mask_token().map(|()| model))
             .map_err(|msg| DrafterError::LoadFailed { reason: msg })?;
         let caches = model.make_cache();
 

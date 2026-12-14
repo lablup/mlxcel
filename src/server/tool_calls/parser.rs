@@ -77,8 +77,11 @@ pub(super) fn has_inkling_primed_boundary(text: &str) -> bool {
         && rest.contains("<|content_text|>")
 }
 
+/// [`thinking::strip_thinking_with`] for callers that do not know whether
+/// the prompt primed a thinking block: a bare close counts wherever it is,
+/// as for a primed reply.
 fn strip_thinking(text: &str) -> String {
-    thinking::strip_thinking_with(text, None)
+    thinking::strip_thinking_with(text, None, true, thinking::BareSpans::default())
 }
 
 /// Remove model-specific structural markers from content text.
@@ -442,7 +445,11 @@ static MINIMAX_M2: FormatParser = FormatParser::WithTools(formats::try_minimax_m
 /// Walks the same marker pairs [`strip_thinking`] removes, the way it pairs
 /// them: a close with no open before it ends a primed block, and an open is
 /// closed only by its own family's close.
-fn unclosed_reasoning(text: &str, primed: bool) -> Option<(usize, usize)> {
+fn unclosed_reasoning(
+    text: &str,
+    primed: bool,
+    bare: thinking::BareSpans<'_>,
+) -> Option<(usize, usize)> {
     let earliest_close = |from: usize| {
         THINKING_MARKER_PAIRS
             .iter()
@@ -464,13 +471,23 @@ fn unclosed_reasoning(text: &str, primed: bool) -> Option<(usize, usize)> {
         [None; THINKING_MARKER_PAIRS.len()];
     if !primed {
         // `strip_thinking`'s primed pass: a close before any open ends a
-        // block the prompt opened.
+        // block the prompt opened. With no primed block, a close inside a
+        // tool-call block is call text (#4044).
         let first_open = THINKING_MARKER_PAIRS
             .iter()
             .filter_map(|(open, _)| text.find(open))
             .min()
             .unwrap_or(text.len());
-        if let Some(end) = earliest_close(0).filter(|&end| end <= first_open) {
+        let first_close = THINKING_MARKER_PAIRS
+            .iter()
+            .filter(|(open, _)| {
+                *open != "<|content_thinking|>" || has_inkling_primed_boundary(text)
+            })
+            .filter_map(|(_, close)| {
+                thinking::first_close_outside_calls(text, close, bare).map(|at| at + close.len())
+            })
+            .min();
+        if let Some(end) = first_close.filter(|&end| end <= first_open) {
             pos = end;
         }
     }
@@ -559,20 +576,27 @@ const OWN_CHANNEL_MARKERS: &[&str] = &[
 ///
 /// With `seam`, a removed block that keeps a Granite wrapper tag from forming
 /// leaves that character ([`thinking::strip_thinking_with`]).
-fn strip_reasoning(raw_output: &str, primed_open_thinking: bool, seam: Option<char>) -> String {
-    let Some((open_at, body_at)) = unclosed_reasoning(raw_output, primed_open_thinking) else {
-        return thinking::strip_thinking_with(raw_output, seam);
+fn strip_reasoning(
+    raw_output: &str,
+    primed_open_thinking: bool,
+    seam: Option<char>,
+    bare: thinking::BareSpans<'_>,
+) -> String {
+    let strip = || thinking::strip_thinking_with(raw_output, seam, primed_open_thinking, bare);
+    let Some((open_at, body_at)) = unclosed_reasoning(raw_output, primed_open_thinking, bare)
+    else {
+        return strip();
     };
     let primed_unclosed = open_at == 0 && body_at == 0;
     if primed_unclosed && OWN_CHANNEL_MARKERS.iter().any(|m| raw_output.contains(m)) {
-        return thinking::strip_thinking_with(raw_output, seam);
+        return strip();
     }
     // A primed block that never closes is the whole output; `strip_thinking`
     // finds no marker in it and would hand all of it to the parsers.
     let mut visible = if primed_unclosed {
         String::new()
     } else {
-        thinking::strip_thinking_with(raw_output, seam)
+        strip()
     };
     if let Some(call) = tail_tool_block(&raw_output[body_at..]) {
         visible.push_str(call);
@@ -751,9 +775,15 @@ fn parse_reply(
     // The seam is a character the reply does not contain, so the cleanup
     // never drops a character the model wrote (#4019, #4040).
     let seam = thinking::seam_for(raw_output);
+    let bare_spans = bare_call_spans(raw_output, tools, primed_open_thinking, qwen4_tool_calls);
     let cleaned = match qwen4_visible {
         Some(visible) => strip_thinking(&visible),
-        None => strip_reasoning(raw_output, primed_open_thinking, seam),
+        None => strip_reasoning(
+            raw_output,
+            primed_open_thinking,
+            seam,
+            thinking::BareSpans::new(&bare_spans),
+        ),
     };
     let _seams = SeamScope::enter(seam.filter(|&seam| cleaned.contains(seam)));
     let text = cleaned.trim();
@@ -1001,6 +1031,31 @@ fn owner_content(content: String) -> String {
     )
     .trim()
     .to_string()
+}
+
+/// The bare call blocks the stream filter enters in `raw` for a request
+/// with `tools` (#4044): a thinking marker inside one is call text on the
+/// stream, so the thinking pass keeps it. Only a reply that has both a bare
+/// opener and a thinking marker is replayed. A Qwen4 reply under tool-call
+/// provenance has no bare calls.
+fn bare_call_spans(
+    raw: &str,
+    tools: Option<&[Tool]>,
+    primed: bool,
+    qwen4_tool_calls: bool,
+) -> Vec<std::ops::Range<usize>> {
+    let Some(tools) = tools else {
+        return Vec::new();
+    };
+    let has_bare_opener =
+        raw.contains(function_tags::FUNCTION_OPEN) || raw.contains(wrapper_tags::INVOKE_OPEN);
+    let has_thinking_marker = THINKING_MARKER_PAIRS
+        .iter()
+        .any(|(open, close)| raw.contains(open) || raw.contains(close));
+    if qwen4_tool_calls || !has_bare_opener || !has_thinking_marker {
+        return Vec::new();
+    }
+    super::stream_filter::bare_call_spans(raw, tools, primed)
 }
 
 fn declares_tools(tools: Option<&[Tool]>) -> bool {
