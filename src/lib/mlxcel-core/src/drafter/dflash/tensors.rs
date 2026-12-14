@@ -248,6 +248,10 @@ pub(super) fn check_matrix(
 
 /// [`check_matrix`] for a table with a row of `width` features for each of any
 /// number of tokens.
+///
+/// # Errors
+///
+/// As [`check_matrix`].
 pub(super) fn check_table(name: &str, table: &UnifiedEmbedding, width: i32) -> Result<(), String> {
     let packed = table.quantized().map(|table| Packed {
         scales: &table.scales,
@@ -256,7 +260,25 @@ pub(super) fn check_table(name: &str, table: &UnifiedEmbedding, width: i32) -> R
         bits: table.bits,
         mode: &table.mode,
     });
-    check_weight(name, table.weight(), packed, None, width).map(drop)
+    check_weight(name, table.weight(), packed, None, width)?;
+
+    // The lookup picks its kernel by the scales' type and reads the biases as
+    // that type too, past their end when they are narrower. A packed product
+    // converts both, and so does the lookup of 1-bit rows, so only this one
+    // needs them alike.
+    if let Some(table) = table.quantized()
+        && let Some(biases) = &table.biases
+        && table.bits != 1
+    {
+        let (biases, scales) = (ffi::array_dtype(biases), ffi::array_dtype(&table.scales));
+        if biases != scales {
+            return Err(format!(
+                "{name}.biases has dtype code {biases} and {name}.scales {scales}, but a packed \
+                 table is looked up with both of one type"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What a packed weight is read with.

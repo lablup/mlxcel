@@ -485,39 +485,104 @@ fn config_values_the_forward_cannot_use_are_refused_by_name() {
     }
 }
 
+/// MLX looks up a packed table with a kernel of the scales' type and reads the
+/// biases as that type too, past their end when they are narrower. Its packed
+/// product converts both first, so a matrix may mix them.
+#[test]
+fn a_packed_table_needs_scales_and_biases_of_one_type() {
+    let tables = ["embed_tokens", "markov_head.markov_w1"];
+    let mixed = |names: &[String], scales: i32, biases: i32| {
+        let mut weights = self_contained();
+        quantize_matrices_in_place(&mut weights, DRAFTER_GROUP_SIZE, 4).expect("pack");
+        for name in names {
+            for (part, kind) in [("scales", scales), ("biases", biases)] {
+                let key = format!("{name}.{part}");
+                let cast = ffi::astype(&weights[&key], kind);
+                weights.insert(key, cast);
+            }
+        }
+        weights
+    };
+    for (scales, biases) in [
+        (dtype::FLOAT32, dtype::FLOAT16),
+        (dtype::FLOAT16, dtype::FLOAT32),
+        (dtype::BFLOAT16, dtype::FLOAT16),
+    ] {
+        for table in tables {
+            let weights = mixed(&[table.to_string()], scales, biases);
+            let error = refusal(table, &weights, dspark());
+            assert!(error.contains(&format!("{table}.biases")), "{error}");
+        }
+        let mut others = matrices();
+        others.retain(|name| !tables.contains(&name.as_str()));
+        let model = DFlashDraftModel::from_weights(&mixed(&others, scales, biases), dspark())
+            .expect("matrices of mixed types");
+        assert_eq!(draft(model).len(), 6);
+    }
+}
+
+/// Write a drafter's files and load them.
+fn load(weights: WeightMap, config: &DFlashConfig) -> Result<DFlashDrafter, DrafterError> {
+    let mut header = serde_json::Map::new();
+    let mut end = 0;
+    for (name, value) in weights {
+        let shape = ffi::array_shape(&value);
+        let start = end;
+        end += 4 * shape.iter().product::<i32>();
+        header.insert(
+            name,
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, end]}),
+        );
+    }
+    let header = serde_json::to_vec(&header).expect("header");
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header);
+    file.resize(file.len() + end as usize, 0);
+    let dir = tempfile::tempdir().expect("folder");
+    std::fs::write(dir.path().join("model.safetensors"), file).expect("weights");
+    let config = serde_json::to_vec(config).expect("config");
+    std::fs::write(dir.path().join("config.json"), config).expect("config");
+    DFlashDrafter::load(dir.path())
+}
+
+fn load_failure(weights: WeightMap, config: &DFlashConfig) -> String {
+    match load(weights, config).err() {
+        Some(DrafterError::LoadFailed { reason }) => reason,
+        Some(other) => panic!("another error: {other}"),
+        None => panic!("the drafter loads"),
+    }
+}
+
 /// The file of issue #4048: a `q_proj` with its values in another shape.
 #[test]
 fn a_damaged_file_is_a_load_failure() {
-    let load = |q_proj: &[i32]| {
-        let mut header = serde_json::Map::new();
-        let mut end = 0;
-        for (name, value) in with(&[("layers.0.self_attn.q_proj.weight", q_proj)]) {
-            let shape = ffi::array_shape(&value);
-            let start = end;
-            end += 4 * shape.iter().product::<i32>();
-            header.insert(
-                name,
-                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, end]}),
-            );
-        }
-        let header = serde_json::to_vec(&header).expect("header");
-        let mut file = (header.len() as u64).to_le_bytes().to_vec();
-        file.extend(header);
-        file.resize(file.len() + end as usize, 0);
-        let dir = tempfile::tempdir().expect("folder");
-        std::fs::write(dir.path().join("model.safetensors"), file).expect("weights");
-        let config = serde_json::to_vec(&plain()).expect("config");
-        std::fs::write(dir.path().join("config.json"), config).expect("config");
-        DFlashDrafter::load(dir.path())
+    let file = |q_proj: &[i32]| with(&[("layers.0.self_attn.q_proj.weight", q_proj)]);
+    load(file(&[QUERIES, WIDTH]), &plain()).expect("the undamaged file");
+    assert_eq!(
+        load_failure(file(&[QUERIES / 2, WIDTH * 2]), &plain()),
+        "layers.0.self_attn.q_proj.weight has shape [128, 128], but config.json gives it [256, 64]"
+    );
+}
+
+/// Every draft looks up `mask_token_id`, and MLX reads past a table that has
+/// no such row. A negative id counts from the end.
+#[test]
+fn an_own_table_without_the_mask_token_is_a_load_failure() {
+    let masked = |mask_token_id| DFlashConfig {
+        mask_token_id,
+        ..plain()
     };
-    load(&[QUERIES, WIDTH]).expect("the undamaged file");
-    match load(&[QUERIES / 2, WIDTH * 2]).err() {
-        Some(DrafterError::LoadFailed { reason }) => assert_eq!(
-            reason,
-            "layers.0.self_attn.q_proj.weight has shape [128, 128], but config.json gives it \
-             [256, 64]"
-        ),
-        Some(other) => panic!("another error: {other}"),
-        None => panic!("the damaged file loads"),
+    let file = || with(&[("embed_tokens.weight", &[VOCAB, WIDTH])]);
+    for mask in [0, VOCAB - 1, -1, -VOCAB] {
+        load(file(), &masked(mask)).unwrap_or_else(|error| panic!("{mask}: {error}"));
     }
+    for mask in [VOCAB, i32::MAX, -VOCAB - 1, i32::MIN] {
+        let reason = load_failure(file(), &masked(mask));
+        assert!(reason.contains("embed_tokens.weight"), "{reason}");
+        assert!(
+            reason.contains(&format!("mask_token_id {mask}")),
+            "{reason}"
+        );
+    }
+    load(backbone(), &masked(VOCAB)).expect("the target's table is not known yet");
 }

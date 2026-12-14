@@ -173,8 +173,9 @@ impl DFlashDraftModel {
     /// `config`, or the field of `config` it cannot run with: MLX would throw
     /// on either at the first draft and end the process (issue #4048). The
     /// rows of a plain DFlash drafter's own embedding table and head are not
-    /// held to `vocab_size`, since another count runs, and the confidence head
-    /// is not checked, since nothing evaluates it.
+    /// held to `vocab_size`, since another count runs ([`Self::check_mask_token`]
+    /// is the one bound on them), and the confidence head is not checked, since
+    /// nothing evaluates it.
     pub fn from_weights(weights: &WeightMap, config: DFlashConfig) -> Result<Self, String> {
         let backbone = Backbone::new(&config)?;
         if config.is_dspark() {
@@ -371,6 +372,30 @@ impl DFlashDraftModel {
             markov.check_packing("markov_head")?;
         }
         Ok(model)
+    }
+
+    /// Check that the drafter's own embedding table, when it has one, has a
+    /// row for `mask_token_id`, which every draft looks up. MLX range-checks no
+    /// positive index and adds the row count to a negative one, so any other id
+    /// reads outside the table.
+    ///
+    /// Used by: [`super::drafter::DFlashDrafter::load`]
+    ///
+    /// # Errors
+    ///
+    /// Names the table and the id.
+    pub(super) fn check_mask_token(&self) -> Result<(), String> {
+        let Some(table) = &self.embed_tokens else {
+            return Ok(());
+        };
+        let rows = ffi::array_shape(table.weight())[0];
+        let mask = self.config.mask_token_id;
+        if (-rows..rows).contains(&mask) {
+            return Ok(());
+        }
+        Err(format!(
+            "embed_tokens.weight has {rows} rows, but config.json gives mask_token_id {mask}"
+        ))
     }
 
     /// Whether this drafter is a DSpark drafter (DFlash backbone plus Markov
