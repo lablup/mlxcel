@@ -76,7 +76,7 @@ Without `-m` the music checkpoint is the served model, under the same rules as [
 | `--music-model` | `MLXCEL_MUSIC_MODEL` | unset | Checkpoint directory or repository id. |
 | `--music-lm-variant` | | `lm` | Language model directory. |
 | `--music-loop-depth` | | checkpoint | 1, 2 or 3. It fixes the cache layout, so it is not a request field. |
-| `--music-request-timeout-secs` | `MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS` | `1800` | Longest time from request to reply, waiting included. A streamed song must be written within it too. |
+| `--music-request-timeout-secs` | `MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS` | `1800` | Longest time from request to reply, waiting included. A streamed song must be written within it too, and the time for which a slow client pauses the song counts. |
 | `--audio-queue-depth` | `MLXCEL_AUDIO_QUEUE_DEPTH` | `8` | Requests that may wait. |
 
 `mlxcel serve --estimate-memory` includes the music model, sized for the longest song.
@@ -132,7 +132,7 @@ The reply is `audio/pcm;rate=48000;channels=2`: interleaved signed 16-bit little
 
 The music tokens are those of the same request without `stream`. The audio is not: the diffusion transformer and the decoder work on windows of 768 tokens (30.7 s) that start every 512 tokens, instead of on the whole song, and neighboring windows are crossfaded over 256 tokens. The first audio comes when the first window is full, or when the song ends if it is shorter. The language model waits while a window is rendered.
 
-**Errors.** Until the first audio an error has its status from the table above. After it the server can only break the connection off: over HTTP/1.1 the final chunk is missing, over HTTP/2 the stream is reset, and the reason is in the server's log. A client that checks how the reply ended can tell a broken song from a complete one. Audio that was finished before the model failed is still sent. After a timeout or a shutdown it is not.
+**Errors.** While there is no audio to send, an error has its status from the table above. After it the server can only break the connection off: over HTTP/1.1 the final chunk is missing, over HTTP/2 the stream is reset, and the reason is in the server's log. A client that checks how the reply ended can tell a broken song from a complete one. Audio that was finished before the model failed is still sent, to a client that reads it within the limits below; only HTTP/1.1 over TLS can lose the last 64 KiB (0.3 s) when the client is behind. After a timeout or a shutdown it is not sent.
 
 **Slow clients.** A client may read at the speed of playback. The server holds at most 8 MiB of audio (43 s) for it; when that is full, song generation pauses, and other songs wait. A client is cut off when it takes nothing for 30 s although audio is waiting, or when it has made audio wait for more than 30 s plus one second for each 64 KiB it has read, which is a third of the playback speed. The song is then cancelled. The same limits hold for the finished WAV of a reply without `stream`. The connection of a client that stopped reading stays open until `--timeout`, with what its socket buffers hold.
 
@@ -169,7 +169,7 @@ Streamed by the server, three runs each on the same machine; the request asked f
 |---|---|
 | First audio | 30.8 to 31.5 s after the request, of which 22 s are the plan and the score |
 | Last audio | 95.7 to 96.6 s (0.55 of the song's length) |
-| Smallest lead over a player that starts at the first audio | 11.9 s, just before the second window arrived; it grows with every window |
+| Smallest lead over a player that starts at the first audio | 0.34 s, right after the first byte, when only the first chunk has arrived. Later at least 11.9 s, just before the second window arrives; it grows with every window |
 | Peak memory (MLX) | 9.0 GiB, estimate 10.2 GiB; for 600 s 9.2 GiB, estimate 11.6 GiB |
 
 A window of 512 new tokens takes 8.5 s here and plays for 20.5 s. On a machine that is more than about 2.4 times slower, a player that starts at once will run dry, and has to buffer.

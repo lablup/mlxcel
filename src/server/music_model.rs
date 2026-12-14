@@ -59,6 +59,8 @@ pub trait MusicModelProvider: Send + Sync {
 
     /// Make a song whose audio is sent while it is made, as raw PCM. Does not
     /// block; call it on a Tokio runtime. Dropping the reply stops the work.
+    /// Only this crate can fill an [`AudioReply`], so a provider outside it can
+    /// only return an error.
     fn stream(&self, request: MusicRequest) -> Result<AudioReply, AudioModelError>;
 
     /// Ask the worker to exit and wait until it has released the model, up to

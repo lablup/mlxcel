@@ -33,10 +33,16 @@
 //! bytes is therefore gone after `grace + n / bytes_per_second` of waiting at
 //! the latest.
 //!
-//! **Errors.** Until the first byte the caller of [`AudioReply::started`] gets
-//! the worker's error and can answer with a status. After it the body ends
-//! with an error: hyper closes an HTTP/1.1 connection without the final chunk
-//! and resets an HTTP/2 stream. The reason is in the log.
+//! **Errors.** While there is no audio for the client, the caller of
+//! [`AudioReply::started`] gets the worker's error and can answer with a
+//! status. After it the body ends with an error: hyper closes an HTTP/1.1
+//! connection without the final chunk and resets an HTTP/2 stream. The reason
+//! is in the log.
+//!
+//! hyper drops what it has taken and not yet written when a body fails. A
+//! reply that still owes its client audio therefore fails only once hyper has
+//! let go of every chunk, see [`Taken`]. The limits above hold for this wait
+//! as well.
 //!
 //! Nothing here knows what the audio is, or what makes it.
 //!
@@ -109,8 +115,14 @@ struct State {
     queued: usize,
     taken: u64,
     end: Option<End>,
+    /// [`AudioReply::started`] has promised the client audio.
+    started: bool,
+    /// Chunks that the transport has taken and still holds.
+    held: usize,
+    /// The reply is broken, but the audio before the error is to arrive.
+    draining: bool,
     waker: Option<Waker>,
-    /// Since when the first chunk waits, and how long chunks waited before.
+    /// Since when audio waits for the client, and how long it waited before.
     waiting_since: Option<Instant>,
     waited: Duration,
 }
@@ -122,8 +134,10 @@ impl State {
         self.chunks.push_back(chunk);
     }
 
+    /// The next chunk, which the transport holds from now on.
     fn pop(&mut self) -> Option<Bytes> {
         let chunk = self.chunks.pop_front()?;
+        self.held += 1;
         self.queued -= chunk.len();
         self.taken += chunk.len() as u64;
         self.settle();
@@ -133,16 +147,23 @@ impl State {
     fn clear(&mut self) {
         self.chunks = VecDeque::new();
         self.queued = 0;
+        self.draining = false;
         self.settle();
     }
 
-    /// Count the time since the last look, and start again if chunks remain.
+    /// Whether audio waits for the client. What the transport holds counts
+    /// only when the reply waits for it.
+    fn waits(&self) -> bool {
+        !self.chunks.is_empty() || (self.draining && self.held > 0)
+    }
+
+    /// Count the time since the last look, and start again if audio waits.
     fn settle(&mut self) {
         let now = Instant::now();
         if let Some(since) = self.waiting_since.take() {
             self.waited += now - since;
         }
-        self.waiting_since = (!self.chunks.is_empty()).then_some(now);
+        self.waiting_since = self.waits().then_some(now);
     }
 
     fn is_complete(&self) -> bool {
@@ -150,8 +171,9 @@ impl State {
     }
 
     fn break_off(&mut self, error: AudioModelError, reason: &str, discard: bool) {
-        // Before the start the caller has the error, and reports it.
-        if self.format.is_some() || self.end.is_some() {
+        // Without a start the caller gets the error, and reports it.
+        let starts = !discard && !self.chunks.is_empty();
+        if self.started || starts || self.end.is_some() {
             let (sent, waiting) = (self.taken, self.queued);
             tracing::warn!(
                 target: "mlxcel::audio",
@@ -160,6 +182,9 @@ impl State {
         }
         if discard {
             self.clear();
+        } else {
+            self.draining = true;
+            self.settle();
         }
         self.end = Some(End::Broken(Some(error)));
     }
@@ -222,12 +247,12 @@ impl Shared {
 
     /// Give the reply up if it took too long. Otherwise return when to look
     /// again, or `None` when it has ended and nothing waits. Audio that a
-    /// failed worker left is watched like any other.
+    /// failed worker left is watched like any other, until it is written.
     fn check(&self, deadline: Option<Instant>) -> Option<Instant> {
         let now = Instant::now();
         let limits = &self.limits;
         let mut state = self.lock();
-        if state.end.is_some() && state.chunks.is_empty() {
+        if state.end.is_some() && !state.waits() {
             return None;
         }
         // What the worker still owes; the client has its own limits.
@@ -254,6 +279,31 @@ impl Shared {
     }
 }
 
+/// A chunk that the transport has taken. It is dropped once its last byte is
+/// written, because a transport that writes [`Bytes`] without copying them has
+/// to keep them until then.
+struct Taken {
+    chunk: Bytes,
+    shared: Arc<Shared>,
+}
+
+impl AsRef<[u8]> for Taken {
+    fn as_ref(&self) -> &[u8] {
+        &self.chunk
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.held -= 1;
+        if state.draining {
+            state.settle();
+            self.shared.wake(state);
+        }
+    }
+}
+
 /// The worker's end of an [`AudioReply`]. Dropping it before
 /// [`Self::finish`] is a failure, never a clean end.
 pub(crate) struct ReplyProducer {
@@ -267,13 +317,10 @@ impl ReplyProducer {
         Arc::clone(&self.shared.cancelled)
     }
 
-    /// Say what the audio is, ahead of the first [`Self::send`].
+    /// Say what the audio is, ahead of the first [`Self::send`]. The reply
+    /// starts with the audio and not with this.
     pub(crate) fn start(&mut self, format: PcmFormat) {
-        let mut state = self.shared.lock();
-        if state.format.is_none() && state.end.is_none() {
-            state.format = Some(format);
-            self.shared.wake(state);
-        }
+        self.shared.lock().format.get_or_insert(format);
     }
 
     /// Queue `bytes`, waiting for room as long as it takes.
@@ -393,16 +440,19 @@ impl AudioReply {
         }
     }
 
-    /// Wait until the worker has said what the audio is.
+    /// Wait for the first audio, and say what it is. Call it before the reply
+    /// is used as a body.
     ///
     /// # Errors
     ///
-    /// The worker's error when it made no audio, or
-    /// [`AudioModelError::Timeout`] when the deadline came first.
+    /// The reason when there is no audio for the client: the worker's error,
+    /// or [`AudioModelError::Timeout`] when the deadline has passed. Audio
+    /// that was discarded again counts as none.
     pub async fn started(&mut self) -> Result<PcmFormat, AudioModelError> {
         std::future::poll_fn(|cx| {
             let mut state = self.shared.lock();
-            if let Some(format) = state.format {
+            if let Some(format) = state.format.filter(|_| !state.chunks.is_empty()) {
+                state.started = true;
                 return Poll::Ready(Ok(format));
             }
             match &mut state.end {
@@ -441,10 +491,15 @@ impl Body for AudioReply {
         let mut state = this.shared.lock();
         let chunk = state.pop();
         let polled = match (&chunk, &state.end) {
-            (Some(_), _) => Poll::Ready(chunk.map(|chunk| Ok(Frame::data(chunk)))),
+            (Some(_), _) => Poll::Ready(chunk.map(|chunk| {
+                let shared = Arc::clone(&this.shared);
+                Ok(Frame::data(Bytes::from_owner(Taken { chunk, shared })))
+            })),
             (None, Some(End::Complete)) => Poll::Ready(None),
-            (None, Some(End::Broken(_))) => Poll::Ready(Some(Err(AudioReplyBroken))),
-            (None, None) => {
+            (None, Some(End::Broken(_))) if !state.waits() => {
+                Poll::Ready(Some(Err(AudioReplyBroken)))
+            }
+            (None, _) => {
                 state.waker = Some(cx.waker().clone());
                 Poll::Pending
             }
