@@ -277,7 +277,8 @@ inline array ensure_row_contiguous_matrix(
       int64_t cols_bytes = inner_size * static_cast<int64_t>(elem_bytes);
       int64_t src_row_stride_bytes = strides[0] * static_cast<int64_t>(elem_bytes);
       int64_t dst_row_stride_bytes = cols_bytes;
-      bool word_copy = (cols_bytes % 4 == 0) &&
+      bool word_copy = (reinterpret_cast<uintptr_t>(src) % 4 == 0) &&
+                       (cols_bytes % 4 == 0) &&
                        (src_row_stride_bytes % 4 == 0) &&
                        (dst_row_stride_bytes % 4 == 0);
 
@@ -319,7 +320,8 @@ inline array ensure_row_contiguous_matrix(
         int64_t cols_bytes = inner_size * static_cast<int64_t>(elem_bytes);
         int64_t src_row_stride_bytes = strides[first_noncontig_dim] * static_cast<int64_t>(elem_bytes);
         int64_t dst_row_stride_bytes = cols_bytes;
-        bool word_copy = (cols_bytes % 4 == 0) &&
+        bool word_copy = (reinterpret_cast<uintptr_t>(src) % 4 == 0) &&
+                         (cols_bytes % 4 == 0) &&
                          (src_row_stride_bytes % 4 == 0) &&
                          (dst_row_stride_bytes % 4 == 0);
 
@@ -3289,7 +3291,8 @@ __global__ void __launch_bounds__(1024) qmv_wide_kernel(
     int N,
     int K,
     bool has_bias,
-    bool stagger) {
+    bool stagger,
+    int64_t x_stride) {
   constexpr int WPER = 128 / BITS;
   int lane = threadIdx.x;
   int col = blockIdx.x * blockDim.y + threadIdx.y;
@@ -3301,7 +3304,7 @@ __global__ void __launch_bounds__(1024) qmv_wide_kernel(
   const uint8_t* wr = w + static_cast<size_t>(col) * row_bytes;
   const ScaleT* scr = scales + static_cast<size_t>(col) * ng;
   const ScaleT* bcr = has_bias ? (biases + static_cast<size_t>(col) * ng) : nullptr;
-  const T* xr = x + static_cast<size_t>(row) * K;
+  const T* xr = x + static_cast<size_t>(row) * x_stride;
   float acc = 0.0f;
   const int steps = (K + 32 * WPER - 1) / (32 * WPER);
   const int first = stagger ? blockIdx.x % steps : 0;
@@ -3547,6 +3550,39 @@ DequantCacheStats dequant_cache_stats() {
 
 } // namespace rocm
 
+// A padded [M,K] or [B,1,K] view can fold into uniformly spaced wide-QMV
+// rows. A singleton row is already handled without a copy by the normalizer.
+// Return zero for broadcasts, interleaved columns and unaligned slices.
+static int64_t padded_qmv_stride(const array& x) {
+  static const bool enabled = [] {
+    const char* env = std::getenv("MLX_ROCM_QMV_DIRECT_ROWS");
+    return env && env[0] == '1' && env[1] == '\0';
+  }();
+  if (!enabled || x.flags().row_contiguous ||
+      !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(1) == 1)) ||
+      x.shape(0) < 2 || x.shape(0) > 8 || x.strides().back() != 1 ||
+      (x.dtype() != bfloat16 && x.dtype() != float16)) {
+    return 0;
+  }
+  const int64_t stride = x.strides()[0];
+  const int k = x.shape(-1);
+  if (k <= 0 || stride <= k || stride % 8 || x.offset() < 0 ||
+      reinterpret_cast<uintptr_t>(gpu_ptr<const void>(x)) % 16) {
+    return 0;
+  }
+  const size_t offset = x.offset();
+  const size_t bytes = x.buffer_size();
+  if (offset > bytes) {
+    return 0;
+  }
+  const size_t available = (bytes - offset) / x.itemsize();
+  // Divide before multiplying so even a malformed leading stride cannot wrap.
+  return available >= k &&
+          static_cast<size_t>(stride) <= (available - k) / (x.shape(0) - 1)
+      ? stride
+      : 0;
+}
+
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = rocm::device(s.device);
@@ -3554,7 +3590,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   out.set_data(mlx::core::rocm::malloc_async(out.nbytes(), enc));
 
-  array x = ensure_row_contiguous_matrix(inputs[0], enc, s);
+  const int64_t padded_stride = mode_ == QuantizationMode::Affine &&
+          transpose_ && inputs.size() == 4 && (bits_ == 4 || bits_ == 8)
+      ? padded_qmv_stride(inputs[0])
+      : 0;
+  array x = padded_stride ? inputs[0]
+                          : ensure_row_contiguous_matrix(inputs[0], enc, s);
   array w = ensure_row_contiguous_matrix(inputs[1], enc, s);
   array scales = ensure_row_contiguous_matrix(inputs[2], enc, s);
   std::optional<array> biases = std::nullopt;
@@ -3580,7 +3621,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     check_nvfp4_planes("[QuantizedMatmul::eval_gpu]", w, scales);
   }
 
-  enc.set_input_array(x);
   enc.set_input_array(w);
   enc.set_input_array(scales);
   if (has_bias)
@@ -3603,6 +3643,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   bool x_singleton_batch = has_only_singleton_batch_dims(x);
   bool w_singleton_batch = has_only_singleton_batch_dims(w);
 
+  // A padded candidate folds the same way since it either uses a single
+  // fixed row stride or is packed before dispatch.
   // An unbatched weight against a row-contiguous batched activation is one
   // GEMM of batch * M rows, which is how the Metal backend reads it
   // (`M = x.size() / K` when `w.ndim() == 2` and x is row contiguous). Kept as
@@ -3612,7 +3654,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // at batch 1 (lablup/mlxcel#2156). The output is allocated row contiguous,
   // so [batch, M, N] and [batch * M, N] are the same bytes.
   if (batch_count > 1 && w_singleton_batch && x_batch_count == batch_count &&
-      x.flags().row_contiguous) {
+      (x.flags().row_contiguous || padded_stride)) {
     M *= batch_count;
     batch_count = 1;
     x_batch_count = 1;
@@ -3651,6 +3693,34 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           force_dequant_gemm,
           should_prefer_dequant},
       d);
+
+  static const bool use_wide_qmv = (std::getenv("MLX_QMV_NO_WIDE") == nullptr);
+  const bool wide_ok = use_wide_qmv && (bits_ == 4 || bits_ == 8) &&
+      mode_ == QuantizationMode::Affine &&
+      has_bias && transpose_ && batch_count == 1 && non_batched && M >= 1 &&
+      M <= 8 && (K % 32 == 0) &&
+      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
+      (x.dtype() == bfloat16 || x.dtype() == float16);
+
+  // Delay materializing only candidate views. A forced WMMA/GEMM, an
+  // incompatible plane or a wave64 device must still see packed rows.
+  int64_t x_stride = K;
+  if (padded_stride) {
+    const auto hw = detect_rocm_hw_info(d);
+    const int wave = hw.warp_size > 0 ? hw.warp_size : d.warp_size();
+    if (wide_ok && route == QmmRoute::Other && wave == 32 &&
+        scales.dtype() == x.dtype() && biases->dtype() == x.dtype() &&
+        K % group_size_ == 0 && w.ndim() == 2 &&
+        reinterpret_cast<uintptr_t>(gpu_ptr<const void>(w)) % 16 == 0 &&
+        scales.ndim() == 2 && biases->ndim() == 2 &&
+        scales.shape(0) == N && scales.shape(1) == K / group_size_ &&
+        scales.shape() == biases->shape()) {
+      x_stride = padded_stride;
+    } else {
+      x = ensure_row_contiguous_matrix(x, enc, s);
+    }
+  }
+  enc.set_input_array(x);
 
   // Fused WMMA quantized GEMM (q4/q6/q8): graph-addable single node, no dequant
   // materialization. Single (non-batched) bf16 affine GEMM on a device with
@@ -3892,7 +3962,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // mlxcelverse: NVFP4 below the dequantize + GEMM crossover (or with no
-  // rocBLAS) runs nvfp4_qmv_kernel, eight rows per block from two rows up so
+  // rocBLAS) defaults to nvfp4_qmv_kernel with eight rows from two up so
   // a speculative-decode verify width or a short prefill reads each weight
   // group once per eight rows (lablup/mlxcel#2617). None of the qmv kernels
   // below decodes E4M3 block scales.
@@ -3917,6 +3987,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (x_batch_count == 1) ? 0 : static_cast<int64_t>(M) * K;
     a.w_batched = w_batch_count > 1;
     a.multi_row = M > 1;
+    static const bool small_rows =
+        parse_warp_kernel_env("MLX_ROCM_NVFP4_QMV_SMALL_ROWS", false);
+    a.small_rows = small_rows && batch_count == 1 && !a.w_batched &&
+        M >= 2 && M <= 4 && (x.dtype() == float16 || x.dtype() == bfloat16) &&
+        rocm::device_warp_size() == 32;
     nvfp4_qmv(enc, x, w, scales, nullptr, out, a);
     return;
   }
@@ -4063,17 +4138,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Dense wide-load (128-bit / uint4) QMV decode path (4-bit affine). DEFAULT ON
   // (opt out with MLX_QMV_NO_WIDE): +14-20% on dense decode, never regresses.
   // Replaces qmv_tiled for decode; ~175 vs ~108 GB/s.
-  static bool use_wide_qmv = (std::getenv("MLX_QMV_NO_WIDE") == nullptr);
   static const bool wide_stagger = [] {
     const char* e = std::getenv("MLX_ROCM_QMV_WIDE_STAGGER");
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
-  bool wide_ok = use_wide_qmv && (bits_ == 4 || bits_ == 8) &&
-      mode_ == QuantizationMode::Affine &&
-      has_bias && transpose_ && batch_count == 1 && non_batched && M >= 1 &&
-      M <= 8 && (K % 32 == 0) &&
-      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
-      (x.dtype() == bfloat16 || x.dtype() == float16);
   if (wide_ok) {
     int wcols = hw_info.is_low_cu_igpu ? 4 : 8;
     // Wave32 kernels only (hardcoded 32 in qmv_wide). Skip on CDNA host_warp=64.
@@ -4087,7 +4155,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   enc.add_kernel_node(                                                       \
       &rocm::qmv_wide_kernel<TT, ST, GS, BV>, wgrid, wblock, 0u,             \
       (const TT*)x_ptr, w_ptr, (const ST*)scales_ptr, (const ST*)biases_ptr, \
-      (TT*)out_ptr, M, N, K, has_bias, stagger_wide)
+      (TT*)out_ptr, M, N, K, has_bias, stagger_wide, x_stride)
 #define LAUNCH_QMV_WIDE_GS(TT, ST, BV)                                       \
   do {                                                                       \
     if (group_size_ == 32) { LAUNCH_QMV_WIDE(TT, ST, 32, BV); }             \
