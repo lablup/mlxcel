@@ -17,9 +17,9 @@
 
 use serde_json::Value;
 
-use super::apply_count_scaled_penalty;
+use super::{apply_count_scaled_penalty, apply_count_scaled_penalty_to_window};
 use crate::test_support::sampling_fixture::{assert_near, fixture, matrix, read};
-use crate::{array_dtype, astype, dtype, from_slice_f32};
+use crate::{array_dtype, astype, dtype, from_slice_f32, from_slice_i32};
 
 fn histories(case: &Value) -> Vec<Vec<i32>> {
     serde_json::from_value(case["histories"].clone()).expect("histories")
@@ -83,4 +83,26 @@ fn rows_keep_their_own_windows() {
     let rows: [&[i32]; 3] = [&[0, 1, 2], &[1, 1], &[]];
     let out = read(&apply_count_scaled_penalty(&logits, &rows, 2.0, 8));
     assert_eq!(out, [2.0, 2.0, 2.0, 4.0, 1.0, 4.0, 4.0, 4.0, 4.0]);
+}
+
+/// A window on the device gives the same bits as one on the host, repeated
+/// tokens included.
+#[test]
+fn a_device_window_equals_the_host_window() {
+    let values: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() * 12.0).collect();
+    let windows: [&[i32]; 4] = [&[5], &[3, 3, 3], &[9, 1, 63, 1, 0, 9, 9], &[]];
+    for kind in [dtype::BFLOAT16, dtype::FLOAT32] {
+        let logits = astype(&from_slice_f32(&values, &[1, 64]), kind);
+        for window in windows {
+            for penalty in [1.0, 1.005, 1.2] {
+                let host = apply_count_scaled_penalty(&logits, &[window], penalty, 50);
+                let device =
+                    (!window.is_empty()).then(|| from_slice_i32(window, &[1, window.len() as i32]));
+                let device =
+                    apply_count_scaled_penalty_to_window(&logits, device.as_deref(), penalty);
+                assert_eq!(array_dtype(&device), array_dtype(&host));
+                assert_eq!(read(&device), read(&host), "{window:?} {penalty}");
+            }
+        }
+    }
 }
