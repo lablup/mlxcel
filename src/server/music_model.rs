@@ -20,6 +20,7 @@
 //! the [`AppState`](crate::server::AppState) slot is `None` and the route
 //! answers `501`.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -168,18 +169,23 @@ struct MusicEngine {
     model: Box<dyn MusicGenerationModel>,
 }
 
+/// The one line in the log for a song that was cancelled after it started.
+fn log_cancelled(point: MusicProgress) {
+    tracing::info!(
+        target: "mlxcel::audio",
+        stage = point.stage,
+        index = point.index,
+        "music request cancelled"
+    );
+}
+
 /// Ends a song once `cancel` is set.
 fn control(cancel: &MusicCancel) -> impl FnMut(MusicProgress) -> Result<(), MusicCancelled> {
     |point| {
         if !cancel.is_set() {
             return Ok(());
         }
-        tracing::info!(
-            target: "mlxcel::audio",
-            stage = point.stage,
-            index = point.index,
-            "music request cancelled"
-        );
+        log_cancelled(point);
         Err(MusicCancelled)
     }
 }
@@ -224,10 +230,15 @@ impl AudioEngine for MusicEngine {
         reply: &mut ReplyProducer,
     ) -> Result<(), AudioModelError> {
         let (mut samples, mut clipped) = (0, 0);
+        let mut control = control(cancel);
+        let last = Cell::new(None);
         let song = stream_request(
             self.model.as_mut(),
             &request,
-            &mut control(cancel),
+            &mut |point| {
+                last.set(Some(point));
+                control(point)
+            },
             &mut |piece| {
                 let mut pcm = Vec::with_capacity(piece.samples.len() * 2);
                 clipped += append_pcm16(&mut pcm, piece.samples);
@@ -237,7 +248,12 @@ impl AudioEngine for MusicEngine {
                     channels: piece.channels,
                 });
                 // Only a reply that nobody waits for takes no audio.
-                reply.send(&pcm).map_err(|_| MusicCancelled.into())
+                reply.send(&pcm).map_err(|_| {
+                    if let Some(point) = last.get() {
+                        log_cancelled(point);
+                    }
+                    MusicCancelled.into()
+                })
             },
         )
         .map_err(model_error)?;

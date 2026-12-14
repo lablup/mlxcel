@@ -477,7 +477,11 @@ impl Drop for AudioReply {
     fn drop(&mut self) {
         self.watch.abort();
         self.shared.cancelled.store(true, Ordering::Release);
-        self.shared.lock().clear();
+        let mut state = self.shared.lock();
+        state.clear();
+        // Nobody is left to tell, so the worker's end is no news.
+        state.end.get_or_insert(End::Broken(None));
+        drop(state);
         self.shared.room.notify_all();
     }
 }
