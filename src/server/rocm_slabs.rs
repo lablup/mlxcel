@@ -205,10 +205,8 @@ pub(super) fn plan(
     let Some(arch) = mlxcel_core::rocm_arch::device_gfx_target() else {
         return Ok(None);
     };
-    let uma = match arch {
-        "gfx1150" | "gfx1151" | "gfx1152" | "gfx1103" => true,
-        "gfx1200" | "gfx1201" | "gfx1100" | "gfx1101" | "gfx1102" => false,
-        _ => return Ok(None),
+    let Some(uma) = super::rocm_slots::is_uma(arch) else {
+        return Ok(None);
     };
     let Some(mean) = est::paged_block_bytes_with_geometry(
         r.model_path,

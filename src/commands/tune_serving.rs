@@ -93,8 +93,14 @@ pub(crate) fn search_space<'a>(
         return args_knobs
             .iter()
             .map(|name| {
-                mlxcel_core::autotune::catalog::knob(name)
-                    .with_context(|| format!("--knob {name}: not a tunable knob"))
+                let k = mlxcel_core::autotune::catalog::knob(name)
+                    .with_context(|| format!("--knob {name}: not a tunable knob"))?;
+                if device.arch.as_deref().is_some_and(|a| a.starts_with("gfx"))
+                    && (!knob_applies(k, device, model) || (k.changes_numerics && !include_numeric))
+                {
+                    bail!("--knob {name} is unavailable for this ROCm tuning run");
+                }
+                Ok(k)
             })
             .collect();
     }
@@ -454,6 +460,24 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let device = DeviceSignature::current();
     let knobs = search_space(&args.knobs, args.include_numeric, &device, &model_sig)?;
+    if !args.dry_run
+        && mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Rocm
+    {
+        // Child parallelism is explicit, so unified KV is opt-in. Use the
+        // more conservative full-window estimate for any override spelling.
+        let unified = std::env::var_os("LLAMA_ARG_KV_UNIFIED").is_some()
+            || args
+                .serve_args
+                .iter()
+                .any(|arg| arg.starts_with("--kv-unified"));
+        mlxcel::server::rocm_serving_budget(
+            &model,
+            args.parallel as usize,
+            args.ctx_size as usize,
+            unified,
+        )
+        .map_err(|why| anyhow::anyhow!("ROCm serving preflight: {why}"))?;
+    }
     let output = profile_output(args, &device, &model_sig)?;
     let log_dir = std::env::temp_dir().join(format!("mlxcel-tune-{}", std::process::id()));
     std::fs::create_dir_all(&log_dir)?;
