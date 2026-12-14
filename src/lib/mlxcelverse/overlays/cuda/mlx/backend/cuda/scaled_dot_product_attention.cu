@@ -407,9 +407,6 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // with 4 it took 155 us per call instead of 173 on Llama-3.2-1B. head_dim 128
 // was already at about 220 GB/s and did not change (301 against 297 us on
 // Qwen3-4B).
-#ifndef SDPAV_GQA_READ_AHEAD
-#define SDPAV_GQA_READ_AHEAD 4
-#endif
 
 // mlxcel (#3928): pass 1 of the two-pass kernel for grouped-query attention.
 // `kernel_sdpav_2pass_1` launches one block set per QUERY head and reads K and
@@ -419,7 +416,7 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1(
 // engine with 2 query heads per KV head and 3 to 9 percent of decode
 // throughput at 7K to 16K keys with 4. This variant launches one block set per
 // KV head, serves its G query heads from one read of each key and value row,
-// and requests SDPAV_GQA_READ_AHEAD rows at a time.
+// and requests multiple rows at a time.
 //
 // It is taken for one query row only (the decode step), where the causal mode
 // masks nothing, so it has no causal variant; two and three query rows keep
@@ -554,7 +551,14 @@ __global__ __launch_bounds__(256) void kernel_sdpav_2pass_1_gqa(
   // For each key. The rows of RA keys are requested before the first of them
   // is used, so a warp has RA reads in flight instead of one; the keys are
   // still added one at a time in the same order.
+#ifdef SDPAV_GQA_READ_AHEAD
   constexpr int RA = SDPAV_GQA_READ_AHEAD;
+#else
+  // Four 128-wide heads share each KV row on Qwen3-4B. Keep two rows
+  // in flight to reduce register pressure without changing key order.
+  constexpr int RA = (D == 128 && G == 4) ? 2 : 4;
+#endif
+  static_assert(RA > 0, "read-ahead must advance the key loop");
   const int key_step = blocks * BN;
   int i = kv_seq_idx;
   for (; i + (RA - 1) * key_step < params.kL; i += RA * key_step) {
