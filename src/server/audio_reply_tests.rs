@@ -278,6 +278,26 @@ async fn a_client_that_stops_reading_is_given_up() {
     }
 }
 
+/// The worker is gone, but the audio it left has the same limits as any other.
+#[tokio::test(start_paused = true)]
+async fn the_tail_of_a_failed_worker_is_given_up_too() {
+    for (pause, taken) in [(None, 0), (Some(8_000), 1)] {
+        let (mut producer, mut reply) = pipe(SMALL, 600);
+        producer.start(FORMAT);
+        producer.send(&[0; 8]).expect("room");
+        producer.fail(AudioModelError::Inference("broke".into()));
+        if let Some(pause) = pause {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            assert!(next(&mut reply).await.expect("a chunk").is_ok());
+        }
+        tokio::time::sleep(Duration::from_millis(9_900)).await;
+        assert_eq!(queued(&reply.shared), 8 - 4 * taken, "still waits");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(queued(&reply.shared), 0, "given back");
+        assert_eq!(rest(&mut reply).await, (vec![], false));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_client_below_the_slowest_rate_is_given_up() {
     // 4 bytes every `pause` seconds; 2 bytes a second are asked for.

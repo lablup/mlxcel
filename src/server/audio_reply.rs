@@ -219,12 +219,13 @@ impl Shared {
     }
 
     /// Give the reply up if it took too long. Otherwise return when to look
-    /// again, or `None` when it has ended.
+    /// again, or `None` when it has ended and nothing waits. Audio that a
+    /// failed worker left is watched like any other.
     fn check(&self, deadline: Option<Instant>) -> Option<Instant> {
         let now = Instant::now();
         let limits = &self.limits;
         let mut state = self.lock();
-        if state.is_complete() || matches!(state.end, Some(End::Broken(_))) {
+        if state.end.is_some() && state.chunks.is_empty() {
             return None;
         }
         // What the worker still owes; the client has its own limits.
