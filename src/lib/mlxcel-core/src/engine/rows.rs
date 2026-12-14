@@ -253,10 +253,16 @@ pub fn sample_and_finish<H: StepRowHooks>(
                 ),
             );
         }
+        // A fused row has no override or matcher, so the drawn token is the
+        // emitted one; `resolved` still runs, because a prefill completion
+        // stamps its first-token time there.
         return rows
             .iter_mut()
             .zip(host)
-            .map(|(row, token)| finish_row(row, token, token, None, false))
+            .map(|(row, token)| {
+                row.hooks.resolved(token, token);
+                finish_row(row, token, token, None, false)
+            })
             .collect();
     }
     rows.iter_mut()

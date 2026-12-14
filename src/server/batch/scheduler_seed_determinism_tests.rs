@@ -277,6 +277,16 @@ fn first_token_of_row(
         "the whole window must be drained by the cohort dispatch"
     );
     let target_id = ids[target_idx];
+    // Every continuing row was stamped with its first-token time, which is
+    // what sends its prefill stats (a fused cohort draw once skipped it).
+    for &id in &ids {
+        if let Some(seq) = sched.active_batch.get(id) {
+            assert!(
+                seq.first_token_time.is_some(),
+                "a prefilled row must carry its first-token time"
+            );
+        }
+    }
     let token = sched
         .active_batch
         .get(target_id)

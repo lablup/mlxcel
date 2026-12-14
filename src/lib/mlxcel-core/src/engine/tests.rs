@@ -657,10 +657,10 @@ fn fused_and_per_row_paths_agree_for_greedy_rows() {
     assert_eq!(fused[0].generated, per_row[0].generated);
     assert_eq!(fused[1].generated, per_row[1].generated);
     assert_eq!(per_row[0].generated, vec![2]);
-    // The per-row chain reports the resolved token; the fused path has no
-    // override and never calls it.
+    // Both paths report the resolved token (a prefill completion stamps its
+    // first-token time there); the fused path has no override.
     assert_eq!(per_row[1].hooks.resolved, vec![(6, 6)]);
-    assert!(fused[1].hooks.resolved.is_empty());
+    assert_eq!(fused[1].hooks.resolved, vec![(6, 6)]);
 }
 
 #[test]
