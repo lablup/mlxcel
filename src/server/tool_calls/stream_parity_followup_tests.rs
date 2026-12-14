@@ -68,6 +68,45 @@ fn json_that_is_not_a_whole_reply_call_stays_content() {
     assert_eq!(got, raw);
 }
 
+/// Item 1 guard: a bare JSON call next to a tagged call block is content on
+/// the final path, which reads the block's format, so the stream keeps it
+/// as content too.
+#[test]
+fn bare_json_beside_a_tagged_call_stays_content() {
+    let tools = two_tools();
+    let json = r#"{"name": "get_time", "arguments": {}}"#;
+    let block = r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#;
+    for raw in [format!("{json}{block}"), format!("{block}{json}")] {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, json, "{raw}");
+        assert_eq!(names(&calls.unwrap_or_default()), ["get_weather"], "{raw}");
+    }
+}
+
+/// Item 1 guard: a reply that opens with a bracket or brace but cannot be a
+/// call streams as it is generated, instead of being held to the end.
+#[test]
+fn prose_that_opens_with_a_bracket_is_not_held() {
+    let tools = two_tools();
+    for (lead, rest) in [
+        ("[Hello ", r#""world, this is prose"#),
+        ("{ note ", "the braces are prose"),
+        ("[ ", "1, 2, 3"),
+    ] {
+        let mut filter = StreamFilter::new().with_bare_function_calls(Some(&tools));
+        let mut content = filter.feed(lead).content.unwrap_or_default();
+        content.push_str(&filter.feed(rest).content.unwrap_or_default());
+        assert!(
+            content.starts_with(lead.trim_end()),
+            "{lead}{rest}: {content:?}"
+        );
+        let raw = format!("{lead}{rest}");
+        let (got, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(got, raw);
+        assert_eq!(calls, Some(Vec::new()));
+    }
+}
+
 const NO_TOOLS_CASES: [(&str, &str); 2] = [
     (
         r#"<tool_call>{"name":"get_time","arguments":{"tz":"</think>UTC"}}</tool_call>"#,

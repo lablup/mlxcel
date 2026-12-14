@@ -904,6 +904,10 @@ pub struct StreamFilter {
     /// Content held because the reply opened with bare JSON on a request
     /// with tools ([`lead_json`], #4067).
     lead_json: Option<lead_json::LeadJson>,
+    /// The filter has entered a tool-call block. The final parse then reads
+    /// the reply in that block's format, never as one bare JSON value, so
+    /// leading JSON is content ([`lead_json`], #4067).
+    entered_call: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1063,6 +1067,7 @@ impl StreamFilter {
             granite_list: None,
             bare_spans: None,
             lead_json: None,
+            entered_call: false,
         }
     }
 
@@ -1485,6 +1490,17 @@ impl StreamFilter {
                     let applied = self.apply_action(action);
                     if applied {
                         self.record_bare_span(before, action, delim_len);
+                    }
+                    if before == FilterState::Content
+                        && matches!(
+                            self.state,
+                            FilterState::ToolCall
+                                | FilterState::InklingInvoke
+                                | FilterState::BareFunction
+                        )
+                    {
+                        self.entered_call = true;
+                        self.release_lead_json(acc);
                     }
                     if granite
                         && before != FilterState::ToolCall

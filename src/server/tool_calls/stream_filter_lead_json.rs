@@ -21,8 +21,12 @@
 //! the value's end. A value the final parse does not read as calls, or one
 //! followed by more text (the final parse reads bare JSON only as the whole
 //! reply), is released as content; a whole-reply call is dropped at end of
-//! stream. The hold scans each byte once and parses the value at most twice,
-//! so it stays linear. The incremental streamer streams the calls meanwhile.
+//! stream. A value whose first member cannot start a call (`{` not followed
+//! by a key, `[` not followed by an object) is prose and released at once,
+//! and so is the hold once the reply enters a tool-call block, after which
+//! the final parse reads that block's format instead. The hold scans each
+//! byte once and parses the value at most twice, so it stays linear. The
+//! incremental streamer streams the calls meanwhile.
 //!
 //! Used by: tool_calls::stream_filter
 
@@ -36,6 +40,9 @@ pub(super) struct LeadJson {
     positions: usize,
     /// The value's scanner, until the value ends.
     scan: Option<ValueScanner>,
+    /// The byte the value's first member must open with to be a call (`"`
+    /// for an object's key, `{` for a list's element), until it is seen.
+    member: Option<u8>,
 }
 
 impl LeadJson {
@@ -47,6 +54,14 @@ impl LeadJson {
         self.text.push_str(text);
         self.positions += positions;
         let bytes = &self.text.as_bytes()[from..];
+        if let Some(member) = self.member
+            && let Some(&first) = bytes.iter().find(|b| !b.is_ascii_whitespace())
+        {
+            if first != member {
+                return true;
+            }
+            self.member = None;
+        }
         let Some(scan) = self.scan.as_mut() else {
             return !text.trim().is_empty();
         };
@@ -74,6 +89,7 @@ impl StreamFilter {
     pub(super) fn lead_json_possible(&self) -> bool {
         self.lead_json.is_some()
             || (!self.content_started
+                && !self.entered_call
                 && self.bare_function_calls
                 && !self.literal_tool_calls
                 && !self.harmony_active
@@ -91,6 +107,7 @@ impl StreamFilter {
                 text: text[..=lead].to_string(),
                 positions: 0,
                 scan: Some(ValueScanner::start(first)),
+                member: Some(if first == b'{' { b'"' } else { b'{' }),
             };
             let release = hold.push(&text[lead + 1..], positions);
             self.lead_json = Some(hold);
@@ -110,7 +127,7 @@ impl StreamFilter {
     }
 
     /// Send the held text as content.
-    fn release_lead_json(&mut self, acc: &mut Drained) {
+    pub(super) fn release_lead_json(&mut self, acc: &mut Drained) {
         if let Some(hold) = self.lead_json.take() {
             acc.content.push_str(&hold.text);
             acc.consumed_positions += hold.positions;
@@ -120,7 +137,7 @@ impl StreamFilter {
     /// At end of stream: drop a held whole-reply call, release anything else.
     pub(super) fn finish_lead_json(&mut self, acc: &mut Drained) {
         match self.lead_json.as_ref() {
-            Some(hold) if hold.is_call() => {
+            Some(hold) if !self.entered_call && hold.is_call() => {
                 let positions = hold.positions;
                 self.lead_json = None;
                 acc.suppress(positions);
