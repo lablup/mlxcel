@@ -11,7 +11,7 @@
 | POST | `/v1/audio/speech` | Text-to-speech: JSON body in, binary WAV out. |
 | POST | `/v1/audio/transcriptions` | Speech-to-text: `multipart/form-data` in, JSON text out. |
 | POST | `/v1/audio/translations` | Speech-to-text with English output: same multipart shape as transcriptions. |
-| POST | `/v1/audio/music` | Music from a description and lyrics: JSON body in, WAV out. Served with `--music-model`; see [Music generation](music-generation.md). |
+| POST | `/v1/audio/music` | Music from a description and lyrics: JSON body in, WAV out, or PCM while the song is written with `"stream": true`. Served with `--music-model`; see [Music generation](music-generation.md). |
 
 Alias paths without the `/v1` prefix are also mounted: `/audio/speech`, `/audio/transcriptions`, `/audio/translations`, `/audio/music`.
 
