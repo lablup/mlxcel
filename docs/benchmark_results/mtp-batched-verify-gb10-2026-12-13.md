@@ -556,3 +556,71 @@ the real hint store, which still held the two v3 `decline` verdicts:
 Not run for #3929: Metal, CUDA parts other than sm_121, the streaming
 routes with a drafter, and the Mellum burst on prompts long enough for its
 exactness probe to cross 256 tokens.
+
+## Scope of the Nemotron-H default, issue #3960
+
+Same host, mlxcel `2386e2be7` plus the #3960 branch, `test-fast` profile,
+`--features cuda`, every server under `gpu-lock`, protocol of the #3929
+section (own `MLXCEL_CACHE_DIR` per server, warmup, then the code and prose
+prompts through `/apply-template` and `/completion`, 256 tokens,
+temperature 0).
+
+### What changed
+
+- The static default enables a Nemotron-H target only when its verify block
+  is proven on the fully batched plan (`BlockVerifyPlan::BATCHED`), the
+  only rung measured above. `ROW_ROUTER` and `ROW_ROPE` still batch the
+  projections and the LM head, but they decline until a measurement covers
+  them.
+- The persisted hint moves to v5 and records the static-default input it
+  was settled under. A hint settled under a different value is discarded,
+  so after `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` the pairing
+  re-profiles instead of restoring an `enable` earned on the batched plan.
+  The profiling window runs the burst; `MLXCEL_ENABLE_MTP_B1=0` is still
+  the only unconditional off switch.
+
+### Which checkpoint the default was measured on
+
+The Nemotron 3.5 Super rows of the #3929 section are
+`NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, whose `model_type` is
+`nemotron_h_omni`. It loads as `LoadedModel::NemotronHNanoOmniVLM` (the
+startup log says `model_type=NemotronHNanoOmniVLM`, and the host's v4
+hint from #3936 names this directory), and the VLM wrapper's text model is
+the same `NemotronHModel` whose plan the default reads. So the wrapper arm
+of `mtp_verify_batches_weight_reads` is the measured one. No checkpoint on
+this host loads as the plain `LoadedModel::NemotronH` with an MTP head (the
+Nemotron 3 Nano 30B packs carry no `mtp.*` tensors), so that arm, which
+runs the same decoder code, is the unmeasured one.
+
+### Re-measurement attempt
+
+The n >= 3 interleaved re-measurement the issue asks for did not complete
+on this tree:
+
+- With `--ctx-size 8192` and the default auto `--parallel`, the server
+  resolves `kv_unified=true` and installs a shared KV budget, and
+  `BatchScheduler::try_speculative_burst` returns before any gate when a
+  shared budget is set. The forced-on server reported `state: forced`,
+  proved `BATCHED` at block 4, and still decoded classically (11.9 and 13.4
+  tok/s, no `draft_n`). The #3929 rows were taken without `--ctx-size`.
+- Without `--ctx-size` the burst runs (`Speculative burst completed` on the
+  warmup request), and the server then aborts on the next request with
+  `cudaGraphAddKernelNode(&node, graph_, NULL, 0, &params) failed: invalid
+  argument`. The warmup burst that succeeds ran a single verify round
+  (3 tokens, EOS); the abort comes on the next request's burst. It
+  reproduced on every forced-on server (default environment,
+  `MLXCEL_DECODE_GRAPHS=0`, `MLXCEL_PROMPT_CACHE_ENABLED=0`) and on the
+  adaptive server. With `MLX_USE_CUDA_GRAPHS=0` the same request aborts
+  with `cudaLaunchKernelExC(&config, func, params) failed: invalid
+  argument`, so a kernel launch configuration is invalid rather than the
+  graph itself. With `MLXCEL_GEMV_ROWS=0` the server aborts the same way
+  during the startup exactness probe. The classic servers did not abort:
+  classic 13.57 (code) and 13.53 (prose) tok/s, null arm 13.64 and 13.67.
+  #3650, which landed after #3936 and changed the row-batched GEMV, the
+  decode path and server scheduling on CUDA, is the first suspect; the
+  #3936 base was not rebuilt to confirm it.
+
+The wrapper arm stays in the family match on the strength of the #3929
+rows, which were measured on this checkpoint. The abort is a defect on the
+default path for this checkpoint on current main and needs its own fix
+before the default can be re-measured.

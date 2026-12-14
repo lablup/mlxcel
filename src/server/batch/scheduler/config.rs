@@ -859,8 +859,8 @@ impl BatchScheduler {
                 drafter_id,
                 *block_size,
                 self.engine.model().supports_batching(),
-            )
-            .map(|policy| policy.with_verify_batches_weight_reads(mtp_verify_batches_weight_reads));
+                mtp_verify_batches_weight_reads,
+            );
             true
         } else {
             false
