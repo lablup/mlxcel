@@ -8,7 +8,7 @@
 
 ## 요약
 
-Mellum(#3868)과 Nemotron-H(#3869)의 번들 헤드 drafter는 `[bonus] ++ draft`를 위치마다 단일 토큰 decode step 하나씩 실행해 verify했다. 이 방식은 classic decode와 바이트 단위로 같지만 classic보다 느리다. 이 PR은 블록 verify forward와, 블록이 classic decode와 바이트 단위로 같은 경우에만 이를 사용하는 게이트를 추가한다. GB10에서 dense BF16 `matmul`은 행이 하나면(M=1) `gemv_single`을, 여러 개면(M>1) cuBLASLt를 써서 합산 순서가 달라진다. PR #3924에서 NVFP4 `fp_qmv`는 행별로 실행해도 배치로 실행해도 비트 단위로 결과가 같음을 확인했다. 블록 verify는 decode-step 체인보다 빠르지만(Nemotron-H 블록 4에서 12~14%) 두 조합 모두 classic decode보다 낮다(Nemotron-H는 12~17% 낮고, Mellum 블록 2는 classic 이상이 아니다). 이 실험에서는 처리량 목표를 달성하지 못했다.
+Mellum(#3868)과 Nemotron-H(#3869)의 번들 헤드 drafter는 `[bonus] ++ draft`를 위치마다 단일 토큰 decode step 하나씩 실행해 verify했다. 이 방식은 classic decode와 바이트 단위로 같지만 classic보다 느리다. 이 PR은 블록 verify forward와, 블록이 classic decode와 바이트 단위로 같은 경우에만 이를 사용하는 게이트를 추가한다. GB10에서 bit 단위로 정확하게 배치되는 것은 norm과 routed expert gather뿐이다. dense BF16 `matmul`이 `M = 1`과 `M = K` 사이에서 행 불변(row-invariant)이 아니기 때문이다(한 행은 `gemv_single`, 여러 행은 cuBLASLt). MLX의 NVFP4 `fp_qmv`는 행 단위로 동일하다. 이 리포트의 초기 버전은 `fp_qmv`를 원인으로 지목했으나 PR #3924가 이를 틀렸다고 확인했다. 블록 verify는 decode-step 체인보다 빠르지만(Nemotron-H 블록 4에서 12~14%) 두 조합 모두 classic decode보다 낮다(Nemotron-H는 12~17% 낮고, Mellum 블록 2는 classic 이상이 아니다). 따라서 이슈의 처리량 목표는 음성 결과로 문서화하며, 이를 바꿀 커널 작업은 #3912가 추적한다(`fp_qmv` 전제는 틀렸으며, PR #3924가 대신 dense GEMV 커널로 이를 닫았다).
 
 ---
 
@@ -53,7 +53,7 @@ Mellum(#3868)과 Nemotron-H(#3869)의 번들 헤드 drafter는 `[bonus] ++ draft
 | Routed expert (gather), shared expert | 같음 | 같음 |
 | LM head | 모든 K에서 다름 | 모든 K에서 다름 |
 
-dense 곱은 조사한 블록 출력에서 5~885 바이트가 다르다. Nemotron-H 팩에서 NVFP4를 쓰는 부분은 expert뿐이다. Mamba `in_proj`(블록 2에서 74240바이트 중 80바이트 차이)와 LM head(524288바이트 중 220바이트 차이)는 dense BF16 `matmul`을 쓴다. M=1이면 `gemv_single`, M>1이면 cuBLASLt로 계산한다. PR #3924에서 기본 `fp_qmv`의 행별 결과는 배치와 일치했다. RoPE는 조사한 하나의 offset에서는 같았지만, MLX의 CUDA RoPE는 한 행과 여러 행에서 다른 커널을 쓰고 가끔 다르게 반올림하는 것으로 알려져 있어(#2191) 바이트 동일 plan은 RoPE를 행 단위로 유지한다.
+dense 곱은 조사한 블록 출력에서 5~885 바이트가 다르다. Nemotron-H의 `in_proj`와 LM head 곱은 팩에서 BF16이므로(NVFP4는 expert뿐) dense `matmul`을 타며, 이 연산은 `M == 1`을 `gemv_single`로, `M > 1`을 cuBLASLt로 보낸다(Mamba `in_proj` 블록 2에서 74240 중 80 바이트, LM head에서 524288 중 220 바이트). MLX의 NVFP4 `fp_qmv`는 행 단위로 동일하다(PR #3924). RoPE는 조사한 하나의 offset에서는 같았지만, MLX의 CUDA RoPE는 한 행과 여러 행에서 다른 커널을 쓰고 가끔 다르게 반올림하는 것으로 알려져 있어(#2191) 바이트 동일 plan은 RoPE를 행 단위로 유지한다.
 
 plan별 probe 판정은 `2..=K`의 모든 폭에 대해, 사이에 거절된 블록을 롤백하며 수행했다.
 
@@ -85,7 +85,7 @@ verify 비용은 64토큰 프롬프트 뒤에서 K행을 한 번 verify한 값�
 
 Nemotron-H: 블록 verify는 모든 라운드에서 체인보다 12~14% 빠르고(null arm 변동은 최대 4%) classic보다 12~17% 느리다. 수락률은 모든 drafter 실행에서 같다(79.3%, 라운드당 수락된 draft 2.38개). verify logit이 같으면 그래야 한다. Mellum: 블록 verify는 매 라운드 체인을 1.2~4.6 tok/s 앞서지만 부하가 있는 이 호스트에서 null arm이 최대 3.0 tok/s 움직이므로 방향만 확인된다. 3라운드 중 2라운드에서 classic보다 낮고 나머지 1라운드는 null 변동 안에 있다. 수락률은 88.9%이다.
 
-상한이 낮은 이유. 블록 4의 Nemotron-H 라운드는 약 3.4토큰을 내며, verify에 더해 head step 3개와 라운드 루프에 약 0.4~0.5 step을 쓴다. verify가 3.42 step이면 classic에 진다. 1.68 step이면 약 1.5배 빠르다. PR #3924에 따르면 결과가 달라진 원인은 dense BF16 `matmul`의 커널 전환(`gemv_single`은 M=1, cuBLASLt는 M>1)이다. `fp_qmv`의 행별 결과는 배치와 일치했다. Mellum 블록 2는 라운드당 약 1.87토큰을 내고, 바이트 동일이 아닌 전부 배치 verify(1.49)로도 classic을 넘지 못한다. 두 토큰이 서로 다른 expert 집합으로 라우팅되고 expert가 Mellum step 비용의 대부분이기 때문이다.
+상한이 낮은 이유. 블록 4의 Nemotron-H 라운드는 약 3.4토큰을 내며, verify에 더해 head step 3개와 라운드 루프에 약 0.4~0.5 step을 쓴다. verify가 3.42 step이면 classic에 진다. 1.68 step이면 약 1.5배 빠르며, 행 불변이 아닌 dense BF16 `matmul`(`gemv_single`과 cuBLASLt)이 이를 막고 있다. Mellum 블록 2는 라운드당 약 1.87토큰을 내고, 바이트 동일이 아닌 전부 배치 verify(1.49)로도 classic을 넘지 못한다. 두 토큰이 서로 다른 expert 집합으로 라우팅되고 expert가 Mellum step 비용의 대부분이기 때문이다.
 
 수치의 한계: 호스트를 빌드 작업 3개가 공유했고, 앞의 Nemotron-H 3라운드와 비용 조사는 같은 verify forward에 이전 형태의 probe를 쓴 중간 빌드에서 실행했다(최종 빌드의 4번째 라운드: classic 13.2, 체인 10.2, 블록 11.3, null 13.2). GB10의 단일 실행 decode는 이봉 분포이므로 비율이 아니라 방향으로 읽어야 한다.
 
@@ -197,7 +197,7 @@ verify:
 
 **개념:** 수학적으로 `M = K` 곱의 한 행은 `M = 1` 곱과 같지만, MLX가 M마다 고르는 커널은 reduction 순서가 달라 바이트가 다르다.
 
-**이 PR에서의 적용:** dense BF16 `matmul`은 M=1에서 `gemv_single`, M>1에서 cuBLASLt를 써서 조사한 모든 K에서 projection 결과가 달랐다. norm과 expert gather는 검사를 통과했다. PR #3924에서 `fp_qmv`의 행별 결과도 배치와 일치했다. 따라서 로드한 체크포인트에서 직접 측정해 plan을 고른다.
+**이 PR에서의 적용:** dense `matmul`은 모든 K에서 실패하고(NVFP4 `fp_qmv`도 처음에는 지목됐으나 PR #3924가 행 단위로 동일함을 보였다), norm과 expert gather는 통과한다. 따라서 모델에 대한 추론이 아니라 로드된 체크포인트에서의 측정으로 plan을 고른다.
 
 ### 5.2 기준과 대상을 분리하는 대조군
 
@@ -221,7 +221,7 @@ verify:
 | `BlockVerifyPlan` | 블록 전체에 실행할 상태 없는 하위 연산을 나타내는 플래그 | 게이트가 고르는 단위 |
 | 체인 | 위치마다 decode step 하나씩 verify | 폴백이자 기준 |
 | Null arm | 동일한 코드를 반복 실행하는 대조 arm | tok/s 비교의 잡음 하한을 정함 |
-| `fp_qmv` | CUDA에서 MLX의 NVFP4 양자화 행렬-벡터 커널 | 행별 결과가 배치와 일치함(PR #3924). 차이는 dense BF16 `matmul`의 `gemv_single`(M=1)과 cuBLASLt(M>1) 사이에서 발생함. |
+| `fp_qmv` | CUDA에서 MLX의 NVFP4 양자화 행렬-벡터 커널 | 행 단위로 동일함(PR #3924). 1.68 step verify를 막는 것은 dense BF16 `matmul` |
 | `MLXCEL_SDPA_DETERMINISTIC=1` | 비결정적 cuDNN decode SDPA를 끔 | 긴 프롬프트 바이트 동일성에 필요 |
 | `MLXCEL_ENABLE_MTP_B1=1` | 이 호스트에서 B = 1 burst를 강제 | 서버 비교가 MTP를 거치려면 필요 |
 

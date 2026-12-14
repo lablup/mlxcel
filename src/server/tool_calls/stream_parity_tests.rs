@@ -123,7 +123,8 @@ fn streamed_with(
 /// What a non-streaming client receives for the same text: the route's
 /// `clean_structural_tokens` on a no-tools request, `parse_tool_calls`
 /// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
-/// whole-text `StreamFilter` split the route uses (`extract_reasoning_content`).
+/// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
+/// gets the request's tools as the streaming filter does (#4044).
 fn non_streamed(
     raw: &str,
     tools: Option<&[Tool]>,
@@ -151,12 +152,9 @@ fn non_streamed_plain(
     raw: &str,
     tools: Option<&[Tool]>,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let filter_reasoning = {
-        let mut filter = StreamFilter::new();
-        let mut reasoning = filter.feed(raw).reasoning.unwrap_or_default();
-        reasoning.push_str(filter.flush().reasoning.as_deref().unwrap_or(""));
-        reasoning
-    };
+    let filter_reasoning =
+        crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
+            .unwrap_or_default();
     match tools {
         None => (clean_structural_tokens(raw), filter_reasoning, None),
         Some(tools) => {
@@ -2120,3 +2118,88 @@ fn granite_and_minimax_holds_stay_bounded() {
         assert_eq!(live, expected);
     }
 }
+
+// -- Granite 3.x `<|tool_call|>` lists (#4018) --
+
+/// Every Granite list case agrees streamed and non-streamed for every
+/// chunking, with and without declared tools: the list is suppressed through
+/// its JSON value and prose after it streams.
+#[test]
+fn granite_tool_call_lists_agree_streamed_and_non_streamed() {
+    use crate::server::tool_calls::granite_native::tests::{CASES, tools};
+    let tools = tools();
+    for (raw, content, calls) in CASES {
+        let (got, _, parsed) = assert_parity(raw, Some(&tools));
+        assert_eq!(got, *content, "{raw:?}");
+        assert_eq!(parsed.map(|c| c.len()), Some(calls.len()), "{raw:?}");
+        // Without tools a bare `<function=` block is text on both paths.
+        let (got, _, _) = assert_parity(raw, None);
+        if raw.contains("<function=") {
+            assert!(!got.contains("<|tool_call|>"), "{raw:?}");
+        } else {
+            assert_eq!(got, *content, "{raw:?}");
+        }
+    }
+}
+
+/// A Granite list that never closes is model output, so its size is the
+/// model's choice: deep nesting, one huge string, and many elements are all
+/// suppressed as they arrive. The filter holds no more than a partial marker,
+/// the incremental streamer and the final parse finish without a panic, and
+/// both paths agree on the visible text (#4018).
+#[test]
+fn unclosed_granite_lists_stay_bounded() {
+    use crate::server::tool_calls::incremental::IncrementalToolCallStreamer;
+    let tools = [tool("get_weather")];
+    let element = r#"{"name": "get_weather", "arguments": {"city": "Seoul"}}, "#;
+    for raw in [
+        format!("Hi <|tool_call|>{}", "[".repeat(200_000)),
+        format!(
+            r#"Hi <|tool_call|>[{{"name": "get_weather", "arguments": {{"city": "{}"#,
+            "x\\\"".repeat(100_000)
+        ),
+        format!("Hi <|tool_call|>[{}", element.repeat(5_000)),
+        format!("Hi <|tool_call|>{}{{", "\u{3000}".repeat(10_000)),
+    ] {
+        let (expected, _, _) = non_streamed(&raw, Some(&tools));
+        assert_eq!(expected, "Hi");
+        let mut filter = StreamFilter::new().with_bare_function_calls(Some(&tools));
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        let mut live = String::new();
+        let mut held = 0;
+        for c in raw.chars() {
+            let piece = c.to_string();
+            let out = filter.feed(&piece);
+            live.push_str(out.content.as_deref().unwrap_or(""));
+            held = held.max(filter.buffer.len());
+            streamer.feed(&piece);
+        }
+        live.push_str(filter.flush().content.as_deref().unwrap_or(""));
+        assert_eq!(live.trim(), expected);
+        assert!(held <= 64, "{held} bytes held");
+    }
+}
+
+/// A Granite marker quoted in another family's call is that call's payload on
+/// both paths: the stream suppresses the block whole, and the final parse
+/// keeps the marker in the call's arguments.
+#[test]
+fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather")];
+    for raw in [
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[1]"}}</tool_call>"#,
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[x"}}</tool_call> after"#,
+    ] {
+        let (_, _, calls) = assert_parity(raw, Some(&tools));
+        assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}
+
+#[path = "stream_parity_residual_tests.rs"]
+mod residual;
+
+#[path = "stream_parity_divergence_tests.rs"]
+mod divergence;
+
+#[path = "stream_parity_thinking_tests.rs"]
+mod thinking_residuals;

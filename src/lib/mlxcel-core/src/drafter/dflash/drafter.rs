@@ -111,28 +111,7 @@ impl DFlashDrafter {
     ///    Apple Silicon and pre-Ampere CUDA, bf16 kept elsewhere.
     /// 5. Build the model and allocate its per-layer K/V cache slice.
     pub fn load(path: &Path) -> Result<Self, DrafterError> {
-        let config_path = path.join("config.json");
-        let config_bytes = std::fs::read(&config_path).map_err(|e| DrafterError::ConfigIo {
-            path: config_path.display().to_string(),
-            source: e,
-        })?;
-        let config_json: serde_json::Value =
-            serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source: e,
-            })?;
-        let config =
-            DFlashConfig::from_json(&config_json).map_err(|e| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source: serde::de::Error::custom(e),
-            })?;
-
-        let mut weights = crate::weights::load_weights_from_dir(path)
-            .map_err(|msg| DrafterError::LoadFailed { reason: msg })?;
-
-        // Strip `model.` prefix from any key carrying it. Mirrors upstream
-        // `DFlashDraftModel.sanitize`.
-        DFlashDraftModel::sanitize(&mut weights);
+        let (config, mut weights) = read_drafter(path)?;
 
         // Load-time dtype: f16 where the target loaders convert to f16 (Apple
         // Silicon, pre-Ampere CUDA), bf16 where they keep bf16 (Ampere and
@@ -141,6 +120,7 @@ impl DFlashDrafter {
         apply_drafter_load_dtype_policy(&mut weights);
 
         let model = DFlashDraftModel::from_weights(&weights, config)
+            .and_then(|model| model.check_mask_token().map(|()| model))
             .map_err(|msg| DrafterError::LoadFailed { reason: msg })?;
         let caches = model.make_cache();
 
@@ -166,6 +146,38 @@ impl DFlashDrafter {
     pub fn caches_mut(&mut self) -> &mut [KVCache] {
         &mut self.caches
     }
+}
+
+/// Read a drafter directory: its parsed `config.json` and its tensors, with
+/// [`DFlashDraftModel::sanitize`]d names and the dtypes they are stored in.
+///
+/// Used by: [`DFlashDrafter::load`] and the ACE-Music drafter, whose target
+/// keeps bf16
+pub fn read_drafter(
+    path: &Path,
+) -> Result<(DFlashConfig, crate::weights::WeightMap), DrafterError> {
+    let config_path = path.join("config.json");
+    let config_bytes = std::fs::read(&config_path).map_err(|e| DrafterError::ConfigIo {
+        path: config_path.display().to_string(),
+        source: e,
+    })?;
+    let config_json: serde_json::Value =
+        serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
+            path: config_path.display().to_string(),
+            source: e,
+        })?;
+    let config = DFlashConfig::from_json(&config_json).map_err(|e| DrafterError::ConfigParse {
+        path: config_path.display().to_string(),
+        source: serde::de::Error::custom(e),
+    })?;
+
+    let mut weights = crate::weights::load_weights_from_dir(path)
+        .map_err(|msg| DrafterError::LoadFailed { reason: msg })?;
+
+    // Strip `model.` prefix from any key carrying it. Mirrors upstream
+    // `DFlashDraftModel.sanitize`.
+    DFlashDraftModel::sanitize(&mut weights);
+    Ok((config, weights))
 }
 
 /// Rewrite a drafter's bf16 tensors to f16 when, and only when, this host's
@@ -493,11 +505,7 @@ impl DFlashDrafter {
     /// The structural half of the DSpark pairing check: the drafter's own
     /// config must be self-consistent before the target is consulted.
     fn validate_dspark_config(&self) -> Result<(), DrafterError> {
-        let fc_in = ffi::array_shape(&self.model.fc.weight)
-            .last()
-            .copied()
-            .unwrap_or(0) as usize;
-        match dspark_config_pairing_error(&self.model.config, fc_in) {
+        match dspark_config_pairing_error(&self.model.config, self.model.context_features()) {
             Some(reason) => Err(DrafterError::BindFailed { reason }),
             None => Ok(()),
         }

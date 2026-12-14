@@ -11,6 +11,8 @@
 #include <cooperative_groups.h>
 #include <cstdlib>
 #include <cooperative_groups/reduce.h>
+#include <mutex>
+#include <unordered_map>
 
 namespace mlx::core::cu {
 
@@ -760,6 +762,74 @@ constexpr uint32_t cp_smem_bytes() {
   return S * (kCpCols + 8) * kCpUnits * 16;
 }
 
+// `gemm_rows_cp`'s static `red` array, which counts against the same
+// per-block limit as the dynamic ring.
+constexpr uint32_t kCpStaticSmem = 4 * kCpCols * 8 * sizeof(float);
+
+// [mlxcel] The deepest `gemm_rows_cp` ring that fits one block's opt-in
+// shared memory on `cuda_device`, or 0 when not even three stages fit
+// (lablup/mlxcel#4036). Five stages take 102400 bytes plus 4096 static, which
+// fits sm_80/sm_90/sm_100 but not the 101376 bytes of sm_86/sm_89/sm_120/
+// sm_121 (GB10): there the attribute request failed unchecked and every
+// launch returned `invalid argument`. The stage count only sets how many K
+// tiles are in flight; each tile is still added in K order, so the output is
+// the same for every depth. Queried once per device.
+inline int cp_stages(int cuda_device) {
+  static std::mutex mtx;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lock(mtx);
+  auto it = cache.find(cuda_device);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  int optin = 0;
+  if (cudaDeviceGetAttribute(
+          &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, cuda_device) !=
+          cudaSuccess ||
+      optin <= 0) {
+    // Do not leave the failed query latched on the device error state.
+    cudaGetLastError();
+    optin = 48 * 1024;
+  }
+  const auto fits = [&](uint32_t dynamic) {
+    return dynamic + kCpStaticSmem <= static_cast<uint32_t>(optin);
+  };
+  int stages = 0;
+  if (fits(cp_smem_bytes<5>())) {
+    stages = 5;
+  } else if (fits(cp_smem_bytes<4>())) {
+    stages = 4;
+  } else if (fits(cp_smem_bytes<3>())) {
+    stages = 3;
+  }
+  cache.emplace(cuda_device, stages);
+  return stages;
+}
+
+// [mlxcel] Raises `gemm_rows_cp<T, S>`'s dynamic shared-memory limit on
+// `cuda_device` once. Returns false, clearing the error, when the device
+// refuses it, so the caller takes another kernel instead of launching one
+// that cannot start.
+template <typename T, int S>
+bool cp_smem_attribute_set(int cuda_device) {
+  static std::mutex mtx;
+  static std::unordered_map<int, bool> done;
+  std::lock_guard<std::mutex> lock(mtx);
+  auto it = done.find(cuda_device);
+  if (it != done.end()) {
+    return it->second;
+  }
+  const bool ok = cudaFuncSetAttribute(
+                      gemm_rows_cp<T, S>,
+                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                      cp_smem_bytes<S>()) == cudaSuccess;
+  if (!ok) {
+    cudaGetLastError();
+  }
+  done.emplace(cuda_device, ok);
+  return ok;
+}
+
 inline bool mma_rows_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("MLXCEL_GEMV_MMA");
@@ -854,32 +924,48 @@ bool mlxcel_gemv_mma_rows(
       encoder.set_input_array(b);
       encoder.set_output_array(out);
       // K a multiple of 256 and N of 32: the cp.async ring, five stages
-      // (c=8 server step 8.47 ms against 8.56 with four, 9.18 with eight and
-      // 8.78 for gemv_mma_rows; Report Step 51).
+      // where the device's shared memory takes them (c=8 server step 8.47 ms
+      // against 8.56 with four, 9.18 with eight and 8.78 for gemv_mma_rows;
+      // Report Step 51), else as many as fit (#4036).
       if (K % mlxcel_gemv::kCpKt == 0 && N % mlxcel_gemv::kCpCols == 0) {
-        constexpr int S = 5;
-        constexpr uint32_t smem = mlxcel_gemv::cp_smem_bytes<S>();
-        auto kernel = mlxcel_gemv::gemm_rows_cp<DataType, S>;
-        static const bool attr = [&] {
-          cudaFuncSetAttribute(
-              kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        const int dev = encoder.device().cuda_device();
+        auto launch_cp = [&](auto stages) {
+          constexpr int S = decltype(stages)::value;
+          if (!mlxcel_gemv::cp_smem_attribute_set<DataType, S>(dev)) {
+            return false;
+          }
+          encoder.add_kernel_node_ex(
+              mlxcel_gemv::gemm_rows_cp<DataType, S>,
+              dim3(N / mlxcel_gemv::kCpCols),
+              dim3(mlxcel_gemv::kCpThreads),
+              {},
+              mlxcel_gemv::cp_smem_bytes<S>(),
+              mat,
+              vec,
+              gpu_ptr<DataType>(out),
+              N,
+              K,
+              M);
           return true;
-        }();
-        (void)attr;
-        encoder.add_kernel_node_ex(
-            kernel,
-            dim3(N / mlxcel_gemv::kCpCols),
-            dim3(mlxcel_gemv::kCpThreads),
-            {},
-            smem,
-            mat,
-            vec,
-            gpu_ptr<DataType>(out),
-            N,
-            K,
-            M);
-        done = true;
-        return;
+        };
+        bool launched = false;
+        switch (mlxcel_gemv::cp_stages(dev)) {
+          case 5:
+            launched = launch_cp(std::integral_constant<int, 5>{});
+            break;
+          case 4:
+            launched = launch_cp(std::integral_constant<int, 4>{});
+            break;
+          case 3:
+            launched = launch_cp(std::integral_constant<int, 3>{});
+            break;
+          default:
+            break;
+        }
+        if (launched) {
+          done = true;
+          return;
+        }
       }
       // Other shapes: eight warps, four chunks in flight per warp: c=8 server step 8.78 ms
       // against 9.01 (8 warps, 8 chunks), 9.18 (4, 4), 9.20 (16, 2) and

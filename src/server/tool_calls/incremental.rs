@@ -24,7 +24,8 @@
 //!
 //! Formats streamed: Hermes `<tool_call>{json}</tool_call>`, Mistral
 //! `[TOOL_CALLS]NAME[ARGS]{json}` and the `[TOOL_CALLS] [{..}]` list, Llama 3
-//! JSON (bare, or after `<|python_tag|>`), Qwen3-Coder
+//! JSON (bare, or after `<|python_tag|>`), Granite 3.x `<|tool_call|>[{..}]`
+//! lists (#4018), Qwen3-Coder
 //! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
 //! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Inkling streams the object-valued
 //! args member of framed invoke messages. Every other format
@@ -40,6 +41,7 @@
 //! Used by: routes/chat, routes/responses
 
 mod dsml;
+mod granite;
 mod json_call;
 mod mistral;
 mod qwen;
@@ -54,6 +56,7 @@ use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
 use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::granite_native::{BlockEnd, ENCLOSING_BLOCKS, PRECEDING_OPENERS, TOOL_CALL_LIST};
 use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
 use crate::server::types::request::Tool;
@@ -104,6 +107,7 @@ enum Family {
     Mistral,
     Llama3,
     DeepSeekV4,
+    Granite,
 }
 
 /// Per-call bookkeeping shared by every format.
@@ -138,6 +142,7 @@ enum Mode {
     SkipUntil { marker: &'static str },
     Json(Box<JsonCallState>),
     List(json_call::ListState),
+    SkipValue(granite::SkipValue),
     Mistral(Box<MistralState>),
     Qwen(Box<QwenState>),
     Dsml(Box<DsmlState>),
@@ -163,10 +168,28 @@ const AFTER_EARLY_BLOCKS: &[Family] = &[
 /// The streamed families the final dispatcher tries after MiniMax M2 and
 /// Kimi K2.
 const AFTER_LATE_BLOCKS: &[Family] = &[Family::Mistral, Family::Qwen3Coder, Family::Llama3];
+/// The streamed families the final dispatcher tries after MiniMax M3 and
+/// LongCat, which come before the Granite list (#4018).
+const AFTER_PRE_GRANITE_BLOCKS: &[Family] = &[
+    Family::Granite,
+    Family::HermesJson,
+    Family::Mistral,
+    Family::Qwen3Coder,
+    Family::Llama3,
+];
+/// The streamed families the final dispatcher tries after a Granite list
+/// that owns the reply (#4018).
+const AFTER_GRANITE: &[Family] = &[
+    Family::HermesJson,
+    Family::Mistral,
+    Family::Qwen3Coder,
+    Family::Llama3,
+];
 /// The streamed families Kimi K3 and ATEM claim ahead of (all but Inkling,
 /// whose calls are taken before any other parser runs).
 const AFTER_FIRST_BLOCKS: &[Family] = &[
     Family::DeepSeekV4,
+    Family::Granite,
     Family::HermesJson,
     Family::Mistral,
     Family::Qwen3Coder,
@@ -181,8 +204,8 @@ const AFTER_FIRST_BLOCKS: &[Family] = &[
 const UNSTREAMED_OPENERS: [(&str, &[Family]); 8] = [
     ("<atem:function_calls>", AFTER_FIRST_BLOCKS),
     ("<|open|>tools<|sep|>", AFTER_FIRST_BLOCKS),
-    ("]<]minimax[>[<tool_call>", AFTER_EARLY_BLOCKS),
-    ("<longcat_tool_call>", AFTER_EARLY_BLOCKS),
+    ("]<]minimax[>[<tool_call>", AFTER_PRE_GRANITE_BLOCKS),
+    ("<longcat_tool_call>", AFTER_PRE_GRANITE_BLOCKS),
     ("<|tool_call>", AFTER_EARLY_BLOCKS),
     ("<start_function_call>", AFTER_EARLY_BLOCKS),
     (MINIMAX_INVOKE, AFTER_LATE_BLOCKS),
@@ -202,15 +225,17 @@ const PYTHON_TAG: &str = "<|python_tag|>";
 /// the final dispatcher, whose next parsers find these openers there: a
 /// `<tool_call>` in it is the reply's first call (Hermes, Granite), ahead of
 /// any later outer call. Seeing one locks those families out (#3973).
-const DSML_HIDDEN_OPENERS: [&str; 5] = [
+const DSML_HIDDEN_OPENERS: [&str; 6] = [
     TOOL_CALL_OPEN,
     qwen::FUNCTION_OPEN,
     MINIMAX_INVOKE,
     PYTHON_TAG,
     TOOL_CALLS_MARKER,
+    TOOL_CALL_LIST,
 ];
 /// The families [`DSML_HIDDEN_OPENERS`] lock out.
 const AFTER_DSML_REGION: &[Family] = &[
+    Family::Granite,
     Family::HermesJson,
     Family::Mistral,
     Family::Qwen3Coder,
@@ -253,6 +278,11 @@ pub struct IncrementalToolCallStreamer {
     /// stream ([`UNSTREAMED_OPENERS`], #3968), or a first Qwen3-Coder call,
     /// which owns the reply against a later Hermes or Llama 3 call.
     locked_out: Vec<Family>,
+    /// A Granite `<|tool_call|>` list owns the reply (#4019).
+    granite_owner: bool,
+    /// A call opener of any family was matched; a later `[TOOL_CALLS]` is
+    /// no longer Mistral's (#4038).
+    opener_seen: bool,
     /// Completed DSML invokes, before tool filtering and across all blocks.
     dsml_calls: usize,
     /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
@@ -299,6 +329,8 @@ impl IncrementalToolCallStreamer {
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
             locked_out: Vec::new(),
+            granite_owner: false,
+            opener_seen: false,
             dsml_calls: 0,
             dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             dsml_tail: Vec::new(),
@@ -572,6 +604,7 @@ impl IncrementalToolCallStreamer {
             Mode::HermesBody => self.step_hermes_body(s),
             Mode::Json(state) => json_call::step_json(self, state, s),
             Mode::List(state) => json_call::step_list(self, state, s),
+            Mode::SkipValue(state) => granite::step_skip_value(state, s),
             Mode::Mistral(state) => mistral::step_mistral(self, state, s),
             Mode::Qwen(state) => qwen::step_qwen(self, state, s),
             Mode::Dsml(state) => {
@@ -643,6 +676,39 @@ impl IncrementalToolCallStreamer {
                 i += rest.chars().next().map_or(1, char::len_utf8);
                 continue 'scan;
             }
+            // Once a Granite list owns the reply, a marker inside another
+            // family's call block is that block's text, as in the final
+            // parse (`granite_native::owned_regions`, #4019): step over it.
+            if b == b'<' && self.granite_owner {
+                for &(open, end) in &ENCLOSING_BLOCKS {
+                    match prefix_state(rest, open) {
+                        Prefix::Full => {
+                            let next = match end {
+                                BlockEnd::Marker(marker) => Mode::SkipUntil { marker },
+                                BlockEnd::JsonValue => {
+                                    Mode::SkipValue(granite::SkipValue::default())
+                                }
+                            };
+                            return (next, Progress::Consumed(i + open.len()));
+                        }
+                        Prefix::Partial => partial = true,
+                        Prefix::No => {}
+                    }
+                }
+            }
+            // A Granite list owns the reply only ahead of every other call
+            // opener (#4018). Bare JSON at the start keeps it only once the
+            // value shows call keys, and then the streamer reads it to the
+            // end (`json_call`, #4019).
+            if b == b'<' {
+                for opener in PRECEDING_OPENERS {
+                    match prefix_state(rest, opener) {
+                        Prefix::Full => self.lock_out(&[Family::Granite]),
+                        Prefix::Partial => partial = true,
+                        Prefix::No => {}
+                    }
+                }
+            }
             // A call of a family this streamer does not stream claims the
             // reply ahead of the families listed with it.
             let unstreamed: &[(&str, &[Family])] = if b == b'<' || b == b']' {
@@ -660,8 +726,29 @@ impl IncrementalToolCallStreamer {
                             self.lock_out(&[Family::HermesJson]);
                         }
                         self.at_start = false;
+                        self.opener_seen = true;
                         i += marker.len();
                         continue 'scan;
+                    }
+                    Prefix::Partial => partial = true,
+                    Prefix::No => {}
+                }
+            }
+            if b == b'<' {
+                match prefix_state(rest, TOOL_CALL_LIST) {
+                    Prefix::Full => {
+                        self.at_start = false;
+                        self.opener_seen = true;
+                        let granite_open = self.family.is_none_or(|f| f == Family::Granite)
+                            && !self.locked_out.contains(&Family::Granite);
+                        let next = if granite_open {
+                            self.lock_out(AFTER_GRANITE);
+                            self.granite_owner = true;
+                            Mode::List(json_call::ListState::granite())
+                        } else {
+                            Mode::SkipValue(granite::SkipValue::default())
+                        };
+                        return (next, Progress::Consumed(i + TOOL_CALL_LIST.len()));
                     }
                     Prefix::Partial => partial = true,
                     Prefix::No => {}
@@ -696,13 +783,17 @@ impl IncrementalToolCallStreamer {
                     Mode::Dsml(Box::default()),
                 ));
             }
-            if self.at_start && open_to(Family::Mistral) {
+            // A Mistral model may write prose before `[TOOL_CALLS]`; the
+            // marker opens its calls until another family's opener has come
+            // (`formats::mistral_call_start`, #4038).
+            if (self.at_start || !self.opener_seen) && open_to(Family::Mistral) {
                 openers.push((TOOL_CALLS_MARKER, Mode::Mistral(Box::default())));
             }
             for (marker, next) in openers {
                 match prefix_state(rest, marker) {
                     Prefix::Full => {
                         self.at_start = false;
+                        self.opener_seen = true;
                         return (next, Progress::Consumed(i + marker.len()));
                     }
                     Prefix::Partial => partial = true,
@@ -812,6 +903,19 @@ impl IncrementalToolCallStreamer {
             ctx.suppressed = true;
         }
         ctx.name = Some(name);
+    }
+
+    /// Give back the index a call took when its name resolved, once the call
+    /// turns out to be one the final parse drops (its arguments are not an
+    /// object) before it started: the next call takes the same index, as in
+    /// the final parse (#4019).
+    fn release_ordinal(&mut self, ctx: &mut CallCtx) {
+        if ctx.started.is_none()
+            && let Some(ordinal) = ctx.ordinal.take()
+            && ordinal + 1 == self.ordinals
+        {
+            self.ordinals = ordinal;
+        }
     }
 
     /// Record a model-supplied id. It is used only when it arrives before the

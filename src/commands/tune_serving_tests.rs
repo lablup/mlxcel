@@ -60,6 +60,12 @@ fn the_search_space_follows_device_checkpoint_and_numerics() {
         quantization: "affine4".into(),
         ..nvfp4.clone()
     };
+    let rdna = DeviceSignature {
+        name: "Radeon".into(),
+        arch: Some("gfx1151".into()),
+    };
+    assert!(search_space(&["MLXCEL_SDPA_FOLD_POW2".into()], true, &rdna, &affine).is_err());
+    assert!(search_space(&["MLXCEL_PREFILL_CHUNK".into()], false, &rdna, &affine).is_ok());
     let apple_knobs = names(search_space(&[], false, &apple, &affine).unwrap());
     assert!(
         apple_knobs.iter().all(|k| !k.contains("SDPA")),

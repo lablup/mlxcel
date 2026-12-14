@@ -498,7 +498,8 @@ fn other_formats_produce_no_events() {
         "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
         "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
         "<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>",
-        "Plain [TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+        // A `[TOOL_CALLS]` after prose is a Mistral call on both paths
+        // (#4038, `mistral_calls_after_prose_and_repeated_markers_*`).
     ] {
         let (_, events) = feed_pieces(&per_char(text), &tools, None, false);
         assert!(events.is_empty(), "{text}: {events:?}");
@@ -1381,3 +1382,40 @@ fn a_call_opener_inside_a_dsml_region_keeps_later_calls_from_streaming() {
     let text = format!("{open}x{close} {bare}");
     assert_eq!(assert_no_orphan(&text), 1);
 }
+
+/// Granite 3.x `<|tool_call|>` lists stream each call the final parse
+/// returns, under its index, for every chunking: one call, several, prose on
+/// either side, a truncated list, and a list after or before a Hermes call
+/// (#4018).
+#[test]
+fn granite_tool_call_lists_stream_without_orphans() {
+    use crate::server::tool_calls::granite_native::tests::CASES;
+    let mut streamed = Vec::new();
+    for (raw, _, calls) in CASES {
+        let n = assert_no_orphan(raw);
+        assert!(n <= calls.len(), "{raw:?}");
+        streamed.push(n);
+    }
+    // Every list that owns the reply streams all of its calls; the list
+    // after a Hermes call does not stream.
+    assert_eq!(streamed, [1, 2, 1, 1, 0, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn a_granite_marker_inside_hermes_arguments_streams_the_hermes_call() {
+    for raw in [
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[1]"}}</tool_call>"#,
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[x"}}</tool_call> after"#,
+    ] {
+        assert_eq!(assert_no_orphan(raw), 1, "{raw:?}");
+    }
+}
+
+#[path = "incremental_residual_tests.rs"]
+mod residual;
+
+#[path = "incremental_divergence_tests.rs"]
+mod divergence;
+
+#[path = "incremental_thinking_tests.rs"]
+mod thinking_residuals;

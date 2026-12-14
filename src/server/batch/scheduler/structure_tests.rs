@@ -77,7 +77,10 @@ fn shared_budget_enforcement_stays_wired_into_scheduler_paths() {
         "batched and single-row decode must enforce unified budget before appending the next token"
     );
     assert!(
-        speculative.contains("ifself.shared_kv_budget().is_some(){returnSome(seq);}"),
+        speculative.contains(
+            "ifsuper::shared_budget::shared_budget_declines_burst(self.shared_kv_budget(),"
+        ) && speculative
+            .contains("&mutself.shared_budget_burst_decline_logged,){returnSome(seq);}"),
         "speculative burst loops must route to classic scheduler paths while unified budget is active"
     );
     assert!(

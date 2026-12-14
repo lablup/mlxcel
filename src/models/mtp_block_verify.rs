@@ -149,7 +149,10 @@ impl BlockVerifyPlan {
     /// Whether the plan reads each dense projection and the LM head once per
     /// block rather than once per row: the half of the batching that lowers a
     /// verify forward's cost below the decode chain's on a bandwidth-bound
-    /// backend (issue #3912). The B = 1 MTP default keys on it (issue #3929).
+    /// backend (issue #3912). The B = 1 MTP default requires the full
+    /// [`Self::BATCHED`] plan, not just this property (issue #3960; see
+    /// [`BlockVerifyWidths::runs_measured_batched_plan`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn batches_weight_reads(self) -> bool {
         self.projections && self.head
     }
@@ -380,6 +383,18 @@ impl BlockVerifyWidths {
             return None;
         }
         self.plan.get()
+    }
+
+    /// Whether a verify block of `width` rows runs the fully batched plan
+    /// ([`BlockVerifyPlan::BATCHED`]), the only rung the B = 1 MTP default
+    /// was measured on (issue #3929 on GB10). The lower rungs that still
+    /// batch the weight reads ([`BlockVerifyPlan::ROW_ROUTER`],
+    /// [`BlockVerifyPlan::ROW_ROPE`]) answer `false` until a measurement
+    /// covers them (issue #3960).
+    ///
+    /// Used by: `NemotronHModel::mtp_verify_batches_weight_reads`.
+    pub(crate) fn runs_measured_batched_plan(&self, width: usize) -> bool {
+        self.proven_plan(width) == Some(BlockVerifyPlan::BATCHED)
     }
 
     pub(crate) fn decline(&self, width: usize) {

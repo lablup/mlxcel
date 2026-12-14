@@ -170,3 +170,60 @@ See the [gfx1151 profile smoke](../benchmarks/rocm_3996_gfx1151/README.md)
 for a full search and fresh-process checks. The quick KV shape did not
 appear in the tested Qwen generation. The full search covered additional
 projections that did receive hits.
+
+## ROCm automatic serving slots
+
+Leave automatic parallelism at four on gfx1151 for the tested E2B and
+Qwen3 workloads. The [slot sweep](../benchmarks/rocm_4001_gfx1151/README.md)
+compares the same requests at six slot counts. Changes in greedy output
+disqualify a candidate even when aggregate throughput rises.
+
+A serving tune measures knobs at a fixed width. On ROCm it checks memory
+before loading each candidate server and rejects explicitly requested
+knobs outside their device, model or numerical scope. The normal profile
+lacks cross-width evidence and cannot change the server's slot count.
+A serving retune clears old slot evidence. Retest after changing any
+launch settings, model weights, prompt mix or runtime.
+
+For a local experiment, first use the same model, context, unified KV
+setting, kernel profile and flags in every arm. Run the sweep with at
+least five matched rounds. Compare the intended workload and a held-out
+mix against four slots. Inspect peak memory, errors, tail latency and
+generated token IDs. Discard a faster candidate if tokens change, the
+gain is within the observed spread or it misses the latency budget.
+Use a separate file for each workload.
+
+Only after that check, copy the exact device and model fields from the
+tuning output into a dedicated profile. Include the measured slot count
+in `workload.parallel`, the package version in `measured.mlxcel_version`
+and the actual candidate and four-slot rates in `measured.output_tok_s`
+and `measured.baseline_tok_s`. Add a top-level `rocm_slots` object with
+the following fields. The server trusts this measurement declaration.
+It cannot inspect the traffic that produced it.
+
+| Field | Value from the qualifying run |
+| --- | --- |
+| `uma` | Boolean shared-memory classification, true for gfx1151 |
+| `ctx_size`, `kv_unified` | Context argument and effective unified KV setting |
+| `pairs`, `greedy_matches` | Number of matched pairs and whether every token matched |
+| `slab_plan`, `prefill_rows`, `kv_scatter` | Booleans for the bounded slab plan, batched prefill and decode scatter |
+
+For a profile measured at 16384 tokens with unified KV, start a fresh server.
+
+```bash
+MLXCEL_AUTOTUNE=cache MLXCEL_TUNING_PROFILE="$profile" \
+  mlxcel-server -m "$model" --ctx-size 16384 --kv-unified
+```
+
+Look for `ROCm tuning profile selected` in startup notices. Only an
+explicit profile with all six device and model fields can select 1, 2,
+4, 8, 16 or 32 slots. The check requires five or more pairs, exact greedy
+agreement, a measured gain, a matching version and settings, and a fresh
+memory estimate. It reserves 25% on known APUs and 10% on known discrete
+GPUs in addition to workspace and allocator cache. Missing information,
+unknown hardware or an explicit slab override keeps the previous automatic
+choice. Explicit parallel and batch limits take precedence.
+
+To roll back, set `MLXCEL_TUNING_PROFILE=off` and restart. Use
+`--parallel 4 --kv-unified` to pin the slot count while retaining
+unified KV.

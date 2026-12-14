@@ -79,10 +79,8 @@ fn every_row_starts_at_its_own_position() {
     assert_eq!(mlxcel_core::array_shape(&batched), [2, 1, 2]);
 }
 
-#[test]
-fn orthogonalization_removes_the_write_direction_and_keeps_the_dtype() {
-    let _guard = mlx_test_guard();
-    let mut params = params(Some(1e-6));
+fn bf16_boundary(eps: Option<f32>) -> LoopBoundary {
+    let mut params = params(eps);
     for tensor in [
         &mut params.projection,
         &mut params.scale,
@@ -91,7 +89,30 @@ fn orthogonalization_removes_the_write_direction_and_keeps_the_dtype() {
     ] {
         *tensor = mlxcel_core::astype(tensor, dtype::BFLOAT16);
     }
-    let boundary = LoopBoundary::new(params, WIDTH).expect("boundary");
+    LoopBoundary::new(params, WIDTH).expect("boundary")
+}
+
+#[test]
+fn float32_hidden_keeps_its_low_bits_across_bf16_entries() {
+    let _guard = mlx_test_guard();
+    let boundary = bf16_boundary(None);
+    let mut pass = boundary.begin(vec![0], 1);
+    // These increments vanish if either product is rounded to bf16.
+    let x = 1.0 + 1.0 / 512.0;
+    let y = 2.0 + 1.0 / 256.0;
+    let hidden = array(&[x, y], &[1, 1, 2]);
+    let first = pass.apply(1, &hidden).expect("first entry");
+    assert_eq!(mlxcel_core::array_dtype(&first), dtype::FLOAT32);
+    assert_eq!(values(&first), [4.0 + 2.0 * y, 2.0 + 3.0 * x]);
+    let next = pass.apply(3, &first).expect("next entry");
+    assert_eq!(mlxcel_core::array_dtype(&next), dtype::FLOAT32);
+    assert_eq!(values(&next), [2.0 + 3.0 * y, 0.5 + 3.75 * x]);
+}
+
+#[test]
+fn orthogonalization_removes_the_write_direction_and_keeps_the_dtype() {
+    let _guard = mlx_test_guard();
+    let boundary = bf16_boundary(Some(1e-6));
     let hidden = mlxcel_core::astype(&array(&[1.0, 0.0], &[1, 1, 2]), dtype::BFLOAT16);
     let out = boundary.begin(vec![0], 1).apply(1, &hidden).expect("entry");
     // write = [0, 3]; retained [4, 2] loses its second component.

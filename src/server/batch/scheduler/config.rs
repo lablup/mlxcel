@@ -175,6 +175,7 @@ impl BatchScheduler {
             batch_kv_quant: BatchKvQuantConfig::default(),
             max_kv_size: None,
             shared_kv_budget: None,
+            shared_budget_burst_decline_logged: false,
             context_retention: ContextRetentionPolicy::default(),
             context_shift_forced_off: false,
             context_shift_fallback_warned: Arc::new(AtomicBool::new(false)),
@@ -859,8 +860,8 @@ impl BatchScheduler {
                 drafter_id,
                 *block_size,
                 self.engine.model().supports_batching(),
-            )
-            .map(|policy| policy.with_verify_batches_weight_reads(mtp_verify_batches_weight_reads));
+                mtp_verify_batches_weight_reads,
+            );
             true
         } else {
             false

@@ -71,6 +71,8 @@ pub mod model;
 /// Muse Glimmer assistant drafter (issue #1343): five sliding-attention
 /// layers under a bidirectional sliding mask, on the same round loop.
 pub mod muse;
+/// A DSpark head over part of the vocabulary (issue #3944).
+pub mod restricted;
 /// DFlash speculative-decoding round-loop driver (sub-12). B=1 only; batched DFlash lives in [`round_loop_batched`].
 pub mod round_loop;
 /// DFlash speculative-decoding round-loop driver, B > 1 with continuous
@@ -78,6 +80,8 @@ pub mod round_loop;
 pub mod round_loop_batched;
 /// Sampled acceptance for a deterministic draft (issue #3436).
 pub mod sampled_verify;
+/// The tensors of a DFlash drafter against its config (issues #3944 and #4048).
+pub mod tensors;
 /// Acceptance-aware verify width for the B = 1 round loop (issue #3410).
 pub mod width_policy;
 

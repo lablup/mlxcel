@@ -57,6 +57,7 @@
 
 use std::collections::HashSet;
 
+use super::super::deepseek_v4::DSML_BLOCK_OPEN;
 use super::super::formats::{
     QWEN3_CODER_MAX_CALLS, decide_qwen_name, match_qwen_name, qwen_nameless_run,
 };
@@ -103,6 +104,11 @@ pub(super) enum BareMarker {
     Foreign,
     /// A MiniMax M2 `<minimax:tool_call>` block.
     Minimax,
+    /// A Granite `<|tool_call|>` list (#4019).
+    GraniteList,
+    /// A DeepSeek-V4 DSML block, which claims the reply only when it holds a
+    /// DSML invoke (#4040).
+    Dsml,
 }
 
 /// Classify the delimiter `marker` matched with `action`.
@@ -110,6 +116,10 @@ pub(super) fn classify_marker(marker: &str, action: DelimiterAction) -> Option<B
     match action {
         DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(BareMarker::Wrapper),
         DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(BareMarker::Minimax),
+        DelimiterAction::EnterToolCall if marker == super::granite::TOOL_CALL_LIST => {
+            Some(BareMarker::GraniteList)
+        }
+        DelimiterAction::EnterToolCall if marker == DSML_BLOCK_OPEN => Some(BareMarker::Dsml),
         DelimiterAction::EnterToolCall if LATER_FAMILY_OPENERS.contains(&marker) => None,
         DelimiterAction::EnterToolCall
         | DelimiterAction::EnterInklingInvoke
@@ -310,7 +320,13 @@ impl StreamFilter {
                 self.wrapper_peek = self.state == FilterState::ToolCall;
             }
             Some(BareMarker::Foreign) => self.bare_family = Some(BareFamily::Foreign),
+            Some(BareMarker::GraniteList) => {
+                self.bare_family = Some(BareFamily::Foreign);
+                self.granite_list_first = true;
+            }
             Some(BareMarker::Minimax) => self.bare_family = Some(BareFamily::MinimaxM2),
+            // Decided by the block's body (`scan_dsml_block`).
+            Some(BareMarker::Dsml) => self.dsml_scan = Some(String::new()),
             None => {}
         }
     }

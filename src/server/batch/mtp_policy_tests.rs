@@ -312,10 +312,25 @@ fn adaptive_policy_hw(
     wide_projections: bool,
     compute_bound: bool,
 ) -> MtpPolicy {
+    adaptive_policy_plan(
+        static_default_batching,
+        wide_projections,
+        false,
+        compute_bound,
+    )
+}
+
+fn adaptive_policy_plan(
+    static_default_batching: bool,
+    wide_projections: bool,
+    verify_batches_weight_reads: bool,
+    compute_bound: bool,
+) -> MtpPolicy {
     MtpPolicy::from_parts(
         key(),
         static_default_batching,
         wide_projections,
+        verify_batches_weight_reads,
         compute_bound,
         None,
         PolicyStore::with_dir(None),
@@ -398,7 +413,7 @@ fn ambiguous_profile_enables_with_batched_verify_off_apple() {
         s.probe_ms = 40.0;
         s
     };
-    let batched = adaptive_policy_hw(true, false, true).with_verify_batches_weight_reads(true);
+    let batched = adaptive_policy_plan(true, false, true, true);
     assert!(
         batched.static_default(),
         "batched verify enables statically"
@@ -411,7 +426,7 @@ fn ambiguous_profile_enables_with_batched_verify_off_apple() {
     );
 
     let rows = drive(
-        adaptive_policy_hw(true, false, true).with_verify_batches_weight_reads(false),
+        adaptive_policy_plan(true, false, false, true),
         measured_ambiguous(),
         PROFILE_SAMPLE_TARGET,
     );
@@ -454,6 +469,7 @@ fn env_force_on_pins_enable_and_never_profiles() {
         true,
         false,
         false,
+        false,
         Some(true),
         PolicyStore::with_dir(Some(unique_temp_dir("force-on"))),
     );
@@ -470,6 +486,7 @@ fn env_force_off_pins_decline_and_never_profiles() {
         key(),
         false, // static default would enable
         true,
+        false,
         false,
         Some(false),
         PolicyStore::with_dir(Some(unique_temp_dir("force-off"))),
@@ -505,12 +522,12 @@ fn adaptive_enabled_defaults_on() {
 fn settling_persists_a_loadable_verdict() {
     let dir = unique_temp_dir("persist");
     let store = PolicyStore::with_dir(Some(dir.clone()));
-    let policy = MtpPolicy::from_parts(key(), true, false, false, None, store.clone());
+    let policy = MtpPolicy::from_parts(key(), true, false, false, false, None, store.clone());
     let _ = drive(policy, favorable_sample(), PROFILE_SAMPLE_TARGET);
 
     // A fresh policy for the same pairing must load the persisted verdict and
     // skip profiling entirely (no force-on cost on restart).
-    let reloaded = MtpPolicy::from_parts(key(), true, false, false, None, store);
+    let reloaded = MtpPolicy::from_parts(key(), true, false, false, false, None, store);
     assert!(
         reloaded.is_settled(),
         "persisted verdict must be loaded at construction"
@@ -520,10 +537,72 @@ fn settling_persists_a_loadable_verdict() {
 }
 
 #[test]
+fn enable_earned_with_batched_verify_is_not_reused_without_it() {
+    // Issue #3960: a v4 `enable` settled with the batched plan outlived
+    // `MLXCEL_GEMV_ROWS=0` / `MLXCEL_MTP_VERIFY_BLOCK=0`, keeping the burst
+    // on the slower per-row plan. The hint now records the plan, and a
+    // different current value re-profiles instead of restoring the verdict.
+    let dir = unique_temp_dir("plan-mismatch");
+    let store = PolicyStore::with_dir(Some(dir.clone()));
+    let earned = MtpPolicy::from_parts(key(), true, false, true, false, None, store.clone());
+    let earned = drive(earned, favorable_sample(), PROFILE_SAMPLE_TARGET);
+    assert!(earned.should_attempt_b1(), "settled enable with the plan");
+    let hint = store.load(&key()).expect("persisted hint");
+    assert!(hint.verify_batches_weight_reads, "the plan is recorded");
+
+    let same_plan = MtpPolicy::from_parts(key(), true, false, true, false, None, store.clone());
+    assert!(same_plan.is_settled(), "same plan restores the verdict");
+    assert!(same_plan.should_attempt_b1());
+
+    let killed = MtpPolicy::from_parts(key(), true, false, false, false, None, store.clone());
+    assert!(
+        killed.is_profiling(),
+        "a verdict earned under another plan must re-profile, not be restored"
+    );
+
+    // The re-profile settles and persists under the current plan.
+    let killed = drive(killed, unfavorable_sample(), PROFILE_SAMPLE_TARGET);
+    assert!(!killed.should_attempt_b1());
+    let hint = store.load(&key()).expect("re-persisted hint");
+    assert!(!hint.verify_batches_weight_reads);
+    assert_eq!(hint.verdict, Verdict::Decline);
+
+    // An env force still wins over the plan check either way.
+    let forced = MtpPolicy::from_parts(key(), true, false, true, false, Some(false), store);
+    assert!(forced.is_settled());
+    assert!(!forced.should_attempt_b1());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v4_hint_without_a_plan_is_ignored() {
+    // A v4 file has no `verify_batches_weight_reads`; it must re-profile.
+    let dir = unique_temp_dir("v4-hint");
+    let store = PolicyStore::with_dir(Some(dir.clone()));
+    store
+        .save(&PolicyHint::new(&key(), Verdict::Enable, 0.75, 4, true))
+        .expect("save hint");
+    let file = std::fs::read_dir(&dir)
+        .expect("hint dir exists")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("a persisted .json hint");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("json");
+    let obj = value.as_object_mut().expect("object");
+    obj.remove("verify_batches_weight_reads");
+    obj.insert("version".into(), serde_json::json!(4));
+    std::fs::write(&file, serde_json::to_string(&value).expect("ser")).expect("write");
+    assert!(store.load(&key()).is_none(), "v4 hint must not load");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn persisted_hint_holds_only_coarse_fields() {
     let dir = unique_temp_dir("coarse");
     let store = PolicyStore::with_dir(Some(dir.clone()));
-    let policy = MtpPolicy::from_parts(key(), false, false, false, None, store.clone());
+    let policy = MtpPolicy::from_parts(key(), false, false, false, false, None, store.clone());
     // Settle on a favorable verdict and persist it.
     let _ = drive(policy, favorable_sample(), PROFILE_SAMPLE_TARGET);
 
@@ -551,6 +630,7 @@ fn persisted_hint_holds_only_coarse_fields() {
             "samples",
             "target",
             "verdict",
+            "verify_batches_weight_reads",
             "version",
         ],
         "persisted hint must carry only coarse, non-request-identifying fields"
@@ -567,7 +647,7 @@ fn persisted_hint_holds_only_coarse_fields() {
 
 #[test]
 fn persisted_acceptance_rate_is_coarse_rounded() {
-    let hint = PolicyHint::new(&key(), Verdict::Enable, 0.666_666_7, 4);
+    let hint = PolicyHint::new(&key(), Verdict::Enable, 0.666_666_7, 4, false);
     assert_eq!(hint.acceptance_rate, 0.67, "rounded to two decimals");
     assert_eq!(hint.samples, 4);
     assert_eq!(hint.verdict, Verdict::Enable);
@@ -575,7 +655,7 @@ fn persisted_acceptance_rate_is_coarse_rounded() {
 
 #[test]
 fn hint_roundtrips_through_serde() {
-    let hint = PolicyHint::new(&key(), Verdict::Decline, 0.42, 4);
+    let hint = PolicyHint::new(&key(), Verdict::Decline, 0.42, 4, false);
     let json = serde_json::to_string(&hint).expect("serialize");
     let back: PolicyHint = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.verdict, Verdict::Decline);
@@ -589,7 +669,7 @@ fn store_with_no_dir_is_a_silent_noop() {
     // works in-memory for the session.
     let store = PolicyStore::with_dir(None);
     assert!(store.load(&key()).is_none());
-    let hint = PolicyHint::new(&key(), Verdict::Enable, 0.5, 4);
+    let hint = PolicyHint::new(&key(), Verdict::Enable, 0.5, 4, false);
     assert!(store.save(&hint).is_ok(), "no-dir save must be a no-op Ok");
 }
 
@@ -600,7 +680,7 @@ fn loaded_hint_is_rejected_on_key_mismatch() {
     let store = PolicyStore::with_dir(Some(dir.clone()));
     let other = PolicyKey::new("a".into(), "b".into(), "c".into(), 4);
     store
-        .save(&PolicyHint::new(&other, Verdict::Enable, 0.5, 4))
+        .save(&PolicyHint::new(&other, Verdict::Enable, 0.5, 4, false))
         .expect("save");
     // Loading a *different* key must not return the stored hint (different
     // hash → different file → None anyway; this pins the contract).
@@ -659,7 +739,7 @@ fn apple_unknown_generation_keeps_existing_hint() {
     let store = PolicyStore::with_dir(Some(dir.clone()));
     let old = PolicyKey::new("t".into(), "d".into(), "Unknown-0c".into(), 4);
     store
-        .save(&PolicyHint::new(&old, Verdict::Enable, 0.75, 4))
+        .save(&PolicyHint::new(&old, Verdict::Enable, 0.75, 4, false))
         .unwrap();
     let apple = key_for_hardware(&hardware_caps(
         GpuVendor::Apple,
@@ -702,12 +782,12 @@ fn vendor_qualified_hints_round_trip_without_cross_vendor_reuse() {
         Some("gfx1151"),
     ));
     store
-        .save(&PolicyHint::new(&cuda, Verdict::Enable, 0.75, 4))
+        .save(&PolicyHint::new(&cuda, Verdict::Enable, 0.75, 4, false))
         .unwrap();
     assert!(store.load(&cuda).is_some());
     assert!(store.load(&rocm).is_none());
     store
-        .save(&PolicyHint::new(&rocm, Verdict::Decline, 0.25, 4))
+        .save(&PolicyHint::new(&rocm, Verdict::Decline, 0.25, 4, false))
         .unwrap();
     assert_eq!(store.load(&cuda).unwrap().verdict, Verdict::Enable);
     assert_eq!(store.load(&rocm).unwrap().verdict, Verdict::Decline);
@@ -757,7 +837,7 @@ fn old_unknown_hardware_hint_is_not_reused_across_vendors() {
     let store = PolicyStore::with_dir(Some(dir.clone()));
     let old = PolicyKey::new("t".into(), "d".into(), "Unknown-0c".into(), 4);
     store
-        .save(&PolicyHint::new(&old, Verdict::Enable, 0.75, 4))
+        .save(&PolicyHint::new(&old, Verdict::Enable, 0.75, 4, false))
         .expect("save old Unknown-0c hint");
     assert!(
         store.load(&old).is_some(),
@@ -818,7 +898,7 @@ fn block_size_change_produces_different_key_and_re_profiles() {
     let dir = unique_temp_dir("block-size-sep");
     let store = PolicyStore::with_dir(Some(dir.clone()));
 
-    let hint4 = PolicyHint::new(&k4, Verdict::Enable, 0.75, 4);
+    let hint4 = PolicyHint::new(&k4, Verdict::Enable, 0.75, 4, false);
     store.save(&hint4).expect("save K=4 hint");
 
     // Loading with the same key (K=4) succeeds.
@@ -1117,6 +1197,7 @@ fn probe_rounds_requested_only_while_profiling() {
         false,
         true,
         false,
+        false,
         Some(true),
         PolicyStore::with_dir(None),
     );
@@ -1212,6 +1293,7 @@ fn snapshot_of_a_forced_policy_is_not_reported_as_settled() {
         true,
         false,
         false,
+        false,
         Some(true),
         PolicyStore::with_dir(None),
     );
@@ -1233,7 +1315,7 @@ fn snapshot_of_a_verdict_restored_from_disk_carries_the_hints_measurement() {
     let dir = unique_temp_dir("snapshot-reload");
     let store = PolicyStore::with_dir(Some(dir.clone()));
     let settled = drive(
-        MtpPolicy::from_parts(key(), true, false, false, None, store.clone()),
+        MtpPolicy::from_parts(key(), true, false, false, false, None, store.clone()),
         favorable_sample(),
         PROFILE_SAMPLE_TARGET,
     );
@@ -1243,7 +1325,7 @@ fn snapshot_of_a_verdict_restored_from_disk_carries_the_hints_measurement() {
     // Its published view must be indistinguishable from the one the profiling
     // process published, or a consumer would see the verdict change shape
     // across a restart that changed nothing.
-    let reloaded = MtpPolicy::from_parts(key(), true, false, false, None, store);
+    let reloaded = MtpPolicy::from_parts(key(), true, false, false, false, None, store);
     let reloaded_snap = reloaded.snapshot();
 
     assert_eq!(reloaded_snap.status, MtpPolicyStatus::Settled);
@@ -1256,7 +1338,7 @@ fn snapshot_acceptance_rate_matches_the_persisted_hint_exactly() {
     let dir = unique_temp_dir("snapshot-rate");
     let store = PolicyStore::with_dir(Some(dir.clone()));
     let policy = drive(
-        MtpPolicy::from_parts(key(), true, false, false, None, store),
+        MtpPolicy::from_parts(key(), true, false, false, false, None, store),
         favorable_sample(),
         PROFILE_SAMPLE_TARGET,
     );

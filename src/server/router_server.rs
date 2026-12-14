@@ -643,11 +643,12 @@ async fn ui_catalog_list(
     Query(query): Query<super::webui::catalog::CatalogQuery>,
 ) -> Response {
     let coordinator = state.pool.lifecycle_coordinator();
-    let models = state.pool.catalog_snapshot();
+    let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache.admit(|| state.pool.catalog_snapshot()).await;
     let server_instance_id = coordinator.server_instance_id().to_string();
     let snapshot_sequence = coordinator.snapshot_sequence();
-    let catalog_cache = state.catalog_cache.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::list_catalog_with_cache(
             &catalog_cache,
             models,
@@ -677,9 +678,12 @@ async fn ui_catalog_get(
     if let Some(response) = validate_model_id(&id, "id") {
         return response;
     }
-    let models = state.pool.catalog_snapshot();
     let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache
+        .admit(|| super::webui::catalog::select_model(state.pool.catalog_snapshot(), &id))
+        .await;
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::get_catalog_entry_with_cache(&catalog_cache, models, &id)
     })
     .await;
@@ -738,10 +742,13 @@ async fn ui_runtime(
     if let Some(response) = validate_model_id(&model_id, "model_id") {
         return response;
     }
-    let models = state.pool.catalog_snapshot();
     let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache
+        .admit(|| super::webui::catalog::select_model(state.pool.catalog_snapshot(), &model_id))
+        .await;
     let model_id_for_task = model_id.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::get_catalog_entry_with_cache(
             &catalog_cache,
             models,
