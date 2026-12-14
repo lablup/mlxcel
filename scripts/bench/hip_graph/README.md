@@ -68,3 +68,28 @@ The GPU guard accepted the run on 2026-12-14 with 107 clean samples. An earlier 
 The 31B four-client trace had 85.91 ms of allocator calls and 20.05 ms of explicit synchronization overlapping GPU idle, compared with 6.57 ms of launch overlap. No measured window contained a HIP module load or an explicit copy call. Neither trace emitted a memory-copy CSV. Greedy token IDs matched across all single-client runs including profiling. Four-client eager runs yielded two distinct output groups for E2B and four for 31B across five unprofiled observations. The traced 31B requests added a fifth variant. The cause is unresolved. Do not use this workload as a deterministic parity oracle without fixing the schedule.
 
 No model was replayed. Instrumentation itself changed E2B single-client latency from a 12.040 ms median to 14.075 ms, larger than the 1.26 ms per interval spent in launches coincident with idle. The study cannot establish positive end-to-end amortization. Require a fixed-address, single-sequence replay with matched tokens and KV offsets, uninstrumented paired timing including capture costs, and bounded memory under cancellation before changing production dispatch. No rollback is needed.
+
+## Production decision for #4000
+
+Keep every ROCm bucket eager, including batch one. Exclude graph replay from
+tuning candidates. A standalone HIP executable owns its buffers throughout
+the probe. The direct engine can replace a slab during copy-on-write and
+recycle a slot after cancellation. Replaying an old pointer could then
+write into another request. The current bridge cannot establish that the
+captured addresses and owners survive those transitions.
+
+Revisit E2B batch one first. Require an engine trace of stable allocations,
+fresh staged inputs on every step, and invalidation before pool reuse.
+Compare logits and tokens with eager execution through rewind, cancellation
+and immediate reuse. Include capture, teardown and cold starts in the
+break-even calculation. A mismatch or unsupported layout must fall back
+before a graph writes to the cache. Keep 31B out of the search until a new
+trace shows a meaningful launch bottleneck.
+
+Run the ROCm bridge regression in a fresh process to exercise the cached
+environment settings.
+
+```sh
+MLXCEL_DECODE_GRAPHS=always MLXCEL_DECODE_GRAPH_PIPELINE=1 \
+  cargo test -p mlxcel-core --features rocm --lib rocm_bridge_stays_eager
+```
