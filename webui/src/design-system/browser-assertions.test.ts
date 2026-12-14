@@ -30,4 +30,13 @@ describe('layout helper inline-style enforcement', () => {
     document.body.innerHTML = '<div class="ds-progress"><div class="astryx-progress-bar-fill" style="width: 50%"></div></div>';
     await expect(expectSafeLayout(page)).rejects.toThrow();
   });
+  it("accepts Astryx's hidden text-size probe on <body> only while it stays hidden", async () => {
+    const probe = document.createElement('span');
+    probe.setAttribute('aria-hidden', 'true'); probe.setAttribute('data-astryx-text-size-probe', '');
+    probe.style.cssText = 'position:fixed;inset:0 auto auto 0;inline-size:1em;block-size:1em;visibility:hidden;pointer-events:none';
+    document.body.append(probe);
+    await expect(expectSafeLayout(page)).resolves.toBeUndefined();
+    probe.style.visibility = 'visible';
+    await expect(expectSafeLayout(page)).rejects.toThrow();
+  });
 });

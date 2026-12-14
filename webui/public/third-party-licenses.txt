@@ -2,8 +2,8 @@ Third-party licenses for bundled mlxcel WebUI assets
 
 The generated WebUI JavaScript bundle includes production runtime code from these MIT-licensed packages:
 
-- react 19.3.0
-- react-dom 19.3.0
+- react 19.3.1
+- react-dom 19.3.1
 - scheduler 0.28.0, pulled transitively by react-dom
 
 MIT License
@@ -33,8 +33,8 @@ Astryx (https://github.com/facebook/astryx)
 
 The generated WebUI JavaScript and stylesheets include code and styles from these MIT-licensed packages:
 
-- @astryxdesign/core 0.7.11 (components, StyleX-compiled stylesheet and CSS reset)
-- @astryxdesign/theme-neutral 0.7.11 (the pre-built neutral theme and its stylesheet)
+- @astryxdesign/core 0.7.17 (components, StyleX-compiled stylesheet and CSS reset)
+- @astryxdesign/theme-neutral 0.7.17 (the pre-built neutral theme and its stylesheet)
 
 @astryxdesign/core ships no LICENSE file; its package.json declares the MIT License. The text below is the LICENSE published with @astryxdesign/theme-neutral (verbatim):
 
@@ -89,7 +89,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-lucide-react 1.78.0
+lucide-react 1.91.0
 https://github.com/lucide-icons/lucide
 
 Published LICENSE (verbatim):
@@ -195,7 +195,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-@lablup/ui-common 0.2.0-alpha.21
+@lablup/ui-common 0.2.2
 https://github.com/lablup/ui-common
 
 Published NOTICE (verbatim):
@@ -271,6 +271,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+--------------------------------------------------------------------------------
+
+The Board component's layout model and engine (src/components/Board/layout.ts
+and src/components/Board/engine.ts, shipped in dist/components/Board) are
+adapted from @cloudscape-design/board-components
+(https://github.com/cloudscape-design/board-components), with modifications
+by Lablup Inc. It is licensed under the Apache License, Version 2.0, the
+licence in this package's LICENSE file, and its NOTICE reads:
+
+--------------------------------------------------------------------------------
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 --------------------------------------------------------------------------------
 
 

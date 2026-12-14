@@ -738,6 +738,23 @@ policy: strict
     }
 
     #[test]
+    fn yaml_quoted_values_are_strings() {
+        // Bias values accept strings, so a quoted number still parses.
+        let config: LangBiasYamlConfig =
+            serde_saphyr::from_str("bias:\n  ja: \"-10.0\"\n  zh: \"-inf\"\n").unwrap();
+        let bias = config.bias.unwrap();
+        let values: Vec<f32> = bias.as_slice().iter().map(|(_, v)| v.0).collect();
+        assert_eq!(values, [-10.0_f32, f32::NEG_INFINITY]);
+
+        // Exception flags are booleans, so a quoted one is an error.
+        for (value, accepted) in [("true", true), ("\"true\"", false)] {
+            let yaml = format!("exceptions:\n  include_special: {value}\n");
+            let result: Result<LangBiasYamlConfig, _> = serde_saphyr::from_str(&yaml);
+            assert_eq!(result.is_ok(), accepted, "{value}");
+        }
+    }
+
+    #[test]
     fn yaml_unknown_top_level_key_errors() {
         let yaml_str = r#"
 policy: conservative

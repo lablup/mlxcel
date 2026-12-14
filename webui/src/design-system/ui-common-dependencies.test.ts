@@ -17,7 +17,7 @@ describe('ui-common 0.2 dependency boundary', () => {
     const snapshots = lockfile.slice(lockfile.lastIndexOf('\nsnapshots:\n'));
     const cores = Array.from(snapshots.matchAll(/^ {2}'?@astryxdesign\/core@([^:']+)'?:$/gm), (match) => match[1]);
     expect(cores).toHaveLength(1);
-    expect(cores[0]).toMatch(/^0\.7\.11\(/);
+    expect(cores[0]).toMatch(/^0\.7\.17\(/);
     // The lab canary peers on a second core; it is not installed, and no subpath that needs it is imported.
     expect(lockfile).not.toMatch(/@astryxdesign\/lab@/);
   });

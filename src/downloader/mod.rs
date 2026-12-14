@@ -101,7 +101,7 @@ pub use cli::DownloadArgs;
 /// Only the catalog consumes it, so a build without `webui` would see it unused.
 #[cfg(feature = "webui")]
 pub(crate) use completeness::missing_indexed_shards;
-pub use errors::map_hf_error;
+use errors::{HubRequestError, map_hf_error};
 pub use filters::{is_wanted_file, repo_basename};
 pub(crate) use hf_cache_trust::trusted_hub_file_bytes;
 #[cfg(unix)]
@@ -126,11 +126,7 @@ pub use store::{
 
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
-use hf_hub::api::sync::{Api, ApiBuilder};
-use hf_hub::{Repo, RepoType};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-// Used by the directory-fd-anchored download, which is `cfg(unix)`.
-#[cfg_attr(not(unix), allow(unused_imports))]
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
@@ -339,36 +335,6 @@ fn validate_token(token: &str) -> Result<&str> {
     Ok(token)
 }
 
-/// Build a configured `hf-hub` [`Api`] honoring the resolved auth token.
-///
-/// We keep `with_progress(false)` because progress is driven by our own
-/// indicatif bars. hf-hub is used only for `info()` (manifest
-/// fetch) — the actual file bytes come from direct reqwest streaming.
-fn build_api(token: Option<String>) -> Result<Api> {
-    // `from_env()` reads `HF_ENDPOINT` verbatim; use the normalized value.
-    let mut builder = ApiBuilder::from_env()
-        .with_endpoint(hf_endpoint())
-        .with_progress(false);
-    if let Some(tok) = token {
-        builder = builder.with_token(Some(tok));
-    }
-    finish_api_builder(builder)
-}
-
-fn finish_api_builder(builder: ApiBuilder) -> Result<Api> {
-    builder
-        .build()
-        .map_err(|err| anyhow!("Failed to initialize Hugging Face API client: {err}"))
-}
-
-/// Open the [`Repo`] handle for the requested model + revision.
-fn build_repo_handle(repo_id: &str, revision: Option<&str>) -> Repo {
-    match revision {
-        Some(rev) => Repo::with_revision(repo_id.to_string(), RepoType::Model, rev.to_string()),
-        None => Repo::new(repo_id.to_string(), RepoType::Model),
-    }
-}
-
 /// Resolve the HuggingFace endpoint base URL.
 ///
 /// Respects `HF_ENDPOINT` env var (allows using a mirror), otherwise defaults
@@ -403,12 +369,10 @@ fn is_insecure_endpoint_opt_out() -> bool {
 /// Env var pointing at a PEM file of additional CA certificates to trust,
 /// on top of (not instead of) the active TLS backend's default roots.
 ///
-/// The direct download and media clients are built independently from the
-/// `hf-hub` manifest client. Cargo feature unification currently makes both
-/// native-tls and rustls available to `reqwest`, so callers must not depend on
-/// a particular backend discovering a custom OS root. This explicit bundle
-/// gives both direct clients deterministic, scoped trust without weakening or
-/// replacing their default trust anchors.
+/// It applies to every Hub request (manifest and files) and to the media
+/// client. rustls already verifies against the OS trust store, so this is for
+/// hosts where the custom root is not installed there. It adds trust anchors
+/// and never replaces the default ones.
 const EXTRA_CA_CERTS_ENV: &str = "MLXCEL_EXTRA_CA_CERTS";
 
 /// Generous upper bound for an operator-provided CA bundle.
@@ -583,12 +547,12 @@ fn file_url(endpoint: &str, repo_id: &str, revision: &str, filename: &str) -> St
 fn repo_info_url(endpoint: &str, repo_id: &str, revision: &str) -> String {
     let endpoint = endpoint.trim_end_matches('/');
     let repo_enc = encode_path_segments(repo_id);
-    let rev_enc = encode_path_segments(revision);
-    format!("{endpoint}/api/models/{repo_enc}/revision/{rev_enc}?blobs=true")
+    // One segment: the API answers 404 for `refs/pr/1` unless its slashes are
+    // encoded, unlike the `resolve` URLs of `file_url`.
+    let rev_enc = utf8_percent_encode(revision, SEGMENT_ENCODE_SET);
+    format!("{endpoint}/api/models/{repo_enc}/revision/{rev_enc}")
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, serde::Deserialize)]
 struct HubRepoInfo {
     sha: String,
@@ -596,8 +560,6 @@ struct HubRepoInfo {
     siblings: Vec<HubSibling>,
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, serde::Deserialize)]
 struct HubSibling {
     rfilename: String,
@@ -607,8 +569,6 @@ struct HubSibling {
     lfs: Option<HubLfs>,
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, serde::Deserialize)]
 struct HubLfs {
     #[serde(default)]
@@ -617,8 +577,6 @@ struct HubLfs {
     size: Option<u64>,
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct SelectedDownloadFile {
     filename: String,
@@ -626,8 +584,6 @@ struct SelectedDownloadFile {
     sha256: Option<String>,
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 impl SelectedDownloadFile {
     fn from_sibling(repo_id: &str, sibling: &HubSibling) -> Result<Self> {
         validate_manifest_filename(repo_id, &sibling.rfilename)?;
@@ -680,28 +636,21 @@ fn build_reqwest_client(token: Option<&str>, enforce_https: bool) -> Result<reqw
     builder.build().context("Failed to create HTTP client")
 }
 
-async fn fetch_anonymous_repo_info(
+/// Fetch and parse repository metadata from `url`, bounded by
+/// [`MAX_HF_METADATA_BYTES`]. The caller words the HTTP status.
+async fn fetch_repo_info(
     client: &reqwest::Client,
-    endpoint: &str,
+    url: &str,
     repo_id: &str,
-    revision: &str,
-) -> Result<HubRepoInfo> {
-    let url = repo_info_url(endpoint, repo_id, revision);
+) -> std::result::Result<HubRepoInfo, HubRequestError> {
     let response = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .with_context(|| format!("HTTP request failed for repository metadata '{repo_id}'"))?;
     let status = response.status();
     if !status.is_success() {
-        let code = status.as_u16();
-        return Err(match code {
-            401 | 403 => anyhow!(
-                "Repository '{repo_id}' requires authentication, is gated, or is private; WebUI downloads use anonymous public Hub access only"
-            ),
-            404 => anyhow!("Repository '{repo_id}' or revision '{revision}' was not found"),
-            _ => anyhow!("HTTP {code} while fetching repository metadata for '{repo_id}'"),
-        });
+        return Err(HubRequestError::Status(status.as_u16()));
     }
 
     let mut body = Vec::new();
@@ -713,12 +662,39 @@ async fn fetch_anonymous_repo_info(
         if body.len().saturating_add(chunk.len()) > MAX_HF_METADATA_BYTES {
             return Err(anyhow!(
                 "Repository metadata for '{repo_id}' exceeds the mlxcel {MAX_HF_METADATA_BYTES}-byte safety limit"
-            ));
+            )
+            .into());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<HubRepoInfo>(&body)
-        .with_context(|| format!("Failed to parse HuggingFace repository metadata for '{repo_id}'"))
+    Ok(
+        serde_json::from_slice::<HubRepoInfo>(&body).with_context(|| {
+            format!("Failed to parse HuggingFace repository metadata for '{repo_id}'")
+        })?,
+    )
+}
+
+async fn fetch_anonymous_repo_info(
+    client: &reqwest::Client,
+    endpoint: &str,
+    repo_id: &str,
+    revision: &str,
+) -> Result<HubRepoInfo> {
+    let url = format!("{}?blobs=true", repo_info_url(endpoint, repo_id, revision));
+    fetch_repo_info(client, &url, repo_id)
+        .await
+        .map_err(|err| match err {
+            HubRequestError::Status(401 | 403) => anyhow!(
+                "Repository '{repo_id}' requires authentication, is gated, or is private; WebUI downloads use anonymous public Hub access only"
+            ),
+            HubRequestError::Status(404) => {
+                anyhow!("Repository '{repo_id}' or revision '{revision}' was not found")
+            }
+            HubRequestError::Status(code) => {
+                anyhow!("HTTP {code} while fetching repository metadata for '{repo_id}'")
+            }
+            HubRequestError::Other(err) => err,
+        })
 }
 
 fn fetch_anonymous_repo_info_blocking(
@@ -726,15 +702,147 @@ fn fetch_anonymous_repo_info_blocking(
     revision: Option<&str>,
 ) -> Result<HubRepoInfo> {
     let endpoint = hf_endpoint();
-    let requested_revision = revision.unwrap_or("main");
-    let rt = tokio::runtime::Runtime::new().context("Failed to create tokio runtime")?;
     let client = build_reqwest_client(None, false)?;
-    rt.block_on(fetch_anonymous_repo_info(
+    block_on_worker(fetch_anonymous_repo_info(
         &client,
         &endpoint,
         repo_id,
-        requested_revision,
+        revision.unwrap_or("main"),
     ))
+}
+
+/// Fetch the manifest of `repo_id`, sending `token` when there is one.
+///
+/// `MLXCEL_EXTRA_CA_CERTS` and the plaintext-endpoint refusal apply here as
+/// they do to the file requests.
+fn fetch_manifest_blocking(
+    repo_id: &str,
+    revision: Option<&str>,
+    token: Option<&str>,
+) -> Result<HubRepoInfo> {
+    let endpoint = hf_endpoint();
+    require_secure_endpoint_for_token(&endpoint, token)?;
+    let enforce_https = token.is_some() && !is_insecure_endpoint_opt_out();
+    let client = build_reqwest_client(token, enforce_https)?;
+    let url = repo_info_url(&endpoint, repo_id, revision.unwrap_or("main"));
+    block_on_worker(async {
+        fetch_repo_info(&client, &url, repo_id)
+            .await
+            .map_err(|err| map_hf_error(err, repo_id, revision))
+    })
+}
+
+/// Run `future` to completion on its own thread and runtime.
+///
+/// Tokio aborts when `block_on` runs on a thread that already drives a runtime
+/// (issue #463), and these requests are reached from sync and async callers.
+fn block_on_worker<T: Send>(future: impl Future<Output = Result<T>> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("mlxcel-hub-request".to_string())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("Failed to create tokio runtime")?
+                    .block_on(future)
+            })
+            .context("Failed to spawn the Hub request thread")?;
+        match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// Download `filename` at `main` of the public repo `repo_id` into the
+/// HuggingFace cache layout under `hub`, returning its path there.
+///
+/// A copy that `refs/main` already points at is reused without a request. A
+/// fetched file is written as a regular file in `snapshots/<commit>/`, which HF
+/// tooling reads like its own `blobs` links, and which needs no symlink
+/// privilege on Windows. Sends no credentials.
+fn fetch_into_hub_cache(
+    endpoint: &str,
+    hub: &Path,
+    repo_id: &str,
+    filename: &str,
+) -> Result<PathBuf> {
+    let repo = hub.join(store::hf_repo_folder(repo_id));
+    let ref_file = repo.join("refs").join("main");
+    if let Ok(commit) = fs::read_to_string(&ref_file)
+        && is_commit_hash(commit.trim())
+    {
+        let cached = repo.join("snapshots").join(commit.trim()).join(filename);
+        if cached.is_file() {
+            return Ok(cached);
+        }
+    }
+
+    let client = build_reqwest_client(None, endpoint.starts_with("https://"))?;
+    let (commit, bytes) = block_on_worker(async {
+        let info = fetch_anonymous_repo_info(&client, endpoint, repo_id, "main").await?;
+        // Both values come from the network and the commit becomes a path.
+        if !is_commit_hash(&info.sha) {
+            return Err(anyhow!(
+                "Repository metadata for '{repo_id}' has an invalid commit id {:?}",
+                info.sha
+            ));
+        }
+        let sibling = info
+            .siblings
+            .iter()
+            .find(|sibling| sibling.rfilename == filename)
+            .ok_or_else(|| anyhow!("Repository '{repo_id}' has no file '{filename}'"))?;
+        let selected = SelectedDownloadFile::from_sibling(repo_id, sibling)?;
+        let bytes = client
+            .get(file_url(endpoint, repo_id, &info.sha, filename))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("Failed to download {filename} from {repo_id}"))?
+            .bytes()
+            .await
+            .with_context(|| format!("Failed to download {filename} from {repo_id}"))?;
+        validate_downloaded_size(filename, selected.expected_size, bytes.len() as u64)?;
+        verify_downloaded_sha256(
+            filename,
+            selected.sha256.as_deref(),
+            &Sha256::digest(&bytes),
+        )?;
+        Ok((info.sha, bytes))
+    })?;
+
+    let cached = repo.join("snapshots").join(&commit).join(filename);
+    write_atomically(&cached, &bytes)?;
+    write_atomically(&ref_file, commit.as_bytes())?;
+    Ok(cached)
+}
+
+/// Whether `value` is a full git commit id, so it is safe as a path component.
+fn is_commit_hash(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Write `bytes` to `dest` through a sibling temporary file and a rename, so a
+/// concurrent reader never sees a partial file. Creates parent directories.
+fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", dest.display()))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    let partial = parent.join(format!(
+        ".mlxcel-partial.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = fs::write(&partial, bytes).and_then(|()| fs::rename(&partial, dest));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written.with_context(|| format!("Failed to write {}", dest.display()))
 }
 
 /// Download a single file via reqwest streaming, ticking the per-file and
@@ -1086,8 +1194,6 @@ fn validate_downloaded_size(
     Ok(())
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 fn validate_sha256_hex(filename: &str, hash: &str) -> Result<String> {
     if hash.len() != 64 || !hash.as_bytes().iter().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(anyhow!(
@@ -1097,8 +1203,6 @@ fn validate_sha256_hex(filename: &str, hash: &str) -> Result<String> {
     Ok(hash.to_ascii_lowercase())
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 fn sha256_hex(digest: impl AsRef<[u8]>) -> String {
     let bytes = digest.as_ref();
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1109,8 +1213,6 @@ fn sha256_hex(digest: impl AsRef<[u8]>) -> String {
     out
 }
 
-// Read only by the directory-fd-anchored download (`cfg(unix)`).
-#[cfg_attr(not(unix), allow(dead_code))]
 fn verify_downloaded_sha256(filename: &str, expected: Option<&str>, actual: &[u8]) -> Result<()> {
     let Some(expected) = expected else {
         return Ok(());
@@ -1145,12 +1247,7 @@ pub fn probe_repo_with_token_mode(
         return fetch_anonymous_repo_info_blocking(&repo_id, revision).map(|_| ());
     }
     let token = resolve_token_with_mode(None, token_mode);
-    let api = build_api(token)?;
-    let repo = build_repo_handle(repo_id, revision);
-    api.repo(repo)
-        .info()
-        .map(|_| ())
-        .map_err(|err| map_hf_error(err, repo_id, revision, None))
+    fetch_manifest_blocking(repo_id, revision, token.as_deref()).map(|_| ())
 }
 
 /// Download a HuggingFace model repository snapshot into a local directory.
@@ -1595,10 +1692,6 @@ fn download_repo_blocking(opts: DownloadOptions, hooks: DownloadHooks) -> Result
     // in front of an internal HTTP mirror on a trusted network.
     require_secure_endpoint_for_token(&endpoint, token.as_deref())?;
 
-    let api = build_api(token.clone())?;
-    let repo = build_repo_handle(&opts.repo_id, opts.revision.as_deref());
-    let api_repo = api.repo(repo);
-
     println!(
         "[mlxcel download] repo={} revision={} dest={}",
         opts.repo_id,
@@ -1606,9 +1699,7 @@ fn download_repo_blocking(opts: DownloadOptions, hooks: DownloadHooks) -> Result
         local_dir.display(),
     );
 
-    let info = api_repo
-        .info()
-        .map_err(|err| map_hf_error(err, &opts.repo_id, opts.revision.as_deref(), None))?;
+    let info = fetch_manifest_blocking(&opts.repo_id, opts.revision.as_deref(), token.as_deref())?;
     let requested_revision = opts.revision.as_deref().unwrap_or("main").to_string();
     let resolved_revision = info.sha.clone();
     if info.siblings.len() > MAX_HF_SIBLINGS {
@@ -1707,9 +1798,9 @@ fn download_repo_blocking(opts: DownloadOptions, hooks: DownloadHooks) -> Result
 
     let revision = resolved_revision.as_str();
 
-    // Build per-file sizes map for accurate bar lengths. `hf-hub 0.5` does
-    // not expose per-file sizes in the manifest (Siblings only has `rfilename`),
-    // so we issue concurrent HEAD requests here. L6: previously
+    // Build per-file sizes map for accurate bar lengths. The
+    // manifest request does not ask for per-file sizes (`blobs=true`), so we
+    // issue concurrent HEAD requests here. L6: previously
     // sequential (N RTTs before the first byte streamed); now bounded-parallel
     // via `futures::stream::iter(...).buffer_unordered(8)` so total pre-stream
     // wallclock is roughly one RTT for a small repo. 8 is well below any HF

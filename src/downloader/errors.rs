@@ -12,135 +12,87 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Translate raw `hf-hub` errors into actionable messages for end users.
+//! Translate failed Hub requests into actionable messages for end users.
 
 use anyhow::{Error as AnyError, anyhow};
-use hf_hub::api::sync::ApiError;
 
-/// Map a raw `hf-hub` [`ApiError`] into a user-facing [`anyhow::Error`].
-///
-/// `repo_id`, `revision`, and the optional `filename` add the context the
-/// downloader knows but `hf-hub` does not. The status-code heuristics handle
-/// the most common HTTP failure modes (auth, not-found) so that the user gets
-/// a one-line action item instead of a stack of inner errors.
-pub fn map_hf_error(
-    err: ApiError,
+/// Why a repository metadata request failed.
+#[derive(Debug)]
+pub(super) enum HubRequestError {
+    /// The Hub answered with a non-success HTTP status.
+    Status(u16),
+    /// No usable answer: connection, body, or parse failure.
+    Other(AnyError),
+}
+
+impl From<AnyError> for HubRequestError {
+    fn from(err: AnyError) -> Self {
+        Self::Other(err)
+    }
+}
+
+/// Word a failed manifest request for the user, with a one-line action for the
+/// common HTTP failures (auth, not found, rate limit, server error).
+pub(super) fn map_hf_error(
+    err: HubRequestError,
     repo_id: &str,
     revision: Option<&str>,
-    filename: Option<&str>,
 ) -> AnyError {
     let rev = revision.unwrap_or("main");
-    let context_prefix = match filename {
-        Some(f) => format!("repo '{repo_id}' (rev '{rev}'), file '{f}'"),
-        None => format!("repo '{repo_id}' (rev '{rev}')"),
-    };
-
-    if let Some(status) = http_status_from(&err) {
-        match status {
-            401 | 403 => {
-                return anyhow!(
-                    "{context_prefix}: authentication failed (HTTP {status}). \
-                     Pass --token or set HF_TOKEN / HUGGING_FACE_HUB_TOKEN if the repo is gated."
-                );
-            }
-            404 => {
-                return anyhow!(
-                    "{context_prefix}: not found (HTTP 404). \
-                     Verify the repository id and that revision '{rev}' exists."
-                );
-            }
-            429 => {
-                return anyhow!(
-                    "{context_prefix}: rate-limited by Hugging Face (HTTP 429). \
-                     Retry after a short delay or set HF_TOKEN to use an authenticated quota."
-                );
-            }
-            500..=599 => {
-                return anyhow!(
-                    "{context_prefix}: Hugging Face server error (HTTP {status}). \
-                     This is usually transient — retry shortly."
-                );
-            }
-            _ => {}
-        }
+    let context_prefix = format!("repo '{repo_id}' (rev '{rev}')");
+    match err {
+        HubRequestError::Status(status @ (401 | 403)) => anyhow!(
+            "{context_prefix}: authentication failed (HTTP {status}). \
+             Pass --token or set HF_TOKEN / HUGGING_FACE_HUB_TOKEN if the repo is gated."
+        ),
+        HubRequestError::Status(404) => anyhow!(
+            "{context_prefix}: not found (HTTP 404). \
+             Verify the repository id and that revision '{rev}' exists."
+        ),
+        HubRequestError::Status(429) => anyhow!(
+            "{context_prefix}: rate-limited by Hugging Face (HTTP 429). \
+             Retry after a short delay or set HF_TOKEN to use an authenticated quota."
+        ),
+        HubRequestError::Status(status @ 500..=599) => anyhow!(
+            "{context_prefix}: Hugging Face server error (HTTP {status}). \
+             This is usually transient, retry shortly."
+        ),
+        HubRequestError::Status(status) => anyhow!("{context_prefix}: HTTP {status}"),
+        HubRequestError::Other(err) => anyhow!("{context_prefix}: {err:#}"),
     }
-
-    anyhow!("{context_prefix}: {err}")
-}
-
-/// Best-effort extraction of an HTTP status code from an [`ApiError`].
-///
-/// `hf-hub` 0.5 wraps `ureq::Error` inside `RequestError(Box<ureq::Error>)`.
-/// We do not depend on `ureq` directly, so we recover the status code from
-/// the error's `Display` representation. `ureq::Error::StatusCode(code)`
-/// formats as `"http status: <code>"` (see ureq 3.x), and the legacy 2.x
-/// variants format with `"status code <code>"`. Both are matched here so
-/// the helper survives a future hf-hub minor bump.
-fn http_status_from(err: &ApiError) -> Option<u16> {
-    let s = err.to_string();
-    parse_status_from_message(&s)
-}
-
-fn parse_status_from_message(message: &str) -> Option<u16> {
-    for needle in [
-        "http status: ",
-        "http status ",
-        "status code ",
-        "status code: ",
-        "status: ",
-    ] {
-        if let Some(idx) = message.to_ascii_lowercase().find(needle) {
-            let tail = &message[idx + needle.len()..];
-            if let Some(num) = tail.split(|c: char| !c.is_ascii_digit()).next()
-                && let Ok(parsed) = num.parse::<u16>()
-                && (100..=599).contains(&parsed)
-            {
-                return Some(parsed);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_status_from_message;
+    use super::{HubRequestError, map_hf_error};
 
-    #[test]
-    fn parses_ureq_3x_format() {
-        assert_eq!(
-            parse_status_from_message("request error: http status: 404"),
-            Some(404)
-        );
+    fn message(err: HubRequestError) -> String {
+        format!("{}", map_hf_error(err, "owner/repo", Some("v1")))
     }
 
     #[test]
-    fn parses_legacy_status_code_format() {
-        assert_eq!(
-            parse_status_from_message("request error: status code 401"),
-            Some(401)
-        );
+    fn common_statuses_name_the_repo_and_an_action() {
+        for (status, expected) in [
+            (401, "Pass --token or set HF_TOKEN"),
+            (403, "Pass --token or set HF_TOKEN"),
+            (404, "revision 'v1' exists"),
+            (429, "Retry after a short delay"),
+            (503, "retry shortly"),
+        ] {
+            let text = message(HubRequestError::Status(status));
+            assert!(text.contains("repo 'owner/repo' (rev 'v1')"), "{text}");
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]
-    fn parses_authentication_failure() {
-        assert_eq!(
-            parse_status_from_message("HTTP status: 403 Forbidden"),
-            Some(403)
+    fn other_failures_keep_their_cause() {
+        assert!(message(HubRequestError::Status(418)).ends_with("HTTP 418"));
+        let text = message(anyhow::anyhow!("connection refused").into());
+        assert!(
+            text.contains("owner/repo") && text.contains("connection refused"),
+            "{text}"
         );
-    }
-
-    #[test]
-    fn returns_none_for_non_http_errors() {
-        assert_eq!(
-            parse_status_from_message("I/O error: connection refused"),
-            None
-        );
-    }
-
-    #[test]
-    fn rejects_out_of_range_codes() {
-        assert_eq!(parse_status_from_message("status: 999"), None);
-        assert_eq!(parse_status_from_message("status: 99"), None);
     }
 }

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSettingInput, type SettingKind, type SettingSpec } from '../../api/settings';
 import { groupLiveSettings, liveSettingGroup, stagedDefault } from './live-settings';
 import { SettingControl, settingLabel } from './setting-control';
+import { isDisabled } from '../../design-system/disabled';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -106,7 +107,7 @@ describe('SettingControl maps each schema kind to its control', () => {
     setValue(field, 'null');
     expect(control.draft()).toBe('null');
     expect(field.value).toBe('null');
-    expect(field.disabled).toBe(false);
+    expect(isDisabled(field)).toBe(false);
     expect(host.querySelector('[data-testid="setting-payload-unset"]')).toBeNull();
   });
 
@@ -115,7 +116,7 @@ describe('SettingControl maps each schema kind to its control', () => {
     const [number, unset] = [host.querySelector<HTMLInputElement>('input[type="number"]'), host.querySelector<HTMLInputElement>('[data-testid="setting-default_seed-unset"]')];
     expect(unset?.checked).toBe(true);
     expect(number?.value).toBe('');
-    expect(number?.disabled).toBe(true);
+    expect(number && isDisabled(number)).toBe(true);
     expect(host.innerHTML).not.toMatch(/\bnull\b/);
   });
 

@@ -157,7 +157,7 @@ function restoreModalFocus(dialog: HTMLDialogElement, target: HTMLElement | null
   if (document.querySelector('dialog[open]')) return;
   const usable = (element: HTMLElement | null): element is HTMLElement => !!element?.isConnected && element !== document.body && !element.matches(':disabled, [aria-disabled="true"]') && !element.closest('[inert], [hidden]');
   if (usable(target)) { target.focus(); return; }
-  const fallback = document.querySelector<HTMLElement>('[data-dialog-focus-fallback]') ?? document.querySelector<HTMLElement>('main button:not(:disabled)');
+  const fallback = document.querySelector<HTMLElement>('[data-dialog-focus-fallback]') ?? document.querySelector<HTMLElement>('main button:not(:disabled, [aria-disabled="true"])');
   if (usable(fallback)) fallback.focus();
 }
 

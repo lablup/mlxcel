@@ -9,6 +9,7 @@ import { globalShortcuts } from './design-system/shell';
 import { consumeNewConversationRequest } from './features/chat/session';
 import { entries, t } from './i18n/catalog';
 import { WebUiProvider } from './state';
+import { isDisabled } from './design-system/disabled';
 
 // Split routes (Chat, Activity, Settings, the gallery) render without suspending once loaded.
 beforeAll(async () => { await preloadRoutes(); });
@@ -172,7 +173,7 @@ describe('mlxcel WebUI shell', () => {
     expect(submitted).toContain('recover');
     act(() => root?.render(<LoginView title="Login" body="Use local key" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" error="Denied" busy onSubmit={(token) => submitted.push(token)} testId="login-view" />));
     const busyInput = document.querySelector<HTMLInputElement>('input[type="password"]');
-    expect(busyInput?.disabled).toBe(true);
+    expect(busyInput && isDisabled(busyInput)).toBe(true);
     expect(busyInput?.getAttribute('aria-invalid')).toBe('true');
     act(() => document.querySelector<HTMLFormElement>('[data-testid="login-view"]')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(submitted.filter((value) => value === '')).toHaveLength(0);
