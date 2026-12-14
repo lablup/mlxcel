@@ -185,6 +185,25 @@ fn a_panic_while_projecting_does_not_disable_the_cache() {
     assert_eq!(cache.heavy_metadata_probe_count(), 1);
 }
 
+/// Waits, bounded, until `count` blocking tasks have started.
+async fn wait_for_started(started: &AtomicUsize, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while started.load(Ordering::SeqCst) < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {} of {count} tasks started",
+            started.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Gives surplus tasks time to start wrongly, so that a count that must not
+/// grow is checked after the fact. A slow machine can only hide a failure here.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
 /// Requests that pile up during a projection must not use up the blocking pool,
 /// even when their clients are gone, and a cached entry must still answer.
 #[tokio::test]
@@ -228,13 +247,14 @@ async fn waiting_requests_hold_a_bounded_number_of_blocking_threads() {
     is_locked.await.unwrap();
 
     let abandoned: Vec<_> = (0..MAX_COLD_REQUESTS * 4).map(|_| request(&cold)).collect();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_started(&started, MAX_COLD_REQUESTS).await;
+    settle().await;
     assert_eq!(started.load(Ordering::SeqCst), MAX_COLD_REQUESTS);
     for request in &abandoned {
         request.abort();
     }
     let last = request(&cold);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    settle().await;
     assert_eq!(started.load(Ordering::SeqCst), MAX_COLD_REQUESTS);
 
     let hit = tokio::time::timeout(wait, request(&warm)).await;
