@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use mlxcel_core::weights::weight_footprint_bytes;
 use serde_json::Value;
 
 use super::LOOP_DEPTHS;
@@ -116,7 +117,13 @@ impl Checkpoint {
         if let Some(mut draft) = draft {
             let dir = root.join(DRAFTER_DIR);
             let fits = LmShape::read(&checkpoint.lm, options.loop_depth)
-                .and_then(|lm| check_drafter(&dir, &draft, lm));
+                .and_then(|lm| check_drafter(&dir, &draft, lm))
+                // The memory estimate needs it.
+                .and_then(|()| {
+                    weight_footprint_bytes(&dir)
+                        .map(drop)
+                        .ok_or_else(|| "drafter: cannot read the size of its weights".to_string())
+                });
             match fits {
                 Ok(()) => {
                     // At the language model's precision, as upstream.

@@ -213,7 +213,9 @@ fn with_configs(drafter: bool) -> tempfile::TempDir {
     if drafter {
         let config = crate::musicgen::ace_music::stages::drafter_test_support::config(64);
         write(dir.path(), "drafter/config.json", &config.to_string());
-        write(dir.path(), "drafter/model.safetensors", "");
+        // An empty header.
+        let header = "\u{2}\0\0\0\0\0\0\0{}";
+        write(dir.path(), "drafter/model.safetensors", header);
     }
     dir
 }
@@ -271,12 +273,18 @@ fn an_unusable_drafter_is_refused_only_when_asked_for() {
     );
     let damaged = with_configs(true);
     write(damaged.path(), index, "{");
-    for dir in [&partial, &damaged] {
+    let cut = with_configs(true);
+    write(cut.path(), "drafter/model.safetensors", "short");
+    let absurd = with_configs(true);
+    let mut config = crate::musicgen::ace_music::stages::drafter_test_support::config(64);
+    config["head_dim"] = serde_json::json!(u64::MAX);
+    write(absurd.path(), "drafter/config.json", &config.to_string());
+    for dir in [&partial, &damaged, &cut, &absurd] {
         Checkpoint::open(dir.path(), &draft("on"))
             .map(drop)
             .expect_err("refused");
     }
-    for dir in [&missing, &unfit, &partial, &damaged] {
+    for dir in [&missing, &unfit, &partial, &damaged, &cut, &absurd] {
         let plain = Checkpoint::open(dir.path(), &MusicLoadOptions::default()).expect("plain");
         assert_eq!(plain.drafter, None);
     }

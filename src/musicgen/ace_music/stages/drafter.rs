@@ -25,6 +25,7 @@ use std::path::Path;
 use mlxcel_core::drafter::dflash::drafter::read_drafter;
 use mlxcel_core::drafter::dflash::model::DRAFTER_GROUP_SIZE;
 use mlxcel_core::drafter::dflash::restricted::{RestrictedDraft, RestrictedHead};
+use mlxcel_core::drafter::dflash::tensors::{check_dspark_dimensions, take_dspark_tensors};
 use mlxcel_core::drafter::dflash::{DFlashConfig, DFlashDraftModel};
 use mlxcel_core::weights::quantize_matrices_in_place;
 
@@ -102,6 +103,7 @@ fn read_checked(dir: &Path, options: &DraftOptions, lm: LmShape) -> Result<Check
     }
     config.target_layer_ids.clone_from(&taps);
     config.num_target_layers = Some(lm.visits);
+    check_dspark_dimensions(&config).map_err(named)?;
     Ok(Checked { config, taps })
 }
 
@@ -126,7 +128,10 @@ impl LmDrafter {
     ) -> Result<Self, String> {
         let named = |error: String| format!("drafter: {error}");
         let Checked { config, taps } = read_checked(dir, options, lm)?;
-        let (_, mut weights) = read_drafter(dir).map_err(|error| named(error.to_string()))?;
+        let (_, weights) = read_drafter(dir).map_err(|error| named(error.to_string()))?;
+        // A drafter is used without being asked for, so no shape in its files
+        // may reach MLX unchecked.
+        let mut weights = take_dspark_tensors(weights, &config).map_err(named)?;
         if let Some(bits) = options.bits {
             quantize_matrices_in_place(&mut weights, DRAFTER_GROUP_SIZE, bits).map_err(named)?;
         }
@@ -139,16 +144,7 @@ impl LmDrafter {
                 heads.push((stage, head));
             }
         }
-        let expected = taps.len() * lm.width;
         let model = DFlashDraftModel::from_weights(&weights, config).map_err(named)?;
-        if model.context_features() != expected {
-            return Err(named(format!(
-                "its fc reads {} features, not {} visits of {}",
-                model.context_features(),
-                taps.len(),
-                lm.width
-            )));
-        }
         Ok(Self {
             follower: StageDrafter::new(model).map_err(named)?,
             taps,

@@ -124,3 +124,21 @@ fn missing_files_and_tensors_are_refused() {
         assert!(load(&drafter, &options(1, 0, 0), lm(2)).is_err(), "{name}");
     }
 }
+
+/// MLX would throw on any of these while it builds a round, which ends the
+/// process.
+#[test]
+fn tensors_that_do_not_fit_the_config_are_refused() {
+    let names: Vec<String> = Drafter::new(VOCABULARY, 1).weights.into_keys().collect();
+    for name in names {
+        let mut drafter = Drafter::new(VOCABULARY, 1);
+        let mut shape = mlxcel_core::array_shape(&drafter.weights[&name]);
+        *shape.last_mut().expect("an axis") += 1;
+        let wrong = mlxcel_core::zeros(&shape, mlxcel_core::dtype::BFLOAT16);
+        drafter.weights.insert(name.clone(), wrong);
+        let error = load(&drafter, &options(1, 0, 0), lm(2))
+            .err()
+            .expect("refused");
+        assert!(error.contains(&name), "{error}");
+    }
+}

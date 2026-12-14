@@ -447,6 +447,29 @@ fn a_caller_can_cancel_between_rounds() {
     assert!(lm.is_released());
     assert_eq!(lm.take_counts(), DraftCounts::default(), "of no later song");
     assert!(lm.round(5, 1, &step(&ask)).is_err(), "nothing to continue");
+    // Neither the cancelled stage nor the failed round reaches the next song.
+    assert_eq!(ask.run(&mut lm), ask.run(&mut stage_lm_at(Some(1))));
+}
+
+/// Weights that are not numbers cost proposals, never the text.
+#[test]
+fn a_drafter_without_numbers_changes_nothing() {
+    let _guard = mlx_test_guard();
+    let mut plain = stage_lm_at(Some(1));
+    for rule in [DraftRule::Greedy, DraftRule::Coupled] {
+        let mut drafter = Drafter::new(FIRST_MUSIC + MUSIC_CODES, 3);
+        for weight in drafter.weights.values_mut() {
+            *weight = mlxcel_core::multiply_scalar(weight, f32::NAN);
+        }
+        let mut lm = stage_lm_at(Some(1));
+        lm.load_drafter(drafter.write().path(), &options(4, rule), &token_ids())
+            .expect("drafter");
+        for stage in STAGES {
+            let ask = Ask::new(stage, 12, 2);
+            assert_eq!(ask.run(&mut lm), ask.run(&mut plain), "{stage:?} {rule:?}");
+            assert!(lm.take_counts().rounds > 0, "{stage:?} {rule:?}");
+        }
+    }
 }
 
 fn step<'a>(ask: &'a Ask<'_>) -> Step<'a, SongStage> {

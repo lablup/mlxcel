@@ -22,6 +22,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use mlxcel_core::cache::KVCacheMode;
+use mlxcel_core::drafter::dflash::DFlashConfig;
 use mlxcel_core::weights::{safetensors_bytes_where, weight_footprint_bytes};
 
 use super::checkpoint::Checkpoint;
@@ -115,31 +116,25 @@ fn caches(lm: &Path, depth: Option<usize>, tokens: u64) -> Result<u64> {
 /// layers of keys and values, and the states of a prompt it has not read yet.
 fn drafter(dir: &Path, options: &DraftOptions, tokens: u64) -> Result<(u64, u64)> {
     const VALUE_BYTES: u64 = 2;
-    let Some(config) = read_config(dir) else {
-        bail!("cannot read the drafter's config.json");
-    };
-    let field = |name: &str| {
-        config
-            .get(name)
-            .and_then(serde_json::Value::as_u64)
-            .with_context(|| format!("the drafter's config.json has no {name}"))
-    };
+    // As the drafter's loader reads it, with its defaults.
+    let config = read_config(dir).context("cannot read the drafter's config.json")?;
+    let config = DFlashConfig::from_json(&config).map_err(anyhow::Error::msg)?;
     let stored = weight_footprint_bytes(dir).context("cannot read the size of the drafter")?;
     let held = |bytes: u64| match options.bits {
         // Affine in groups of 64, as in `weights`.
         Some(bits) => bytes.saturating_mul(2 * bits as u64 + 1) / 32,
         None => bytes,
     };
-    let width = field("hidden_size")?;
+    let width = config.hidden_size as u64;
     // The music stage's rows of both output matrices are a copy.
     let rows = if options.music > 0 {
-        let columns = width.saturating_add(field("markov_rank")?);
+        let columns = width.saturating_add(config.markov_rank as u64);
         (MUSIC_ROWS * VALUE_BYTES).saturating_mul(columns)
     } else {
         0
     };
-    let attention = field("num_key_value_heads")?.saturating_mul(field("head_dim")?);
-    let per_token = field("num_hidden_layers")?
+    let attention = (config.num_key_value_heads as u64).saturating_mul(config.head_dim as u64);
+    let per_token = (config.num_hidden_layers as u64)
         .saturating_mul(2)
         .saturating_mul(attention)
         .saturating_add(width)

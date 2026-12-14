@@ -128,7 +128,10 @@ impl StageLm {
             width.first().copied().unwrap_or(0) as usize,
             self.rows as usize,
         );
-        let drafter = LmDrafter::load(dir, options, shape, ids)?;
+        let loaded = LmDrafter::load(dir, options, shape, ids);
+        // The tensors as stored, of which quantizing leaves gigabytes.
+        mlxcel_core::clear_memory_cache();
+        let drafter = loaded?;
         self.model.check_taps(drafter.taps())?;
         self.drafter = Some(drafter);
         Ok(())
