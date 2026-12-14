@@ -226,3 +226,10 @@ async fn a_speech_engine_streams_no_music() {
         Err(AudioModelError::KindNotLoaded(AudioModelKind::Music))
     ));
 }
+
+#[tokio::test]
+async fn a_timeout_longer_than_the_clock_is_none() {
+    let _guard = mlx_test_guard();
+    let (worker, _) = worker(1, Duration::MAX);
+    start(&worker, "song").await.expect("a start");
+}

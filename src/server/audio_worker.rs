@@ -359,7 +359,8 @@ impl AudioWorker {
         &self,
         request: MusicRequest,
     ) -> Result<AudioReply, AudioModelError> {
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        // A timeout too long for the clock is none, as it is for a whole song.
+        let deadline = tokio::time::Instant::now().checked_add(self.request_timeout);
         let (producer, reply) =
             AudioReply::pipe(REPLY_LIMITS, deadline, Arc::clone(&self.stopping));
         self.dispatch_music(MusicJob {

@@ -209,6 +209,8 @@ impl Shared {
         self.wake(state);
     }
 
+    /// Release `state`, then wake both sides. Whatever a waker runs may need the
+    /// lock.
     fn wake(&self, mut state: MutexGuard<'_, State>) {
         let waker = state.waker.take();
         drop(state);
@@ -270,9 +272,7 @@ impl ReplyProducer {
         let mut state = self.shared.lock();
         if state.format.is_none() && state.end.is_none() {
             state.format = Some(format);
-            if let Some(waker) = state.waker.take() {
-                waker.wake();
-            }
+            self.shared.wake(state);
         }
     }
 
@@ -305,9 +305,7 @@ impl ReplyProducer {
                     .0;
             }
             state.push(chunk);
-            if let Some(waker) = state.waker.take() {
-                waker.wake();
-            }
+            self.shared.wake(state);
         }
         Ok(())
     }
@@ -343,13 +341,13 @@ pub struct AudioReply {
 
 impl AudioReply {
     /// A reply that a worker fills, and the worker's end of it. `deadline`
-    /// covers the worker up to [`ReplyProducer::finish`]; `stopping` is set
-    /// when the worker is asked to exit.
+    /// covers the worker up to [`ReplyProducer::finish`], without end when it
+    /// is `None`; `stopping` is set when the worker is asked to exit.
     ///
     /// Call it within a Tokio runtime.
     pub(crate) fn pipe(
         limits: ReplyLimits,
-        deadline: Instant,
+        deadline: Option<Instant>,
         stopping: Arc<AtomicBool>,
     ) -> (ReplyProducer, Self) {
         let shared = Shared::new(limits, State::default());
@@ -357,7 +355,7 @@ impl AudioReply {
             shared: Arc::clone(&shared),
             stopping,
         };
-        (producer, Self::over(shared, Some(deadline), false))
+        (producer, Self::over(shared, deadline, false))
     }
 
     /// A reply whose audio is complete, in any encoding. The response gets a
@@ -461,13 +459,17 @@ impl Body for AudioReply {
         polled
     }
 
+    /// False until `on_complete` has run: the worker may finish just after its
+    /// last chunk was taken, and then only one more poll runs it.
     fn is_end_stream(&self) -> bool {
-        self.shared.lock().is_complete()
+        self.on_complete.is_none() && self.shared.lock().is_complete()
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.whole {
-            SizeHint::with_exact(self.shared.lock().queued as u64)
+        let state = self.shared.lock();
+        // A reply that was given up has an empty queue, not an empty body.
+        if self.whole && matches!(state.end, Some(End::Complete)) {
+            SizeHint::with_exact(state.queued as u64)
         } else {
             SizeHint::default()
         }

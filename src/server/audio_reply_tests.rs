@@ -37,7 +37,7 @@ const SMALL: ReplyLimits = ReplyLimits {
 
 fn pipe(limits: ReplyLimits, seconds: u64) -> (ReplyProducer, AudioReply) {
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    AudioReply::pipe(limits, deadline, Arc::default())
+    AudioReply::pipe(limits, Some(deadline), Arc::default())
 }
 
 async fn next(reply: &mut AudioReply) -> Option<Result<Bytes, AudioReplyBroken>> {
@@ -207,7 +207,7 @@ async fn a_client_that_leaves_frees_a_waiting_worker() {
 async fn a_worker_that_exits_drops_what_waits() {
     let stopping = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (mut producer, mut reply) = AudioReply::pipe(SMALL, deadline, Arc::clone(&stopping));
+    let (mut producer, mut reply) = AudioReply::pipe(SMALL, Some(deadline), Arc::clone(&stopping));
     let shared = Arc::clone(&reply.shared);
     let worker = thread::spawn(move || {
         producer.start(FORMAT);
@@ -347,4 +347,66 @@ async fn a_finished_reply_has_a_length_and_gives_memory_back() {
 
     let empty = AudioReply::finished(&[]);
     assert!(empty.is_end_stream());
+}
+
+/// hyper asks `is_end_stream` after each chunk, and polls no more once it is
+/// true.
+#[tokio::test]
+async fn a_worker_that_finishes_after_the_last_chunk_was_taken_completes() {
+    let (mut producer, reply) = pipe(SMALL, 60);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&completed);
+    let mut reply = reply.on_complete(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    producer.start(FORMAT);
+    producer.send(&[0; 4]).expect("room");
+    assert!(next(&mut reply).await.expect("a chunk").is_ok());
+    producer.finish();
+    assert!(!reply.is_end_stream(), "one more poll is needed");
+    assert_eq!(next(&mut reply).await, None);
+    assert!(reply.is_end_stream());
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_reply_that_was_given_up_has_no_length() {
+    let mut reply = AudioReply::finished_within(SMALL, &[0; 100]);
+    assert_eq!(reply.size_hint().exact(), Some(100));
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // Zero would make an empty reply look complete.
+    assert_eq!(reply.size_hint().exact(), None);
+    assert_eq!(rest(&mut reply).await, (vec![], false));
+}
+
+/// Notes whether the reply was unlocked each time it was woken.
+struct LockProbe {
+    shared: Arc<Shared>,
+    unlocked: Mutex<Vec<bool>>,
+}
+
+impl std::task::Wake for LockProbe {
+    fn wake(self: Arc<Self>) {
+        let unlocked = self.shared.state.try_lock().is_ok();
+        self.unlocked.lock().expect("probe").push(unlocked);
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_woken_under_the_lock() {
+    let (mut producer, mut reply) = pipe(SMALL, 60);
+    let probe = Arc::new(LockProbe {
+        shared: Arc::clone(&reply.shared),
+        unlocked: Mutex::default(),
+    });
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut reply).poll_frame(&mut cx).is_pending());
+    producer.start(FORMAT);
+    assert!(Pin::new(&mut reply).poll_frame(&mut cx).is_pending());
+    producer.send(&[0; 4]).expect("room");
+    assert!(Pin::new(&mut reply).poll_frame(&mut cx).is_ready());
+    assert!(Pin::new(&mut reply).poll_frame(&mut cx).is_pending());
+    producer.finish();
+    assert_eq!(*probe.unlocked.lock().expect("probe"), [true; 3]);
 }
