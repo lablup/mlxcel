@@ -192,10 +192,11 @@ impl JsonCallState {
                 // The first of `parameters` and `arguments` holds them.
                 Some(_) => Member::Other,
             },
+            // A repeated `args` keeps its first value, as `inkling::parse_call`
+            // reads it (#4040).
             (JsonFamily::Inkling, "args") => {
                 self.inkling_body = None;
                 if self.args_key.replace("args").is_some() {
-                    self.ctx.bailed = true;
                     return Member::Other;
                 }
                 Member::Args

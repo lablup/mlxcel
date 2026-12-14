@@ -181,3 +181,69 @@ fn trailing_whitespace_of_a_cut_off_call_matches_the_final_call() {
         }
     }
 }
+
+/// Item 4: a repeated `args` in an Inkling invoke body keeps its first
+/// value on both paths, as a JSON call object's arguments do, and an escaped
+/// spelling of a key is the same key on both paths.
+#[test]
+fn an_inkling_invoke_with_repeated_args_keeps_the_first() {
+    let header = "<|message_model|>get_time<|content_invoke_tool_json|>";
+    for (body, kept) in [
+        (
+            r#"{"name":"get_time","args":{"tz":"A"},"args":{"tz":"B"}}"#,
+            Some(r#"{"tz":"A"}"#),
+        ),
+        (
+            r#"{"name":"get_time","args":{"tz":"A"},"\u0061rgs":{"tz":"B"}}"#,
+            Some(r#"{"tz":"A"}"#),
+        ),
+        (
+            r#"{"name":"get_time","args":{"tz":"A"},"args":5}"#,
+            Some(r#"{"tz":"A"}"#),
+        ),
+        (r#"{"name":"get_time","args":5,"args":{"tz":"B"}}"#, None),
+    ] {
+        let text = format!("{header}{body}<|end_message|>");
+        let expected: Vec<(String, String)> = kept
+            .map(|args| ("get_time".to_string(), args.to_string()))
+            .into_iter()
+            .collect();
+        assert_eq!(final_calls(&text), expected, "{text}");
+        let streamed = assert_streams_like_final(&text, None, false);
+        assert_eq!(streamed.len(), expected.len(), "{text}: {streamed:?}");
+    }
+}
+
+/// Item 4: an escaped spelling of a repeated `name` is the same key on both
+/// paths, so the first name still wins.
+#[test]
+fn an_escaped_repeated_name_keeps_the_first() {
+    for text in [
+        r#"<tool_call>{"name": "get_time", "\u006eame": "get_weather", "arguments": {}}</tool_call>"#,
+        r#"<tool_call>{"\u006eame": "get_time", "name": "get_weather", "arguments": {}}</tool_call>"#,
+    ] {
+        assert_eq!(final_names(text), ["get_time"], "{text}");
+        let streamed = assert_streams_like_final(text, None, false);
+        assert_eq!(streamed[&0].name, "get_time", "{text}");
+        assert_no_orphan(text);
+    }
+}
+
+/// Item 4: the call objects the streamer never streams (GLM-4.7's JSON
+/// fallback bodies inside `<tool_call>`) follow the same first-key rule, so
+/// every JSON call path names the tool the model wrote first.
+#[test]
+fn glm_json_fallback_bodies_keep_the_first_repeated_key() {
+    for text in [
+        r#"<tool_call>{"function": "get_time", "function": "get_weather", "arguments": {}}</tool_call>"#,
+        r#"<tool_call>{"tool": {"name": "get_time", "name": "get_weather", "arguments": {}}}</tool_call>"#,
+        r#"<tool_call>{"tool": {"name": "get_time", "arguments": {}}, "tool": {"name": "get_weather", "arguments": {}}}</tool_call>"#,
+    ] {
+        assert_eq!(
+            final_calls(text),
+            [("get_time".to_string(), "{}".to_string())],
+            "{text}"
+        );
+        assert_no_orphan(text);
+    }
+}

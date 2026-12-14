@@ -208,10 +208,20 @@ pub(super) fn strip_thinking_with(text: &str, seam: Option<char>) -> String {
         let mut blocks = CallBlocks::new();
         let mut out = String::with_capacity(result.len());
         // `result[copied..]` is not in `out` yet; the next open marker is
-        // searched from `pos`.
+        // searched from `pos`. A found marker is kept while the scan skips
+        // the call blocks before it, so many blocks ahead of one marker do
+        // not rescan the text between them for it once per block.
         let (mut copied, mut pos) = (0, 0);
-        while let Some(rel) = result[pos..].find(open) {
-            let at = pos + rel;
+        let mut next_open: Option<usize> = None;
+        loop {
+            let at = match next_open {
+                Some(at) if at >= pos => at,
+                _ => match result[pos..].find(open) {
+                    Some(rel) => pos + rel,
+                    None => break,
+                },
+            };
+            next_open = Some(at);
             if let Some(end) = blocks.block_before(&result, pos, at) {
                 pos = end;
                 continue;
@@ -277,5 +287,17 @@ mod tests {
             strip_thinking_with("Q <think>r</think> \nA", None),
             "Q  \nA"
         );
+    }
+
+    #[test]
+    fn many_call_blocks_before_one_marker_are_skipped_once() {
+        // Each block used to restart the search for the one `<think>` after
+        // them all, which read the text once per block.
+        let calls = "<tool_call>x</tool_call>".repeat(40_000);
+        let text = format!("{calls}<think>a</think>");
+        assert_eq!(strip_thinking_with(&text, None), calls);
+        let calls = "<|python_tag|>{}".repeat(40_000);
+        let text = format!("{calls}<think>a</think>");
+        assert_eq!(strip_thinking_with(&text, None), calls);
     }
 }

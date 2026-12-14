@@ -1792,10 +1792,18 @@ pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
 
+    // The raw text of each entry, so a repeated key keeps its first value
+    // as on every other JSON call path (`json_calls::call_member`, #4040).
+    let trimmed = text.trim();
+    let raw = if value.is_array() {
+        raw_elements_for(trimmed, entries.len())
+    } else {
+        Some(vec![trimmed])
+    };
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    for entry in entries {
-        match parse_llama3_value(entry, None) {
+    for (i, entry) in entries.iter().enumerate() {
+        match parse_llama3_value(entry, raw.as_ref().map(|r| r[i])) {
             Some(call) => calls.push(call),
             None => errors.push("expected a tool name and an arguments object".to_string()),
         }
@@ -3564,31 +3572,32 @@ fn kv_call_from_json(body: &str, defer_hermes_json: bool) -> Option<ParsedToolCa
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = value.as_object()?;
 
-    if let Some(tool) = obj.get("tool").and_then(|t| t.as_object()) {
-        return kv_call_from_name_args(tool);
+    // A repeated key keeps its first value, as on every JSON call path
+    // (`json_calls::call_member`, #4040).
+    if let Some(tool) = call_member(&value, Some(body), "tool").filter(|t| t.is_object()) {
+        let raw = super::json_scan::raw_member(body, "tool");
+        return kv_call_from_name_args(&tool, raw);
     }
 
     if defer_hermes_json && obj.contains_key("name") {
         return None;
     }
-    kv_call_from_name_args(obj)
+    kv_call_from_name_args(&value, Some(body))
 }
 
-/// Build a call from a JSON object with a `name`/`function` field and an
-/// `arguments`/`parameters` field (the latter defaulting to `{}`).
-fn kv_call_from_name_args(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<ParsedToolCall> {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("function"))
-        .and_then(|n| n.as_str())?
-        .to_string();
+/// Build a call from a JSON object (source text `raw`) with a
+/// `name`/`function` field and an `arguments`/`parameters` field (the latter
+/// defaulting to `{}`). A repeated key keeps its first value.
+fn kv_call_from_name_args(value: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
+    let name = call_member(value, raw, "name").or_else(|| call_member(value, raw, "function"))?;
+    let name = name.as_str()?.to_string();
     if name.trim().is_empty() {
         return None;
     }
-    let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
-        Some(value) => arguments_text(value, None, "arguments")?,
+    let arguments =
+        call_member(value, raw, "arguments").or_else(|| call_member(value, raw, "parameters"));
+    let arguments = match arguments {
+        Some(value) => arguments_text(&value, None, "arguments")?,
         None => "{}".to_string(),
     };
     Some(ParsedToolCall {

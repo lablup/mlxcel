@@ -134,9 +134,11 @@ fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
         .and_then(serde_json::Value::as_str)
         .filter(|name| !name.trim().is_empty())
         .ok_or("invoke requires a nonempty string name")?;
-    let arguments = match value.get("args") {
+    // A repeated `args` keeps its first value too: the streamer has sent
+    // the first one's text as the call's arguments (#4040).
+    let arguments = match call_member(&value, Some(body), "args") {
         None => serde_json::Value::Object(serde_json::Map::new()),
-        Some(args) if args.is_object() => args.clone(),
+        Some(args) if args.is_object() => args.into_owned(),
         Some(_) => return Err("invoke args must be an object".into()),
     };
     Ok(ParsedToolCall {
