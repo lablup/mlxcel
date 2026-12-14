@@ -792,59 +792,67 @@ fn check_prime_failure(steady: bool) {
     // The pool is allocated lazily. Before admission the entire budget is free.
     let free = sched.engine.pool().paged_block_budget().unwrap();
     let prompts = prompts(&sched.tokenizer, 2, arm.filler_words);
-    let rxs: Vec<_> = prompts
-        .iter()
-        .map(|prompt| enqueue(&mut sched, prompt, options(64)))
-        .collect();
-    for tick in 0..64 {
+    let enqueue_pair = |sched: &mut BatchScheduler, limit| {
+        prompts
+            .iter()
+            .map(|prompt| enqueue(sched, prompt, options(limit)))
+            .collect::<Vec<_>>()
+    };
+    // Finish a separate pair so the first decode of the next pair can
+    // replay the same bucket. Do not synthesize a prime by discarding an
+    // in-flight step: that bypasses the scheduler's bootstrap path.
+    let warm = enqueue_pair(&mut sched, 16);
+    for _ in 0..64 {
         match sched.decide_action() {
             BatchSchedulerAction::Prefill(id) => {
                 sched.prepare_admission();
                 sched.execute_prefill(id);
             }
             BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
-            other => panic!("unexpected action {other:?} at tick {tick}"),
+            BatchSchedulerAction::Idle => break,
+            other => panic!("unexpected warm-up action {other:?}"),
         }
         sched.finalize_completed();
-        if sched.decode_lookahead.as_ref().is_some_and(|la| {
-            la.ids.len() == 2
-                && matches!(
-                    la.read,
-                    super::super::graph_pipeline::LookaheadRead::Graph(
-                        mlxcel_core::engine::StepTokens::Pending(_)
-                    )
-                )
-        }) && sched
-            .decode_graph_stats()
-            .is_some_and(|s| s.pipelined_replays > 4)
-        {
-            break;
-        }
     }
-    let ids = sched
-        .decode_lookahead
-        .as_ref()
-        .expect("pending prime")
-        .ids
-        .clone();
+    for rx in warm {
+        assert_eq!(collect_finished(&rx).tokens.len(), 16);
+    }
+    assert!(sched.decode_graph_stats().unwrap().pipelined_replays > 0);
+    assert!(sched.decode_lookahead.is_none());
+    assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+
+    let rxs = enqueue_pair(&mut sched, 64);
+    for _ in 0..2 {
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("expected a fresh prefill");
+        };
+        sched.prepare_admission();
+        sched.execute_prefill(id);
+        sched.finalize_completed();
+    }
+    let BatchSchedulerAction::Decode(ids) = sched.decide_action() else {
+        panic!("expected the first decode after prefill");
+    };
     assert_eq!(ids.len(), 2);
-    assert!(sched.decode_graph_stats().unwrap().pipelined_replays > 4);
-    if !steady {
-        // Recreate the state at a post-prefill prime: committed KV only.
-        sched.discard_lookahead();
+    assert!(sched.decode_lookahead.is_none());
+    if steady {
+        sched.execute_decode_step(&ids);
+        sched.finalize_completed();
+        let pending = sched.decode_lookahead.as_ref().expect("pending prime");
+        assert_eq!(pending.ids, ids);
+        assert!(matches!(
+            pending.read,
+            super::super::graph_pipeline::LookaheadRead::Graph(
+                mlxcel_core::engine::StepTokens::Pending(_)
+            )
+        ));
     }
     sched
         .engine
         .decode_graphs_mut()
         .unwrap()
         .fail_next_launch_for_test();
-    if steady {
-        sched.execute_decode_step(&ids);
-    } else {
-        sched.arm_decode_graphs(true);
-        sched.maybe_prime_lookahead(&ids);
-        sched.arm_decode_graphs(false);
-    }
+    sched.execute_decode_step(&ids);
     assert!(!sched.engine.decode_graphs().unwrap().replaying());
     assert!(sched.decode_lookahead.is_none());
     for id in ids {
