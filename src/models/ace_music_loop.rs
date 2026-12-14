@@ -66,10 +66,12 @@ const LOOP_INITIAL_STATE: &str = "initial_state.safetensors";
 
 const FAMILY: &str = "ACE-Music language model";
 
-/// Why the speculative paths do not run on this model.
-pub const ACE_MUSIC_SPECULATIVE_REFUSAL: &str = "The ACE-Music language model does not support speculative decoding: the Qwen 3.5 verify, \
-     capture and MTP paths run the physical layers once each, without the loop. Omit \
-     --draft-model / --draft-kind / --draft-block-size / --prompt-lookup to run classic decode.";
+/// Why text generation and chat take no drafter for this model. Its loop runs
+/// the speculative forwards, and the song stages of `musicgen::ace_music` drive
+/// them; the chat drivers load a drafter for one tap list and in another dtype.
+pub const ACE_MUSIC_SPECULATIVE_REFUSAL: &str = "The ACE-Music language model has speculative decoding through music generation only: use \
+     `mlxcel generate-music --draft` or the server's --music-draft. Omit --draft-model / \
+     --draft-kind / --draft-block-size / --prompt-lookup to run classic decode here.";
 
 fn err(detail: impl std::fmt::Display) -> String {
     format!("{FAMILY}: {detail}")
@@ -270,7 +272,7 @@ pub(crate) fn load(
         family: FAMILY,
         visits: &visits,
         boundary: Some(boundary),
-        speculative_refusal: ACE_MUSIC_SPECULATIVE_REFUSAL,
+        speculative_refusal: None,
         // The reference keeps both in float32. Rounding them to bf16 drifts by
         // an amount that grows over the thousands of tokens of a song.
         preserve_delta_precision: true,
