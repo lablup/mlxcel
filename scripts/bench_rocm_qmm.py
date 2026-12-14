@@ -114,9 +114,19 @@ def profile(binary, m, env):
             "1",
             "1",
         ]
-        subprocess.run(cmd, cwd=tmp, env=env, check=True, stdout=subprocess.DEVNULL)
-        with (Path(tmp) / "qmm_kernel_trace.csv").open() as f:
-            return trace_stats(list(csv.DictReader(f)))
+        try:
+            subprocess.run(cmd, cwd=tmp, env=env, check=True, stdout=subprocess.DEVNULL)
+            with (Path(tmp) / "qmm_kernel_trace.csv").open() as f:
+                return trace_stats(list(csv.DictReader(f)))
+        except (
+            OSError,
+            subprocess.CalledProcessError,
+            csv.Error,
+            KeyError,
+            ValueError,
+        ) as exc:
+            # Keep the paired samples if the separately injected profiler fails.
+            return {"observed": "unknown", "profile_error": str(exc)}
 
 
 def sample(binary, m, t, env):

@@ -17,6 +17,13 @@ class SweepTests(unittest.TestCase):
         for layout in bench.LAYOUTS:
             self.assertFalse(bench.supported(layout, "auto", 1, 127, 129))
 
+    @patch.object(bench.shutil, "which", return_value="rocprofv3")
+    @patch.object(bench.subprocess, "run", side_effect=OSError("incompatible runtime"))
+    def test_profiler_failure_marks_route_unknown(self, run, which):
+        result = bench.profile("qmm", 9, {})
+        self.assertEqual(result["observed"], "unknown")
+        self.assertIn("incompatible runtime", result["profile_error"])
+
     def test_trace_skips_setup_and_warmup(self):
         def kernel(name):
             return {
