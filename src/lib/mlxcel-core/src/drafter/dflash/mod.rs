@@ -80,7 +80,7 @@ pub mod round_loop;
 pub mod round_loop_batched;
 /// Sampled acceptance for a deterministic draft (issue #3436).
 pub mod sampled_verify;
-/// The tensors of a self-contained DSpark drafter against its config (issue #3944).
+/// The tensors of a DFlash drafter against its config (issues #3944 and #4048).
 pub mod tensors;
 /// Acceptance-aware verify width for the B = 1 round loop (issue #3410).
 pub mod width_policy;
