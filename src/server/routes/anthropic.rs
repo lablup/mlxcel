@@ -593,7 +593,16 @@ fn non_stream_messages(
         None
     };
     let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
-        super::responses::split_reasoning(output, parsed_tools.as_ref(), primed_open_thinking)
+        super::responses::split_tool_reply_reasoning(
+            output,
+            parsed_tools.as_ref(),
+            primed_open_thinking,
+            translated
+                .chat_request
+                .tools
+                .as_deref()
+                .filter(|_| parse_tools),
+        )
     } else {
         split_visible_reasoning(output, parsed_tools.as_ref())
     };

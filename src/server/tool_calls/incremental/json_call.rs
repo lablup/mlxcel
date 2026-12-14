@@ -30,7 +30,7 @@
 //!
 //! Used by: tool_calls::incremental
 
-use super::super::json_calls::call_member;
+use super::super::json_calls::CallObject;
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
 use super::{
     CallCtx, Family, IncrementalToolCallStreamer, MAX_HELD_BYTES, MAX_NAME_BYTES, Mode, Progress,
@@ -180,7 +180,7 @@ impl JsonCallState {
         }
         match (self.family, key.as_str()) {
             // A repeated key keeps its first value on both paths
-            // (`json_calls::call_member`, #4040): the streamer has acted on
+            // (`json_calls::CallObject`, #4040): the streamer has acted on
             // it already, so the repeat is skipped.
             (_, "name") if self.name_seen => Member::Other,
             (_, "name") => Member::Name,
@@ -300,7 +300,8 @@ pub(super) fn step_json(
                     let name = serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
                         .and_then(|v| {
-                            call_member(&v, Some(&body), "name")?
+                            CallObject::new(&v, Some(&body))
+                                .member("name")?
                                 .as_str()
                                 .map(str::to_owned)
                         });

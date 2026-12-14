@@ -104,6 +104,12 @@ function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: 
   const runtime = state.runtimes.get(entry.identity.id);
   const context = runtime?.revision === entry.identity.revision ? runtime.settings.effective.ctx_size : null;
   const bool = (value: boolean): string => t(locale, value ? 'models.library.yes' : 'models.library.no');
+  // A metadata file refused for its size leaves the files, or the model itself, unchecked.
+  const tooLarge = m.support.metadata_too_large === true;
+  // Detection gave up on the refused file when its message is also the overall reason.
+  const undecided = tooLarge && m.support.reason === m.support.architecturally_supported_reason;
+  const support = m.support.architecturally_supported ? 'models.library.supported' : undecided ? 'models.library.metadata_too_large' : 'models.library.unsupported';
+  const files = entry.complete ? 'models.library.complete' : tooLarge ? 'models.library.metadata_too_large' : 'models.library.incomplete';
   const overview: [string, string][] = [
     [t(locale, 'models.library.source'), sourceLabel(locale, entry.identity.source)],
     [t(locale, 'models.library.architecture'), m.architecture ?? t(locale, 'models.library.unknown')],
@@ -112,8 +118,8 @@ function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: 
     // A stopped model's runtime keeps its revision but reports ctx_size 0: no context, not zero.
     ...(typeof context === 'number' && context > 0 ? [[t(locale, 'models.library.context'), context.toLocaleString(locale)] as [string, string]] : []),
     ...(m.memory_estimate_bytes !== null ? [[t(locale, 'models.library.memory'), bytes(m.memory_estimate_bytes, locale)] as [string, string]] : []),
-    [t(locale, 'models.library.support'), t(locale, m.support.architecturally_supported ? 'models.library.supported' : 'models.library.unsupported')],
-    [t(locale, 'models.library.files'), t(locale, entry.complete ? 'models.library.complete' : 'models.library.incomplete')],
+    [t(locale, 'models.library.support'), t(locale, support)],
+    [t(locale, 'models.library.files'), t(locale, files)],
     [t(locale, 'models.library.backend'), bool(m.support.runnable_on_backend)],
   ];
   return (

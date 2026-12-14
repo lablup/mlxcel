@@ -35,6 +35,7 @@ use cxx::UniquePtr;
 use super::config::DFlashConfig;
 use super::layer::DFlashDecoderLayer;
 use super::markov::{DraftToTarget, VanillaMarkovHead};
+use super::tensors::{self, Backbone};
 
 /// The group size of a quantized drafter's matrices. Their width in bits is
 /// read from the tensors; this is not.
@@ -165,7 +166,23 @@ impl DFlashDraftModel {
     /// [`Self::sanitize`]). The drafter is dtype-agnostic — caller
     /// converts bf16 → f16 in the load pipeline per Apple Silicon
     /// precision rules.
+    ///
+    /// # Errors
+    ///
+    /// Names the tensor that is missing or that the forward cannot use with
+    /// `config`, or the field of `config` it cannot run with: MLX would throw
+    /// on either at the first draft and end the process (issue #4048). The
+    /// rows of a plain DFlash drafter's own embedding table and head are not
+    /// held to `vocab_size`, since another count runs ([`Self::check_mask_token`]
+    /// is the one bound on them), and the confidence head is not checked, since
+    /// nothing evaluates it.
     pub fn from_weights(weights: &WeightMap, config: DFlashConfig) -> Result<Self, String> {
+        let backbone = Backbone::new(&config)?;
+        if config.is_dspark() {
+            // The row counts are compared as they are. The rank is multiplied.
+            tensors::size("markov_rank", Some(config.markov_rank))?;
+        }
+
         // Every matrix may be dense or quantized: the unified loaders detect
         // a quantized triple and read its width from its shape, so `bits` is
         // only the starting guess. The group size is not inferred.
@@ -224,7 +241,9 @@ impl DFlashDraftModel {
             .ok_or_else(|| "Weight not found: norm.weight".to_string())?;
         let norm = RMSNorm::new(norm_w, config.rms_norm_eps);
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        // Not sized from the config: a count past the file's layers ends at the
+        // first one missing.
+        let mut layers = Vec::new();
         for i in 0..config.num_hidden_layers {
             let prefix = format!("layers.{i}");
             layers.push(DFlashDecoderLayer::from_weights(
@@ -331,7 +350,7 @@ impl DFlashDraftModel {
             None
         };
 
-        Ok(Self {
+        let model = Self {
             config,
             embed_tokens,
             fc,
@@ -341,7 +360,42 @@ impl DFlashDraftModel {
             lm_head,
             markov,
             confidence_head,
-        })
+        };
+        backbone.check(&model)?;
+        if let Some(table) = &model.embed_tokens {
+            tensors::check_table("embed_tokens", table, backbone.width)?;
+        }
+        if let LmHead::Own(head) = &model.lm_head {
+            tensors::check_matrix("lm_head", head, None, backbone.width)?;
+        }
+        if let Some(markov) = &model.markov {
+            markov.check_packing("markov_head")?;
+        }
+        Ok(model)
+    }
+
+    /// Check that the drafter's own embedding table, when it has one, has a
+    /// row for `mask_token_id`, which every draft looks up. MLX range-checks no
+    /// positive index and adds the row count to a negative one, so any other id
+    /// reads outside the table.
+    ///
+    /// Used by: [`super::drafter::DFlashDrafter::load`]
+    ///
+    /// # Errors
+    ///
+    /// Names the table and the id.
+    pub(super) fn check_mask_token(&self) -> Result<(), String> {
+        let Some(table) = &self.embed_tokens else {
+            return Ok(());
+        };
+        let rows = ffi::array_shape(table.weight())[0];
+        let mask = self.config.mask_token_id;
+        if (-rows..rows).contains(&mask) {
+            return Ok(());
+        }
+        Err(format!(
+            "embed_tokens.weight has {rows} rows, but config.json gives mask_token_id {mask}"
+        ))
     }
 
     /// Whether this drafter is a DSpark drafter (DFlash backbone plus Markov
@@ -523,10 +577,10 @@ impl DFlashDraftModel {
     }
 
     /// How many features `fc` reads: the target's taps times its width,
-    /// whatever the weight's packing.
+    /// whatever the weight's packing. [`Self::from_weights`] accepts no other
+    /// number.
     ///
-    /// Used by: the pairing checks of [`super::drafter::DFlashDrafter`] and
-    /// the ACE-Music drafter
+    /// Used by: the pairing checks of [`super::drafter::DFlashDrafter`]
     pub fn context_features(&self) -> usize {
         let width = |weight: &MlxArray| ffi::array_shape(weight).last().copied().unwrap_or(0);
         let features = match self.fc.as_quantized_weight() {
@@ -702,6 +756,11 @@ impl DFlashDraftModel {
 #[cfg(test)]
 #[path = "model_dspark_tests.rs"]
 mod dspark_layout_tests;
+
+/// Wrong tensor shapes and config values are load errors (issue #4048).
+#[cfg(test)]
+#[path = "model_shape_tests.rs"]
+mod shape_tests;
 
 #[cfg(test)]
 mod tests {

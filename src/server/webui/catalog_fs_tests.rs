@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{content_fingerprint, indexed_completeness};
+use super::super::catalog_files::CatalogFiles;
+use super::Completeness;
 use std::fs;
 use std::path::Path;
+
+fn completeness(dir: &Path) -> Completeness {
+    super::completeness(dir, &CatalogFiles::read(dir))
+}
+
+fn content_fingerprint(dir: &Path) -> Option<String> {
+    super::content_fingerprint(dir, &CatalogFiles::read(dir))
+}
 
 fn write_index(dir: &Path, shards: &[&str]) {
     let map: serde_json::Map<String, serde_json::Value> = shards
@@ -22,6 +31,9 @@ fn write_index(dir: &Path, shards: &[&str]) {
         .enumerate()
         .map(|(i, name)| (format!("layer.{i}.weight"), serde_json::json!(name)))
         .collect();
+    if !dir.join("config.json").exists() {
+        fs::write(dir.join("config.json"), "{}").unwrap();
+    }
     fs::write(
         dir.join("model.safetensors.index.json"),
         serde_json::to_vec(&serde_json::json!({ "weight_map": map })).unwrap(),
@@ -46,7 +58,7 @@ fn repackaged_quant_with_a_stale_shard_index_is_complete() {
         ],
     );
     fs::write(dir.join("model.safetensors"), b"quant").unwrap();
-    let verdict = indexed_completeness(dir, &dir.join("model.safetensors.index.json"));
+    let verdict = completeness(dir);
     assert!(verdict.ok, "unexpected reason: {}", verdict.reason);
     assert!(verdict.reason.is_empty());
 }
@@ -65,7 +77,7 @@ fn interrupted_download_missing_an_indexed_shard_is_incomplete() {
         ],
     );
     fs::write(dir.join("model-00001-of-00002.safetensors"), b"a").unwrap();
-    let verdict = indexed_completeness(dir, &dir.join("model.safetensors.index.json"));
+    let verdict = completeness(dir);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.reason,
@@ -89,7 +101,7 @@ fn zero_byte_weight_files_do_not_satisfy_either_path() {
     fs::write(dir.join("model-00001-of-00002.safetensors"), b"a").unwrap();
     fs::write(dir.join("model-00002-of-00002.safetensors"), b"").unwrap();
     fs::write(dir.join("model.safetensors"), b"").unwrap();
-    let verdict = indexed_completeness(dir, &dir.join("model.safetensors.index.json"));
+    let verdict = completeness(dir);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.reason,
@@ -122,13 +134,12 @@ fn optiq_layout_with_its_declared_sidecar_is_complete() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_optiq_layout(dir, true);
-    let index = dir.join("model.safetensors.index.json");
-    let verdict = indexed_completeness(dir, &index);
+    let verdict = completeness(dir);
     assert!(verdict.ok, "unexpected reason: {}", verdict.reason);
     assert!(verdict.reason.is_empty());
 
     fs::remove_file(dir.join(OPTIQ_SIDECAR)).unwrap();
-    let verdict = indexed_completeness(dir, &index);
+    let verdict = completeness(dir);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.reason,
@@ -142,8 +153,7 @@ fn undeclared_subdirectory_shard_is_still_unsafe() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_optiq_layout(dir, false);
-    let index = dir.join("model.safetensors.index.json");
-    let verdict = indexed_completeness(dir, &index);
+    let verdict = completeness(dir);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.reason,
@@ -157,7 +167,7 @@ fn undeclared_subdirectory_shard_is_still_unsafe() {
     )
     .unwrap();
     write_index(dir, &["model.safetensors", "../outside.safetensors"]);
-    let verdict = indexed_completeness(dir, &index);
+    let verdict = completeness(dir);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.reason,

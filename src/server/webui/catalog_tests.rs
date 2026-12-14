@@ -610,3 +610,6 @@ mod catalog_contract_tests;
 
 #[path = "catalog_provider_tests.rs"]
 mod catalog_provider_tests;
+
+#[path = "catalog_limits_tests.rs"]
+mod catalog_limits_tests;

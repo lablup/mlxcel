@@ -373,6 +373,7 @@ export interface SupportStatus {
   readonly architecturally_supported_reason: string | null;
   readonly runnable_on_backend_reason: string | null;
   readonly complete_reason: string | null;
+  readonly metadata_too_large?: boolean;
   readonly tested_checkpoint: boolean;
   readonly tested_checkpoint_reason: string | null;
 }

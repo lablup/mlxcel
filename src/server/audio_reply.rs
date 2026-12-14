@@ -33,6 +33,12 @@
 //! bytes is therefore gone after `grace + n / bytes_per_second` of waiting at
 //! the latest.
 //!
+//! A worker that waits for a client also keeps other requests waiting. While
+//! there are any, a client that has made audio wait for more than
+//! [`ReplyLimits::grace`] longer than the audio it took plays is given up as
+//! well, once the queue is full. See [`Pace`]. The client that takes the audio
+//! as it plays is never cut off.
+//!
 //! **Errors.** While there is no audio for the client, the caller of
 //! [`AudioReply::started`] gets the worker's error and can answer with a
 //! status. After it the body ends with an error: hyper closes an HTTP/1.1
@@ -69,6 +75,13 @@ pub struct PcmFormat {
     pub channels: u16,
 }
 
+impl PcmFormat {
+    /// The speed of playback.
+    fn bytes_per_second(self) -> u64 {
+        (u64::from(self.sample_rate) * u64::from(self.channels) * 2).max(1)
+    }
+}
+
 /// How much a reply may hold and how long it waits for its client.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReplyLimits {
@@ -80,7 +93,8 @@ pub(crate) struct ReplyLimits {
     pub idle: Duration,
     /// Slowest average a client may read at.
     pub bytes_per_second: u64,
-    /// Waiting time that does not count towards the average.
+    /// Waiting time that does not count towards the average. Also how far a
+    /// client may be behind playback while other requests wait.
     pub grace: Duration,
 }
 
@@ -96,6 +110,10 @@ pub(crate) const REPLY_LIMITS: ReplyLimits = ReplyLimits {
 
 /// How often a waiting worker looks at its flags. Everything else wakes it.
 const FLAG_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often to look at a reply while its worker owes audio. Whether others
+/// wait is known only for the time of a look.
+const PACE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The end of a body whose audio is not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -190,6 +208,35 @@ impl State {
     }
 }
 
+/// How far a client is behind somebody who plays the audio as it arrives,
+/// summed up from one look at the reply to the next.
+#[derive(Default)]
+struct Pace {
+    /// The totals of the last look.
+    waited: Duration,
+    taken: u64,
+    /// In seconds. Less than zero when the client has read ahead.
+    behind: f64,
+}
+
+impl Pace {
+    /// Count what happened since the last look. While nobody else waits,
+    /// falling behind harms nobody and only uses up what was read ahead. What
+    /// was run up before stays, so it does not help a client that other
+    /// requests come and go.
+    fn look(&mut self, waited: Duration, taken: u64, format: PcmFormat, others_wait: bool) {
+        let played = (taken - self.taken) as f64 / format.bytes_per_second() as f64;
+        let behind = self.behind + waited.saturating_sub(self.waited).as_secs_f64() - played;
+        self.behind = if others_wait {
+            behind
+        } else {
+            behind.min(self.behind.max(0.0))
+        };
+        self.waited = waited;
+        self.taken = taken;
+    }
+}
+
 struct Shared {
     limits: ReplyLimits,
     state: Mutex<State>,
@@ -248,10 +295,22 @@ impl Shared {
     /// Give the reply up if it took too long. Otherwise return when to look
     /// again, or `None` when it has ended and nothing waits. Audio that a
     /// failed worker left is watched like any other, until it is written.
-    fn check(&self, deadline: Option<Instant>) -> Option<Instant> {
-        let now = Instant::now();
+    fn check(
+        &self,
+        deadline: Option<Instant>,
+        others_wait: &impl Fn() -> bool,
+        pace: &mut Pace,
+    ) -> Option<Instant> {
         let limits = &self.limits;
+        let playing = {
+            let state = self.lock();
+            state.format.is_some() && state.end.is_none()
+        };
+        // Asked without the lock: whoever drops a request from the queue holds
+        // the queue's locks and then takes the one of that request's reply.
+        let others_wait = playing && others_wait();
         let mut state = self.lock();
+        let now = Instant::now();
         if state.end.is_some() && !state.waits() {
             return None;
         }
@@ -261,15 +320,28 @@ impl Shared {
         let allowed = limits.grace
             + Duration::from_secs_f64(state.taken as f64 / limits.bytes_per_second as f64);
         let idle = limits.idle.saturating_sub(waiting);
-        let slow = allowed.saturating_sub(state.waited + waiting);
+        let waited = state.waited + waiting;
+        let slow = allowed.saturating_sub(waited);
+        // A worker that is done waits for nobody.
+        let works = state.end.is_none();
+        if let Some(format) = state.format.filter(|_| works) {
+            pace.look(waited, state.taken, format, others_wait);
+        }
+        // With room in the queue the worker is not held up.
+        let full = state.queued + limits.chunk_bytes > limits.queue_bytes;
+        let holds_up = works && others_wait && full && pace.behind > limits.grace.as_secs_f64();
         let (error, reason) = if deadline.is_some_and(|at| at <= now) {
             (AudioModelError::Timeout, "the request took too long")
         } else if idle.is_zero() {
             (AudioModelError::Cancelled, "the client stopped reading")
         } else if slow.is_zero() {
             (AudioModelError::Cancelled, "the client reads too slowly")
+        } else if holds_up {
+            let reason = "the client is behind playback and other requests wait";
+            (AudioModelError::Cancelled, reason)
         } else {
-            let next = now + idle.min(slow);
+            let wait = idle.min(slow);
+            let next = now + if works { wait.min(PACE_INTERVAL) } else { wait };
             return Some(deadline.map_or(next, |at| at.min(next)));
         };
         self.cancelled.store(true, Ordering::Release);
@@ -390,19 +462,22 @@ impl AudioReply {
     /// A reply that a worker fills, and the worker's end of it. `deadline`
     /// covers the worker up to [`ReplyProducer::finish`], without end when it
     /// is `None`; `stopping` is set when the worker is asked to exit.
+    /// `others_wait` says whether another request waits for the worker. It is
+    /// asked about once a second while audio is made, and may take locks.
     ///
     /// Call it within a Tokio runtime.
     pub(crate) fn pipe(
         limits: ReplyLimits,
         deadline: Option<Instant>,
         stopping: Arc<AtomicBool>,
+        others_wait: impl Fn() -> bool + Send + Sync + 'static,
     ) -> (ReplyProducer, Self) {
         let shared = Shared::new(limits, State::default());
         let producer = ReplyProducer {
             shared: Arc::clone(&shared),
             stopping,
         };
-        (producer, Self::over(shared, deadline, false))
+        (producer, Self::over(shared, deadline, others_wait, false))
     }
 
     /// A reply whose audio is complete, in any encoding. The response gets a
@@ -422,13 +497,20 @@ impl AudioReply {
         for piece in bytes.chunks(limits.chunk_bytes) {
             state.push(Bytes::copy_from_slice(piece));
         }
-        Self::over(Shared::new(limits, state), None, true)
+        // No worker is left to wait for.
+        Self::over(Shared::new(limits, state), None, || false, true)
     }
 
-    fn over(shared: Arc<Shared>, deadline: Option<Instant>, whole: bool) -> Self {
+    fn over(
+        shared: Arc<Shared>,
+        deadline: Option<Instant>,
+        others_wait: impl Fn() -> bool + Send + Sync + 'static,
+        whole: bool,
+    ) -> Self {
         let watched = Arc::clone(&shared);
         let watch = tokio::spawn(async move {
-            while let Some(next) = watched.check(deadline) {
+            let mut pace = Pace::default();
+            while let Some(next) = watched.check(deadline, &others_wait, &mut pace) {
                 tokio::time::sleep_until(next).await;
             }
         });

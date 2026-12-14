@@ -41,6 +41,7 @@
 //! step's gather, so a round costs one host synchronization rather than
 //! `gamma`.
 
+use super::tensors::{check_matrix, check_table, size};
 use crate::ffi::{self, MlxArray};
 use crate::layers::{UnifiedEmbedding, UnifiedLinear};
 use crate::weights::WeightMap;
@@ -233,6 +234,23 @@ impl VanillaMarkovHead {
         let w1 = UnifiedEmbedding::from_weights(weights, &w1_key, group_size, bits)?;
         let w2 = UnifiedLinear::from_weights(weights, &w2_key, group_size, bits)?;
         Ok(Self { w1, w2, rank, d2t })
+    }
+
+    /// Check both loaded factors as they are read.
+    ///
+    /// [`Self::from_weights_with_draft_vocab`] has compared their stored shapes
+    /// with the config, but it takes a packed width that any bit depth
+    /// explains, while the loader derives the depth from the scales.
+    ///
+    /// Used by: [`super::model::DFlashDraftModel::from_weights`]
+    ///
+    /// # Errors
+    ///
+    /// Names the tensor the chain cannot use.
+    pub(super) fn check_packing(&self, prefix: &str) -> Result<(), String> {
+        let rank = size("markov_rank", Some(self.rank))?;
+        check_table(&format!("{prefix}.markov_w1"), &self.w1, rank)?;
+        check_matrix(&format!("{prefix}.markov_w2"), &self.w2, None, rank)
     }
 
     /// Whether chosen draft ids are remapped through a `d2t` table.

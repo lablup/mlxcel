@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
 use crate::server::router_models::RouterCatalogProviderCapabilities;
 
 use super::*;
@@ -123,4 +126,205 @@ fn no_gpu_backend_projects_not_runnable_reason() {
             Some("architecture is not runnable on the current backend")
         );
     }
+}
+
+/// A request for a cached entry must answer while another entry is projected.
+#[test]
+fn cache_hits_do_not_wait_for_a_running_projection() {
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("hit-while-projecting");
+    let row = model(
+        "qwen",
+        write_model(&root, "qwen", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let cold = model(
+        "cold",
+        write_model(&root, "cold", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let first = cache.cached_catalog_entry(row.clone());
+
+    let request = |row: RouterCatalogModel| {
+        let (sender, receiver) = mpsc::channel();
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(cache.cached_catalog_entry(row));
+        });
+        receiver
+    };
+    let running = cache.projection.lock().unwrap();
+    let hit = request(row).recv_timeout(Duration::from_secs(30));
+    assert_eq!(hit.expect("a hit must not wait"), first);
+    let miss = request(cold);
+    assert!(miss.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(running);
+    assert!(miss.recv_timeout(Duration::from_secs(30)).is_ok());
+}
+
+#[test]
+fn a_panic_while_projecting_does_not_disable_the_cache() {
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("poisoned");
+    let row = model(
+        "qwen",
+        write_model(&root, "qwen", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let poisoner = cache.clone();
+    std::thread::spawn(move || {
+        let _projection = poisoner.projection.lock().unwrap();
+        let _entries = poisoner.entries.lock().unwrap();
+        panic!("poison both locks");
+    })
+    .join()
+    .unwrap_err();
+
+    let first = cache.cached_catalog_entry(row.clone());
+    assert_eq!(cache.cached_catalog_entry(row), first);
+    assert_eq!(cache.heavy_metadata_probe_count(), 1);
+}
+
+/// Waits, bounded, until `count` blocking tasks have started.
+async fn wait_for_started(started: &AtomicUsize, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while started.load(Ordering::SeqCst) < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {} of {count} tasks started",
+            started.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Gives surplus tasks time to start wrongly, so that a count that must not
+/// grow is checked after the fact. A slow machine can only hide a failure here.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// Requests that pile up during a projection must not use up the blocking pool,
+/// even when their clients are gone, and a cached entry must still answer.
+#[tokio::test]
+async fn waiting_requests_hold_a_bounded_number_of_blocking_threads() {
+    let wait = Duration::from_secs(30);
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("bounded-waiters");
+    let row = |name: &str| {
+        model(
+            name,
+            write_model(&root, name, "qwen3"),
+            RouterModelSource::ModelsDir,
+        )
+    };
+    let (warm, cold) = (row("warm"), row("cold"));
+    cache.cached_catalog_entry(warm.clone());
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let request = |row: &RouterCatalogModel| {
+        let (started, cache, row) = (started.clone(), cache.clone(), row.clone());
+        tokio::spawn(async move {
+            let (models, slot) = cache.admit(|| vec![row.clone()]).await;
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                started.fetch_add(1, Ordering::SeqCst);
+                let query = CatalogQuery::default();
+                let list = list_catalog_with_cache(&cache, models, &query, String::new(), 0);
+                list.unwrap().items.len()
+            })
+            .await
+        })
+    };
+    let (locked, is_locked) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let projecting = cache.clone();
+    let holder = std::thread::spawn(move || {
+        let _projection = projecting.projection.lock().unwrap();
+        locked.send(()).unwrap();
+        let _ = released.recv();
+    });
+    is_locked.await.unwrap();
+
+    let abandoned: Vec<_> = (0..MAX_COLD_REQUESTS * 4).map(|_| request(&cold)).collect();
+    wait_for_started(&started, MAX_COLD_REQUESTS).await;
+    settle().await;
+    assert_eq!(started.load(Ordering::SeqCst), MAX_COLD_REQUESTS);
+    for request in &abandoned {
+        request.abort();
+    }
+    let last = request(&cold);
+    settle().await;
+    assert_eq!(started.load(Ordering::SeqCst), MAX_COLD_REQUESTS);
+
+    let hit = tokio::time::timeout(wait, request(&warm)).await;
+    assert_eq!(
+        hit.expect("a hit must not wait for a slot")
+            .unwrap()
+            .unwrap(),
+        1
+    );
+
+    drop(release);
+    holder.join().unwrap();
+    let answered = tokio::time::timeout(wait, last).await;
+    assert_eq!(answered.expect("slots must be freed").unwrap().unwrap(), 1);
+    assert_eq!(started.load(Ordering::SeqCst), MAX_COLD_REQUESTS + 2);
+}
+
+/// A request that waited through a reload must work on the current models.
+#[tokio::test]
+async fn the_snapshot_is_renewed_after_waiting_for_a_slot() {
+    let cache = Arc::new(test_cache());
+    let root = temp_dir("stale-snapshot");
+    let mut row = model(
+        "qwen",
+        write_model(&root, "qwen", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    let slots = cache
+        .cold_requests
+        .clone()
+        .acquire_many_owned(MAX_COLD_REQUESTS as u32)
+        .await
+        .unwrap();
+    let current = Arc::new(Mutex::new(row.clone()));
+    let waiting = tokio::spawn({
+        let (cache, current) = (cache.clone(), current.clone());
+        async move {
+            cache
+                .admit(|| vec![current.lock().unwrap().clone()])
+                .await
+                .0
+                .remove(0)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    row.catalog_epoch += 1;
+    *current.lock().unwrap() = row.clone();
+    drop(slots);
+    let admitted = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("freed slots must admit the request")
+        .unwrap();
+    assert_eq!(admitted.catalog_epoch, row.catalog_epoch);
+}
+
+#[test]
+fn a_request_for_one_entry_reads_only_its_files() {
+    let cache = test_cache();
+    let root = temp_dir("one-entry");
+    let rows: Vec<_> = ["a", "b", "c"]
+        .map(|name| {
+            model(
+                name,
+                write_model(&root, name, "qwen3"),
+                RouterModelSource::ModelsDir,
+            )
+        })
+        .into();
+    let id = rows[2].ui_model_id.clone();
+    let entry = get_catalog_entry_with_cache(&cache, rows, &id).unwrap();
+    assert_eq!(entry.identity.id, id);
+    assert_eq!(cache.heavy_metadata_probe_count(), 1);
 }

@@ -897,6 +897,10 @@ pub struct StreamFilter {
     /// Inside a Granite `<|tool_call|>` block, which ends with its JSON value
     /// rather than at a marker (#4018).
     granite_list: Option<GraniteScan>,
+    /// The bare call blocks entered so far, when recorded
+    /// ([`spans::bare_call_spans`], #4044); the last one may still be open
+    /// (`end == usize::MAX`).
+    bare_spans: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1054,6 +1058,7 @@ impl StreamFilter {
             granite_list_first: false,
             tool_call_close: None,
             granite_list: None,
+            bare_spans: None,
         }
     }
 
@@ -1472,6 +1477,9 @@ impl StreamFilter {
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied {
+                        self.record_bare_span(before, action, delim_len);
+                    }
                     if granite
                         && before != FilterState::ToolCall
                         && self.state == FilterState::ToolCall
@@ -2653,6 +2661,11 @@ mod wrappers;
 
 #[path = "stream_filter_granite.rs"]
 mod granite;
+
+#[path = "stream_filter_spans.rs"]
+mod spans;
+
+pub(crate) use self::spans::bare_call_spans;
 
 use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
 use self::granite::GraniteScan;
