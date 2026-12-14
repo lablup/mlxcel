@@ -853,6 +853,8 @@ affine-quantized target on GB10 resolves to 4), then the flat per-kind
 constant, 4 for MTP and 16 for DFlash. The resolved width and which of those
 produced it are logged at startup on the `speculative=` line.
 
+No speculative burst runs while the scheduler enforces a shared KV budget, which `--kv-unified` with a bounded context sets (the default when `--ctx-size` is given with auto `--parallel`). The burst's prefill and verify rounds append KV outside the scheduler's shared-budget accounting, so every request decodes classically there, B=1 MTP and DFlash included, even when startup logs `Speculative decoding active` and the adaptive policy holds an Enable verdict. The server logs the first such decline once at INFO (`speculative burst declined: a shared KV budget is set`, #4036). `--no-kv-unified` gives split per-slot windows, under which the burst runs.
+
 Whether the singleton (B=1) speculative burst actually runs is decided by an
 adaptive policy (issues #333/#736), not by the flag alone. The first 4
 qualifying requests of each (target, drafter, hardware, K) pairing are
