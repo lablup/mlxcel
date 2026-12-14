@@ -194,9 +194,13 @@ async fn a_complete_reply_keeps_its_limits_while_others_wait() {
 async fn a_client_that_does_not_hold_up_the_worker_is_left_alone() {
     let mut song = Song::new(usize::MAX, QUEUE / 2);
     assert_eq!(song.play(300, SLOW, 1).await, None);
-    // The worker caught up, and now it waits.
+    // The worker caught up and waits, but the others have left.
+    song.others_wait.store(false, Ordering::Release);
     song.level = QUEUE;
     song.fill();
+    assert_eq!(song.play(60, SLOW, 1).await, None);
+    // Now it holds somebody up.
+    song.others_wait.store(true, Ordering::Release);
     let cut = song.play(5, SLOW, 1).await;
     assert!(cut.is_some_and(|at| at <= 2), "{cut:?}");
 }
