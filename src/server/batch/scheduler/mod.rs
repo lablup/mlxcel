@@ -561,6 +561,9 @@ pub struct BatchScheduler {
 
     // -- Shutdown flag --
     shutdown_requested: bool,
+    /// When recent sequences left the batch, newest last, for the idle-wake
+    /// admission window (`coalesce_after_idle_wake`). Bounded.
+    recent_finishes: std::collections::VecDeque<std::time::Instant>,
     /// b10621 `--sleep-idle-seconds` (#1440): how long the loop waits on an
     /// empty queue before returning so the worker can free the model. `None`
     /// disables, which is upstream's default.

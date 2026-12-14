@@ -1,0 +1,275 @@
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+index 3c299635..4155df4d 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+@@ -718,6 +718,121 @@ __global__ void mlxcel_amax(const T* __restrict__ x, int64_t n, float* amax) {
+   }
+ }
+ 
++// [mlxcel] Direct NVFP4 GEMV for one vector, after gemv_direct in gemv.cu
++// (FlashInfer's DirectDenseGemmKernel): a CTA owns `opb` output rows, each of
++// its `bs` threads owns `kt` 16-byte slices (32 FP4 values, two scale groups)
++// of every row, and all of a thread's weight and scale loads are issued before
++// any is used. Nothing is staged in shared memory, so the weight stream starts
++// at once; fp_qmv_tc_single first copies all of x and the block's scales into
++// shared memory. Each scale group's 16 products are summed in fp32 and then
++// scaled, so the result differs from the tensor-core kernel in rounding.
++template <typename T, int bs, int kt, int opb>
++__global__ __launch_bounds__(bs) void fp4_gemv_direct(
++    const uint32_t* __restrict__ mat,
++    const uint8_t* __restrict__ scales,
++    const T* __restrict__ vec,
++    T* __restrict__ out,
++    int cols) {
++  constexpr int warps = bs / WARP_SIZE;
++  __shared__ float partial[opb][warps];
++  const int n16 = cols / 32;
++  const int row0 = blockIdx.x * opb;
++  const int tid = threadIdx.x;
++  uint4 w[opb][kt];
++  uint32_t sc[opb][kt];
++#pragma unroll
++  for (int o = 0; o < opb; ++o) {
++    const uint4* r =
++        reinterpret_cast<const uint4*>(mat) + size_t(row0 + o) * n16;
++    const uint16_t* srow = reinterpret_cast<const uint16_t*>(
++        scales + size_t(row0 + o) * (cols / 16));
++#pragma unroll
++    for (int t = 0; t < kt; ++t) {
++      const int i = t * bs + tid;
++      if (i < n16) {
++        w[o][t] = fp_qmv_tc_load_stream(r + i);
++        sc[o][t] = srow[i];
++      } else {
++        w[o][t] = make_uint4(0, 0, 0, 0);
++        sc[o][t] = 0;
++      }
++    }
++  }
++  float acc[opb];
++#pragma unroll
++  for (int o = 0; o < opb; ++o) {
++    acc[o] = 0.0f;
++  }
++#pragma unroll
++  for (int t = 0; t < kt; ++t) {
++    const int i = t * bs + tid;
++    if (i >= n16) {
++      continue;
++    }
++    float xf[32];
++    const uint4* xp = reinterpret_cast<const uint4*>(vec) + 4 * i;
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++      const uint4 xv = __ldg(xp + q);
++      const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        float2 f;
++        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
++          f = __bfloat1622float2(
++              *reinterpret_cast<const __nv_bfloat162*>(&xu[j]));
++        } else {
++          f = __half22float2(*reinterpret_cast<const __half2*>(&xu[j]));
++        }
++        xf[8 * q + 2 * j] = f.x;
++        xf[8 * q + 2 * j + 1] = f.y;
++      }
++    }
++#pragma unroll
++    for (int o = 0; o < opb; ++o) {
++      const uint32_t* qw = reinterpret_cast<const uint32_t*>(&w[o][t]);
++#pragma unroll
++      for (int grp = 0; grp < 2; ++grp) {
++        float sum = 0.0f;
++#pragma unroll
++        for (int wd = 0; wd < 2; ++wd) {
++          const uint32_t word = qw[2 * grp + wd];
++#pragma unroll
++          for (int b = 0; b < 4; ++b) {
++            uint32_t h2 = fp_qmv_tc_e2m1x2_to_f16x2((word >> (8 * b)) & 0xFFu);
++            float2 v = __half22float2(*reinterpret_cast<const __half2*>(&h2));
++            const int e = 16 * grp + 8 * wd + 2 * b;
++            sum = fmaf(v.x, xf[e], sum);
++            sum = fmaf(v.y, xf[e + 1], sum);
++          }
++        }
++        const float s = __half2float(__ushort_as_half(static_cast<unsigned short>(
++            fp_qmv_tc_e4m3_to_f16x2((sc[o][t] >> (8 * grp)) & 0xFFu) & 0xFFFFu)));
++        acc[o] = fmaf(sum, s, acc[o]);
++      }
++    }
++  }
++#pragma unroll
++  for (int o = 0; o < opb; ++o) {
++#pragma unroll
++    for (int m = WARP_SIZE / 2; m > 0; m /= 2) {
++      acc[o] += __shfl_xor_sync(0xffffffff, acc[o], m);
++    }
++    if (tid % WARP_SIZE == 0) {
++      partial[o][tid / WARP_SIZE] = acc[o];
++    }
++  }
++  __syncthreads();
++  if (tid < opb) {
++    float v = 0.0f;
++#pragma unroll
++    for (int i = 0; i < warps; ++i) {
++      v += partial[tid][i];
++    }
++    out[row0 + tid] = static_cast<T>(v);
++  }
++}
++
+ } // namespace cu
+ 
+ void mlxcel_nvfp4_tensor_amax(
+@@ -754,6 +869,90 @@ void mlxcel_nvfp4_tensor_amax(
+   });
+ }
+ 
++// [mlxcel] Whether the direct NVFP4 GEMV takes single-vector calls
++// (`MLXCEL_FP4_GEMV_DIRECT=1`); see cu::fp4_gemv_direct.
++bool fp4_gemv_direct_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("MLXCEL_FP4_GEMV_DIRECT");
++    return e && e[0] == '1' && e[1] == '\0';
++  }();
++  return on;
++}
++
++// Threads per CTA and slices per thread for a row of `n16` 16-byte slices:
++// an exact tiling with 2 to 8 slices per thread if one exists, otherwise the
++// first layout that leaves at most 15% of the slots idle. {0, 0} if none.
++std::pair<int, int> fp4_gemv_direct_layout(int n16) {
++  constexpr int sizes[] = {256, 224, 192, 160, 128, 96, 64};
++  for (int bs : sizes) {
++    if (n16 % bs == 0 && n16 / bs >= 2 && n16 / bs <= 8) {
++      return {bs, n16 / bs};
++    }
++  }
++  for (int bs : sizes) {
++    int kt = (n16 + bs - 1) / bs;
++    if (kt >= 2 && kt <= 8 && (bs * kt - n16) * 100 <= 15 * n16) {
++      return {bs, kt};
++    }
++  }
++  return {0, 0};
++}
++
++template <typename T>
++bool fp4_gemv_direct_launch(
++    const uint32_t* mat,
++    const uint8_t* scales,
++    const T* vec,
++    T* out,
++    uint32_t N,
++    uint32_t K,
++    cu::CommandEncoder& encoder) {
++  if (K % 32 != 0 || N % 2 != 0) {
++    return false;
++  }
++  auto [bs, kt] = fp4_gemv_direct_layout(int(K / 32));
++  if (bs == 0) {
++    return false;
++  }
++  bool done = false;
++  auto with_bs = [&](auto bs_c) {
++    constexpr int BS = decltype(bs_c)::value;
++    auto with_kt = [&](auto kt_c) {
++      constexpr int KT = decltype(kt_c)::value;
++      encoder.add_kernel_node(
++          cu::fp4_gemv_direct<T, BS, KT, 2>,
++          dim3(N / 2),
++          dim3(BS),
++          mat,
++          scales,
++          vec,
++          out,
++          int(K));
++      done = true;
++    };
++    switch (kt) {
++      case 2: with_kt(std::integral_constant<int, 2>{}); break;
++      case 3: with_kt(std::integral_constant<int, 3>{}); break;
++      case 4: with_kt(std::integral_constant<int, 4>{}); break;
++      case 5: with_kt(std::integral_constant<int, 5>{}); break;
++      case 6: with_kt(std::integral_constant<int, 6>{}); break;
++      case 7: with_kt(std::integral_constant<int, 7>{}); break;
++      case 8: with_kt(std::integral_constant<int, 8>{}); break;
++      default: break;
++    }
++  };
++  switch (bs) {
++    case 256: with_bs(std::integral_constant<int, 256>{}); break;
++    case 224: with_bs(std::integral_constant<int, 224>{}); break;
++    case 192: with_bs(std::integral_constant<int, 192>{}); break;
++    case 160: with_bs(std::integral_constant<int, 160>{}); break;
++    case 128: with_bs(std::integral_constant<int, 128>{}); break;
++    case 96: with_bs(std::integral_constant<int, 96>{}); break;
++    default: with_bs(std::integral_constant<int, 64>{}); break;
++  }
++  return done;
++}
++
+ // [mlxcel] Whether the tensor-core kernel takes this call; see the file header.
+ bool fp_qmv_tc_enabled() {
+   static const bool enabled = [] {
+@@ -931,6 +1130,30 @@ void fp_qmv(
+   encoder.set_input_array(vec);
+   encoder.set_output_array(out);
+ 
++  // [mlxcel] Direct NVFP4 GEMV for one vector (opt-in).
++  if (B == 1 && x.size() == K && bits == 4 && group_size == 16 &&
++      (out.dtype() == bfloat16 || out.dtype() == float16) &&
++      fp4_gemv_direct_enabled()) {
++    bool done = false;
++    dispatch_float_types(out.dtype(), "fp4_gemv_direct", [&](auto type_tag) {
++      using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
++      if constexpr (
++          std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
++        done = fp4_gemv_direct_launch<T>(
++            gpu_ptr<uint32_t>(mat),
++            gpu_ptr<uint8_t>(scales),
++            gpu_ptr<T>(vec),
++            gpu_ptr<T>(out),
++            N,
++            K,
++            encoder);
++      }
++    });
++    if (done) {
++      return;
++    }
++  }
++
+   // [mlxcel] Tensor-core path for one NVFP4 vector on compute capability 10.x.
+   // The shared-memory stage holds 3 * K bytes, which bounds K at 64K.
+   if (B == 1 && x.size() == K && bits == 4 && group_size == 16 &&
+@@ -1358,6 +1581,26 @@ w4a4_packed(cute::Stride<cute::Int<1>, IntT, int64_t> s, int rows, int cols) {
+ 
+ } // namespace cu
+ 
++// out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
++// tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
++// GEMM cannot take the shape, leaving the caller to its other paths.
++bool mlxcel_nvfp4_w4a4_gemm(
++    const array& xq,
++    const array& scales_x_tiled,
++    const array& w,
++    const array& scales_w_tiled,
++    const array& alpha,
++    array& out,
++    int rows,
++    int M,
++    int K,
++    cu::CommandEncoder& encoder) {
++#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
++  if (rows < 1 || rows > 64 || M % 128 != 0 || K % 256 != 0 ||
++      (out.dtype() != bfloat16 && out.dtype() != float16)) {
++    return false;
++  }
++  bool launched = false;
+ // out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
+ // tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
+ // GEMM cannot take the shape, leaving the caller to its other paths.

@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 use super::plan::{self, CLOSE, Plan, PlanField};
 use super::request::{MAX_DURATION_SECONDS, Prepared};
 use super::score::complete_bars;
-use super::tokens::{MUSIC_CODES, TokenIds};
+use super::tokens::{TokenIds, music_codes};
 use super::{
-    Condition, FinishReason, Song, SongStage, StageError, StagePoint, StageReport, language,
+    Condition, FinishReason, MusicSoFar, Song, SongStage, StageError, StagePoint, StageReport,
+    language,
 };
 use crate::musicgen::pipeline::DraftCounts;
 use crate::musicgen::python_text::general_15;
@@ -75,7 +76,7 @@ pub(super) const fn sampling(stage: SongStage) -> StageSampling {
 }
 
 /// See [`super::AceMusicLm::write_song`].
-type BeforeEvaluation<'a> = &'a mut dyn FnMut(StagePoint) -> Result<(), StageError>;
+type BeforeEvaluation<'a> = &'a mut dyn FnMut(StagePoint<'_>) -> Result<(), StageError>;
 
 /// Run every stage for `request`.
 pub(super) fn write_song<M, C>(
@@ -95,6 +96,7 @@ where
         ids,
         request,
         before_evaluation,
+        condition: None,
         stages: Vec::new(),
         warnings: Vec::new(),
     };
@@ -108,24 +110,26 @@ where
         plan.metadata.language.as_deref(),
     )?;
     let (prefix, score) = run.score(&chat, &plan)?;
-    let codes = run.music(&prefix)?;
     let metadata = plan.metadata;
+    let condition = Condition {
+        caption: metadata
+            .caption
+            .clone()
+            .unwrap_or_else(|| request.caption.clone()),
+        lyrics: request.lyrics.clone(),
+        duration_seconds: plan.duration_seconds,
+        bpm: metadata.bpm.clone(),
+        time_signature: metadata.time_signature.clone(),
+        key_scale: metadata.key_scale.clone(),
+        vocal_language,
+    };
+    run.condition = Some(&condition);
+    let codes = run.music(&prefix)?;
     Ok(Song {
         plan: plan.text,
         score,
         codes,
-        condition: Condition {
-            caption: metadata
-                .caption
-                .clone()
-                .unwrap_or_else(|| request.caption.clone()),
-            lyrics: request.lyrics.clone(),
-            duration_seconds: plan.duration_seconds,
-            bpm: metadata.bpm.clone(),
-            time_signature: metadata.time_signature.clone(),
-            key_scale: metadata.key_scale.clone(),
-            vocal_language,
-        },
+        condition: condition.clone(),
         metadata,
         stages: run.stages,
         warnings: run.warnings,
@@ -138,6 +142,8 @@ struct Run<'a, M, C> {
     ids: &'a TokenIds,
     request: &'a Prepared,
     before_evaluation: BeforeEvaluation<'a>,
+    /// Set for the music stage.
+    condition: Option<&'a Condition>,
     stages: Vec<StageReport>,
     warnings: Vec<String>,
 }
@@ -181,7 +187,16 @@ where
             seed,
         }
         .decode(self.model, self.codec, tokens, |tokens| {
-            (self.before_evaluation)(StagePoint { stage, tokens })
+            let music = self.condition.map(|condition| MusicSoFar {
+                condition,
+                tokens,
+                first_music: self.ids.first_music,
+            });
+            (self.before_evaluation)(StagePoint {
+                stage,
+                tokens: tokens.len(),
+                music,
+            })
         })?;
         cost.tokens += tokens.len() - held;
         cost.elapsed += started.elapsed();
@@ -360,18 +375,7 @@ where
                 _ => "the model wrote no music".to_string(),
             }));
         }
-        tokens
-            .into_iter()
-            .map(|token| {
-                let code = token - self.ids.first_music;
-                u32::try_from(code)
-                    .ok()
-                    .filter(|_| code < MUSIC_CODES)
-                    .ok_or_else(|| {
-                        StageError::Generation(format!("token {token} is not a music token"))
-                    })
-            })
-            .collect()
+        music_codes(&tokens, self.ids.first_music).map_err(StageError::Generation)
     }
 }
 

@@ -84,6 +84,7 @@ impl Ask<'_> {
 
     fn run<M: StageModel<Vocabulary = SongStage>>(&self, model: &mut M) -> (StageEnd, Vec<i32>) {
         let mut ids = Vec::new();
+        let mut shown = Vec::new();
         let end = Stage {
             prompt: &PROMPT,
             vocabulary: self.stage,
@@ -93,8 +94,16 @@ impl Ask<'_> {
             limit: self.limit,
             seed: self.seed,
         }
-        .decode(model, &Numbers, &mut ids, |_| Ok::<_, String>(()))
+        .decode(model, &Numbers, &mut ids, |tokens| {
+            shown.push(tokens.to_vec());
+            Ok::<_, String>(())
+        })
         .expect("decode");
+        // A caller may use what it is shown at once, so none of it is taken
+        // back and no proposal is in it.
+        for tokens in &shown {
+            assert!(ids.starts_with(tokens), "{tokens:?} of {ids:?}");
+        }
         (end, ids)
     }
 }
@@ -433,7 +442,7 @@ fn a_caller_can_cancel_between_rounds() {
         seed: ask.seed,
     }
     .decode(&mut lm, &Numbers, &mut ids, |tokens| {
-        asked.push(tokens);
+        asked.push(tokens.len());
         if asked.len() == 4 {
             return Err("cancelled".to_string());
         }

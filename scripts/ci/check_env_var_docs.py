@@ -351,6 +351,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "src/musicgen/ace_music/stages/drafted_real_tests.rs", (
         "MLXCEL_ACE_MUSIC_DRAFTER_DIR",
     )),
+    ("test-only: reference run for the ignored parity test in "
+     "src/musicgen/ace_music/streaming_real_tests.rs", (
+        "MLXCEL_ACE_MUSIC_STREAM_REF",
+    )),
     ("test-only: parameter of the embedding-LoRA real-checkpoint test in "
      "adapter_embedding_tests.rs", (
         "MLXCEL_TEST_EMBED_LORA_ADAPTER",

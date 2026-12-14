@@ -31,6 +31,9 @@
 // (`PagedBlockPool::write_decode_rows`) applies that test per row and sends
 // the rows that fail it through the per-row write instead.
 //
+// A `uint8` `dst` (an FP8 E4M3 slab) also takes a bf16, f16 or f32 `src`,
+// encoded element by element exactly as MLX's `to_fp8` encodes it.
+//
 // `dst` must be row-contiguous; `src` is copied to a row-contiguous layout
 // first when it is not. `pairs` is an int32 `[n, 2]` array of (source row,
 // destination row). CUDA only: there is no Metal or ROCm port, and the caller
@@ -44,6 +47,16 @@ namespace mlxcel::turbo {
 bool inplace_scatter_rows_available();
 
 mlx::core::array inplace_scatter_rows(
+    const mlx::core::array& dst,
+    const mlx::core::array& src,
+    const mlx::core::array& pairs);
+
+// `inplace_scatter_rows` as a functional op: the output shares dst's buffer
+// only when MLX may donate it (no other array holds dst), as `slice_update`
+// does, and is a copy of dst with the rows written otherwise. Rows that are
+// fresh or recycled can take it, unlike the in-place form (Gemma 4 sm_100
+// report, Step 82).
+mlx::core::array scatter_rows(
     const mlx::core::array& dst,
     const mlx::core::array& src,
     const mlx::core::array& pairs);

@@ -1,0 +1,430 @@
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 1b40f82d..1e7a300a 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -823,6 +823,7 @@ recommended as normal deployment settings.
+ | `MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL` | non-negative integer keys; `0` disables; read once | `256` | **CUDA, compute capability 10.x.** Decode attention whose 1-pass `sdpa_vector` grid would be under 64 blocks (one 1024-thread block per query head and row) takes the 2-pass kernel from this many keys, instead of only above 1024 keys as upstream does. Every sliding-window layer of a 1024-window model otherwise runs the 1-pass grid. Gemma 4 31B on a B200: 79.5 to 83.0 tok/s decode. |
+ | `MLXCEL_DENSE_ATTN_QUANT` | `mxfp8`, `nvfp4` (case-insensitive); anything else or unset disables; read once | off | **Changes numerics.** Requantizes the dense floating-point text `self_attn.{q,k,v,o}_proj` weights of a ModelOpt NVFP4 checkpoint at load (`requantize_dense_attention` in `src/models/sanitize.rs`; Gemma 4 reads the new layout through `quant_params_for`). ModelOpt leaves attention in bf16, more than half of the bytes a decoded token streams on `nvidia/Gemma-4-31B-IT-NVFP4`. On a B200 (pp512/tg128): bf16 84.2 tok/s decode and 4444 tok/s prefill; `mxfp8` 87.8 and 3658; `nvfp4` 90.6 and 3768. Teacher-forced trace against bf16 (512 positions): `mxfp8` changes 0.68% of the top-1 choices on decided positions (gap >= 2) and none above a gap of 3.1; `nvfp4` changes 14.9% of them, including positions decided by a gap above 10, so prefer `mxfp8`. |
+ | `MLXCEL_GEMMA_FUSED_NORMS` | `0`, `false`, `off`, `no` disable; anything else or unset keeps it on; read once | on | CUDA only. Runs the Gemma 4 dense-layer post-attention norm, residual add and pre-feed-forward norm as one kernel, and the post-feed-forward norm, residual add and layer scalar as another (`src/lib/mlxcelverse/kernels/gemma_norm.cpp`). Rows up to 8192 wide in bf16 or f16; MoE layers, the sub-op timer and the exactness probe keep the separate ops. Gemma 4 31B NVFP4 on a B200 (pp512/tg256): 83.1 to 88.5 tok/s decode, greedy text unchanged. |
++| `MLXCEL_GEMMA_MERGED_GATE_UP` | `0`, `false`, `off`, `no` disable; anything else or unset keeps it on; read once at load | on | CUDA only. Stacks each Gemma 4 dense MLP's NVFP4 gate and up projections into one plane at load (the two projections become views of it, so no memory is duplicated) and runs one-token decode through one GEMV over both. Each output row is computed as before, so the result is bit-identical. |
+ | `MLXCEL_ENABLE_SOFTCAP_GQA_DECODE_GROUPED` | any value except `0` enables, `0` disables | **on** | Grouped softcap-GQA decode. At `q_len == 1` with no mask it keeps K and V at `[B, H_kv, S, D]` and broadcasts `n_rep` inside the matmul; the fallback expands them first, writing an `n_rep`-sized copy of the whole live cache on every decode step. On by default since #1686 measured gemma2-2b-4bit decode 195.59 to 221.69 tok/s and gemma-2-9b-8bit 40.51 to 47.34 on M5 Max at 512 prompt tokens, with greedy output byte-identical either way. Only softcap families reach this path at all (Gemma 2 sets `attn_logit_softcapping`). |
+ | `MLXCEL_DISABLE_SOFTCAP_GQA_DECODE_GROUPED` | `1` disables, `0` enables | unset | Legacy rollback knob for grouped softcap-GQA decode, checked before the enable variable above. Set to `1` to restore the repeat-based path. |
+ | `MLXCEL_DISABLE_SINGLE_QUERY_MASKLESS` | truthy disables | maskless path on | Disables the single-query maskless attention path. |
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
+index de9d5dec..6a906b48 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
+@@ -2870,11 +2870,12 @@ namespace {
+     static std::function<std::vector<array>(const std::vector<array>&)>&
+     get_compiled_qgelu_scaled_mlp(
+         int group_size, int bits, const std::string& mode,
+-        bool has_gate, bool has_up, bool has_down, bool shapeless) {
++        bool has_gate, bool has_up, bool has_down, bool shapeless,
++        bool merged_gate_up = false) {
+         struct Key {
+             int group_size; int bits; std::string mode;
+             bool has_gate; bool has_up; bool has_down;
+-            bool shapeless;
++            bool shapeless; bool merged;
+         };
+         struct KeyHash {
+             size_t operator()(const Key& k) const noexcept {
+@@ -2885,6 +2886,7 @@ namespace {
+                     | (size_t(k.has_up) << 1) | size_t(k.has_down);
+                 h ^= std::hash<size_t>{}(flags) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                 h ^= std::hash<bool>{}(k.shapeless) + 0x9e3779b9 + (h << 6) + (h >> 2);
++                h ^= std::hash<bool>{}(k.merged) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                 return h;
+             }
+         };
+@@ -2893,7 +2895,7 @@ namespace {
+                 return a.group_size == b.group_size && a.bits == b.bits
+                     && a.mode == b.mode && a.has_gate == b.has_gate
+                     && a.has_up == b.has_up && a.has_down == b.has_down
+-                    && a.shapeless == b.shapeless;
++                    && a.shapeless == b.shapeless && a.merged == b.merged;
+             }
+         };
+ 
+@@ -2908,13 +2910,13 @@ namespace {
+                 KeyHash, KeyEq>();
+ 
+         std::lock_guard<std::mutex> lock(mu);
+-        Key key{group_size, bits, mode, has_gate, has_up, has_down, shapeless};
++        Key key{group_size, bits, mode, has_gate, has_up, has_down, shapeless, merged_gate_up};
+         auto it = cache.find(key);
+         if (it != cache.end()) {
+             return it->second;
+         }
+ 
+-        auto fn = [group_size, bits, mode, has_gate, has_up, has_down]
++        auto fn = [group_size, bits, mode, has_gate, has_up, has_down, merged_gate_up]
+             (const std::vector<array>& inputs) -> std::vector<array> {
+             // inputs: x, gate_w, gate_s, up_w, up_s, down_w, down_s,
+             //         [gate_gs?], [up_gs?], [down_gs?]
+@@ -2930,7 +2932,19 @@ namespace {
+             const auto& down_w = inputs[idx++];
+             const auto& down_s = inputs[idx++];
+ 
+-            auto gate = mlx::core::quantized_matmul(
++            // Merged: `gate_w` / `gate_s` hold the gate rows followed by the
++            // up rows, and one matmul produces both halves (`up_w` / `up_s`
++            // are unused). Each output row is computed exactly as by its own
++            // projection, so the halves are bit-identical to the two calls.
++            std::vector<array> halves;
++            if (merged_gate_up) {
++                halves = mlx::core::split(
++                    mlx::core::quantized_matmul(
++                        x, gate_w, gate_s, std::nullopt, true,
++                        std::optional<int>(group_size), std::optional<int>(bits), mode),
++                    2, -1);
++            }
++            auto gate = merged_gate_up ? halves[0] : mlx::core::quantized_matmul(
+                 x, gate_w, gate_s, std::nullopt, true,
+                 std::optional<int>(group_size), std::optional<int>(bits), mode);
+             if (has_gate) {
+@@ -2939,7 +2953,7 @@ namespace {
+                     mlx::core::multiply(gate, inputs[idx++]), dt);
+             }
+ 
+-            auto up = mlx::core::quantized_matmul(
++            auto up = merged_gate_up ? halves[1] : mlx::core::quantized_matmul(
+                 x, up_w, up_s, std::nullopt, true,
+                 std::optional<int>(group_size), std::optional<int>(bits), mode);
+             if (has_up) {
+@@ -3080,6 +3094,43 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
+ // separate-ops path inside `SwitchGeGLU::forward`.
+ //
+ // Used by: Gemma 4 26B-a4b SwitchGeGLU experts
++// [mlxcel] Single-token decode of the scaled dense MLP with gate and up merged
++// into one quantized plane (`gate_up_proj` / `gate_up_scales`, gate rows
++// first). The rest of the graph is
++// `compiled_gelu_approx_mlp_forward_global_scale`'s.
++std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale_merged(
++    const MlxArray& x,
++    const MlxArray& gate_up_proj,
++    const MlxArray& gate_up_scales,
++    const MlxArray& down_proj,
++    const MlxArray& down_scales,
++    const MlxArray* gate_global_scale,
++    const MlxArray* up_global_scale,
++    const MlxArray* down_global_scale,
++    int32_t group_size,
++    int32_t bits,
++    rust::Str mode
++) {
++    std::string mode_str(mode.data(), mode.size());
++    const bool has_gate = gate_global_scale != nullptr;
++    const bool has_up = up_global_scale != nullptr;
++    const bool has_down = down_global_scale != nullptr;
++    auto& compiled_fn = get_compiled_qgelu_scaled_mlp(
++        group_size, bits, mode_str, has_gate, has_up, has_down,
++        /*shapeless=*/false, /*merged_gate_up=*/true);
++    std::vector<array> inputs = {
++        x.inner,
++        gate_up_proj.inner, gate_up_scales.inner,
++        gate_up_proj.inner, gate_up_scales.inner,
++        down_proj.inner, down_scales.inner
++    };
++    if (has_gate) inputs.push_back(gate_global_scale->inner);
++    if (has_up) inputs.push_back(up_global_scale->inner);
++    if (has_down) inputs.push_back(down_global_scale->inner);
++    auto result = compiled_fn(inputs);
++    return std::make_unique<MlxArray>(std::move(result[0]));
++}
++
+ namespace {
+     static std::function<std::vector<array>(const std::vector<array>&)>
+     get_compiled_switch_qgeglu() {
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+index 700757b7..8d2b39e9 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+@@ -856,6 +856,20 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
+ // shape-specific compiled graph so MLX can select the prefill qmm kernel while
+ // still fusing the sidecar folds. NVFP4 carries no quant biases, so this
+ // signature omits the bias operands. Used by: Gemma 4 dense MLP.
++std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale_merged(
++    const MlxArray& x,
++    const MlxArray& gate_up_proj,
++    const MlxArray& gate_up_scales,
++    const MlxArray& down_proj,
++    const MlxArray& down_scales,
++    const MlxArray* gate_global_scale,
++    const MlxArray* up_global_scale,
++    const MlxArray* down_global_scale,
++    int32_t group_size,
++    int32_t bits,
++    rust::Str mode
++);
++
+ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
+     const MlxArray& x,
+     const MlxArray& gate_proj,
+diff --git a/src/lib/mlxcel-core/src/ffi_tests.rs b/src/lib/mlxcel-core/src/ffi_tests.rs
+index fdc232a4..af2ec324 100644
+--- a/src/lib/mlxcel-core/src/ffi_tests.rs
++++ b/src/lib/mlxcel-core/src/ffi_tests.rs
+@@ -5520,3 +5520,64 @@ fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
+         }
+     }
+ }
++
++/// `compiled_gelu_approx_mlp_forward_global_scale_merged` reads gate and up
++/// from one stacked plane; each output row is computed as by its own
++/// projection, so one decode token must give the unmerged result bit for bit.
++#[test]
++fn merged_gate_up_scaled_mlp_matches_unmerged_bit_for_bit() {
++    if !backend_runs_native_nvfp4("merged_gate_up_scaled_mlp_matches_unmerged_bit_for_bit") {
++        return;
++    }
++    random_seed(3651);
++    let (group_size, bits, mode) = (16, 4, "nvfp4");
++    let (hidden, intermediate) = (512, 1024);
++    let (gate_w, gate_s) = random_block_float_weight(intermediate, hidden, group_size, bits, mode);
++    let (up_w, up_s) = random_block_float_weight(intermediate, hidden, group_size, bits, mode);
++    let (down_w, down_s) = random_block_float_weight(hidden, intermediate, group_size, bits, mode);
++    let (gate_gs, up_gs, down_gs) = (scale_scalar(1.12), scale_scalar(0.74), scale_scalar(1.31));
++    let gate_up_w = concatenate(&gate_w, &up_w, 0);
++    let gate_up_s = concatenate(&gate_s, &up_s, 0);
++    let x = unsafe { random_normal(&[1, 1, hidden], dtype::FLOAT32, std::ptr::null()) };
++    let x = astype(&x, dtype::BFLOAT16);
++    let scales = |a: &UniquePtr<MlxArray>| a.as_ref().unwrap() as *const MlxArray;
++    let unmerged = unsafe {
++        compiled_gelu_approx_mlp_forward_global_scale(
++            &x,
++            &gate_w,
++            &gate_s,
++            &up_w,
++            &up_s,
++            &down_w,
++            &down_s,
++            scales(&gate_gs),
++            scales(&up_gs),
++            scales(&down_gs),
++            group_size,
++            bits,
++            mode,
++        )
++    };
++    let merged = unsafe {
++        compiled_gelu_approx_mlp_forward_global_scale_merged(
++            &x,
++            &gate_up_w,
++            &gate_up_s,
++            &down_w,
++            &down_s,
++            scales(&gate_gs),
++            scales(&up_gs),
++            scales(&down_gs),
++            group_size,
++            bits,
++            mode,
++        )
++    };
++    eval(&unmerged);
++    eval(&merged);
++    assert_eq!(array_shape(&merged), vec![1, 1, hidden]);
++    assert!(
++        bit_identical(&merged, &unmerged),
++        "the merged gate/up decode MLP must match the unmerged one bit for bit"
++    );
++}
+diff --git a/src/lib/mlxcel-core/src/layers.rs b/src/lib/mlxcel-core/src/layers.rs
+index 1385c059..2a401060 100644
+--- a/src/lib/mlxcel-core/src/layers.rs
++++ b/src/lib/mlxcel-core/src/layers.rs
+@@ -3670,6 +3670,16 @@ impl UnifiedLinear {
+         }
+     }
+ 
++    /// Mutable access to the packed plane of a plain quantized linear, for a
++    /// load-time relayout that keeps the values (Gemma 4's merged gate/up).
++    /// `None` for every other variant.
++    pub fn quantized_weight_mut(&mut self) -> Option<&mut QuantizedWeight> {
++        match self {
++            Self::Quantized { weight, .. } => Some(weight),
++            _ => None,
++        }
++    }
++
+     /// Fused concatenated QKV projection + split + reshape + transpose + SuScaledRoPE.
+     ///
+     /// Returns Q/K/V already shaped `[B, H, T, D]`. Q/K match mlx-lm/mlx-vlm
+diff --git a/src/lib/mlxcel-core/src/lib.rs b/src/lib/mlxcel-core/src/lib.rs
+index 999f6598..17a4e82b 100644
+--- a/src/lib/mlxcel-core/src/lib.rs
++++ b/src/lib/mlxcel-core/src/lib.rs
+@@ -1129,6 +1129,25 @@ mod ffi {
+             mode: &str,
+         ) -> UniquePtr<MlxArray>;
+ 
++        /// [`compiled_gelu_approx_mlp_forward_global_scale`] for one decode
++        /// token with gate and up merged into one quantized plane (gate rows
++        /// first), so one GEMV reads both. Bit-identical to the unmerged call.
++        /// Used by: Gemma4 dense MLP (merged at load on CUDA)
++        #[allow(clippy::too_many_arguments)]
++        unsafe fn compiled_gelu_approx_mlp_forward_global_scale_merged(
++            x: &MlxArray,
++            gate_up_proj: &MlxArray,
++            gate_up_scales: &MlxArray,
++            down_proj: &MlxArray,
++            down_scales: &MlxArray,
++            gate_global_scale: *const MlxArray,
++            up_global_scale: *const MlxArray,
++            down_global_scale: *const MlxArray,
++            group_size: i32,
++            bits: i32,
++            mode: &str,
++        ) -> UniquePtr<MlxArray>;
++
+         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
+         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
+         /// GeGLU activation into a single `mx::core::compile` window so
+diff --git a/src/models/gemma4.rs b/src/models/gemma4.rs
+index f87eef80..8db2c605 100644
+--- a/src/models/gemma4.rs
++++ b/src/models/gemma4.rs
+@@ -936,6 +936,80 @@ pub struct MLP {
+     pub(crate) gate_proj: UnifiedLinear,
+     pub(crate) up_proj: UnifiedLinear,
+     pub(crate) down_proj: UnifiedLinear,
++    /// Gate and up NVFP4 planes stacked into one (gate rows first), with
++    /// `gate_proj` / `up_proj` left as views into it, so a decode step reads
++    /// both with one GEMV. CUDA only; see [`merge_gate_up`].
++    pub(crate) gate_up: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
++}
++
++/// Whether `MLXCEL_GEMMA_MERGED_GATE_UP` leaves the merged gate/up plane on
++/// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
++fn merged_gate_up_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        !matches!(
++            std::env::var("MLXCEL_GEMMA_MERGED_GATE_UP")
++                .ok()
++                .map(|v| v.trim().to_ascii_lowercase())
++                .as_deref(),
++            Some("0" | "false" | "off" | "no")
++        )
++    })
++}
++
++/// Stack an NVFP4 gate and up projection into one plane on CUDA and point the
++/// two projections at views of it, so the memory is not duplicated. A decode
++/// step then runs one GEMV over both (two 21504-row GEMVs take 44 us on a
++/// B200, one 43008-row GEMV 38 us), and every output row is computed as
++/// before, so the result is bit-identical. Returns `None`, leaving the
++/// projections alone, for any other layout or backend.
++fn merge_gate_up(
++    gate: &mut UnifiedLinear,
++    up: &mut UnifiedLinear,
++) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
++    if !merged_gate_up_enabled()
++        || mlxcel_core::hardware::gpu_backend_kind() != mlxcel_core::hardware::GpuBackendKind::Cuda
++    {
++        return None;
++    }
++    let (g, u) = (gate.quantized_weight()?, up.quantized_weight()?);
++    if g.mode != "nvfp4"
++        || u.mode != g.mode
++        || g.group_size != u.group_size
++        || g.bits != u.bits
++        || g.biases.is_some()
++        || u.biases.is_some()
++    {
++        return None;
++    }
++    let (gw, uw) = (
++        mlxcel_core::array_shape(&g.weight),
++        mlxcel_core::array_shape(&u.weight),
++    );
++    let (gs, us) = (
++        mlxcel_core::array_shape(&g.scales),
++        mlxcel_core::array_shape(&u.scales),
++    );
++    if gw.len() != 2 || gw != uw || gs != us || gs.len() != 2 || gw[0] != gs[0] {
++        return None;
++    }
++    let rows = gw[0];
++    let w = mlxcel_core::concatenate(&g.weight, &u.weight, 0);
++    let sc = mlxcel_core::concatenate(&g.scales, &u.scales, 0);
++    mlxcel_core::eval(&w);
++    mlxcel_core::eval(&sc);
++    let view = |a: &MlxArray, lo: i32, hi: i32| {
++        let v = mlxcel_core::utils::slice_axis(a, 0, lo, hi);
++        mlxcel_core::eval(&v);
++        v
++    };
++    let gate_qw = gate.quantized_weight_mut()?;
++    gate_qw.weight = view(&w, 0, rows);
++    gate_qw.scales = view(&sc, 0, rows);
++    let up_qw = up.quantized_weight_mut()?;
++    up_qw.weight = view(&w, rows, 2 * rows);
++    up_qw.scales = view(&sc, rows, 2 * rows);
++    Some((w, sc))
+ }
+ 
+ fn dense_mlp_shared_quant_layout(
+@@ -1082,6 +1156,23 @@ impl MLP {
+                 gate_qw.bits,
+                 &gate_qw.mode,
+             ) {
++                if single_token && let Some((gate_up_w, gate_up_s)) = &self.gate_up {
++                    return unsafe {
++                        mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale_merged(
++                            x,
++                            gate_up_w,
++                            gate_up_s,
++                            &down_qw.weight,
++                            &down_qw.scales,
++                            gate_qw.global_scale_ptr(),
++                            up_qw.global_scale_ptr(),
++                            down_qw.global_scale_ptr(),
++                            gate_qw.group_size,
++                            gate_qw.bits,
++                            &gate_qw.mode,
++                        )
++                    };
++                }
+                 return unsafe {
+                     mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale(
+                         x,
+@@ -1151,25 +1242,25 @@ impl MLP {
+         let gate_quant = config.quant_params_for(&gate_prefix);
+         let up_quant = config.quant_params_for(&up_prefix);
+         let down_quant = config.quant_params_for(&down_prefix);
++        let mut gate_proj = UnifiedLinear::from_weights(
++            weights,
++            &gate_prefix,
++            gate_quant.group_size,
++            gate_quant.bits,
++        )?;
++        let mut up_proj =
++            UnifiedLinear::from_weights(weights, &up_prefix, up_quant.group_size, up_quant.bits)?;
++        let gate_up = merge_gate_up(&mut gate_proj, &mut up_proj);
+         Ok(Self {
+-            gate_proj: UnifiedLinear::from_weights(
+-                weights,
+-                &gate_prefix,
+-                gate_quant.group_size,
+-                gate_quant.bits,
+-            )?,
+-            up_proj: UnifiedLinear::from_weights(
+-                weights,
+-                &up_prefix,
+-                up_quant.group_size,
+-                up_quant.bits,
+-            )?,
++            gate_proj,
++            up_proj,
+             down_proj: UnifiedLinear::from_weights(
+                 weights,
+                 &down_prefix,
+                 down_quant.group_size,
+                 down_quant.bits,
+             )?,
++            gate_up,
+         })
+     }
+ }

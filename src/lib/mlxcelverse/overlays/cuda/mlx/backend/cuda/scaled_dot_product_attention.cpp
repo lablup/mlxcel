@@ -356,6 +356,59 @@ inline int64_t sdpa_plan_bucket_max_bytes() {
   return mb * 1024 * 1024;
 }
 
+// mlxcel: prefill length bucketing (Gemma 4 sm_100 optimization report,
+// Step 59). A prefill attention call (no array mask, q_len == k_len, causal or
+// windowed) is keyed on its exact length, so every new prompt length, and in a
+// batched-prefill cohort every new (rows, length) pair, builds a new plan on
+// the host: two builds per new length on Gemma 4 (head dim 256 and 512), about
+// 42 ms of GPU idle on the B200. Rounding the length up to a multiple of this
+// many positions, zero-padding q/k/v to it and passing the true length
+// through the padding mask (set_seq_len_q/kv), lets one plan serve every
+// length in the bucket; the output is copied back out of the padded buffer.
+// 0 disables it.
+inline int sdpa_prefill_bucket() {
+  static int bucket = config::get("MLXCEL_SDPA_PREFILL_BUCKET", 128);
+  return bucket;
+}
+
+// The padded length of an eligible prefill call, or 0 to keep its exact shape.
+inline int64_t sdpa_prefill_bucket_len(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    bool output_logsumexp) {
+  int step = sdpa_prefill_bucket();
+  if (step <= 0 || has_arr_mask || has_sinks || output_logsumexp) {
+    return 0;
+  }
+  if (q.ndim() != QKV_NDIM || k.ndim() != QKV_NDIM || v.ndim() != QKV_NDIM) {
+    return 0;
+  }
+  int len = q.shape(2);
+  if (len <= 1 || k.shape(2) != len || v.shape(2) != len) {
+    return 0;
+  }
+  return (static_cast<int64_t>(len) + step - 1) / step * step;
+}
+
+} // namespace
+
+// The rows a prefill attention call over |len| tokens is padded to (|len|
+// itself when bucketing is off or does not apply). A producer of q that
+// allocates this many rows and returns the leading |len| saves the call its
+// copy of q. Declared where it is used, in `head_norm_rope.cpp`.
+int64_t mlxcel_sdpa_prefill_rows(int64_t len) {
+  int step = sdpa_prefill_bucket();
+  if (step <= 0 || len <= 1) {
+    return len;
+  }
+  return (len + step - 1) / step * step;
+}
+
+namespace {
+
 // How a call reaches its bucketed key width.
 struct SdpaBucketPlan {
   bool apply = false;
@@ -481,21 +534,40 @@ array pad_kv_to_bucket(
     int bucket,
     Stream s) {
   Shape padded_shape = kv.shape();
+  int len = padded_shape[2];
   padded_shape[2] = bucket;
   array padded(padded_shape, kv.dtype(), nullptr, {});
-  array zero(0, kv.dtype());
-  encoder.add_temporary(zero);
-  fill_gpu(zero, padded, s);
+  padded.set_data(cu::malloc_async(padded.nbytes(), encoder));
+  Strides out_strides = make_contiguous_strides(padded_shape);
   copy_gpu_inplace(
       kv,
       padded,
       kv.shape(),
       kv.strides(),
-      make_contiguous_strides(padded_shape),
+      out_strides,
       /* i_offset */ 0,
       /* o_offset */ 0,
       CopyType::GeneralGeneral,
       s);
+  // Zero only the rows past the real length. Filling the whole bucket first
+  // and copying over it wrote every row twice: on a 525-token Gemma 4 prefill
+  // (bucket 640) the three fills cost about 34 us a layer, 1.4 ms a prompt.
+  if (bucket > len) {
+    array zero(0, kv.dtype());
+    encoder.add_temporary(zero);
+    Shape tail_shape = padded_shape;
+    tail_shape[2] = bucket - len;
+    copy_gpu_inplace(
+        zero,
+        padded,
+        tail_shape,
+        Strides(tail_shape.size(), 0),
+        out_strides,
+        /* i_offset */ 0,
+        /* o_offset */ static_cast<int64_t>(len) * out_strides[2],
+        CopyType::GeneralGeneral,
+        s);
+  }
   encoder.add_temporary(padded);
   return padded;
 }
@@ -521,6 +593,7 @@ struct SDPACacheKey {
   std::array<int64_t, QKV_NDIM> mask_strides;
   bool has_sinks;
   bool output_logsumexp;
+  bool prefill_bucketed;
 };
 
 inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
@@ -947,18 +1020,36 @@ bool supports_sdpa_cudnn(
     }
   }
 
-  // Only extend the 128 limit for measured GB10 prefill configurations.
-  // Keep all earlier guards, including the native window version floor.
+  // D_qk and D_v must be a multiple of 8 with maximum value 128, with two
+  // wide-head exceptions.
+  // mlxcel: on compute capability 10.x cuDNN also runs multi-query (prefill)
+  // attention at head dim 256 and 512, Gemma 4's sliding and global layers.
+  // The ops fallback those calls took otherwise rounds the scores to bf16
+  // before the softmax: at Gemma 4's unit scale (q/k norms, scores in the
+  // tens) that put prefill attention 10 to 17 times further from an f32
+  // reference than cuDNN, and moved 12.6% of decided next-token predictions
+  // in a teacher-forced trace (Report Step 58). A single query keeps its
+  // routing.
+  // #3824: on GB10 (12.1) only the measured bf16 multi-row prefill shapes at
+  // 256 and 512 are extended, keeping every earlier guard, including the
+  // native window version floor.
+  // `MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM=0` restores the 128 limit on both.
   if (q.shape(-1) > 128 || v.shape(-1) > 128) {
     static const bool allow_wide =
         config::get("MLXCEL_CUDNN_SDPA_WIDE_HEAD_DIM", 1) != 0;
     const auto& device = cu::device(s.device);
-    return enabled && allow_wide && prefill_inference &&
-        device.compute_capability_major() == 12 &&
-        device.compute_capability_minor() == 1 && cudnnGetVersion() >= 91300 &&
-        q.dtype() == bfloat16 && q.shape(2) >= 4 && q.shape(2) == k.shape(2) &&
-        (do_causal || has_arr_mask) && (q.shape(-1) == 256 || q.shape(-1) == 512) &&
-        q.shape(-1) == v.shape(-1);
+    if (allow_wide && device.compute_capability_major() == 10 && q.shape(2) > 1) {
+      if (q.shape(-1) > 512 || v.shape(-1) > 512) {
+        return false;
+      }
+    } else {
+      return enabled && allow_wide && prefill_inference &&
+          device.compute_capability_major() == 12 &&
+          device.compute_capability_minor() == 1 && cudnnGetVersion() >= 91300 &&
+          q.dtype() == bfloat16 && q.shape(2) >= 4 && q.shape(2) == k.shape(2) &&
+          (do_causal || has_arr_mask) && (q.shape(-1) == 256 || q.shape(-1) == 512) &&
+          q.shape(-1) == v.shape(-1);
+    }
   }
   if (q.shape(-1) % 8 != 0 || v.shape(-1) % 8 != 0) {
     return false;
@@ -969,11 +1060,11 @@ bool supports_sdpa_cudnn(
 }
 
 static void sdpa_cudnn_impl(
-    const array& q,
+    array q,
     array k,
     array v,
     float scale,
-    array& o,
+    array& o_out,
     std::optional<array>& stats,
     bool do_causal,
     int window_size,
@@ -997,6 +1088,17 @@ static void sdpa_cudnn_impl(
     plan = sdpa_plan_bucket(q, k, v, mask_arr, do_causal, output_logsumexp);
   }
   bool bucketed = plan.apply;
+  // Prefill length bucketing (see sdpa_prefill_bucket). Exclusive with the
+  // decode and #1820 paths, which only take masked or one-row calls.
+  int prefill_len = q.shape(2);
+  int64_t prefill_bucket = (allow_bucket && !decoding && !bucketed)
+      ? sdpa_prefill_bucket_len(
+            q, k, v, mask_arr.has_value(), sinks.has_value(), output_logsumexp)
+      : 0;
+  bool prefill_bucketed = prefill_bucket > 0;
+  // The graph writes into |o|: the caller's output, or a padded buffer whose
+  // first |prefill_len| rows are copied back into it after the launch.
+  array o = o_out;
   // A call whose SHAPE is bucket-eligible is committed to cuDNN by
   // `supports_sdpa_cudnn`, which narrows #1799's ops fallback on the shape
   // alone because it has to answer identically during graph building and at
@@ -1052,6 +1154,39 @@ static void sdpa_cudnn_impl(
     }
   }
 
+  if (prefill_bucketed) {
+    int B = q.shape(0);
+    std::vector<int> lens(B, prefill_len);
+    seq_len_q = array(lens.begin(), {B, 1, 1, 1});
+    seq_len_kv = array(lens.begin(), {B, 1, 1, 1});
+    encoder.add_temporary(*seq_len_q);
+    encoder.add_temporary(*seq_len_kv);
+    if (prefill_bucket != prefill_len) {
+      int to = static_cast<int>(prefill_bucket);
+      // A producer that wrote q into a buffer of exactly |to| rows (see
+      // `mlxcel_sdpa_prefill_rows`) hands over a leading slice of it, and the
+      // graph reads the whole buffer in place. q's padding rows need no
+      // contents: attention is row-wise in q, so they reach only output rows
+      // past |prefill_len|, which the call never returns. k and v are always
+      // copied, because their padding rows are read by every query (a NaN
+      // there turns into one through the zero softmax weight), and nothing
+      // here can prove a buffer tail is zero, nor that it is free to zero.
+      if (kv_cache_slice_extent(q) == prefill_bucket) {
+        q = unslice_kv(q);
+        encoder.add_temporary(q);
+      } else {
+        q = pad_kv_to_bucket(encoder, q, to, s);
+      }
+      k = pad_kv_to_bucket(encoder, k, to, s);
+      v = pad_kv_to_bucket(encoder, v, to, s);
+      Shape o_shape = o_out.shape();
+      o_shape[2] = to;
+      o = array(o_shape, o_out.dtype(), nullptr, {});
+      malloc_with_same_layout(encoder, o, q);
+      encoder.add_temporary(o);
+    }
+  }
+
   encoder.set_input_array(q);
   encoder.set_input_array(k);
   encoder.set_input_array(v);
@@ -1083,6 +1218,10 @@ static void sdpa_cudnn_impl(
       sinks,
       decoding || bucketed,
       output_logsumexp);
+  // Two lengths in one bucket share every field above; the padding mask the
+  // graph carries is what separates a bucketed plan from an exact-shape one
+  // of the same padded length.
+  cache_key.pod.prefill_bucketed = prefill_bucketed;
   auto it = sdpa_cache().find(cache_key);
   bool built = it == sdpa_cache().end();
   if (built) {
@@ -1102,7 +1241,7 @@ static void sdpa_cudnn_impl(
           o,
           stats);
     };
-    if (bucketed) {
+    if (bucketed || prefill_bucketed) {
       // A cuDNN install that cannot plan bias together with a padding mask
       // must degrade to the exact-shape plan, not abort the process.
       //
@@ -1175,6 +1314,20 @@ static void sdpa_cudnn_impl(
   }
 
   CHECK_CUDNN_ERROR(graph.encode_graph(encoder, std::move(variant_pack)));
+
+  if (o.data_shared_ptr() != o_out.data_shared_ptr()) {
+    // The first |prefill_len| rows of the padded output are the call's. The
+    // output becomes a view of them, with the padded buffer's strides, rather
+    // than a copy (Gemma 4 sm_100 report, Step 78): its consumers already
+    // take strided inputs, and the usual one, the transpose to [B, L, H, D]
+    // before the output projection, copies anyway. A call with one row per
+    // head group (B * H == 1) is still dense.
+    // col_contiguous is left false, which is only ever conservative.
+    bool dense = o_out.shape(0) * o_out.shape(1) == 1;
+    array::Flags flags{dense, dense, false};
+    o_out.copy_shared_buffer(
+        o, o.strides(), flags, dense ? o_out.size() : o.data_size());
+  }
 }
 
 void sdpa_cudnn(
@@ -1341,6 +1494,7 @@ void sdpa_vector(
     array& o,
     bool do_causal,
     const std::optional<array>& sinks,
+    const std::optional<array>& mask,
     Stream s);
 
 namespace fast {
@@ -1367,9 +1521,11 @@ std::tuple<bool, std::string> has_fused_kernel(
   }
   window_size = clip_window(q, k, window_size);
   // The vector kernel supports a window only for one query.
+  // mlxcel: a masked query is not windowed there (the mask would need the
+  // same slice as the keys).
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
-      (window_size <= 0 || q.shape(2) == 1);
+      (window_size <= 0 || (q.shape(2) == 1 && !has_arr_mask));
   if (!supports_sdpa_cudnn(
           q, k, v, has_arr_mask, do_causal, window_size, prefill_inference, s) &&
       !vector_ok) {
@@ -1481,7 +1637,7 @@ void ScaledDotProductAttention::eval_gpu(
       k = slice_last_kv(k, window_size, s);
       v = slice_last_kv(v, window_size, s);
     }
-    sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, s);
+    sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, mask_arr, s);
   }
 }
 

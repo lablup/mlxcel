@@ -28,6 +28,7 @@
 
 mod attention;
 pub mod config;
+pub(crate) mod crossfade_timeline;
 pub(crate) mod direct_conv;
 pub mod encoder;
 pub(crate) mod f32_weights;
@@ -68,4 +69,4 @@ pub use preprocessing::{
     AudioResamplingPolicy, AudioSourceKind, AudioWaveformBatch, OwnedAudioWaveform,
     preprocess_wav_batch, preprocess_wav_file, preprocess_wav_refs,
 };
-pub use wav_writer::encode_wav_pcm16;
+pub use wav_writer::{append_pcm16, encode_wav_pcm16};

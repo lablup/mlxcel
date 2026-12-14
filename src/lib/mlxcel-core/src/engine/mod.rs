@@ -46,6 +46,7 @@ use crate::{MlxArray, UniquePtr};
 pub mod decode_graphs;
 mod direct;
 mod direct_decode;
+mod direct_decode_graphs;
 mod direct_decode_rows;
 mod lookahead;
 mod padding;
@@ -347,7 +348,10 @@ impl<M: LanguageModel> Engine<M> {
         let unbiased = TokenBiasMap::default();
         let mut biases = row_biases(rows);
         biases.resize(rows.len() + pad_ids.len(), &unbiased);
-        let tokens = batched_fused_sample_tokens(&logits, params, &biases);
+        let tokens = {
+            let _key = decode_graphs::SampleKeyScope::enter(params);
+            batched_fused_sample_tokens(&logits, params, &biases)
+        };
         drop(biases);
         let bucket = rows.len() + pad_ids.len();
         let notes = scope.notes();
@@ -533,7 +537,21 @@ impl<M: LanguageModel> Engine<M> {
         logits: &MlxArray,
         row: &mut StepRow<'_, H>,
     ) -> RowOutcome {
-        sample_and_finish_row(logits, row)
+        // The server prefills lazily and evaluates here, at the first draw.
+        // The pool writes are queued after it, so the first token does not
+        // wait for them and the next decode step does not evaluate them.
+        let outcome = sample_and_finish_row(logits, row);
+        self.schedule_pool_writes();
+        outcome
+    }
+
+    /// Queue the paged pool's pending slab writes (a prefill's KV) for
+    /// evaluation, so the next decode step does not evaluate them and can
+    /// replay a decode graph (`PagedBlockPool::schedule_slab_writes`).
+    pub(crate) fn schedule_pool_writes(&self) {
+        if let Some(pool) = self.pool.paged_pool_ref() {
+            pool.schedule_slab_writes();
+        }
     }
 
     fn advance_continuing(&mut self, outcomes: &[RowOutcome]) {

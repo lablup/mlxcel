@@ -844,6 +844,12 @@ pub struct StreamFilter {
     /// The first `<tool_call>` block opened before any bare opener was
     /// decided: its body decides which parser claims the reply.
     wrapper_peek: bool,
+    /// The request's declared tools, which decide whether a first bare
+    /// opener is a Functionary call or text (#3968).
+    tool_names: ToolNames,
+    /// Openers inside suppressed tool-call text, counted toward the call
+    /// cap in a Qwen3-Coder reply (#3968).
+    opener_scan: OpenerScan,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -993,6 +999,8 @@ impl StreamFilter {
             bare_capped: false,
             bare_family: None,
             wrapper_peek: false,
+            tool_names: ToolNames::default(),
+            opener_scan: OpenerScan::default(),
         }
     }
 
@@ -1340,7 +1348,7 @@ impl StreamFilter {
             }
             if self.wrapper_peek
                 && self.state == FilterState::ToolCall
-                && self.peek_wrapper_body(end_of_stream)
+                && self.peek_wrapper_body(end_of_stream, &mut acc)
             {
                 break;
             }
@@ -1360,6 +1368,11 @@ impl StreamFilter {
                     // regular fragments surface as content.
                     if pos > 0 {
                         self.emit_prefix(pos, &mut acc);
+                    }
+                    // Counting the openers in that text reached the call cap:
+                    // the delimiter is suppressed with everything after it.
+                    if self.bare_capped && self.state == FilterState::ToolCall {
+                        continue;
                     }
                     if self.reasoning_tool_delimiter(delim_len, action, &mut acc) {
                         continue;
@@ -1382,6 +1395,9 @@ impl StreamFilter {
                     let applied = self.apply_action(action);
                     if applied && before == FilterState::Content {
                         self.note_bare_marker(marker);
+                    }
+                    if before == FilterState::ToolCall && self.state != FilterState::ToolCall {
+                        self.end_opener_scan();
                     }
                     self.after_transition(before, applied, action, &mut acc);
                     if let Some((open, close)) = matched {
@@ -1429,6 +1445,7 @@ impl StreamFilter {
                 self.buffer.drain(..n);
             }
             FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
+                self.count_suppressed_openers(n);
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);
@@ -2505,7 +2522,7 @@ fn choose_earlier(
 #[path = "stream_filter_bare.rs"]
 mod bare;
 
-use self::bare::{BareClose, BareFamily, BareOpener};
+use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
 
 #[cfg(test)]
 mod tests {

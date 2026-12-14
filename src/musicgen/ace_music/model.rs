@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The whole-song mode: the language model's stages, one DiT pass over all
-//! music tokens, and the decoder.
+//! The loaded family, and its whole-song mode: the language model's stages, one
+//! DiT pass over all music tokens, and the decoder. The streaming mode is in
+//! [`super::streaming`].
 
 use std::path::Path;
 use std::time::Instant;
@@ -25,20 +26,22 @@ use super::checkpoint::Checkpoint;
 use super::decoder::AceMusicDecoder;
 use super::dit::{AceMusicDit, DEFAULT_STEPS, LatentMode, LatentRequest};
 use super::stages::{AceMusicLm, Song, SongRequest, SongStage, StageError};
+use super::streaming::{ModelRenderer, stream_song};
 use crate::musicgen::pipeline::{
     InvalidMusicRequest, MusicCancelled, MusicControl, MusicError, MusicField,
     MusicGenerationModel, MusicOutput, MusicProgress, MusicRequest, MusicStage,
 };
 use crate::musicgen::registry::MusicLoadOptions;
+use crate::musicgen::streaming::{MusicSink, StreamedMusic};
 
-const DIT: &str = "dit";
-const DECODER: &str = "decoder";
+pub(super) const DIT: &str = "dit";
+pub(super) const DECODER: &str = "decoder";
 /// Score-matrix budget of the DiT's attention, in MiB. A 600 s song peaks at
 /// 9.8 GiB with it and at 15.4 GiB with Metal's default of 256, at the same
 /// speed and with the same samples.
-const DIT_ATTENTION_MIB: usize = 64;
+pub(super) const DIT_ATTENTION_MIB: usize = 64;
 
-fn stage_name(stage: SongStage) -> &'static str {
+pub(super) fn stage_name(stage: SongStage) -> &'static str {
     match stage {
         SongStage::Plan => "plan",
         SongStage::Score => "score",
@@ -46,7 +49,7 @@ fn stage_name(stage: SongStage) -> &'static str {
     }
 }
 
-fn song_request(request: &MusicRequest) -> SongRequest {
+pub(super) fn song_request(request: &MusicRequest) -> SongRequest {
     SongRequest {
         caption: request.prompt.clone(),
         lyrics: request.lyrics.clone(),
@@ -62,7 +65,7 @@ fn song_request(request: &MusicRequest) -> SongRequest {
 }
 
 /// A stage error under the names of [`MusicRequest`].
-fn music_error(error: StageError) -> MusicError {
+pub(super) fn music_error(error: StageError) -> MusicError {
     match error {
         StageError::Request { field, reason } => {
             let field = match field {
@@ -80,6 +83,29 @@ fn music_error(error: StageError) -> MusicError {
         StageError::Cancelled => MusicCancelled.into(),
         error => MusicError::Failed(error.to_string()),
     }
+}
+
+/// What ended the DiT or the decoder: a callback's error, or its own.
+pub(super) fn render_error(error: anyhow::Error) -> MusicError {
+    error
+        .downcast::<MusicCancelled>()
+        .map(MusicError::from)
+        .or_else(|error| error.downcast::<MusicError>())
+        .unwrap_or_else(|error| MusicError::Failed(format!("{error:#}")))
+}
+
+/// The language model's part of the report.
+pub(super) fn written_stages(song: &Song) -> Vec<MusicStage> {
+    song.stages
+        .iter()
+        .map(|report| MusicStage {
+            name: stage_name(report.stage),
+            count: report.tokens,
+            unit: "tokens",
+            elapsed: report.elapsed,
+            drafts: report.drafts,
+        })
+        .collect()
 }
 
 pub(super) fn check_request(request: &MusicRequest) -> Result<(), InvalidMusicRequest> {
@@ -208,23 +234,10 @@ impl MusicGenerationModel for AceMusic {
                 .map_err(|MusicCancelled| StageError::Cancelled)
             })
             .map_err(music_error)?;
-        let mut stages: Vec<_> = song
-            .stages
-            .iter()
-            .map(|report| MusicStage {
-                name: stage_name(report.stage),
-                count: report.tokens,
-                unit: "tokens",
-                elapsed: report.elapsed,
-                drafts: report.drafts,
-            })
-            .collect();
-        let samples =
-            self.render(&song, request, control, &mut stages)
-                .map_err(|error| match error.downcast::<MusicCancelled>() {
-                    Ok(cancelled) => cancelled.into(),
-                    Err(error) => MusicError::Failed(format!("{error:#}")),
-                })?;
+        let mut stages = written_stages(&song);
+        let samples = self
+            .render(&song, request, control, &mut stages)
+            .map_err(render_error)?;
         Ok(MusicOutput {
             samples,
             sample_rate: self.decoder.sample_rate(),
@@ -235,6 +248,16 @@ impl MusicGenerationModel for AceMusic {
             stages,
             warnings: song.warnings,
         })
+    }
+
+    fn stream(
+        &mut self,
+        request: &MusicRequest,
+        control: MusicControl<'_>,
+        sink: MusicSink<'_>,
+    ) -> Result<StreamedMusic, MusicError> {
+        let mut renderer = ModelRenderer::new(&self.dit, &self.decoder, request);
+        stream_song(&mut self.lm, &mut renderer, request, control, sink)
     }
 }
 

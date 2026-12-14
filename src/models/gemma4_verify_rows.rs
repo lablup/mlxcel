@@ -127,7 +127,7 @@ impl Attention {
     ) {
         let (raw_q, raw_kv) = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, k, v) = proj.forward(x);
+                let (q, k, v) = proj.forward_rows(x, super::fused_qkv_min_rows());
                 (q, Some((k, Some(v))))
             }
             AttentionProjection::Separate {

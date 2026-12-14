@@ -55,6 +55,8 @@ mod serve;
 pub(crate) mod split_mtp;
 pub(crate) mod tag;
 pub(crate) mod tune;
+mod tune_kernels;
+mod tune_serving;
 
 pub(crate) use chat::{ChatOptions, run_chat};
 pub(crate) use decide::{DecideArgs, run_decide};

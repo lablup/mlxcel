@@ -318,6 +318,12 @@ pub(crate) struct WorkerPlanRequest<'a> {
     pub batch: u64,
     pub per_slot_ctx: u64,
     pub retained_rows: usize,
+    /// The longest prefill piece one sequence writes in a step.
+    pub prefill_piece: usize,
+    /// Rows a sliding layer needs beyond each sequence's window and piece:
+    /// blocks live sequences pin for prompt-cache donation, and what one
+    /// padded-cohort prefill step writes before the window trims it.
+    pub sliding_extra_rows: usize,
     pub profile_tokens: usize,
     /// The pool stores FP8 E4M3, one byte per element (issue #3666). Layers
     /// outside the pool keep f16 whatever this says.
@@ -339,6 +345,8 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         request.batch,
         request.per_slot_ctx,
         request.retained_rows,
+        request.prefill_piece,
+        request.sliding_extra_rows,
     );
     let dense_bytes =
         est::dense_layer_kv_bytes(request.geometry, request.batch, request.per_slot_ctx, false);

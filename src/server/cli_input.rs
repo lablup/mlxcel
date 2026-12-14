@@ -152,7 +152,8 @@ pub struct ServerStartupInput {
     /// `--prompt-lookup-max-batch` (#2255).
     pub prompt_lookup_max_batch: usize,
     pub max_batch_size: Option<usize>,
-    pub max_queue_depth: usize,
+    /// `--max-queue-depth`; `None` resolves to [`default_max_queue_depth`].
+    pub max_queue_depth: Option<usize>,
     /// Bound on the audio worker command queue (admission control), forwarded to
     /// the audio providers via [`super::config::ServerConfig`].
     pub audio_queue_depth: usize,
@@ -251,6 +252,7 @@ pub struct ServerStartupInput {
     pub top_p: f32,
     pub top_p_was_set: bool,
     pub min_p: f32,
+    pub min_p_was_set: bool,
     pub typical_p: f32,
     pub top_n_sigma: f32,
     pub xtc_probability: f32,
@@ -1332,7 +1334,9 @@ impl ServerStartupInput {
             draft_block_size: self.draft_block_size,
             prompt_lookup_max_batch: self.prompt_lookup_max_batch,
             max_batch_size,
-            max_queue_depth: self.max_queue_depth,
+            max_queue_depth: self.max_queue_depth.unwrap_or_else(|| {
+                default_max_queue_depth(max_batch_size.unwrap_or(self.n_parallel))
+            }),
             audio_queue_depth: self.audio_queue_depth,
             audio_request_timeout_secs: self.audio_request_timeout_secs,
             embedding_model_path: self.embedding_model_path,
@@ -1389,6 +1393,7 @@ impl ServerStartupInput {
             top_p: self.top_p,
             top_p_was_set: self.top_p_was_set,
             min_p: self.min_p,
+            min_p_was_set: self.min_p_was_set,
             typical_p: self.typical_p,
             top_n_sigma: self.top_n_sigma,
             xtc_probability: self.xtc_probability,
@@ -1549,15 +1554,26 @@ pub fn resolve_max_num_batched_tokens(
     Ok(Some(budget))
 }
 
-/// Resolve b10621's `--parallel` value domain (#1472).
+/// Prefill-queue bound when `--max-queue-depth` is not given: 32, or the slot
+/// count when that is larger. A closed-loop client at concurrency `--parallel`
+/// resubmits a whole wave at once, and with a bound below the slot count the
+/// overflow was refused with 503 while slots stood free (`--parallel 64` at
+/// c=64 lost 222 of 256 requests).
+pub fn default_max_queue_depth(slots: usize) -> usize {
+    32usize.max(slots)
+}
+
+/// Resolve b10621's `--parallel` value domain (#1472), without the model.
 ///
 /// `-1`, the upstream default, means "let the server choose"; b10621's auto
 /// resolves it to 4 slots (`server.cpp`: "n_parallel is set to auto, using
-/// n_parallel = 4 and kv_unified = true") and mlxcel resolves the slot count
-/// identically. The `kv_unified` half of upstream's auto is resolved from the
-/// raw auto bit and the slot compatibility flags during startup (#1815).
-/// Zero and values below `-1` are refused: upstream would fail to allocate a
-/// zero-slot context, and refusing at the flag names the domain.
+/// n_parallel = 4 and kv_unified = true"), and so does this. The server
+/// resolves auto with [`resolve_n_parallel_for_model`], which picks more slots
+/// on a discrete CUDA device that has the memory for them. The `kv_unified`
+/// half of upstream's auto is resolved from the raw auto bit and the slot
+/// compatibility flags during startup (#1815). Zero and values below `-1` are
+/// refused: upstream would fail to allocate a zero-slot context, and refusing
+/// at the flag names the domain.
 pub fn resolve_n_parallel(raw: i64) -> Result<usize, String> {
     match raw {
         -1 => Ok(4),
@@ -1568,6 +1584,71 @@ pub fn resolve_n_parallel(raw: i64) -> Result<usize, String> {
              -1 to let the server choose (4 slots, matching llama-server b10621's auto)"
         )),
     }
+}
+
+/// Slot counts auto `--parallel` tries on a discrete CUDA device, largest
+/// first. 64 is the concurrency the serving comparison runs at.
+pub const AUTO_PARALLEL_CANDIDATES: [usize; 5] = [64, 48, 32, 16, 8];
+
+/// The slot count auto `--parallel` resolves to, given whether the device is a
+/// discrete CUDA GPU and whether `n` slots fit its memory.
+///
+/// Upstream's auto is 4 slots, sized for a desktop GPU or a laptop. On a
+/// discrete data-center GPU that caps serving far below what the memory
+/// holds: Gemma 4 31B NVFP4 on a B200 with no flags plateaued at 490 tok/s
+/// from 8 concurrent requests up, and rejected requests at 64, against 2895
+/// tok/s with 64 slots. So a discrete CUDA device takes the largest of
+/// [`AUTO_PARALLEL_CANDIDATES`] that fits; Apple Silicon and unified-memory
+/// CUDA devices (Jetson, GB10), where the memory is shared with the host,
+/// keep upstream's 4.
+#[must_use]
+pub fn auto_parallel_slots(discrete_cuda: bool, fits: impl Fn(usize) -> bool) -> usize {
+    if !discrete_cuda {
+        return 4;
+    }
+    AUTO_PARALLEL_CANDIDATES
+        .into_iter()
+        .find(|&slots| fits(slots))
+        .unwrap_or(4)
+}
+
+/// [`resolve_n_parallel`], with auto (`-1`) resolved for `model_dir` on this
+/// device by [`auto_parallel_slots`]: `n` slots fit when the startup memory
+/// estimate at the default 8192-token context per slot does, and the weights
+/// were read from the checkpoint (an analytical guess never raises the
+/// count). A modelless server (empty path) keeps 4.
+pub fn resolve_n_parallel_for_model(
+    raw: i64,
+    model_dir: &std::path::Path,
+) -> Result<usize, String> {
+    let slots = resolve_n_parallel(raw)?;
+    if raw != -1 || model_dir.as_os_str().is_empty() {
+        return Ok(slots);
+    }
+    let backend = mlxcel_core::hardware::gpu_backend_kind();
+    let discrete_cuda = backend == mlxcel_core::hardware::GpuBackendKind::Cuda
+        && !crate::server::memory_plan::is_unified_memory_cuda_device(
+            mlxcel_core::gpu_compute_capability(0),
+        );
+    let slots = auto_parallel_slots(discrete_cuda, |n| {
+        use crate::memory_estimate as est;
+        let estimate = est::estimate_total_memory(
+            model_dir,
+            est::DEFAULT_CTX_LEN,
+            n as u64,
+            est::QuantHint::Default,
+            mlxcel_core::cache::KVCacheMode::default(),
+        );
+        estimate.fits && estimate.weights_source == est::WeightsSource::ExactSafetensors
+    });
+    if slots != 4 {
+        tracing::info!(
+            slots,
+            "--parallel auto: {slots} slots fit this discrete CUDA device's memory (llama-server's \
+             auto is 4; pass --parallel N to choose)"
+        );
+    }
+    Ok(slots)
 }
 
 /// H1: validate `--max-kv-size` (and `LLAMA_ARG_MAX_KV_SIZE`)

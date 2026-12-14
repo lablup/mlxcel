@@ -1136,3 +1136,160 @@ fn a_qwen_first_reply_keeps_streaming_later_bare_blocks() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[&1].name, "get_time");
 }
+
+/// A call of a family this streamer does not stream (Gemma 4, MiniMax M2 and
+/// M3, Kimi K2) claims the reply in the final parse ahead of Qwen3-Coder, so
+/// a later bare block streams no deltas and the final plan has nothing to
+/// re-send under a new index (#3968). The same holds for a Hermes call
+/// after a bare Qwen3-Coder block, which owns the reply.
+#[test]
+fn an_unstreamed_family_call_keeps_later_bare_blocks_from_streaming() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    for first in [
+        "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+        "<|tool_call>call:unknown_tool{}<tool_call|>",
+        "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n</invoke>\n</minimax:tool_call>",
+        "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">\n]<]minimax[>[<city>Paris]<]minimax[>[</city>\n]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>",
+    ] {
+        let text = format!("{first}\n{bare}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert!(
+            parsed.tool_calls.iter().all(|call| call.name != "get_time"),
+            "{text:?}: {parsed:?}"
+        );
+        for pieces in chunkings(&text) {
+            let (_, events) = feed_pieces(&pieces, &tools(), None, false);
+            assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+        }
+    }
+    let unknown = "<function=unknown_tool>\n<parameter=x>\n1\n</parameter>\n</function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    let text = format!("{unknown}\n{hermes}");
+    assert!(
+        parse_tool_calls(&text, Some(&tools()))
+            .tool_calls
+            .is_empty()
+    );
+    for pieces in chunkings(&text) {
+        let (_, events) = feed_pieces(&pieces, &tools(), None, false);
+        assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+    }
+}
+
+/// A `<function=NAME>` mention in prose before a Hermes call: the final parse
+/// keeps the Hermes call (#3968). The incremental stream stops at the
+/// mention's non-XML body, as it did before, so the final plan sends that
+/// call once under index 0 and reports no orphan.
+#[test]
+fn a_function_tag_mention_before_a_hermes_call_leaves_no_orphan() {
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for mention in [
+        "Use <function=NAME> tags.",
+        "I will use <function=get_weather> for this.",
+    ] {
+        let text = format!("{mention}\n{hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        for pieces in chunkings(&text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools(), None, false);
+            assert!(collect(&events).is_empty(), "{pieces:?}: {events:?}");
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert_eq!(plan.calls.len(), 1, "{pieces:?}");
+            assert_eq!(plan.calls[0].index, 0, "{pieces:?}");
+            assert!(plan.orphans.is_empty(), "{pieces:?}");
+        }
+    }
+}
+
+/// Feed `text` under every chunking and require that every streamed call is
+/// the parsed call at its index and that the final plan reports no orphan:
+/// the stream never hands a client a call the final parse drops.
+fn assert_no_orphan(text: &str) -> usize {
+    let tools = tools();
+    let parsed = parse_tool_calls(text, Some(&tools));
+    let mut streamed = 0;
+    for pieces in chunkings(text) {
+        let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+        let calls = collect(&events);
+        for (index, call) in &calls {
+            let final_call = parsed
+                .tool_calls
+                .get(*index)
+                .unwrap_or_else(|| panic!("{pieces:?}: streamed {index} not in {parsed:?}"));
+            assert_eq!(call.name, final_call.name, "{pieces:?}");
+            assert_eq!(call.arguments, final_call.arguments, "{pieces:?}");
+        }
+        let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+        assert!(plan.orphans.is_empty(), "{pieces:?}: {:?}", plan.orphans);
+        streamed = calls.len();
+    }
+    streamed
+}
+
+/// A reply's first bare `<function=` opener still undecided after the
+/// decision window is text to the final parse, so the stream holds it until
+/// the window decides and never streams it (#3968).
+#[test]
+fn a_first_bare_opener_undecided_past_the_window_never_streams() {
+    let ws = " ".repeat(300);
+    for text in [
+        format!("<function=get_time>{ws}<parameter=tz>UTC</parameter></function>"),
+        format!("<function=get_time{ws}<parameter=tz>UTC</parameter></function>"),
+    ] {
+        assert!(
+            parse_tool_calls(&text, Some(&tools()))
+                .tool_calls
+                .is_empty(),
+            "{text:?}"
+        );
+        assert_eq!(assert_no_orphan(&text), 0, "{text:?}");
+    }
+    // Inside the window the same block decides as Qwen XML and streams.
+    let ws = " ".repeat(100);
+    let text = format!("<function=get_time>{ws}<parameter=tz>UTC</parameter></function>");
+    assert_eq!(assert_no_orphan(&text), 1);
+}
+
+/// Granite's `<response>` before a bare block hands the reply to the
+/// `<tool_call>` parsers, so the bare block is text there and only the
+/// Hermes call streams (#3968).
+#[test]
+fn a_granite_response_keeps_a_bare_block_from_streaming() {
+    let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for lead in ["<response>ok</response>\n", "<response>\n"] {
+        let text = format!("{lead}{bare}\n{hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        assert_eq!(parsed.tool_calls[0].name, "get_weather", "{text:?}");
+        assert_eq!(assert_no_orphan(&text), 1, "{text:?}");
+    }
+}
+
+/// The final parse finds Granite's `<response>` anywhere before the first
+/// bare block, so the streamer does too: inside a region another mode reads
+/// (a DSML block that yields no call), and split around a thinking block the
+/// final parse strips (#3968).
+#[test]
+fn a_granite_response_outside_the_outer_scan_keeps_a_bare_block_from_streaming() {
+    let bare = "<function=get_weather><parameter=city>Seoul</parameter></function>";
+    let hermes =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for lead in [
+        "<\u{ff5c}DSML\u{ff5c}tool_calls><response></\u{ff5c}DSML\u{ff5c}tool_calls> ",
+        "<respo<think>x</think>nse> ",
+    ] {
+        let text = format!("{lead}{bare} {hermes}");
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
+        assert_eq!(
+            parsed.tool_calls[0].arguments, r#"{"city": "Paris"}"#,
+            "{text:?}"
+        );
+        assert_no_orphan(&text);
+    }
+}

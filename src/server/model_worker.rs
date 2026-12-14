@@ -308,6 +308,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
         // the server unable to generate. The audio worker and pipeline stage
         // boundaries keep their own `catch_unwind` and are not wrapped.
         run_core_thread_or_abort("model-worker", move || {
+            let _paged_trace = mlxcel_core::cache::PagedDecodeTrace::server();
             // b10621 `--sleep-idle-seconds` (#1440): one pass of this loop is
             // "load the model, serve until idle". With the flag disabled the
             // loop runs exactly once and the body is what it always was; with
@@ -811,13 +812,6 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     );
                 }
 
-                // A fixed position table caps the slots the KV pool is sized for.
-                // `effective_max_kv_size` keeps the configured value: under
-                // --kv-unified it is the budget every slot shares, and one
-                // sequence's limit must not shrink that.
-                let slot_max_kv_size =
-                    effective_max_kv_size.and_then(|max| model.bounded_context(Some(max)));
-
                 // The dispatch thread refuses an over-long text prompt before
                 // SSE headers against the bound this scheduler enforces (#2877).
                 batch_metrics
@@ -973,6 +967,78 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                     _ => 0,
                 };
+                // A model that prefills padded cohorts gets SGLang-sized prefill
+                // caps unless the operator set them (Gemma 4 sm_100 report,
+                // Step 81).
+                let (max_batch_prefill, max_batch_prefill_tokens) = {
+                    use mlxcel_core::generate::LanguageModel as _;
+                    crate::server::batch::prefill_cohort::resolve_prefill_caps(
+                        sched_config.max_batch_prefill,
+                        sched_config.max_batch_prefill_tokens,
+                        crate::server::config::DEFAULT_MAX_BATCH_PREFILL,
+                        std::env::var_os("MLXCEL_MAX_BATCH_PREFILL_TOKENS").is_some(),
+                        std::env::var("MLXCEL_PREFILL_COHORT_CAPS").ok().as_deref(),
+                        model.supports_batched_prefill() && model.supports_padded_cohort_prefill(),
+                    )
+                };
+                if (max_batch_prefill, max_batch_prefill_tokens)
+                    != (
+                        sched_config.max_batch_prefill,
+                        sched_config.max_batch_prefill_tokens,
+                    )
+                {
+                    tracing::info!(
+                        max_batch_prefill,
+                        max_batch_prefill_tokens,
+                        "Model prefills padded cohorts: using cohort prefill caps \
+                         (MLXCEL_PREFILL_COHORT_CAPS=0 keeps the defaults)"
+                    );
+                }
+                // Rows a sliding layer needs beyond each sequence's window
+                // and piece: the blocks live sequences keep pinned for
+                // donation to the prompt cache (on top of what stored entries
+                // keep, `retained_rows`), and what one padded-cohort prefill
+                // step writes. A cohort writes whole prompts up to its token
+                // cap, and a sequence's window trims those rows only at its
+                // next append: three 4096-token prompts prefilled in one
+                // cohort outgrew a slab planned per sequence on a B200.
+                let cohort_step_rows = max_batch_prefill_tokens.map_or(0, |tokens| {
+                    tokens.div_ceil(paged_block_size.max(1)) + effective_max_batch_size.max(1)
+                });
+                let sliding_extra_rows = match (
+                    paged_geometry.as_deref(),
+                    sched_config.prompt_cache.as_ref(),
+                ) {
+                    (Some(geometry), Some(store)) => {
+                        crate::memory_estimate::prompt_cache_live_retired_rows(
+                            geometry,
+                            paged_block_size,
+                            pool_one_byte,
+                            store.capacity_bytes() as u64,
+                        )
+                    }
+                    _ => 0,
+                } + cohort_step_rows;
+
+                // The per-sequence context the slabs are planned for. Unified
+                // budgeting (`--kv-unified`, auto `--parallel`) shares one
+                // context across the slots, so `batch` sequences hold at most
+                // that total between them: planning each slot for the whole
+                // window asked 64 slots x 131072 tokens (408 GiB) and refused
+                // to start. Dividing it by the batch is exact for the full
+                // layers and, since `sum min(window + piece, len_i)` over
+                // sequences sharing `ctx` tokens peaks at
+                // `min(batch * (window + piece), ctx)`, for the sliding ones.
+                // A fixed position table also caps what one slot is sized for.
+                // `effective_max_kv_size` keeps the configured value: under
+                // --kv-unified it is the budget every slot shares, and one
+                // sequence's limit must not shrink that.
+                let plan_ctx = unified_plan_ctx(
+                    sched_config.kv_unified,
+                    effective_max_kv_size,
+                    effective_max_batch_size,
+                )
+                .and_then(|ctx| model.bounded_context(Some(ctx)));
 
                 // #3664: the CUDA server plans memory once at startup and turns
                 // the `auto` KV budget into the measured byte budget.
@@ -984,8 +1050,9 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             paged_geometry.as_deref(),
                             &sched_config,
                             effective_max_batch_size,
-                            slot_max_kv_size,
+                            plan_ctx,
                             retained_rows,
+                            sliding_extra_rows,
                             pool_one_byte,
                         ) {
                             Ok(plan) => plan,
@@ -1020,16 +1087,33 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // require. Derived from the same configuration the KV budget was,
                 // and clamped by it. `None` leaves the pool default alone. #3664:
                 // one size per layer, a sliding layer sized for its window.
+                // With no context bound (`--ctx-size 0`, the default) a slot
+                // admits up to the checkpoint's trained context, but the
+                // plan's need is computed at the 8192-token default so startup
+                // never fails on it. Once the plan has measured the budget,
+                // size the slabs for the trained context and let the budget
+                // clamp them: a slab sized for 8192 tokens per slot spilled
+                // into a second slab on longer contexts and decode left the
+                // fused paged kernels, with most of the budget unused.
+                let slab_ctx = plan_ctx.or_else(|| {
+                    planned.and_then(|_| {
+                        model
+                            .bounded_context(None)
+                            .or_else(|| crate::read_model_context_window(&model_path))
+                    })
+                });
                 let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
                     &model_path,
                     model.num_layers(),
                     paged_block_size,
                     effective_max_batch_size.max(1) as u64,
-                    slot_max_kv_size.unwrap_or(0) as u64,
+                    slab_ctx.unwrap_or(0) as u64,
                     pool_one_byte,
                     paged_block_budget,
                     paged_geometry.as_deref(),
                     retained_rows,
+                    planned_prefill_piece(&sched_config),
+                    sliding_extra_rows,
                 );
                 if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
@@ -1047,7 +1131,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             blocks,
                             paged_block_size,
                             effective_max_batch_size.max(1),
-                            slot_max_kv_size.unwrap_or(0),
+                            slab_ctx.unwrap_or(0),
                             retained_rows,
                             pool_one_byte,
                         );
@@ -1079,7 +1163,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     sched_config.prefill_chunk_policy.alone,
                     sched_config.enable_preemption,
                     sched_config.preemption_policy,
-                    sched_config.max_batch_prefill,
+                    max_batch_prefill,
                     sched_config.decode_storage_backend,
                 )
                 .with_prefill_chunk_policy(sched_config.prefill_chunk_policy)
@@ -1087,7 +1171,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // per-batch runtime-LoRA scale application (#1439).
                 .with_lora_runtime(sched_config.lora_runtime.clone())
                 // cap the batched-prefill transient to --max-batch-prefill-tokens (#715).
-                .with_max_batch_prefill_tokens(sched_config.max_batch_prefill_tokens)
+                .with_max_batch_prefill_tokens(max_batch_prefill_tokens)
                 // bound a parked chunked prefill's wait behind a live decode batch
                 // with --prefill-grant-interval (#1011).
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)
@@ -1301,6 +1385,27 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 /// (a benchmark override of the slab sizes the plan would account for).
 /// `Err` is a startup failure: the slabs for `--parallel` sequences at the
 /// per-slot context do not fit.
+/// The per-sequence context the startup plan sizes slabs for: the KV cap, or
+/// under unified budgeting (one shared context) that total divided across the
+/// `batch` slots, rounded up. `None` when there is no bound (`--ctx-size 0`).
+fn unified_plan_ctx(kv_unified: bool, max_kv_size: Option<usize>, batch: usize) -> Option<usize> {
+    if kv_unified {
+        max_kv_size.map(|total| total.div_ceil(batch.max(1)))
+    } else {
+        max_kv_size
+    }
+}
+
+/// The longest piece an idle tick forwards: the chunk, or just under one and a
+/// half chunks where the policy folds a short tail (Metal, #3052).
+fn planned_prefill_piece(sched_config: &WorkerSchedulerConfig) -> usize {
+    sched_config
+        .prefill_chunk_policy
+        .planned_chunk(false, mlxcel_core::hardware::gpu_backend_kind())
+        .max_piece_len()
+        .max(1)
+}
+
 fn run_startup_memory_plan(
     model_path: &std::path::Path,
     model: &LoadedModel,
@@ -1309,6 +1414,7 @@ fn run_startup_memory_plan(
     batch: usize,
     per_slot_ctx: Option<usize>,
     retained_rows: usize,
+    sliding_extra_rows: usize,
     pool_one_byte: bool,
 ) -> Result<Option<crate::server::memory_plan::MemoryPlan>, String> {
     use crate::server::memory_plan;
@@ -1328,13 +1434,7 @@ fn run_startup_memory_plan(
     {
         return Ok(None);
     }
-    // The longest piece an idle tick forwards: the chunk, or just under one
-    // and a half chunks where the policy folds a short tail (Metal, #3052).
-    let chunk = sched_config
-        .prefill_chunk_policy
-        .planned_chunk(false, mlxcel_core::hardware::gpu_backend_kind())
-        .max_piece_len()
-        .max(1);
+    let chunk = planned_prefill_piece(sched_config);
     let profile_tokens = sched_config
         .max_batch_prefill_tokens
         .map_or(chunk, |cap| cap.clamp(1, chunk));
@@ -1351,6 +1451,8 @@ fn run_startup_memory_plan(
             batch: batch.max(1) as u64,
             per_slot_ctx: per_slot_ctx.unwrap_or(0) as u64,
             retained_rows,
+            prefill_piece: chunk,
+            sliding_extra_rows,
             profile_tokens,
             pool_one_byte,
         },

@@ -169,9 +169,10 @@ fn the_caller_is_asked_before_every_evaluation_and_can_end_the_stage() {
             seed: 0,
         }
         .decode(model, &Bytes, &mut ids, |held| {
-            asked.push(held);
+            assert_eq!(Bytes.decode(held).expect("text"), "abcc"[..held.len()]);
+            asked.push(held.len());
             match fail_at {
-                Some(at) if at == held => Err("cancelled".to_string()),
+                Some(at) if at == held.len() => Err("cancelled".to_string()),
                 _ => Ok(()),
             }
         });

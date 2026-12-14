@@ -1981,7 +1981,9 @@ pub(crate) struct ServeArgs {
     /// Number of parallel request slots (default: -1, -1 = auto)
     ///
     /// b10621's `-1` (the default) lets the server choose; the automatic
-    /// count resolves to 4 slots, which is also what upstream's auto picks.
+    /// count resolves to 4 slots, which is also what upstream's auto picks,
+    /// except on a discrete CUDA GPU, where it takes the largest of 64, 48,
+    /// 32, 16 or 8 slots that fits the startup memory estimate.
     /// Auto also enables unified context budgeting by default: every slot can
     /// use the whole --ctx-size window, while all live sequences share that
     /// total token budget. An explicit --parallel N keeps split windows unless
@@ -2079,9 +2081,11 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     no_batch: bool,
 
-    /// Maximum number of requests waiting in the prefill queue (default: 32)
-    #[arg(long, default_value_t = 32)]
-    max_queue_depth: usize,
+    /// Maximum number of requests waiting in the prefill queue (default: the
+    /// larger of 32 and the slot count, so one burst of `--parallel` requests
+    /// is admitted)
+    #[arg(long)]
+    max_queue_depth: Option<usize>,
 
     /// Bound on the audio worker command queue; a full queue returns 503 (default: 8)
     ///
@@ -4040,6 +4044,23 @@ fn main() -> anyhow::Result<()> {
                 .startup_notices
                 .push(mlxcel::server::StartupNotice::info(line)),
             _ => tracing::info!("{line}"),
+        }
+    }
+
+    // Publish the matching tuning profile's knob values (measured by
+    // `mlxcel tune --serving`, or from the model directory, a shared catalog
+    // or the built-in one). Operator-set variables win; must run before any
+    // MLX op or worker thread. `tune` sets its children's knobs itself.
+    if !matches!(cli.command, Commands::Tune(_)) {
+        let lines =
+            mlxcel_core::autotune::catalog::apply_tuning_profile(cli_model_dir(&cli.command));
+        for line in lines {
+            match &mut cli.command {
+                Commands::Serve(args) => args
+                    .startup_notices
+                    .push(mlxcel::server::StartupNotice::info(line)),
+                _ => tracing::info!("{line}"),
+            }
         }
     }
 

@@ -20,7 +20,7 @@
 //! Used by: routes/chat, tool_calls::mod
 
 use super::types::{ToolCallFormat, ToolCallParseResult};
-use super::{atem, deepseek_v4, formats, inkling};
+use super::{atem, deepseek_v4, formats, function_tags, inkling};
 use crate::server::types::request::Tool;
 
 /// Strip thinking/reasoning blocks from model output before parsing.
@@ -388,6 +388,11 @@ enum FormatParser {
     Plain(fn(&str) -> Option<ToolCallParseResult>),
     /// Parses the text against the request's tool schemas.
     WithTools(fn(&str, Option<&[Tool]>) -> Option<ToolCallParseResult>),
+    /// A parser that claims replies by a `<tool_call>` block (or MiniMax
+    /// M2's `<invoke>`): it yields when the reply's first call is a bare
+    /// `<function=` block, whose family owns the reply on the stream too
+    /// (#3968).
+    Wrapper(&'static FormatParser),
 }
 
 impl FormatParser {
@@ -395,6 +400,7 @@ impl FormatParser {
         match self {
             Self::Plain(parse) => parse(text),
             Self::WithTools(parse) => parse(text, tools),
+            Self::Wrapper(parser) => parser.run(text, tools),
         }
     }
 }
@@ -709,25 +715,28 @@ fn parse_with_origins(
 
     // Namespaced grammars precede the generic parsers whose markers they embed.
     // GLM and Hermes also share wrappers; GLM declines Hermes JSON bodies.
-    use FormatParser::{Plain, WithTools};
+    use FormatParser::{Plain, WithTools, Wrapper};
     let parsers: &[FormatParser] = &[
         Plain(atem::try_atem),
         Plain(deepseek_v4::try_deepseek_v4),
         WithTools(formats::try_minimax_m3),
-        WithTools(formats::try_glm47),
+        Wrapper(&WithTools(formats::try_glm47)),
         WithTools(formats::try_longcat),
-        Plain(formats::try_granite), // <response><tool_call>: more specific than bare Hermes
-        Plain(formats::try_gemma4),  // <|tool_call>call:...: pipe-delimited, before Hermes
+        Wrapper(&Plain(formats::try_granite)), // <response><tool_call>: more specific than bare Hermes
+        Plain(formats::try_gemma4), // <|tool_call>call:...: pipe-delimited, before Hermes
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
-        Plain(formats::try_hermes),         // <tool_call>: Hermes/Qwen/DeepSeek
-        WithTools(formats::try_minimax_m2), // <invoke name=...><parameter name=...>...</parameter></invoke>
+        Wrapper(&Plain(formats::try_hermes)), // <tool_call>: Hermes/Qwen/DeepSeek
+        Wrapper(&WithTools(formats::try_minimax_m2)), // <invoke name=...><parameter name=...>...</parameter></invoke>
         Plain(formats::try_kimi_k2), // <|tool_calls_section_begin|>...<|tool_calls_section_end|>
         // [TOOL_CALLS]NAME[ARGS]{json}; declines (returns None) without [ARGS], so the
         // older JSON-array format below still falls through to try_mistral_nemo.
         Plain(formats::try_mistral_bracket),
-        Plain(formats::try_mistral_nemo),    // [TOOL_CALLS]
-        Plain(formats::try_functionary_v31), // <function=name>{json}
-        WithTools(formats::try_qwen3_coder), // <function=name><parameter=key>val</parameter> (after v31, which declines non-JSON bodies)
+        Plain(formats::try_mistral_nemo), // [TOOL_CALLS]
+        // <function=name>{json} and <function=name><parameter=key>val</parameter>:
+        // the reply's first deciding `<function=` call picks one of the two
+        // (`function_tags`), the way the stream filter does.
+        WithTools(function_tags::try_functionary_reply),
+        WithTools(function_tags::try_qwen3_coder_reply),
         Plain(formats::try_functionary_v32), // >>>name\n
         // <|tool_call_start|>[func(arg=value)]<|tool_call_end|> — pythonic, before generic JSON
         Plain(formats::try_pythonic),
@@ -748,11 +757,21 @@ fn parse_with_origins(
         parsers
     };
 
+    // A reply whose first call is a bare `<function=` block belongs to that
+    // block's family even when a `<tool_call>` follows: the stream filter
+    // has already suppressed the block by then (#3968).
+    let bare_first = !qwen4_tool_calls
+        && declares_tools(tools)
+        && function_tags::bare_call_owns_reply(text, tools);
+
     // A request without tools never fails, so a parser that only rejected
     // regions falls through to the plain-content path, as does an
     // undelimited Pythonic match whose names are all undeclared: that scan
     // claims `[name(...)]` anywhere in prose, which is not a call attempt.
     for parser in parsers {
+        if bare_first && matches!(parser, Wrapper(_)) {
+            continue;
+        }
         let Some(result) = parser.run(text, tools) else {
             continue;
         };

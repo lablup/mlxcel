@@ -2,7 +2,7 @@
 
 `mlxcel generate-music` and `POST /v1/audio/music` turn a description, and lyrics if you have them, into a 48 kHz stereo WAV file. One model family is supported: ACE-Music-V1-Flash.
 
-The checkpoint holds three models that run one after another. A language model writes a plan, then a score in ABC notation, then music tokens, 25 for each second. A diffusion transformer turns the tokens into latents in one pass over the whole song, and a decoder turns the latents into audio. The file is written when the song is complete.
+The checkpoint holds three models that run one after another. A language model writes a plan, then a score in ABC notation, then music tokens, 25 for each second. A diffusion transformer turns the tokens into latents in one pass over the whole song, and a decoder turns the latents into audio. The file is written when the song is complete; the server can also [stream the audio](#streaming) while the song is written.
 
 **License.** The weights have their own license, the [ACE Music v1 Flash Community License Agreement](https://huggingface.co/mlx-community/ACE-Music-V1-Flash-8bit/blob/main/LICENSE). Whoever runs or serves them must check it. mlxcel contains no weights, and downloads them only when you name the repository.
 
@@ -78,7 +78,7 @@ Without `-m` the music checkpoint is the served model, under the same rules as [
 | `--music-lm-variant` | | `lm` | Language model directory. |
 | `--music-loop-depth` | | checkpoint | 1, 2 or 3. It fixes the cache layout, so it is not a request field. |
 | `--music-draft` | | on when the checkpoint has a drafter that fits | As `--draft`. |
-| `--music-request-timeout-secs` | `MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS` | `1800` | Longest time from request to reply, waiting included. |
+| `--music-request-timeout-secs` | `MLXCEL_MUSIC_REQUEST_TIMEOUT_SECS` | `1800` | Longest time from request to reply, waiting included. A streamed song must be written within it too, and the time for which a slow client pauses the song counts. |
 | `--audio-queue-depth` | `MLXCEL_AUDIO_QUEUE_DEPTH` | `8` | Requests that may wait. |
 
 `mlxcel serve --estimate-memory` includes the music model, sized for the longest song.
@@ -98,6 +98,7 @@ Without `-m` the music checkpoint is the served model, under the same rules as [
 | `score` | string | An ABC score, at most 256 KiB. |
 | `steps` | integer | 1 to 100, default 15. |
 | `model` | string | When given, it must be the served model id. |
+| `stream` | boolean | `true` sends the audio while the song is written, see [Streaming](#streaming). Default `false`. |
 
 ```bash
 curl http://localhost:8080/v1/audio/music -H 'Content-Type: application/json' -D - -o trio.wav \
@@ -118,6 +119,28 @@ The reply is `audio/wav`. `x-mlxcel-seed` holds the seed, and `x-mlxcel-music-to
 Songs are made one at a time. A client that disconnects, and a request that times out, cancel their song: the work stops before the next token, solver evaluation or decoder chunk, and a request that was still waiting never starts. When the queue is full, a request that was cancelled while it waited makes room for a new one, which waits behind the others. The log has one line for each, with the stage it stopped in.
 
 When the model's score is cut or left out, or a plan has to be written again, the song is still made. The command prints a warning after the song; the server writes it to its log and not to the reply.
+
+#### Streaming
+
+With `"stream": true` the audio starts long before the song is complete:
+
+```bash
+curl -N http://localhost:8080/v1/audio/music -H 'Content-Type: application/json' \
+  -d '{"prompt": "a warm instrumental jazz trio", "duration": 180, "seed": 42, "stream": true}' \
+  | ffplay -f s16le -ar 48000 -ch_layout stereo -nodisp -i -
+```
+
+The reply is `audio/pcm;rate=48000;channels=2`: interleaved signed 16-bit little-endian samples without a file header, in chunks of at most 64 KiB. `x-mlxcel-seed` holds the seed. There is no `content-length` and no `x-mlxcel-music-tokens`, because the length is not known yet. A complete song has `music tokens * 1920` samples per channel.
+
+The music tokens are those of the same request without `stream`, with and without [drafting](#drafting). The audio is not: the diffusion transformer and the decoder work on windows of 768 tokens (30.7 s) that start every 512 tokens, instead of on the whole song, and neighboring windows are crossfaded over 256 tokens. The first audio comes when the first window is full (with drafting, when the round that fills it ends), or when the song ends if it is shorter. The language model waits while a window is rendered.
+
+**Errors.** While there is no audio to send, an error has its status from the table above. Afterwards the server can only break the connection off: over HTTP/1.1 the final chunk is missing, over HTTP/2 the stream is reset, and the reason is in the server's log. A client that checks how the reply ended can tell a broken song from a complete one. Audio that was finished before the model failed is still sent, to a client that reads it within the limits below; only HTTP/1.1 over TLS can lose the last 64 KiB (0.3 s) when the client is behind. After a timeout or a shutdown it is not sent.
+
+**Slow clients.** A client may read at the speed of playback. The server holds at most 8 MiB of audio (43 s) for it; when that is full, song generation pauses, and other songs wait. A client is cut off when it takes nothing for 30 s although audio is waiting, or when it has made audio wait for more than 30 s plus one second for each 64 KiB it has read, which is a third of the playback speed. The song is then cancelled. The same limits hold for the finished WAV of a reply without `stream`. The connection of a client that stopped reading stays open until `--timeout`, with what its socket buffers hold.
+
+A slow client can therefore keep the only worker much longer than the song takes to make: a 600 s song read at the slowest speed allowed needs it for about 28 minutes after the first audio. `--music-request-timeout-secs` is the upper limit. The server does not limit the requests of one client, so a few clients can keep all others waiting, with or without `stream`. Put a limit per client in front of it when you do not trust them.
+
+**Levels.** A stream cannot know the peak of the song in advance, so it has no gain: samples above full scale are clipped. A reply without `stream` lowers the whole song when its peak is above full scale (see [Loudness](#loudness)), so the two differ in level by that gain. The server's log has the number of clipped samples for each song.
 
 ## Drafting
 
@@ -144,7 +167,7 @@ The plan and the score are drafted with the drafter's best token. For the music,
 
 ## Loudness
 
-The audio is written as the decoder gives it, as 16-bit samples. Only a song whose peak is above full scale is changed: one gain for the whole song brings the peak to full scale, so nothing is clipped. The original normalizes to -16 LUFS, applies a soft clip and writes 24-bit samples; mlxcel does neither, so songs differ in loudness. Normalize the file with an audio tool if you need a fixed level.
+The audio of a file is written as the decoder gives it, as 16-bit samples. Only a song whose peak is above full scale is changed: one gain for the whole song brings the peak to full scale, so nothing is clipped. The original normalizes to -16 LUFS, applies a soft clip and writes 24-bit samples; mlxcel does neither, so songs differ in loudness. Normalize the file with an audio tool if you need a fixed level.
 
 ## Time and memory
 
@@ -167,7 +190,20 @@ The server's default timeout of 1,800 s is more than six times what the longest 
 
 The models stay loaded between songs.
 
-**Whole-song mode holds the reply in memory.** The server builds the whole WAV before it sends the first byte, so a finished reply stays in memory until the client has read it: 115 MB for a 600 s song (600 s at 48 kHz, two channels, 16 bits), 11.5 MB for 60 s. While the WAV is encoded, the 230 MB of 32-bit samples it comes from exist too, for a moment. This is separate from the model memory above and counts once for each reply that is waiting to be read, so many slow clients can hold many songs. The queue limit does not cover it, because a request leaves the queue when its song starts. Streaming the audio while it is decoded would remove this limit; the whole-song mode does not.
+Streamed by the server with `--music-draft off`, three runs each on the same machine; the request asked for 180 s of the same instrumental and the model ended the song at 4,374 tokens (175.0 s):
+
+| | Streamed |
+|---|---|
+| First audio | 30.8 to 31.5 s after the request, of which 22 s are the plan and the score |
+| Last audio | 95.7 to 96.6 s (0.55 of the song's length) |
+| Smallest lead over a player that starts at the first audio | 0.34 s, right after the first byte, when only the first chunk has arrived. Later at least 11.9 s, just before the second window arrives; it grows with every window |
+| Peak memory (MLX) | 9.0 GiB, estimate 10.2 GiB; for 600 s 9.2 GiB, estimate 11.6 GiB |
+
+A window of 512 new tokens takes 8.5 s here and plays for 20.5 s. On a machine that is more than about 2.4 times slower, a player that starts at once will run dry, and has to buffer.
+
+**Replies in memory.** Without `stream` the server builds the whole WAV before it sends the first byte: 115 MB for a 600 s song (600 s at 48 kHz, two channels, 16 bits), 11.5 MB for 60 s. While it is encoded, the 230 MB of 32-bit samples it comes from exist too, for a moment. The memory is given back while the client reads. The limits for slow clients bound how long that takes: at most 30 s plus one second for each 64 KiB, about 30 minutes for 115 MB. This is separate from the model memory above and counts once for each reply that is being read; the queue limit does not cover it, because a request leaves the queue when its song starts. Because songs are made one at a time, the sum is bounded too. Calculated for the machine above, where a 600 s song without a score and with one solver step takes about 160 s: clients that all read at the slowest speed allowed hold about eleven such songs, each partly read, 0.7 GB together, and below 1 GB while the next one is encoded. With the default settings it is 0.44 GB. A faster machine holds more in proportion.
+
+With `stream` a reply holds at most 8 MiB. That is the song being made and the ends of songs that are complete but not yet read, about 0.1 GB together by the same calculation.
 
 ## Code
 
@@ -176,7 +212,9 @@ The models stay loaded between songs.
 | `src/musicgen/{pipeline,registry,probe,run}.rs` | Request, result, family trait and table, detection, checks. They name no model. |
 | `src/musicgen/ace_music/` | The ACE-Music family: checkpoint layout, language model stages, diffusion transformer, decoder, memory estimate. |
 | `src/musicgen/stage_decode.rs`, `src/musicgen/stage_draft.rs` | Sampling of one language model stage, and its drafted rounds. They name no model. |
+| `src/audio/crossfade_timeline.rs` | Which window comes next, and the crossfade. It names no model. |
 | `src/commands/generate_music.rs` | The command. |
 | `src/server/music_model.rs`, `src/server/routes/music.rs` | The server's model and route, on the audio worker (`src/server/audio_worker.rs`). |
+| `src/server/audio_reply.rs` | The bounded reply between the worker and the client. |
 
 To add a family, implement `MusicGenerationModel`, add a row to `FAMILIES` in `src/musicgen/registry.rs`, and add the family to `STANDALONE_ARCHITECTURE_FAMILIES` in `src/models/registry.rs`.

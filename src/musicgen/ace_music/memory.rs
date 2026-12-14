@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Memory of a whole-song run, before anything is loaded.
+//! Memory of a song, whole or streamed, before anything is loaded.
 //!
 //! All three models stay loaded. They run one after another and each gives its
 //! buffers back, so the peak is the weights plus the largest of the three
-//! stages.
+//! stages. A streamed song renders windows between tokens: the language model's
+//! cache stays, as the sum assumes, and a window takes less than a long song.
 
 use std::path::Path;
 

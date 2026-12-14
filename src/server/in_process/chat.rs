@@ -244,7 +244,7 @@ impl InProcessServer {
         // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as on the HTTP routes.
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
         // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(parse_tools);
+        .with_bare_function_calls(request.tools.as_deref().filter(|_| parse_tools));
         let mut text = TurnText {
             raw: String::new(),
             content: String::new(),
