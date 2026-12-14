@@ -22,15 +22,73 @@
 //! held every row's first token back by about 50 ms on a B200 (Gemma 4
 //! sm_100 report, Step 82). Here the host bookkeeping stays per row, exactly
 //! as `write_prefill` does it, and the data moves in one functional
-//! [`ffi::scatter_rows`] per side and slab for the whole cohort, encoding
-//! FP8 on the way at unit scale.
+//! scatter per side and slab. CUDA can encode FP8 at unit scale. HIP uses
+//! MLX's functional Scatter primitive and only accepts native 16-bit KV.
 
 use std::collections::BTreeMap;
 
 use crate::ffi;
 use crate::ffi::MlxArray;
 
-use super::{PagedBlockPool, PagedSequenceState};
+use super::{PagedBlockPool, PagedKvDtype, PagedSequenceState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefillScatter {
+    Cuda,
+    Hip,
+}
+
+// Functional scatter has a wider safety envelope than decode's in-place
+// writes. Never gate this on inplace_scatter_rows_available on ROCm.
+fn prefill_scatter() -> Option<PrefillScatter> {
+    static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let setting = SETTING.get_or_init(|| std::env::var("MLXCEL_PAGED_PREFILL_ROWS").ok());
+    if cfg!(feature = "rocm") {
+        return (setting.as_deref() == Some("1") && ffi::default_device_is_gpu())
+            .then_some(PrefillScatter::Hip);
+    }
+    (setting.as_deref() != Some("0") && ffi::inplace_scatter_rows_available())
+        .then_some(PrefillScatter::Cuda)
+}
+
+// Inputs are staged once per slab for both sides. When a slab receives a
+// contiguous interval of source tokens (including every single-slab cohort),
+// narrowing the source is a view. Only interleaved slabs need a gather.
+struct HipRows {
+    destinations: cxx::UniquePtr<MlxArray>,
+    sources: Option<cxx::UniquePtr<MlxArray>>,
+    first: i32,
+    count: i32,
+}
+
+impl HipRows {
+    fn new(pairs: &MlxArray, first: i32, count: i32, consecutive: bool) -> Self {
+        let column = |i| ffi::reshape(&ffi::slice(pairs, &[0, i], &[count, i + 1]), &[count]);
+        Self {
+            destinations: column(1),
+            sources: (!consecutive).then(|| column(0)),
+            first,
+            count,
+        }
+    }
+
+    fn write(&self, slab: &MlxArray, rows: &MlxArray) -> cxx::UniquePtr<MlxArray> {
+        let shape = ffi::array_shape(slab);
+        let (h, d) = (shape[2], shape[3]);
+        let src = match &self.sources {
+            Some(indices) => ffi::take(rows, indices, 0),
+            None => ffi::slice(rows, &[self.first, 0, 0], &[self.first + self.count, h, d]),
+        };
+        // Scatter::eval_gpu in the ROCm overlay's indexing.hip preserves
+        // untouched rows and tracks input lifetimes in the stream encoder.
+        let flat = ffi::reshape(slab, &[shape[0] * shape[1], h, d]);
+        let updates = ffi::reshape(&src, &[self.count, 1, h, d]);
+        ffi::reshape(
+            &ffi::scatter(&flat, &self.destinations, &updates, 0),
+            &shape,
+        )
+    }
+}
 
 impl PagedBlockPool {
     /// Append row `b` of `k` / `v` (`[B, Hkv, L, D]`, `B == states.len()`)
@@ -42,7 +100,7 @@ impl PagedBlockPool {
     /// decode-graph step, or a layer whose pool geometry differs from `k`.
     /// The caller then writes row by row.
     ///
-    /// Used by: `KVCache::write_paged_rows` (cohort prefill through
+    /// Used by: `KVCache::update_and_fetch_paged_rows` (cohort prefill through
     /// `LayerState::update_and_fetch_rows`).
     pub fn write_prefill_rows(
         &mut self,
@@ -51,11 +109,10 @@ impl PagedBlockPool {
         k: &MlxArray,
         v: &MlxArray,
     ) -> Result<bool, String> {
-        if !prefill_rows_enabled()
-            || !ffi::inplace_scatter_rows_available()
-            || self.is_turbo_mode()
-            || crate::step_graph::structure_active()
-        {
+        let Some(port) = prefill_scatter() else {
+            return Ok(false);
+        };
+        if self.is_turbo_mode() || crate::step_graph::structure_active() {
             return Ok(false);
         }
         self.validate_layer(layer_idx)?;
@@ -69,6 +126,20 @@ impl PagedBlockPool {
         }
         if n_new <= 0 {
             return Ok(true);
+        }
+        if port == PrefillScatter::Hip
+            && (self.kv_dtype() != PagedKvDtype::Native
+                || !matches!(
+                    ffi::array_dtype(k),
+                    crate::dtype::FLOAT16 | crate::dtype::BFLOAT16
+                )
+                || batch <= 0
+                || n_kv_heads <= 0
+                || head_dim <= 0
+                || batch.checked_mul(n_new).is_none()
+                || !self.hip_prefill_span_valid(states, layer_idx, n_new as usize))
+        {
+            return Ok(false);
         }
         let (k_float, v_float) = (k, v);
         let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k, v)?;
@@ -168,13 +239,84 @@ impl PagedBlockPool {
         let (k_rows, v_rows) = (rows_of(k_src), rows_of(v_src));
         for (slab, pairs) in by_slab {
             let n = (pairs.len() / 2) as i32;
+            let first = pairs[0];
+            let consecutive = port == PrefillScatter::Hip
+                && pairs
+                    .chunks_exact(2)
+                    .enumerate()
+                    .all(|(i, pair)| pair[0] == first + i as i32);
             let pairs = ffi::array_handle_clone(self.staged_prefill_pairs(pairs, n));
+            let hip =
+                (port == PrefillScatter::Hip).then(|| HipRows::new(&pairs, first, n, consecutive));
+            if hip.is_some() {
+                // MLX evaluates lazily. Compare these logical byte counts
+                // with profiler copy events to account for slab donation.
+                tracing::trace!(
+                    layer_idx,
+                    slab,
+                    rows = n,
+                    gather = !consecutive,
+                    kv_update_bytes = 4_u64 * n as u64 * n_kv_heads as u64 * head_dim as u64,
+                    kv_slab_bytes = 2 * ffi::array_nbytes(&self.pool_k[layer_idx][slab]),
+                    "staged HIP cohort scatter"
+                );
+            }
             for (pool, rows) in [(&mut self.pool_k, &k_rows), (&mut self.pool_v, &v_rows)] {
                 let old = std::mem::replace(&mut pool[layer_idx][slab], cxx::UniquePtr::null());
-                pool[layer_idx][slab] = ffi::scatter_rows(&old, rows, &pairs);
+                pool[layer_idx][slab] = match &hip {
+                    Some(plan) => plan.write(&old, rows),
+                    None => ffi::scatter_rows(&old, rows, &pairs),
+                };
             }
         }
         Ok(true)
+    }
+
+    // The allocator assigns distinct rows to fresh blocks. The only
+    // pre-existing destination is a partial tail. Multiple owners of a tail
+    // require enough live references for copy_on_write_block to split them.
+    // Check all rows before settling any windows or acquiring any blocks.
+    fn hip_prefill_span_valid(
+        &self,
+        states: &[&mut PagedSequenceState],
+        layer_idx: usize,
+        n: usize,
+    ) -> bool {
+        let block = self.layout.block_size;
+        let max = i32::MAX as usize;
+        if self.layer_slab_blocks(layer_idx) > max / block {
+            return false;
+        }
+        let mut tails = std::collections::HashMap::new();
+        for state in states {
+            let Some(layer) = state.layer(layer_idx) else {
+                return false;
+            };
+            if state.block_size != block
+                || layer
+                    .len
+                    .checked_add(n)
+                    .is_none_or(|end| end > max - (block - 1))
+                || layer.block_base.checked_add(layer.block_ids.len())
+                    != Some(layer.len.div_ceil(block))
+            {
+                return false;
+            }
+            if !layer.len.is_multiple_of(block) {
+                let Some(&tail) = layer.block_ids.last() else {
+                    return false;
+                };
+                let Some(record) = self.blocks.get(&tail) else {
+                    return false;
+                };
+                let owners = tails.entry(tail).or_insert(0_u32);
+                *owners += 1;
+                if record.layer_idx != layer_idx || *owners > record.refcount {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The device array for `pairs` (`[n, 2]` int32), reused when an earlier
@@ -203,12 +345,6 @@ impl PagedBlockPool {
         };
         &self.prefill_pairs_cache[idx].1
     }
-}
-
-/// `MLXCEL_PAGED_PREFILL_ROWS=0` writes a cohort row by row (the A/B arm).
-fn prefill_rows_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MLXCEL_PAGED_PREFILL_ROWS").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]
