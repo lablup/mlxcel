@@ -106,7 +106,7 @@ clear in cudaStreamSynchronize holds mutex -> exit hangs
 [After]
 exit -> close_exit_gate: try_lock_for(5 s) -> set flag (lock or not)
 clear_cache: check flag -> hold (test) -> check flag -> buffer_cache_.clear()
-             -> per pool: check flag -> cudaMemPool trim
+             -> per pool: check flag -> CUDA call
 ```
 
 ### 4.2 Test hook

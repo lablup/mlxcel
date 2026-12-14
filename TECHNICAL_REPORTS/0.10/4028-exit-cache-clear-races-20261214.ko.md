@@ -106,7 +106,7 @@ cudaStreamSynchronize 안의 clear가 mutex를 잡음 -> 종료 멈춤
 [이후]
 exit -> close_exit_gate: try_lock_for(5 s) -> 플래그 설정 (락 여부와 무관)
 clear_cache: 플래그 확인 -> hold (테스트) -> 플래그 확인 -> buffer_cache_.clear()
-             -> 풀마다: 플래그 확인 -> cudaMemPool trim
+             -> 풀마다: 플래그 확인 -> CUDA call
 ```
 
 ### 4.2 테스트 훅
