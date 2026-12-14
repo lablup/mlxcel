@@ -789,8 +789,6 @@ fn check_prime_failure(steady: bool) {
     let arm = Arm::new(DecodeGraphMode::Replay, 4);
     let mut sched = scheduler(&path, &arm);
     sched.engine.pool_mut().set_paged_block_budget(Some(4096));
-    // The pool is allocated lazily. Before admission the entire budget is free.
-    let free = sched.engine.pool().paged_block_budget().unwrap();
     let prompts = prompts(&sched.tokenizer, 2, arm.filler_words);
     let enqueue_pair = |sched: &mut BatchScheduler, limit| {
         prompts
@@ -819,7 +817,14 @@ fn check_prime_failure(steady: bool) {
     }
     assert!(sched.decode_graph_stats().unwrap().pipelined_replays > 0);
     assert!(sched.decode_lookahead.is_none());
-    assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+    // The lazy pool reports blocks usable across all layers, rounded down
+    // to a layer multiple. Measure the empty pool before the pair under test.
+    let empty_budget = |sched: &BatchScheduler| {
+        let pool = sched.engine.pool();
+        assert_eq!(pool.paged_pool_ref().unwrap().live_block_count(), 0);
+        pool.free_paged_block_budget().unwrap()
+    };
+    let free = empty_budget(&sched);
 
     let rxs = enqueue_pair(&mut sched, 64);
     for _ in 0..2 {
@@ -862,7 +867,7 @@ fn check_prime_failure(steady: bool) {
         }
     }
     sched.finalize_completed();
-    assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+    assert_eq!(empty_budget(&sched), free);
     for rx in rxs {
         assert!(rx.try_iter().any(
             |event| matches!(event, GenerateEvent::Error(msg) if msg.contains("inference backend"))
