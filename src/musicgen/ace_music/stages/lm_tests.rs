@@ -24,10 +24,22 @@ use super::*;
 use crate::models::ace_music_loop::test_support::{Checkpoint, HIDDEN, VOCAB, values};
 use crate::models::embedding_test_support::mlx_test_guard;
 
-const FIRST_MUSIC: i32 = VOCAB as i32;
+pub(super) const FIRST_MUSIC: i32 = VOCAB as i32;
 const STAGES: [SongStage; 3] = [SongStage::Plan, SongStage::Score, SongStage::Music];
 
 fn stage_lm() -> StageLm {
+    stage_lm_at(None)
+}
+
+pub(super) fn token_ids() -> TokenIds {
+    TokenIds {
+        first_music: FIRST_MUSIC,
+        end_of_text: 50,
+        stops: [50, 52],
+    }
+}
+
+pub(super) fn stage_lm_at(depth: Option<usize>) -> StageLm {
     let mut checkpoint = Checkpoint::new();
     let table = checkpoint
         .weights
@@ -39,12 +51,7 @@ fn stage_lm() -> StageLm {
     let codes = mlxcel_core::from_slice_f32(&codes, &[MUSIC_CODES, HIDDEN]);
     *table = mlxcel_core::concatenate(table, &mlxcel_core::astype(&codes, dtype::BFLOAT16), 0);
     checkpoint.config["text_config"]["vocab_size"] = json!(FIRST_MUSIC + MUSIC_CODES);
-    let ids = TokenIds {
-        first_music: FIRST_MUSIC,
-        end_of_text: 50,
-        stops: [50, 52],
-    };
-    StageLm::load(checkpoint.write().path(), None, &ids).expect("load")
+    StageLm::load(checkpoint.write().path(), depth, &token_ids()).expect("load")
 }
 
 /// What each stage may emit, in the order of its scores.

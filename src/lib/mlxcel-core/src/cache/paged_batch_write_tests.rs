@@ -122,42 +122,45 @@ fn batched_write_matches_per_row_in(dt: i32, fp8: bool) -> Vec<DecodeRowsWrite> 
         assert_eq!(bytes(&ka), bytes(&kb), "seq {i} K");
         assert_eq!(bytes(&va), bytes(&vb), "seq {i} V");
     }
-    let (pa, _) = a.single_slab_tensors(0).expect("one slab");
-    let (pb, _) = b.single_slab_tensors(0).expect("one slab");
-    assert_eq!(bytes(pa), bytes(pb), "pool slab");
+    let (pa, va) = a.single_slab_tensors(0).expect("one slab");
+    let (pb, vb) = b.single_slab_tensors(0).expect("one slab");
+    assert_eq!(bytes(pa), bytes(pb), "K pool slab");
+    assert_eq!(bytes(va), bytes(vb), "V pool slab");
     summaries
 }
 
 #[test]
 fn write_decode_rows_matches_per_row_writes_f32() {
     let summaries = batched_write_matches_per_row(dtype::FLOAT32);
-    check_routing(&summaries);
+    check_routing(&summaries, false);
 }
 
 #[test]
 fn write_decode_rows_encodes_fp8_as_the_per_row_write_does() {
     for dt in [dtype::BFLOAT16, dtype::FLOAT16, dtype::FLOAT32] {
         let summaries = batched_write_matches_per_row_in(dt, true);
-        check_routing(&summaries);
+        check_routing(&summaries, false);
     }
 }
 
 #[test]
 fn write_decode_rows_matches_per_row_writes_f16() {
-    let summaries = batched_write_matches_per_row(dtype::FLOAT16);
-    check_routing(&summaries);
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+        let summaries = batched_write_matches_per_row(dt);
+        check_routing(&summaries, super::hip_decode_scatter_enabled());
+    }
 }
 
-/// With the CUDA port the rows whose blocks already own a pool row go through
+/// With a scatter port the rows whose blocks already own a pool row go through
 /// one write per side. At the first step sequence 3 (4 tokens) starts a fresh
 /// block, which is written per row; at the second step that block owns its
 /// row and all four rows take the batched write. Without the port every row
 /// is per-row.
-fn check_routing(summaries: &[DecodeRowsWrite]) {
+fn check_routing(summaries: &[DecodeRowsWrite], hip: bool) {
     let inplace = ffi::inplace_scatter_rows_available() && crate::cache::kv_inplace_write_enabled();
     for (s, summary) in summaries.iter().enumerate() {
         assert_eq!(summary.batched_rows + summary.per_row, 4, "step {s}");
-        if inplace {
+        if inplace || hip {
             let batched = if s == 0 { 3 } else { 4 };
             assert_eq!(summary.batched_rows, batched, "step {s}: {summary:?}");
             assert_eq!(summary.batched_launches, 2, "step {s}: {summary:?}");
@@ -211,5 +214,73 @@ fn a_prefill_that_fills_a_slab_leaves_it_row_major() {
             bytes(&tokens(3.0, n, dt)),
             "dtype {dt}: K readback"
         );
+    }
+}
+
+#[test]
+fn hip_decode_donates_only_without_a_live_reader() {
+    if !super::hip_decode_scatter_enabled() {
+        return;
+    }
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+        let mut p = pool();
+        let mut a = PagedSequenceState::new(p.layout());
+        p.write_prefill(&mut a, 0, &tokens(1., 1, dt), &tokens(2., 1, dt))
+            .unwrap();
+        let address = |x: &MlxArray| {
+            ffi::eval(x);
+            let ptr = ffi::array_data_address(x);
+            assert_ne!(ptr, 0);
+            ptr
+        };
+        let k_before = address(&p.pool_k[0][0]);
+        let v_before = address(&p.pool_v[0][0]);
+        // Hold a view of K including the destination slot. V has no reader.
+        let old_k = row(&p.pool_k[0][0], 0);
+        let snapshot = bytes(&old_k);
+        let result = p
+            .write_decode_rows(&mut [&mut a], 0, &tokens(3., 1, dt), &tokens(4., 1, dt))
+            .unwrap();
+        assert_eq!(result.batched_rows, 1);
+        assert_ne!(address(&p.pool_k[0][0]), k_before);
+        assert_eq!(address(&p.pool_v[0][0]), v_before);
+        assert_eq!(bytes(&old_k), snapshot);
+    }
+}
+
+#[test]
+fn hip_decode_rejects_stale_fork_and_preserves_retained_prefix_on_reuse() {
+    if !super::hip_decode_scatter_enabled() {
+        return;
+    }
+    let mut p = pool();
+    let mut a = PagedSequenceState::new(p.layout());
+    let dt = dtype::FLOAT16;
+    let prefix = tokens(1., 2, dt);
+    p.write_prefill(&mut a, 0, &prefix, &prefix).unwrap();
+    let mut b = a.clone();
+    let k = step(&[3., 5.], dt);
+    let v = step(&[4., 6.], dt);
+    assert!(
+        p.write_decode_rows(&mut [&mut a, &mut b], 0, &k, &v)
+            .is_err()
+    );
+    assert_eq!((a.layers[0].len, b.layers[0].len), (2, 2));
+    p.retain_block(a.layers[0].block_ids[0]).unwrap();
+    let result = p
+        .write_decode_rows(&mut [&mut a, &mut b], 0, &k, &v)
+        .unwrap();
+    assert_eq!(result.per_row, 1);
+    let (old_k, old_v) = p.gather_visible(&a, 0).unwrap().unwrap();
+    p.release_sequence(&mut a).unwrap();
+    p.write_prefill(&mut a, 0, &tokens(8., 2, dt), &tokens(9., 2, dt))
+        .unwrap();
+    p.rewind_tokens(&mut b, 0, 1).unwrap();
+    let (bk, bv) = p.gather_visible(&b, 0).unwrap().unwrap();
+    assert_eq!(bytes(&bk), bytes(&prefix));
+    assert_eq!(bytes(&bv), bytes(&prefix));
+    for (old, updates) in [(&old_k, &k), (&old_v, &v)] {
+        let expected = crate::concatenate_many(&[&prefix, &row(updates, 0)], 2);
+        assert_eq!(bytes(old), bytes(&expected));
     }
 }

@@ -22,12 +22,14 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // OpenBLAS's thread-count setter, weak so a build linked against another BLAS
@@ -1031,7 +1033,73 @@ size_t RocmAllocator::set_cache_limit(size_t limit) {
   return limit;
 }
 
+namespace {
+
+// [mlxcel] Process-exit gate for `clear_cache`, the same as the CUDA
+// overlay's (lablup/mlxcel#3955, lablup/mlxcel#3962). Clearing the buffer
+// cache frees each buffer with `hipFree` or `hipFreeAsync`, and a detached
+// thread doing that while `exit` tears the HIP runtime down can crash inside
+// it. The gate is closed by an `atexit` handler registered right after the
+// allocator is built (its constructor has already called into the runtime),
+// so it runs before the runtime's teardown. Closing it waits up to
+// kExitGateWait for a clear in flight; every later clear returns without
+// calling HIP. Both objects are leaked so that they outlive static
+// destruction.
+std::timed_mutex& exit_gate_mutex() {
+  static auto* m = new std::timed_mutex();
+  return *m;
+}
+
+std::atomic<bool>& process_exiting() {
+  static auto* exiting = new std::atomic<bool>(false);
+  return *exiting;
+}
+
+constexpr auto kExitGateWait = std::chrono::seconds(5);
+
+// Test-only: `MLXCEL_TEST_CLEAR_CACHE_HOLD_MS=<ms>` makes each clear sleep
+// that long inside the gate before it frees anything, as on CUDA. Read once;
+// unset means 0.
+std::chrono::milliseconds clear_cache_test_hold() {
+  static const auto hold = [] {
+    const char* e = std::getenv("MLXCEL_TEST_CLEAR_CACHE_HOLD_MS");
+    if (!e || !*e) {
+      return std::chrono::milliseconds(0);
+    }
+    char* end = nullptr;
+    const long long ms = std::strtoll(e, &end, 10);
+    if (*end != '\0' || ms <= 0) {
+      return std::chrono::milliseconds(0);
+    }
+    return std::chrono::milliseconds(ms);
+  }();
+  return hold;
+}
+
+void close_exit_gate() {
+  // Bounded, so a clear stuck in the runtime cannot hang exit; after the
+  // wait the flag is set without the mutex.
+  std::unique_lock lk(exit_gate_mutex(), std::defer_lock);
+  const bool locked = lk.try_lock_for(kExitGateWait);
+  (void)locked;
+  process_exiting().store(true, std::memory_order_release);
+}
+
+} // namespace
+
 void RocmAllocator::clear_cache() {
+  // [mlxcel] Held for the whole clear; see exit_gate_mutex(). The runtime
+  // reclaims every buffer with the process, so skipping is lossless.
+  std::lock_guard exit_lk(exit_gate_mutex());
+  if (process_exiting().load(std::memory_order_acquire)) {
+    return;
+  }
+  if (const auto hold = clear_cache_test_hold(); hold.count() > 0) {
+    std::this_thread::sleep_for(hold);
+    if (process_exiting().load(std::memory_order_acquire)) {
+      return;
+    }
+  }
   std::lock_guard lk(mutex_);
   buffer_cache_.clear();
 }
@@ -1048,7 +1116,13 @@ static void print_host_shadow_stats() {
 
 RocmAllocator& allocator() {
   // CUDA: heap-allocate so destructor does not run at exit (cache leak OK).
-  static auto* allocator_ = new RocmAllocator();
+  static auto* allocator_ = [] {
+    auto* allocator = new RocmAllocator();
+    // [mlxcel] The constructor called into the HIP runtime, so this handler
+    // runs before the runtime's own teardown at exit (lablup/mlxcel#3962).
+    std::atexit(close_exit_gate);
+    return allocator;
+  }();
   // MLX_ROCM_HOST_SHADOW_STATS=1 reports the shadow counters on stderr at
   // exit, as MLX_ROCM_QMM_DEQUANT_CACHE_STATS does for the dequantized-weight
   // cache (lablup/mlxcel#2643). Registered after the allocator exists; the

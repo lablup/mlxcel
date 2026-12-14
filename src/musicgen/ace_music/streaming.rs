@@ -425,6 +425,7 @@ pub(super) fn stream_song(
         count: work.count,
         unit,
         elapsed: work.elapsed,
+        drafts: None,
     }));
     Ok(StreamedMusic {
         plan: song.plan,

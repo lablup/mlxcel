@@ -30,6 +30,7 @@ use super::{
     Condition, FinishReason, MusicSoFar, Song, SongStage, StageError, StagePoint, StageReport,
     language,
 };
+use crate::musicgen::pipeline::DraftCounts;
 use crate::musicgen::python_text::general_15;
 use crate::musicgen::stage_decode::{Stage, StageEnd, StageModel, StageSampling, TextCodec};
 
@@ -152,6 +153,7 @@ struct Run<'a, M, C> {
 struct Cost {
     tokens: usize,
     elapsed: Duration,
+    drafts: DraftCounts,
 }
 
 impl<M, C> Run<'_, M, C>
@@ -198,6 +200,7 @@ where
         })?;
         cost.tokens += tokens.len() - held;
         cost.elapsed += started.elapsed();
+        cost.drafts += self.model.take_counts();
         Ok(end)
     }
 
@@ -212,6 +215,7 @@ where
             finish,
             tokens: cost.tokens,
             elapsed: cost.elapsed,
+            drafts: (cost.drafts.rounds > 0).then_some(cost.drafts),
         });
     }
 
@@ -323,6 +327,7 @@ where
                 finish: FinishReason::Given,
                 tokens: 0,
                 elapsed: Duration::ZERO,
+                drafts: None,
             });
             let prefix = format!("{chat}{plan}{}", given_score(score));
             return Ok((prefix, Some(format!("{score}\n"))));

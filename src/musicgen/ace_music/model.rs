@@ -103,6 +103,7 @@ pub(super) fn written_stages(song: &Song) -> Vec<MusicStage> {
             count: report.tokens,
             unit: "tokens",
             elapsed: report.elapsed,
+            drafts: report.drafts,
         })
         .collect()
 }
@@ -121,7 +122,16 @@ pub(super) fn load(
 ) -> Result<Box<dyn MusicGenerationModel>> {
     let checkpoint = Checkpoint::open(root, options)?;
     let precision = checkpoint.precision()?;
-    let lm = AceMusicLm::load(&checkpoint.lm, options.loop_depth)?;
+    let mut lm = AceMusicLm::load(&checkpoint.lm, options.loop_depth)?;
+    if let Some((dir, draft)) = &checkpoint.drafter
+        && let Err(error) = lm.load_drafter(dir, draft)
+    {
+        // As for the config, only a drafter that was asked for has to load.
+        if options.draft.is_some() {
+            return Err(error.into());
+        }
+        tracing::warn!("ACE-Music runs without drafting: {error}");
+    }
     let dit = AceMusicDit::load(&checkpoint.dit, precision)?;
     let decoder = AceMusicDecoder::load(&checkpoint.decoder)
         .map_err(anyhow::Error::msg)
@@ -169,6 +179,7 @@ impl AceMusic {
             count: evaluations,
             unit: "evaluations",
             elapsed: started.elapsed(),
+            drafts: None,
         });
 
         let started = Instant::now();
@@ -201,6 +212,7 @@ impl AceMusic {
             count: chunks,
             unit: "chunks",
             elapsed: started.elapsed(),
+            drafts: None,
         });
         Ok(samples)
     }

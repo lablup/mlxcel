@@ -30,6 +30,7 @@ mod json_scan;
 pub mod parser;
 pub mod stream_filter;
 pub mod types;
+mod wrapper_tags;
 
 pub use atem::render_muse_channels_for_display;
 pub(crate) use inkling::{

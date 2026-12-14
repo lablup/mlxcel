@@ -1,0 +1,182 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Granite `<response>` and MiniMax M2 markup on the stream (#3973).
+//!
+//! On a request that parses tool calls, the stream filter drops what the
+//! final parse drops, decided by `tool_calls::wrapper_tags`:
+//!
+//! * A Granite `<response>` that wraps a JSON `<tool_call>` is stripped, and
+//!   so is the next `</response>` in content. The `<response>` is held until
+//!   `granite_wrapper` decides, which reads a bounded window. It counts only
+//!   while Granite can still claim the reply: before any call, or after a
+//!   first `<tool_call>` whose body Hermes parses.
+//! * A bare `<invoke name=` or a `<minimax:tool_call>` block is suppressed
+//!   while MiniMax M2 can own the reply: before any call, or after its own
+//!   calls. After another family's first call both are text, as they are in
+//!   that family's content.
+//! * A block opened by `<tool_call>`, `<minimax:tool_call>` or a bare
+//!   `<invoke name=` ends only at its own close, which is where its final
+//!   parser ends it; another family's end marker inside it is suppressed.
+//!
+//! Used by: tool_calls::stream_filter
+
+use super::super::wrapper_tags::{
+    GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
+    MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper,
+};
+use super::bare::{BareFamily, partial_tail};
+use super::{DelimiterAction, FilterState, StreamFilter};
+
+/// Granite or MiniMax M2 markup found by [`StreamFilter::scan_wrapper_markup`].
+pub(super) enum WrapperMarkup {
+    /// `(pos, len, action)` of markup to act on now.
+    Delimiter(usize, usize, DelimiterAction),
+    /// A `<response>` at this byte offset that is still undecided.
+    Pending(usize),
+}
+
+/// The only marker that ends the block the delimiter `marker` (matched with
+/// `action`) opens, when its final parser closes it at one marker.
+pub(super) fn block_close(marker: &str, action: DelimiterAction) -> Option<&'static str> {
+    match action {
+        DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(WRAP_CLOSE),
+        DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(MINIMAX_BLOCK_CLOSE),
+        DelimiterAction::EnterMinimaxInvoke => Some(INVOKE_CLOSE),
+        _ => None,
+    }
+}
+
+impl StreamFilter {
+    /// Whether wrapper markup can act at the current position.
+    fn wrapper_scan_active(&self) -> bool {
+        self.bare_function_calls
+            && !self.literal_tool_calls
+            && !self.bare_capped
+            && !self.harmony_active
+            && self.state == FilterState::Content
+            && self.reasoning_tool.is_none()
+    }
+
+    /// Granite can still claim the reply: no call yet, or a first
+    /// `<tool_call>` whose body Hermes parses.
+    fn granite_can_claim(&self) -> bool {
+        match self.bare_family {
+            None => true,
+            Some(BareFamily::Foreign) => self.bare_by_wrapper,
+            Some(_) => false,
+        }
+    }
+
+    /// MiniMax M2 can still own the reply: no call yet, or its own calls.
+    /// A first call of another family, bare or wrapped in `<tool_call>`,
+    /// keeps the reply on both paths, so a later invoke is text (#3973).
+    fn invoke_is_call(&self) -> bool {
+        matches!(self.bare_family, None | Some(BareFamily::MinimaxM2))
+    }
+
+    /// Whether `delim` is a `<minimax:tool_call>` or a stray
+    /// `</minimax:tool_call>` that is text here: another family owns the
+    /// reply, whose content keeps both as the final parse does, the way a
+    /// later invoke stays text. A close inside an M2 block still ends it.
+    pub(super) fn minimax_block_is_text(&self, delim: &str) -> bool {
+        (delim == MINIMAX_BLOCK_OPEN || delim == MINIMAX_BLOCK_CLOSE)
+            && self.wrapper_scan_active()
+            && !self.invoke_is_call()
+    }
+
+    /// The first wrapper markup in the buffer that acts, or the first
+    /// `<response>` still undecided, whichever comes first. Each `<response>`
+    /// is decided on a bounded window.
+    pub(super) fn scan_wrapper_markup(&self, end_of_stream: bool) -> Option<WrapperMarkup> {
+        if !self.wrapper_scan_active() {
+            return None;
+        }
+        let buf = self.buffer.as_str();
+        let mut best: Option<(usize, WrapperMarkup)> = None;
+        let mut consider = |pos: usize, markup: WrapperMarkup| {
+            if best.as_ref().is_none_or(|(at, _)| pos < *at) {
+                best = Some((pos, markup));
+            }
+        };
+        if self.granite_can_claim() {
+            let mut from = 0;
+            while let Some(rel) = buf[from..].find(GRANITE_OPEN) {
+                let pos = from + rel;
+                match granite_wrapper(&buf[pos + GRANITE_OPEN.len()..], end_of_stream) {
+                    Some(true) => {
+                        let action = DelimiterAction::EnterGraniteWrapper;
+                        consider(
+                            pos,
+                            WrapperMarkup::Delimiter(pos, GRANITE_OPEN.len(), action),
+                        );
+                        break;
+                    }
+                    Some(false) => from = pos + 1,
+                    None => {
+                        consider(pos, WrapperMarkup::Pending(pos));
+                        break;
+                    }
+                }
+            }
+        }
+        if self.granite_open
+            && let Some(pos) = buf.find(GRANITE_CLOSE)
+        {
+            let action = DelimiterAction::ExitGraniteWrapper;
+            consider(
+                pos,
+                WrapperMarkup::Delimiter(pos, GRANITE_CLOSE.len(), action),
+            );
+        }
+        if self.invoke_is_call()
+            && let Some(pos) = buf.find(INVOKE_OPEN)
+        {
+            let action = DelimiterAction::EnterMinimaxInvoke;
+            consider(
+                pos,
+                WrapperMarkup::Delimiter(pos, INVOKE_OPEN.len(), action),
+            );
+        }
+        best.map(|(_, markup)| markup)
+    }
+
+    /// Bytes at the front of the buffer that are safe to drain while wrapper
+    /// rules hold text back, or `None` when they hold nothing: a partial
+    /// close of a block that ends at one marker, or an undecided
+    /// `<response>`.
+    pub(super) fn wrapper_safe_emit_length(&self) -> Option<usize> {
+        let buf = self.buffer.as_str();
+        if self.state == FilterState::ToolCall
+            && let Some(close) = self.tool_call_close
+        {
+            return Some(buf.len() - partial_tail(buf, close));
+        }
+        match self.scan_wrapper_markup(false)? {
+            WrapperMarkup::Pending(pos) | WrapperMarkup::Delimiter(pos, _, _) => Some(pos),
+        }
+    }
+
+    /// Whether `suffix` (a tail of the buffer) could still grow into wrapper
+    /// markup that acts here.
+    pub(super) fn is_partial_wrapper_marker(&self, suffix: &str) -> bool {
+        if !self.wrapper_scan_active() {
+            return false;
+        }
+        let partial = |marker: &str| suffix.len() < marker.len() && marker.starts_with(suffix);
+        (self.granite_can_claim() && partial(GRANITE_OPEN))
+            || (self.granite_open && partial(GRANITE_CLOSE))
+            || (self.invoke_is_call() && partial(INVOKE_OPEN))
+    }
+}

@@ -68,7 +68,10 @@ fn the_server_and_a_direct_run_make_the_same_song() {
     assert_eq!(song.samples.len(), song.tokens.len() * TOKEN_SAMPLES * 2);
     assert!(song.score.is_some() && song.plan.contains("bpm"));
     let names: Vec<_> = song.stages.iter().map(|stage| stage.name).collect();
-    assert_eq!(names, ["plan", "score", "music", "dit", "decoder"]);
+    assert_eq!(
+        names,
+        ["plan", "score", "music", "dit", "decoder", "loudness"]
+    );
 
     let second = sing(model.as_mut());
     assert_eq!(second.output.tokens, song.tokens);
@@ -144,6 +147,7 @@ fn every_stage_stops_where_it_is_told_to() {
         ("music", 3),
         ("dit", 1),
         ("decoder", 0),
+        ("loudness", 1),
     ] {
         let stopped = AtomicBool::new(false);
         let error = run_request(model.as_mut(), &request(), &mut |point: MusicProgress| {

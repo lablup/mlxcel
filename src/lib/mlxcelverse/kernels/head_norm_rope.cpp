@@ -75,8 +75,16 @@ namespace mlxcel::turbo {
 namespace {
 
 constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
+__device__ __forceinline__ float mlxcel_warp_sum(float v) {
+    // Butterfly over the 32 lanes with __shfl_xor_sync, the same order and
+    // operand order as cooperative_groups::reduce on a 32-wide tile (no
+    // toolkit header needed at run time, see scripts/ci/check_nvrtc_headers.py).
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        v = v + __shfl_xor_sync(0xffffffffu, v, m);
+    }
+    return v;
+}
 )";
 
 // Section selection of the two launches. The queries take one launch and
@@ -146,8 +154,8 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     __shared__ float red[Hpb][2];
     __shared__ T sx_all[Hpb][dim];
     T* sx = sx_all[grp];
-    auto cta = cooperative_groups::this_thread_block();
-    auto warp = cooperative_groups::tiled_partition<32>(cta);
+    const uint32_t wrank = threadIdx.x % 32u;
+    const uint32_t wgroup = threadIdx.x / 32u;
 
     // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
     // squares added in order within the vector, then the block reduction.
@@ -190,13 +198,13 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
         const float t = (float)xv[j];
         acc += t * t;
     }
-    float r = cooperative_groups::reduce(warp, acc, cooperative_groups::plus<float>());
-    if (warp.thread_rank() == 0) {
-        red[grp][warp.meta_group_rank() % 2u] = r;
+    float r = mlxcel_warp_sum(acc);
+    if (wrank == 0) {
+        red[grp][wgroup % 2u] = r;
     }
-    cta.sync();
-    r = warp.thread_rank() < 2u ? red[grp][warp.thread_rank()] : 0.0f;
-    r = cooperative_groups::reduce(warp, r, cooperative_groups::plus<float>());
+    __syncthreads();
+    r = wrank < 2u ? red[grp][wrank] : 0.0f;
+    r = mlxcel_warp_sum(r);
     const float n = rsqrtf(r / (float)dim + e);
 
     AlignedVector<T, NR> y;
@@ -469,7 +477,7 @@ class KvNormRopeScatter : public mlx::core::Primitive {
         // MLX caches compiled modules on disk by name, so the name carries a
         // hash of the kernel text as well as its parameters.
         static const size_t text_hash =
-            std::hash<std::string>{}(std::string(KV_SCATTER_PRELUDE) + HEAD_NORM_ROPE_BODY);
+            std::hash<std::string>{}(std::string(KV_SCATTER_PRELUDE) + HEAD_NORM_ROPE_HEADER + HEAD_NORM_ROPE_BODY);
         const std::string name = "mlxcel_kv_norm_rope_scatter_" + std::to_string(text_hash) + "_" +
             std::string(cuda_type(l_.t)) +
             "_" + cuda_type(l_.freq_t) + "_" + std::to_string(l_.dim) + "_" +
@@ -486,10 +494,10 @@ class KvNormRopeScatter : public mlx::core::Primitive {
             body = replace_once(body, "store_vector<NR>(dst, lid, xv, dim);", "MLXCEL_STORE_FP8(xv);");
             std::string src = R"(
 #include "mlx/backend/cuda/device/utils.cuh"
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
 #include <cuda_fp8.h>
-// NR values of one lane as NR FP8 bytes (NR is 8 for 16-bit T).
+)";
+            src += HEAD_NORM_ROPE_HEADER;
+            src += R"(// NR values of one lane as NR FP8 bytes (NR is 8 for 16-bit T).
 #define MLXCEL_STORE_FP8(vec)                                                  \
     {                                                                          \
         alignas(8) unsigned char b_[NR];                                       \

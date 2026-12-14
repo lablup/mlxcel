@@ -344,6 +344,7 @@ fn generate_with_live_enqueues_the_captured_runtime_defaults() {
         decode_hang_timeout: DECODE_HANG_TIMEOUT,
         worker_exit,
         _worker_handle: worker_handle,
+        wait_for_watcher_on_drop: false,
     };
     let mut live = crate::server::ServerConfig::default().live_settings();
     live.timeout_seconds = 17;
@@ -494,6 +495,7 @@ fn pre_reserved_single_stream_enqueue_does_not_double_reserve() {
         decode_hang_timeout: DECODE_HANG_TIMEOUT,
         worker_exit,
         _worker_handle: worker_handle,
+        wait_for_watcher_on_drop: false,
     };
 
     let queue_reservation = provider.reserve_single_stream_queue_slot().unwrap();
@@ -547,6 +549,7 @@ fn scheduler_paths_do_not_create_single_stream_reservations() {
         decode_hang_timeout: DECODE_HANG_TIMEOUT,
         worker_exit,
         _worker_handle: worker_handle,
+        wait_for_watcher_on_drop: false,
     };
 
     assert!(
@@ -1085,6 +1088,7 @@ fn provider_with_worker(
         decode_hang_timeout: DECODE_HANG_TIMEOUT,
         worker_exit,
         _worker_handle: worker_handle,
+        wait_for_watcher_on_drop: false,
     }
 }
 

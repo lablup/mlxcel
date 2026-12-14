@@ -29,6 +29,16 @@ use crate::ffi::MlxArray;
 
 use super::{PagedBlockPool, PagedSequenceState};
 
+/// Independent of the CUDA launch bundle and the prefill opt-in.
+pub(in crate::cache) fn hip_decode_scatter_enabled() -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "rocm")
+        && *ENABLE.get_or_init(|| std::env::var("MLXCEL_ROCM_KV_SCATTER").as_deref() == Ok("1"))
+        && super::super::kv_inplace_write_enabled()
+        && ffi::default_device_is_gpu()
+        && !crate::step_graph::structure_active()
+}
+
 /// What [`PagedBlockPool::write_decode_rows`] did with a step's rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecodeRowsWrite {
@@ -50,7 +60,7 @@ impl PagedBlockPool {
     /// takes the batched write only under the test the per-row in-place write
     /// applies ([`Self::write_block`]): its block is held by this sequence
     /// alone and already owned a pool row before the step, the in-place write
-    /// is enabled, and this build has the CUDA port. The others are written
+    /// is enabled, and a scatter port is enabled. The others are written
     /// first, one by one, and the batched write then lands on their result.
     ///
     /// Used by: `paged_batch_decode::paged_decode_rows` when
@@ -102,6 +112,17 @@ impl PagedBlockPool {
             && super::super::kv_inplace_write_enabled()
             && ffi::inplace_scatter_rows_available();
 
+        let hip = hip_decode_scatter_enabled()
+            && self.kv_dtype() == super::PagedKvDtype::Native
+            && !self.is_turbo_mode()
+            && matches!(dtype, crate::dtype::FLOAT16 | crate::dtype::BFLOAT16)
+            && n_kv_heads > 0
+            && head_dim > 0;
+        // Reject an unretained fork or a stale tail before even the first
+        // window moves. A properly retained fork follows normal COW below.
+        if hip && !self.hip_prefill_span_valid(states, layer_idx, 1) {
+            return Err("write_decode_rows: invalid HIP decode block table or span".into());
+        }
         let mut summary = DecodeRowsWrite::default();
         // slab -> (source row, destination token row within the slab)
         let mut batched: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
@@ -166,7 +187,11 @@ impl PagedBlockPool {
             }
             let owned_row = self.block_rows[layer_idx].get(&target_id).copied();
             match owned_row {
-                Some(row) if inplace && exclusive && geometry_matches => {
+                Some(row)
+                    if (inplace || (hip && target_id == block_id))
+                        && exclusive
+                        && geometry_matches =>
+                {
                     let (slab, row_in_slab) = self.slab_coords(layer_idx, row);
                     let token_row = row_in_slab * block_size as i32 + slot_start as i32;
                     batched
@@ -199,6 +224,33 @@ impl PagedBlockPool {
             let v_rows = ffi::transpose_axes(v_src, &[0, 2, 1, 3]);
             for (slab, pairs) in batched {
                 let n = (pairs.len() / 2) as i32;
+                if hip {
+                    let first = pairs[0];
+                    let consecutive = pairs
+                        .chunks_exact(2)
+                        .enumerate()
+                        .all(|(i, pair)| pair[0] == first + i as i32);
+                    let indices = ffi::from_slice_i32(&pairs, &[n, 2]);
+                    let plan = super::prefill_rows::HipRows::new(&indices, first, n, consecutive);
+                    // Keep the old slabs as graph inputs, including across
+                    // cancellation and row reuse. ROCm Scatter calls copy_gpu
+                    // on its stream. Only MLX can donate at eval time, when
+                    // both descriptor and owned storage are unique. An old
+                    // attention read or view therefore orders before mutation
+                    // on that stream or forces a copy. No host fence needed.
+                    let write = |dst: &MlxArray, src: &MlxArray| {
+                        plan.write(
+                            dst,
+                            &ffi::reshape(src, &[batch as i32, n_kv_heads, head_dim]),
+                        )
+                    };
+                    let k_out = write(&self.pool_k[layer_idx][slab], &k_rows);
+                    let v_out = write(&self.pool_v[layer_idx][slab], &v_rows);
+                    self.pool_k[layer_idx][slab] = k_out;
+                    self.pool_v[layer_idx][slab] = v_out;
+                    summary.batched_launches += 2;
+                    continue;
+                }
                 // A view of the persistent step-input buffer inside a CUDA
                 // decode step (issue #3667), a host-built array otherwise.
                 let pairs = crate::step_inputs::stage_i32(&pairs, &[n, 2]);
