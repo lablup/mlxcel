@@ -265,7 +265,7 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 }
 
 /// `model.layers.N.mlp` for dense layers and the shared expert.
-struct Mlp {
+pub struct Mlp {
     gate_proj: UnifiedLinear,
     up_proj: UnifiedLinear,
     down_proj: UnifiedLinear,

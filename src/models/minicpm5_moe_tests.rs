@@ -15,9 +15,9 @@
 //! Checkpoint-free tests for the MiniCPM5 MoE loader and forward pass.
 
 use super::{Attention, EosTokenId, MiniCPM5MoeModel, MlpLayer, ModelArgs, Router, forward_cast};
+use mlxcel_core::MlxArray;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::weights::WeightMap;
-use mlxcel_core::{MlxArray, UniquePtr};
 
 const HIDDEN: usize = 8;
 const HEADS: usize = 2;
@@ -359,7 +359,6 @@ fn gated_attention_splits_query_and_gate_per_head() {
 
     // Without the gate the q_proj is half as wide and the output is plain v.
     args.use_gated_attention = false;
-    let mut w = w;
     w.insert(
         "attn.q_proj.weight".into(),
         mlxcel_core::zeros(&[8, 8], mlxcel_core::dtype::FLOAT32),
@@ -428,8 +427,8 @@ fn synthetic_model_runs_dense_and_moe_layers_and_decodes() {
     let weights = full_weights(&args);
     let model = MiniCPM5MoeModel::from_weights(&weights, &args).expect("model builds");
 
-    assert!(matches!(model.layers[0].mlp, MlpLayer::Dense(_)));
-    assert!(matches!(model.layers[1].mlp, MlpLayer::Moe(_)));
+    assert!(matches!(&model.layers[0].mlp, MlpLayer::Dense(_)));
+    assert!(matches!(&model.layers[1].mlp, MlpLayer::Moe(_)));
     assert_eq!(LanguageModel::eos_token_ids(&model), vec![1, 130073]);
 
     let tokens = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
@@ -470,7 +469,10 @@ fn model_rejects_unsupported_activation_and_scaled_rope() {
 
     let mut bad = args.clone();
     bad.hidden_act = "gelu".to_string();
-    let err = MiniCPM5MoeModel::from_weights(&weights, &bad).unwrap_err();
+    let err = match MiniCPM5MoeModel::from_weights(&weights, &bad) {
+        Err(err) => err,
+        Ok(_) => panic!("gelu activation must be rejected"),
+    };
     assert!(err.contains("silu"), "{err}");
 
     let mut bad = args.clone();
@@ -493,6 +495,3 @@ fn tied_embeddings_omit_the_lm_head() {
     let logits = LanguageModel::forward(&model, &tokens, &mut caches, None);
     assert_eq!(mlxcel_core::array_shape(&logits), vec![1, 2, VOCAB as i32]);
 }
-
-#[allow(dead_code)]
-fn _assert_unique_ptr_send(_: UniquePtr<MlxArray>) {}
