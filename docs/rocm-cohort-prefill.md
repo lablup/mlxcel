@@ -49,8 +49,70 @@ Across the two input mixes, disabling cohorts changed 11 of 80 greedy streams, f
 
 The off arm improves throughput and TTFT, but more than doubles the slowest stream's mean token interval. Splitting the burst into smaller batches reduces sampled peak VRAM and also slows that stream. Larger token budgets cannot change the full 4,096-token dispatch in this workload. These results do not justify registering a different default in the tuning profile.
 
+## Concurrency and long-prompt controls
+
+Use the same release executable, model, and cache as above. The first command keeps 16 slots available at every concurrency level. The second uses eight slots to match the preceding budget sweep. A 4,096-token prompt replaces the first 512-token prompt in each outlier burst. At c=1 the equal and uneven cases both replay a 512-token prompt. They serve as repeat controls. The additional c=1/4/16 sweeps use four output tokens to bound GPU time. Compare settings within each row pair because output lengths and available slots affect throughput.
+
+```sh
+scripts/rocm_gpu_guard.sh --idle-secs 4 --max-wait 3600 --max-attempts 1 -- \
+  timeout 260 python3 scripts/bench_rocm_cohorts.py --server "$SERVER" \
+  --model "$MODEL" --out "$d/extended" --clients 1 4 16 \
+  --cases equal uneven outlier --rounds 5 --tokens 4 --arms default off
+scripts/rocm_gpu_guard.sh --idle-secs 4 --max-wait 3600 --max-attempts 1 -- \
+  timeout 240 python3 scripts/bench_rocm_cohorts.py --server "$SERVER" \
+  --model "$MODEL" --out "$d/outlier" --clients 8 \
+  --cases outlier --rounds 5 --tokens 8 --arms default off
+cat "$d/extended/raw.jsonl" "$d/outlier/raw.jsonl" > "$d/controls.jsonl"
+python3 scripts/bench_rocm_cohorts.py --report "$d/controls.jsonl"
+```
+
+[Raw controls](../benchmarks/rocm_3983_gfx1151_controls.jsonl) record only the default and off arms for this wider matrix.
+
+| c | Input | Arm | Bursts | Output tok/s (range) | p95 TTFT ms | Peak GiB | Max TPOT ms | Changed streams vs default |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | equal | default | 5 | 35.54 (35.18–35.68) | 71.5 | 11.164 | 13.1 | 0/5 |
+| 4 | equal | default | 5 | 19.84 (19.75–20.17) | 686.8 | 14.411 | 39.2 | 0/20 |
+| 16 | equal | default | 5 | 19.74 (19.69–19.89) | 2790.3 | 21.038 | 150.0 | 0/80 |
+| 1 | uneven | default | 5 | 35.28 (33.38–37.10) | 73.8 | 11.548 | 13.0 | 0/5 |
+| 4 | uneven | default | 5 | 19.69 (19.53–20.09) | 688.2 | 14.847 | 40.3 | 0/20 |
+| 16 | uneven | default | 5 | 19.75 (19.69–19.78) | 2805.1 | 20.944 | 145.3 | 0/80 |
+| 1 | outlier | default | 5 | 5.98 (5.91–6.19) | 620.1 | 12.796 | 15.3 | 0/5 |
+| 4 | outlier | default | 5 | 1.74 (1.73–2.35) | 9076.3 | 17.259 | 43.2 | 0/20 |
+| 16 | outlier | default | 5 | 17.28 (17.15–17.70) | 3656.5 | 19.239 | 911.8 | 0/80 |
+| 1 | equal | off | 5 | 37.08 (35.61–37.39) | 68.9 | 10.996 | 12.1 | 0/5 |
+| 4 | equal | off | 5 | 39.53 (39.38–40.96) | 283.1 | 13.531 | 109.6 | 2/20 |
+| 16 | equal | off | 5 | 40.83 (40.63–41.25) | 1131.7 | 14.879 | 495.8 | 8/80 |
+| 1 | uneven | off | 5 | 34.79 (33.35–35.50) | 76.2 | 11.404 | 12.4 | 0/5 |
+| 4 | uneven | off | 5 | 44.11 (43.17–45.33) | 240.3 | 13.555 | 102.2 | 1/20 |
+| 16 | uneven | off | 5 | 45.15 (44.84–45.53) | 952.0 | 14.383 | 447.5 | 7/80 |
+| 1 | outlier | off | 5 | 6.05 (5.92–6.14) | 616.5 | 12.609 | 15.3 | 0/5 |
+| 4 | outlier | off | 5 | 16.59 (16.42–16.88) | 919.3 | 13.603 | 97.2 | 2/20 |
+| 16 | outlier | off | 5 | 29.88 (29.54–30.15) | 2091.4 | 15.488 | 479.5 | 5/80 |
+| 8 | outlier | default | 5 | 29.93 (28.34–30.13) | 2043.5 | 14.411 | 198.7 | 0/40 |
+| 8 | outlier | off | 5 | 41.72 (41.20–41.90) | 1436.5 | 13.017 | 115.1 | 4/40 |
+
+One long prompt at c=4 exposed the largest padding cost. In four of five bursts 5,632 real tokens became 16,384 padded tokens, with 9.08 s median p95 TTFT across all five bursts. The off arm reduced this to 0.92 s but increased the slowest stream's average interval from 43.2 to 97.2 ms and changed two of twenty greedy outputs. At c=16 the scheduler kept the 4,096-token request out of the logged batches in every measured burst. The off arm then improved both metrics but changed five of eighty outputs.
+
+All 15 single-client controls matched across settings. Within each setting the first request at c=4 and c=16 used the same prompt and seed as c=1. One of those 30 comparisons differed with default caps (c=4 outlier), none with cohorts disabled. Request order in the client does not identify an internal scheduler row. Greedy discrepancies and stream latency regressions preclude an automatic change on this device.
+
+## Regression coverage
+
+The 24 tests under `server::batch::prefill_cohort::tests::` passed, including `cohort_capable_models_get_the_cohort_caps_only_at_the_defaults` for automatic selection, unsupported models, CLI limits, and environment precedence. The eight host tests in `python3 tests/test_bench_rocm_cohorts.py` also passed.
+
+Both additional sweeps completed with a clean guard (117 and 20 samples). Across all three release sweeps 40 of the 435 paired off-vs-default streams differed. On the integration test-fast binary the following focused Gemma fixtures passed under the GPU guard. They compare rows to standalone prefill, including last-real logits, padded rewind offsets, subsequent decode and rollback on sliding layers. Tiny-model parity does not establish full-checkpoint parity.
+
+```sh
+"$TEST_BINARY" server::batch::prefill_cohort::tests:: --test-threads=1
+scripts/rocm_gpu_guard.sh --idle-secs 4 --max-wait 3600 --max-attempts 1 -- \
+  timeout 60 "$TEST_BINARY" \
+  models::gemma4::gemma4_paged_sliding_tests::a_cohort_prefill_matches_each_row_prefilled_alone \
+  models::gemma4::gemma4_paged_sliding_tests::a_padded_cohort_prefill_matches_each_row_prefilled_alone \
+  models::gemma4::gemma4_paged_sliding_tests::speculative_rollback_rewinds_paged_sliding_layers \
+  --test-threads=1
+```
+
 ## Further checks
 
-For a longer run omit `--clients`, `--cases` and `--arms` to sweep c=1/4/8/16, add the 4,096-token outlier and retest with `MLXCEL_PAGED_PREFILL_ROWS=1` on builds supporting HIP scatter. Increase the timeout for that matrix. Use `--verify-alone` to save each prompt's single-request output in a separate file after timed bursts. Use `--tune` with a sibling `mlxcel` executable to profile paged decode splits once per geometry in a private cache before starting the first server. This tunes decode tactics independently of the prefill budget.
+Omit `--clients`, `--cases` and `--arms` for all cap combinations and the extra `MLXCEL_PAGED_PREFILL_ROWS=1` control on builds supporting HIP scatter. Increase the timeout for that matrix. Use `--verify-alone` to save each prompt's single-request output in a separate file after timed bursts. Use `--tune` with a sibling `mlxcel` executable to profile paged decode splits once per geometry in a private cache before starting the first server. This tunes decode tactics independently of the prefill budget.
 
-The short run excludes those extra controls, direct last-real logits, rewind offsets, prompt-cache reuse, unsupported models and other devices or weight formats. It cannot establish equivalence across sliding-window eviction. The existing Rust unit test `cohort_capable_models_get_the_cohort_caps_only_at_the_defaults` covers automatic selection, unsupported models and override precedence. Run `python3 tests/test_bench_rocm_cohorts.py` for the harness tests. A separate test-fast run with HIP scatter was rejected by the GPU guard due to compiler contention and is excluded.
+The release runs exclude those extra controls, full-checkpoint cache reuse, direct logit traces, other GPUs and additional weight formats. A separate test-fast sweep with HIP scatter was rejected by the GPU guard due to compiler contention and is excluded.
