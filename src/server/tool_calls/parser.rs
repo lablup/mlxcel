@@ -20,7 +20,7 @@
 //! Used by: routes/chat, tool_calls::mod
 
 use super::types::{ToolCallFormat, ToolCallParseResult};
-use super::{atem, deepseek_v4, formats, function_tags, inkling, wrapper_tags};
+use super::{atem, deepseek_v4, formats, function_tags, granite_native, inkling, wrapper_tags};
 use crate::server::types::request::Tool;
 
 /// Strip thinking/reasoning blocks from model output before parsing.
@@ -127,7 +127,7 @@ fn strip_thinking(text: &str) -> String {
 /// which happens with Gemma 4 non-thinking mode).
 ///
 /// Used by: tool_calls::parser
-fn clean_content_markers(text: &str) -> String {
+pub(super) fn clean_content_markers(text: &str) -> String {
     let text = atem::strip_atem_markup(text);
     // Only a structural `<tool_call>` block is call syntax in a Qwen4 reply
     // with tool-call provenance (#3933), and spelled ones are masked. Other
@@ -215,6 +215,9 @@ fn strip_tool_blocks(text: &str) -> String {
     // request, unknown function, malformed JSON), dropped for the same reason
     // as the Hermes block above (#2470).
     let text = strip_python_tag_blocks(&text);
+    // Granite 3.x: a `<|tool_call|>` list that did not become a call, through
+    // the end of its JSON value, as the stream filter suppresses it (#4018).
+    let text = granite_native::strip_regions(&text);
     // Inkling: an invoke message that did not become a call (no-tools
     // request, unknown function, malformed body) is dropped whole, as the
     // streaming filter suppresses it.
@@ -444,6 +447,9 @@ enum FormatParser {
     /// `<function=` block, whose family owns the reply on the stream too
     /// (#3968).
     Wrapper(&'static FormatParser),
+    /// The Granite 3.x `<|tool_call|>` list, which reads the text with its
+    /// lists in place when it owns the reply (#4018).
+    GraniteNative,
 }
 
 impl FormatParser {
@@ -452,6 +458,7 @@ impl FormatParser {
             Self::Plain(parse) => parse(text),
             Self::WithTools(parse) => parse(text, tools),
             Self::Wrapper(parser) => parser.run(text, tools),
+            Self::GraniteNative => None,
         }
     }
 }
@@ -768,15 +775,39 @@ fn parse_with_origins(
         return finish_parse(result, tools);
     }
 
+    // Granite 3.x `<|tool_call|>` lists (#4018): the stream suppresses each
+    // one through the end of its JSON value whichever family owns the reply,
+    // so the other parsers read the text without them. A list that is the
+    // reply's first call is parsed from the full text at Granite's place in
+    // the order below.
+    let granite_first = !qwen4_tool_calls && granite_native::owns_reply(text);
+    let without_granite_lists;
+    let full_text = text;
+    let text = if qwen4_tool_calls {
+        text
+    } else {
+        // In a reply the list does not own, a marker inside another
+        // family's call block is that call's text on the stream, so only the
+        // lists outside those blocks are dropped and a call that quotes the
+        // marker in its arguments keeps them.
+        without_granite_lists = if granite_first {
+            granite_native::strip_regions(text)
+        } else {
+            granite_native::strip_unowned_regions(text)
+        };
+        without_granite_lists.trim()
+    };
+
     // Namespaced grammars precede the generic parsers whose markers they embed.
     // GLM and Hermes also share wrappers; GLM declines Hermes JSON bodies.
-    use FormatParser::{Plain, WithTools, Wrapper};
+    use FormatParser::{GraniteNative, Plain, WithTools, Wrapper};
     let parsers: &[FormatParser] = &[
         Plain(atem::try_atem),
         Plain(deepseek_v4::try_deepseek_v4),
         WithTools(formats::try_minimax_m3),
         Wrapper(&WithTools(formats::try_glm47)),
         WithTools(formats::try_longcat),
+        GraniteNative, // <|tool_call|>[{..}]: Granite 3.x's own list
         Wrapper(&Plain(formats::try_granite)), // <response><tool_call>: more specific than bare Hermes
         Plain(formats::try_gemma4), // <|tool_call>call:...: pipe-delimited, before Hermes
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
@@ -849,7 +880,14 @@ fn parse_with_origins(
                 continue;
             }
         }
-        let Some(result) = parser.run(text, tools) else {
+        let parsed = match parser {
+            GraniteNative if granite_first => {
+                granite_native::try_granite_native(full_text, clean_content_markers)
+            }
+            GraniteNative => None,
+            _ => parser.run(text, tools),
+        };
+        let Some(result) = parsed else {
             continue;
         };
         if !result.has_tool_calls() && (!declares_tools(tools) || result.errors.is_empty()) {

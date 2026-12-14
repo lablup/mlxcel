@@ -37,6 +37,8 @@
 //!   `call:name{...}` syntax
 //! - Llama 3.x: `<|python_tag|>` tool calls, closed by `<|eom_id|>` or end of
 //!   stream. The bare-JSON form carries no marker and is not held back.
+//! - Granite 3.x: `<|tool_call|>` lists, closed by the end of their JSON value
+//!   (`stream_filter_granite.rs`)
 //! - ATEM (Muse/Onyx): `<atem:function_calls>` plus attribute-bearing
 //!   `<atem:invoke name=...>` / `<atem:parameter name=...>` tags
 //! - DeepSeek-V4 DSML: `<｜DSML｜tool_calls>` / `</｜DSML｜tool_calls>` (U+FF5C
@@ -639,6 +641,11 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // Hermes convention above.
     ("<|eom_id|>", DelimiterAction::ExitToolCall),
     ("<|python_tag|>", DelimiterAction::EnterToolCall),
+    // Granite 3.x: `<|tool_call|>[{"name": ..., "arguments": ...}]` (#4018).
+    // No exit row: the block ends with its JSON value (`granite_list`).
+    // Distinct from Gemma 4's `<|tool_call>` at byte 11, inside the
+    // partial-match window.
+    ("<|tool_call|>", DelimiterAction::EnterToolCall),
 ];
 
 /// Thinking spellings recognized by the chat stream filter.
@@ -875,6 +882,9 @@ pub struct StreamFilter {
     /// `<minimax:tool_call>`, a bare `<invoke name=`; #3973). `None` keeps
     /// every exit row live.
     tool_call_close: Option<&'static str>,
+    /// Inside a Granite `<|tool_call|>` block, which ends with its JSON value
+    /// rather than at a marker (#4018).
+    granite_list: Option<GraniteScan>,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1029,6 +1039,7 @@ impl StreamFilter {
             bare_by_wrapper: false,
             granite_open: false,
             tool_call_close: None,
+            granite_list: None,
         }
     }
 
@@ -1380,6 +1391,15 @@ impl StreamFilter {
             {
                 break;
             }
+            if self.granite_list.is_some()
+                && self.state == FilterState::ToolCall
+                && self.reasoning_tool.is_none()
+            {
+                if self.granite_list_step(&mut acc) {
+                    break;
+                }
+                continue;
+            }
             if self.bare_close_pending && self.state == FilterState::Content {
                 match self.bare_close_step(end_of_stream, &mut acc) {
                     BareClose::Hold => break,
@@ -1419,9 +1439,16 @@ impl StreamFilter {
                         canonical_thinking_pair(&self.buffer[..delim_len]);
                     let marker = bare::classify_marker(&self.buffer[..delim_len], action);
                     let close = wrappers::block_close(&self.buffer[..delim_len], action);
+                    let granite = &self.buffer[..delim_len] == granite::TOOL_CALL_LIST;
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if granite
+                        && before != FilterState::ToolCall
+                        && self.state == FilterState::ToolCall
+                    {
+                        self.granite_list = Some(GraniteScan::Lead);
+                    }
                     if self.state != FilterState::ToolCall {
                         self.tool_call_close = None;
                     } else if before != FilterState::ToolCall {
@@ -2593,7 +2620,11 @@ mod bare;
 #[path = "stream_filter_wrappers.rs"]
 mod wrappers;
 
+#[path = "stream_filter_granite.rs"]
+mod granite;
+
 use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
+use self::granite::GraniteScan;
 use self::wrappers::WrapperMarkup;
 
 #[cfg(test)]
