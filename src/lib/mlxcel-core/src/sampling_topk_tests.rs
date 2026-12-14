@@ -364,3 +364,29 @@ fn topk_hip_timing() {
         }
     }
 }
+
+/// The fallback's ArgPartition sorts broadcast logits, whose logical row
+/// count exceeds their physical storage. Check both sides of the boundary
+/// between the single-block sort and rocPRIM.
+#[cfg(feature = "rocm")]
+#[test]
+fn topk_sort_broadcast_rows_match_dense() {
+    if ffi::rocm_device_warp_size() == 0 {
+        return;
+    }
+    for vocab in [256, 8192] {
+        let row: Vec<f32> = (0..vocab).rev().map(|i| i as f32).collect();
+        let one = from_slice_f32(&row, &[1, vocab]);
+        let broadcast = broadcast_to(&one, &[4, vocab]);
+        let dense = from_slice_f32(&row.repeat(4), &[4, vocab]);
+        for (view, reference) in [
+            (sort(&broadcast, -1), sort(&dense, -1)),
+            (argpartition(&broadcast, 7, -1), argpartition(&dense, 7, -1)),
+        ] {
+            assert_eq!(
+                array_to_raw_bytes(&contiguous(&view, false)),
+                array_to_raw_bytes(&reference)
+            );
+        }
+    }
+}
