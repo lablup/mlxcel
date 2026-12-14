@@ -340,6 +340,9 @@ impl PagedLayerState {
     }
 }
 
+#[path = "paged_trace.rs"]
+pub(super) mod trace;
+
 #[path = "paged_window.rs"]
 pub(super) mod window;
 pub use window::REWIND_RESERVE_BLOCKS;
@@ -2526,6 +2529,25 @@ impl PagedBlockPool {
         ),
         String,
     > {
+        let (output, outcome) = self.dispatch_batched(q, states, layer_idx, scale, floor)?;
+        trace::batched(self, states, layer_idx, &outcome);
+        Ok((output, outcome))
+    }
+
+    fn dispatch_batched(
+        &mut self,
+        q: &MlxArray,
+        states: &[&PagedSequenceState],
+        layer_idx: usize,
+        scale: f32,
+        floor: usize,
+    ) -> Result<
+        (
+            Option<UniquePtr<MlxArray>>,
+            crate::paged_v2::PagedDecodeOutcome,
+        ),
+        String,
+    > {
         use crate::paged_v2::{PagedDecodeOutcome, PagedV2Dispatch, select_paged_v2_dispatch};
 
         // Both fused paths end in the paged-attention kernels, which have
@@ -2761,6 +2783,8 @@ impl PagedBlockPool {
         layer_idx: usize,
         scale: f32,
     ) -> Result<Option<UniquePtr<MlxArray>>, String> {
+        use trace::LibraryPath;
+        let report = |path| trace::library(self, states, layer_idx, path);
         // Paged decode v2 (#898), off by default. `v2_enabled()` is one
         // `OnceLock` load, so with `MLXCEL_PAGED_ATTENTION_V2` unset nothing
         // below this line differs from the pre-#898 path: no v2 array is built
@@ -2769,12 +2793,14 @@ impl PagedBlockPool {
         if crate::paged_v2::v2_enabled()
             && let Some(out) = self.paged_decode_fused_v2(q, states, layer_idx, scale)?
         {
+            report(LibraryPath::V2);
             return Ok(Some(out));
         }
 
         // The v1 kernel has no fp8 port: an FP8 pool takes the gather path,
         // which dequantizes (issue #3666).
         if self.is_fp8() {
+            report(LibraryPath::Unsupported);
             return Ok(None);
         }
 
@@ -2788,7 +2814,10 @@ impl PagedBlockPool {
             self.pool_v.get(layer_idx).map(Vec::as_slice),
         ) {
             (Some([k]), Some([v])) => (k, v),
-            _ => return Ok(None),
+            _ => {
+                report(LibraryPath::Slabs);
+                return Ok(None);
+            }
         };
 
         // The CUDA launch places batch * query_heads in gridDim.z, which CUDA
@@ -2807,6 +2836,7 @@ impl PagedBlockPool {
             let grid_z = i64::from(q_shape.first().copied().unwrap_or(0).max(0))
                 * i64::from(q_shape.get(1).copied().unwrap_or(0).max(0));
             if grid_z > 65535 {
+                report(LibraryPath::Unsupported);
                 return Ok(None);
             }
         }
@@ -2858,6 +2888,7 @@ impl PagedBlockPool {
         }
 
         if !any_visible {
+            report(LibraryPath::Empty);
             return Ok(None);
         }
 
@@ -2913,6 +2944,7 @@ impl PagedBlockPool {
         } else {
             ffi::astype(&out_f32, q_dtype)
         };
+        report(LibraryPath::V1);
         Ok(Some(out))
     }
 

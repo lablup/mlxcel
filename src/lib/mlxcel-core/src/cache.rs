@@ -170,6 +170,7 @@ pub use layer_state::{LayerState, LayerStateKind, RecurrentState};
 pub use layer_state_request::{
     LayerStateEncoding, LayerStateForward, LayerStateSnapshotSpec, Qwen4ExpSnapshotConfig,
 };
+pub use paged::trace::PagedDecodeTrace;
 pub use paged::{
     GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
     PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,

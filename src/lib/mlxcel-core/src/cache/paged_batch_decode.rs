@@ -425,6 +425,7 @@ fn paged_decode_rows(
         Ok(())
     });
     if let Err(reason) = servable {
+        super::paged::trace::preflight(reason);
         record_decline();
         report_once(&PagedDecodeOutcome::NotServable(reason));
         return None;
