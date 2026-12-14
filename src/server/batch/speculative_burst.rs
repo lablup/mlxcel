@@ -618,10 +618,12 @@ pub(crate) fn mtp_b1_burst_enabled(
     )
 }
 
-/// Whether `model`'s verify block at `block_size` is proven to read every
-/// dense projection and the LM head once per block (issue #3912's
-/// `gemv_rows` plan), the property the B = 1 default keys on off Apple
-/// Silicon (issue #3929). Only Nemotron-H answers `true`: Mellum runs the
+/// Whether `model`'s verify block at `block_size` is proven to run the fully
+/// batched plan (`BlockVerifyPlan::BATCHED`, which reads every dense
+/// projection and the LM head once per block through issue #3912's
+/// `gemv_rows`), the property the B = 1 default keys on off Apple Silicon
+/// (issue #3929). The lower rungs that batch only the weight reads answer
+/// `false`: they were not measured (issue #3960). Only Nemotron-H answers `true`: Mellum runs the
 /// same plan, but at its block of 2 the burst measured level with classic
 /// decode, so it keeps the hardware default. Every other family answers
 /// `false` and keeps the hardware default too.

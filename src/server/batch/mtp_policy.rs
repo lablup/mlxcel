@@ -20,8 +20,8 @@
 //! per-hardware rule ([`super::speculative_burst::mtp_b1_default`], issue
 //! #165, revised by #1217): non-batchable 12B targets default on everywhere,
 //! batch-capable 31B targets default on from Apple GPU generation 15 (and,
-//! since #3929, off Apple Silicon when the verify block batches its weight
-//! reads, which is Nemotron-H). Those
+//! since #3929, off Apple Silicon when the verify block runs the measured
+//! fully batched plan, which is Nemotron-H, #3960). Those
 //! static gates are correct for the
 //! pairings they were measured on, but they leave performance on the table
 //! when a new (target, drafter, hardware) pairing is favorable yet the static
