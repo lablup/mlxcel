@@ -332,17 +332,17 @@ pub(crate) trait DFlashTargetModel:
     ///
     /// `Some(DSpark)` for LFM2 / LFM2.5 and `Some(MuseAssistant)` for Muse
     /// Glimmer: the only drafter published for each is its own, and any
-    /// other DFlash-family drafter's `fc` projection reads residual streams
-    /// of a width this target does not produce. `Drafter::validate_target_compat`
-    /// cannot catch that pairing on its own, because a plain DFlash drafter
-    /// sees the target as a `LanguageModel` with no architecture string and
-    /// returns `Ok`; the target is the side that knows. An associated function
+    /// other DFlash-family drafter was trained on other residual streams.
+    /// `Drafter::validate_target_compat` cannot catch that pairing on its own,
+    /// because a plain DFlash drafter sees the target as a `LanguageModel` with
+    /// no architecture string and accepts one whose sizes happen to fit; the
+    /// target is the side that knows. An associated function
     /// for the same reason as `first_hidden_rows`: it is a property of the
     /// family, not of a loaded instance, so the test below can pin it without
     /// a checkpoint.
     ///
-    /// Qwen 3.5 keeps the permissive default. Narrowing it there would change
-    /// which DFlash pairings that family accepts, which is a separate call.
+    /// Qwen 3.5 keeps the permissive default: the sizes the drafter checks tell
+    /// its drafters apart.
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         None
     }
@@ -351,12 +351,11 @@ pub(crate) trait DFlashTargetModel:
     /// knows (its depth and vocabulary), or `None` when it has no objection.
     ///
     /// The family gate above is a yes/no per family, and the drafter's own
-    /// `validate_target_compat` is a no-op for a plain DFlash drafter. A
-    /// target that admits every DFlash-family drafter and whose residual
-    /// streams have a common width (Qwen3 and Llama, issue #3261) checks the
-    /// two numbers that still tell a mismatched drafter apart: every tap must
-    /// be below the target depth, and the drafter's vocabulary must be the
-    /// target's. The default has no objection, which keeps Qwen 3.5 and every
+    /// `validate_target_compat` allows a plain DFlash drafter another
+    /// vocabulary size, for padding. A target that admits every DFlash-family
+    /// drafter (Qwen3 and Llama, issue #3261) also requires the drafter's
+    /// declared vocabulary to be its own, and every tap to be below its depth.
+    /// The default has no objection, which keeps Qwen 3.5 and every
     /// single-family target exactly as they were.
     fn drafter_pairing_error(&self, _drafter: &dyn Drafter) -> Option<String> {
         None
@@ -1019,8 +1018,8 @@ where
     // fails later as a shape error deep inside the drafter forward: a DSpark
     // drafter borrows the target's embedding table as both its input
     // embedding and its LM head, and its Markov head is a transition table
-    // over the target's vocabulary. The default trait impl is a no-op, so the
-    // Qwen 3.5 DFlash pairing is unaffected.
+    // over the target's vocabulary. A plain DFlash drafter of another width
+    // would end the process in its `fc` product (issue #4061).
     if let Err(e) = owned_drafter.validate_target_compat(target as &dyn LanguageModel) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
@@ -1277,8 +1276,8 @@ where
     // fails later as a shape error deep inside the drafter forward: a DSpark
     // drafter borrows the target's embedding table as both its input
     // embedding and its LM head, and its Markov head is a transition table
-    // over the target's vocabulary. The default trait impl is a no-op, so the
-    // Qwen 3.5 DFlash pairing is unaffected.
+    // over the target's vocabulary. A plain DFlash drafter of another width
+    // would end the process in its `fc` product (issue #4061).
     if let Err(e) = owned_drafter.validate_target_compat(target as &dyn LanguageModel) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
@@ -1464,8 +1463,7 @@ mod tests {
     /// decision reads are pinned: the family policy each `DFlashTargetModel`
     /// impl declares, and the message the run arms return for an
     /// inadmissible combination. The drafter's own `validate_target_compat`
-    /// returns `Ok` for a plain DFlash drafter on any target, so without this
-    /// gate the mismatch reached MLX as a shape throw.
+    /// compares sizes and knows no family.
     #[test]
     fn a_restricted_target_declines_every_other_drafter_family() {
         use DFlashDrafterFamily::{DSpark, Dflash, Laguna, MuseAssistant};
@@ -1653,3 +1651,7 @@ mod dense_tests;
 #[cfg(test)]
 #[path = "dflash_target_history_tests.rs"]
 mod history_tests;
+
+#[cfg(test)]
+#[path = "dflash_target_pairing_tests.rs"]
+mod pairing_tests;

@@ -147,8 +147,8 @@ fn qwen3_and_llama_targets_admit_dspark_and_refuse_a_tap_at_or_above_their_depth
             .is_none()
     );
 
-    // The same two bounds hold for a plain DFlash drafter, which the
-    // drafter-side gate (`validate_target_compat`) lets through.
+    // The same two bounds hold for a plain DFlash drafter, whose own gate
+    // (`validate_target_compat`) allows another vocabulary.
     let plain = GateDrafter {
         dspark: false,
         taps: vec![1, LAYERS],
