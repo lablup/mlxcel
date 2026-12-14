@@ -3313,3 +3313,17 @@ fn qwen3_5_directory_with_a_loop_config_is_not_plain_qwen3_5() {
         assert_ne!(detected, ModelType::Qwen35VLM, "{config}");
     }
 }
+
+#[test]
+fn minicpm5_moe_model_type_is_detected() {
+    assert_eq!(
+        detect_config(
+            "minicpm5-moe-detect",
+            json!({
+                "model_type": "minicpm5_moe",
+                "architectures": ["MiniCPM5MoEForCausalLM"]
+            })
+        ),
+        ModelType::MiniCPM5Moe
+    );
+}

@@ -33,6 +33,7 @@
 //!
 //! Used by: tool_calls::stream_filter
 
+use super::super::formats::{MINICPM5_FN_CLOSE, MINICPM5_FN_OPEN};
 use super::super::wrapper_tags::{
     GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
     MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper_of,
@@ -55,6 +56,7 @@ pub(super) fn block_close(marker: &str, action: DelimiterAction) -> Option<&'sta
         DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(WRAP_CLOSE),
         DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(MINIMAX_BLOCK_CLOSE),
         DelimiterAction::EnterMinimaxInvoke => Some(INVOKE_CLOSE),
+        DelimiterAction::EnterMiniCPM5Function => Some(MINICPM5_FN_CLOSE),
         _ => None,
     }
 }
@@ -101,6 +103,11 @@ impl StreamFilter {
     /// keeps the reply on both paths, so a later invoke is text (#3973).
     fn invoke_is_call(&self) -> bool {
         matches!(self.bare_family, None | Some(BareFamily::MinimaxM2))
+    }
+
+    /// MiniCPM5 can still own the reply: no call yet, or its own calls.
+    fn minicpm_is_call(&self) -> bool {
+        matches!(self.bare_family, None | Some(BareFamily::MiniCPM5))
     }
 
     /// Whether `delim` is a `<minimax:tool_call>` or a stray
@@ -169,6 +176,15 @@ impl StreamFilter {
                 WrapperMarkup::Delimiter(pos, INVOKE_OPEN.len(), action),
             );
         }
+        if self.minicpm_is_call()
+            && let Some(pos) = buf.find(MINICPM5_FN_OPEN)
+        {
+            let action = DelimiterAction::EnterMiniCPM5Function;
+            consider(
+                pos,
+                WrapperMarkup::Delimiter(pos, MINICPM5_FN_OPEN.len(), action),
+            );
+        }
         best.map(|(_, markup)| markup)
     }
 
@@ -198,5 +214,6 @@ impl StreamFilter {
         (self.granite_can_claim() && partial(GRANITE_OPEN))
             || (self.granite_open && partial(GRANITE_CLOSE))
             || (self.invoke_is_call() && partial(INVOKE_OPEN))
+            || (self.minicpm_is_call() && partial(MINICPM5_FN_OPEN))
     }
 }

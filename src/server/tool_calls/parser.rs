@@ -905,6 +905,7 @@ fn parse_with_origins(
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
         Wrapper(&Plain(formats::try_hermes)), // <tool_call>: Hermes/Qwen/DeepSeek
         Wrapper(&MINIMAX_M2), // <invoke name=...><parameter name=...>...</parameter></invoke>
+        WithTools(formats::try_minicpm5), // <function name=...><param name=...>...</param></function>
         Plain(formats::try_kimi_k2), // <|tool_calls_section_begin|>...<|tool_calls_section_end|>
         // [TOOL_CALLS]NAME[ARGS]{json}; declines (returns None) without [ARGS], so the
         // older JSON-array format below still falls through to try_mistral_nemo.

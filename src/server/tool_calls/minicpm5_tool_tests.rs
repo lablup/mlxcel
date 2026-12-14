@@ -1,0 +1,161 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::stream_filter::StreamFilter;
+use super::{ToolCallFormat, infer_default_tool_call_format, parse_tool_calls};
+use crate::server::types::request::{FunctionDefinition, Tool};
+use serde_json::json;
+
+fn tool(name: &str, properties: serde_json::Value) -> Tool {
+    Tool {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: name.to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": properties
+            })),
+        },
+    }
+}
+
+fn tools() -> Vec<Tool> {
+    vec![
+        tool(
+            "get_weather",
+            json!({
+                "city": {"type": "string"},
+                "days": {"type": "integer"}
+            }),
+        ),
+        tool("ping", json!({})),
+    ]
+}
+
+fn args(call: &super::ParsedToolCall) -> serde_json::Value {
+    serde_json::from_str(&call.arguments).expect("arguments are JSON")
+}
+
+#[test]
+fn format_name_round_trips() {
+    assert_eq!(ToolCallFormat::MiniCPM5.as_str(), "minicpm5");
+    assert_eq!(
+        "minicpm5_moe".parse::<ToolCallFormat>(),
+        Ok(ToolCallFormat::MiniCPM5)
+    );
+    assert_eq!(
+        "minicpm5".parse::<ToolCallFormat>(),
+        Ok(ToolCallFormat::MiniCPM5)
+    );
+}
+
+#[test]
+fn default_format_is_inferred_from_model_type_and_template() {
+    assert_eq!(
+        infer_default_tool_call_format(
+            Some("openbmb/MiniCPM5-15B-A2.5B-MLX"),
+            Some("minicpm5_moe"),
+            None
+        ),
+        Some(ToolCallFormat::MiniCPM5)
+    );
+    let template = "Tool usage guidelines: <function name=\"function-name\"><param name=\"param-name\">param-value</param></function>";
+    assert_eq!(
+        infer_default_tool_call_format(None, None, Some(template)),
+        Some(ToolCallFormat::MiniCPM5)
+    );
+    assert_eq!(
+        infer_default_tool_call_format(None, None, Some("no tool markers here")),
+        None
+    );
+}
+
+#[test]
+fn parses_params_with_schema_typing_and_prose() {
+    let text = "Checking.\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"days\">3</param></function>\nDone.";
+    let parsed = parse_tool_calls(text, Some(&tools()));
+    assert_eq!(parsed.format, Some(ToolCallFormat::MiniCPM5));
+    assert_eq!(parsed.content.trim(), "Checking.\n\nDone.");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "get_weather");
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"city": "Paris", "days": 3})
+    );
+}
+
+#[test]
+fn parses_multiple_calls_and_cdata_values() {
+    let text = concat!(
+        "Intel:\n",
+        "<function name=\"get_weather\"><param name=\"city\"><![CDATA[San <Francisco> & co\nsecond line]]></param></function>",
+        "<function name=\"ping\"></function>"
+    );
+    let parsed = parse_tool_calls(text, Some(&tools()));
+    assert_eq!(parsed.format, Some(ToolCallFormat::MiniCPM5));
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].name, "get_weather");
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"city": "San <Francisco> & co\nsecond line"})
+    );
+    assert_eq!(parsed.tool_calls[1].name, "ping");
+    assert_eq!(args(&parsed.tool_calls[1]), json!({}));
+    assert!(!parsed.content.contains("<function"));
+}
+
+#[test]
+fn unterminated_call_reports_error_and_consumes_the_rest() {
+    let text = "A\n<function name=\"ping\">";
+    let parsed = parse_tool_calls(text, Some(&tools()));
+    assert_eq!(parsed.content.trim(), "A");
+    assert!(parsed.tool_calls.is_empty() || parsed.tool_calls[0].name == "ping");
+    assert!(!parsed.errors.is_empty());
+}
+
+fn streamed(pieces: &[&str], tools: &[Tool]) -> (String, String) {
+    let mut filter = StreamFilter::new().with_bare_function_calls(Some(tools));
+    let mut content = String::new();
+    let mut raw = String::new();
+    for piece in pieces {
+        raw.push_str(piece);
+        let out = filter.feed(piece);
+        content.push_str(out.content.as_deref().unwrap_or(""));
+    }
+    let out = filter.flush();
+    content.push_str(out.content.as_deref().unwrap_or(""));
+    let parsed = parse_tool_calls(&raw, Some(tools));
+    (content, parsed.content)
+}
+
+#[test]
+fn streamed_content_drops_call_markup_like_the_final_parse() {
+    let text = "Checking.\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function>\nDone.";
+    let calls = tools();
+    let (whole_stream, final_content) = streamed(&[text], &calls);
+    assert_eq!(whole_stream.trim(), final_content.trim());
+    assert!(!whole_stream.contains("<function"), "{whole_stream:?}");
+
+    // Every single character as its own fragment must agree.
+    let pieces: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+    let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+    let (char_stream, _) = streamed(&pieces, &calls);
+    assert_eq!(char_stream.trim(), final_content.trim());
+    assert!(!char_stream.contains("<function"), "{char_stream:?}");
+
+    let parsed = parse_tool_calls(text, Some(&calls));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "get_weather");
+}

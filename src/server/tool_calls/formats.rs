@@ -1112,6 +1112,128 @@ fn function_gemma_arguments(args_raw: &str) -> Option<String> {
     serde_json::to_string(&map).ok()
 }
 
+/// MiniCPM5 function-call opener and closer: the chat template emits
+/// `<function name="NAME"><param name="KEY">VALUE</param></function>`.
+pub(super) const MINICPM5_FN_OPEN: &str = "<function name=";
+pub(super) const MINICPM5_FN_CLOSE: &str = "</function>";
+const MINICPM5_MAX_CALLS: usize = 1024;
+const MINICPM5_MAX_PARAMS_PER_CALL: usize = 1024;
+
+/// Try parsing MiniCPM5 native XML tool calls:
+/// `<function name="fn"><param name="k">v</param></function>`.
+///
+/// The chat template wraps parameter values containing `<`, `&` or a newline
+/// in `<![CDATA[...]]>`; the wrapper is stripped and the inner text kept
+/// verbatim. Values are typed against the request's tool schema through the
+/// same [`coerce_xml_param`] the other XML grammars use. Regions of the reply
+/// that hold calls are removed from `content`, leaving the prose around them.
+pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
+    let first = text.find(MINICPM5_FN_OPEN)?;
+    let mut content = String::with_capacity(first);
+    let mut calls = Vec::new();
+    let mut errors = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(MINICPM5_FN_OPEN) {
+        if calls.len() + errors.len() >= MINICPM5_MAX_CALLS {
+            break;
+        }
+        let start = cursor + rel;
+        content.push_str(&text[cursor..start]);
+        let after_tag = start + MINICPM5_FN_OPEN.len();
+        let Some(gt_rel) = text[after_tag..].find('>') else {
+            errors.push("unterminated function tag".to_string());
+            cursor = text.len();
+            break;
+        };
+        let raw_name = &text[after_tag..after_tag + gt_rel];
+        let function_name = extract_quoted_name(raw_name);
+        let body_start = after_tag + gt_rel + 1;
+        let (body, next) = match text[body_start..].find(MINICPM5_FN_CLOSE) {
+            Some(end) => (
+                &text[body_start..body_start + end],
+                body_start + end + MINICPM5_FN_CLOSE.len(),
+            ),
+            None => (&text[body_start..], text.len()),
+        };
+        cursor = next;
+        if function_name.is_empty() {
+            errors.push("missing function name in function tag".to_string());
+            continue;
+        }
+        let fn_schema = minimax_m3_function_schema(tools, &function_name);
+        let arguments = extract_minicpm5_parameters(body, fn_schema);
+        calls.push(ParsedToolCall {
+            name: function_name,
+            arguments,
+            id: None,
+        });
+    }
+    content.push_str(&text[cursor..]);
+
+    Some(ToolCallParseResult {
+        format: Some(ToolCallFormat::MiniCPM5),
+        tool_calls: calls,
+        content: content.trim().to_string(),
+        reasoning_content: None,
+        errors,
+    })
+}
+
+/// Parse all `<param name="k">v</param>` tags inside a MiniCPM5 function body.
+fn extract_minicpm5_parameters(body: &str, fn_schema: Option<&serde_json::Value>) -> String {
+    const PARAM_OPEN: &str = "<param name=";
+    const PARAM_CLOSE: &str = "</param>";
+    let mut pairs: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut remaining = body;
+
+    while let Some(start) = remaining.find(PARAM_OPEN) {
+        if pairs.len() >= MINICPM5_MAX_PARAMS_PER_CALL {
+            break;
+        }
+        let after_tag = start + PARAM_OPEN.len();
+        let Some(gt_pos) = remaining[after_tag..].find('>') else {
+            break;
+        };
+        let param_name = extract_quoted_name(&remaining[after_tag..after_tag + gt_pos]);
+        let value_start = after_tag + gt_pos + 1;
+        let raw_value = match remaining[value_start..].find(PARAM_CLOSE) {
+            Some(end) => {
+                let v = &remaining[value_start..value_start + end];
+                remaining = &remaining[value_start + end + PARAM_CLOSE.len()..];
+                v
+            }
+            None => {
+                let v = &remaining[value_start..];
+                remaining = "";
+                v
+            }
+        };
+        if param_name.is_empty() {
+            continue;
+        }
+        let trimmed = raw_value.trim();
+        let value = trimmed
+            .strip_prefix("<![CDATA[")
+            .and_then(|inner| inner.strip_suffix("]]>"));
+        let value = match value {
+            // CDATA content is the literal value the template wrapped, kept
+            // verbatim; an unwrapped value is trimmed like the other XML
+            // grammars.
+            Some(inner) => inner.to_string(),
+            None => trimmed.to_string(),
+        };
+        let json_value = coerce_xml_param(&value, kv_param_schema(fn_schema, &param_name));
+        pairs.push((param_name, json_value));
+    }
+
+    let mut map = serde_json::Map::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        map.insert(k, v);
+    }
+    serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Maximum number of `<invoke>` blocks the MiniMax M2 parser will accept from a
 /// single model output. Caps memory amplification when an adversarial model
 /// emits a long run of well-formed open tags. Real models emit at most a handful

@@ -342,6 +342,9 @@ enum DelimiterAction {
     /// A bare MiniMax M2 `<invoke name=` in a reply M2 owns (#3973):
     /// suppress the block through `</invoke>`.
     EnterMinimaxInvoke,
+    /// A bare MiniCPM5 `<function name="...">` in a reply MiniCPM5 owns:
+    /// suppress the block through `</function>`.
+    EnterMiniCPM5Function,
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -2561,6 +2564,11 @@ impl StreamFilter {
             DelimiterAction::ExitGraniteWrapper => self.granite_open = false,
             DelimiterAction::EnterMinimaxInvoke => {
                 self.bare_family = Some(BareFamily::MinimaxM2);
+                self.bare_by_wrapper = false;
+                self.state = FilterState::ToolCall;
+            }
+            DelimiterAction::EnterMiniCPM5Function => {
+                self.bare_family = Some(BareFamily::MiniCPM5);
                 self.bare_by_wrapper = false;
                 self.state = FilterState::ToolCall;
             }

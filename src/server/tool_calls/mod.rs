@@ -29,6 +29,8 @@ pub mod incremental;
 mod inkling;
 mod json_calls;
 mod json_scan;
+#[cfg(test)]
+mod minicpm5_tool_tests;
 pub mod parser;
 pub mod stream_filter;
 pub mod types;
@@ -64,6 +66,10 @@ pub fn infer_default_tool_call_format(
         || model_id.is_some_and(is_muse_glimmer_identity)
     {
         Some(ToolCallFormat::Atem)
+    } else if model_type == Some("minicpm5_moe")
+        || template_source.is_some_and(template_uses_minicpm5_tools)
+    {
+        Some(ToolCallFormat::MiniCPM5)
     } else if model_type == Some("deepseek_v4") {
         // The native DeepSeek-V4 encoder teaches the model DSML (#3205); the
         // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`.
@@ -85,6 +91,11 @@ pub fn resolve_tool_call_format(
     template_source: Option<&str>,
 ) -> Option<ToolCallFormat> {
     explicit.or_else(|| infer_default_tool_call_format(model_id, model_type, template_source))
+}
+
+fn template_uses_minicpm5_tools(template: &str) -> bool {
+    template.contains("<function name=\"function-name\"><param name=\"param-name\">")
+        || (template.contains("<param name=\"param-name\">") && template.contains("</function>"))
 }
 
 fn template_uses_atem(template: &str) -> bool {
