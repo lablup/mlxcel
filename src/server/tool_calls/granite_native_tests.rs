@@ -255,3 +255,58 @@ fn ownership_follows_the_first_call_opener() {
         assert!(!owns_reply(&format!("{head} <|tool_call|>[]")), "{head}");
     }
 }
+
+#[test]
+fn a_marker_quoted_in_another_familys_arguments_stays_in_them() {
+    let tools = tools();
+    for (raw, city, content) in [
+        (
+            r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[1]"}}</tool_call>"#,
+            "<|tool_call|>[1]",
+            "",
+        ),
+        (
+            r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[x"}}</tool_call> after"#,
+            "<|tool_call|>[x",
+            "after",
+        ),
+        (
+            r#"<|python_tag|>{"name": "get_weather", "parameters": {"city": "<|tool_call|>[{"}}"#,
+            "<|tool_call|>[{",
+            "",
+        ),
+    ] {
+        let parsed = parse_tool_calls(raw, Some(&tools));
+        assert_eq!(parsed.tool_calls.len(), 1, "{raw:?}: {:?}", parsed.errors);
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap_or_default();
+        assert_eq!(args["city"], city, "{raw:?}");
+        assert_eq!(parsed.content, content, "{raw:?}");
+    }
+    // A list outside the block is still dropped.
+    let raw = concat!(
+        r#"<tool_call>{"name": "get_time", "arguments": {"tz": "<|tool_call|>[]"}}</tool_call>"#,
+        r#" <|tool_call|>[{"name": "get_weather", "arguments": {}}] done"#
+    );
+    let parsed = parse_tool_calls(raw, Some(&tools));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "get_time");
+    assert_eq!(parsed.content, "done");
+}
+
+#[test]
+fn block_aware_regions_scan_each_byte_once() {
+    // Many blocks ahead of one far marker, and many markers with no block:
+    // both stay linear (the opener and marker searches are cached).
+    let blocks = format!(
+        "{}<|tool_call|>[{{}}] tail",
+        "<tool_call>{}</tool_call>".repeat(50_000)
+    );
+    assert_eq!(regions_outside_blocks(&blocks).len(), 1);
+    let markers = "<|tool_call|>x ".repeat(50_000);
+    assert_eq!(regions_outside_blocks(&markers).len(), 50_000);
+    assert_eq!(
+        strip_unowned_regions(&markers).trim(),
+        "x ".repeat(50_000).trim()
+    );
+}

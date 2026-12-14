@@ -1399,3 +1399,13 @@ fn granite_tool_call_lists_stream_without_orphans() {
     // after a Hermes call does not stream.
     assert_eq!(streamed, [1, 2, 1, 1, 0, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
 }
+
+#[test]
+fn a_granite_marker_inside_hermes_arguments_streams_the_hermes_call() {
+    for raw in [
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[1]"}}</tool_call>"#,
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[x"}}</tool_call> after"#,
+    ] {
+        assert_eq!(assert_no_orphan(raw), 1, "{raw:?}");
+    }
+}

@@ -29,14 +29,16 @@
 //!
 //! The list owns the reply when its marker comes before every opener of a
 //! family the incremental streamer would have streamed or locked by then
-//! ([`owns_reply`]); otherwise its regions are dropped from the text the other
-//! parsers read, as the stream suppresses them.
+//! ([`owns_reply`]); otherwise its regions outside other families' call
+//! blocks are dropped from the text the other parsers read, as the stream
+//! suppresses them, and a marker inside such a block stays that call's text.
 //!
 //! Used by: tool_calls::parser, tool_calls::stream_filter, tool_calls::incremental
 
 use std::borrow::Cow;
 use std::ops::Range;
 
+use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN};
 use super::formats::parse_hermes_json;
 use super::json_scan::{ValuePush, ValueScanner};
 use super::types::{ToolCallFormat, ToolCallParseResult};
@@ -84,39 +86,172 @@ fn value_end(bytes: &[u8]) -> Option<usize> {
         .map(|(i, _)| i + 1)
 }
 
+/// Where a block in [`ENCLOSING_BLOCKS`] ends.
+#[derive(Clone, Copy)]
+enum BlockEnd {
+    /// After this close marker, or at the end of the text without one.
+    Marker(&'static str),
+    /// After the JSON value that follows the opener (a Llama 3.x
+    /// `<|python_tag|>` call, which its parser reads as one value).
+    JsonValue,
+}
+
+/// Other families' call blocks the stream filter enters, and where each
+/// ends. The filter reads a `<|tool_call|>` inside one as that block's
+/// payload, not as a Granite list.
+const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
+    ("<tool_call>", BlockEnd::Marker("</tool_call>")),
+    ("<|python_tag|>", BlockEnd::JsonValue),
+    ("<|tool_call>", BlockEnd::Marker("<tool_call|>")),
+    (
+        "<minimax:tool_call>",
+        BlockEnd::Marker("</minimax:tool_call>"),
+    ),
+    (
+        "<longcat_tool_call>",
+        BlockEnd::Marker("</longcat_tool_call>"),
+    ),
+    (DSML_BLOCK_OPEN, BlockEnd::Marker(DSML_BLOCK_CLOSE)),
+    (
+        "<|tool_calls_section_begin|>",
+        BlockEnd::Marker("<|tool_calls_section_end|>"),
+    ),
+    (
+        "<start_function_call>",
+        BlockEnd::Marker("<end_function_call>"),
+    ),
+];
+
+/// Where the block whose body starts at `body` ends.
+fn block_end(text: &str, body: usize, end: BlockEnd) -> usize {
+    match end {
+        BlockEnd::Marker(close) => text[body..]
+            .find(close)
+            .map_or(text.len(), |rel| body + rel + close.len()),
+        BlockEnd::JsonValue => {
+            let rest = &text[body..];
+            let start = body + (rest.len() - rest.trim_start().len());
+            match text.as_bytes().get(start) {
+                Some(&b) if opens_value(b) => {
+                    value_end(&text.as_bytes()[start..]).map_or(text.len(), |len| start + len)
+                }
+                _ => body,
+            }
+        }
+    }
+}
+
+/// The next match of `needle` at or after a position that only grows, so
+/// every byte of the text is searched at most once per needle.
+struct NextMatch {
+    needle: &'static str,
+    at: Option<usize>,
+    exhausted: bool,
+}
+
+impl NextMatch {
+    fn new(needle: &'static str) -> Self {
+        Self {
+            needle,
+            at: None,
+            exhausted: false,
+        }
+    }
+
+    fn at_or_after(&mut self, text: &str, from: usize) -> Option<usize> {
+        if self.exhausted {
+            return None;
+        }
+        if self.at.is_none_or(|at| at < from) {
+            self.at = text[from..].find(self.needle).map(|rel| from + rel);
+            self.exhausted = self.at.is_none();
+        }
+        self.at
+    }
+}
+
+/// The region of the marker at `start`.
+fn region_at(text: &str, start: usize) -> Region {
+    let after = start + TOOL_CALL_LIST.len();
+    let rest = &text[after..];
+    let value_start = after + (rest.len() - rest.trim_start().len());
+    match text.as_bytes().get(value_start) {
+        Some(&b) if opens_value(b) => match value_end(&text.as_bytes()[value_start..]) {
+            Some(len) => Region {
+                span: start..value_start + len,
+                value: Some(value_start..value_start + len),
+                complete: true,
+            },
+            None => Region {
+                span: start..text.len(),
+                value: Some(value_start..text.len()),
+                complete: false,
+            },
+        },
+        _ => Region {
+            span: start..value_start,
+            value: None,
+            complete: false,
+        },
+    }
+}
+
 /// Every `<|tool_call|>` region of `text`, in order. A marker inside a
 /// region's value is part of that value.
 pub(super) fn regions(text: &str) -> Vec<Region> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(rel) = text[from..].find(TOOL_CALL_LIST) {
-        let start = from + rel;
-        let after = start + TOOL_CALL_LIST.len();
-        let rest = &text[after..];
-        let value_start = after + (rest.len() - rest.trim_start().len());
-        let region = match text.as_bytes().get(value_start) {
-            Some(&b) if opens_value(b) => match value_end(&text.as_bytes()[value_start..]) {
-                Some(len) => Region {
-                    span: start..value_start + len,
-                    value: Some(value_start..value_start + len),
-                    complete: true,
-                },
-                None => Region {
-                    span: start..text.len(),
-                    value: Some(value_start..text.len()),
-                    complete: false,
-                },
-            },
-            _ => Region {
-                span: start..value_start,
-                value: None,
-                complete: false,
-            },
-        };
+        let region = region_at(text, from + rel);
         from = region.span.end;
         out.push(region);
     }
     out
+}
+
+/// The regions of `text` that the stream filter suppresses as Granite lists:
+/// those whose marker is outside every [`ENCLOSING_BLOCKS`] block. A marker
+/// in another family's call (a Hermes argument that quotes the Granite
+/// syntax, say) belongs to that call. Linear in the text length.
+fn regions_outside_blocks(text: &str) -> Vec<Region> {
+    let mut out = Vec::new();
+    let mut marker = NextMatch::new(TOOL_CALL_LIST);
+    let mut openers = ENCLOSING_BLOCKS.map(|(open, _)| NextMatch::new(open));
+    let mut from = 0;
+    while let Some(start) = marker.at_or_after(text, from) {
+        let block = openers
+            .iter_mut()
+            .zip(ENCLOSING_BLOCKS)
+            .filter_map(|(opener, (open, end))| {
+                let at = opener.at_or_after(text, from)?;
+                (at < start).then_some((at, open, end))
+            })
+            .min_by_key(|&(at, _, _)| at);
+        if let Some((at, open, end)) = block {
+            from = block_end(text, at + open.len(), end);
+            continue;
+        }
+        let region = region_at(text, start);
+        from = region.span.end;
+        out.push(region);
+    }
+    out
+}
+
+/// `text` without the regions the stream filter suppresses in a reply the
+/// Granite list does not own ([`regions_outside_blocks`]).
+pub(super) fn strip_unowned_regions(text: &str) -> Cow<'_, str> {
+    if !text.contains(TOOL_CALL_LIST) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for region in regions_outside_blocks(text) {
+        out.push_str(&text[from..region.span.start]);
+        from = region.span.end;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
 /// `text` without its `<|tool_call|>` regions.

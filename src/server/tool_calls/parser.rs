@@ -786,7 +786,15 @@ fn parse_with_origins(
     let text = if qwen4_tool_calls {
         text
     } else {
-        without_granite_lists = granite_native::strip_regions(text);
+        // In a reply the list does not own, a marker inside another
+        // family's call block is that call's text on the stream, so only the
+        // lists outside those blocks are dropped and a call that quotes the
+        // marker in its arguments keeps them.
+        without_granite_lists = if granite_first {
+            granite_native::strip_regions(text)
+        } else {
+            granite_native::strip_unowned_regions(text)
+        };
         without_granite_lists.trim()
     };
 
