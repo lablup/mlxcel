@@ -25,7 +25,8 @@
 //! name and such arguments, with the arguments the streamer sent: the raw
 //! text from the object's `{` through the end of the reply.
 //!
-//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental
+//! Used by: tool_calls::formats, tool_calls::granite_native, tool_calls::incremental,
+//! tool_calls::inkling
 
 use std::borrow::Cow;
 

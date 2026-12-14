@@ -30,6 +30,7 @@
 //!
 //! Used by: tool_calls::incremental
 
+use super::super::json_calls::call_member;
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
 use super::{
     CallCtx, Family, IncrementalToolCallStreamer, MAX_HELD_BYTES, MAX_NAME_BYTES, Mode, Progress,
@@ -294,9 +295,14 @@ pub(super) fn step_json(
                         // remaining siblings at final parse rather than reorder.
                         return (Mode::Done, Progress::Consumed(i + 1));
                     };
+                    // The first `name`, as the final parse reads it (#4040).
                     let name = serde_json::from_str::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("name")?.as_str().map(str::to_owned));
+                        .and_then(|v| {
+                            call_member(&v, Some(&body), "name")?
+                                .as_str()
+                                .map(str::to_owned)
+                        });
                     if let Some(name) = name {
                         return (Mode::InklingMissingArgs { name }, Progress::Consumed(i + 1));
                     }

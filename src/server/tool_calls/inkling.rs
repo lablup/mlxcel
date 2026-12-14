@@ -27,6 +27,7 @@
 
 use std::ops::Range;
 
+use super::json_calls::call_member;
 use super::types::ParsedToolCall;
 
 pub(super) const MESSAGE: &str = "<|message_model|>";
@@ -125,8 +126,11 @@ pub(crate) fn inkling_invoke_end_offsets(text: &str) -> Vec<usize> {
 fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
     let value: serde_json::Value = serde_json::from_str(body.trim())
         .map_err(|error| format!("invalid invoke JSON: {error}"))?;
-    let name = value
-        .get("name")
+    // A repeated `name` keeps its first value, as the streamer reads it
+    // (`json_calls::call_member`, #4040).
+    let name = call_member(&value, Some(body), "name");
+    let name = name
+        .as_deref()
         .and_then(serde_json::Value::as_str)
         .filter(|name| !name.trim().is_empty())
         .ok_or("invoke requires a nonempty string name")?;

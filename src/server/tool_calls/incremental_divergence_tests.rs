@@ -142,6 +142,27 @@ fn duplicate_keys_in_a_call_object_never_orphan_the_next_call() {
     }
 }
 
+/// Item 4: an Inkling invoke body that repeats `name` keeps the first one on
+/// both paths, as a JSON call object does.
+#[test]
+fn an_inkling_invoke_with_a_repeated_name_keeps_the_first() {
+    let header = |name: &str| format!("<|message_model|>{name}<|content_invoke_tool_json|>");
+    let weather = format!(
+        r#"{}{{"name":"get_weather","args":{{"city":"P"}}}}<|end_message|>"#,
+        header("get_weather")
+    );
+    for body in [
+        r#"{"name":"get_time","args":{},"name":"get_weather"}"#,
+        r#"{"name":"get_time","name":"get_weather","args":{}}"#,
+        r#"{"name":"get_time","name":"get_weather"}"#,
+    ] {
+        let text = format!("{}{body}<|end_message|>{weather}", header("get_time"));
+        assert_eq!(final_names(&text), ["get_time", "get_weather"], "{text}");
+        let streamed = assert_streams_like_final(&text, None, false);
+        assert_eq!(streamed[&0].name, "get_time", "{text}");
+    }
+}
+
 /// Item 5: trailing whitespace of a cut-off call is argument text on both
 /// paths, however long it runs.
 #[test]
