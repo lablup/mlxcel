@@ -117,12 +117,16 @@ fn parses_multiple_calls_and_cdata_values() {
 }
 
 #[test]
-fn unterminated_call_reports_error_and_consumes_the_rest() {
+fn unterminated_call_consumes_the_rest_as_its_body() {
+    // The closing tag may be cut off by a length limit; like the other XML
+    // grammars, the parser takes the remaining body rather than dropping the
+    // call or leaking markup into content.
     let text = "A\n<function name=\"ping\">";
     let parsed = parse_tool_calls(text, Some(&tools()));
     assert_eq!(parsed.content.trim(), "A");
-    assert!(parsed.tool_calls.is_empty() || parsed.tool_calls[0].name == "ping");
-    assert!(!parsed.errors.is_empty());
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "ping");
+    assert_eq!(args(&parsed.tool_calls[0]), json!({}));
 }
 
 fn streamed(pieces: &[&str], tools: &[Tool]) -> (String, String) {
