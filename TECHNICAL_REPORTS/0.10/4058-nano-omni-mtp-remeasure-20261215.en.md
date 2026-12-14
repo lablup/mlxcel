@@ -198,7 +198,7 @@ At temperature 0 an exact logit tie is decided by the last bit of the attention 
 
 ### Orchestrator gate
 
-TBD (orchestrator gate)
+On 0c45ac6a9 (main 965ba17a4 merged in), `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py` and `check_technical_reports_layout.py` pass. The PR touches only one doc, so the unit's lib filters on main 3291f33b0 stand: mtp_policy 68, speculative_burst 76, mtp_block_verify 10 and nemotron_h 118 passed (test-fast, cuda, `--test-threads=1`, gpu-lock). Main moved only by #4050 (server tool-call parsing), which this doc does not depend on. Not run: Metal, ROCm, CUDA parts other than sm_121.
 
 ---
 
