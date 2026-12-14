@@ -436,5 +436,8 @@ pub(super) fn stream_song(
 }
 
 #[cfg(test)]
+#[path = "streaming_real_tests.rs"]
+mod real_tests;
+#[cfg(test)]
 #[path = "streaming_tests.rs"]
 mod tests;
