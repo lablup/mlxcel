@@ -3179,8 +3179,12 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         })
         .transpose()?;
 
-    let n_parallel = mlxcel::server::resolve_n_parallel_for_model(args.parallel, &model_path)
-        .map_err(|message| anyhow::anyhow!("{message}"))?;
+    let n_parallel = mlxcel::server::resolve_n_parallel_for_model(
+        args.parallel,
+        &model_path,
+        args.gpu_memory_utilization,
+    )
+    .map_err(|message| anyhow::anyhow!("{message}"))?;
     Ok(ServerStartupInput {
         chat_compat,
         reasoning_alias_field: args.reasoning_alias_field,

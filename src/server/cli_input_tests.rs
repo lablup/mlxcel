@@ -3572,12 +3572,26 @@ fn auto_parallel_sizes_slots_from_memory_only_on_discrete_cuda() {
 fn explicit_parallel_and_modelless_auto_keep_their_slot_count() {
     use super::resolve_n_parallel_for_model;
     let tmp = tempfile::tempdir().unwrap();
-    assert_eq!(resolve_n_parallel_for_model(7, tmp.path()), Ok(7));
+    assert_eq!(resolve_n_parallel_for_model(7, tmp.path(), None), Ok(7));
     assert_eq!(
-        resolve_n_parallel_for_model(-1, std::path::Path::new("")),
+        resolve_n_parallel_for_model(-1, std::path::Path::new(""), None),
         Ok(4)
     );
     // A directory with no checkpoint gives no exact weight figure: 4.
-    assert_eq!(resolve_n_parallel_for_model(-1, tmp.path()), Ok(4));
-    assert!(resolve_n_parallel_for_model(0, tmp.path()).is_err());
+    assert_eq!(
+        resolve_n_parallel_for_model(-1, tmp.path(), Some(0.5)),
+        Ok(4)
+    );
+    assert!(resolve_n_parallel_for_model(0, tmp.path(), None).is_err());
+}
+
+/// Auto slots are held against the device at `--gpu-memory-utilization`.
+#[test]
+fn auto_slots_fit_the_device_share_the_utilization_gives() {
+    use super::auto_slots_fit;
+    const GIB: u64 = 1 << 30;
+    assert!(auto_slots_fit(100 * GIB, 179 * GIB, 0.9));
+    assert!(!auto_slots_fit(100 * GIB, 179 * GIB, 0.5));
+    assert!(auto_slots_fit(89 * GIB, 179 * GIB, 0.5));
+    assert!(!auto_slots_fit(1, 0, 0.9));
 }
