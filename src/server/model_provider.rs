@@ -838,7 +838,17 @@ pub struct ModelProvider {
     decode_hang_timeout: Duration,
     worker_exit: Arc<WorkerExitObserver>,
     _worker_handle: thread::JoinHandle<()>,
+    /// Test-only: `Drop` waits (bounded by [`TEST_DROP_WATCHER_TIMEOUT`]) for
+    /// the worker-exit watcher to finish, so a test provider does not leave a
+    /// detached watcher clearing the MLX cache while the test binary exits
+    /// (#3962). Production drop never blocks; see [`Self::shutdown_and_wait`].
+    #[cfg(test)]
+    wait_for_watcher_on_drop: bool,
 }
+
+/// Bound on the test-only wait in `Drop for ModelProvider` (#3962).
+#[cfg(test)]
+const TEST_DROP_WATCHER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct WorkerExitState {
@@ -1413,6 +1423,8 @@ impl ModelProvider {
             decode_hang_timeout,
             worker_exit,
             _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
         })
     }
 
@@ -1497,6 +1509,8 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
         })
     }
 
@@ -1571,6 +1585,8 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
         })
     }
 
@@ -2043,6 +2059,8 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
         })
     }
 
@@ -2176,6 +2194,8 @@ impl ModelProvider {
             decode_hang_timeout: DECODE_HANG_TIMEOUT,
             worker_exit,
             _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
         })
     }
 
@@ -3754,6 +3774,16 @@ where
 impl Drop for ModelProvider {
     fn drop(&mut self) {
         let _ = send_shutdown_signal(&self.request_tx);
+        #[cfg(test)]
+        if self.wait_for_watcher_on_drop
+            && !self.worker_exit.wait_timeout(TEST_DROP_WATCHER_TIMEOUT)
+        {
+            eprintln!(
+                "test ModelProvider {:?} dropped before its worker-exit watcher finished within {TEST_DROP_WATCHER_TIMEOUT:?} (thread {:?})",
+                self.model_id,
+                thread::current().name()
+            );
+        }
     }
 }
 
@@ -3763,3 +3793,7 @@ include!("model_provider_test_support.rs");
 #[cfg(test)]
 #[path = "model_provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "model_provider_drop_tests.rs"]
+mod drop_tests;
