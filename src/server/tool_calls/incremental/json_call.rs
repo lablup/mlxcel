@@ -41,6 +41,8 @@ pub(super) enum JsonFamily {
     Llama3,
     /// `{"name", "arguments", "id"}` inside `[TOOL_CALLS] [..]`.
     MistralList,
+    /// `{"name", "arguments"}` after Granite 3.x's `<|tool_call|>` (#4018).
+    Granite,
 }
 
 impl JsonFamily {
@@ -50,6 +52,7 @@ impl JsonFamily {
             Self::Hermes => Family::HermesJson,
             Self::Llama3 => Family::Llama3,
             Self::MistralList => Family::Mistral,
+            Self::Granite => Family::Granite,
         }
     }
 }
@@ -61,6 +64,9 @@ pub(super) enum JsonContainer {
     Framed(&'static str),
     /// The only call (bare Llama 3 JSON or `<|python_tag|>{..}`).
     Single,
+    /// The single object of a Granite `<|tool_call|>` block: visible text,
+    /// and further blocks, may follow it.
+    Region,
     /// An element of a call list.
     ListElement(ListState),
 }
@@ -440,6 +446,7 @@ fn after_object(state: JsonCallState) -> Mode {
     match state.container {
         JsonContainer::Framed(marker) => Mode::SkipUntil { marker },
         JsonContainer::Single => Mode::Done,
+        JsonContainer::Region => Mode::Outer,
         JsonContainer::ListElement(mut list) => {
             list.phase = ListPhase::After;
             Mode::List(list)
@@ -465,6 +472,9 @@ pub(super) struct ListState {
     family: JsonFamily,
     gate_on_args: bool,
     phase: ListPhase,
+    /// A Granite `<|tool_call|>` block: the visible text after the value is
+    /// scanned again, as is the text after a marker that no value follows.
+    reopen: bool,
 }
 
 impl ListState {
@@ -473,6 +483,7 @@ impl ListState {
             family: JsonFamily::Llama3,
             gate_on_args: false,
             phase: ListPhase::Lead,
+            reopen: false,
         }
     }
 
@@ -481,6 +492,7 @@ impl ListState {
             family: JsonFamily::Llama3,
             gate_on_args: true,
             phase: ListPhase::Open,
+            reopen: false,
         }
     }
 
@@ -489,6 +501,17 @@ impl ListState {
             family: JsonFamily::MistralList,
             gate_on_args: false,
             phase: ListPhase::Open,
+            reopen: false,
+        }
+    }
+
+    /// After Granite 3.x's `<|tool_call|>`: a list, or one object (#4018).
+    pub(super) fn granite() -> Self {
+        Self {
+            family: JsonFamily::Granite,
+            gate_on_args: false,
+            phase: ListPhase::Lead,
+            reopen: true,
         }
     }
 }
@@ -504,8 +527,17 @@ pub(super) fn step_list(
     };
     match (list.phase, b) {
         (ListPhase::Lead, b'{') => {
-            let state = JsonCallState::new(list.family, JsonContainer::Single, list.gate_on_args);
+            let container = if list.reopen {
+                JsonContainer::Region
+            } else {
+                JsonContainer::Single
+            };
+            let state = JsonCallState::new(list.family, container, list.gate_on_args);
             (Mode::Json(Box::new(state)), Progress::Consumed(lead))
+        }
+        // The Granite list closed: scan the text after it for more calls.
+        (ListPhase::Element | ListPhase::After, b']') if list.reopen => {
+            (Mode::Outer, Progress::Consumed(lead + 1))
         }
         (ListPhase::Lead | ListPhase::Open, b'[') | (ListPhase::After, b',') => {
             list.phase = ListPhase::Element;
@@ -518,11 +550,14 @@ pub(super) fn step_list(
                     family: list.family,
                     gate_on_args: list.gate_on_args,
                     phase: ListPhase::After,
+                    reopen: list.reopen,
                 }),
                 list.gate_on_args,
             );
             (Mode::Json(Box::new(state)), Progress::Consumed(lead))
         }
+        // No value follows the Granite marker: the text after it is prose.
+        (ListPhase::Lead, _) if list.reopen => (Mode::Outer, Progress::Consumed(lead)),
         _ => (Mode::Done, Progress::Consumed(s.len())),
     }
 }

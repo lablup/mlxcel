@@ -139,7 +139,7 @@ fn tagged_calls_at(
 }
 
 /// Parse a single Hermes-format JSON object.
-fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
+pub(super) fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let name = v
         .get("name")?
@@ -578,7 +578,9 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
 /// Claims a reply only when a `<response>` wraps a JSON `<tool_call>`
 /// ([`wrapper_tags::granite_wrapper`]), and parses its calls as Hermes does.
 /// The wrapper tags are dropped from each prose gap, the way the stream
-/// filter strips them; any other `<response>` is text (#3973).
+/// filter strips them; any other `<response>` is text (#3973). Granite's
+/// native `<|tool_call|>[...]` list, also [`ToolCallFormat::Granite`], is
+/// parsed by `granite_native` just ahead of this in the dispatcher (#4018).
 pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
     let tags = wrapper_tags::granite_tag_ranges(text);
     if tags.is_empty() {

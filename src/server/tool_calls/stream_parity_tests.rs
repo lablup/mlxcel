@@ -2120,3 +2120,26 @@ fn granite_and_minimax_holds_stay_bounded() {
         assert_eq!(live, expected);
     }
 }
+
+// -- Granite 3.x `<|tool_call|>` lists (#4018) --
+
+/// Every Granite list case agrees streamed and non-streamed for every
+/// chunking, with and without declared tools: the list is suppressed through
+/// its JSON value and prose after it streams.
+#[test]
+fn granite_tool_call_lists_agree_streamed_and_non_streamed() {
+    use crate::server::tool_calls::granite_native::tests::{CASES, tools};
+    let tools = tools();
+    for (raw, content, calls) in CASES {
+        let (got, _, parsed) = assert_parity(raw, Some(&tools));
+        assert_eq!(got, *content, "{raw:?}");
+        assert_eq!(parsed.map(|c| c.len()), Some(calls.len()), "{raw:?}");
+        // Without tools a bare `<function=` block is text on both paths.
+        let (got, _, _) = assert_parity(raw, None);
+        if raw.contains("<function=") {
+            assert!(!got.contains("<|tool_call|>"), "{raw:?}");
+        } else {
+            assert_eq!(got, *content, "{raw:?}");
+        }
+    }
+}

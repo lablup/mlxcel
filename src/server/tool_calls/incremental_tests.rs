@@ -1381,3 +1381,21 @@ fn a_call_opener_inside_a_dsml_region_keeps_later_calls_from_streaming() {
     let text = format!("{open}x{close} {bare}");
     assert_eq!(assert_no_orphan(&text), 1);
 }
+
+/// Granite 3.x `<|tool_call|>` lists stream each call the final parse
+/// returns, under its index, for every chunking: one call, several, prose on
+/// either side, a truncated list, and a list after or before a Hermes call
+/// (#4018).
+#[test]
+fn granite_tool_call_lists_stream_without_orphans() {
+    use crate::server::tool_calls::granite_native::tests::CASES;
+    let mut streamed = Vec::new();
+    for (raw, _, calls) in CASES {
+        let n = assert_no_orphan(raw);
+        assert!(n <= calls.len(), "{raw:?}");
+        streamed.push(n);
+    }
+    // Every list that owns the reply streams all of its calls; the list
+    // after a Hermes call does not stream.
+    assert_eq!(streamed, [1, 2, 1, 1, 0, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1]);
+}
