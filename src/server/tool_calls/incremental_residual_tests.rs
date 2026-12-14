@@ -223,6 +223,28 @@ fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
     );
 }
 
+/// A call whose arguments are complete JSON ended before the reply's trailing
+/// whitespace, so it keeps them as written (#4040), and only the last call
+/// of a cut-off reply takes the whitespace.
+#[test]
+fn complete_calls_followed_by_whitespace_keep_their_arguments() {
+    for text in [
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\"}}</tool_call>  \n",
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa\"}  \n",
+        "<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call> <tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa\"}} \n",
+    ] {
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        let last = parsed.tool_calls.last().expect("a call");
+        assert_eq!(last.arguments, "{\"city\": \"Pa\"}", "{text:?}");
+    }
+    let parsed = parse_tool_calls(
+        "<tool_call>{\"name\": \"get_time\", \"arguments\": {\"tz\": \"U\"}}</tool_call><tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Pa \n",
+        Some(&tools()),
+    );
+    assert_eq!(parsed.tool_calls[0].arguments, "{\"tz\": \"U\"}");
+    assert_eq!(parsed.tool_calls[1].arguments, "{\"city\": \"Pa \n");
+}
+
 /// Item 5a: a thinking block inside a call's argument string leaves no seam
 /// in the arguments.
 #[test]
