@@ -1296,16 +1296,17 @@ impl ServerStartupInput {
         // External prefix tier (issue #3699): refuse here, as a command-line
         // error, every unsupported combination that is known before the
         // model loads. The model-family check runs in the worker after load.
-        if prompt_cache.external_prefix.is_some() {
+        if let Some(config) = &prompt_cache.external_prefix {
+            let flag = config.directory_flag();
             anyhow::ensure!(
                 kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
                     && !batch_kv_quant.is_enabled(),
-                "--external-prefix-dir requires the FP16 KV cache mode; remove the KV cache \
+                "{flag} requires the FP16 KV cache mode; remove the KV cache \
                  quantization flags (resolved mode: {kv_cache_mode})"
             );
             anyhow::ensure!(
                 self.decode_storage_backend != Some(DecodeStorageBackend::Dense),
-                "--external-prefix-dir requires the paged decode storage backend; remove \
+                "{flag} requires the paged decode storage backend; remove \
                  --decode-storage-backend dense"
             );
         }
@@ -2813,7 +2814,8 @@ fn resolve_external_prefix(
     };
     anyhow::ensure!(
         prompt_cache_enabled,
-        "--external-prefix-dir requires the prompt cache to be enabled"
+        "{} requires the prompt cache to be enabled",
+        config.directory_flag()
     );
     let block = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
     anyhow::ensure!(
