@@ -260,6 +260,28 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+// The scheduler is rebuilt on every idle wake, but the checkpoint is
+// fixed for this worker. Cache even a missing context window, without
+// reading the config at all when no budget check is needed.
+fn check_worker_budget(
+    window: &std::cell::OnceCell<Option<usize>>,
+    read_window: impl FnOnce() -> Option<usize>,
+    warned: &AtomicBool,
+    budget: Option<usize>,
+    ctx_size: usize,
+    parallel: usize,
+) {
+    if ctx_size == 0 && budget.is_some() && !warned.load(Ordering::Relaxed) {
+        warn_budget_above_model_context_once(
+            warned,
+            budget,
+            ctx_size,
+            *window.get_or_init(read_window),
+            parallel,
+        );
+    }
+}
+
 fn warn_budget_above_model_context_once(
     warned: &AtomicBool,
     budget: Option<usize>,
@@ -337,6 +359,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let budget_inactive_warned = Arc::new(AtomicBool::new(false));
             let budget_above_model_context_warned = AtomicBool::new(false);
+            let model_context_window = std::cell::OnceCell::new();
             let swa_full_no_effect_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
@@ -1194,18 +1217,14 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
-                if sched_config.context_size_total == 0
-                    && sched_config.max_num_batched_tokens.is_some()
-                    && !budget_above_model_context_warned.load(Ordering::Relaxed)
-                {
-                    warn_budget_above_model_context_once(
-                        &budget_above_model_context_warned,
-                        sched_config.max_num_batched_tokens,
-                        sched_config.context_size_total,
-                        crate::read_model_context_window(&model_path),
-                        sched_config.max_batch_size.max(1),
-                    );
-                }
+                check_worker_budget(
+                    &model_context_window,
+                    || crate::read_model_context_window(&model_path),
+                    &budget_above_model_context_warned,
+                    sched_config.max_num_batched_tokens,
+                    sched_config.context_size_total,
+                    sched_config.max_batch_size.max(1),
+                );
 
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
                     model,
