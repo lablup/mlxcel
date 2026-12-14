@@ -1018,6 +1018,21 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     _ => 0,
                 } + cohort_step_rows;
 
+                // The per-sequence context the slabs are planned for. Unified
+                // budgeting (`--kv-unified`, auto `--parallel`) shares one
+                // context across the slots, so `batch` sequences hold at most
+                // that total between them: planning each slot for the whole
+                // window asked 64 slots x 131072 tokens (408 GiB) and refused
+                // to start. Dividing it by the batch is exact for the full
+                // layers and, since `sum min(window + piece, len_i)` over
+                // sequences sharing `ctx` tokens peaks at
+                // `min(batch * (window + piece), ctx)`, for the sliding ones.
+                let plan_ctx = unified_plan_ctx(
+                    sched_config.kv_unified,
+                    effective_max_kv_size,
+                    effective_max_batch_size,
+                );
+
                 // #3664: the CUDA server plans memory once at startup and turns
                 // the `auto` KV budget into the measured byte budget.
                 if startup_memory_plan.is_none() {
@@ -1028,7 +1043,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             paged_geometry.as_deref(),
                             &sched_config,
                             effective_max_batch_size,
-                            effective_max_kv_size,
+                            plan_ctx,
                             retained_rows,
                             sliding_extra_rows,
                             pool_one_byte,
@@ -1073,7 +1088,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // clamp them: a slab sized for 8192 tokens per slot spilled
                 // into a second slab on longer contexts and decode left the
                 // fused paged kernels, with most of the budget unused.
-                let slab_ctx = effective_max_kv_size.or_else(|| {
+                let slab_ctx = plan_ctx.or_else(|| {
                     planned.and_then(|_| crate::read_model_context_window(&model_path))
                 });
                 let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
@@ -1359,6 +1374,17 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 /// (a benchmark override of the slab sizes the plan would account for).
 /// `Err` is a startup failure: the slabs for `--parallel` sequences at the
 /// per-slot context do not fit.
+/// The per-sequence context the startup plan sizes slabs for: the KV cap, or
+/// under unified budgeting (one shared context) that total divided across the
+/// `batch` slots, rounded up. `None` when there is no bound (`--ctx-size 0`).
+fn unified_plan_ctx(kv_unified: bool, max_kv_size: Option<usize>, batch: usize) -> Option<usize> {
+    if kv_unified {
+        max_kv_size.map(|total| total.div_ceil(batch.max(1)))
+    } else {
+        max_kv_size
+    }
+}
+
 /// The longest piece an idle tick forwards: the chunk, or just under one and a
 /// half chunks where the policy folds a short tail (Metal, #3052).
 fn planned_prefill_piece(sched_config: &WorkerSchedulerConfig) -> usize {

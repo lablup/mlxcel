@@ -1755,3 +1755,18 @@ fn budget_above_the_default_model_context_warns_once_per_worker() {
         4
     ));
 }
+
+/// Unified budgeting shares one context across the slots, so the startup plan
+/// sizes slabs for the total divided by the batch. Planned per slot at the
+/// whole window, `--kv-unified --parallel 64 --ctx-size 131072` asked 408 GiB
+/// of slabs on a B200 and the worker refused to start.
+#[test]
+fn unified_budgeting_plans_the_shared_context_once() {
+    use super::unified_plan_ctx;
+    assert_eq!(unified_plan_ctx(true, Some(131_072), 64), Some(2048));
+    assert_eq!(unified_plan_ctx(true, Some(1000), 3), Some(334));
+    assert_eq!(unified_plan_ctx(true, None, 64), None);
+    // Split windows already carry the per-slot cap.
+    assert_eq!(unified_plan_ctx(false, Some(2048), 64), Some(2048));
+    assert_eq!(unified_plan_ctx(false, None, 64), None);
+}
