@@ -24,6 +24,7 @@ use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::wrapper_tags;
 use crate::server::types::request::Tool;
 
 /// Internal placeholder [`split_top_level_commas`] uses to mark string
@@ -574,51 +575,45 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
 /// Try parsing Granite 3.3 format:
 /// `<response><tool_call>{"name": ..., "arguments": ...}</tool_call></response>`
 ///
-/// Strips the outer `<response>...</response>` wrapper and delegates to the
-/// Hermes parser, which handles the inner `<tool_call>` tags.
+/// Claims a reply only when a `<response>` wraps a JSON `<tool_call>`
+/// ([`wrapper_tags::granite_wrapper`]), and parses its calls as Hermes does.
+/// The wrapper tags are dropped from each prose gap, the way the stream
+/// filter strips them; any other `<response>` is text (#3973).
 pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
-    let trimmed = text.trim();
-    if !trimmed.contains("<response>") {
+    let tags = wrapper_tags::granite_tag_ranges(text);
+    if tags.is_empty() {
         return None;
     }
-
-    // Extract the content inside <response>...</response>
-    let start_tag = "<response>";
-    let end_tag = "</response>";
-
-    let inner_start = trimmed.find(start_tag)? + start_tag.len();
-    let inner_end = trimmed[inner_start..].find(end_tag);
-
-    let inner = if let Some(end_offset) = inner_end {
-        &trimmed[inner_start..inner_start + end_offset]
-    } else {
-        // No closing tag: take everything after the opening tag
-        &trimmed[inner_start..]
-    };
-
-    // Extract any content before the <response> tag
-    let prefix = trimmed[..trimmed.find(start_tag).unwrap_or(0)].trim();
-
-    // Delegate to the Hermes parser for the inner content
-    let mut result = try_hermes(inner.trim())?;
-
-    // Prepend any prefix content
-    if !prefix.is_empty() {
-        if result.content.is_empty() {
-            result.content = prefix.to_string();
-        } else {
-            result.content = format!("{prefix}\n{}", result.content);
-        }
+    // `try_hermes` declines the reply by its first `<tool_call>` body.
+    let start = text.find("<tool_call>")?;
+    let body = text[start + "<tool_call>".len()..].trim_start();
+    if body.starts_with("<function=") || body.starts_with("<invoke ") {
+        return None;
     }
-
-    if let Some(end) = inner_end {
-        result
-            .content
-            .push_str(&trimmed[inner_start + end + end_tag.len()..]);
-        result.content = result.content.trim().to_string();
-    }
-
-    // Override the format to Granite
+    let base = text.as_ptr() as usize;
+    let mut next = 0;
+    let mut result = tagged_calls_at(
+        text,
+        start,
+        "<tool_call>",
+        "</tool_call>",
+        ToolCallFormat::Granite,
+        parse_hermes_json,
+        |content, gap| {
+            // Every gap is a slice of `text`; its offset places the tags.
+            let from = gap.as_ptr() as usize - base;
+            let end = from + gap.len();
+            let mut at = from;
+            while let Some(tag) = tags.get(next).filter(|tag| tag.start < end) {
+                if tag.start >= at {
+                    content.push_str(&text[at..tag.start]);
+                    at = tag.end.min(end);
+                }
+                next += 1;
+            }
+            content.push_str(&text[at..end]);
+        },
+    );
     result.format = Some(ToolCallFormat::Granite);
     Some(result)
 }
@@ -961,11 +956,9 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let invoke_close = "</invoke>";
 
     let first = text.find(invoke_open)?;
-    let content = text[..first]
-        .trim_end()
-        .trim_end_matches("<tool_call>")
-        .trim()
-        .to_string();
+    // Every call region is dropped, as the stream filter suppresses it, and
+    // the prose around the regions stays (#3973).
+    let content = wrapper_tags::minimax_content(text);
 
     let mut calls = Vec::new();
     let mut errors = Vec::new();

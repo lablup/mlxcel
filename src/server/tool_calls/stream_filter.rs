@@ -332,6 +332,14 @@ enum DelimiterAction {
     ExitBareFunction,
     /// A bare opener past `QWEN3_CODER_MAX_CALLS`: suppress the rest.
     EnterBareCapped,
+    /// A Granite `<response>` that wraps a JSON `<tool_call>` (#3973):
+    /// strip it, and the next `</response>` in content.
+    EnterGraniteWrapper,
+    /// The `</response>` that closes a Granite wrapper: strip it.
+    ExitGraniteWrapper,
+    /// A bare MiniMax M2 `<invoke name=` in a reply M2 owns (#3973):
+    /// suppress the block through `</invoke>`.
+    EnterMinimaxInvoke,
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -547,6 +555,12 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // separate GLM rows are needed here.
     ("</tool_call>", DelimiterAction::ExitToolCall),
     ("<tool_call>", DelimiterAction::EnterToolCall),
+    // MiniMax M2: `<minimax:tool_call>` ... `</minimax:tool_call>` around its
+    // `<invoke name=...>` calls (#3973). `<m` and `</m` start no other entry,
+    // and both stay under the longest delimiter. The block ends only at its
+    // own close, as the final parse ends it.
+    ("</minimax:tool_call>", DelimiterAction::ExitToolCall),
+    ("<minimax:tool_call>", DelimiterAction::EnterToolCall),
     // LongCat-Flash: `<longcat_tool_call>...</longcat_tool_call>`. Distinct from
     // the Hermes tags (they diverge at byte 1: `<l` vs `<t`), so there is no
     // prefix or substring collision with the plain Hermes rows above; exit before
@@ -850,6 +864,17 @@ pub struct StreamFilter {
     /// Openers inside suppressed tool-call text, counted toward the call
     /// cap in a Qwen3-Coder reply (#3968).
     opener_scan: OpenerScan,
+    /// `bare_family` was decided by the body of the reply's first
+    /// `<tool_call>` rather than by a bare opener or another family's block.
+    bare_by_wrapper: bool,
+    /// A Granite wrapper `<response>` was stripped and its `</response>` has
+    /// not come yet (#3973).
+    granite_open: bool,
+    /// The only marker that ends the current tool-call block, for a block
+    /// whose final parser closes it at one marker (`<tool_call>`,
+    /// `<minimax:tool_call>`, a bare `<invoke name=`; #3973). `None` keeps
+    /// every exit row live.
+    tool_call_close: Option<&'static str>,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1001,6 +1026,9 @@ impl StreamFilter {
             wrapper_peek: false,
             tool_names: ToolNames::default(),
             opener_scan: OpenerScan::default(),
+            bare_by_wrapper: false,
+            granite_open: false,
+            tool_call_close: None,
         }
     }
 
@@ -1390,9 +1418,15 @@ impl StreamFilter {
                     let matched: Option<(&'static str, &'static str)> =
                         canonical_thinking_pair(&self.buffer[..delim_len]);
                     let marker = bare::classify_marker(&self.buffer[..delim_len], action);
+                    let close = wrappers::block_close(&self.buffer[..delim_len], action);
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if self.state != FilterState::ToolCall {
+                        self.tool_call_close = None;
+                    } else if before != FilterState::ToolCall {
+                        self.tool_call_close = close;
+                    }
                     if applied && before == FilterState::Content {
                         self.note_bare_marker(marker);
                     }
@@ -1811,6 +1845,14 @@ impl StreamFilter {
         if self.state == FilterState::BareFunction {
             return self.bare_function_close();
         }
+        // A block its final parser closes at one marker ends only there.
+        if self.state == FilterState::ToolCall
+            && let Some(close) = self.tool_call_close
+        {
+            return self
+                .find_delimiter(close, DelimiterAction::ExitToolCall)
+                .map(|pos| (pos, close.len(), DelimiterAction::ExitToolCall));
+        }
 
         let mut earliest: Option<(usize, usize, DelimiterAction)> = None;
 
@@ -1886,6 +1928,18 @@ impl StreamFilter {
             Some(BareOpener::Pending(opener))
                 if earliest.is_some_and(|(pos, _, _)| pos >= opener) =>
             {
+                return None;
+            }
+            _ => {}
+        }
+
+        // Granite's wrapper tags and a MiniMax M2 bare `<invoke name=`
+        // (#3973). A `<response>` still undecided owns everything after it.
+        match self.scan_wrapper_markup(end_of_stream) {
+            Some(WrapperMarkup::Delimiter(pos, len, action)) => {
+                earliest = choose_earlier(earliest, (pos, len, action));
+            }
+            Some(WrapperMarkup::Pending(at)) if earliest.is_some_and(|(pos, _, _)| pos >= at) => {
                 return None;
             }
             _ => {}
@@ -2277,6 +2331,9 @@ impl StreamFilter {
         if let Some(safe) = self.bare_safe_emit_length() {
             return safe;
         }
+        if let Some(safe) = self.wrapper_safe_emit_length() {
+            return safe;
+        }
 
         // Only check positions near the end (within max_delim_len - 1 bytes)
         let check_from = buf_len.saturating_sub(self.max_delim_len.saturating_sub(1));
@@ -2315,6 +2372,7 @@ impl StreamFilter {
                 || HARMONY_ASSISTANT_CHANNEL.starts_with(suffix)
                 || HARMONY_CHANNEL.starts_with(suffix)
                 || self.is_partial_bare_opener(suffix)
+                || self.is_partial_wrapper_marker(suffix)
             {
                 return i;
             }
@@ -2447,6 +2505,13 @@ impl StreamFilter {
                 self.bare_capped = true;
                 self.state = FilterState::ToolCall;
             }
+            DelimiterAction::EnterGraniteWrapper => self.granite_open = true,
+            DelimiterAction::ExitGraniteWrapper => self.granite_open = false,
+            DelimiterAction::EnterMinimaxInvoke => {
+                self.bare_family = Some(BareFamily::MinimaxM2);
+                self.bare_by_wrapper = false;
+                self.state = FilterState::ToolCall;
+            }
         }
         true
     }
@@ -2522,7 +2587,11 @@ fn choose_earlier(
 #[path = "stream_filter_bare.rs"]
 mod bare;
 
+#[path = "stream_filter_wrappers.rs"]
+mod wrappers;
+
 use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
+use self::wrappers::WrapperMarkup;
 
 #[cfg(test)]
 mod tests {

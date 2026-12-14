@@ -1253,43 +1253,67 @@ fn a_first_bare_opener_undecided_past_the_window_never_streams() {
     assert_eq!(assert_no_orphan(&text), 1);
 }
 
-/// Granite's `<response>` before a bare block hands the reply to the
-/// `<tool_call>` parsers, so the bare block is text there and only the
-/// Hermes call streams (#3968).
+/// Only a Granite `<response>` that wraps a JSON `<tool_call>` is Granite
+/// markup (#3973). Any other `<response>` is text, so a bare block after it
+/// is still the reply's first call: it streams, and the Hermes call after it
+/// is dropped by the final parse and never streams.
 #[test]
-fn a_granite_response_keeps_a_bare_block_from_streaming() {
+fn a_granite_response_that_wraps_no_call_leaves_a_bare_block_first() {
     let bare = "<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>";
     let hermes =
         r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
-    for lead in ["<response>ok</response>\n", "<response>\n"] {
+    for lead in [
+        "<response>ok</response>\n",
+        "<response>\n",
+        "<\u{ff5c}DSML\u{ff5c}tool_calls><response></\u{ff5c}DSML\u{ff5c}tool_calls> ",
+        "<respo<think>x</think>nse> ",
+    ] {
         let text = format!("{lead}{bare}\n{hermes}");
         let parsed = parse_tool_calls(&text, Some(&tools()));
         assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
-        assert_eq!(parsed.tool_calls[0].name, "get_weather", "{text:?}");
+        assert_eq!(parsed.tool_calls[0].name, "get_time", "{text:?}");
         assert_eq!(assert_no_orphan(&text), 1, "{text:?}");
     }
 }
 
-/// The final parse finds Granite's `<response>` anywhere before the first
-/// bare block, so the streamer does too: inside a region another mode reads
-/// (a DSML block that yields no call), and split around a thinking block the
-/// final parse strips (#3968).
+/// A Granite wrapper's Hermes calls stream as they do without the wrapper,
+/// and match the final calls (#3973).
 #[test]
-fn a_granite_response_outside_the_outer_scan_keeps_a_bare_block_from_streaming() {
-    let bare = "<function=get_weather><parameter=city>Seoul</parameter></function>";
-    let hermes =
-        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
-    for lead in [
-        "<\u{ff5c}DSML\u{ff5c}tool_calls><response></\u{ff5c}DSML\u{ff5c}tool_calls> ",
-        "<respo<think>x</think>nse> ",
+fn granite_wrapped_calls_stream_like_the_final_parse() {
+    let call = r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>"#;
+    for text in [
+        format!("<response>{call}</response>"),
+        format!("Sure.\n<response>\n{call}\n{call}\n</response> Done."),
     ] {
-        let text = format!("{lead}{bare} {hermes}");
         let parsed = parse_tool_calls(&text, Some(&tools()));
-        assert_eq!(parsed.tool_calls.len(), 1, "{text:?}: {parsed:?}");
-        assert_eq!(
-            parsed.tool_calls[0].arguments, r#"{"city": "Paris"}"#,
-            "{text:?}"
-        );
-        assert_no_orphan(&text);
+        assert!(parsed.has_tool_calls(), "{text:?}");
+        assert_eq!(assert_no_orphan(&text), parsed.tool_calls.len(), "{text:?}");
     }
+}
+
+/// A first MiniMax M2 `<invoke name=` (bare, or as a first `<tool_call>`
+/// body) owns the reply in the final parse, so a later Hermes call is
+/// dropped there and never streams (#3973).
+#[test]
+fn a_first_minimax_invoke_keeps_a_later_hermes_call_from_streaming() {
+    let invoke = r#"<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>"#;
+    let hermes = r#"<tool_call>{"name": "get_time", "arguments": {"tz": "UTC"}}</tool_call>"#;
+    for text in [
+        format!("{invoke}\n{hermes}"),
+        format!("<minimax:tool_call>{invoke}</minimax:tool_call>\n{hermes}"),
+        format!("<tool_call>{invoke}</tool_call>\n{hermes}"),
+    ] {
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert!(
+            parsed
+                .tool_calls
+                .iter()
+                .all(|call| call.name == "get_weather"),
+            "{text:?}: {parsed:?}"
+        );
+        assert_eq!(assert_no_orphan(&text), 0, "{text:?}");
+    }
+    // A Hermes call first still streams.
+    let text = format!("{hermes}\n{invoke}");
+    assert_eq!(assert_no_orphan(&text), 1);
 }

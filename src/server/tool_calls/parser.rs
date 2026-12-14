@@ -20,7 +20,7 @@
 //! Used by: routes/chat, tool_calls::mod
 
 use super::types::{ToolCallFormat, ToolCallParseResult};
-use super::{atem, deepseek_v4, formats, function_tags, inkling};
+use super::{atem, deepseek_v4, formats, function_tags, inkling, wrapper_tags};
 use crate::server::types::request::Tool;
 
 /// Strip thinking/reasoning blocks from model output before parsing.
@@ -199,7 +199,18 @@ fn strip_tool_blocks(text: &str) -> String {
         deepseek_v4::DSML_BLOCK_OPEN,
         deepseek_v4::DSML_BLOCK_CLOSE,
     );
-    let text = strip_hermes_tool_blocks(&text);
+    // Hermes and MiniMax M2 blocks in one pass: each runs to its own close,
+    // as the stream filter ends it (#3973).
+    let text = strip_block_pairs(
+        &text,
+        &[
+            (
+                wrapper_tags::MINIMAX_BLOCK_OPEN,
+                wrapper_tags::MINIMAX_BLOCK_CLOSE,
+            ),
+            ("<tool_call>", "</tool_call>"),
+        ],
+    );
     // Llama 3.x: a `<|python_tag|>` call `try_llama3` did not parse (no-tools
     // request, unknown function, malformed JSON), dropped for the same reason
     // as the Hermes block above (#2470).
@@ -253,6 +264,46 @@ fn strip_blocks(text: &str, open: &str, close: &str) -> String {
     }
     out.push_str(rest);
     out.replace(close, "")
+}
+
+/// Drop every `open...close` block of `pairs`, each through its own close
+/// (or the end of the text when unclosed), plus any stray close, in one pass
+/// over the `<` bytes.
+fn strip_block_pairs(text: &str, pairs: &[(&str, &str)]) -> String {
+    if !pairs
+        .iter()
+        .any(|(open, close)| text.contains(open) || text.contains(close))
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(rel) = text[at..].find('<') {
+        let pos = at + rel;
+        let rest = &text[pos..];
+        if let Some((open, close)) = pairs.iter().find(|(open, _)| rest.starts_with(open)) {
+            out.push_str(&text[from..pos]);
+            let body = pos + open.len();
+            match text[body..].find(close) {
+                Some(end) => {
+                    at = body + end + close.len();
+                    from = at;
+                }
+                None => return out,
+            }
+            continue;
+        }
+        if let Some((_, close)) = pairs.iter().find(|(_, close)| rest.starts_with(close)) {
+            out.push_str(&text[from..pos]);
+            at = pos + close.len();
+            from = at;
+            continue;
+        }
+        at = pos + 1;
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// Drop every Hermes `<tool_call>...</tool_call>` block, and an unclosed one
@@ -404,6 +455,10 @@ impl FormatParser {
         }
     }
 }
+
+/// MiniMax M2, which [`parse_tool_calls`] also names when it gives the reply
+/// to M2 ahead of the other `<tool_call>` parsers.
+static MINIMAX_M2: FormatParser = FormatParser::WithTools(formats::try_minimax_m2);
 
 /// Where a reasoning block still open at the end of `text` starts:
 /// `(open_at, body_at)`, the byte offsets of its open marker and of its body.
@@ -726,7 +781,7 @@ fn parse_with_origins(
         Plain(formats::try_gemma4), // <|tool_call>call:...: pipe-delimited, before Hermes
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
         Wrapper(&Plain(formats::try_hermes)), // <tool_call>: Hermes/Qwen/DeepSeek
-        Wrapper(&WithTools(formats::try_minimax_m2)), // <invoke name=...><parameter name=...>...</parameter></invoke>
+        Wrapper(&MINIMAX_M2), // <invoke name=...><parameter name=...>...</parameter></invoke>
         Plain(formats::try_kimi_k2), // <|tool_calls_section_begin|>...<|tool_calls_section_end|>
         // [TOOL_CALLS]NAME[ARGS]{json}; declines (returns None) without [ARGS], so the
         // older JSON-array format below still falls through to try_mistral_nemo.
@@ -763,13 +818,26 @@ fn parse_with_origins(
     let bare_first = !qwen4_tool_calls
         && declares_tools(tools)
         && function_tags::bare_call_owns_reply(text, tools);
+    // A first `<invoke name=` before any `<tool_call>` gives the reply to
+    // MiniMax M2 ahead of the other `<tool_call>` parsers, as the stream
+    // suppresses it as a call before a `<tool_call>` arrives (#3973).
+    // Only an invoke that yields a declared call is a call attempt: one in
+    // prose ("write <invoke name=NAME>") leaves a later `<tool_call>` to
+    // its parser, as a bare block without a call does (#3968); only the
+    // content then differs from the stream's.
+    let invoke_first = !qwen4_tool_calls
+        && declares_tools(tools)
+        && wrapper_tags::invoke_first(text)
+        && minimax_m2_names_a_declared_tool(text, tools);
 
     // A request without tools never fails, so a parser that only rejected
     // regions falls through to the plain-content path, as does an
     // undelimited Pythonic match whose names are all undeclared: that scan
     // claims `[name(...)]` anywhere in prose, which is not a call attempt.
     for parser in parsers {
-        if bare_first && matches!(parser, Wrapper(_)) {
+        if let Wrapper(inner) = parser
+            && (bare_first || (invoke_first && !std::ptr::eq(*inner, &MINIMAX_M2)))
+        {
             continue;
         }
         let Some(result) = parser.run(text, tools) else {
@@ -791,6 +859,22 @@ fn parse_with_origins(
     let mut result = ToolCallParseResult::none(clean_content_markers(&content));
     result.reasoning_content = reasoning_content;
     result
+}
+
+/// Whether MiniMax M2 parses at least one call naming a declared tool.
+fn minimax_m2_names_a_declared_tool(text: &str, tools: Option<&[Tool]>) -> bool {
+    let Some(parsed) = formats::try_minimax_m2(text, tools) else {
+        return false;
+    };
+    let names = tools
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
+    parsed
+        .tool_calls
+        .iter()
+        .any(|call| resolve_tool_name(&call.name, &names).is_some())
 }
 
 /// Apply request-level validation and log diagnostics once, after format selection.
