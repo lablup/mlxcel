@@ -85,8 +85,20 @@ fn matches_per_row(dt: i32, fp8: bool, n: i32) {
         .collect();
     let mut refs: Vec<&mut PagedSequenceState> = states_a.iter_mut().collect();
     let batched = a.write_prefill_rows(&mut refs, 0, &k, &v).unwrap();
-    assert_eq!(batched, ffi::inplace_scatter_rows_available());
+    let expected = if cfg!(feature = "rocm") {
+        std::env::var("MLXCEL_PAGED_PREFILL_ROWS").as_deref() == Ok("1")
+            && ffi::default_device_is_gpu()
+            && !fp8
+            && matches!(dt, dtype::FLOAT16 | dtype::BFLOAT16)
+    } else {
+        ffi::inplace_scatter_rows_available()
+            && std::env::var("MLXCEL_PAGED_PREFILL_ROWS").as_deref() != Ok("0")
+    };
+    assert_eq!(batched, expected);
     if !batched {
+        assert_eq!(states_a, states_b);
+        assert_eq!(a.live_block_count(), b.live_block_count());
+        assert!(a.prefill_pairs_cache.is_empty());
         return;
     }
     for (i, state) in states_b.iter_mut().enumerate() {
@@ -115,6 +127,7 @@ fn write_prefill_rows_matches_per_row_writes() {
     for n in [3, 4, 9] {
         matches_per_row(dtype::FLOAT32, false, n);
         matches_per_row(dtype::FLOAT16, false, n);
+        matches_per_row(dtype::BFLOAT16, false, n);
     }
 }
 
@@ -175,7 +188,7 @@ fn scatter_rows_matches_slice_update_per_pair() {
 /// per-row write, so a cached array is never applied to different rows.
 #[test]
 fn pair_arrays_are_reused_only_for_identical_rows() {
-    if !ffi::inplace_scatter_rows_available() {
+    if super::prefill_scatter().is_none() {
         return;
     }
     let layout = PagedKvLayout::uniform(2, BLOCK, BLOCK * H as usize * D as usize * 4).unwrap();
@@ -184,7 +197,7 @@ fn pair_arrays_are_reused_only_for_identical_rows() {
             PagedBlockPool::new(layout.clone()),
             PagedBlockPool::new(layout.clone()),
         );
-        let dt = dtype::FLOAT32;
+        let dt = dtype::FLOAT16;
         let mut held_a = PagedSequenceState::new(a.layout());
         let mut held_b = PagedSequenceState::new(b.layout());
         if shift_layer1 {
@@ -223,4 +236,82 @@ fn pair_arrays_are_reused_only_for_identical_rows() {
             "shift_layer1={shift_layer1}"
         );
     }
+}
+
+#[test]
+fn hip_preflight_rejects_unretained_tails_and_mismatched_states() {
+    let mut p = pool();
+    let mut a = PagedSequenceState::new(p.layout());
+    p.append_tokens(&mut a, 0, 3).unwrap();
+    let mut b = a.clone();
+    assert!(!p.hip_prefill_span_valid(&[&mut a, &mut b], 0, 5));
+    p.retain_block(a.layers[0].block_ids[0]).unwrap();
+    assert!(p.hip_prefill_span_valid(&[&mut a, &mut b], 0, 5));
+    b.block_size += 1;
+    assert!(!p.hip_prefill_span_valid(&[&mut a, &mut b], 0, 5));
+    b.block_size = BLOCK;
+    b.layers.clear();
+    assert!(!p.hip_prefill_span_valid(&[&mut a, &mut b], 0, 5));
+}
+
+#[test]
+fn fragmented_shared_prefill_preserves_old_slabs_and_survives_rewind() {
+    if super::prefill_scatter().is_none() {
+        return;
+    }
+    let dt = dtype::BFLOAT16;
+    let (mut a, mut b) = (pool(), pool());
+    let setup = |p: &mut PagedBlockPool| {
+        p.set_slab_blocks(2).unwrap();
+        let mut first = PagedSequenceState::new(p.layout());
+        first.layers[0].window = Some(6);
+        let prefix = cohort(11.0, 1, 3, dt);
+        p.write_prefill(&mut first, 0, &prefix, &prefix).unwrap();
+        p.retain_block(first.layers[0].block_ids[0]).unwrap();
+        [first.clone(), first]
+    };
+    let (mut sa, mut sb) = (setup(&mut a), setup(&mut b));
+    let old = ffi::array_handle_clone(&a.pool_k[0][0]);
+    let original = bytes(&old);
+    for (round, n) in [7, 5].into_iter().enumerate() {
+        // A dense SDPA layout means the source token transpose is strided.
+        let k = ffi::contiguous(&cohort(21.0, 2, n, dt), false);
+        let v = ffi::contiguous(&cohort(42.0, 2, n, dt), false);
+        let mut refs: Vec<_> = sa.iter_mut().collect();
+        assert!(a.write_prefill_rows(&mut refs, 0, &k, &v).unwrap());
+        for (i, state) in sb.iter_mut().enumerate() {
+            b.write_prefill(state, 0, &row(&k, i as i32), &row(&v, i as i32))
+                .unwrap();
+            if round == 0 {
+                a.rewind_tokens(&mut sa[i], 0, i + 1).unwrap();
+                b.rewind_tokens(state, 0, i + 1).unwrap();
+            }
+            assert_eq!(sa[i].layers[0].visible_len(), state.layers[0].visible_len());
+            let (ka, va) = a.gather_visible(&sa[i], 0).unwrap().unwrap();
+            let (kb, vb) = b.gather_visible(state, 0).unwrap().unwrap();
+            assert_eq!(bytes(&ka), bytes(&kb));
+            assert_eq!(bytes(&va), bytes(&vb));
+        }
+        assert!(a.slab_count(0) >= 2);
+        assert_eq!(bytes(&old), original);
+    }
+}
+
+#[test]
+fn hip_rows_gather_interleaved_sources_and_leave_holes_untouched() {
+    if !cfg!(feature = "rocm") || !ffi::default_device_is_gpu() {
+        return;
+    }
+    let src = cohort(3.0, 1, 6, dtype::FLOAT16);
+    let rows = ffi::reshape(&ffi::transpose_axes(&src, &[0, 2, 1, 3]), &[6, H, D]);
+    let pairs = ffi::from_slice_i32(&[0, 3, 2, 1, 5, 0], &[3, 2]);
+    let plan = super::HipRows::new(&pairs, 0, 3, false);
+    let slab = ffi::zeros(&[2, 2, H, D], dtype::FLOAT16);
+    let got = plan.write(&slab, &rows);
+    let mut want = ffi::reshape(&slab, &[4, H, D]);
+    for (s, d) in [(0, 3), (2, 1), (5, 0)] {
+        let value = ffi::slice(&rows, &[s, 0, 0], &[s + 1, H, D]);
+        want = ffi::slice_update(&want, &value, &[d, 0, 0], &[d + 1, H, D]);
+    }
+    assert_eq!(bytes(&got), bytes(&want));
 }
