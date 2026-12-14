@@ -119,9 +119,6 @@ _BRIDGE_DEFINE = (
 # Grouped by reason. Every name must still be in src and must not be on the
 # page; see the module docstring.
 _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("not a variable: a name prefix a tune-serving test asserts no Apple knob starts with", (
-        "MLXCEL_SDPA",
-    )),
     (_BRIDGE_DEFINE, (
         "MLXCEL_BRIDGE_CUDA_BACKEND",
         "MLXCEL_BRIDGE_GPU_BACKEND",
