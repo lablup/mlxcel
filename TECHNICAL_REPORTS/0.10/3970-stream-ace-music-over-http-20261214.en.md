@@ -148,15 +148,17 @@ Memory is the smaller problem. Calculated for this machine, finished WAVs that a
 
 ### 3.5 Errors after the first byte
 
-**Rationale:** The response head is sent when the worker announces its first audio. Until then an error has its status: `400`, `500`, `503`, `504`. Afterwards the only honest signal is a body that does not end properly. HTTP/1.1 lacks the final chunk, HTTP/2 resets the stream, and the reason is in the server's log. With a request timeout of 28 s in the middle of a song, curl reported 18 over HTTP/1.1 and 92 over HTTP/2. Dropping a `ReplyProducer` without `finish` counts as a failure, so a panic cannot look like a complete song.
+**Rationale:** The response head is sent when the first audio is queued. Until then an error has its status: `400`, `500`, `503`, `504`. Afterwards the only honest signal is a body that does not end properly. HTTP/1.1 lacks the final chunk, HTTP/2 resets the stream, and the reason is in the server's log. With a request timeout of 28 s in the middle of a song, curl reported 18 over HTTP/1.1 and 92 over HTTP/2. Dropping a `ReplyProducer` without `finish` counts as a failure, so a panic cannot look like a complete song.
 
 What happens to finished audio depends on the cause. After a model error it stays queued for the client. After a timeout or a shutdown it is discarded, because the server should not wait for a client then.
 
 **Trade-offs:** Raw PCM has no header that could state a length, so a client that ignores how the reply ended cannot tell a broken song from a short one.
 
-**Two gaps, found by reading the code for this report and not reproduced:**
-- `started()` looks at the format before the error. If the timeout or a shutdown falls between the first audio and the moment the handler runs, the client gets `200` and a broken body without audio, not `504`.
-- hyper 1.13.0 returns from its HTTP/1.1 write loop on a body error before it flushes. Audio that it has taken but not yet written, at most its buffer of about 400 KB (2 s), can be lost when the queue runs straight into a model error. The docs say that such audio is still sent. A client that keeps up has normally received it long before.
+**Two gaps, found by reading the code for the first version of this report and closed afterwards:**
+- `started()` looked at the format before the error, and the worker named the format before it queued audio. A timeout or a shutdown in between gave the client `200` and a broken body without audio. The format now counts only while audio is queued. Otherwise the caller gets the stored error, so the client gets `504` or `503`, also when the audio was discarded before the handler looked.
+- hyper 1.13.0 returns from its HTTP/1.1 write loop on a body error before it flushes, and drops what it has taken, up to about 400 KB (2 s). Over a real socket a worker that had failed after its first 4 bytes gave a connection that closed without a single byte, not even the response head. Returning `Pending` once before the error is not enough: hyper then tries one flush, and when the socket is blocked it polls the body again before the rest is written. The reply therefore counts the chunks that the transport holds. hyper keeps the `Bytes` of a chunk until the socket has accepted its last byte, so the drop of the chunk is the signal, and the error follows only when all are gone. The limits for slow clients cover this wait, and a timeout or a shutdown skips it.
+
+**What can still be lost:** over TLS, rustls accepts the bytes before the socket does, up to 64 KiB (0.3 s). With HTTP/1.1 and a client that is behind, that rest can be lost after a model error. HTTP/2 flushes the socket before it lets go of a chunk.
 
 ### 3.6 No gain on a stream
 
@@ -264,7 +266,7 @@ Upstream at d51f48d9 wrote 1,494 tokens for a 60 s request: three windows, the l
 |----------|-------|---------|
 | Feature | 1 | `"stream": true` on `POST /v1/audio/music` |
 | Shared parts | 4 | Crossfade timeline, bounded reply, `append_pcm16`, streaming method of the family layer |
-| Review fixes | 5 | One HIGH and four LOW, each with a test |
+| Review fixes | 7 | One HIGH, four LOW and the two gaps of section 3.5, each with a test |
 | Documentation | 2 | `docs/music-generation.md`, `docs/audio-api.md` |
 
 ### Related Commits
@@ -283,6 +285,8 @@ Upstream at d51f48d9 wrote 1,494 tokens for a 60 s request: three windows, the l
 | `248babd86` | fix(server): close small gaps in the audio reply |
 | `5addfde86` | docs(audio): state what slow clients can hold |
 | `5bb969053` | docs(audio): point the audio API page at streamed songs |
+| `106c5999d` | fix(server): keep status and finished audio of failed streams |
+| `04334a3a8` | test(server): make the log test of broken replies parallel-safe |
 
 ---
 
@@ -294,7 +298,6 @@ Upstream at d51f48d9 wrote 1,494 tokens for a 60 s request: three windows, the l
 - [ ] Run Linux, CUDA and ROCm, and measure the real-time factor there. Below about 1/2.4 of this machine's speed a player has to buffer.
 
 ### Future Improvements
-- Close the two gaps in section 3.5, or correct the sentence in the docs.
 - Normalize finished songs to -16 LUFS (#3977, in progress). Streams are not part of it.
 - Run the bfloat16 and 4-bit checkpoints.
 - Use the bounded reply for speech once a speech model streams.
@@ -304,11 +307,11 @@ Upstream at d51f48d9 wrote 1,494 tokens for a 60 s request: three windows, the l
 ## Appendix
 
 ### A. Test Results
-As reported in the PR and its reviews; nothing was rerun for this report.
-- **Unit tests**: crossfade timeline 9, WAV writer 7, `musicgen::` 134, audio reply 16, audio worker 21, music model 4, music route 19, audio route 18, batched decode coverage 14. The contract tests, clippy, fmt and the checks in `scripts/ci` pass.
+As reported in the PR and its reviews.
+- **Unit tests**: crossfade timeline 9, WAV writer 7, `musicgen::` 134, audio reply 21, audio worker 21, music model 4, music route 19, audio route 18, batched decode coverage 14. The contract tests, clippy, fmt and the checks in `scripts/ci` pass.
 - **Tokens**: a song of 1,228 tokens, streamed twice, has the plan, score and tokens of the whole one. The first audio comes at token 768.
 - **Whole songs**: both reference songs of #3942 are unchanged, MD5 `55024a64e32bd7cfe106e39759d3bfe8` and `c88c8f45674ad8ed0fced06e12ee0e15`.
-- **Build under test**: the scheduling, parity and memory numbers come from earlier commits of the branch. A release build of `5bb969053` repeated both whole songs, the 175 s stream (first audio 31.8 s, real-time factor 0.555, same bytes), a streamed song with lyrics, a stalled client and a disconnect. The merge of main in `925aa7ef4` came after that and also brings changes to `mlxcel-core`; the PR reports no run on it.
+- **Build under test**: the scheduling, parity and memory numbers come from earlier commits of the branch. A release build of `5bb969053` repeated both whole songs, the 175 s stream (first audio 31.8 s, real-time factor 0.555, same bytes), a streamed song with lyrics, a stalled client and a disconnect. The merge of main in `925aa7ef4` came after that and also brings changes to `mlxcel-core`. On a release build of `04334a3a8`, which includes it, the 175 s stream gave the same bytes again: first audio 30.6 s, real-time factor 0.546, smallest lead 0.34 s. The other checks were not repeated there.
 - **Not run**: the full test suite, remote CI, Linux, CUDA, and the bfloat16 and 4-bit checkpoints.
 
 ### B. Clients on the real server
