@@ -317,7 +317,12 @@ fn run_cell(
     let result = profile(&cell, spec.profile);
     apply(&default);
     let result = result?;
-    let per = (launches * REPLAYS) as f64;
+    // Eager HIP executes one group per repetition. Only captured graphs replay.
+    let per = if cell.graphs.borrow().is_empty() {
+        launches as f64
+    } else {
+        (launches * REPLAYS) as f64
+    };
     let control_us = result
         .measurements
         .iter()
@@ -760,6 +765,9 @@ fn tune_paged_ring(
     spec: &KernelTuneSpec,
     out: &mut Vec<KernelTactic>,
 ) -> Option<KernelTuneRow> {
+    if !ffi::cuda_is_available() {
+        return None;
+    }
     let ctx = spec.context.max(1);
     let long = ring_long_context(ctx);
     let mut works = vec![RingWork::new(g, rows, ctx)?];

@@ -78,6 +78,8 @@ A full search over the eight exact knobs on Gemma 4 31B NVFP4 at 64 clients take
 
 ## Kernel tactics in a profile
 
+On wave32 ROCm, the experimental head normalization and RoPE port uses the same `head_norm_rope_hpb` profile entries. Run `MLXCEL_HEAD_NORM_ROPE=1 mlxcel tune --kernels --quick -m models/<model> --parallel 4` for head widths 128, 256 or 512. Leave `MLXCEL_HEAD_NORM_ROPE_HPB` unset. With an available HIP Gemma norm port, enable `MLXCEL_GEMMA_FUSED_NORMS=1` and unset `MLXCEL_GEMMA_NORM_LANE_ROWS` to include its layout search. The tuner measures eager launches and checks exact candidate outputs. Set `MLXCEL_HEAD_NORM_ROPE=1` again when serving to use the port. To compare one and two waves per head, set `MLXCEL_ROCM_HEAD_NORM_ROPE_WAVES` consistently during tuning and serving and keep the two profiles in separate output files. Unset the opt-in to restore separate operations.
+
 Some launch parameters of mlxcel's CUDA kernels depend on how many rows a launch has (a decode step's batch, a prefill chunk's tokens) and on the device (its SM count, shared memory, clocks), so one process-wide value cannot be right everywhere. Each launcher reads a table keyed by (op, geometry, row bucket) before falling back to its built-in rule (`src/lib/mlxcelverse/kernels/kernel_tactics.h`). Rows round up to the next power of two, so an entry for 64 rows serves 33 to 64; a bucket with no entry keeps the rule, and an explicitly set environment variable for the same knob still wins.
 
 | Op | Geometry | Values | Replaces |

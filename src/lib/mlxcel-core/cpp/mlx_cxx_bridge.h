@@ -3074,6 +3074,8 @@ bool gemma_norm_add_scale_norm(
     std::unique_ptr<MlxArray>& normed_out);
 bool gemma_norm_fused_available();
 
+bool head_norm_rope_available();
+
 // Per-row-bucket kernel launch tactics, see
 // `src/lib/mlxcelverse/kernels/kernel_tactics.h`.
 bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value);

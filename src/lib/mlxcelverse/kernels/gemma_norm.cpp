@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fused Gemma sandwich-norm kernels for CUDA.
+// Fused Gemma sandwich-norm kernels for CUDA and opt-in wave32 HIP.
 //
 // A Gemma 4 decoder layer normalizes on both sides of each sublayer:
 //
@@ -40,16 +40,16 @@
 
 #include "gemma_norm.h"
 #include "kernel_tactics.h"
+#include "kernel_port.h"
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
-
-#include <mlx/backend/cuda/cuda.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -475,6 +475,135 @@ mlx::core::fast::CustomKernelFunction& add_scale_norm_kernel() {
     return *holder.kernel;
 }
 
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+// Match the ROCm rms_norm_row tree: 256 logical lanes, four consecutive
+// values per lane, then eight wave32 sums. Both GemmaNormLane tactics keep
+// this exact reduction. Only the pointwise passes change ownership: 512
+// threads x 2 values for tactic 0, 256 x 4 for tactic 1. Every thread reaches
+// every barrier, including the extra waves that only help with output.
+constexpr const char* HIP_REDUCE = R"(
+    #if (defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ != 32) || \
+        (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32)
+    #error "Gemma RMSNorm requires wave32"
+    #endif
+    const uint32_t dim = (uint32_t)w_shape[0];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid % 32u;
+    const uint32_t wave = tid / 32u;
+    const uint64_t base = (uint64_t)blockIdx.x * dim;
+    constexpr uint32_t reads = PerThread == 1 ? 2u : 4u;
+    __shared__ float sums[8];
+    auto inv_rms = [&](const T* x, float eps) {
+        float acc = 0.0f;
+        if (tid < 256u) {
+            for (uint32_t i = tid * 4; i < dim; i += 1024u) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float v = (float)x[base + i + j];
+                    acc += v * v;
+                }
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                acc += __shfl_xor(acc, offset, 32);
+            if (lane == 0) sums[wave] = acc;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            acc = lane < 8 ? sums[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                acc += __shfl_xor(acc, offset, 32);
+            if (lane == 0) sums[0] = 1.0f / sqrtf(acc / dim + eps);
+        }
+        __syncthreads();
+        return sums[0];
+    };
+)";
+
+// Compose just the inputs and stores used by each variant. The Gemma 2/3
+// wrappers already supply 1+w and a unit scale for the plain residual add.
+template <bool Scale, bool Next>
+mlx::core::fast::CustomKernelFunction& hip_norm_kernel() {
+    static auto kernel = [] {
+        std::vector<std::string> inputs{"h", "residual", "w"};
+        std::vector<std::string> outputs{"out"};
+        std::string source = HIP_REDUCE;
+        if constexpr (Scale) {
+            inputs.emplace_back("scale");
+            source += "const float eps = __int_as_float(EpsBits);\n";
+        } else {
+            source += "const float eps = __int_as_float(Eps1Bits);\n";
+        }
+        source += R"(
+            // The eager RMSNorm stores its product before the add. hipRTC
+            // otherwise contracts the half multiply and add across the
+            // assignment, losing that rounding boundary. Keep the intrinsic
+            // dependent on the scalar type since hip_bfloat16 has no overload.
+            auto add_weighted = [](auto r, auto gain, auto y) {
+                if constexpr (__is_same(decltype(y), __half)) {
+                    return __hadd_rn(r, __hmul_rn(gain, y));
+                } else {
+                    return r + gain * y;
+                }
+            };
+            const float inv = inv_rms(h, eps);
+            for (uint32_t i = tid * reads; i < dim; i += 1024u) {
+                #pragma unroll
+                for (uint32_t j = 0; j < reads; ++j) {
+                    const uint32_t d = i + j;
+                    const T y = (T)((float)h[base + d] * inv);
+                    const T sum = add_weighted(residual[base + d], w[d], y);
+        )";
+        source += Scale ? "out[base + d] = sum * scale[0];" : "out[base + d] = sum;";
+        source += "}}\n";
+        if constexpr (Next) {
+            inputs.emplace_back("w2");
+            outputs.emplace_back("normed");
+            source += R"(
+                // The preceding stores also publish the residual to the
+                // caller. Synchronize before the reducer reads other lanes.
+                __syncthreads();
+                const float inv2 = inv_rms(out, __int_as_float(Eps2Bits));
+                for (uint32_t i = tid * reads; i < dim; i += 1024u) {
+                    #pragma unroll
+                    for (uint32_t j = 0; j < reads; ++j) {
+                        const uint32_t d = i + j;
+                        const T y = (T)((float)out[base + d] * inv2);
+                        normed[base + d] = w2[d] * y;
+                    }
+                }
+            )";
+        }
+        return mlx::core::fast::hip_kernel(
+            !Scale ? "mlxcel_gemma_norm_add_norm_hip" :
+            Next ? "mlxcel_gemma_norm_add_scale_norm_hip" :
+                   "mlxcel_gemma_norm_add_scale_hip",
+            inputs, outputs, source);
+    }();
+    return kernel;
+}
+#endif
+
+constexpr KernelPorts add_norm_ports{
+    .cuda = add_norm_kernel,
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    .rocm = hip_norm_kernel<false, true>,
+#endif
+};
+constexpr KernelPorts add_scale_ports{
+    .cuda = add_scale_kernel,
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    .rocm = hip_norm_kernel<true, false>,
+#endif
+};
+constexpr KernelPorts add_scale_norm_ports{
+    .cuda = add_scale_norm_kernel,
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    .rocm = hip_norm_kernel<true, true>,
+#endif
+};
+
 // Lanes and vectors per lane for a row of `dim` elements in 16-byte vectors,
 // chosen exactly as MLX's `dispatch_num_chunks` chooses them for
 // `rms_norm_small` (mlx/backend/cuda/rms_norm.cu), so that `sumsq` adds the
@@ -482,6 +611,10 @@ mlx::core::fast::CustomKernelFunction& add_scale_norm_kernel() {
 // vectors. An earlier version summed over 672 one-vector lanes, which moved
 // the last bit of a normalizer at some rows.
 std::pair<int, int> launch_shape(int dim, int n_reads) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    // A fixed 512 or 256 threads, selected by per_thread_vectors.
+    return {256, 2};
+#else
     const int nvec = (dim + n_reads - 1) / n_reads;
     if (dim <= n_reads * 64) {
         return {64, 1};
@@ -493,6 +626,7 @@ std::pair<int, int> launch_shape(int dim, int n_reads) {
         return {64, nvec / 64};
     }
     return {128, (nvec + 127) / 128};
+#endif
 }
 
 // Vectors per thread for `rows` rows: one (a thread per vector) for decode-
@@ -543,8 +677,17 @@ bool eligible(
     if (dim <= 0 || dim % 8 != 0 || dim > 8192 || h.size() == 0) {
         return false;
     }
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    constexpr bool hip = true;
+#else
+    constexpr bool hip = false;
+#endif
+    if (hip && (!h.flags().row_contiguous || !residual.flags().row_contiguous ||
+                h.size() / dim > std::numeric_limits<int>::max() / 512)) {
+        return false;
+    }
     for (const auto* a : same_dtype) {
-        if (a->dtype() != t) {
+        if (a->dtype() != t || (hip && !a->flags().row_contiguous)) {
             return false;
         }
     }
@@ -554,8 +697,18 @@ bool eligible(
 } // namespace
 
 bool gemma_norm_fused_available() {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    static const bool enabled = [] {
+        const char* v = std::getenv("MLXCEL_GEMMA_FUSED_NORMS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+#endif
     return mlx::core::default_device() == mlx::core::Device::gpu &&
-        mlx::core::cu::is_available();
+        has_kernel_port(add_norm_ports) && has_kernel_port(add_scale_ports) &&
+        has_kernel_port(add_scale_norm_ports);
 }
 
 std::vector<mlx::core::array> gemma_norm_add_norm(
@@ -590,7 +743,8 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
         {"Eps1Bits", float_bits(eps1)},
         {"Eps2Bits", float_bits(eps2)},
     };
-    return add_norm_kernel()(
+    return select_kernel_port(
+        "gemma_norm_add_norm", "separate Gemma ops", add_norm_ports)(
         {h, residual, w1, w2},
         {h.shape(), h.shape()},
         {h.dtype(), h.dtype()},
@@ -630,7 +784,8 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
         {"PerThread", per_thread},
         {"EpsBits", float_bits(eps)},
     };
-    return add_scale_kernel()(
+    return select_kernel_port(
+        "gemma_norm_add_scale", "separate Gemma ops", add_scale_ports)(
         {h, residual, w, mlx::core::reshape(scale, {1})},
         {h.shape()},
         {h.dtype()},
@@ -674,7 +829,8 @@ std::vector<mlx::core::array> gemma_norm_add_scale_norm(
         {"EpsBits", float_bits(eps)},
         {"Eps2Bits", float_bits(eps2)},
     };
-    return add_scale_norm_kernel()(
+    return select_kernel_port(
+        "gemma_norm_add_scale_norm", "separate Gemma ops", add_scale_norm_ports)(
         {h, residual, w, mlx::core::reshape(scale, {1}), w2},
         {h.shape(), h.shape()},
         {h.dtype(), h.dtype()},

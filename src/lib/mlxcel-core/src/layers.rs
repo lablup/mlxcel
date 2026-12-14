@@ -1503,7 +1503,7 @@ fn gemma_fused_norms_available() -> bool {
 
 /// Whether `MLXCEL_HEAD_NORM_ROPE` leaves the fused per-head norm + RoPE on
 /// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
-fn head_norm_rope_enabled() -> bool {
+pub(crate) fn head_norm_rope_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
@@ -1535,7 +1535,7 @@ pub enum HeadRope<'a> {
 /// are fine) and token `t` of row `b` sits at position `offsets[b] + t`:
 /// batched decode at `L = 1`, or a uniform prefill chunk. The rounding follows
 /// `fast::rms_norm` and `fast::rope` (see `head_norm_rope.cpp`). `None` when
-/// the kernel cannot run or the inputs are not eligible (non-CUDA backend,
+/// the kernel cannot run or the inputs are not eligible (unsupported backend,
 /// head wider than 512, `MLXCEL_HEAD_NORM_ROPE=0`); the caller then runs the
 /// separate ops.
 ///
@@ -1565,7 +1565,7 @@ pub fn head_norm_rope_batched(
         || k_norm.keep_input_dtype
         || q_norm.eps != k_norm.eps
         || !head_norm_rope_enabled()
-        || !gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+        || !gpu_port_available(&PORTED, ffi::head_norm_rope_available)
     {
         return None;
     }

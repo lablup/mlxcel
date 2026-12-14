@@ -167,3 +167,26 @@ fn affine_layout_candidates_leave_out_layouts_the_launcher_would_replace() {
         vec![21, 41, 81, 161, 321]
     );
 }
+
+#[test]
+fn hip_head_tuning_rejects_fixed_or_unsupported_layouts() {
+    let mut heads = [64, 128, 256, 512, 768]
+        .map(|dim| AttnGeometry { hq: 8, hkv: 2, dim })
+        .to_vec();
+    let mut width = Some(5376);
+    let mut unsupported = heads.clone();
+    assert!(hip_norm_shapes(&mut unsupported, &mut width, false, false).is_err());
+    hip_norm_shapes(&mut heads, &mut width, true, false).unwrap();
+    assert_eq!(
+        heads.iter().map(|g| g.dim).collect::<Vec<_>>(),
+        [128, 256, 512]
+    );
+    assert_eq!(width, None);
+    width = Some(5376);
+    hip_norm_shapes(&mut heads, &mut width, false, true).unwrap();
+    assert!(heads.is_empty());
+    assert_eq!(width, Some(5376));
+    for w in [0, 9, 8200] {
+        assert!(hip_norm_shapes(&mut heads, &mut Some(w), false, true).is_err());
+    }
+}

@@ -516,6 +516,10 @@ bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slic
     return true;
 }
 
+bool head_norm_rope_available() {
+    return mlxcel::turbo::head_norm_rope_available();
+}
+
 bool head_norm_rope_batched(
     const MlxArray& q,
     const MlxArray& k,
