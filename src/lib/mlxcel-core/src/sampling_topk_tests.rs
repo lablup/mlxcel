@@ -16,8 +16,7 @@
 //! (`src/lib/mlxcelverse/kernels/sampling_topk.h`), reached through
 //! `fused_sample` as production reaches it. Every row of a launch carries the
 //! same logits and draws with its own Philox counter, so one launch is many
-//! independent draws. CUDA only: elsewhere `fused_sample` routes these
-//! configurations to other samplers and the tests return early.
+//! independent draws. Run on wave32 HIP with MLXCEL_SAMPLING_TOPK=1.
 
 use super::*;
 
@@ -26,7 +25,18 @@ const ROWS: usize = 2048;
 const LAUNCHES: usize = 4;
 
 fn kernel_here() -> bool {
-    crate::cuda_arch::cuda_compute_capability().is_some()
+    let enabled = |name: &str, default| {
+        std::env::var(name).map_or(default, |v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+    };
+    let cuda = crate::cuda_arch::cuda_compute_capability().is_some();
+    (cuda || ffi::rocm_device_warp_size() == 32)
+        && enabled("MLXCEL_SAMPLING_TOPK", cuda)
+        && enabled("MLXCEL_SAMPLING_REJECTION", true)
 }
 
 fn logits_row(seed: u64) -> Vec<f32> {
@@ -103,8 +113,9 @@ fn chi_square_critical(df: f64) -> f64 {
 /// candidates of different slices are merged, in f32 and bf16.
 #[test]
 fn topk_kernel_draws_from_the_joint_support() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
     if !kernel_here() {
-        eprintln!("SKIPPED: the top-k sampling kernel is CUDA only");
+        eprintln!("SKIPPED: top-k kernel unavailable or disabled");
         return;
     }
     random_seed(3650);
@@ -182,8 +193,9 @@ fn topk_kernel_draws_from_the_joint_support() {
 /// The draw is a function of the key: reseeding repeats it.
 #[test]
 fn topk_kernel_repeats_under_a_seed() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
     if !kernel_here() {
-        eprintln!("SKIPPED: the top-k sampling kernel is CUDA only");
+        eprintln!("SKIPPED: top-k kernel unavailable or disabled");
         return;
     }
     let row = logits_row(5);
@@ -208,8 +220,11 @@ fn topk_kernel_repeats_under_a_seed() {
 /// Gemma's 262144.
 #[test]
 fn topk_merge_path_draws_what_the_full_sort_draws() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
     if !kernel_here() {
-        eprintln!("skipping topk_merge_path_draws_what_the_full_sort_draws: needs CUDA");
+        eprintln!(
+            "skipping topk_merge_path_draws_what_the_full_sort_draws: top-k kernel unavailable or disabled"
+        );
         return;
     }
     for &(vocab, rows, fine) in &[
@@ -257,6 +272,95 @@ fn topk_merge_path_draws_what_the_full_sort_draws() {
                 merged, sorted,
                 "vocab {vocab}, fine {fine}, top_k {top_k}, top_p {top_p}, min_p {min_p}"
             );
+        }
+    }
+}
+
+/// A draw from a row whose only finite candidates straddle a slice boundary
+/// must exclude the higher token IDs on a tie. Verify dispatch independently
+/// of output correctness so a fallback cannot pass the positive controls.
+#[test]
+fn topk_dispatch_and_masked_ties() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
+    if crate::cuda_arch::cuda_compute_capability().is_none() && ffi::rocm_device_warp_size() == 0 {
+        return;
+    }
+    for (vocab, batch, k) in [
+        (4097usize, 4usize, 1i32),
+        (32768, 1, 2),
+        (131072, 4, 8),
+        (262144, 16, 40),
+        (8193, 16, 64),
+        (8193, 4, 65),
+        (262145, 1, 8),
+    ] {
+        let mut row = vec![f32::NEG_INFINITY; vocab];
+        let start = vocab - 80;
+        row[start..].fill(0.0);
+        let logits = tile(
+            &from_slice_f32(&row, &[1, vocab as i32]),
+            &[batch as i32, 1],
+        );
+        reset_sampling_dispatch();
+        let tokens = fused_sample(&logits, 1.0, k, 0.95, 0.0);
+        let bytes = array_to_raw_bytes(&tokens);
+        let report = sampling_dispatch_recorded_report();
+        let expected = kernel_here() && (2..=64).contains(&k) && vocab <= 262144;
+        assert_eq!(
+            report.contains("top-k kernel:"),
+            expected,
+            "k={k}, vocab={vocab}, {report}"
+        );
+        assert_eq!(bytes.len(), batch * 4);
+        if expected {
+            for token in bytes.chunks_exact(4) {
+                let id = u32::from_le_bytes(token.try_into().unwrap()) as usize;
+                assert!((start..start + k as usize).contains(&id), "k={k}, id={id}");
+            }
+        }
+    }
+    reset_sampling_dispatch();
+}
+
+/// Run in separate processes with MLXCEL_SAMPLING_TOPK=0 and =1, then
+/// vary MLXCEL_ROCM_TOPK_CHUNK between 2048 and 4096. Synchronization here
+/// measures completed calls, never part of the production sampler.
+#[test]
+#[ignore = "requires an idle wave32 device and explicit sampler settings"]
+fn topk_hip_timing() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
+    assert_eq!(ffi::rocm_device_warp_size(), 32);
+    let base = logits_row(3993);
+    for vocab in [32768, 131072, 262144] {
+        let row: Vec<_> = base.iter().copied().cycle().take(vocab).collect();
+        for batch in [1, 4, 16] {
+            let logits = tile(&from_slice_f32(&row, &[1, vocab as i32]), &[batch, 1]);
+            eval(&logits);
+            for k in [1, 64] {
+                random_seed(3993);
+                reset_sampling_dispatch();
+                let sample = || eval(&fused_sample(&logits, 1.0, k, 0.95, 0.0));
+                for _ in 0..5 {
+                    sample();
+                }
+                reset_peak_memory();
+                let mut us = [0_u128; 5];
+                for elapsed in &mut us {
+                    let start = std::time::Instant::now();
+                    for _ in 0..20 {
+                        sample();
+                    }
+                    *elapsed = start.elapsed().as_micros() / 20;
+                }
+                let mut sorted = us;
+                sorted.sort_unstable();
+                eprintln!(
+                    "batch={batch} vocab={vocab} k={k} us={us:?} median={} peak_bytes={} {}",
+                    sorted[2],
+                    get_peak_memory(),
+                    sampling_dispatch_recorded_report()
+                );
+            }
         }
     }
 }

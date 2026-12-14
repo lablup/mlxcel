@@ -25,6 +25,9 @@ MLX_API bool is_available();
 // (lablup/mlxcel#2147).
 MLX_API int device_warp_size();
 
+// Check cached device limits without querying free memory on a decode step.
+MLX_API bool supports_kernel_block(int threads, int shared_bytes);
+
 // Deterministic bump arena (shared decode/train region). Opt-in for future
 // HIP-graph train capture — does NOT enable graphs by itself.
 // capacity_bytes: backing HBM region; returns false on alloc failure.

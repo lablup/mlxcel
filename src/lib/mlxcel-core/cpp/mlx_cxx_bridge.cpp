@@ -18,7 +18,7 @@
 #endif
 
 #include "sampling.h" // Gumbel-max categorical sampling kernel (#900).
-#include "sampling_topk.h" // small-top-k filtered sampling (CUDA).
+#include "sampling_topk.h" // small-top-k filtered sampling (CUDA and HIP).
 #include "sampling_rejection.h" // Dual-pivot rejection sampling kernel (#901).
 
 #include <cctype>
@@ -6263,7 +6263,7 @@ static bool gumbel_sample_applies(
 
 // Whether a stochastic draw takes the small-top-k kernel
 // (`sampling_topk.h`): `2 <= top_k <= 64` with any top-p / min-p, on a
-// backend with the port (CUDA), unless `MLXCEL_SAMPLING_TOPK` is off or
+// backend with the port (CUDA or opt-in HIP), unless `MLXCEL_SAMPLING_TOPK` is off or
 // `MLXCEL_SAMPLING_REJECTION` is falsy (that switch promises the stock
 // `argpartition` chain bit for bit, which this kernel does not draw). With
 // top-k and top-p both active the kernel keeps the joint support, the
@@ -6280,7 +6280,9 @@ static bool sampling_topk_applies(
         }
         const char* raw = std::getenv("MLXCEL_SAMPLING_TOPK");
         if (raw == nullptr) {
-            return true;
+            // Keep the existing ROCm policy until serving benchmarks
+            // establish a crossover over the rejection and chain paths.
+            return mlxcel::gpu_kernel_backend() != mlxcel::GpuKernelBackend::Rocm;
         }
         std::string v(raw);
         for (auto& c : v) {
@@ -7246,7 +7248,7 @@ static std::unique_ptr<MlxArray> fused_sample_impl(
 
     // Small top-k (2..64), with or without top-p / min-p: the k candidates
     // and the row's normalizer decide the draw, so no sort of the row and no
-    // rejection rounds (CUDA). Joint support, like the rejection kernel.
+    // rejection rounds (CUDA and HIP). Joint support, like the rejection kernel.
     if (sampling_topk_applies(x, temperature, top_k)) {
         if (sampling_dispatch_is_new(SAMPLING_DISPATCH_TOPK_KERNEL)) {
             std::ostringstream os;
