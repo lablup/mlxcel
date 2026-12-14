@@ -236,7 +236,7 @@ See [Image generation](docs/image-generation.md) for the registered families, pe
 
 ### Generate music
 
-`mlxcel generate-music` writes a song as a 48 kHz stereo WAV from a description and optional lyrics. Both server entry points serve the same model at `POST /v1/audio/music` behind `--music-model`.
+`mlxcel generate-music` writes a song as a 48 kHz stereo WAV from a description and optional lyrics. Both server entry points serve the same model at `POST /v1/audio/music` behind `--music-model`, and can stream the audio while the song is written.
 
 ```bash
 mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \

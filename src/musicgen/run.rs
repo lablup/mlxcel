@@ -197,7 +197,8 @@ fn normalize(
     Ok(level)
 }
 
-struct ReleaseCache;
+/// Gives MLX's buffer cache back at the end of its scope.
+pub(super) struct ReleaseCache;
 
 impl Drop for ReleaseCache {
     fn drop(&mut self) {

@@ -30,14 +30,18 @@ use crate::models::embedding_test_support::mlx_test_guard;
 use crate::musicgen::testing::{STUB, StubModel, stub_checkpoint};
 use crate::musicgen::{
     FAMILIES, GeneratedMusic, InvalidMusicRequest, MusicControl, MusicError, MusicFamily,
-    MusicGenerationModel, MusicLoadOptions, MusicOutput, MusicProgress, MusicRequest,
-    validate_request,
+    MusicGenerationModel, MusicLoadOptions, MusicOutput, MusicProgress, MusicRequest, MusicSink,
+    StreamedMusic, validate_request,
 };
 use crate::server::audio_model::AudioModelError;
+use crate::server::audio_reply::AudioReply;
 use crate::server::config::EmbeddingServingMode;
 use crate::server::music_model::{MusicModelProvider, MusicWorkerProvider};
 use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig, create_app};
 use crate::tokenizer::MlxcelTokenizer;
+
+#[path = "music_stream_tests.rs"]
+mod stream;
 
 const ID: &str = "stub-music";
 
@@ -120,6 +124,11 @@ impl MusicModelProvider for Recorder {
         }
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         Err(AudioModelError::Cancelled)
+    }
+
+    fn stream(&self, request: MusicRequest) -> Result<AudioReply, AudioModelError> {
+        self.requests.lock().expect("lock").push(request);
+        Err(self.reply.expect("an error to answer with")())
     }
 
     fn shutdown_and_wait(&self, _timeout: Duration) -> anyhow::Result<()> {
@@ -379,6 +388,18 @@ impl MusicGenerationModel for Slow {
             assert!(started.elapsed() < Duration::from_secs(20), "not cancelled");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn stream(
+        &mut self,
+        request: &MusicRequest,
+        control: MusicControl<'_>,
+        sink: MusicSink<'_>,
+    ) -> Result<StreamedMusic, MusicError> {
+        if request.prompt == "wait" {
+            self.generate(request, control)?;
+        }
+        StubModel::default().stream(request, control, sink)
     }
 }
 

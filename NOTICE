@@ -1010,6 +1010,11 @@ The loudness measurement in src/audio/loudness.rs and the soft clip in
 src/audio/soft_clip.rs are derived from acemusic/audio_output.py of the same
 commit, under the same license.
 
+The windows and the crossfade in src/audio/crossfade_timeline.rs, their tests
+and the streaming mode in src/musicgen/ace_music/streaming.rs follow
+acemusic/timeline.py, acemusic/pipeline.py and src/tests/test_timeline.py of
+the same commit, under the same license.
+
 The audio decoder under src/musicgen/ace_music/decoder/ and its fixture
 generator under tests/fixtures/ace_music_decoder/ are derived from the MLX
 backend of ACE-Music-V1-Flash

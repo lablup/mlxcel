@@ -17,9 +17,11 @@
 //! The body is checked here, before any work reaches the worker. The song runs
 //! on the blocking pool through the provider; the worker makes one at a time.
 //! When the client disconnects, axum drops this handler's future, and with it
-//! the guard that cancels the work.
+//! the guard that cancels the work. A streamed song is read from its own reply
+//! body, and dropping that cancels it.
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderName, header};
 use axum::response::{IntoResponse, Response};
@@ -30,7 +32,9 @@ use crate::audio::encode_wav_pcm16;
 use crate::imagegen::run::random_seed;
 use crate::musicgen::MusicRequest;
 use crate::server::AppState;
+use crate::server::audio_reply::AudioReply;
 use crate::server::model_provider::CancelOnDrop;
+use crate::server::music_model::MusicModelProvider;
 use crate::server::types::ErrorResponse;
 
 /// Message of the `501` returned while no music model is loaded.
@@ -59,6 +63,7 @@ struct MusicBody {
     use_score: Option<bool>,
     score: Option<String>,
     steps: Option<u32>,
+    stream: Option<bool>,
 }
 
 impl MusicBody {
@@ -101,25 +106,32 @@ pub async fn audio_music(State(state): State<AppState>, Json(body): Json<Value>)
             provider.model_id()
         ));
     }
+    let stream = body.stream.unwrap_or(false);
     let request = body.into_request();
     if let Err(error) = provider.validate(&request) {
         return invalid_request(error.to_string());
     }
 
+    if stream {
+        return stream_music(&state, provider.as_ref(), request).await;
+    }
     let started = std::time::Instant::now();
     let cancel = CancelOnDrop::default();
     let cancelled = cancel.token();
     let result = tokio::task::spawn_blocking(move || {
         provider.generate(request, cancelled).map(|music| {
-            let song = &music.output;
+            let (seed, song) = (music.seed, music.output);
+            let tokens = song.tokens.len();
             let wav = encode_wav_pcm16(&song.samples, song.sample_rate, song.channels);
-            (music.seed, song.tokens.len(), wav)
+            drop(song);
+            // Copies the file, so not on the runtime's own threads.
+            (seed, tokens, AudioReply::finished(&wav))
         })
     })
     .await;
     drop(cancel);
     match result {
-        Ok(Ok((seed, tokens, wav))) => {
+        Ok(Ok((seed, tokens, reply))) => {
             let elapsed = started.elapsed().as_millis() as u64;
             state.metrics.record_request(0, 0, elapsed);
             let headers = [
@@ -127,7 +139,7 @@ pub async fn audio_music(State(state): State<AppState>, Json(body): Json<Value>)
                 (SEED_HEADER, seed.to_string()),
                 (TOKENS_HEADER, tokens.to_string()),
             ];
-            (headers, wav).into_response()
+            (headers, Body::new(reply)).into_response()
         }
         Ok(Err(error)) => super::audio::audio_model_error_response(error).into_response(),
         Err(error) => {
@@ -135,6 +147,39 @@ pub async fn audio_music(State(state): State<AppState>, Json(body): Json<Value>)
             ErrorResponse::internal_server_error("music generation failed").into_response()
         }
     }
+}
+
+/// Answer with the song's PCM while it is made. The reply starts with the first
+/// audio, so an error before it has its status; a later one breaks the
+/// connection off.
+async fn stream_music(
+    state: &AppState,
+    provider: &dyn MusicModelProvider,
+    request: MusicRequest,
+) -> Response {
+    let started = std::time::Instant::now();
+    let seed = request.seed;
+    let mut reply = match provider.stream(request) {
+        Ok(reply) => reply,
+        Err(error) => return super::audio::audio_model_error_response(error).into_response(),
+    };
+    let format = match reply.started().await {
+        Ok(format) => format,
+        Err(error) => return super::audio::audio_model_error_response(error).into_response(),
+    };
+    let metrics = state.metrics.clone();
+    let reply = reply.on_complete(move || {
+        metrics.record_request(0, 0, started.elapsed().as_millis() as u64);
+    });
+    let content_type = format!(
+        "audio/pcm;rate={};channels={}",
+        format.sample_rate, format.channels
+    );
+    let headers = [
+        (header::CONTENT_TYPE, content_type),
+        (SEED_HEADER, seed.to_string()),
+    ];
+    (headers, Body::new(reply)).into_response()
 }
 
 #[cfg(test)]

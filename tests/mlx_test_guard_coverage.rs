@@ -407,6 +407,7 @@ fn unrelated() {
 // when a helper hides all the MLX calls from the test body.
 const CPU_ONLY_AUDIO: &[&str] = &[
     "audio/config.rs",
+    "audio/crossfade_timeline_tests.rs",
     "audio/feature_extractor.rs",
     "audio/fft.rs",
     "audio/gemma3n/feature_extractor.rs",

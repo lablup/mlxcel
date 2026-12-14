@@ -19,7 +19,7 @@ use super::driver::write_song;
 use super::driver_test_support::{Characters, END, FIRST_MUSIC, Pass, Scripted, TURN_END};
 use super::request::{Prepared, SongRequest};
 use super::tokens::{MUSIC_CODES, TokenIds};
-use super::{FinishReason, Song, SongStage, StageError, StagePoint};
+use super::{FinishReason, Song, SongStage, StageError};
 use crate::musicgen::stage_decode::TextCodec;
 
 const PLAN: &str = "<think>\nbpm: 96\ncaption: calm\nduration: 60\nkeyscale: C major\n\
@@ -523,11 +523,11 @@ fn a_caller_cancels_before_any_evaluation() {
         (SongStage::Music, 2),
     ] {
         let mut model = Scripted::new(&[Pass::Text(PLAN), Pass::Codes(&[1, 2, 3])]);
-        let last = StagePoint { stage, tokens };
+        let last = (stage, tokens);
         let mut seen = Vec::new();
         let error = write_song(&mut model, &Characters, &ids(), &prepared, &mut |point| {
-            seen.push(point);
-            if point == last {
+            seen.push((point.stage, point.tokens));
+            if seen.last() == Some(&last) {
                 return Err(StageError::Cancelled);
             }
             Ok(())
@@ -535,7 +535,30 @@ fn a_caller_cancels_before_any_evaluation() {
         .expect_err("cancelled");
         assert_eq!(error, StageError::Cancelled);
         assert_eq!(seen.last(), Some(&last));
-        let of_stage = seen.iter().filter(|point| point.stage == stage).count();
+        let of_stage = seen.iter().filter(|point| point.0 == stage).count();
         assert_eq!(of_stage, tokens + 1);
     }
+}
+
+/// While the music stage runs, the caller gets the codes and the condition the
+/// finished song has.
+#[test]
+fn the_music_can_be_followed_while_it_is_written() {
+    let prepared = Prepared::new(&request()).expect("request");
+    let mut model = Scripted::new(&[Pass::Text(PLAN), Pass::Codes(&[1, 2, 3])]);
+    let (mut codes, mut conditions) = (Vec::new(), Vec::new());
+    let song = write_song(&mut model, &Characters, &ids(), &prepared, &mut |point| {
+        assert_eq!(point.music.is_some(), point.stage == SongStage::Music);
+        if let Some(music) = point.music {
+            codes.extend(music.codes_from(codes.len())?);
+            assert_eq!(codes.len(), point.tokens);
+            assert_eq!(music.codes_from(point.tokens + 1), Ok(Vec::new()));
+            conditions.push(music.condition.clone());
+        }
+        Ok(())
+    })
+    .expect("a song");
+    assert_eq!(codes, song.codes);
+    assert_eq!(codes, [1, 2, 3]);
+    assert_eq!(conditions, vec![song.condition; 4]);
 }
