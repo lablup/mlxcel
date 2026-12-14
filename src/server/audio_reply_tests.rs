@@ -208,7 +208,11 @@ async fn a_broken_reply_is_logged_unless_the_caller_gets_the_error() {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let dispatch = tracing::Dispatch::new(subscriber);
+    // With one subscriber alive, a test on another thread that logs the line
+    // first would turn it off for the whole process.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
     // Bytes sent, whether the caller has seen the start, whether the worker
     // exits, and whether the log says so.
     for (bytes, started, exits, logged) in [
