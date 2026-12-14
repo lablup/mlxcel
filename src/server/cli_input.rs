@@ -1554,13 +1554,15 @@ pub fn resolve_max_num_batched_tokens(
     Ok(Some(budget))
 }
 
-/// Prefill-queue bound when `--max-queue-depth` is not given: 32, or the slot
-/// count when that is larger. A closed-loop client at concurrency `--parallel`
-/// resubmits a whole wave at once, and with a bound below the slot count the
-/// overflow was refused with 503 while slots stood free (`--parallel 64` at
-/// c=64 lost 222 of 256 requests).
+/// Prefill-queue bound when `--max-queue-depth` is not given: 1024, or the
+/// slot count when that is larger. SGLang and llama-server let requests beyond
+/// the slots wait for one instead of refusing them, and a queued request holds
+/// little more than its prompt. A bound near the slot count refused the
+/// overflow with 503 while the server was working through it: at 16 slots
+/// (`--gpu-memory-utilization 0.5`) and c=64, a bound of 32 refused 216 of 256
+/// requests.
 pub fn default_max_queue_depth(slots: usize) -> usize {
-    32usize.max(slots)
+    1024usize.max(slots)
 }
 
 /// Resolve b10621's `--parallel` value domain (#1472), without the model.

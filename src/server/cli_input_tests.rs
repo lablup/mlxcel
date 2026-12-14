@@ -3476,30 +3476,30 @@ fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
     );
 }
 
-/// Without `--max-queue-depth` the prefill queue holds at least one wave of
-/// `--parallel` requests; an explicit value is kept as given, smaller or not.
+/// Without `--max-queue-depth` the prefill queue holds 1024 requests, or the
+/// slot count when that is larger; an explicit value is kept as given.
 #[test]
 fn max_queue_depth_defaults_to_the_slot_count_when_that_is_larger() {
     let mut wide = sample_input();
     wide.max_batch_size = None;
-    wide.n_parallel = 64;
+    wide.n_parallel = 2048;
     wide.max_queue_depth = None;
     let startup = wide.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 64);
+    assert_eq!(startup.max_queue_depth, 2048);
 
     let mut narrow = sample_input();
     narrow.max_batch_size = None;
     narrow.n_parallel = 8;
     narrow.max_queue_depth = None;
     let startup = narrow.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 32);
+    assert_eq!(startup.max_queue_depth, 1024);
 
     let mut batch = sample_input();
-    batch.max_batch_size = Some(48);
+    batch.max_batch_size = Some(1536);
     batch.n_parallel = 4;
     batch.max_queue_depth = None;
     let startup = batch.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 48);
+    assert_eq!(startup.max_queue_depth, 1536);
 
     let mut explicit = sample_input();
     explicit.max_batch_size = None;
