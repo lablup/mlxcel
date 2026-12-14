@@ -22,6 +22,7 @@
 
 use fancy_regex::Regex;
 
+use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 use crate::server::types::request::Tool;
 
@@ -60,8 +61,35 @@ fn tagged_calls(
     format: ToolCallFormat,
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
 ) -> Option<ToolCallParseResult> {
-    let (prefix, mut tail) = text.split_once(open)?;
-    let mut result = ToolCallParseResult::none(prefix.to_string());
+    let start = text.find(open)?;
+    Some(tagged_calls_at(
+        text,
+        start,
+        open,
+        close,
+        format,
+        parse,
+        |content, gap| content.push_str(gap),
+    ))
+}
+
+/// [`tagged_calls`] from the `open` at byte `start`: text before it is
+/// prose, even when it holds an earlier `open`. Each prose gap (before,
+/// between and after the call regions) goes through `push_prose` in order,
+/// so a format can filter it without matching across a removed region.
+fn tagged_calls_at(
+    text: &str,
+    start: usize,
+    open: &str,
+    close: &str,
+    format: ToolCallFormat,
+    parse: impl Fn(&str) -> Option<ParsedToolCall>,
+    mut push_prose: impl FnMut(&mut String, &str),
+) -> ToolCallParseResult {
+    let prefix = &text[..start];
+    let mut tail = &text[start + open.len()..];
+    let mut result = ToolCallParseResult::none(String::new());
+    push_prose(&mut result.content, prefix);
     result.format = Some(format);
     loop {
         let (body, after) = match tail.split_once(close) {
@@ -98,15 +126,15 @@ fn tagged_calls(
             }
         }
         if let Some((prose, next)) = after.split_once(open) {
-            result.content.push_str(prose);
+            push_prose(&mut result.content, prose);
             tail = next;
         } else {
-            result.content.push_str(after);
+            push_prose(&mut result.content, after);
             break;
         }
     }
     result.content = result.content.trim().to_string();
-    Some(result)
+    result
 }
 
 /// Parse a single Hermes-format JSON object.
@@ -397,7 +425,8 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
 /// Try parsing Functionary v3.1 format:
 /// `<function=fn_name>{"key": "val"}</function>`
 pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
-    let (_, first) = text.split_once("<function=")?;
+    let start = text.find("<function=")?;
+    let first = &text[start + "<function=".len()..];
     // Qwen3-Coder uses the same header with XML parameters (or no parameters).
     if let Some((header, body)) = first.split_once('>') {
         let body = body.trim_start();
@@ -408,8 +437,20 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
             return None;
         }
     }
-    let mut result = tagged_calls(
+    functionary_v31_from(text, start)
+}
+
+/// Functionary v3.1 blocks from the `<function=` at byte `start`; text
+/// before it is prose. The content drops what the stream filter suppresses
+/// outside the blocks: `<tool_call>` wrappers and the blocks they hold, and
+/// later-family call regions ([`push_qwen_prose`]). Each gap between blocks
+/// is filtered on its own, carrying an open wrapper or region into the next
+/// gap, so no marker is matched across a block the stream suppresses.
+pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallParseResult> {
+    let mut gap_end = GapEnd::Open;
+    Some(tagged_calls_at(
         text,
+        start,
         "<function=",
         "</function>",
         ToolCallFormat::FunctionaryV31,
@@ -417,14 +458,8 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
             let (name, arguments) = body.split_once('>')?;
             object_call(name, arguments)
         },
-    )?;
-    result.content = result
-        .content
-        .replace("<tool_call>", "")
-        .replace("</tool_call>", "")
-        .trim()
-        .to_string();
-    Some(result)
+        |content, gap| gap_end = push_qwen_prose_after(content, gap, gap_end),
+    ))
 }
 
 fn object_call(name: &str, arguments: &str) -> Option<ParsedToolCall> {
@@ -1250,11 +1285,21 @@ pub(super) const QWEN3_CODER_MAX_PARAMS_PER_CALL: usize = 1024;
 /// by, exactly as in [`try_minimax_m2`]: a `string`-typed parameter keeps its
 /// raw text rather than being guessed into a number or a boolean.
 pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
+    qwen3_coder_from(text, text.find("<function=")?, tools)
+}
+
+/// [`try_qwen3_coder`] from the `<function=` at byte `first`: the openers
+/// before it are prose (#3968).
+pub(super) fn qwen3_coder_from(
+    text: &str,
+    first: usize,
+    tools: Option<&[Tool]>,
+) -> Option<ToolCallParseResult> {
     const WRAP_CLOSE: &str = "</tool_call>";
     let fn_open = "<function=";
     let fn_close = "</function>";
 
-    let mut search = text.find(fn_open)?;
+    let mut search = first;
 
     // Prose before, between and after the call blocks is content, as the
     // stream delivers it (#3951). A bare block runs from `<function=`
@@ -1287,9 +1332,19 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             capped = true;
             break;
         }
-        // An opener inside an earlier block's wrapper (`start < prose`) has
-        // no prose in front of it and no wrapper of its own.
-        let wrapped = start >= prose && push_qwen_prose(&mut content, &text[prose..start]);
+        // An opener inside an earlier block's wrapper, or inside a hidden
+        // later-family region (`start < prose`), has no prose in front of it
+        // and no wrapper of its own.
+        let gap = if start >= prose {
+            push_qwen_prose(&mut content, &text[prose..start])
+        } else {
+            GapEnd::Open
+        };
+        if let GapEnd::Hidden(region) = gap {
+            let region = prose + region;
+            prose = later_family_region_end(&text[region..]).map_or(text.len(), |n| region + n);
+        }
+        let wrapped = gap == GapEnd::Wrapped;
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
@@ -1382,15 +1437,29 @@ pub(super) fn decide_qwen_name(s: &str) -> Option<Option<(String, usize)>> {
     decidable.then(|| match_qwen_name(s))
 }
 
+/// How a prose gap passed to [`push_qwen_prose`] ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GapEnd {
+    /// In ordinary prose.
+    Open,
+    /// Inside an unclosed `<tool_call>`, which wraps the opener that follows
+    /// the gap (or, after the last call, runs to the end of the text as the
+    /// stream's unclosed tool-call block does).
+    Wrapped,
+    /// Inside a later-family call region (Pythonic `<|tool_call_start|>`,
+    /// Llama 3.x `<|python_tag|>`) opened at this byte of the gap and not
+    /// ended within it: the stream suppresses through its end marker
+    /// ([`later_family_region_end`]) or the end of the text.
+    Hidden(usize),
+}
+
 /// Append the prose of `gap`, text outside every Qwen3-Coder call block, to
 /// `content`, dropping what the stream filter suppresses there: a stray
-/// `</tool_call>` and a `<tool_call>...</tool_call>` block that holds no
-/// `<function=` call. Returns whether `gap` ends inside an unclosed
-/// `<tool_call>`, which then wraps the opener that follows `gap` (or, after
-/// the last call, runs to the end of the text as the stream's unclosed
-/// tool-call block does). One pass over the `<` bytes of `gap`, so a reply
-/// full of stray wrapper tags stays linear.
-fn push_qwen_prose(content: &mut String, gap: &str) -> bool {
+/// `</tool_call>`, a `<tool_call>...</tool_call>` block that holds no
+/// `<function=` call, and a Pythonic or Llama 3.x call region through its
+/// end marker (#3968). One pass over the `<` bytes of `gap`, so a reply full
+/// of stray wrapper tags or regions stays linear.
+fn push_qwen_prose(content: &mut String, gap: &str) -> GapEnd {
     const WRAP_OPEN: &str = "<tool_call>";
     const WRAP_CLOSE: &str = "</tool_call>";
     let mut emit = 0;
@@ -1406,16 +1475,50 @@ fn push_qwen_prose(content: &mut String, gap: &str) -> bool {
             content.push_str(&gap[emit..pos]);
             let body = pos + WRAP_OPEN.len();
             let Some(close) = gap[body..].find(WRAP_CLOSE) else {
-                return true;
+                return GapEnd::Wrapped;
             };
             at = body + close + WRAP_CLOSE.len();
+            emit = at;
+        } else if let Some(open) = LATER_FAMILY_OPENERS
+            .iter()
+            .find(|open| tail.starts_with(*open))
+        {
+            content.push_str(&gap[emit..pos]);
+            let body = pos + open.len();
+            let Some(end) = later_family_region_end(&gap[body..]) else {
+                return GapEnd::Hidden(pos);
+            };
+            at = body + end;
             emit = at;
         } else {
             at = pos + 1;
         }
     }
     content.push_str(&gap[emit..]);
-    false
+    GapEnd::Open
+}
+
+/// [`push_qwen_prose`] for a gap that follows a suppressed call block, where
+/// the previous gap ended in `entry`: an open `<tool_call>` wrapper hides the
+/// gap through its `</tool_call>`, and an open later-family region through
+/// its end marker, before ordinary prose resumes.
+fn push_qwen_prose_after(content: &mut String, gap: &str, entry: GapEnd) -> GapEnd {
+    const WRAP_CLOSE: &str = "</tool_call>";
+    let resume = match entry {
+        GapEnd::Open => 0,
+        GapEnd::Wrapped => match gap.find(WRAP_CLOSE) {
+            Some(close) => close + WRAP_CLOSE.len(),
+            None => return GapEnd::Wrapped,
+        },
+        GapEnd::Hidden(_) => match later_family_region_end(gap) {
+            Some(end) => end,
+            None => return GapEnd::Hidden(0),
+        },
+    };
+    match push_qwen_prose(content, &gap[resume..]) {
+        GapEnd::Hidden(at) => GapEnd::Hidden(resume + at),
+        end => end,
+    }
 }
 
 /// Parse all `<parameter=key>value</parameter>` tags inside a Qwen3-Coder
