@@ -1583,13 +1583,25 @@ pub(super) fn qwen3_coder_from(
         };
 
         let body_start = name_start + consumed;
-        let (body, mut end) = match text[body_start..].find(fn_close) {
+        // A wrapped block ends at its wrapper's `</tool_call>`, as the
+        // stream filter's tool-call block does: a `</function>` that is
+        // missing or comes after it does not extend the block, so the text
+        // after the wrapper is prose (#4078). The close is searched only up
+        // to that bound.
+        let limit = if wrapped {
+            text[body_start..]
+                .find(WRAP_CLOSE)
+                .map_or(text.len(), |close| body_start + close)
+        } else {
+            text.len()
+        };
+        let (body, mut end) = match text[body_start..limit].find(fn_close) {
             Some(offset) => (
                 &text[body_start..body_start + offset],
                 body_start + offset + fn_close.len(),
             ),
-            // No closing </function>: take the rest as the body.
-            None => (&text[body_start..], text.len()),
+            // No closing </function>: take the rest of the block as the body.
+            None => (&text[body_start..limit], limit),
         };
         let after = text[end..].trim_start();
         let closed = after.starts_with(WRAP_CLOSE);

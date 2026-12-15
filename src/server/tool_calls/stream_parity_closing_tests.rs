@@ -174,6 +174,49 @@ mod remaining {
         }
     }
 
+    /// Item 1, Qwen3-Coder bodies: a wrapped `<parameter=` block with no
+    /// `</function>` before its `</tool_call>` ends at that close on the
+    /// final parse too, whether its name is declared or not, so the text
+    /// after the wrapper stays in the content; a `</tool_call>` spelled
+    /// inside a parameter ends the block on both paths alike.
+    #[test]
+    fn a_wrapped_parameter_block_without_its_function_close_ends_at_the_wrapper() {
+        let tools = two_tools();
+        for (raw, want, calls) in [
+            (
+                "<tool_call><function=nope><parameter=q>a</parameter></tool_call>r</think>A",
+                "rA",
+                0,
+            ),
+            (
+                "<tool_call><function=get_time><parameter=q>a</parameter></tool_call>rA",
+                "rA",
+                1,
+            ),
+            (
+                "<tool_call><function=nope><parameter=q>a</tool_call>x<tool_call><function=get_time><parameter=q>b</parameter></function></tool_call>y",
+                "xy",
+                1,
+            ),
+            (
+                "<tool_call><function=get_time><parameter=q>a</tool_call>b</parameter></function></tool_call>",
+                "b</parameter></function>",
+                1,
+            ),
+        ] {
+            let (content, reasoning, parsed) = assert_parity(raw, Some(&tools));
+            assert_eq!(content, want, "{raw}");
+            assert_eq!(reasoning, "", "{raw}");
+            assert_eq!(parsed.map(|c| c.len()), Some(calls), "{raw}");
+            for (route, text) in ["chat", "responses", "anthropic"]
+                .into_iter()
+                .zip(final_texts(raw, &tools))
+            {
+                assert_eq!(text, want, "{route}: {raw}");
+            }
+        }
+    }
+
     /// Item 1 bound: wrapped blocks with no `</function>` anywhere, or no
     /// `</tool_call>` anywhere, are each read forward once.
     #[test]
