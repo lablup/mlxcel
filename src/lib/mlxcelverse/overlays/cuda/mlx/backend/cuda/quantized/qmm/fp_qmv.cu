@@ -2020,13 +2020,25 @@ bool mlxcel_nvfp4_w4a4_gemm(
 // reads its own row's scales and the problem's N stops at `rows`.
 namespace cu {
 
+// 0.5 * (1 + tanh(u)) is sigmoid(2u), so the GeGLU's gate factor can come
+// from the hardware exp and a fast divide instead of the accurate `tanhf`,
+// which made the prefill GeGLU quantization compute bound (about 1.7x its
+// read time at 16k rows). The hardware tanh (`tanh.approx.f32`, as FlashInfer's
+// `gelu_tanh_and_mul`) is cheaper still but loses the small negative outputs:
+// 1 + tanh(u) cancels when tanh(u) is near -1, and the logit trace on README.md
+// rose from 12% to 21% decided disagreement with the W16 MLP. The sigmoid form
+// has no cancellation; exp(-2u) overflowing to inf gives exactly 0.
+__device__ __forceinline__ float gelu_tanh_gate_fast(float u) {
+  return __fdividef(1.0f, 1.0f + __expf(-2.0f * u));
+}
+
 constexpr int quant_static_threads = 128;
 // Four lanes share one 16-value group, four values each, so a decode row's
 // few hundred groups spread over enough warps to hide the load and tanh
 // latency; the group amax is combined with two shuffles.
 constexpr int quant_static_lanes = 4;
 
-template <typename T, bool kGeluMul>
+template <typename T, bool kGeluMul, bool kApproxTanh>
 __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_static(
     const T* __restrict__ a,
     int64_t lda,
@@ -2057,7 +2069,9 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
     for (int j = 0; j < 4; ++j) {
       const float g = static_cast<float>(v[j]);
       const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-      v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
+      const float gate = kApproxTanh ? g * gelu_tanh_gate_fast(inner)
+                                     : 0.5f * g * (1.0f + tanhf(inner));
+      v[j] = static_cast<T>(gate * static_cast<float>(u[j]));
     }
   }
   float bmax = 0.0f;
@@ -2092,7 +2106,7 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
 // computed as above, so the bytes are the same.
 constexpr int quant_rows_threads = 128;
 
-template <typename T, bool kGeluMul>
+template <typename T, bool kGeluMul, bool kApproxTanh>
 __global__ __launch_bounds__(quant_rows_threads) void mlxcel_nvfp4_quant_static_rows(
     const T* __restrict__ a,
     int64_t lda,
@@ -2120,7 +2134,9 @@ __global__ __launch_bounds__(quant_rows_threads) void mlxcel_nvfp4_quant_static_
     for (int j = 0; j < 16; ++j) {
       const float g = static_cast<float>(v[j]);
       const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
-      v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
+      const float gate = kApproxTanh ? g * gelu_tanh_gate_fast(inner)
+                                     : 0.5f * g * (1.0f + tanhf(inner));
+      v[j] = static_cast<T>(gate * static_cast<float>(u[j]));
     }
   }
   float bmax = 0.0f;
@@ -2160,6 +2176,16 @@ static int64_t quant_rows_min() {
   return v;
 }
 
+// MLXCEL_GELU_TANH_APPROX: the GeGLU form computes its gate factor as a
+// sigmoid from the hardware exp (default on; 0 keeps the accurate `tanhf`).
+static bool gelu_tanh_approx() {
+  static const bool v = [] {
+    const char* e = std::getenv("MLXCEL_GELU_TANH_APPROX");
+    return !(e && e[0] == '0');
+  }();
+  return v;
+}
+
 void mlxcel_nvfp4_quant_static(
     const array& a,
     bool gelu_mul,
@@ -2182,6 +2208,7 @@ void mlxcel_nvfp4_quant_static(
   int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
   const int64_t n_rows = a.size() / lda;
   const int64_t rows_min = quant_rows_min();
+  const bool approx = gelu_tanh_approx();
   // Each row starts 32-byte aligned and so does `up_offset`, so the 16-byte
   // loads stay aligned.
   const bool by_rows = rows_min > 0 && n_rows >= rows_min && n_rows <= 65535 &&
@@ -2208,10 +2235,12 @@ void mlxcel_nvfp4_quant_static(
               tiled_cols,
               pad32);
         };
-        if (gelu_mul) {
-          launch(cu::mlxcel_nvfp4_quant_static_rows<T, true>);
+        if (gelu_mul && approx) {
+          launch(cu::mlxcel_nvfp4_quant_static_rows<T, true, true>);
+        } else if (gelu_mul) {
+          launch(cu::mlxcel_nvfp4_quant_static_rows<T, true, false>);
         } else {
-          launch(cu::mlxcel_nvfp4_quant_static_rows<T, false>);
+          launch(cu::mlxcel_nvfp4_quant_static_rows<T, false, false>);
         }
       }
     });
@@ -2239,10 +2268,12 @@ void mlxcel_nvfp4_quant_static(
             tiled_cols,
             pad32);
       };
-      if (gelu_mul) {
-        launch(cu::mlxcel_nvfp4_quant_static<T, true>);
+      if (gelu_mul && approx) {
+        launch(cu::mlxcel_nvfp4_quant_static<T, true, true>);
+      } else if (gelu_mul) {
+        launch(cu::mlxcel_nvfp4_quant_static<T, true, false>);
       } else {
-        launch(cu::mlxcel_nvfp4_quant_static<T, false>);
+        launch(cu::mlxcel_nvfp4_quant_static<T, false, false>);
       }
     }
   });
