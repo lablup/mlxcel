@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `batch_folded_causal_attention`: a multi-row causal prefill on CUDA runs
-//! as one row with the rows' heads side by side, and must give each row
-//! exactly what it gets alone (the GQA pairing survives the fold), also when
-//! a row count that is not a power of two runs as power-of-two pieces.
+//! A CUDA causal prefill must give each row exactly what it gets alone,
+//! whether it folds heads into one row, folds power-of-two pieces, or
+//! keeps the wide single-KV fallback's matrix products separate.
 
 use crate::{causal_attention, concatenate_many, dtype, ffi};
 
@@ -68,4 +67,72 @@ fn a_batched_causal_prefill_matches_each_row_alone() {
             "B={b} Hq={hq} Hkv={hk} L={l} offset={offset} D={d}: the batched causal attention differs from its rows alone"
         );
     }
+}
+
+fn check_wide_single_kv_prefill(ty: i32, rows: i32, keys: i32) {
+    let _device = crate::streams::lock_default_device();
+    if !crate::cuda_is_available() {
+        return;
+    }
+    // A later prefill chunk on GB10 takes the wide FP32 fallback. A single
+    // KV head lets the row-alone QK product flatten the query heads, whereas
+    // a folded batch can select a different split-K reduction.
+    let tensor = |shape: &[i32], seed| {
+        let key = ffi::random_key(seed);
+        // SAFETY: the explicit key outlives the call.
+        let x = unsafe { ffi::random_normal(shape, dtype::FLOAT32, &*key) };
+        ffi::astype(&x, ty)
+    };
+    let q = tensor(&[rows, 8, 96, 512], 13);
+    let k = tensor(&[rows, 1, keys, 512], 77);
+    let v = tensor(&[rows, 1, keys, 512], 491);
+    let out = causal_attention(&q, &k, &v, 0.0625, 0.0, 0);
+    assert_eq!(ffi::array_dtype(&out), ty);
+    assert_eq!(ffi::array_shape(&out), vec![rows, 8, 96, 512]);
+    assert!(
+        bits(&out) == bits(&rows_alone(&q, &k, &v, rows)),
+        "wide single-KV prefill differs from its rows alone (dtype {ty}, B={rows}, K={keys})"
+    );
+}
+
+#[test]
+fn wide_bf16_single_kv_prefill_matches_each_row_alone() {
+    check_wide_single_kv_prefill(dtype::BFLOAT16, 4, 128);
+}
+
+#[test]
+fn wide_f16_single_kv_prefill_matches_each_row_alone() {
+    check_wide_single_kv_prefill(dtype::FLOAT16, 4, 128);
+}
+
+#[test]
+fn wide_prefill_with_a_long_prefix_matches_each_row_alone() {
+    // K exceeds the head dimension. Check nonzero scores and an uneven
+    // batch so the four-row piece and the remaining row must agree on
+    // the causal offset and output layout.
+    check_wide_single_kv_prefill(dtype::BFLOAT16, 5, 513);
+    check_wide_single_kv_prefill(dtype::FLOAT16, 5, 513);
+}
+
+#[test]
+fn zero_query_wide_prefill_matches_each_row_alone() {
+    let _device = crate::streams::lock_default_device();
+    if !crate::cuda_is_available() {
+        return;
+    }
+    // Zero scores remove any dependence on QK reduction order. The
+    // probability/value product must also match the single-row GEMM.
+    let q = ffi::zeros(&[4, 8, 96, 512], dtype::BFLOAT16);
+    let k = ffi::zeros(&[4, 1, 512, 512], dtype::BFLOAT16);
+    let key = ffi::random_key(491);
+    // SAFETY: the key outlives the call.
+    let values = unsafe { ffi::random_normal(&[4, 1, 512, 512], dtype::FLOAT32, &*key) };
+    let v = ffi::astype(&values, dtype::BFLOAT16);
+    let out = causal_attention(&q, &k, &v, 0.0625, 0.0, 0);
+    assert_eq!(ffi::array_dtype(&out), dtype::BFLOAT16);
+    assert_eq!(ffi::array_shape(&out), vec![4, 8, 96, 512]);
+    assert!(
+        bits(&out) == bits(&rows_alone(&q, &k, &v, 4)),
+        "zero-query wide single-KV prefill differs from its rows alone"
+    );
 }

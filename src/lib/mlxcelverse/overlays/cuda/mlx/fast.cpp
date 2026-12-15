@@ -13,6 +13,7 @@
 //     computation and epsilon scalar when out_type is bf16.
 //   - scaled_dot_product_attention() fallback: keep wide-head prefill scores
 //     in float32 through softmax and the value product (lablup/mlxcel#3824).
+//     Preserve row-alone GEMM shapes for single-KV causal batch folding.
 //
 // This patch is CUDA-only -- applied via the overlay system in CMakeLists.txt
 // only when MLX_BUILD_CUDA is set. Metal builds use the unmodified upstream file.
@@ -741,7 +742,8 @@ bool RoPE::is_equivalent(const Primitive& other) const {
 }
 
 /** Computes: O = softmax(Q @ K.T) @ V **/
-array scaled_dot_product_attention(
+static array sdpa_impl(
+    bool preserve_row_products,
     const array& queries,
     const array& keys,
     const array& values,
@@ -855,7 +857,15 @@ array scaled_dot_product_attention(
   auto k = astype(keys, final_type, s);
   auto v = astype(values, final_type, s);
 
-  auto fallback = [scale,
+  // Sharing mask and softmax saves launches but joins B*H*Q*K floats.
+  // Above 1 MiB of FP32 scores per row, avoid that copy by joining only
+  // the half-precision outputs. Both paths keep the same GEMM shapes.
+  constexpr size_t max_shared_scores_per_row = (1 << 20) / sizeof(float);
+  const bool separate_rows = preserve_row_products && k.shape(2) > 0 &&
+      static_cast<size_t>(n_q_heads) * q.shape(2) >
+          max_shared_scores_per_row / k.shape(2);
+  auto fallback = [split_products = preserve_row_products && !separate_rows,
+                   scale,
                    n_q_heads,
                    n_kv_heads,
                    do_causal,
@@ -872,7 +882,24 @@ array scaled_dot_product_attention(
       k = expand_dims(k, 2, s);
       v = expand_dims(v, 2, s);
     }
-    auto scores = matmul(q, swapaxes(k, -1, -2, s), s);
+    // With one KV head, each row alone can flatten its query heads
+    // into a single GEMM. A batched GEMM can reduce in a different order
+    // for both QK and PV, even when the mask and softmax are shared.
+    auto product = [&](const array& lhs, const array& rhs) {
+      if (!split_products) {
+        return matmul(lhs, rhs, s);
+      }
+      const int rows = lhs.shape(0);
+      auto left = split(lhs, rows, 0, s);
+      auto right = split(rhs, rows, 0, s);
+      std::vector<array> parts;
+      parts.reserve(rows);
+      for (int i = 0; i < rows; ++i) {
+        parts.push_back(matmul(left[i], right[i], s));
+      }
+      return concatenate(parts, 0, s);
+    };
+    auto scores = product(q, swapaxes(k, -1, -2, s));
     std::optional<array> has_visible_key;
     if (has_arr_mask || do_causal || window_size > 0) {
       // Mask must be broadcast-compatible with [B, n_q_heads, L_q, L_kv]
@@ -957,7 +984,7 @@ array scaled_dot_product_attention(
       auto stop = scores.shape();
       scores = slice(scores, std::move(start), std::move(stop), s);
     }
-    auto out = matmul(scores, v, s);
+    auto out = product(scores, v);
     if (n_repeats > 1) {
       out = flatten(out, 1, 2, s);
     }
@@ -1055,6 +1082,21 @@ array scaled_dot_product_attention(
   // back to bf16. Keep boolean masks boolean and the output type unchanged.
   if (stream.device == Device::gpu && q.shape(2) > 1 && q.shape(-1) > 128 &&
       (final_type == float16 || final_type == bfloat16)) {
+    if (separate_rows) {
+      const int rows = q.shape(0);
+      auto qs = split(q, rows, 0, stream);
+      auto ks = split(k, rows, 0, stream);
+      auto vs = split(v, rows, 0, stream);
+      std::vector<array> outputs;
+      outputs.reserve(rows);
+      for (int i = 0; i < rows; ++i) {
+        auto result = fallback({astype(qs[i], float32, stream),
+                                astype(ks[i], float32, stream),
+                                astype(vs[i], float32, stream)});
+        outputs.push_back(astype(result[0], final_type, stream));
+      }
+      return concatenate(outputs, 0, stream);
+    }
     for (auto& input : inputs) {
       if (input.dtype() != bool_) {
         input = astype(input, float32, stream);
@@ -1063,6 +1105,38 @@ array scaled_dot_product_attention(
     return astype(fallback(inputs)[0], final_type, stream);
   }
   return fallback(std::move(inputs))[0];
+}
+
+array scaled_dot_product_attention(
+    const array& queries,
+    const array& keys,
+    const array& values,
+    const float scale,
+    int window_size /* = -1 */,
+    const std::string& mask_mode /* = "" */,
+    std::optional<array> mask_arr /* = {} */,
+    const std::optional<array>& sinks /* = {} */,
+    bool force_fused /* = false */,
+    StreamOrDevice s /* = {} */) {
+  return sdpa_impl(
+      false, queries, keys, values, scale, window_size, mask_mode,
+      std::move(mask_arr), sinks, force_fused, s);
+}
+
+// Internal CUDA bridge entry, only for the single-KV wide prefill fallback.
+std::optional<array> try_causal_row_products(
+    const array& q, const array& k, const array& v, float scale) {
+  auto stream = to_stream({});
+  if (stream.device != Device::gpu || detail::in_grad_tracing() ||
+      !ScaledDotProductAttention::use_fallback(
+          q, k, v, /*has_mask=*/true, /*has_arr_mask=*/false,
+          /*do_causal=*/true, /*has_sinks=*/false, /*window_size=*/-1,
+          /*is_training=*/false, /*output_logsumexp=*/false,
+          /*force_fused=*/false, stream)) {
+    return std::nullopt;
+  }
+  return sdpa_impl(
+      true, q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
 }
 
 std::vector<array> ScaledDotProductAttention::vjp(
