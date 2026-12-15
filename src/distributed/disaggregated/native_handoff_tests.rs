@@ -1,0 +1,717 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native transfer lifecycle, admission and transport tests.
+
+use super::super::coordinator::disaggregated_role_transport_config;
+use super::super::serving_protocol::sampling_to_serializable;
+use crate::distributed::cluster_auth::{ClusterAuth, ClusterSecret};
+use crate::distributed::tcp_transport::TcpTransport;
+use crate::distributed::transport::Transport;
+use mlxcel_core::generate::SamplingConfig;
+use std::sync::Arc;
+
+use super::*;
+
+#[test]
+fn checkpoint_binds_tokenizer_stop_ids_and_scaled_adapters() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path();
+    std::fs::write(model.join("model.safetensors"), b"weights").unwrap();
+    std::fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+    let digest = |adapters: &[crate::lora::LoraAdapterSpec]| {
+        Checkpoint {
+            model,
+            adapter: None,
+            adapters,
+        }
+        .digest()
+        .unwrap()
+    };
+    let base = digest(&[]);
+    let config = model.join("generation_config.json");
+    std::fs::write(config, br#"{"eos_token_id":7}"#).unwrap();
+    let eos = digest(&[]);
+    assert_ne!(base, eos);
+    std::fs::write(model.join("tokenizer.json"), b"[]").unwrap();
+    let changed = digest(&[]);
+    assert_ne!(changed, eos);
+    let path = model.join("adapter.bin");
+    std::fs::write(&path, b"lora").unwrap();
+    let mut spec = crate::lora::LoraAdapterSpec {
+        path,
+        scale: 1.0,
+        apply: true,
+    };
+    let fused = digest(std::slice::from_ref(&spec));
+    assert_ne!(changed, fused);
+    spec.scale = 0.5;
+    assert_ne!(fused, digest(std::slice::from_ref(&spec)));
+    spec.apply = false;
+    assert_eq!(changed, digest(&[spec]));
+}
+
+#[test]
+fn small_clock_skew_preserves_both_deadlines() {
+    for receiver_ms in [8_000, 12_000] {
+        let now = Instant::now();
+        let mut r = Reservations::new(2, [3; 32], 1, 1, 8);
+        let mut a = offer(1);
+        a.expires_ms = 10_000 + OFFER_TTL_MS;
+        r.reserve("p", a.clone(), receiver_ms, now).unwrap();
+        let until = r.entries[&a.request].until;
+        assert!(until > now + Duration::from_secs(55));
+        assert!(until <= now + Duration::from_secs(60));
+        r.expire(until);
+        assert!(r.entries.is_empty());
+    }
+}
+
+fn offer(id: u64) -> Offer {
+    Offer {
+        request: Request {
+            router_epoch: 10,
+            id,
+            tenant: [5; 32],
+        },
+        attempt: 1,
+        receiver_epoch: 2,
+        version: 1,
+        model_layout: [3; 32],
+        prompt_tokens: 5,
+        payload_bytes: 8,
+        payload_digest: [4; 32],
+        metadata_digest: [6; 32],
+        expires_ms: 1100,
+    }
+}
+
+#[test]
+fn conflicting_capabilities_and_capacity_do_not_displace_a_lease() {
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 2, 1, 16);
+    let a = offer(1);
+    for invalid in [
+        Offer {
+            version: 2,
+            ..a.clone()
+        },
+        Offer {
+            receiver_epoch: 1,
+            ..a.clone()
+        },
+        Offer {
+            model_layout: [0; 32],
+            ..a.clone()
+        },
+        Offer {
+            payload_bytes: 17,
+            ..a.clone()
+        },
+        Offer {
+            expires_ms: 61001,
+            ..a.clone()
+        },
+    ] {
+        assert!(r.reserve("p", invalid, 1000, now).is_err());
+    }
+    assert!(r.entries.is_empty());
+    r.reserve("p", a.clone(), 1000, now).unwrap();
+    assert!(r.reserve("p", offer(2), 1000, now).is_err());
+    assert!(
+        r.reserve(
+            "p",
+            Offer {
+                payload_digest: [0; 32],
+                ..a.clone()
+            },
+            1000,
+            now
+        )
+        .is_err()
+    );
+    r.advance("p", &a, Phase::Cancelled, now).unwrap();
+    r.reserve("p", offer(2), 1000, now).unwrap();
+    r.advance("p", &offer(2), Phase::Cancelled, now).unwrap();
+    assert!(r.reserve("p", offer(3), 1000, now).is_err());
+}
+
+#[test]
+fn duplicate_ack_never_activates_twice() {
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 2, 1, 8);
+    let a = offer(1);
+    assert_eq!(r.reserve("p", a.clone(), 1000, now), Ok(Phase::Reserved));
+    assert!(r.advance("q", &a, Phase::Imported, now).is_err());
+    let mut other = a.clone();
+    other.attempt += 1;
+    assert!(r.reserve("p", other, 1000, now).is_err());
+    assert_eq!(r.advance("p", &a, Phase::Imported, now), Ok(true));
+    assert_eq!(r.advance("p", &a, Phase::Imported, now), Ok(false));
+    assert_eq!(r.advance("p", &a, Phase::Active, now), Ok(true));
+    assert_eq!(r.advance("p", &a, Phase::Released, now), Ok(true));
+    assert_eq!(r.advance("p", &a, Phase::Imported, now), Ok(false));
+    assert_eq!(r.reserve("p", a, 1001, now), Ok(Phase::Released));
+}
+
+#[test]
+fn cancelled_and_expired_attempts_cannot_import() {
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 2, 2, 15);
+    let a = offer(1);
+    let b = offer(2);
+    r.reserve("p", a.clone(), 1000, now).unwrap();
+    assert!(r.reserve("p", b.clone(), 1000, now).is_err());
+    assert_eq!(r.advance("p", &a, Phase::Cancelled, now), Ok(true));
+    assert!(r.advance("p", &a, Phase::Imported, now).is_err());
+    r.reserve("p", b.clone(), 1000, now).unwrap();
+    let end = now + Duration::from_millis(100);
+    assert!(r.advance("p", &b, Phase::Imported, end).is_err());
+    assert!(r.reserve("p", b.clone(), 1100, end).is_err());
+    assert!(r.reserve("p", b, 1000, end).is_err());
+    assert!(r.entries.is_empty());
+}
+
+fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
+    let meta = DecodeMetaFrame {
+        request_id: 1,
+        max_tokens: 4,
+        sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+        reply_to: "router".into(),
+    };
+    let data = Bytes::from_static(b"abcdefgh");
+    let mut a = offer(1);
+    a.attempt = u128::MAX;
+    a.payload_digest = *blake3::hash(&data).as_bytes();
+    a.metadata_digest = *blake3::hash(&serde_json::to_vec(&meta).unwrap()).as_bytes();
+    (a, meta, data)
+}
+
+#[test]
+fn ticket_metadata_binds_accepted_feedback_and_requires_matching_policy() {
+    use mlxcel_core::sampling_row_step::RowSampler;
+    let (mut offer, mut meta, data) = prepared();
+    let config = SamplingConfig {
+        mirostat: 2,
+        temperature: 0.8,
+        ..Default::default()
+    };
+    meta.sampling = sampling_to_serializable(&config);
+    let feedback = Some(AcceptedFeedback::Mirostat { mu: 9.25 });
+    let encode = |feedback| {
+        serde_json::to_vec(&Header {
+            meta: &meta,
+            feedback,
+        })
+        .unwrap()
+    };
+    let bytes = encode(feedback);
+    offer.metadata_digest = *blake3::hash(&bytes).as_bytes();
+    for (header, ok) in [(encode(None), false), (bytes, true)] {
+        let now = Instant::now();
+        let mut r = Reservations::new(2, [3; 32], 2, 1, 8);
+        let Control::Status(ticket, Phase::Reserved) =
+            r.prepare("p", offer.clone(), 1000, now).unwrap()
+        else {
+            panic!()
+        };
+        let result = r.import(
+            "p",
+            &header,
+            ticket.payload(data.clone()),
+            now,
+            |h, _, _| {
+                assert!(ok);
+                assert_eq!(h.feedback, feedback);
+                let policy =
+                    super::super::serving_protocol::sampling_from_serializable(&h.meta.sampling);
+                let row = RowSampler::resume(&policy, h.feedback).unwrap();
+                assert_eq!(row.accepted_feedback().unwrap(), feedback);
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), ok);
+    }
+    assert!(RowSampler::resume(&config, None).is_err());
+    assert!(RowSampler::resume(&SamplingConfig::greedy(), feedback).is_err());
+    assert!(
+        RowSampler::resume(&config, Some(AcceptedFeedback::Mirostat { mu: f32::NAN })).is_err()
+    );
+    let adaptive = SamplingConfig {
+        adaptive_target: 0.25,
+        temperature: 0.8,
+        ..Default::default()
+    };
+    assert!(RowSampler::resume(&adaptive, feedback).is_err());
+    for (weighted_sum, total_weight) in [(0.0, 0.0), (2.0, 1.0), (f32::NAN, 1.0)] {
+        assert!(
+            RowSampler::resume(
+                &adaptive,
+                Some(AcceptedFeedback::Adaptive {
+                    weighted_sum,
+                    total_weight
+                })
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn bad_payload_releases_capacity_and_stale_grants_cannot_consume_new_attempts() {
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 4, 1, 8);
+    let (mut a, meta, data) = prepared();
+    let meta = serde_json::to_vec(&meta).unwrap();
+    let Control::Status(old, Phase::Reserved) = r.prepare("p", a.clone(), 1000, now).unwrap()
+    else {
+        panic!()
+    };
+    let reject = |_, _: &[u8], _| -> anyhow::Result<()> { panic!("must not import") };
+    assert!(
+        r.import("q", &meta, old.payload(data.clone()), now, reject)
+            .is_err()
+    );
+    assert!(
+        r.import("p", &meta, old.payload(data.slice(..4)), now, reject)
+            .is_err()
+    );
+    assert_eq!(r.entries[&a.request].phase, Phase::Cancelled);
+    let later = now + Duration::from_millis(100);
+    assert!(r.prepare("p", a.clone(), 1100, later).is_err());
+    a.attempt = 2;
+    a.expires_ms += 100;
+    let Control::Status(new, Phase::Reserved) = r.prepare("p", a.clone(), 1100, later).unwrap()
+    else {
+        panic!()
+    };
+    assert!(r.transition("p", old, Phase::Cancelled, later).is_err());
+    assert!(
+        r.import("p", &meta, old.payload(data.clone()), later, reject)
+            .is_err()
+    );
+    assert_eq!(r.entries[&a.request].phase, Phase::Reserved);
+    assert!(
+        r.import(
+            "p",
+            &meta,
+            new.payload(data),
+            later,
+            |_, _, _| -> anyhow::Result<()> { anyhow::bail!("pool full") }
+        )
+        .is_err()
+    );
+    assert_eq!(r.entries[&a.request].phase, Phase::Cancelled);
+}
+
+#[test]
+fn grant_binds_exact_wire_metadata_before_restoring() {
+    let now = Instant::now();
+    let (mut a, meta, data) = prepared();
+    let canonical = serde_json::to_vec(&meta).unwrap();
+    let mut wire = canonical.clone();
+    wire.push(b' ');
+    a.metadata_digest = *blake3::hash(&wire).as_bytes();
+    for (header, expected) in [(&canonical, Phase::Cancelled), (&wire, Phase::Imported)] {
+        let mut r = Reservations::new(2, [3; 32], 2, 1, 8);
+        let Control::Status(ticket, Phase::Reserved) =
+            r.prepare("p", a.clone(), 1000, now).unwrap()
+        else {
+            panic!()
+        };
+        let result = r.import(
+            "p",
+            header,
+            ticket.payload(data.clone()),
+            now,
+            |_, _, boundary| {
+                assert_eq!(expected, Phase::Imported);
+                assert_eq!(boundary, 5);
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), expected == Phase::Imported);
+        assert_eq!(r.entries[&a.request].phase, expected);
+    }
+}
+
+#[tokio::test]
+async fn tcp_grant_binds_authenticated_sender_and_imports_once() {
+    let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
+    let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
+    let p = TcpTransport::bind(bind()).await.unwrap();
+    let d = TcpTransport::bind(bind()).await.unwrap();
+    let dest = d.local_addr().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut r = Reservations::new(2, [3; 32], 2, 1, 8);
+        let (mut a, mut meta, data) = prepared();
+        a.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+        a.expires_ms = wall_ms().unwrap() + 30_000;
+        let owner = p.local_addr().unwrap();
+        // A short KV body must free the only transfer slot immediately,
+        // without dropping its replay fence or poisoning the TCP stream.
+        let mut imports = 0;
+        for id in 1..=2 {
+            meta.request_id = id;
+            a.request.id = id;
+            a.attempt = u128::MAX - (id - 1) as u128;
+            let header = serde_json::to_string(&meta).unwrap();
+            a.metadata_digest = *blake3::hash(header.as_bytes()).as_bytes();
+            p.send(&dest, Control::Reserve(a.clone(), header).encode().unwrap())
+                .await
+                .unwrap();
+            let (peer, msg) = d.recv().await.unwrap();
+            assert_eq!(peer, owner);
+            let reply = r.handle(&peer, msg).unwrap();
+            d.send(&owner, reply.encode().unwrap()).await.unwrap();
+            let (peer, msg) = p.recv().await.unwrap();
+            assert_eq!(peer, dest);
+            let Control::Status(t, Phase::Reserved) = Control::decode(msg).unwrap() else {
+                panic!()
+            };
+            assert_eq!(t.attempt, a.attempt);
+            if id == 1 {
+                p.send(&dest, t.payload(data.slice(..4))).await.unwrap();
+                let (from, frame) = d.recv().await.unwrap();
+                let (_, payload) = r.metadata(&from, &t.tag()).unwrap();
+                let result = r.import(
+                    &from,
+                    &payload,
+                    frame,
+                    Instant::now(),
+                    |_, _, _| -> anyhow::Result<()> { panic!("short body reached restore") },
+                );
+                assert!(result.is_err());
+                assert_eq!(r.entries[&a.request].phase, Phase::Cancelled);
+                continue;
+            }
+            for first in [true, false] {
+                p.send(&dest, t.payload(data.clone())).await.unwrap();
+                let (from, frame) = d.recv().await.unwrap();
+                assert_eq!(from, owner);
+                let (_, payload) = r.metadata(&from, &t.tag()).unwrap();
+                let now = Instant::now();
+                let (ack, id) = r
+                    .import(&from, &payload, frame, now, |m, kv, boundary| {
+                        assert_eq!(boundary, 5);
+                        assert_eq!(m.meta.request_id, 2);
+                        assert_eq!(kv, data.as_ref());
+                        imports += 1;
+                        Ok(42)
+                    })
+                    .unwrap();
+                assert_eq!(id, first.then_some(42));
+                d.send(&owner, ack.encode().unwrap()).await.unwrap();
+                let (from, msg) = p.recv().await.unwrap();
+                assert_eq!(from, dest);
+                let Control::Status(ticket, Phase::Imported) = Control::decode(msg).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(ticket, t);
+            }
+            assert_eq!(imports, 1);
+            let now = Instant::now();
+            assert!(r.transition(&owner, t, Phase::Active, now).unwrap());
+            assert!(!r.transition(&owner, t, Phase::Active, now).unwrap());
+            let later = now + Duration::from_secs(31);
+            r.expire(later);
+            assert!(r.transition(&owner, t, Phase::Released, later).unwrap());
+            r.expire(later);
+        }
+        assert!(r.entries.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
+    let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
+    let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
+    let p = TcpTransport::bind(bind()).await.unwrap();
+    let d = TcpTransport::bind(bind()).await.unwrap();
+    let dest = d.local_addr().unwrap();
+    let owner = p.local_addr().unwrap();
+    let (mut a, meta, data) = prepared();
+    a.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    let queued = PrefillRequestFrame {
+        request_id: 8,
+        prompt_tokens: vec![1, 2],
+        sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+        max_tokens: 8,
+        reply_to: "router".into(),
+        decode_target: None,
+    };
+    let sender = async {
+        let mut inbox = Inbox::new();
+        for id in 1..=2 {
+            let mut header = meta.clone();
+            header.request_id = id;
+            let transfer = Transfer {
+                request: Request { id, ..a.request },
+                layout: a.model_layout,
+                prompt: 5,
+                metadata: &header,
+                feedback: None,
+                bytes: data.clone(),
+            };
+            transfer.send(&p, &dest, &mut inbox).await.unwrap();
+        }
+        assert_eq!(inbox.len(), 1);
+        let (_, TransportMessage::Control { payload, .. }) = inbox.pop_front().unwrap() else {
+            panic!()
+        };
+        assert_eq!(PrefillRequestFrame::decode(&payload).unwrap().request_id, 8);
+        assert_ne!(
+            Request::routed(&payload, 8, "router").unwrap().router_epoch,
+            0
+        );
+    };
+    let receiver = async {
+        let mut leases = Reservations::new(2, [3; 32], 2, 1, 8);
+        for id in 1..=2 {
+            for stage in 0..2 {
+                let (peer, frame) = d.recv().await.unwrap();
+                assert_eq!(peer, owner);
+                if stage == 0 && id == 1 {
+                    d.send(&owner, queued.encode().unwrap()).await.unwrap();
+                }
+                let reply = leases.handle(&peer, frame).unwrap();
+                d.send(&owner, reply.encode().unwrap()).await.unwrap();
+                // A repeated reservation reply must not cancel the row
+                // while P is waiting for the import acknowledgement.
+                if stage == 1 && id == 1 {
+                    d.send(&owner, reply.encode().unwrap()).await.unwrap();
+                }
+            }
+            let (peer, frame) = d.recv().await.unwrap();
+            let TransportMessage::TensorData { ref tensor_id, .. } = frame else {
+                panic!()
+            };
+            let (ticket, header) = leases.metadata(&peer, tensor_id).unwrap();
+            let (ack, row) = leases
+                .import(&peer, &header, frame, Instant::now(), |m, kv, n| {
+                    assert_eq!(m.meta.request_id, id);
+                    assert_eq!(kv, data.as_ref());
+                    assert_eq!(n, 5);
+                    Ok(id)
+                })
+                .unwrap();
+            assert_eq!(row, Some(id));
+            d.send(&owner, ack.encode().unwrap()).await.unwrap();
+            if id == 1 {
+                d.send(&owner, ack.encode().unwrap()).await.unwrap();
+            }
+            for phase in [Phase::Active, Phase::Released] {
+                assert!(
+                    leases
+                        .transition(&peer, ticket, phase, Instant::now())
+                        .unwrap()
+                );
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(sender, receiver)
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn refuse_wrong_tenant_and_replay_after_expiry_without_taking_slot() {
+    let mut leases = Reservations::new(2, [3; 32], 1, 1, 8);
+    let (mut offer, meta, _) = prepared();
+    let metadata = serde_json::to_string(&meta).unwrap();
+    let reserve = |a| Control::Reserve(a, metadata.clone()).encode().unwrap();
+    offer.expires_ms = wall_ms().unwrap() + 10_000;
+    assert!(matches!(
+        leases.handle("p", reserve(offer.clone())).unwrap(),
+        Control::Reject(_)
+    ));
+    offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    let mut expired = offer.clone();
+    expired.expires_ms = wall_ms().unwrap().saturating_sub(1);
+    assert!(matches!(
+        leases.handle("p", reserve(expired)).unwrap(),
+        Control::Reject(_)
+    ));
+    assert!(leases.entries.is_empty());
+    let Control::Status(ticket, Phase::Reserved) = leases.handle("p", reserve(offer)).unwrap()
+    else {
+        panic!()
+    };
+    let cancel = || Control::Cancel(ticket).encode().unwrap();
+    assert!(leases.handle("other", cancel()).is_err());
+    assert!(matches!(
+        leases.handle("p", cancel()).unwrap(),
+        Control::Status(_, Phase::Cancelled)
+    ));
+}
+
+#[test]
+fn router_cancellation_fences_early_and_active_imports() {
+    use super::super::serving_protocol::cancel_request;
+    let (mut offer, meta, _) = prepared();
+    let TransportMessage::Control { payload, .. } = cancel_request(offer.request.id) else {
+        panic!()
+    };
+    offer.request.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
+    offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    let now = Instant::now();
+    let mut early = Reservations::new(2, [3; 32], 2, 1, 8);
+    assert_eq!(early.cancel_router("router", &payload).unwrap(), None);
+    assert!(early.prepare("p", offer.clone(), 1000, now).is_err());
+    let mut active = Reservations::new(2, [3; 32], 2, 1, 8);
+    let Control::Status(ticket, Phase::Reserved) =
+        active.prepare("p", offer.clone(), 1000, now).unwrap()
+    else {
+        panic!()
+    };
+    for phase in [Phase::Imported, Phase::Active] {
+        assert!(active.transition("p", ticket, phase, now).unwrap());
+    }
+    assert_eq!(active.cancel_router("other", &payload).unwrap(), None);
+    assert_eq!(active.entries[&offer.request].phase, Phase::Active);
+    assert_eq!(
+        active.cancel_router("router", &payload).unwrap(),
+        Some(ticket)
+    );
+    assert_eq!(active.entries[&offer.request].phase, Phase::Cancelled);
+    assert_eq!(active.cancel_router("router", &payload).unwrap(), None);
+}
+
+#[test]
+fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
+    use super::super::serving_protocol::cancel_request;
+    let payload = |id| {
+        let TransportMessage::Control { payload, .. } = cancel_request(id) else {
+            panic!()
+        };
+        payload
+    };
+    let mut leases = Reservations::new(2, [3; 32], 1, 1, 8);
+    let now = Instant::now();
+    let mut a = offer(1);
+    a.request.router_epoch = u64::from_le_bytes(payload(1)[..8].try_into().unwrap()).into();
+    a.request.tenant = *blake3::hash(b"router").as_bytes();
+    leases.reserve("p", a.clone(), 1000, now).unwrap();
+    for phase in [Phase::Imported, Phase::Active] {
+        leases.advance("p", &a, phase, now).unwrap();
+    }
+    leases.cancel_router("router", &payload(2)).unwrap();
+    let fences = leases.cancelled.clone();
+    assert!(leases.cancel_router("router", &payload(3)).is_err());
+    assert_eq!(leases.cancel_router("router", &payload(2)).unwrap(), None);
+    assert_eq!(leases.cancelled, fences);
+    assert_eq!(leases.entries[&a.request].phase, Phase::Active);
+    let ticket = leases.entries[&a.request].ticket;
+    assert_eq!(
+        leases.cancel_router("router", &payload(1)).unwrap(),
+        Some(ticket)
+    );
+    leases.expire(*fences.values().next().unwrap());
+    assert!(leases.entries.is_empty() && leases.cancelled.is_empty());
+}
+
+#[test]
+fn import_cannot_be_acknowledged_after_a_slow_restore() {
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 1, 1, 8);
+    let Control::Status(t, _) = r.prepare("p", offer(1), 1000, now).unwrap() else {
+        panic!()
+    };
+    assert!(r.import_deadline(t, now).is_none());
+    r.transition("p", t, Phase::Imported, now).unwrap();
+    let until = now + Duration::from_millis(100);
+    assert_eq!(r.import_deadline(t, now), Some(until));
+    assert!(r.import_deadline(t, until).is_none());
+    // Even a successful ACK write may finish at the deadline.
+    assert!(r.transition("p", t, Phase::Active, until).is_err());
+    r.expire(until);
+    assert!(r.prepare("p", offer(1), 1000, until).is_err());
+    let mut next = offer(2);
+    next.expires_ms = 1200;
+    assert!(r.prepare("p", next, 1100, until).is_ok());
+}
+
+#[tokio::test]
+async fn full_prefill_queue_rejects_only_excess_request() {
+    let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
+    let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
+    let p = TcpTransport::bind(bind()).await.unwrap();
+    let d = TcpTransport::bind(bind()).await.unwrap();
+    let dest = d.local_addr().unwrap();
+    let owner = p.local_addr().unwrap();
+    let request = PrefillRequestFrame {
+        request_id: 42,
+        prompt_tokens: vec![1],
+        max_tokens: 2,
+        reply_to: dest.clone(),
+        decode_target: None,
+        sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+    };
+    let mut inbox: Inbox = (0..64)
+        .map(|_| (dest.clone(), request.encode().unwrap()))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        d.send(&owner, request.encode().unwrap()).await.unwrap();
+        d.send(
+            &owner,
+            Control::Capabilities(7, 2, [3; 32], 8).encode().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply(&p, &dest, &mut inbox, 7).await.unwrap(),
+            Control::Capabilities(7, 2, _, 8)
+        ));
+        assert_eq!(inbox.len(), 64);
+        let (from, TransportMessage::Control { payload, .. }) = d.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(from, owner);
+        let err = ResultFrame::decode(&payload).unwrap();
+        assert_eq!(err.request_id, 42);
+        assert!(err.done && err.error.as_deref() == Some("prefill queue full"));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn advertised_ceiling_includes_actual_tcp_tensor_header() {
+    let mut r = Reservations::live(Endpoint {
+        layout: [3; 32],
+        max_frame: 512,
+    });
+    let now = Instant::now();
+    let Control::Capabilities(_, epoch, _, max) =
+        r.handle("p", Control::Probe(1).encode().unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    let mut a = offer(1);
+    a.receiver_epoch = epoch;
+    a.payload_bytes = max + 1;
+    assert!(r.prepare("p", a.clone(), 1000, now).is_err());
+    assert!(r.entries.is_empty());
+    a.payload_bytes = max;
+    let Control::Status(ticket, _) = r.prepare("p", a, 1000, now).unwrap() else {
+        panic!()
+    };
+    let frame = ticket.payload(vec![0; max as usize].into());
+    let (_, encoded) = crate::distributed::tcp_frame::serialize_message(&frame);
+    assert_eq!(encoded.len(), 512);
+}

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "AMD Radeon 8060S Graphics gemma4 (affine4)",
+  "device": {
+    "name": "AMD Radeon 8060S Graphics",
+    "arch": "gfx1151"
+  },
+  "model": {
+    "model_type": "gemma4",
+    "quantization": "affine4",
+    "hidden_size": 1536,
+    "num_hidden_layers": 35
+  },
+  "workload": {
+    "parallel": 4,
+    "concurrency": 4,
+    "input_len": 64,
+    "output_len": 8
+  },
+  "env": {},
+  "measured": {
+    "mlxcel_version": "0.10.0-beta.2",
+    "date": "2026-12-14",
+    "output_tok_s": 70.3,
+    "baseline_tok_s": 70.3
+  }
+}

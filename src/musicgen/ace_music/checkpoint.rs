@@ -17,10 +17,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use mlxcel_core::weights::weight_footprint_bytes;
 use serde_json::Value;
 
 use super::LOOP_DEPTHS;
 use super::dit::TextEncoderPrecision;
+use super::stages::{DRAFTER_DIR, DraftOptions, check_drafter};
+use crate::models::ace_music_loop::LmShape;
 use crate::musicgen::registry::MusicLoadOptions;
 
 /// Both published repositories have it, so it is the default.
@@ -37,6 +40,9 @@ pub(super) struct Checkpoint {
     pub lm: PathBuf,
     pub dit: PathBuf,
     pub decoder: PathBuf,
+    /// The drafter and how to draft, unless the options turn it off or the
+    /// checkpoint has none.
+    pub drafter: Option<(PathBuf, DraftOptions)>,
 }
 
 impl Checkpoint {
@@ -44,8 +50,8 @@ impl Checkpoint {
     ///
     /// # Errors
     ///
-    /// On a language model or a loop depth this runtime does not have, and on
-    /// missing files, all of them in one message.
+    /// On a language model, a loop depth or a draft setting this runtime does
+    /// not have, and on missing files, all of them in one message.
     pub(super) fn open(root: &Path, options: &MusicLoadOptions) -> Result<Self> {
         if let Some(depth) = options.loop_depth
             && !LOOP_DEPTHS.contains(&depth)
@@ -56,6 +62,12 @@ impl Checkpoint {
                 LOOP_DEPTHS.end()
             );
         }
+        // A drafter nobody asked for is used when it is there.
+        let asked = options.draft.is_some();
+        let draft = match &options.draft {
+            Some(setting) => DraftOptions::parse(setting).map_err(anyhow::Error::msg)?,
+            None => has_drafter(root).then(DraftOptions::default),
+        };
         let lm = pick_lm(root, options.lm_variant.as_deref())?;
         let mut missing = Vec::new();
         let mut need = |name: String| {
@@ -83,6 +95,12 @@ impl Checkpoint {
         ] {
             need(file.to_string());
         }
+        if draft.is_some() {
+            need(format!("{DRAFTER_DIR}/config.json"));
+            for shard in weight_files(&root.join(DRAFTER_DIR))? {
+                need(format!("{DRAFTER_DIR}/{shard}"));
+            }
+        }
         if !missing.is_empty() {
             bail!(
                 "the ACE-Music checkpoint {} is incomplete, missing: {}",
@@ -90,11 +108,37 @@ impl Checkpoint {
                 missing.join(", ")
             );
         }
-        Ok(Self {
+        let mut checkpoint = Self {
             lm: root.join(lm),
             dit: root.join("dit"),
             decoder: root.join("decoder"),
-        })
+            drafter: None,
+        };
+        if let Some(mut draft) = draft {
+            let dir = root.join(DRAFTER_DIR);
+            let fits = LmShape::read(&checkpoint.lm, options.loop_depth)
+                .and_then(|lm| check_drafter(&dir, &draft, lm))
+                // The memory estimate needs it.
+                .and_then(|()| {
+                    weight_footprint_bytes(&dir)
+                        .map(drop)
+                        .ok_or_else(|| "drafter: cannot read the size of its weights".to_string())
+                });
+            match fits {
+                Ok(()) => {
+                    // At the language model's precision, as upstream.
+                    draft.bits = match checkpoint.precision()? {
+                        TextEncoderPrecision::Bf16 => None,
+                        TextEncoderPrecision::Bits8 => Some(8),
+                        TextEncoderPrecision::Bits4 => Some(4),
+                    };
+                    checkpoint.drafter = Some((dir, draft));
+                }
+                Err(error) if asked => bail!("{error}"),
+                Err(error) => tracing::warn!("ACE-Music runs without drafting: {error}"),
+            }
+        }
+        Ok(checkpoint)
     }
 
     /// The precision of the language model, which the DiT's text encoders
@@ -119,6 +163,26 @@ impl Checkpoint {
             ),
         }
     }
+}
+
+/// Whether every file of the drafter is there. One that is there in part is
+/// passed over with a warning, since nobody asked for it.
+fn has_drafter(root: &Path) -> bool {
+    let dir = root.join(DRAFTER_DIR);
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    let problem = match weight_files(&dir) {
+        Ok(shards) => shards
+            .into_iter()
+            .find(|shard| !dir.join(shard).is_file())
+            .map(|shard| format!("{DRAFTER_DIR}/{shard} is missing")),
+        Err(error) => Some(format!("{DRAFTER_DIR}: {error:#}")),
+    };
+    if let Some(problem) = &problem {
+        tracing::warn!("ACE-Music runs without drafting: {problem}");
+    }
+    problem.is_none()
 }
 
 fn pick_lm(root: &Path, requested: Option<&str>) -> Result<&'static str> {

@@ -9,6 +9,7 @@ import { model, snapshot } from '../models/test-fixtures';
 import { useLoadProfile } from '../settings/load-profiles';
 import { ModelPicker, pickerOptions } from './model-picker';
 import { chooseOption } from '../../test-dom';
+import { isDisabled } from '../../design-system/disabled';
 
 const mocked = vi.hoisted(() => ({ state: null as WebUiSnapshot | null, selectModel: vi.fn(), loadModel: vi.fn<(request: ModelActionRequest) => Promise<void>>() }));
 vi.mock('../../state', () => ({ useWebUi: () => mocked.state, useWebUiActions: () => ({ selectModel: mocked.selectModel, loadModel: mocked.loadModel }) }));
@@ -157,7 +158,7 @@ describe('ModelPicker', () => {
   it('disables Load when the model cannot be loaded and explains where to look', () => {
     mocked.state = snapshot({ ...target, supported: false });
     render();
-    expect(byTestId<HTMLButtonElement>('chat-load').disabled).toBe(true);
+    expect(isDisabled(byTestId<HTMLButtonElement>('chat-load'))).toBe(true);
     expect(host.textContent).toContain(t('en', 'chat.model.hint.cannot_load'));
     expect(host.querySelector('a[href="#models"]')?.textContent).toBe(t('en', 'chat.no_model.action'));
   });

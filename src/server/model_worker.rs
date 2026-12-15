@@ -260,6 +260,28 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+// The scheduler is rebuilt on every idle wake, but the checkpoint is
+// fixed for this worker. Cache even a missing context window, without
+// reading the config at all when no budget check is needed.
+fn check_worker_budget(
+    window: &std::cell::OnceCell<Option<usize>>,
+    read_window: impl FnOnce() -> Option<usize>,
+    warned: &AtomicBool,
+    budget: Option<usize>,
+    ctx_size: usize,
+    parallel: usize,
+) {
+    if ctx_size == 0 && budget.is_some() && !warned.load(Ordering::Relaxed) {
+        warn_budget_above_model_context_once(
+            warned,
+            budget,
+            ctx_size,
+            *window.get_or_init(read_window),
+            parallel,
+        );
+    }
+}
+
 fn warn_budget_above_model_context_once(
     warned: &AtomicBool,
     budget: Option<usize>,
@@ -308,6 +330,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
         // the server unable to generate. The audio worker and pipeline stage
         // boundaries keep their own `catch_unwind` and are not wrapped.
         run_core_thread_or_abort("model-worker", move || {
+            let _paged_trace = mlxcel_core::cache::PagedDecodeTrace::server();
             // b10621 `--sleep-idle-seconds` (#1440): one pass of this loop is
             // "load the model, serve until idle". With the flag disabled the
             // loop runs exactly once and the body is what it always was; with
@@ -336,6 +359,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let budget_inactive_warned = Arc::new(AtomicBool::new(false));
             let budget_above_model_context_warned = AtomicBool::new(false);
+            let model_context_window = std::cell::OnceCell::new();
             let swa_full_no_effect_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
@@ -1104,20 +1128,76 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             .or_else(|| crate::read_model_context_window(&model_path))
                     })
                 });
-                let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
-                    &model_path,
-                    model.num_layers(),
-                    paged_block_size,
-                    effective_max_batch_size.max(1) as u64,
-                    slab_ctx.unwrap_or(0) as u64,
-                    pool_one_byte,
-                    paged_block_budget,
-                    paged_geometry.as_deref(),
-                    retained_rows,
-                    // Prefill is in `sliding_extra_rows`, once per step.
-                    0,
-                    sliding_extra_rows,
-                );
+                use crate::server::rocm_slabs;
+                let rocm_plan = if kv_in_pool
+                    && rocm_slabs::enabled(
+                        mlxcel_core::hardware::gpu_backend_kind(),
+                        kv_cache_budget,
+                        std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some(),
+                        std::env::var("MLXCEL_ROCM_PAGED_SLAB_PLAN").ok().as_deref(),
+                    )
+                    && let Some(geometry) = paged_geometry
+                        .as_deref()
+                        .filter(|g| g.len() == model.num_layers())
+                {
+                    let batch = effective_max_batch_size.max(1);
+                    let trained =
+                        model.bounded_context(crate::read_model_context_window(&model_path));
+                    tracing::info!(
+                        configured_ctx = sched_config.context_size_total,
+                        effective_ctx = ?effective_max_kv_size,
+                        trained_ctx = ?trained,
+                        unified = sched_config.kv_unified,
+                        "ROCm paged context"
+                    );
+                    let per_slot =
+                        rocm_slabs::context(plan_ctx, trained, sched_config.kv_unified, batch);
+                    let piece = planned_prefill_piece(&sched_config);
+                    let request = crate::server::memory_plan::WorkerPlanRequest {
+                        model_path: &model_path,
+                        geometry,
+                        block_size: paged_block_size,
+                        batch: batch as u64,
+                        per_slot_ctx: per_slot as u64,
+                        retained_rows,
+                        prefill_piece: piece,
+                        sliding_extra_rows,
+                        profile_tokens: piece
+                            .max(max_batch_prefill_tokens.unwrap_or(0).div_ceil(batch)),
+                        pool_one_byte,
+                    };
+                    match rocm_slabs::plan(request, paged_block_budget) {
+                        Ok(plan) => plan,
+                        Err(message) => {
+                            chat_unavailable.store(true, Ordering::Release);
+                            tracing::error!("{message}");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (paged_block_budget, paged_slab_blocks) = if let Some(plan) = rocm_plan {
+                    (Some(plan.blocks), Some(plan.slabs))
+                } else {
+                    (
+                        paged_block_budget,
+                        crate::memory_estimate::resolve_paged_layer_slab_blocks(
+                            &model_path,
+                            model.num_layers(),
+                            paged_block_size,
+                            effective_max_batch_size.max(1) as u64,
+                            slab_ctx.unwrap_or(0) as u64,
+                            pool_one_byte,
+                            paged_block_budget,
+                            paged_geometry.as_deref(),
+                            retained_rows,
+                            // Prefill is in `sliding_extra_rows`, once per step.
+                            0,
+                            sliding_extra_rows,
+                        ),
+                    )
+                };
                 if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
                         "Paged KV slabs: {} (fused decode serves a layer only while its rows \
@@ -1141,18 +1221,14 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     }
                 }
 
-                if sched_config.context_size_total == 0
-                    && sched_config.max_num_batched_tokens.is_some()
-                    && !budget_above_model_context_warned.load(Ordering::Relaxed)
-                {
-                    warn_budget_above_model_context_once(
-                        &budget_above_model_context_warned,
-                        sched_config.max_num_batched_tokens,
-                        sched_config.context_size_total,
-                        crate::read_model_context_window(&model_path),
-                        sched_config.max_batch_size.max(1),
-                    );
-                }
+                check_worker_budget(
+                    &model_context_window,
+                    || crate::read_model_context_window(&model_path),
+                    &budget_above_model_context_warned,
+                    sched_config.max_num_batched_tokens,
+                    sched_config.context_size_total,
+                    sched_config.max_batch_size.max(1),
+                );
 
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
                     model,
@@ -1310,6 +1386,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 match sched_config.serving_mode {
                     ServingMode::PrefillOnly | ServingMode::DecodeOnly => {
                         if !run_disaggregated_serving_role(
+                            crate::distributed::disaggregated::Checkpoint {
+                                model: &model_path,
+                                adapter: adapter_path.as_deref(),
+                                adapters: &sched_config.lora_adapters,
+                            },
                             &mut scheduler,
                             sched_config.serving_mode,
                             sched_config.serving_bind,
@@ -1543,6 +1624,7 @@ fn log_kv_capacity(
 /// [`serve_prefill_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_prefill_role_networked_blocking
 /// [`serve_decode_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_decode_role_networked_blocking
 fn run_disaggregated_serving_role(
+    checkpoint: crate::distributed::disaggregated::Checkpoint<'_>,
     scheduler: &mut crate::server::batch::BatchScheduler,
     serving_mode: crate::distributed::disaggregated::ServingMode,
     serving_bind: Option<std::net::SocketAddr>,
@@ -1594,11 +1676,17 @@ fn run_disaggregated_serving_role(
             // handoff fallback used when the router omits `decode_target`. The
             // router-target allowlist is read separately from the dedicated
             // MLXCEL_DECODE_ALLOWLIST env input in the coordinator (issue #389).
-            serve_prefill_role_networked_blocking(bind, decode_peers.to_vec(), scheduler, None)
+            serve_prefill_role_networked_blocking(
+                bind,
+                decode_peers.to_vec(),
+                scheduler,
+                checkpoint,
+                None,
+            )
         }
         ServingMode::DecodeOnly => {
             tracing::info!(bind = %bind_addr, "Starting the disaggregated decode serving role");
-            serve_decode_role_networked_blocking(bind, scheduler, None)
+            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, None)
         }
         // The caller only invokes this for a non-hybrid serving role.
         ServingMode::Hybrid | ServingMode::Router => return false,

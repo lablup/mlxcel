@@ -168,8 +168,10 @@ pub struct DecodeGraphs {
     /// pipeline keeps the eager step whole.
     armed: bool,
     read_tokens: Vec<i32>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fail_adopt: bool,
+    #[cfg(any(test, feature = "test-utils"))]
+    fail_launch: bool,
 }
 
 impl std::fmt::Debug for DecodeGraphs {
@@ -207,9 +209,18 @@ impl DecodeGraphs {
             churn: None,
             armed: false,
             read_tokens: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             fail_adopt: false,
+            #[cfg(any(test, feature = "test-utils"))]
+            fail_launch: false,
         }
+    }
+
+    /// Fail the readback event record on the next pipelined graph launch.
+    /// Capture and eager fallback steps do not consume the injection.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_next_launch_for_test(&mut self) {
+        self.fail_launch = true;
     }
 
     /// A smaller [`MAX_GRAPH_BYTES`], for tests.
@@ -415,7 +426,15 @@ impl DecodeGraphs {
         }
         self.entries[index].last_used = self.clock;
         let graph = &self.entries[index].graph;
-        let pending = match graph.launch_async() {
+        #[cfg(any(test, feature = "test-utils"))]
+        let launch = if std::mem::take(&mut self.fail_launch) {
+            graph.launch_with_record_failure()
+        } else {
+            graph.launch_async()
+        };
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let launch = graph.launch_async();
+        let pending = match launch {
             Ok(pending) => pending,
             Err(err) => {
                 self.disable(&format!("a captured decode graph failed: {err}"));
@@ -424,13 +443,13 @@ impl DecodeGraphs {
         };
         // Adopting before the kernels ran is sound for every consumer on the
         // stream; the host reads the tokens from `pending` only.
-        #[cfg(test)]
-        let adoption = if self.fail_adopt {
+        #[cfg(any(test, feature = "test-utils"))]
+        let adoption = if std::mem::take(&mut self.fail_adopt) {
             Err("injected graph adopt failure".to_owned())
         } else {
             graph.adopt(&walk)
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-utils")))]
         let adoption = graph.adopt(&walk);
         if let Err(err) = adoption {
             let _ = pending.wait_into(rows, &mut self.read_tokens);

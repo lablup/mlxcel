@@ -316,7 +316,8 @@ impl BatchScheduler {
     /// a policy (adaptive disabled) this is the pre-#333 static per-hardware
     /// gate ([`crate::server::batch::speculative_burst::mtp_b1_burst_enabled`]), which reads
     /// `MLXCEL_ENABLE_MTP_B1`, the hardware default, and whether the target's
-    /// verify block batches its weight reads (issue #3929). A cheap read with
+    /// verify block runs the measured fully batched plan (issues #3929 and
+    /// #3960). A cheap read with
     /// no per-token cost.
     pub(super) fn mtp_b1_should_run(&self) -> bool {
         match &self.mtp_policy {

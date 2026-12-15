@@ -20,8 +20,12 @@
 
 #[path = "catalog_detection.rs"]
 mod catalog_detection;
+#[path = "catalog_files.rs"]
+mod catalog_files;
 #[path = "catalog_fs.rs"]
 mod catalog_fs;
+#[path = "catalog_index.rs"]
+mod catalog_index;
 #[path = "catalog_metadata.rs"]
 mod catalog_metadata;
 #[path = "catalog_metadata_config.rs"]
@@ -34,9 +38,10 @@ pub use catalog_metadata::{single_model_entry, single_model_entry_from_state};
 pub use catalog_types::*;
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,6 +57,9 @@ use catalog_metadata::{
 };
 use catalog_types::{DEFAULT_LIMIT, MAX_INVENTORY, MAX_LIMIT};
 
+/// Requests that may each hold a blocking thread while entries are projected.
+const MAX_COLD_REQUESTS: usize = 4;
+
 /// Per-router metadata projection cache for catalog entries.
 ///
 /// The cached value deliberately stores static, provider-independent metadata.
@@ -61,6 +69,12 @@ use catalog_types::{DEFAULT_LIMIT, MAX_INVENTORY, MAX_LIMIT};
 #[derive(Debug)]
 pub struct CatalogProjectionCache {
     entries: Mutex<BTreeMap<String, (String, CatalogEntry)>>,
+    /// Held while one entry's metadata files are read and projected, so that
+    /// concurrent requests do not repeat the work and only one large file is in
+    /// memory at a time. Cache hits never take it.
+    projection: Mutex<()>,
+    /// Slots of the requests that need a projection, see [`Self::admit`].
+    cold_requests: Arc<Semaphore>,
     /// GPU backend whose registry column decides `runnable_on_backend`;
     /// `None` resolves `gpu_backend_kind()` lazily at projection time.
     backend: Option<GpuBackendKind>,
@@ -79,6 +93,8 @@ impl CatalogProjectionCache {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
+            projection: Mutex::new(()),
+            cold_requests: Arc::new(Semaphore::new(MAX_COLD_REQUESTS)),
             backend: None,
             #[cfg(test)]
             heavy_metadata_probes: AtomicUsize::new(0),
@@ -99,10 +115,42 @@ impl CatalogProjectionCache {
         self.backend.unwrap_or_else(gpu_backend_kind)
     }
 
-    pub fn clear(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.clear();
+    /// Takes the models a request works on and, when one of them is missing from
+    /// the cache, a slot to keep until the blocking work has ended.
+    ///
+    /// Requests wait for a slot without a thread, and an abandoned one stops
+    /// waiting, so requests that pile up during a long projection cannot use up
+    /// the blocking pool that inference and model loading share. The snapshot is
+    /// taken again after the wait: one from before a reload would project every
+    /// entry under its old epoch and displace the current ones.
+    pub async fn admit(
+        &self,
+        snapshot: impl Fn() -> Vec<RouterCatalogModel>,
+    ) -> (Vec<RouterCatalogModel>, Option<OwnedSemaphorePermit>) {
+        let models = snapshot();
+        if self.holds_all(&models) {
+            return (models, None);
         }
+        // Never closed, so this cannot fail.
+        let slot = self.cold_requests.clone().acquire_owned().await.ok();
+        (snapshot(), slot)
+    }
+
+    fn holds_all(&self, models: &[RouterCatalogModel]) -> bool {
+        let entries = lock(&self.entries);
+        models
+            .iter()
+            .take(MAX_INVENTORY)
+            .filter(|model| !model.hidden)
+            .all(|model| {
+                entries
+                    .get(&model.ui_model_id)
+                    .is_some_and(|(key, _)| *key == router_key(model))
+            })
+    }
+
+    pub fn clear(&self) {
+        lock(&self.entries).clear();
     }
 
     #[cfg(test)]
@@ -121,32 +169,41 @@ impl CatalogProjectionCache {
     }
 
     fn content_signature(&self, model: &RouterCatalogModel) -> String {
+        let _projection = lock(&self.projection);
         self.record_heavy_metadata_probe();
         catalog_metadata::catalog_content_signature(&model.path)
             .unwrap_or_else(|| "missing-config".to_string())
     }
 
+    /// Signatures of the listed models as the catalog last showed them, for
+    /// comparison with [`Self::catalog_change_signatures`] after a rescan.
+    ///
+    /// The files may have been edited since, so the fingerprint is the cached
+    /// one even when its projection is stale. Files are read only for a model
+    /// that has no cached projection.
+    pub fn catalog_baseline_signatures(
+        &self,
+        models: Vec<RouterCatalogModel>,
+    ) -> BTreeMap<String, String> {
+        change_signatures(models, |model| {
+            let shown = lock(&self.entries)
+                .get(&model.ui_model_id)
+                .map(|(_, entry)| entry.identity.content_fingerprint.clone());
+            shown.unwrap_or_else(|| Some(self.content_signature(model)))
+        })
+    }
+
+    /// Signatures of the listed models as they are now. Projects them into the
+    /// cache, which makes them the baseline of the next refresh.
     pub fn catalog_change_signatures(
         &self,
         models: Vec<RouterCatalogModel>,
     ) -> BTreeMap<String, String> {
-        models
-            .into_iter()
-            .take(MAX_INVENTORY)
-            .filter(|model| !model.hidden)
-            .map(|model| {
-                let fingerprint = self.content_signature(&model);
-                let signature = format!(
-                    "{}:{}:{}:{}:{}",
-                    model.source.as_str(),
-                    model.path.display(),
-                    model.name,
-                    model.generation,
-                    fingerprint
-                );
-                (model.ui_model_id, signature)
-            })
-            .collect()
+        change_signatures(models, |model| {
+            self.cached_catalog_entry(model.clone())
+                .identity
+                .content_fingerprint
+        })
     }
 
     pub fn single_model_entry_from_state(&self, state: &AppState) -> CatalogEntry {
@@ -160,72 +217,107 @@ impl CatalogProjectionCache {
         let key = format!("single_model:{}:{}", id, state.model_path.display());
         let lifecycle = single_model_lifecycle_from_state(state);
         let provider_capabilities = Some(single_model_provider_capabilities_from_state(state));
-        if let Ok(entries) = self.entries.lock()
-            && let Some((cached_key, entry)) = entries.get(&id)
-            && cached_key == &key
-        {
-            let mut projected = entry.clone();
-            apply_single_model_runtime_fields(&mut projected, lifecycle, provider_capabilities);
-            return projected;
-        }
-
-        self.record_heavy_metadata_probe();
-        let static_entry = single_model_entry_with_provider(
-            state.model_path.clone(),
-            inference_id,
-            lifecycle.clone(),
-            None,
-            self.backend(),
-        );
-        if let Ok(mut entries) = self.entries.lock() {
-            if !entries.contains_key(&id)
-                && entries.len() >= MAX_INVENTORY
-                && let Some(evicted) = entries.keys().next().cloned()
-            {
-                entries.remove(&evicted);
-            }
-            entries.insert(id, (key, static_entry.clone()));
-        }
-        let mut projected = static_entry;
+        let mut projected = self.cached_or_project(id, key, || {
+            single_model_entry_with_provider(
+                state.model_path.clone(),
+                inference_id,
+                lifecycle.clone(),
+                None,
+                self.backend(),
+            )
+        });
         apply_single_model_runtime_fields(&mut projected, lifecycle, provider_capabilities);
         projected
     }
 
     fn cached_catalog_entry(&self, model: RouterCatalogModel) -> CatalogEntry {
         let id = model.ui_model_id.clone();
-        let key = format!(
-            "{}:{}:{}:{}",
-            model.source.as_str(),
-            id.as_str(),
-            model.catalog_epoch,
-            model.generation
-        );
-        if let Ok(entries) = self.entries.lock()
-            && let Some((cached_key, entry)) = entries.get(&id)
-            && cached_key == &key
-        {
-            let mut projected = entry.clone();
-            apply_runtime_fields(&mut projected, &model);
-            return projected;
-        }
-
-        self.record_heavy_metadata_probe();
-        let mut cache_model = model.clone();
-        cache_model.provider_capabilities = None;
-        let static_entry = catalog_entry(cache_model, self.backend());
-        if let Ok(mut entries) = self.entries.lock() {
-            if !entries.contains_key(&id)
-                && entries.len() >= MAX_INVENTORY
-                && let Some(evicted) = entries.keys().next().cloned()
-            {
-                entries.remove(&evicted);
-            }
-            entries.insert(id, (key, static_entry.clone()));
-        }
-        let mut projected = static_entry;
+        let key = router_key(&model);
+        let mut projected = self.cached_or_project(id, key, || {
+            let mut cache_model = model.clone();
+            cache_model.provider_capabilities = None;
+            catalog_entry(cache_model, self.backend())
+        });
         apply_runtime_fields(&mut projected, &model);
         projected
     }
+
+    /// The static entry cached for `id` under `key`, projecting and storing it
+    /// on a miss.
+    fn cached_or_project(
+        &self,
+        id: String,
+        key: String,
+        project: impl FnOnce() -> CatalogEntry,
+    ) -> CatalogEntry {
+        if let Some(entry) = self.cached(&id, &key) {
+            return entry;
+        }
+        let _projection = lock(&self.projection);
+        // Another request may have projected it while this one waited.
+        if let Some(entry) = self.cached(&id, &key) {
+            return entry;
+        }
+        self.record_heavy_metadata_probe();
+        let entry = project();
+        let mut entries = lock(&self.entries);
+        if !entries.contains_key(&id)
+            && entries.len() >= MAX_INVENTORY
+            && let Some(evicted) = entries.keys().next().cloned()
+        {
+            entries.remove(&evicted);
+        }
+        entries.insert(id, (key, entry.clone()));
+        entry
+    }
+
+    fn cached(&self, id: &str, key: &str) -> Option<CatalogEntry> {
+        lock(&self.entries)
+            .get(id)
+            .filter(|(cached_key, _)| cached_key == key)
+            .map(|(_, entry)| entry.clone())
+    }
+}
+
+/// Change signature of every listed model by name, which is unique in the pool
+/// and, unlike the id, survives a move to another source. Lifecycle counters are
+/// left out: a rescan renews them without any file change.
+fn change_signatures(
+    models: Vec<RouterCatalogModel>,
+    fingerprint: impl Fn(&RouterCatalogModel) -> Option<String>,
+) -> BTreeMap<String, String> {
+    models
+        .into_iter()
+        .take(MAX_INVENTORY)
+        .filter(|model| !model.hidden)
+        .map(|model| {
+            let signature = format!(
+                "{}:{}:{}:{}",
+                model.source.as_str(),
+                model.path.display(),
+                model.name,
+                fingerprint(&model).as_deref().unwrap_or("missing-config")
+            );
+            (model.name, signature)
+        })
+        .collect()
+}
+
+/// Cache key under which a router entry's projection is current.
+fn router_key(model: &RouterCatalogModel) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        model.source.as_str(),
+        model.ui_model_id,
+        model.catalog_epoch,
+        model.generation
+    )
+}
+
+/// Locks a cache mutex even after a panic in another holder: the map only ever
+/// holds finished entries and the projection lock guards no data.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[allow(dead_code)]
@@ -318,13 +410,21 @@ pub fn get_catalog_entry_with_cache(
     models: Vec<RouterCatalogModel>,
     model_id: &str,
 ) -> Result<CatalogEntry, CatalogError> {
+    select_model(models, model_id)
+        .pop()
+        .map(|model| cache.cached_catalog_entry(model))
+        .ok_or(CatalogError::NotFound)
+}
+
+/// The one catalog model with this id, or none. Chosen before any projection,
+/// so a request for one entry does not read the files of the others.
+pub fn select_model(models: Vec<RouterCatalogModel>, model_id: &str) -> Vec<RouterCatalogModel> {
     models
         .into_iter()
         .take(MAX_INVENTORY)
-        .filter(|model| !model.hidden)
-        .map(|model| cache.cached_catalog_entry(model))
-        .find(|entry| entry.identity.id == model_id)
-        .ok_or(CatalogError::NotFound)
+        .find(|model| !model.hidden && model.ui_model_id == model_id)
+        .into_iter()
+        .collect()
 }
 
 #[allow(dead_code)]

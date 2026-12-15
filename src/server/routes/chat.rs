@@ -2734,7 +2734,7 @@ fn chunk_carries_content(chunk: &ChatCompletionChunk) -> bool {
 }
 
 /// Shape the displayed channels and extract calls from the same complete reply.
-fn shape_tool_chat_reply(
+pub(crate) fn shape_tool_chat_reply(
     raw: &str,
     tools: Option<&[crate::server::types::request::Tool]>,
     primed: bool,
@@ -2755,7 +2755,7 @@ fn shape_tool_chat_reply(
     let reasoning = parsed
         .reasoning_content
         .clone()
-        .or_else(|| extract_reasoning_content(raw, primed));
+        .or_else(|| extract_tool_reply_reasoning(raw, primed, tools));
     let shaped = crate::server::shape_response(
         format,
         answer.clone(),
@@ -2771,7 +2771,7 @@ fn shape_tool_chat_reply(
 /// `message.reasoning_content` here, so the two cannot drift apart (#2715).
 ///
 /// `raw` is the generated text exactly as detokenized. Structural markers and
-/// thinking blocks are removed by [`tool_calls::clean_structural_tokens`]
+/// thinking blocks are removed by [`tool_calls::clean_structural_tokens_with`]
 /// (which also trims, so a SentencePiece leading space such as `" Café"`
 /// becomes `"Café"`), the `<answer>` wrapper is stripped when
 /// `answer_wrapper` is set (#2394), an unclosed primed thinking block empties
@@ -2800,8 +2800,10 @@ fn plain_chat_reply(
     // leaves the field absent (Qwen `<think>`, Gemma 4 `<|channel>`).
     let reasoning = extract_reasoning_content(raw, primed_open_thinking);
     // Strip structural tokens so Gemma 4 (and similar) markers like
-    // `<channel|>` / `<turn|>` never leak into plain chat responses.
-    let cleaned = tool_calls::clean_structural_tokens(raw);
+    // `<channel|>` / `<turn|>` never leak into plain chat responses. The
+    // primed state decides where a lone close ends reasoning, as it does for
+    // the stream filter (#4067).
+    let cleaned = tool_calls::clean_structural_tokens_with(raw, primed_open_thinking);
     let cleaned = if answer_wrapper {
         tool_calls::strip_answer_wrapper(&cleaned)
     } else {
@@ -2880,11 +2882,33 @@ pub(crate) fn extract_reasoning_content(
     raw_text: &str,
     primed_open_thinking: bool,
 ) -> Option<String> {
+    extract_tool_reply_reasoning(raw_text, primed_open_thinking, None)
+}
+
+/// [`extract_reasoning_content`] for a request that parses tool calls with
+/// `tools`: the replay filter treats bare `<function=` / `<invoke name=`
+/// blocks as calls, as the streaming filter does
+/// (`StreamFilter::with_bare_function_calls`), so a `<think>` block inside
+/// one is call text on both paths, not reasoning (#4044).
+///
+/// This is the second replay of a tool-parsing reply: `parse_reply` already
+/// replays it through an identically configured filter for the bare call
+/// spans (`stream_filter::bare_call_spans`) when the reply has a bare opener
+/// and a thinking marker. Both are linear, about 0.1 s per 500 KB together.
+/// They stay separate because the spans are computed inside `tool_calls`,
+/// below the routes that own the reasoning, and every route would have to
+/// carry them across the parse to share one replay (#4067).
+pub(crate) fn extract_tool_reply_reasoning(
+    raw_text: &str,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> Option<String> {
     let mut filter = if primed_open_thinking {
         StreamFilter::new_primed_open_thinking()
     } else {
         StreamFilter::new()
-    };
+    }
+    .with_bare_function_calls(tools);
     let reasoning = collect_reasoning_chunked(&mut filter, raw_text);
     if reasoning.is_empty() {
         None

@@ -170,6 +170,7 @@ pub use layer_state::{LayerState, LayerStateKind, RecurrentState};
 pub use layer_state_request::{
     LayerStateEncoding, LayerStateForward, LayerStateSnapshotSpec, Qwen4ExpSnapshotConfig,
 };
+pub use paged::trace::PagedDecodeTrace;
 pub use paged::{
     GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
     PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,
@@ -235,6 +236,12 @@ pub(crate) fn kv_inplace_write_enabled() -> bool {
             Ok("0") | Ok("false") | Ok("off") | Ok("no")
         )
     })
+}
+
+/// Current HIP decode scatter capability including the operator kill switch.
+#[must_use]
+pub fn hip_decode_scatter_enabled() -> bool {
+    paged::hip_decode_scatter_enabled()
 }
 
 /// See [`KVCache::inplace_marker`].

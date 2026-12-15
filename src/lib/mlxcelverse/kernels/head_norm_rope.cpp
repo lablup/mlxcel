@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Per-head RMSNorm plus RoPE over `[B, L, H * D]` projections, CUDA only:
+// Per-head RMSNorm plus RoPE over `[B, L, H * D]` projections, CUDA and wave32 HIP:
 // batched decode (L = 1) and uniform prefill chunks (token `t` of row `b` at
 // position offsets[b] + t).
 //
@@ -35,6 +35,8 @@
 
 #include "head_norm_rope.h"
 #include "kernel_tactics.h"
+#include "kernel_port.h"
+#include "head_norm_rope_hip.h"
 
 #include <mlx/fast.h>
 #include <mlx/ops.h>
@@ -73,8 +75,16 @@ namespace mlxcel::turbo {
 namespace {
 
 constexpr const char* HEAD_NORM_ROPE_HEADER = R"(
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
+__device__ __forceinline__ float mlxcel_warp_sum(float v) {
+    // Butterfly over the 32 lanes with __shfl_xor_sync, the same order and
+    // operand order as cooperative_groups::reduce on a 32-wide tile (no
+    // toolkit header needed at run time, see scripts/ci/check_nvrtc_headers.py).
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        v = v + __shfl_xor_sync(0xffffffffu, v, m);
+    }
+    return v;
+}
 )";
 
 // Section selection of the two launches. The queries take one launch and
@@ -88,7 +98,7 @@ constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
     constexpr uint32_t groups = (uint32_t)Heads / (uint32_t)Hpb;
     const uint32_t out_tokens = gridDim.x / ((uint32_t)q_shape[0] * groups);
     const uint32_t bt = blockIdx.x / groups;
-    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / (blockDim.x / Hpb);
     const uint32_t row = bt / out_tokens;
     const uint32_t t = bt % out_tokens;
     if (t >= (uint32_t)q_shape[1]) {
@@ -113,14 +123,15 @@ constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
     const uint32_t tokens = gridDim.x / ((uint32_t)k_shape[0] * groups);
     const uint32_t bt = blockIdx.x / groups;
     // Hpb divides Heads, so a block holds only key heads or only value heads.
-    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / (blockDim.x / Hpb);
     const uint32_t row = bt / tokens;
     const uint32_t t = bt % tokens;
     const bool plain = h >= hk;
     const uint32_t hh = plain ? h - hk : h;
     T* dst = (plain ? v_out : k_out) + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
     if (t >= (uint32_t)k_shape[1]) {
-        for (uint32_t i = threadIdx.x % 64u; i < (uint32_t)Dim; i += 64u) {
+        const uint32_t per_head = blockDim.x / (uint32_t)Hpb;
+        for (uint32_t i = threadIdx.x % per_head; i < (uint32_t)Dim; i += per_head) {
             dst[i] = T(0);
         }
         return;
@@ -152,8 +163,8 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     __shared__ float red[Hpb][2];
     __shared__ T sx_all[Hpb][dim];
     T* sx = sx_all[grp];
-    auto cta = cooperative_groups::this_thread_block();
-    auto warp = cooperative_groups::tiled_partition<32>(cta);
+    const uint32_t wrank = threadIdx.x % 32u;
+    const uint32_t wgroup = threadIdx.x / 32u;
 
     // MLX `rms_norm_small` at <= 64 vectors: 64 lanes of one vector each,
     // squares added in order within the vector, then the block reduction.
@@ -196,13 +207,13 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
         const float t = (float)xv[j];
         acc += t * t;
     }
-    float r = cooperative_groups::reduce(warp, acc, cooperative_groups::plus<float>());
-    if (warp.thread_rank() == 0) {
-        red[grp][warp.meta_group_rank() % 2u] = r;
+    float r = mlxcel_warp_sum(acc);
+    if (wrank == 0) {
+        red[grp][wgroup % 2u] = r;
     }
-    cta.sync();
-    r = warp.thread_rank() < 2u ? red[grp][warp.thread_rank()] : 0.0f;
-    r = cooperative_groups::reduce(warp, r, cooperative_groups::plus<float>());
+    __syncthreads();
+    r = wrank < 2u ? red[grp][wrank] : 0.0f;
+    r = mlxcel_warp_sum(r);
     const float n = rsqrtf(r / (float)dim + e);
 
     AlignedVector<T, NR> y;
@@ -296,6 +307,42 @@ Kernels& kernels() {
             /*ensure_row_contiguous=*/false);
     });
     return k;
+}
+
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+Kernels& hip_kernels() {
+    static Kernels k;
+    std::call_once(k.flag, [] {
+        k.q = mlx::core::fast::hip_kernel(
+            "mlxcel_head_norm_rope_q",
+            {"q", "q_w", "offsets", "freqs"},
+            {"q_out"},
+            std::string(HEAD_NORM_ROPE_Q_PRELUDE) + HEAD_NORM_ROPE_HIP_BODY,
+            "", /*ensure_row_contiguous=*/false);
+        k.kv = mlx::core::fast::hip_kernel(
+            "mlxcel_head_norm_rope_kv",
+            {"k", "v", "k_w", "offsets", "freqs"},
+            {"k_out", "v_out"},
+            std::string(HEAD_NORM_ROPE_KV_PRELUDE) + HEAD_NORM_ROPE_HIP_BODY,
+            "", /*ensure_row_contiguous=*/false);
+    });
+    return k;
+}
+#endif
+
+template <bool Query>
+const KernelPorts& head_ports() {
+    static const KernelPorts ports{
+        .cuda = +[]() -> mlx::core::fast::CustomKernelFunction& {
+            return Query ? *kernels().q : *kernels().kv;
+        },
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+        .rocm = +[]() -> mlx::core::fast::CustomKernelFunction& {
+            return Query ? *hip_kernels().q : *hip_kernels().kv;
+        },
+#endif
+    };
+    return ports;
 }
 
 // A projection's `[B, L, H * D]` tokens with a dense last axis and row and
@@ -439,7 +486,7 @@ class KvNormRopeScatter : public mlx::core::Primitive {
         // MLX caches compiled modules on disk by name, so the name carries a
         // hash of the kernel text as well as its parameters.
         static const size_t text_hash =
-            std::hash<std::string>{}(std::string(KV_SCATTER_PRELUDE) + HEAD_NORM_ROPE_BODY);
+            std::hash<std::string>{}(std::string(KV_SCATTER_PRELUDE) + HEAD_NORM_ROPE_HEADER + HEAD_NORM_ROPE_BODY);
         const std::string name = "mlxcel_kv_norm_rope_scatter_" + std::to_string(text_hash) + "_" +
             std::string(cuda_type(l_.t)) +
             "_" + cuda_type(l_.freq_t) + "_" + std::to_string(l_.dim) + "_" +
@@ -456,10 +503,10 @@ class KvNormRopeScatter : public mlx::core::Primitive {
             body = replace_once(body, "store_vector<NR>(dst, lid, xv, dim);", "MLXCEL_STORE_FP8(xv);");
             std::string src = R"(
 #include "mlx/backend/cuda/device/utils.cuh"
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
 #include <cuda_fp8.h>
-// NR values of one lane as NR FP8 bytes (NR is 8 for 16-bit T).
+)";
+            src += HEAD_NORM_ROPE_HEADER;
+            src += R"(// NR values of one lane as NR FP8 bytes (NR is 8 for 16-bit T).
 #define MLXCEL_STORE_FP8(vec)                                                  \
     {                                                                          \
         alignas(8) unsigned char b_[NR];                                       \
@@ -624,6 +671,21 @@ std::vector<mlx::core::array> kv_norm_rope_scatter(
 #endif
 }
 
+bool head_norm_rope_available() {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    // Experimental until the local accuracy and latency gates pass.
+    static const bool enabled = [] {
+        const char* value = std::getenv("MLXCEL_HEAD_NORM_ROPE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+#endif
+    return mlx::core::default_device() == mlx::core::Device::gpu &&
+        has_kernel_port(head_ports<true>()) && has_kernel_port(head_ports<false>());
+}
+
 std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& q,
     const mlx::core::array& k,
@@ -644,8 +706,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     bool v_norm,
     bool padded) {
     using mlx::core::fast::TemplateArg;
-    if (!(mlx::core::default_device() == mlx::core::Device::gpu &&
-          mlx::core::cu::is_available())) {
+    if (!head_norm_rope_available()) {
         return {};
     }
     const auto t = q.dtype();
@@ -684,7 +745,17 @@ std::vector<mlx::core::array> head_norm_rope_batched(
          freqs.shape(0) != head_dim / 2 || !freqs.flags().row_contiguous)) {
         return {};
     }
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    static const int threads = [] {
+        const char* value = std::getenv("MLXCEL_ROCM_HEAD_NORM_ROPE_WAVES");
+        return value && std::strcmp(value, "1") == 0 ? 32 : 64;
+    }();
+    if (head_dim != 128 && head_dim != 256 && head_dim != 512) {
+        return {};
+    }
+#else
     const int threads = 64;
+#endif
     // Heads a block: they share the RoPE angle table, which every block
     // otherwise computed alone (32 times a token for Gemma 4's queries).
     // Report Step 94. MLXCEL_HEAD_NORM_ROPE_HPB=1 restores one head a block.
@@ -720,6 +791,9 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             {"Dim", head_dim},
             {"Heads", heads},
             {"Hpb", hpb},
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+            {"ThreadsPerHead", threads},
+#endif
             {"RopeHalf", rope_dims / 2},
             {"UseFreqs", use_freqs},
             {"VNorm", v_norm},
@@ -753,8 +827,11 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         return {};
     }
     const int kv_rows = padded ? q_rows : tokens;
-    auto& ks = kernels();
-    auto q_out = (*ks.q)(
+    auto& q_kernel = select_kernel_port(
+        "head_norm_rope_q", "separate RMSNorm and RoPE", head_ports<true>());
+    auto& kv_kernel = select_kernel_port(
+        "head_norm_rope_kv", "separate RMSNorm and RoPE", head_ports<false>());
+    auto q_out = q_kernel(
         {q, q_w, offsets, freqs},
         {{batch, n_heads, q_rows, head_dim}},
         {t},
@@ -764,7 +841,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         std::nullopt,
         false,
         {});
-    auto kv_out = (*ks.kv)(
+    auto kv_out = kv_kernel(
         {k, v, k_w, offsets, freqs},
         {{batch, n_kv_heads, kv_rows, head_dim}, {batch, n_kv_heads, kv_rows, head_dim}},
         {t, t},
@@ -774,7 +851,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         std::nullopt,
         false,
         {});
-    if (tokens == 1) {
+    if (tokens == 1 && mlx::core::cu::is_available()) {
         record_kv_launch(KvLaunch{
             kv_out[0].primitive_ptr(),
             t,

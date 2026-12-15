@@ -421,7 +421,7 @@ fn hub_file_refetch_refuses_a_file_outside_its_private_dir() {
     assert!(err.to_string().contains("does not resolve"), "{err}");
 }
 
-/// A tokenizer that `hf_hub` itself wrote into the user's real cache passes,
+/// A tokenizer that HuggingFace tooling wrote into the user's real cache passes,
 /// read without a network fetch when it is already cached. Ignored: it
 /// depends on the machine having fetched the starmie tokenizer before.
 #[test]
@@ -438,7 +438,7 @@ fn real_hf_hub_cache_tokenizer_passes() {
         .join("snapshots")
         .join(sha.trim())
         .join("tokenizer.json");
-    let checked = trusted_hub_file(&hub, &file).expect("hf_hub's own layout passes");
+    let checked = trusted_hub_file(&hub, &file).expect("the HuggingFace layout passes");
     let bytes = trusted_hub_file_bytes("moondream/starmie-v1", "tokenizer.json").unwrap();
     assert_eq!(bytes, fs::read(checked).unwrap());
 }

@@ -188,6 +188,8 @@ Orchestrator gate on bb7be1231 (main merged, GB10, gpu-lock, `--test-threads=1`)
 
 Nemotron-H live replay (orchestrator, fix branch only, n=1): `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` with its embedded MTP head as drafter (adaptive policy loaded a persisted Enable verdict, acceptance about 0.71), `MLXCEL_SDPA_DETERMINISTIC=1`, `--ctx-size 32768` (the checkpoint resolves to 4096 otherwise), `bench_prompt_cache_replay.py --verify` with tools: 16 requests, 124,710 of 178,282 prompt tokens reused, 9 of 16 identical to the cold reference (mismatches A3 to A7, A9, C3). The server inserted 32 snapshots, all `origin=Boundary`, and no end-of-generation entry. No unfixed-main arm ran, so the 9 of 16 is not compared against a baseline, and the mismatches are not attributed (the #3930 partition effect is the likely cause, unverified). The `--no-tools --turn-gap 3` arm, which exercises the warm-up, was stopped by host memory pressure before it produced results and was not rerun.
 
+Correction (2026-12-14): this replay did not exercise the speculative burst. With `--ctx-size 32768` and the default auto `--parallel`, startup logged `kv_unified=true`, and in that mode `try_speculative_burst` declines without a log line (found during #3960, PR #4035). The "acceptance about 0.71" is the persisted verdict the policy loaded at startup, not a measurement from this run. The row therefore shows classic decode storing only `Boundary` snapshots, which #3040 already covered, and is not evidence for the burst fix on Nemotron-H. Without `--ctx-size` the burst on this checkpoint aborts the server on the second burst request on current main; that crash is tracked in #4036.
+
 ---
 
 ## 8. Change Summary

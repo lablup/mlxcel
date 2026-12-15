@@ -313,6 +313,8 @@ fn grouped_query_pass_gives_the_bits_of_the_per_head_pass() {
         (1usize, 16usize, 8usize, 128usize),
         (1, 32, 8, 64),
         (2, 32, 8, 64),
+        (1, 32, 8, 128),
+        (2, 32, 8, 128),
         (1, 32, 4, 128),
         (2, 16, 8, 128),
         (1, 8, 2, 96),
@@ -370,7 +372,12 @@ fn grouped_query_pass_gives_the_bits_of_the_per_head_pass() {
 /// also differ from the call without them, or the route did not use them.
 #[test]
 fn grouped_query_pass_with_sinks_gives_the_bits_of_the_per_head_pass() {
-    for (heads, kv_heads, dim) in [(16usize, 8usize, 128usize), (32, 8, 64), (32, 4, 128)] {
+    for (heads, kv_heads, dim) in [
+        (16usize, 8usize, 128usize),
+        (32, 8, 64),
+        (32, 8, 128),
+        (32, 4, 128),
+    ] {
         let len = 1100usize;
         let group = heads / kv_heads;
         let q = fixed_values(heads * dim, 3, 12.0);

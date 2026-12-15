@@ -508,6 +508,10 @@ already not reproducible at this context length (the prose rows); with
 `MLXCEL_SDPA_DETERMINISTIC=1` an adaptive server that profiled returns
 the classic server's bytes on every request.
 
+The profiling-window attribution did not hold up: see "Positions 255 and
+256" under issue #3960 below, where a classic server alone returns both
+texts.
+
 ### Decision
 
 - The persisted hint format moves to v4, so every v3 verdict, including
@@ -556,3 +560,200 @@ the real hint store, which still held the two v3 `decline` verdicts:
 Not run for #3929: Metal, CUDA parts other than sm_121, the streaming
 routes with a drafter, and the Mellum burst on prompts long enough for its
 exactness probe to cross 256 tokens.
+
+## Scope of the Nemotron-H default, issue #3960
+
+Same host, mlxcel `2386e2be7` plus the #3960 branch, `test-fast` profile,
+`--features cuda`, every server under `gpu-lock`, protocol of the #3929
+section (own `MLXCEL_CACHE_DIR` per server, warmup, then the code and prose
+prompts through `/apply-template` and `/completion`, 256 tokens,
+temperature 0).
+
+### What changed
+
+- The static default enables a Nemotron-H target only when its verify block
+  is proven on the fully batched plan (`BlockVerifyPlan::BATCHED`), the
+  only rung measured above. `ROW_ROUTER` and `ROW_ROPE` still batch the
+  projections and the LM head, but they decline until a measurement covers
+  them.
+- The persisted hint moves to v5 and records the static-default input it
+  was settled under. A hint settled under a different value is discarded,
+  so after `MLXCEL_GEMV_ROWS=0` or `MLXCEL_MTP_VERIFY_BLOCK=0` the pairing
+  re-profiles instead of restoring an `enable` earned on the batched plan.
+  The profiling window runs the burst; `MLXCEL_ENABLE_MTP_B1=0` is still
+  the only unconditional off switch.
+
+### Which checkpoint the default was measured on
+
+The Nemotron 3.5 Super rows of the #3929 section are
+`NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`, whose `model_type` is
+`nemotron_h_omni`. It loads as `LoadedModel::NemotronHNanoOmniVLM` (the
+startup log says `model_type=NemotronHNanoOmniVLM`, and the host's v4
+hint from #3936 names this directory), and the VLM wrapper's text model is
+the same `NemotronHModel` whose plan the default reads. So the wrapper arm
+of `mtp_verify_batches_weight_reads` is the measured one. No checkpoint on
+this host loads as the plain `LoadedModel::NemotronH` with an MTP head (the
+Nemotron 3 Nano 30B packs carry no `mtp.*` tensors), so that arm, which
+runs the same decoder code, is the unmeasured one.
+
+### Re-measurement attempt
+
+The n >= 3 interleaved re-measurement the issue asks for did not complete
+on this tree:
+
+- With `--ctx-size 8192` and the default auto `--parallel`, the server
+  resolves `kv_unified=true` and installs a shared KV budget, and
+  `BatchScheduler::try_speculative_burst` returns before any gate when a
+  shared budget is set. The forced-on server reported `state: forced`,
+  proved `BATCHED` at block 4, and still decoded classically (11.9 and 13.4
+  tok/s, no `draft_n`). The #3929 rows were taken without `--ctx-size`.
+- Without `--ctx-size` the burst runs (`Speculative burst completed` on the
+  warmup request), and the server then aborts on the next request with
+  `cudaGraphAddKernelNode(&node, graph_, NULL, 0, &params) failed: invalid
+  argument`. The warmup burst that succeeds ran a single verify round
+  (3 tokens, EOS); the abort comes on the next request's burst. It
+  reproduced on every forced-on server (default environment,
+  `MLXCEL_DECODE_GRAPHS=0`, `MLXCEL_PROMPT_CACHE_ENABLED=0`) and on the
+  adaptive server. With `MLX_USE_CUDA_GRAPHS=0` the same request aborts
+  with `cudaLaunchKernelExC(&config, func, params) failed: invalid
+  argument`, so a kernel launch configuration is invalid rather than the
+  graph itself. With `MLXCEL_GEMV_ROWS=0` the server aborts the same way
+  during the startup exactness probe. The classic servers did not abort:
+  classic 13.57 (code) and 13.53 (prose) tok/s, null arm 13.64 and 13.67.
+  #3650, which landed after #3936 and changed the row-batched GEMV, the
+  decode path and server scheduling on CUDA, is the first suspect; the
+  #3936 base was not rebuilt to confirm it.
+
+The wrapper arm stays in the family match on the strength of the #3929
+rows, which were measured on this checkpoint. The abort is a defect on the
+default path for this checkpoint on current main and needs its own fix
+before the default can be re-measured.
+
+### Re-measurement after the burst fix (issue #4036)
+
+PR #4055 fixed the abort (the `gemm_rows_cp` shared-memory request exceeded
+GB10's opt-in limit). The re-measurement ran on mlxcel `3291f33b0`
+(main after #4055, no other change), `test-fast --features cuda`, CUDA
+architecture 121 (resolved by the build with `MLX_CUDA_ARCHITECTURES`
+unset), kernel 7.0.0-1019-nvidia, driver 580.178.04, every server under
+`gpu-lock`, one server at a time, each stopped right after its requests.
+
+Protocol of the #3929 section: arms classic, null (a second classic
+server), forced (`MLXCEL_ENABLE_MTP_B1=1`) and adaptive (default
+environment with the drafter; warmup plus four profiling requests, and
+`GET /v1/internal/mtp-policy` reported `settled` / `enable` after 4
+samples before the measured requests on every adaptive server). Own
+`MLXCEL_CACHE_DIR` per server, so each adaptive server profiled. Code and
+prose prompts through `/apply-template` and `/completion`, 256 tokens,
+temperature 0, default attention, tok/s from `predicted_per_second`. No
+`--ctx-size`: the startup line reads `kv_unified=true` with no KV budget,
+the case where #4055 showed bursts still run, and no burst-decline line
+appeared in any log. Arm order rotated per round (round 1 classic, null,
+forced, adaptive; round 2 null, forced, adaptive, classic; round 3 forced,
+adaptive, classic, null; round 4 adaptive, classic, null, forced).
+
+`NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (`NemotronHNanoOmniVLM`),
+block 4, tok/s by round 1, 2, 3, 4:
+
+| Arm | Code | Prose | Burst rounds (code / prose) |
+|---|---|---|---|
+| Classic | 13.2, 13.6, 13.5, 13.5 | 13.4, 13.7, 13.5, 13.5 | none |
+| Null (classic again) | -, 13.4, 13.4, 13.5 | -, 13.5, 13.6, 13.4 | none |
+| Forced | 25.7, 26.3, 25.4, 25.9 | 23.0, 24.4, 24.2, 23.9 | 68 / 74 every round |
+| Adaptive | 26.0, 25.2, 26.0, 26.2 | 24.5, 23.1, 23.4, 24.3 | 69, 68, 68, 68 / 74 |
+
+Burst rounds are the `MTP round-loop diagnostics ... rounds=` value of the
+request's burst. Drafts accepted: 188 of 204 on code and 181 of 222 on
+prose on every forced and settled adaptive request (adaptive round 1 code:
+187 of 205). Rounds 2 to 4 are complete; the round 1 null server was lost
+to an edit of the measurement script while it ran, not to the host.
+
+Host load: the 1-minute load average at arm start fell from 11.8 (round 1,
+an unrelated 14-core test process and an Actions runner job were running)
+to 1.6 to 4.9 in rounds 3 and 4. The runner's WebUI Activity gate took the
+GPU lock twice between arms; no arm overlapped it.
+
+**Decision.** The slowest forced round (23.0 tok/s, prose) is above the
+fastest null round (13.6 tok/s) on both prompts, and so is every adaptive
+round. `NemotronHNanoOmniVLM` stays in `mtp_verify_batches_weight_reads`;
+no code changes. The plain `LoadedModel::NemotronH` arm is still
+unmeasured, because no checkpoint on this host loads as it with an MTP
+head. It runs the same `NemotronHModel` decoder and the same plan probe,
+so it keeps the default as an untested inference from the wrapper rows; a
+plain-pack checkpoint with `mtp.*` tensors is what would test it.
+
+### Positions 255 and 256
+
+The #3929 record found adaptive servers diverging from classic at the end
+of the code reply (positions 255 and 256) and tied the split to the
+profiling window. Neither the position nor the adaptive-only pattern
+reproduced as recorded: on this tree the code split sits at token 246, it
+does not follow the profiling window, and a classic server reproduces it
+alone.
+
+The code reply has two texts, A and B, that differ at generated token 246
+(prompt 22 tokens, so 268 keys): A has `**Base case**:`, B has
+`**Base case:**`. Each server below received the code prompt N times with
+`cache_prompt: false`:
+
+| Server | Default attention | `MLXCEL_SDPA_DETERMINISTIC=1` |
+|---|---|---|
+| Classic, two servers, 8 requests each | A 9, B 7 (A on both first requests; then mixed) | B 4 of 4 |
+| Forced, two servers, 8 each | B 16 of 16 | B 4 of 4 |
+| Adaptive, two servers, 12 each (4 profiling, 8 settled) | settled: B 16 of 16; profiling: B 7, A 1 | not run |
+| Sweep above, first code request per server | classic and null: A 7 of 7; forced: B 4 of 4; adaptive (settled): B 3, A 1 | |
+
+So the burst is not needed for the divergence: a classic server
+alternates between A and B on the same request, and with the switch every
+classic and forced request returns B. The default-attention counts are
+also skewed: the first code request of a fresh classic server returned A
+10 times of 10, while forced and settled adaptive requests returned B in
+41 of 42 (the exception is the round 1 adaptive server, 187 of 205 drafts
+accepted) and profiling requests in 8 of 9, counting every server in this
+record (the diagnostic and hint servers included). The classic
+text from the blocked #3960 round 1 (PR #4035 tree) is A, so the texts themselves
+did not change; which arm lands on which text did.
+
+Why the reply flips there: with `n_probs: 5` on a deterministic classic
+server, token 246 is an exact tie at the reported resolution (`:**` and
+`**:` both at log-probability -1.0). The prose split in the sweep (one null
+server against the other classic servers, at generated token 255) was not
+probed this way: the deterministic server's prose text already departs from
+the default text earlier, at another near-tie, so it has no token 255 to
+compare. A last-bit change in the attention output decides such a tie.
+
+Where that change comes from: `MLXCEL_SDPA_PLAN_DEBUG=1` on one classic
+and one forced server lists every cuDNN-routed attention call (the trace
+prints only on that route; one-row decode below 256 keys takes the vector
+kernel and prints nothing). Apart from the prompt's prefill
+(`q=1x32x128x128`, `causal=1`), every call is the one-row decode SDPA
+(`q=1x32x1x128`, `decode=1`), on the classic path and inside the burst's
+verify alike. From 257 keys (`k_extent=512`) the plan built for that call
+is engine
+`eng8_k40=0_k41=2_k24=2_k38=1_k27=0`, the stream-K engine of #2128 whose
+summation order varies between calls. Barring stream-K while keeping
+decode on cuDNN (`MLXCEL_SDPA_DETERMINISTIC=1
+MLXCEL_SDPA_DETERMINISTIC_CUDNN_DECODE=1`) stopped the alternation within a
+classic server (B on requests 2 to 8) but the first request still returned
+A, so stream-K is not the only input to the last bit on the cuDNN route;
+moving decode to `sdpa_vector` (the switch alone) removed both. What
+makes a fresh classic server's first request and the burst's requests
+usually land on opposite sides of the tie was not isolated.
+
+Conclusion: the divergence is the default CUDA one-row decode attention
+past 256 keys (cuDNN) deciding an exact logit tie, of the kind already
+recorded for Mellum above (#2128), though stream-K alone does not account
+for all of it. The MTP burst and the profiling window are not required for
+it, temperature-0 output is reproducible only with
+`MLXCEL_SDPA_DETERMINISTIC=1`, and no code change follows from it.
+
+### Hint v5 on a real server
+
+A settled adaptive cache directory (round 1, `enable` earned on the
+batched plan) restarted twice. Default environment: the log reads
+`adaptive MTP policy: loaded persisted verdict Enable`, the policy stays
+`settled`, and the request bursts (68 rounds). With `MLXCEL_GEMV_ROWS=0`:
+the probe proves the per-row plan, the log reads `ignoring persisted
+verdict Enable ... it was settled with verify_batches_weight_reads=true,
+now false; re-profiling`, and the endpoint reports `profiling` with one
+sample after the first request (13.1 tok/s, burst during the window).

@@ -342,7 +342,7 @@ impl RouterState {
             transport,
             pending: Mutex::new(HashMap::new()),
             result_senders,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64),
             reply_to,
             router: request_router,
             registry,
@@ -1117,7 +1117,7 @@ async fn route_chat(
     // (`chatcmpl-<n>`) is preserved exactly.
     let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let request_id_str = format!("chatcmpl-{request_id}");
-    let (prompt_tokens, rx) = start_handoff(
+    let (prompt_tokens, rx, mut guard) = start_handoff(
         &state,
         &prompt,
         prepared.prompt_token_ids,
@@ -1215,8 +1215,9 @@ async fn route_chat(
             let mut frame_counted = 0usize;
             // The handoff text verbatim, single node's `result.text`.
             let mut raw = String::new();
-            let result = drive_handoff_result(
-                &mut { rx },
+            let mut rx = rx;
+            let drive = drive_handoff_result(
+                &mut rx,
                 &request_id_str2,
                 handoff_timeout,
                 max_tokens,
@@ -1240,8 +1241,11 @@ async fn route_chat(
                         emit_filtered(feed_with_provenance(controls, &mut filter, text, token_id));
                     }
                 },
-            )
-            .await;
+            );
+            let result = tokio::select! {
+                _ = chunk_tx.closed() => return,
+                outcome = drive => outcome,
+            };
 
             // Flush any text still buffered inside the filter (e.g. an
             // unterminated partial delimiter match at end of stream).
@@ -1307,8 +1311,8 @@ async fn route_chat(
             }
             let _ = chunk_tx.send(Ok(Event::default().data("[DONE]")));
 
-            state2.pending.lock().unwrap().remove(&request_id);
-            state2.finalize_request(&request_id_str2, completed);
+            guard.completed = completed;
+            drop(guard);
         });
 
         // Go through the shared constructor rather than assembling
@@ -1352,8 +1356,8 @@ async fn route_chat(
             },
         )
         .await;
-        state.pending.lock().unwrap().remove(&request_id);
-        state.finalize_request(&request_id_str, r.is_ok());
+        guard.completed = r.is_ok();
+        drop(guard);
         let outcome = r?;
         // Mirror single-node chat finish_reason: "length" when the whole
         // token budget was generated, else "stop", using the worker's
@@ -1565,7 +1569,7 @@ async fn route_completion(
     // (`cmpl-<uuid>`) matches the single-node route's `format!("cmpl-{uuid}")`.
     let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let response_id = format!("cmpl-{}", uuid::Uuid::new_v4());
-    let (prompt_tokens, rx) =
+    let (prompt_tokens, rx, mut guard) =
         start_handoff(&state, &prompt, None, request_id, &response_id, &opts).await?;
 
     if request.stream {
@@ -1581,7 +1585,6 @@ async fn route_completion(
         let router_cache_enabled = state.config.prompt_cache.is_enabled();
         let (chunk_tx, chunk_rx) =
             tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let state2 = state.clone();
         let model = request.model.clone();
         let response_id2 = response_id.clone();
         let handoff_timeout = Duration::from_secs(live.timeout_seconds);
@@ -1595,7 +1598,7 @@ async fn route_completion(
             // the worker's true model-token count (issue #387).
             let mut frame_counted = 0usize;
             let mut rx = rx;
-            let result = drive_handoff_result(
+            let drive = drive_handoff_result(
                 &mut rx,
                 &response_id2,
                 handoff_timeout,
@@ -1609,8 +1612,11 @@ async fn route_completion(
                     );
                     let _ = chunk_tx.send(Ok(sse_serialize(&chunk)));
                 },
-            )
-            .await;
+            );
+            let result = tokio::select! {
+                _ = chunk_tx.closed() => return,
+                outcome = drive => outcome,
+            };
 
             // Resolve the request's completion token count: prefer the worker's
             // authoritative count carried over the wire (issue #387), which is
@@ -1658,8 +1664,8 @@ async fn route_completion(
             }
             let _ = chunk_tx.send(Ok(Event::default().data("[DONE]")));
 
-            state2.pending.lock().unwrap().remove(&request_id);
-            state2.finalize_request(&response_id2, result.is_ok());
+            guard.completed = result.is_ok();
+            drop(guard);
         });
 
         // Go through the shared constructor rather than assembling
@@ -1690,8 +1696,8 @@ async fn route_completion(
             },
         )
         .await;
-        state.pending.lock().unwrap().remove(&request_id);
-        state.finalize_request(&response_id, r.is_ok());
+        guard.completed = r.is_ok();
+        drop(guard);
         let outcome = r?;
 
         // Prefer the worker's authoritative token count carried over the wire
@@ -1746,7 +1752,7 @@ async fn start_handoff(
     request_id: u64,
     response_id: &str,
     opts: &ServerGenerateOptions,
-) -> Result<(usize, UnboundedReceiver<ResultFrame>)> {
+) -> Result<(usize, UnboundedReceiver<ResultFrame>, HandoffGuard)> {
     let token_ids = match qwen4_prompt_ids {
         Some(ids) => ids,
         None => {
@@ -1778,6 +1784,16 @@ async fn start_handoff(
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ResultFrame>();
     state.pending.lock().unwrap().insert(request_id, tx);
+
+    // Own the pending entry before the first await: the HTTP future can
+    // disappear during a blocked send, not just while awaiting the result.
+    let guard = HandoffGuard {
+        state: state.clone(),
+        response_id: response_id.to_owned(),
+        request_id,
+        decode: decode.as_ref().map(|d| d.addr.clone()),
+        completed: false,
+    };
 
     let mut sampling = sampling_to_serializable(&opts.sampling);
     sampling.reasoning_budget = match opts.reasoning_budget {
@@ -1819,8 +1835,6 @@ async fn start_handoff(
         let encoded = match frame.encode() {
             Ok(encoded) => encoded,
             Err(e) => {
-                state.pending.lock().unwrap().remove(&request_id);
-                state.finalize_request(response_id, false);
                 return Err(anyhow::anyhow!("{e}"));
             }
         };
@@ -1839,8 +1853,6 @@ async fn start_handoff(
                     );
                 }
                 if attempt >= max_attempts {
-                    state.pending.lock().unwrap().remove(&request_id);
-                    state.finalize_request(response_id, false);
                     return Err(anyhow::anyhow!(
                         "send prefill request: no healthy prefill node after {attempt} attempt(s): {e}"
                     ));
@@ -1851,8 +1863,6 @@ async fn start_handoff(
                 match state.select_prefill(&rid, prompt_tokens, false) {
                     Ok(next) => prefill = next,
                     Err(re) => {
-                        state.pending.lock().unwrap().remove(&request_id);
-                        state.finalize_request(response_id, false);
                         return Err(anyhow::anyhow!(
                             "send prefill request: {e}; no healthy prefill node to retry: {re}"
                         ));
@@ -1889,7 +1899,62 @@ async fn start_handoff(
         decode = decode.as_ref().map(|d| d.addr.as_str()).unwrap_or("<config-fallback>"),
         "router: sent prefill request frame"
     );
-    Ok((prompt_tokens, rx))
+    Ok((prompt_tokens, rx, guard))
+}
+
+// Dropping an HTTP handler or its SSE receiver must also retire the
+// request. No retry after dispatch: even the first piece may be visible.
+struct HandoffGuard {
+    state: Arc<RouterState>,
+    request_id: u64,
+    response_id: String,
+    decode: Option<String>,
+    completed: bool,
+}
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        self.state.pending.lock().unwrap().remove(&self.request_id);
+        self.state
+            .finalize_request(&self.response_id, self.completed);
+        if !self.completed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            use futures::StreamExt;
+
+            // With static fallback only P knows which configured D it chose.
+            // Notify the eligible decode listeners, not arbitrary result senders.
+            let peers = match self.decode.take() {
+                Some(peer) => vec![peer],
+                None => self
+                    .state
+                    .config
+                    .decode_peers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            };
+            let transport = self.state.transport.clone();
+            let id = self.request_id;
+            runtime.spawn(async move {
+                futures::stream::iter(peers)
+                    .for_each_concurrent(8, |peer| {
+                        let transport = transport.clone();
+                        async move {
+                            let cancel =
+                                crate::distributed::disaggregated::serving_protocol::cancel_request(
+                                    id,
+                                );
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                transport.send(&peer, cancel),
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+            });
+        }
+    }
 }
 
 // ── Handoff result driver ────────────────────────────────────────────────
@@ -1992,27 +2057,49 @@ async fn drive_handoff_result(
         }
     };
 
-    // Wait for the prefill node's first-token result.
-    let first = tokio::time::timeout(handoff_timeout, rx.recv())
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for the prefill first token"))?
-        .ok_or_else(|| anyhow::anyhow!("prefill result channel closed before first token"))?;
+    use crate::distributed::disaggregated::ResultPhase;
+
+    // P and D return results on independent connections. Even when P sent
+    // first, D may arrive first. Keep the original first-token deadline and
+    // bound the backlog by the request budget (including D's terminal frame).
+    let mut early = std::collections::VecDeque::new();
+    let deadline = tokio::time::Instant::now() + handoff_timeout;
+    let first = loop {
+        let frame = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for the prefill first token"))?
+            .ok_or_else(|| anyhow::anyhow!("prefill result channel closed before first token"))?;
+        if frame.phase == ResultPhase::FirstToken {
+            break frame;
+        }
+        anyhow::ensure!(early.len() < max_tokens, "too many early decode frames");
+        early.push_back(frame);
+    };
 
     if let Some(e) = first.error {
         anyhow::bail!("prefill node error: {e}");
     }
+    anyhow::ensure!(
+        first.start_sequence == 0 && first.tokens.len() <= 1,
+        "invalid prefill first-token frame"
+    );
     add_count(first.generated_tokens);
     let prompt_cache_enabled = first.prompt_cache_enabled;
-    if let Some(text) = first.tokens.first() {
+    // A byte-fallback token can own sequence zero without producing a
+    // complete UTF-8 piece yet. Advance the bridge, not the client stream.
+    let piece = first.tokens.first();
+    if !first.done || piece.is_some() {
         bridge
             .submit_first_token(&TokenEvent {
                 token_id: 0,
-                text: text.clone(),
+                text: piece.cloned().unwrap_or_default(),
                 sequence_number: 0,
                 source: TokenSource::Prefill,
                 is_final: false,
             })
             .map_err(|e| anyhow::anyhow!("stream bridge: {e}"))?;
+    }
+    if let Some(text) = piece {
         on_token(text, token_id(&first, 0));
     }
     if first.done {
@@ -2033,10 +2120,19 @@ async fn drive_handoff_result(
 
     let mut seq: u64 = 1;
     loop {
-        let cont = tokio::time::timeout(handoff_timeout, rx.recv())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for the decode continuation"))?
-            .ok_or_else(|| anyhow::anyhow!("decode result channel closed before continuation"))?;
+        let cont = match early.pop_front() {
+            Some(frame) => frame,
+            None => tokio::time::timeout(handoff_timeout, rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for the decode continuation"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("decode result channel closed before continuation")
+                })?,
+        };
+        anyhow::ensure!(
+            cont.phase == ResultPhase::Continuation,
+            "duplicate prefill first-token frame"
+        );
 
         if let Some(e) = cont.error {
             anyhow::bail!("decode node error: {e}");

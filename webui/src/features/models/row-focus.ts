@@ -2,6 +2,7 @@
 // Focus that follows a row action (Run, Stop) to the control that replaces the one used.
 import { useEffect, useRef, type RefObject } from 'react';
 import type { CatalogEntry } from '../../api/types';
+import { isDisabled } from '../../design-system/disabled';
 
 /** A row control that focus can follow an action to. */
 export type RowTarget = 'load' | 'unload';
@@ -50,7 +51,7 @@ export function useRowFocus({ rows, pageSize, visiblePage, setPage }: RowFocusVi
     const holder = rowControls.current.get(`${pending.id}:inspect`);
     const target = pending.want
       .map((slot) => rowControls.current.get(`${pending.id}:${slot}`))
-      .find((control) => control !== undefined && !control.disabled);
+      .find((control) => control !== undefined && !isDisabled(control));
     const active = document.activeElement;
     const waiting =
       active === null || active === document.body || active === holder || active === pending.from || !!active.closest('[data-dialog-focus-fallback]');

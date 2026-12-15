@@ -22,7 +22,7 @@
 
 use super::StreamFilter;
 use crate::server::tool_calls::{
-    ParsedToolCall, clean_structural_tokens, parse_tool_calls, strip_answer_wrapper,
+    ParsedToolCall, clean_structural_tokens_with, parse_tool_calls, strip_answer_wrapper,
 };
 use crate::server::types::request::{FunctionDefinition, Tool};
 
@@ -121,9 +121,10 @@ fn streamed_with(
 }
 
 /// What a non-streaming client receives for the same text: the route's
-/// `clean_structural_tokens` on a no-tools request, `parse_tool_calls`
+/// `clean_structural_tokens_with` on a no-tools request, `parse_tool_calls`
 /// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
-/// whole-text `StreamFilter` split the route uses (`extract_reasoning_content`).
+/// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
+/// gets the request's tools as the streaming filter does (#4044).
 fn non_streamed(
     raw: &str,
     tools: Option<&[Tool]>,
@@ -151,14 +152,15 @@ fn non_streamed_plain(
     raw: &str,
     tools: Option<&[Tool]>,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let filter_reasoning = {
-        let mut filter = StreamFilter::new();
-        let mut reasoning = filter.feed(raw).reasoning.unwrap_or_default();
-        reasoning.push_str(filter.flush().reasoning.as_deref().unwrap_or(""));
-        reasoning
-    };
+    let filter_reasoning =
+        crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
+            .unwrap_or_default();
     match tools {
-        None => (clean_structural_tokens(raw), filter_reasoning, None),
+        None => (
+            clean_structural_tokens_with(raw, false),
+            filter_reasoning,
+            None,
+        ),
         Some(tools) => {
             let parsed = parse_tool_calls(raw, Some(tools));
             let reasoning = parsed.reasoning_content.clone().unwrap_or(filter_reasoning);
@@ -1851,3 +1853,363 @@ fn a_marker_split_across_a_functionary_block_agrees_streamed_and_non_streamed() 
         assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
     }
 }
+
+// -- Granite and MiniMax M2 markup, unclosed `<tool_call>` ends (#3973) --
+
+const GRANITE_CALL: &str =
+    r#"<tool_call>{"name": "get_weather", "arguments": {"city": "P"}}</tool_call>"#;
+const M2_INVOKE: &str =
+    r#"<invoke name="get_weather"><parameter name="city">P</parameter></invoke>"#;
+
+/// A Granite `<response>` that wraps a JSON `<tool_call>` is dropped from
+/// `content` with its `</response>` on both paths; any other `<response>`
+/// is text on both.
+#[test]
+fn granite_wrapper_markup_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather")];
+    let h = GRANITE_CALL;
+    let cases = [
+        (format!("<response>{h}</response>"), "", 1),
+        (format!("Sure.<response>{h}</response> Done."), "Sure. Done.", 1),
+        (format!("Sure.\n<response>{h}"), "Sure.", 1),
+        (
+            "Sure.<response><tool_call>{\"name\": \"get_weather\", \"argu".to_string(),
+            "Sure.",
+            0,
+        ),
+        (
+            "Sure.\n<response>\n  <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>\n</response>\nDone.".to_string(),
+            "Sure.\n\n  \n\nDone.",
+            1,
+        ),
+        (
+            format!("A<response>{h}</response>B<response>{h}</response>C"),
+            "ABC",
+            2,
+        ),
+        // `</response>` inside the call is the call's; the next one closes.
+        (
+            r#"<response><tool_call>{"name": "get_weather", "arguments": {"city": "</response>"}}</tool_call></response> end"#.to_string(),
+            "end",
+            1,
+        ),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+    // Not a wrapper: the tags stay text on both paths.
+    for raw in [
+        "<response>Hello there</response>".to_string(),
+        format!("<response>Let me check. {h}</response>"),
+        format!("{h}<response>x</response>"),
+        r#"<response><tool_call><function=get_weather>{"city": "P"}</function></tool_call></response>"#
+            .to_string(),
+        "Use <response> tags.".to_string(),
+    ] {
+        let (content, _, _) = assert_parity(&raw, Some(&tools));
+        assert!(content.contains("<response>"), "{raw:?}: {content:?}");
+    }
+}
+
+/// MiniMax M2 call regions (a `<minimax:tool_call>` or `<tool_call>` block,
+/// or a bare `<invoke name=`) are dropped from `content` and the prose
+/// around them stays, on both paths.
+#[test]
+fn minimax_m2_markup_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather")];
+    let inv = M2_INVOKE;
+    let cases = [
+        (
+            format!("<minimax:tool_call>{inv}</minimax:tool_call>"),
+            "",
+            1,
+        ),
+        (
+            format!("Sure. <minimax:tool_call>\n{inv}\n</minimax:tool_call> Done."),
+            "Sure.  Done.",
+            1,
+        ),
+        (
+            format!("<minimax:tool_call>\n{inv}\n{inv}\n</minimax:tool_call>"),
+            "",
+            2,
+        ),
+        (format!("<tool_call>{inv}</tool_call> Done."), "Done.", 1),
+        (format!("Sure. {inv} Done."), "Sure.  Done.", 1),
+        (format!("Sure. {inv}{inv} Done."), "Sure.  Done.", 2),
+        (
+            "Sure. <minimax:tool_call><invoke name=\"get_weather\"><parameter name=\"ci"
+                .to_string(),
+            "Sure.",
+            1,
+        ),
+        ("Sure. <invoke name=\"get_wea".to_string(), "Sure.", 0),
+        // A prose mention is a call attempt in the final parse; the stream
+        // drops the same bytes.
+        ("Use <invoke name=x> tags.".to_string(), "Use", 0),
+    ];
+    for (raw, want, n) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert_eq!(calls.map(|c| c.len()), Some(n), "{raw:?}");
+    }
+    // Without tools the `<minimax:tool_call>` block is suppressed on both
+    // paths, and a bare `<invoke` is text.
+    for raw in [
+        format!("Sure. <minimax:tool_call>{inv}</minimax:tool_call> Done."),
+        format!("Sure. {inv} Done."),
+    ] {
+        assert_parity(&raw, None);
+    }
+}
+
+/// The reply's first call decides between MiniMax M2 and the other
+/// `<tool_call>` parsers on both paths.
+#[test]
+fn minimax_m2_reply_ownership_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let inv = M2_INVOKE;
+    let hermes = r#"<tool_call>{"name": "get_time", "arguments": {}}</tool_call>"#;
+    let wrapped_functionary =
+        r#"<tool_call><function=get_time>{"tz": "UTC"}</function></tool_call>"#;
+    let bare_qwen = "<function=get_time><parameter=tz>UTC</parameter></function>";
+    const M2_MARKUP: &[&str] = &["<invoke", "<tool_call>"];
+    const WRAPPER: &[&str] = &["<tool_call>"];
+    const BARE: &[&str] = &["<function="];
+    let cases = [
+        // M2 first owns the reply; the later Hermes block is dropped.
+        (format!("A {inv} B {hermes} C"), "get_weather", M2_MARKUP),
+        // Hermes first owns the reply; the later invoke is text.
+        (format!("A {hermes} B {inv} C"), "get_time", WRAPPER),
+        // A first `<tool_call>` wrapping `<function=` owns the reply: the
+        // stream has already streamed that call when the invoke arrives.
+        (
+            format!("A {wrapped_functionary} B {inv} C"),
+            "get_time",
+            WRAPPER,
+        ),
+        // A bare call first owns the reply.
+        (format!("A {bare_qwen} B {inv} C"), "get_time", BARE),
+        (format!("A {inv} B {bare_qwen} C"), "get_weather", M2_MARKUP),
+    ];
+    for (raw, name, owner_markup) in cases {
+        let (content, _, calls) = assert_parity(&raw, Some(&tools));
+        let calls = calls.unwrap_or_default();
+        assert!(!calls.is_empty(), "{raw:?}");
+        assert!(calls.iter().all(|c| c.name == name), "{raw:?}: {calls:?}");
+        // The owner's call markup never reaches `content`; another
+        // family's block after it is text to that owner, as in #3968.
+        for marker in owner_markup {
+            assert!(!content.contains(marker), "{raw:?}: {content:?}");
+        }
+    }
+}
+
+/// An invoke that names no declared tool is not a call attempt: a valid
+/// Hermes call after it is kept on both paths. Only the content differs,
+/// because the stream has already suppressed the invoke (#3973).
+#[test]
+fn an_invoke_without_a_declared_call_leaves_a_later_hermes_call_alone() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let hermes = r#"<tool_call>{"name": "get_time", "arguments": {}}</tool_call>"#;
+    for raw in [
+        format!("Write <invoke name=NAME> for that.\n{hermes}"),
+        format!("Write <invoke name=\"other\"></invoke> for that.\n{hermes}"),
+    ] {
+        let (_, _, expected) = non_streamed(&raw, Some(&tools));
+        let expected = expected.unwrap_or_default();
+        assert_eq!(expected.len(), 1, "{raw:?}");
+        assert_eq!(expected[0].name, "get_time", "{raw:?}");
+        for pieces in chunkings(&raw) {
+            let (content, _, calls) = streamed(&pieces, Some(&tools));
+            assert_eq!(calls.unwrap_or_default(), expected, "{pieces:?}");
+            assert!(!content.contains("<tool_call>"), "{pieces:?}: {content:?}");
+        }
+    }
+}
+
+/// An unclosed `<tool_call>` ends only at `</tool_call>` on both paths: no
+/// other family's end marker (`<|eom_id|>`, `<tool_call|>`, ...) lets the
+/// rest of the block, call markup included, reach streamed `content`.
+#[test]
+fn an_unclosed_tool_call_ends_only_at_its_own_close_on_both_paths() {
+    let tools = [tool("get_weather")];
+    for raw in [
+        r#"<tool_call> a <|eom_id|> secret <function=get_weather>{"city": "P"}</function> tail"#,
+        "<tool_call> a <|eom_id|> visible tail",
+        "Hi <tool_call> a <tool_call|> secret",
+        "Hi <tool_call> a </longcat_tool_call> secret <|tool_calls_section_end|> more",
+        "Hi <tool_call> a <end_function_call> secret",
+        "Hi <minimax:tool_call> a </tool_call> secret",
+    ] {
+        for t in [Some(&tools[..]), None] {
+            let (content, _, _) = assert_parity(raw, t);
+            assert!(!content.contains("secret"), "{raw:?}: {content:?}");
+            assert!(!content.contains("visible"), "{raw:?}: {content:?}");
+        }
+    }
+    // Its own close ends the block on both paths, as before.
+    let raw = "<tool_call> a <|eom_id|> b </tool_call> after";
+    let (content, _, _) = assert_parity(raw, Some(&tools));
+    assert_eq!(content, "after");
+}
+
+/// After another family's first call, bare or wrapped in `<tool_call>`, a
+/// MiniMax M2 invoke, `<minimax:tool_call>` block or stray close is text on
+/// both paths: that family keeps the reply and its content keeps the M2
+/// markup, so the stream never hides a block the final parse shows (#3973
+/// security review).
+#[test]
+fn minimax_m2_markup_after_another_first_call_is_text_on_both_paths() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let inv = M2_INVOKE;
+    let block = format!("<minimax:tool_call>{inv}</minimax:tool_call>");
+    let wrapped_qwen =
+        "<tool_call><function=get_time><parameter=tz>UTC</parameter></function></tool_call>";
+    let wrapped_functionary =
+        r#"<tool_call><function=get_time>{"tz": "UTC"}</function></tool_call>"#;
+    let bare_qwen = "<function=get_time><parameter=tz>UTC</parameter></function>";
+    let bare_functionary = r#"<function=get_time>{"tz": "UTC"}</function>"#;
+    let hermes = r#"<tool_call>{"name": "get_time", "arguments": {}}</tool_call>"#;
+    let granite = format!("<response>{hermes}</response>");
+    for first in [
+        wrapped_qwen,
+        wrapped_functionary,
+        bare_qwen,
+        bare_functionary,
+        hermes,
+        granite.as_str(),
+    ] {
+        for later in [inv, block.as_str(), "</minimax:tool_call>"] {
+            let raw = format!("A {first} B {later} C");
+            let (content, _, calls) = assert_parity(&raw, Some(&tools));
+            let calls = calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{raw:?}: {calls:?}");
+            assert_eq!(calls[0].name, "get_time", "{raw:?}");
+            assert!(content.contains(later), "{raw:?}: {content:?}");
+        }
+    }
+}
+
+/// A `<response>` is held only while its window can still decide, then
+/// released as text; a bare-invoke or block close split across feeds still
+/// ends its block.
+#[test]
+fn granite_and_minimax_holds_stay_bounded() {
+    let tools = [tool("get_weather")];
+    let ws = " ".repeat(300);
+    for raw in [
+        format!("<response>{ws}{}", filler(500)),
+        format!("<response><tool_call>{ws}{}", filler(500)),
+        format!("A {}{}", "<response>".repeat(200), filler(500)),
+    ] {
+        let (expected, _, _) = non_streamed(&raw, Some(&tools));
+        let mut filter = StreamFilter::new().with_bare_function_calls(Some(&tools));
+        let mut live = String::new();
+        for c in raw.chars() {
+            let out = filter.feed(&c.to_string());
+            live.push_str(out.content.as_deref().unwrap_or(""));
+            assert!(
+                filter.buffer.len() <= 600,
+                "{} bytes held",
+                filter.buffer.len()
+            );
+        }
+        assert!(live.len() + 600 >= expected.len(), "held the reply");
+        live.push_str(filter.flush().content.as_deref().unwrap_or(""));
+        assert_eq!(live, expected);
+    }
+}
+
+// -- Granite 3.x `<|tool_call|>` lists (#4018) --
+
+/// Every Granite list case agrees streamed and non-streamed for every
+/// chunking, with and without declared tools: the list is suppressed through
+/// its JSON value and prose after it streams.
+#[test]
+fn granite_tool_call_lists_agree_streamed_and_non_streamed() {
+    use crate::server::tool_calls::granite_native::tests::{CASES, tools};
+    let tools = tools();
+    for (raw, content, calls) in CASES {
+        let (got, _, parsed) = assert_parity(raw, Some(&tools));
+        assert_eq!(got, *content, "{raw:?}");
+        assert_eq!(parsed.map(|c| c.len()), Some(calls.len()), "{raw:?}");
+        // Without tools a bare `<function=` block is text on both paths.
+        let (got, _, _) = assert_parity(raw, None);
+        if raw.contains("<function=") {
+            assert!(!got.contains("<|tool_call|>"), "{raw:?}");
+        } else {
+            assert_eq!(got, *content, "{raw:?}");
+        }
+    }
+}
+
+/// A Granite list that never closes is model output, so its size is the
+/// model's choice: deep nesting, one huge string, and many elements are all
+/// suppressed as they arrive. The filter holds no more than a partial marker,
+/// the incremental streamer and the final parse finish without a panic, and
+/// both paths agree on the visible text (#4018).
+#[test]
+fn unclosed_granite_lists_stay_bounded() {
+    use crate::server::tool_calls::incremental::IncrementalToolCallStreamer;
+    let tools = [tool("get_weather")];
+    let element = r#"{"name": "get_weather", "arguments": {"city": "Seoul"}}, "#;
+    for raw in [
+        format!("Hi <|tool_call|>{}", "[".repeat(200_000)),
+        format!(
+            r#"Hi <|tool_call|>[{{"name": "get_weather", "arguments": {{"city": "{}"#,
+            "x\\\"".repeat(100_000)
+        ),
+        format!("Hi <|tool_call|>[{}", element.repeat(5_000)),
+        format!("Hi <|tool_call|>{}{{", "\u{3000}".repeat(10_000)),
+    ] {
+        let (expected, _, _) = non_streamed(&raw, Some(&tools));
+        assert_eq!(expected, "Hi");
+        let mut filter = StreamFilter::new().with_bare_function_calls(Some(&tools));
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        let mut live = String::new();
+        let mut held = 0;
+        for c in raw.chars() {
+            let piece = c.to_string();
+            let out = filter.feed(&piece);
+            live.push_str(out.content.as_deref().unwrap_or(""));
+            held = held.max(filter.buffer.len());
+            streamer.feed(&piece);
+        }
+        live.push_str(filter.flush().content.as_deref().unwrap_or(""));
+        assert_eq!(live.trim(), expected);
+        assert!(held <= 64, "{held} bytes held");
+    }
+}
+
+/// A Granite marker quoted in another family's call is that call's payload on
+/// both paths: the stream suppresses the block whole, and the final parse
+/// keeps the marker in the call's arguments.
+#[test]
+fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
+    let tools = [tool("get_weather")];
+    for raw in [
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[1]"}}</tool_call>"#,
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<|tool_call|>[x"}}</tool_call> after"#,
+    ] {
+        let (_, _, calls) = assert_parity(raw, Some(&tools));
+        assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}
+
+#[path = "stream_parity_residual_tests.rs"]
+mod residual;
+
+#[path = "stream_parity_divergence_tests.rs"]
+mod divergence;
+
+#[path = "stream_parity_thinking_tests.rs"]
+mod thinking_residuals;
+
+#[path = "stream_parity_followup_tests.rs"]
+mod followup;
+
+#[path = "stream_parity_closing_tests.rs"]
+mod closing;

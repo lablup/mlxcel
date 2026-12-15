@@ -136,6 +136,18 @@ test('the escape hatch needs a written reason on the same or the preceding line'
   assert.deepEqual(rules(scan('src/example.css', tooFar)), ['prefers-color-scheme@3']);
 });
 
+test('a built theme may keep the fallback for a root with no scheme, and nothing wider', () => {
+  const unschemed = ':where(:scope:not([data-theme="light"], [data-theme="dark"]))';
+  const block = (...selectors) => `@media (prefers-color-scheme: dark) {\n${selectors.join(', ')} .x { color: red; }\n}`;
+  const built = 'src/design-system/themes/built/mlxcel.css';
+  assert.deepEqual(scan(built, block(unschemed)), []);
+  assert.deepEqual(scan(built, block(`${unschemed} .y`, unschemed)), []);
+  assert.deepEqual(rules(scan(built, block(`${unschemed} .y`, '.z'))), ['prefers-color-scheme@1']);
+  assert.deepEqual(rules(scan(built, block('[data-theme="dark"]'))), ['prefers-color-scheme@1']);
+  assert.deepEqual(rules(scan(built, '@media (prefers-color-scheme: dark) {}')), ['prefers-color-scheme@1']);
+  assert.deepEqual(rules(scan('src/example.css', block(unschemed))), ['prefers-color-scheme@1']);
+});
+
 test('app code may consult prefers-color-scheme only in the resolver and the bootstrap', () => {
   const query = "window.matchMedia('(prefers-color-scheme: dark)');";
   assert.deepEqual(scan('src/design-system/theme.ts', query), []);

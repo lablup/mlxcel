@@ -5,6 +5,7 @@ import { LiveSettings } from './live-settings';
 import type { SettingsResponse } from '../../api/settings';
 import { t } from '../../i18n/catalog';
 import { SettingsLevelProvider, SettingsSection, type SettingsLevel } from './settings-layout';
+import { DISABLED } from '../../design-system/disabled';
 const actions = vi.hoisted(() => ({ getSettings: vi.fn(), patchSettings: vi.fn() }));
 vi.mock('../../state', () => ({ useWebUiActions: () => actions }));
 let host: HTMLDivElement; let root: Root;
@@ -46,7 +47,7 @@ describe('live draft across Settings tab switches', () => {
     await act(async () => { root.render(<LiveSettings modelId="model-a" scope={scope} locale="en" />); });
     expect(input('Temperature')?.value).toBe('0.5');
     expect(host.textContent).not.toContain('Another client changed');
-    expect([...host.querySelectorAll('button')].find((item) => item.textContent === 'Apply live draft')?.disabled).toBe(false);
+    expect([...host.querySelectorAll('button')].find((item) => item.textContent === 'Apply live draft')?.matches(DISABLED)).toBe(false);
     act(() => root.unmount()); root = createRoot(host);
     await act(async () => { root.render(<LiveSettings modelId="model-a" scope={{ ...scope, revision: 4 }} locale="en" />); });
     expect(input('Temperature')?.value).toBe('1');

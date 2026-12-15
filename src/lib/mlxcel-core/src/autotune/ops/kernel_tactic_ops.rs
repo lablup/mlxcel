@@ -40,6 +40,9 @@ use crate::autotune::tactic::{Tactic, TunableOp, TuneError};
 use crate::step_graph::{self, StepGraph, StepWalk};
 use crate::{MlxArray, UniquePtr, dtype, ffi};
 
+#[path = "rocm_qmm_ops.rs"]
+pub mod rocm_qmm_ops;
+
 /// Page size of the serving pool (`DEFAULT_PAGED_BLOCK_SIZE`), a template
 /// argument of the ring kernels.
 pub const PAGE_SIZE: usize = 32;
@@ -317,7 +320,12 @@ fn run_cell(
     let result = profile(&cell, spec.profile);
     apply(&default);
     let result = result?;
-    let per = (launches * REPLAYS) as f64;
+    // Eager HIP executes one group per repetition. Only captured graphs replay.
+    let per = if cell.graphs.borrow().is_empty() {
+        launches as f64
+    } else {
+        (launches * REPLAYS) as f64
+    };
     let control_us = result
         .measurements
         .iter()
@@ -760,6 +768,9 @@ fn tune_paged_ring(
     spec: &KernelTuneSpec,
     out: &mut Vec<KernelTactic>,
 ) -> Option<KernelTuneRow> {
+    if !ffi::cuda_is_available() {
+        return None;
+    }
     let ctx = spec.context.max(1);
     let long = ring_long_context(ctx);
     let mut works = vec![RingWork::new(g, rows, ctx)?];

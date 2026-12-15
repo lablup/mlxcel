@@ -167,3 +167,52 @@ fn affine_layout_candidates_leave_out_layouts_the_launcher_would_replace() {
         vec![21, 41, 81, 161, 321]
     );
 }
+
+#[test]
+fn hip_head_tuning_rejects_fixed_or_unsupported_layouts() {
+    let mut heads = [64, 128, 256, 512, 768]
+        .map(|dim| AttnGeometry { hq: 8, hkv: 2, dim })
+        .to_vec();
+    let mut width = Some(5376);
+    let mut unsupported = heads.clone();
+    assert!(hip_norm_shapes(&mut unsupported, &mut width, false, false).is_err());
+    hip_norm_shapes(&mut heads, &mut width, true, false).unwrap();
+    assert_eq!(
+        heads.iter().map(|g| g.dim).collect::<Vec<_>>(),
+        [128, 256, 512]
+    );
+    assert_eq!(width, None);
+    width = Some(5376);
+    hip_norm_shapes(&mut heads, &mut width, false, true).unwrap();
+    assert!(heads.is_empty());
+    assert_eq!(width, Some(5376));
+    for w in [0, 9, 8200] {
+        assert!(hip_norm_shapes(&mut heads, &mut Some(w), false, true).is_err());
+    }
+}
+
+#[test]
+fn rocm_qmm_exact_qwen_kv_and_nvfp4_mlp_only() {
+    let qwen = json!({"hidden_size":4096,"num_attention_heads":32,"num_key_value_heads":8,
+        "head_dim":128,"quantization":{"bits":4,"group_size":64}});
+    assert_eq!(
+        rocm_shapes(&qwen, "affine4", 9, true),
+        [Shape {
+            m: 9,
+            n: 1024,
+            k: 4096,
+            group: 64
+        }]
+    );
+    assert!(rocm_shapes(&qwen, "mxfp4", 9, true).is_empty());
+    let gemma = json!({"text_config":{"hidden_size":5376,"intermediate_size":21504}});
+    assert_eq!(
+        rocm_shapes(&gemma, "nvfp4", 16, true),
+        [Shape {
+            m: 16,
+            n: 21504,
+            k: 5376,
+            group: 16
+        }]
+    );
+}

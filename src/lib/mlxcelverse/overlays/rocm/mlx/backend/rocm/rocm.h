@@ -14,6 +14,9 @@
 
 namespace mlx::core::rocm {
 
+MLX_API uint64_t qmm_tactic_caps();
+MLX_API bool qmm_tactic_set(int m, int n, int k, int group, int route);
+
 /* Check if the ROCm backend is available. */
 MLX_API bool is_available();
 
@@ -24,6 +27,9 @@ MLX_API bool is_available();
 // device, not a launch-width experiment. Returns 0 when the query fails
 // (lablup/mlxcel#2147).
 MLX_API int device_warp_size();
+
+// Check cached device limits without querying free memory on a decode step.
+MLX_API bool supports_kernel_block(int threads, int shared_bytes);
 
 // Deterministic bump arena (shared decode/train region). Opt-in for future
 // HIP-graph train capture — does NOT enable graphs by itself.

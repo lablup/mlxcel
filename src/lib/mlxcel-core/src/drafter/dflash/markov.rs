@@ -41,6 +41,7 @@
 //! step's gather, so a round costs one host synchronization rather than
 //! `gamma`.
 
+use super::tensors::{check_matrix, check_table, size};
 use crate::ffi::{self, MlxArray};
 use crate::layers::{UnifiedEmbedding, UnifiedLinear};
 use crate::weights::WeightMap;
@@ -235,6 +236,23 @@ impl VanillaMarkovHead {
         Ok(Self { w1, w2, rank, d2t })
     }
 
+    /// Check both loaded factors as they are read.
+    ///
+    /// [`Self::from_weights_with_draft_vocab`] has compared their stored shapes
+    /// with the config, but it takes a packed width that any bit depth
+    /// explains, while the loader derives the depth from the scales.
+    ///
+    /// Used by: [`super::model::DFlashDraftModel::from_weights`]
+    ///
+    /// # Errors
+    ///
+    /// Names the tensor the chain cannot use.
+    pub(super) fn check_packing(&self, prefix: &str) -> Result<(), String> {
+        let rank = size("markov_rank", Some(self.rank))?;
+        check_table(&format!("{prefix}.markov_w1"), &self.w1, rank)?;
+        check_matrix(&format!("{prefix}.markov_w2"), &self.w2, None, rank)
+    }
+
     /// Whether chosen draft ids are remapped through a `d2t` table.
     pub fn remaps_draft_ids(&self) -> bool {
         self.d2t.is_some()
@@ -251,8 +269,15 @@ impl VanillaMarkovHead {
     /// through `d2t`), as a host-built id array or a device-side result;
     /// either way the gather runs on the device.
     pub fn transition_logits(&self, prev: &MlxArray) -> UniquePtr<MlxArray> {
-        let embedded = self.w1.forward(prev);
-        self.w2.forward(&embedded)
+        self.w2.forward(&self.embed_previous(prev))
+    }
+
+    /// What [`Self::transition_logits`] projects: the rank-wide embedding of
+    /// the previous token, a target id.
+    ///
+    /// Used by: [`super::restricted::RestrictedHead`]
+    pub fn embed_previous(&self, prev: &MlxArray) -> UniquePtr<MlxArray> {
+        self.w1.forward(prev)
     }
 
     /// Chain `base_logits` (`[1, gamma, draft_vocab]`) into `gamma`

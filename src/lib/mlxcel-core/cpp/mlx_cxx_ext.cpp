@@ -26,6 +26,7 @@
 #include "mlx/backend/cuda/ptx_cache_dir.h"
 #endif
 #elif defined(MLXCEL_BRIDGE_ROCM_BACKEND)
+#include "mlx/backend/rocm/rocm.h"
 #include "mlx/backend/rocm/load_staging.h"  // weight upload counters (#1564).
 #if !defined(_WIN32)
 // hsaco cache trusted group (#3527). POSIX only, as for CUDA.
@@ -465,6 +466,27 @@ bool gemma_norm_fused_available() {
     return mlxcel::turbo::gemma_norm_fused_available();
 }
 
+uint64_t rocm_qmm_caps() {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    try {
+        return mlx::core::rocm::qmm_tactic_caps();
+    } catch (...) {
+        return 0;
+    }
+#else
+    return 0;
+#endif
+}
+
+bool rocm_qmm_set(int32_t m, int32_t n, int32_t k, int32_t group, int32_t route) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    return mlx::core::rocm::qmm_tactic_set(m, n, k, group, route);
+#else
+    (void)m; (void)n; (void)k; (void)group; (void)route;
+    return false;
+#endif
+}
+
 bool kernel_tactic_set(int32_t op, int32_t geometry, int64_t rows, int32_t value) {
     return mlxcel::tactics::kernel_tactic_set(op, geometry, rows, value);
 }
@@ -514,6 +536,10 @@ bool paged_ring_plan(int32_t n_rep, int32_t hq, int32_t d, int32_t b, rust::Slic
         out[i] = plan[i];
     }
     return true;
+}
+
+bool head_norm_rope_available() {
+    return mlxcel::turbo::head_norm_rope_available();
 }
 
 bool head_norm_rope_batched(

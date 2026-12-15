@@ -48,7 +48,7 @@ fn embedded_manifest_is_valid_and_budgeted() {
         !EMBEDS_REAL_BUNDLE,
         "the manifest and build.rs disagree about which tree is embedded"
     );
-    assert_eq!(manifest["package_manager"], "pnpm@12.23.0");
+    assert_eq!(manifest["package_manager"], "pnpm@12.29.0");
     let files = manifest["files"].as_array().expect("files list");
     assert!(files.iter().any(|file| file["path"] == "index.html"));
     assert!(

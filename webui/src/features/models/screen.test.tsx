@@ -13,6 +13,7 @@ import { resetLibraryView } from './library-view';
 import { ModelsLibrary } from './screen';
 import { model, snapshot } from './test-fixtures';
 import { accessibleName, chooseOption, openSelect, visibleText } from '../../test-dom';
+import { DISABLED, isDisabled } from '../../design-system/disabled';
 
 let state: WebUiSnapshot;
 const actions = {
@@ -146,9 +147,9 @@ describe('Models workflows', () => {
       expected_revision: 4,
       action: 'load',
     });
-    expect(button('models-use-chat').disabled).toBe(true);
+    expect(isDisabled(button('models-use-chat'))).toBe(true);
     await act(async () => finish?.());
-    expect(button('models-use-chat').disabled).toBe(true);
+    expect(isDisabled(button('models-use-chat'))).toBe(true);
   });
   it('rejects a stale delete confirmation after another tab changes the revision', async () => {
     render();
@@ -157,7 +158,7 @@ describe('Models workflows', () => {
     await input('models-confirm-name', model().identity.id);
     state = { ...state, catalog: [{ ...model(), identity: { ...model().identity, revision: 5 } }] };
     render();
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     await click('models-confirm-submit');
     expect(actions.removeModel).not.toHaveBeenCalled();
     expect(host.textContent).toContain('State changed');
@@ -182,7 +183,7 @@ describe('Models workflows', () => {
     await openDetails();
     await click('models-delete');
     await input('models-confirm-name', 'DELETE');
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     await input('models-confirm-name', model().identity.id);
     await click('models-confirm-submit');
     expect(actions.removeModel).toHaveBeenCalledWith(
@@ -202,7 +203,7 @@ describe('Models workflows', () => {
     await click('models-load');
     expect(host.querySelector('[data-testid="models-confirm"]')).not.toBeNull();
     expect(host.textContent).toContain('Do not run it again and again');
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
   });
   it('shows indeterminate progress and explicit cancellation without claiming completion', async () => {
@@ -254,8 +255,8 @@ describe('Models workflows', () => {
     await input('models-confirm-name', model().identity.id);
     state = { ...state, serverInstanceId: 'srv_new', connection: 'stale' };
     render();
-    expect(button('models-confirm-submit').disabled).toBe(true);
-    expect(button('models-load').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
+    expect(isDisabled(button('models-load'))).toBe(true);
     expect(host.textContent).toContain('Refresh server state');
   });
   it('pages a large inventory and retains selected opaque identity while filtering', async () => {
@@ -382,7 +383,7 @@ describe('reviewed asynchronous recovery paths', () => {
     expect(stale.matches('.models-top .ds-banner[role="alert"]')).toBe(true);
     expect(stale.textContent).toContain(t('en', 'models.library.stale'));
     expect(stale.querySelector('details.models-error-details p')?.textContent).toBe('server restarted');
-    expect(button('models-rescan').disabled).toBe(true);
+    expect(isDisabled(button('models-rescan'))).toBe(true);
     await act(async () => requireValue(stale.querySelector<HTMLButtonElement>('button')).click());
     expect(actions.refresh).toHaveBeenCalledTimes(2);
     expect(host.querySelectorAll('.ds-banner')).toHaveLength(1);
@@ -417,9 +418,9 @@ describe('reviewed asynchronous recovery paths', () => {
     };
     render();
     await openDetails();
-    expect(button('models-rescan').disabled).toBe(true);
-    expect(button('models-load').disabled).toBe(true);
-    expect(button('models-add').disabled).toBe(true);
+    expect(isDisabled(button('models-rescan'))).toBe(true);
+    expect(isDisabled(button('models-load'))).toBe(true);
+    expect(isDisabled(button('models-add'))).toBe(true);
   });
 });
 
@@ -431,9 +432,9 @@ describe('reviewed destructive identity fences', () => {
     await click('models-delete');
     expect(host.querySelector('[data-testid="models-confirm"]')?.textContent).toContain(model().identity.id);
     await input('models-confirm-name', model().identity.display_name);
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     await input('models-confirm-name', duplicate.identity.id);
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     await input('models-confirm-name', model().identity.id);
     await click('models-confirm-submit');
     expect(actions.removeModel).toHaveBeenCalledWith(expect.objectContaining({ model_id: model().identity.id, expected_revision: 4 }));
@@ -445,9 +446,9 @@ describe('reviewed destructive identity fences', () => {
     actions.loadModel.mockRejectedValueOnce(new WebUiHttpError(409, { request_id: 'req_full', error: { code: 'conflict', message: 'capacity full', retryable: false } }));
     render(); await openDetails(); await click('models-load');
     await chooseOption(requireValue(host.querySelector('[data-testid="models-eviction-target"]')), idle.identity.display_name);
-    expect(button('models-confirm-submit').disabled).toBe(false);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(false);
     state = { ...state, catalog: [model(), { ...idle, identity: { ...idle.identity, revision: idle.identity.revision + 1 } }] }; render();
-    expect(button('models-confirm-submit').disabled).toBe(true);
+    expect(isDisabled(button('models-confirm-submit'))).toBe(true);
     await click('models-confirm-submit');
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
   });
@@ -476,7 +477,7 @@ describe('library row activation', () => {
     state = { ...state, catalog: [busy, entries[1]], selectedModelId: null };
     render();
     const name = requireValue(host.querySelector<HTMLButtonElement>(`[aria-label="Inspect ${isolate(busy.identity.display_name)}"]`));
-    expect(name.disabled).toBe(false);
+    expect(isDisabled(name)).toBe(false);
     await act(async () => name.click());
     expect(actions.selectModel.mock.calls).toEqual([[busy.identity.id]]);
     await act(async () => rowCell(0, 3).click());
@@ -545,7 +546,7 @@ describe('library row actions', () => {
     state = { ...state, catalog: [loading], selectedModelId: null };
     render();
     // Preparing holds the Run slot, disabled, so a starting model cannot be submitted twice.
-    expect(inRow('alpha', 'models-row-load')?.disabled).toBe(true);
+    expect(inRow('alpha', 'models-row-load')?.matches(DISABLED)).toBe(true);
     expect(inRow('alpha', 'models-row-load')?.textContent).toContain(t('en', 'status.model.preparing'));
     expect(inRow('alpha', 'models-row-load')?.getAttribute('aria-label')).toBe(t('en', 'notice.model.preparing', { model: isolate('alpha') }));
     expect(rowMenuItem(row('alpha'), 'models-row-delete')?.getAttribute('aria-disabled')).toBe('true');
@@ -604,7 +605,7 @@ describe('library row actions', () => {
     expect(rowMenuItem(row('alpha'), 'models-row-chat')).toBeNull();
     expect(inRow('alpha', 'models-row-load')).toBeNull();
     const unload = requireValue(inRow('alpha', 'models-row-unload'));
-    expect(unload.disabled).toBe(false);
+    expect(isDisabled(unload)).toBe(false);
     expect(unload.getAttribute('aria-label')).toBe(t('en', 'models.library.unload_named', { name: isolate('alpha') }));
     await act(async () => unload.click());
     expect(host.querySelector('[data-testid="models-confirm"]')).not.toBeNull();
@@ -625,7 +626,7 @@ describe('library row actions', () => {
     const inspect = requireValue(row('alpha').querySelector<HTMLButtonElement>('[aria-label^="Inspect"]'));
     state = { ...state, catalog: [{ ...embedding, identity: { ...embedding.identity, revision: 5 }, lifecycle: { ...embedding.lifecycle, state: 'loading' as const, busy: true } }] };
     render();
-    expect(inRow('alpha', 'models-row-load')?.disabled).toBe(true);
+    expect(inRow('alpha', 'models-row-load')?.matches(DISABLED)).toBe(true);
     expect(document.activeElement).toBe(inspect);
     state = { ...state, catalog: [{ ...ready(embedding), identity: { ...embedding.identity, revision: 6 }, capabilities: [{ task: 'embedding' as const, phase: 'provider_ready' as const, available: true, reason: null }] }] };
     render();
@@ -849,6 +850,60 @@ describe('library rows and view state', () => {
 
 // #1918: internal identifiers and raw reasons are not user copy outside the Details disclosure.
 describe('detail dialog Details disclosure', () => {
+  it('names an oversized metadata file instead of calling the checkpoint incomplete or unsupported', async () => {
+    const base = model();
+    const tooLarge = 'metadata file is above the catalog limit';
+    const refused = (over: { complete: boolean; architecture: boolean; reason?: string }): void => {
+      state = snapshot({
+        ...base,
+        complete: over.complete,
+        supported: false,
+        metadata: {
+          ...base.metadata,
+          support: {
+            ...base.metadata.support,
+            complete: over.complete,
+            reason: over.reason ?? tooLarge,
+            architecturally_supported: over.architecture,
+            architecturally_supported_reason: over.architecture ? null : tooLarge,
+            metadata_too_large: true,
+          },
+        },
+      });
+    };
+    const value = (label: Parameters<typeof t>[1]): string | null | undefined =>
+      [...requireValue(detail()).querySelectorAll('dt')].find((node) => node.textContent === t('en', label))?.nextElementSibling?.textContent;
+
+    // The index was refused: the files were not checked.
+    refused({ complete: false, architecture: true });
+    render();
+    const row = requireValue(host.querySelector('tbody tr'));
+    expect(row.textContent).toContain(t('en', 'models.library.flag_metadata_too_large'));
+    expect(row.textContent).not.toContain(t('en', 'models.library.flag_incomplete'));
+    await openDetails();
+    expect(value('models.library.files')).toBe(t('en', 'models.library.metadata_too_large'));
+    expect(value('models.library.support')).toBe(t('en', 'models.library.supported'));
+    expect(isDisabled(button('models-load'))).toBe(true);
+
+    // config.json was refused: the model is unknown, not unsupported.
+    refused({ complete: true, architecture: false });
+    render();
+    expect(requireValue(host.querySelector('tbody tr')).textContent).not.toContain(t('en', 'models.library.flag_unsupported'));
+    expect(value('models.library.files')).toBe(t('en', 'models.library.complete'));
+    expect(value('models.library.support')).toBe(t('en', 'models.library.metadata_too_large'));
+    expect(isDisabled(button('models-load'))).toBe(true);
+
+    // The architecture depends on the refused index, as for Gemma 4: not unsupported either.
+    refused({ complete: false, architecture: false });
+    render();
+    expect(value('models.library.support')).toBe(t('en', 'models.library.metadata_too_large'));
+
+    // The registry lacks the architecture whatever the index says.
+    refused({ complete: false, architecture: false, reason: 'architecture is not supported by the mlxcel registry' });
+    render();
+    expect(value('models.library.support')).toBe(t('en', 'models.library.unsupported'));
+  });
+
   it('renders no opaque id, operation id or raw reason until Details is opened', async () => {
     const entry = model();
     const reasons = {
@@ -974,7 +1029,7 @@ describe('detail dialog', () => {
     render();
     expect(button('models-load').getAttribute('aria-label')).toBe('Preparing');
     expect(button('models-load').textContent).toContain('Preparing');
-    expect(button('models-load').disabled).toBe(true);
+    expect(isDisabled(button('models-load'))).toBe(true);
     expect(host.querySelector('[data-testid="models-unload"]')).toBeNull();
     state = { ...state, catalog: [{ ...model(), lifecycle: { ...model().lifecycle, state: 'ready' as const } }] };
     render();

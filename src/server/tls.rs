@@ -21,7 +21,7 @@
 //! pair or unreadable / malformed PEM material, and both are reported with the
 //! offending path named.
 //!
-//! The provider is pinned to `ring` explicitly rather than going through
+//! The provider is pinned to `aws-lc-rs` explicitly rather than going through
 //! `rustls`'s process-default provider. A process default is installed by
 //! whichever dependency gets there first (mlxcel also links a rustls-backed
 //! `reqwest` for model downloads), and `ServerConfig::builder()` panics rather
@@ -34,7 +34,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use rustls_pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::{ServerConfig as RustlsServerConfig, crypto::ring};
+use tokio_rustls::rustls::{ServerConfig as RustlsServerConfig, crypto::aws_lc_rs};
 
 /// Paths to the PEM certificate chain and private key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +113,7 @@ fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
 pub fn build_server_config(paths: &TlsPaths) -> Result<Arc<RustlsServerConfig>> {
     let certs = load_certs(&paths.cert)?;
     let key = load_key(&paths.key)?;
-    let config = RustlsServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = RustlsServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .context("rustls rejected the default protocol version set")?
         .with_no_client_auth()

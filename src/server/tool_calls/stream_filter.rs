@@ -37,6 +37,8 @@
 //!   `call:name{...}` syntax
 //! - Llama 3.x: `<|python_tag|>` tool calls, closed by `<|eom_id|>` or end of
 //!   stream. The bare-JSON form carries no marker and is not held back.
+//! - Granite 3.x: `<|tool_call|>` lists, closed by the end of their JSON value
+//!   (`stream_filter_granite.rs`)
 //! - ATEM (Muse/Onyx): `<atem:function_calls>` plus attribute-bearing
 //!   `<atem:invoke name=...>` / `<atem:parameter name=...>` tags
 //! - DeepSeek-V4 DSML: `<｜DSML｜tool_calls>` / `</｜DSML｜tool_calls>` (U+FF5C
@@ -332,6 +334,14 @@ enum DelimiterAction {
     ExitBareFunction,
     /// A bare opener past `QWEN3_CODER_MAX_CALLS`: suppress the rest.
     EnterBareCapped,
+    /// A Granite `<response>` that wraps a JSON `<tool_call>` (#3973):
+    /// strip it, and the next `</response>` in content.
+    EnterGraniteWrapper,
+    /// The `</response>` that closes a Granite wrapper: strip it.
+    ExitGraniteWrapper,
+    /// A bare MiniMax M2 `<invoke name=` in a reply M2 owns (#3973):
+    /// suppress the block through `</invoke>`.
+    EnterMinimaxInvoke,
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -366,6 +376,11 @@ const HARMONY_TERMINATORS: &[&str] = &["<|end|>", "<|return|>", "<|call|>"];
 /// non-streamed counterpart. `<a` / `</a` stay distinct from every table entry
 /// at the byte where they could collide (`<atem:` diverges at byte 2).
 pub(super) const ANSWER_WRAPPER: &[&str] = &["<answer>", "</answer>"];
+
+/// Bytes of one fed fragment appended to the buffer per drain (#4019): a
+/// whole reply fed at once is drained in slices this long, so the delimiter
+/// searches stay linear. Longer than any single token's text.
+const DRAIN_SLICE_BYTES: usize = 256;
 
 /// Longest header text, in bytes after the opener and before `<|message|>`,
 /// that a pending Muse or Harmony header may hold back. Real headers
@@ -547,6 +562,12 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // separate GLM rows are needed here.
     ("</tool_call>", DelimiterAction::ExitToolCall),
     ("<tool_call>", DelimiterAction::EnterToolCall),
+    // MiniMax M2: `<minimax:tool_call>` ... `</minimax:tool_call>` around its
+    // `<invoke name=...>` calls (#3973). `<m` and `</m` start no other entry,
+    // and both stay under the longest delimiter. The block ends only at its
+    // own close, as the final parse ends it.
+    ("</minimax:tool_call>", DelimiterAction::ExitToolCall),
+    ("<minimax:tool_call>", DelimiterAction::EnterToolCall),
     // LongCat-Flash: `<longcat_tool_call>...</longcat_tool_call>`. Distinct from
     // the Hermes tags (they diverge at byte 1: `<l` vs `<t`), so there is no
     // prefix or substring collision with the plain Hermes rows above; exit before
@@ -625,6 +646,11 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // Hermes convention above.
     ("<|eom_id|>", DelimiterAction::ExitToolCall),
     ("<|python_tag|>", DelimiterAction::EnterToolCall),
+    // Granite 3.x: `<|tool_call|>[{"name": ..., "arguments": ...}]` (#4018).
+    // No exit row: the block ends with its JSON value (`granite_list`).
+    // Distinct from Gemma 4's `<|tool_call>` at byte 11, inside the
+    // partial-match window.
+    ("<|tool_call|>", DelimiterAction::EnterToolCall),
 ];
 
 /// Thinking spellings recognized by the chat stream filter.
@@ -739,14 +765,14 @@ pub struct StreamFilter {
     /// (i.e. `feed()` calls) contributed to the bytes currently in `buffer`.
     ///
     /// Each `feed(fragment)` call appends a span for `fragment.len()` bytes.
-    /// When `drain_buffer()` consumes bytes from the front of `buffer` (via
+    /// When `drain_into()` consumes bytes from the front of `buffer` (via
     /// `buffer.drain(..N)`), it pops spans from the front of this queue until
     /// `N` bytes are accounted for. The number of uncounted spans popped is the
     /// number of token positions whose text spanned that byte range — used as
     /// `suppressed_positions` for delimiter matches.
     ///
     /// Invariant: `fragment_lengths.iter().map(|s| s.remaining_bytes).sum::<usize>() == buffer.len()`
-    /// before and after every `feed()` / `drain_buffer()` call.
+    /// before and after every `feed()` / `drain_into()` call.
     fragment_lengths: std::collections::VecDeque<FragmentSpan>,
     /// Length of the longest delimiter (for partial-match buffering).
     max_delim_len: usize,
@@ -841,6 +867,10 @@ pub struct StreamFilter {
     bare_capped: bool,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
+    /// The body read so far (a partial invoke marker at most) of a DSML
+    /// block that opened before any call and has shown no DSML invoke yet
+    /// (#4040); see `scan_dsml_block`.
+    dsml_scan: Option<String>,
     /// The first `<tool_call>` block opened before any bare opener was
     /// decided: its body decides which parser claims the reply.
     wrapper_peek: bool,
@@ -850,6 +880,35 @@ pub struct StreamFilter {
     /// Openers inside suppressed tool-call text, counted toward the call
     /// cap in a Qwen3-Coder reply (#3968).
     opener_scan: OpenerScan,
+    /// `bare_family` was decided by the body of the reply's first
+    /// `<tool_call>` rather than by a bare opener or another family's block.
+    bare_by_wrapper: bool,
+    /// A Granite wrapper `<response>` was stripped and its `</response>` has
+    /// not come yet (#3973).
+    granite_open: bool,
+    /// The reply's first call was a Granite `<|tool_call|>` list, so Granite
+    /// owns it and later `<response>` wrappers count (#4019).
+    granite_list_first: bool,
+    /// The only marker that ends the current tool-call block, for a block
+    /// whose final parser closes it at one marker (`<tool_call>`,
+    /// `<minimax:tool_call>`, a bare `<invoke name=`; #3973). `None` keeps
+    /// every exit row live.
+    tool_call_close: Option<&'static str>,
+    /// Inside a Granite `<|tool_call|>` block, which ends with its JSON value
+    /// rather than at a marker (#4018).
+    granite_list: Option<GraniteScan>,
+    /// The bare call blocks entered so far, when recorded
+    /// ([`spans::bare_call_spans`], #4044); the last one may still be open
+    /// (`end == usize::MAX`).
+    bare_spans: Option<Vec<std::ops::Range<usize>>>,
+    /// Content held because the reply opened with bare JSON on a request
+    /// with tools ([`lead_json`], #4067).
+    lead_json: Option<lead_json::LeadJson>,
+    /// The filter has entered a tool-call block, or ended the stream on a
+    /// reasoning-block call the final parse executes. The final parse then
+    /// reads the reply in that block's format, never as one bare JSON value,
+    /// so leading JSON is content ([`lead_json`], #4067).
+    entered_call: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -998,9 +1057,18 @@ impl StreamFilter {
             bare_close_pending: false,
             bare_capped: false,
             bare_family: None,
+            dsml_scan: None,
             wrapper_peek: false,
             tool_names: ToolNames::default(),
             opener_scan: OpenerScan::default(),
+            bare_by_wrapper: false,
+            granite_open: false,
+            granite_list_first: false,
+            tool_call_close: None,
+            granite_list: None,
+            bare_spans: None,
+            lead_json: None,
+            entered_call: false,
         }
     }
 
@@ -1040,7 +1108,7 @@ impl StreamFilter {
     /// both) may be `None` when the fragment is entirely buffered / suppressed.
     ///
     /// Each call corresponds to exactly one decoded token. The byte length of
-    /// `fragment` is recorded in `fragment_lengths` so that `drain_buffer()`
+    /// `fragment` is recorded in `fragment_lengths` so that `drain_into()`
     /// can count how many token positions (i.e. `feed()` calls) contributed
     /// to a given byte range when a delimiter is matched.
     pub fn feed(&mut self, fragment: &str) -> FilterOutput {
@@ -1107,9 +1175,27 @@ impl StreamFilter {
                 _ => self.literal_spans.push_back(span),
             }
         }
-        self.fed_bytes += fragment.len();
-        self.buffer.push_str(fragment);
-        self.drain_buffer()
+        // A long fragment (a whole reply fed at once, as the non-streamed
+        // routes do to split reasoning) is appended and drained in bounded
+        // slices, so every delimiter search runs over a short buffer and the
+        // work stays linear in the reply's length (#4019). The filter's
+        // decisions never depend on where its input is cut (the parity tests
+        // feed every chunking), so this returns what one drain of the whole
+        // fragment returns; the fragment is still one token position.
+        let mut acc = Drained::default();
+        let mut rest = fragment;
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(DRAIN_SLICE_BYTES);
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let (slice, tail) = rest.split_at(cut);
+            self.fed_bytes += slice.len();
+            self.buffer.push_str(slice);
+            self.drain_into_acc(false, &mut acc);
+            rest = tail;
+        }
+        acc.into_output()
     }
 
     /// Treat `<tool_call>` / `</tool_call>` starting inside literal text as
@@ -1213,6 +1299,7 @@ impl StreamFilter {
             && self.held_ws.is_empty()
             && self.harmony_reasoning.held.is_empty()
             && self.reasoning_tool.is_none()
+            && self.lead_json.is_none()
         {
             self.fragment_lengths.clear();
             return FilterOutput::default();
@@ -1246,6 +1333,7 @@ impl StreamFilter {
             }
             self.buffer.clear();
         }
+        self.finish_lead_json(&mut acc);
         // Whitespace still held never reached visible text, so it is trailing
         // whitespace the non-streamed answer (and Harmony body) trims.
         self.take_post_close_gap(&mut acc);
@@ -1331,29 +1419,35 @@ impl StreamFilter {
     /// `buffered_stream.append(replace(t, text=""))` — each element of
     /// `tok.match` is one token ID (one position); here we count how many
     /// `feed()` positions contributed bytes to the matched span.
-    fn drain_buffer(&mut self) -> FilterOutput {
-        self.drain_buffer_inner(false)
-    }
-
-    fn drain_buffer_inner(&mut self, end_of_stream: bool) -> FilterOutput {
-        self.drain_into(end_of_stream).into_output()
-    }
-
     fn drain_into(&mut self, end_of_stream: bool) -> Drained {
         let mut acc = Drained::default();
+        self.drain_into_acc(end_of_stream, &mut acc);
+        acc
+    }
 
+    /// [`Self::drain_into`], adding to `acc`.
+    fn drain_into_acc(&mut self, end_of_stream: bool, acc: &mut Drained) {
         loop {
             if self.buffer.is_empty() {
                 break;
             }
             if self.wrapper_peek
                 && self.state == FilterState::ToolCall
-                && self.peek_wrapper_body(end_of_stream, &mut acc)
+                && self.peek_wrapper_body(end_of_stream, acc)
             {
                 break;
             }
+            if self.granite_list.is_some()
+                && self.state == FilterState::ToolCall
+                && self.reasoning_tool.is_none()
+            {
+                if self.granite_list_step(acc) {
+                    break;
+                }
+                continue;
+            }
             if self.bare_close_pending && self.state == FilterState::Content {
-                match self.bare_close_step(end_of_stream, &mut acc) {
+                match self.bare_close_step(end_of_stream, acc) {
                     BareClose::Hold => break,
                     BareClose::Consumed => continue,
                     BareClose::Released => {}
@@ -1367,14 +1461,14 @@ impl StreamFilter {
                     // state so thinking fragments surface as reasoning and
                     // regular fragments surface as content.
                     if pos > 0 {
-                        self.emit_prefix(pos, &mut acc);
+                        self.emit_prefix(pos, acc);
                     }
                     // Counting the openers in that text reached the call cap:
                     // the delimiter is suppressed with everything after it.
                     if self.bare_capped && self.state == FilterState::ToolCall {
                         continue;
                     }
-                    if self.reasoning_tool_delimiter(delim_len, action, &mut acc) {
+                    if self.reasoning_tool_delimiter(delim_len, action, acc) {
                         continue;
                     }
 
@@ -1390,16 +1484,46 @@ impl StreamFilter {
                     let matched: Option<(&'static str, &'static str)> =
                         canonical_thinking_pair(&self.buffer[..delim_len]);
                     let marker = bare::classify_marker(&self.buffer[..delim_len], action);
+                    let close = wrappers::block_close(&self.buffer[..delim_len], action);
+                    let granite = &self.buffer[..delim_len] == granite::TOOL_CALL_LIST;
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied {
+                        self.record_bare_span(before, action, delim_len);
+                    }
+                    if before == FilterState::Content
+                        && matches!(
+                            self.state,
+                            FilterState::ToolCall
+                                | FilterState::InklingInvoke
+                                | FilterState::BareFunction
+                        )
+                    {
+                        self.entered_call = true;
+                        self.release_lead_json(acc);
+                    }
+                    if granite
+                        && before != FilterState::ToolCall
+                        && self.state == FilterState::ToolCall
+                    {
+                        self.granite_list = Some(GraniteScan::Lead);
+                    }
+                    if self.state != FilterState::ToolCall {
+                        self.tool_call_close = None;
+                    } else if before != FilterState::ToolCall {
+                        self.tool_call_close = close;
+                    }
                     if applied && before == FilterState::Content {
                         self.note_bare_marker(marker);
                     }
                     if before == FilterState::ToolCall && self.state != FilterState::ToolCall {
                         self.end_opener_scan();
+                        // A DSML block that ended without an invoke decides
+                        // nothing (#4040).
+                        self.dsml_scan = None;
                     }
-                    self.after_transition(before, applied, action, &mut acc);
+                    self.after_transition(before, applied, action, acc);
                     if let Some((open, close)) = matched {
                         // Only a real transition counts: a delimiter the ATEM
                         // guard swallowed changed nothing and must not make the
@@ -1417,14 +1541,12 @@ impl StreamFilter {
                     // at the tail and hold it back.
                     let safe_len = self.safe_emit_length();
                     if safe_len > 0 {
-                        self.emit_prefix(safe_len, &mut acc);
+                        self.emit_prefix(safe_len, acc);
                     }
                     break;
                 }
             }
         }
-
-        acc
     }
 
     /// Route the first `n` buffered bytes to the current state's channel and
@@ -1446,6 +1568,7 @@ impl StreamFilter {
             }
             FilterState::ToolCall | FilterState::InklingInvoke | FilterState::BareFunction => {
                 self.count_suppressed_openers(n);
+                self.scan_dsml_block(n);
                 // Suppressed payload: consumed, but not a delimiter match, so
                 // it is counted as emitted the way it always was.
                 acc.consumed_positions += self.drain_fragment_lengths(n);
@@ -1577,6 +1700,9 @@ impl StreamFilter {
                 if let Some(hold) = self.reasoning_tool.take() {
                     acc.suppress(hold.positions);
                 }
+                // The final parse executes this block, so it reads the reply
+                // in the block's format and leading JSON is content (#4067).
+                self.entered_call = true;
             }
             Some(false) => self.release_reasoning_tool(acc),
             None => {}
@@ -1619,24 +1745,48 @@ impl StreamFilter {
         // Visible text: the held run belongs in front of it, unless it only
         // follows a tool call with nothing visible before (#2464), where the
         // non-streamed content trims it as leading whitespace.
-        if self.hold_ws_after_call && !self.content_started {
+        // Only the reply's first visible text, or text after a held JSON
+        // value's start, can go to the lead-JSON hold (#4067); everything
+        // else is written straight into the output.
+        // A value that opens the lead-JSON hold is the reply's first visible
+        // text too: the hold is released as content, or dropped as a call,
+        // and either way the non-streamed content trims the whitespace in
+        // front of it, so it is dropped here, as after a call (#4072).
+        let lead_json = self.lead_json_possible();
+        let opens_lead_json =
+            lead_json && self.lead_json.is_none() && self.buffer[..n].starts_with(['{', '[']);
+        let drop_ws = (self.hold_ws_after_call || opens_lead_json) && !self.content_started;
+        if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);
+        }
+        let mut held = String::new();
+        let mut positions = 0;
+        let out = if lead_json {
+            &mut held
         } else {
+            &mut acc.content
+        };
+        if !drop_ws {
             self.post_close_ws = None;
-            acc.content.push_str(&self.held_ws);
-            acc.consumed_positions += self.held_ws_positions;
+            out.push_str(&self.held_ws);
+            positions += self.held_ws_positions;
             self.held_ws.clear();
             self.held_ws_positions = 0;
         }
         self.hold_ws_after_call = false;
         if std::mem::take(&mut self.content_separator) {
-            acc.content.push('\n');
+            out.push('\n');
         }
         let visible = self.buffer[..n].trim_end().len();
-        acc.content.push_str(&self.buffer[..visible]);
-        acc.consumed_positions += self.drain_fragment_lengths(visible);
+        out.push_str(&self.buffer[..visible]);
+        positions += self.drain_fragment_lengths(visible);
         self.buffer.drain(..visible);
+        if lead_json {
+            self.push_visible(held, positions, acc);
+        } else {
+            acc.consumed_positions += positions;
+        }
         self.content_started = true;
         self.muse_boundary = false;
         self.hold_ws(n - visible);
@@ -1811,6 +1961,14 @@ impl StreamFilter {
         if self.state == FilterState::BareFunction {
             return self.bare_function_close();
         }
+        // A block its final parser closes at one marker ends only there.
+        if self.state == FilterState::ToolCall
+            && let Some(close) = self.tool_call_close
+        {
+            return self
+                .find_delimiter(close, DelimiterAction::ExitToolCall)
+                .map(|pos| (pos, close.len(), DelimiterAction::ExitToolCall));
+        }
 
         let mut earliest: Option<(usize, usize, DelimiterAction)> = None;
 
@@ -1828,6 +1986,9 @@ impl StreamFilter {
         };
 
         for &(delim, action) in chat_delimiters {
+            if self.minimax_block_is_text(delim) {
+                continue;
+            }
             if let Some(pos) = self.find_delimiter(delim, action) {
                 if !end_of_stream && self.complete_prefix_is_still_ambiguous(pos, delim) {
                     continue;
@@ -1886,6 +2047,18 @@ impl StreamFilter {
             Some(BareOpener::Pending(opener))
                 if earliest.is_some_and(|(pos, _, _)| pos >= opener) =>
             {
+                return None;
+            }
+            _ => {}
+        }
+
+        // Granite's wrapper tags and a MiniMax M2 bare `<invoke name=`
+        // (#3973). A `<response>` still undecided owns everything after it.
+        match self.scan_wrapper_markup(end_of_stream) {
+            Some(WrapperMarkup::Delimiter(pos, len, action)) => {
+                earliest = choose_earlier(earliest, (pos, len, action));
+            }
+            Some(WrapperMarkup::Pending(at)) if earliest.is_some_and(|(pos, _, _)| pos >= at) => {
                 return None;
             }
             _ => {}
@@ -2277,6 +2450,9 @@ impl StreamFilter {
         if let Some(safe) = self.bare_safe_emit_length() {
             return safe;
         }
+        if let Some(safe) = self.wrapper_safe_emit_length() {
+            return safe;
+        }
 
         // Only check positions near the end (within max_delim_len - 1 bytes)
         let check_from = buf_len.saturating_sub(self.max_delim_len.saturating_sub(1));
@@ -2315,6 +2491,7 @@ impl StreamFilter {
                 || HARMONY_ASSISTANT_CHANNEL.starts_with(suffix)
                 || HARMONY_CHANNEL.starts_with(suffix)
                 || self.is_partial_bare_opener(suffix)
+                || self.is_partial_wrapper_marker(suffix)
             {
                 return i;
             }
@@ -2447,6 +2624,13 @@ impl StreamFilter {
                 self.bare_capped = true;
                 self.state = FilterState::ToolCall;
             }
+            DelimiterAction::EnterGraniteWrapper => self.granite_open = true,
+            DelimiterAction::ExitGraniteWrapper => self.granite_open = false,
+            DelimiterAction::EnterMinimaxInvoke => {
+                self.bare_family = Some(BareFamily::MinimaxM2);
+                self.bare_by_wrapper = false;
+                self.state = FilterState::ToolCall;
+            }
         }
         true
     }
@@ -2522,7 +2706,23 @@ fn choose_earlier(
 #[path = "stream_filter_bare.rs"]
 mod bare;
 
+#[path = "stream_filter_wrappers.rs"]
+mod wrappers;
+
+#[path = "stream_filter_granite.rs"]
+mod granite;
+
+#[path = "stream_filter_spans.rs"]
+mod spans;
+
+#[path = "stream_filter_lead_json.rs"]
+mod lead_json;
+
+pub(crate) use self::spans::bare_call_spans;
+
 use self::bare::{BareClose, BareFamily, BareOpener, OpenerScan, ToolNames};
+use self::granite::GraniteScan;
+use self::wrappers::WrapperMarkup;
 
 #[cfg(test)]
 mod tests {

@@ -245,6 +245,52 @@ impl DrafterSpec {
     }
 }
 
+/// The tensors of one drafter layer for a target of `width` features.
+fn drafter_layer(layer: usize, width: i32) -> impl Iterator<Item = (String, Vec<i32>)> {
+    [
+        ("input_layernorm.weight", vec![width]),
+        ("post_attention_layernorm.weight", vec![width]),
+        ("self_attn.q_proj.weight", vec![HEADS * HEAD_DIM, width]),
+        ("self_attn.k_proj.weight", vec![KV_HEADS * HEAD_DIM, width]),
+        ("self_attn.v_proj.weight", vec![KV_HEADS * HEAD_DIM, width]),
+        ("self_attn.o_proj.weight", vec![width, HEADS * HEAD_DIM]),
+        ("self_attn.q_norm.weight", vec![HEAD_DIM]),
+        ("self_attn.k_norm.weight", vec![HEAD_DIM]),
+        ("mlp.gate_proj.weight", vec![FF, width]),
+        ("mlp.up_proj.weight", vec![FF, width]),
+        ("mlp.down_proj.weight", vec![width, FF]),
+    ]
+    .into_iter()
+    .map(move |(name, shape)| (format!("layers.{layer}.{name}"), shape))
+}
+
+/// A plain one-layer DFlash drafter in the published Qwen 3.5 form: no Markov
+/// head, and the target's table and head.
+pub(crate) fn plain_drafter(width: i32, vocab: i32, taps: &[usize]) -> DFlashDrafter {
+    let mut shapes = vec![
+        (
+            "fc.weight".to_owned(),
+            vec![width, taps.len() as i32 * width],
+        ),
+        ("hidden_norm.weight".to_owned(), vec![width]),
+        ("norm.weight".to_owned(), vec![width]),
+    ];
+    shapes.extend(drafter_layer(0, width));
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_safetensors(&dir.path().join("model.safetensors"), &tensors(shapes), &[]);
+    let config = serde_json::json!({
+        "architectures": ["DFlashDraftModel"], "model_type": "qwen3",
+        "dflash_config": {"mask_token_id": vocab - 1, "target_layer_ids": taps},
+        "hidden_size": width, "intermediate_size": FF, "num_hidden_layers": 1,
+        "num_attention_heads": HEADS, "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM, "tie_word_embeddings": true, "vocab_size": vocab,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("write config");
+    let drafter = DFlashDrafter::load(dir.path()).expect("plain drafter loads");
+    assert!(!drafter.is_dspark());
+    drafter
+}
+
 /// Write a two-layer DSpark drafter for the tiny targets into `dir`.
 fn write_drafter(dir: &Path, spec: &DrafterSpec) {
     let draft_vocab = spec.d2t.as_ref().map_or(spec.vocab, |t| t.len() as i32);
@@ -273,21 +319,7 @@ fn write_drafter(dir: &Path, spec: &DrafterSpec) {
         shapes.push(("lm_head.weight".to_owned(), vec![draft_vocab, HIDDEN]));
     }
     for l in 0..2 {
-        for (name, shape) in [
-            ("input_layernorm.weight", vec![HIDDEN]),
-            ("post_attention_layernorm.weight", vec![HIDDEN]),
-            ("self_attn.q_proj.weight", vec![HEADS * HEAD_DIM, HIDDEN]),
-            ("self_attn.k_proj.weight", vec![KV_HEADS * HEAD_DIM, HIDDEN]),
-            ("self_attn.v_proj.weight", vec![KV_HEADS * HEAD_DIM, HIDDEN]),
-            ("self_attn.o_proj.weight", vec![HIDDEN, HEADS * HEAD_DIM]),
-            ("self_attn.q_norm.weight", vec![HEAD_DIM]),
-            ("self_attn.k_norm.weight", vec![HEAD_DIM]),
-            ("mlp.gate_proj.weight", vec![FF, HIDDEN]),
-            ("mlp.up_proj.weight", vec![FF, HIDDEN]),
-            ("mlp.down_proj.weight", vec![HIDDEN, FF]),
-        ] {
-            shapes.push((format!("layers.{l}.{name}"), shape));
-        }
+        shapes.extend(drafter_layer(l, HIDDEN));
     }
     let ints: Vec<(String, Vec<i32>)> = spec
         .d2t
@@ -801,6 +833,27 @@ fn both_targets_admit_a_dspark_drafter_and_refuse_a_mismatched_one() {
     };
     assert!(reason.contains("num_target_layers = 42"), "{reason}");
     assert!(reason.contains("4 layers"), "{reason}");
+}
+
+/// Both targets admit a plain drafter that fits them, and refuse one for
+/// another width with both sizes (issue #4061).
+#[test]
+fn both_targets_refuse_a_plain_drafter_of_another_width() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (qwen3, llama) = (tiny_qwen3(), tiny_llama());
+    for target in [&qwen3 as &dyn LanguageModel, &llama as &dyn LanguageModel] {
+        let mut fitting = plain_drafter(HIDDEN, VOCAB, &TAPS);
+        fitting.validate_target_compat(target).expect("it fits");
+        fitting.bind(target).expect("it binds");
+
+        let mut other = plain_drafter(HIDDEN / 2, VOCAB, &TAPS);
+        for result in [other.validate_target_compat(target), other.bind(target)] {
+            let Err(DrafterError::BindFailed { reason }) = result else {
+                panic!("a drafter of another width must be refused");
+            };
+            assert!(reason.contains("32") && reason.contains("64"), "{reason}");
+        }
+    }
 }
 
 /// Greedy text with the drafter equals greedy text without it, on both

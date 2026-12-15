@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fused Gemma sandwich-norm kernels (CUDA only). See gemma_norm.cpp.
+// Fused Gemma sandwich-norm kernels (CUDA and opt-in wave32 HIP). See gemma_norm.cpp.
 
 #pragma once
 
@@ -22,8 +22,7 @@
 
 namespace mlxcel::turbo {
 
-// Whether the kernels below can run: a CUDA build with the GPU as the default
-// device.
+// Whether the kernels below can run: a supported GPU and an enabled port.
 bool gemma_norm_fused_available();
 
 // new_residual = residual + rms_norm(h, w1, eps1)

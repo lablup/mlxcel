@@ -148,6 +148,19 @@ fn select_tool_calls(
         .collect()
 }
 
+/// The finish reason a turn reports: `tool_calls` once a call reached the
+/// caller, except at the output limit, which stays `length` as on the
+/// streaming and non-streamed routes. A reply cut off inside a call keeps
+/// that call with arguments that may not be complete JSON (#4019), and
+/// `length` is what tells the caller so.
+fn turn_finish_reason(generated: String, has_calls: bool) -> String {
+    if has_calls && generated != "length" {
+        "tool_calls".to_string()
+    } else {
+        generated
+    }
+}
+
 /// Whether a turn's end updates server state for the next turn: the
 /// reasoning re-echo record (#2110) and the next-turn warm-up (#1144). Both
 /// follow the streaming handler, so only a turn that finished without being
@@ -326,9 +339,7 @@ impl InProcessServer {
                     .as_ref()
                     .and_then(|choice| choice.specific_function());
                 calls = select_tool_calls(parsed.tool_calls, specific);
-                if !calls.is_empty() {
-                    finish_reason = "tool_calls".to_string();
-                }
+                finish_reason = turn_finish_reason(finish_reason, !calls.is_empty());
             }
         }
 

@@ -28,19 +28,25 @@
 
 use crate::cache::KVCache;
 use crate::ffi::{self, MlxArray};
-use crate::layers::{Linear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use crate::layers::{RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
 use super::config::DFlashConfig;
 use super::layer::DFlashDecoderLayer;
 use super::markov::{DraftToTarget, VanillaMarkovHead};
+use super::tensors::{self, Backbone};
+
+/// The group size of a quantized drafter's affine matrices. Their width in bits
+/// is read from the tensors; this is not. A bias-free one is read in the
+/// block-float layout its shapes name.
+pub const DRAFTER_GROUP_SIZE: i32 = 64;
 
 /// LM head selector: own checkpoint weights, embedding-tied projection, or
 /// target-bound untied projection.
 ///
 /// - [`LmHead::Own`] — drafter checkpoint shipped a dedicated
-///   `lm_head.weight`. Used as a regular Linear.
+///   `lm_head.weight`, dense or quantized.
 /// - [`LmHead::Tied`] — drafter uses `embed_tokens.as_linear` for the
 ///   final projection. This is the published `z-lab/Qwen3.5-4B-DFlash`
 ///   default (`tie_word_embeddings = true`).
@@ -49,7 +55,7 @@ use super::markov::{DraftToTarget, VanillaMarkovHead};
 ///   target model's `lm_head` at runtime for this shape (for example
 ///   `z-lab/Qwen3.5-27B-DFlash`).
 enum LmHead {
-    Own(Linear),
+    Own(UnifiedLinear),
     Tied,
     TargetBound(Option<UnifiedLinear>),
 }
@@ -92,7 +98,7 @@ pub struct DFlashDraftModel {
     /// Per-target-layer projection: maps the
     /// `5 * hidden_size`-dim concatenation to `hidden_size`.
     /// Bias-free per upstream.
-    pub fc: Linear,
+    pub fc: UnifiedLinear,
 
     /// Norm over the projected target hidden (before consumption by
     /// every decoder layer).
@@ -107,6 +113,10 @@ pub struct DFlashDraftModel {
     /// LM head dispatch: own, tied, or target-bound untied.
     lm_head: LmHead,
 
+    /// Whether `embed_tokens` is the target's table
+    /// ([`Self::bind_target_embedding`]) and not the checkpoint's.
+    borrows_table: bool,
+
     /// DSpark Markov token-transition head (issue #1339). `Some` iff
     /// `config.is_dspark()`; it chains the block's all-position logits
     /// into sequential proposals in [`Self::draft_block_dspark_array`].
@@ -115,7 +125,7 @@ pub struct DFlashDraftModel {
     /// DSpark confidence head (`confidence_head.proj.*`). Loaded so a
     /// checkpoint that ships it is consumed in full, never called: no
     /// early-exit policy is built on it.
-    confidence_head: Option<Linear>,
+    confidence_head: Option<UnifiedLinear>,
 }
 
 /// Check that a vocabulary-sized table has the row count the config declares,
@@ -161,14 +171,28 @@ impl DFlashDraftModel {
     /// [`Self::sanitize`]). The drafter is dtype-agnostic — caller
     /// converts bf16 → f16 in the load pipeline per Apple Silicon
     /// precision rules.
+    ///
+    /// # Errors
+    ///
+    /// Names the tensor that is missing or that the forward cannot use with
+    /// `config`, or the field of `config` it cannot run with: MLX would throw
+    /// on either at the first draft and end the process (issue #4048). The
+    /// rows of a plain DFlash drafter's own embedding table and head are not
+    /// held to `vocab_size`, since another count runs ([`Self::check_mask_token`]
+    /// and the pairing check at bind bound them), and the confidence head is
+    /// not checked, since nothing evaluates it.
     pub fn from_weights(weights: &WeightMap, config: DFlashConfig) -> Result<Self, String> {
-        // DFlash uses non-quantized weights in the published checkpoint;
-        // but `UnifiedLinear::from_weights` auto-detects quantization so
-        // a future quantized DFlash will Just Work without further changes.
-        // The group_size/bits fallback only matters if the checkpoint
-        // *is* quantized; for the published bf16 checkpoint these
-        // values are dead code.
-        let group_size = 64;
+        let backbone = Backbone::new(&config)?;
+        if config.is_dspark() {
+            // The row counts are compared as they are. The rank is multiplied.
+            tensors::size("markov_rank", Some(config.markov_rank))?;
+        }
+
+        // Every matrix may be dense or quantized: the unified loaders detect
+        // a quantized triple and read its width from its shape, so `bits` is
+        // only the starting guess. The group size is inferred for the
+        // block-float layouts alone.
+        let group_size = DRAFTER_GROUP_SIZE;
         let bits = 4;
 
         // Lazy-bind tombstone: the published `z-lab/Qwen3.5-4B-DFlash`
@@ -209,7 +233,7 @@ impl DFlashDraftModel {
         } else {
             None
         };
-        let fc = Linear::from_weights(weights, "fc")?;
+        let fc = UnifiedLinear::from_weights(weights, "fc", group_size, bits)?;
 
         let hidden_norm_w = weights
             .get("hidden_norm.weight")
@@ -223,7 +247,9 @@ impl DFlashDraftModel {
             .ok_or_else(|| "Weight not found: norm.weight".to_string())?;
         let norm = RMSNorm::new(norm_w, config.rms_norm_eps);
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        // Not sized from the config: a count past the file's layers ends at the
+        // first one missing.
+        let mut layers = Vec::new();
         for i in 0..config.num_hidden_layers {
             let prefix = format!("layers.{i}");
             layers.push(DFlashDecoderLayer::from_weights(
@@ -266,7 +292,9 @@ impl DFlashDraftModel {
             if config.is_dspark() {
                 validate_vocab_rows(weights, "lm_head.weight", draft_vocab, "draft_vocab_size")?;
             }
-            LmHead::Own(Linear::from_weights(weights, "lm_head")?)
+            LmHead::Own(UnifiedLinear::from_weights(
+                weights, "lm_head", group_size, bits,
+            )?)
         } else if config.has_reduced_draft_vocab() {
             // Neither fallback below scores the draft vocabulary: the tied
             // projection and the target's head both emit `vocab_size` logits.
@@ -318,12 +346,17 @@ impl DFlashDraftModel {
             None
         };
         let confidence_head = if weights.contains_key("confidence_head.proj.weight") {
-            Some(Linear::from_weights(weights, "confidence_head.proj")?)
+            Some(UnifiedLinear::from_weights(
+                weights,
+                "confidence_head.proj",
+                group_size,
+                bits,
+            )?)
         } else {
             None
         };
 
-        Ok(Self {
+        let model = Self {
             config,
             embed_tokens,
             fc,
@@ -331,9 +364,56 @@ impl DFlashDraftModel {
             layers,
             norm,
             lm_head,
+            borrows_table: false,
             markov,
             confidence_head,
-        })
+        };
+        backbone.check(&model)?;
+        if let Some(table) = &model.embed_tokens {
+            tensors::check_table("embed_tokens", table, backbone.width)?;
+        }
+        if let LmHead::Own(head) = &model.lm_head {
+            tensors::check_matrix("lm_head", head, None, backbone.width)?;
+        }
+        if let Some(markov) = &model.markov {
+            markov.check_packing("markov_head")?;
+        }
+        Ok(model)
+    }
+
+    /// Check that the drafter's embedding table, when it has one, has a row for
+    /// `mask_token_id`. A drafter without its own has none until it is bound.
+    ///
+    /// Used by: [`super::drafter::DFlashDrafter::load`]
+    ///
+    /// # Errors
+    ///
+    /// Names the table and the id.
+    pub(super) fn check_mask_token(&self) -> Result<(), String> {
+        self.embed_tokens
+            .as_ref()
+            .map_or(Ok(()), |table| self.check_mask_token_in(table))
+    }
+
+    /// Check that `table` has a row for `mask_token_id`, which every draft
+    /// looks up. MLX range-checks no positive index and adds the row count to a
+    /// negative one, so any other id reads outside the table.
+    ///
+    /// Used by: [`Self::check_mask_token`], [`super::pairing`] for the target's
+    /// table
+    ///
+    /// # Errors
+    ///
+    /// Names the table and the id.
+    pub(super) fn check_mask_token_in(&self, table: &UnifiedEmbedding) -> Result<(), String> {
+        let rows = ffi::array_shape(table.weight())[0];
+        let mask = self.config.mask_token_id;
+        if (-rows..rows).contains(&mask) {
+            return Ok(());
+        }
+        Err(format!(
+            "embed_tokens.weight has {rows} rows, but config.json gives mask_token_id {mask}"
+        ))
     }
 
     /// Whether this drafter is a DSpark drafter (DFlash backbone plus Markov
@@ -375,6 +455,14 @@ impl DFlashDraftModel {
     /// [`Self::needs_embed_binding`] is `true`.
     pub fn bind_target_embedding(&mut self, embed: UnifiedEmbedding) {
         self.embed_tokens = Some(embed);
+        self.borrows_table = true;
+    }
+
+    /// The embedding table the checkpoint shipped, if it did.
+    ///
+    /// Used by: [`super::pairing`]
+    pub(super) fn own_table(&self) -> Option<&UnifiedEmbedding> {
+        self.embed_tokens.as_ref().filter(|_| !self.borrows_table)
     }
 
     /// Install the target's untied LM head into an `lm_head.weight` tombstone.
@@ -461,10 +549,43 @@ impl DFlashDraftModel {
         target_hidden: &MlxArray,
         cache: &mut [KVCache],
     ) -> UniquePtr<MlxArray> {
+        let context = self.project_context(target_hidden);
+        let h = self.hidden(inputs, &context, cache);
+        // The `Tied` arm routes through the same (possibly target-bound)
+        // embedding table.
+        match &self.lm_head {
+            LmHead::Own(linear) => linear.forward(&h),
+            LmHead::Tied => self.embed().as_linear(&h),
+            LmHead::TargetBound(Some(linear)) => linear.forward(&h),
+            LmHead::TargetBound(None) => self.embed().as_linear(&h),
+        }
+    }
+
+    /// The context the decoder layers attend to, `[B, T, hidden_size]`, from
+    /// the target's concatenated hidden states: `hidden_norm(fc(x))`. Each
+    /// position depends on its own states only, so a caller may project them
+    /// as they arrive and keep this, a fifth of the size with five taps.
+    ///
+    /// Used by: [`Self::forward`], the ACE-Music stage drafter
+    pub fn project_context(&self, target_hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        self.hidden_norm.forward(&self.fc.forward(target_hidden))
+    }
+
+    /// [`Self::forward`] without its head, over a projected context: the
+    /// final-norm hidden states `[B, L, hidden_size]`.
+    ///
+    /// Used by: [`Self::forward`], the ACE-Music stage drafter, which scores
+    /// part of the vocabulary ([`super::restricted::RestrictedHead`])
+    pub fn hidden(
+        &self,
+        inputs: &MlxArray,
+        context: &MlxArray,
+        cache: &mut [KVCache],
+    ) -> UniquePtr<MlxArray> {
         debug_assert_eq!(
             cache.len(),
             self.layers.len(),
-            "DFlashDraftModel::forward: cache length {} does not match num_hidden_layers {}",
+            "DFlashDraftModel: cache length {} does not match num_hidden_layers {}",
             cache.len(),
             self.layers.len()
         );
@@ -472,27 +593,22 @@ impl DFlashDraftModel {
         // h = embed_tokens(inputs)  →  [B, L, hidden_size]
         // `embed()` panics with a fix-naming message if the lazy-bind
         // tombstone was never resolved (see `Self::embed`).
-        let embed = self.embed();
-        let mut h = embed.forward(inputs);
+        let mut h = self.embed().forward(inputs);
 
-        // h_ctx = hidden_norm(fc(target_hidden))  →  [B, T, hidden_size]
-        let fc_out = self.fc.forward(target_hidden);
-        let h_ctx = self.hidden_norm.forward(&fc_out);
-
-        // Five decoder layers, threaded through their own cache slot.
+        // Every decoder layer, threaded through its own cache slot.
         for (layer, c) in self.layers.iter().zip(cache.iter_mut()) {
-            h = layer.forward(&h, &h_ctx, c);
+            h = layer.forward(&h, context, c);
         }
+        self.norm.forward(&h)
+    }
 
-        // Final norm + LM head. The `Tied` arm routes through the same
-        // (possibly target-bound) embedding table.
-        let h = self.norm.forward(&h);
-        match &self.lm_head {
-            LmHead::Own(linear) => linear.forward(&h),
-            LmHead::Tied => embed.as_linear(&h),
-            LmHead::TargetBound(Some(linear)) => linear.forward(&h),
-            LmHead::TargetBound(None) => embed.as_linear(&h),
-        }
+    /// How many features `fc` reads: the target's taps times its width,
+    /// whatever the weight's packing. [`Self::from_weights`] accepts no other
+    /// number.
+    ///
+    /// Used by: the pairing checks of [`super::drafter::DFlashDrafter`]
+    pub fn context_features(&self) -> usize {
+        usize::try_from(tensors::matrix_width(&self.fc)).unwrap_or(0)
     }
 
     /// One DSpark draft round as a `[1, verify_width - 1]` int32 device
@@ -658,6 +774,11 @@ impl DFlashDraftModel {
 #[cfg(test)]
 #[path = "model_dspark_tests.rs"]
 mod dspark_layout_tests;
+
+/// Wrong tensor shapes and config values are load errors (issue #4048).
+#[cfg(test)]
+#[path = "model_shape_tests.rs"]
+mod shape_tests;
 
 #[cfg(test)]
 mod tests {

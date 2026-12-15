@@ -927,6 +927,28 @@ impl ServerStartupInput {
         let kv_unified = self
             .slot_compat
             .resolve_kv_unified(self.parallel_auto, self.max_batch_size.is_some());
+        // Only auto parallelism can consume an explicitly promoted measurement.
+        // Resolve unified KV first so this changes neither CLI intent nor context.
+        if self.parallel_auto
+            && max_batch_size.is_none()
+            && !self.no_batch
+            && !parallel_load
+            && self.draft_model_path.is_none()
+            && let Some(result) =
+                super::rocm_slots::profile_slots(&self.model_path, self.ctx_size, kv_unified)
+        {
+            match result {
+                Ok(slots) => {
+                    self.n_parallel = slots;
+                    startup_notices.push(StartupNotice::info(format!(
+                        "ROCm tuning profile selected {slots} automatic slots"
+                    )));
+                }
+                Err(reason) => startup_notices.push(StartupNotice::warn(format!(
+                    "ROCm automatic slots unchanged ({reason})"
+                ))),
+            }
+        }
         let resolution =
             resolve_prefill_chunk_size(self.prefill_chunk_size, self.batch_size, self.ubatch_size);
         // #3670: refuse a budget that can never be right, and say that the

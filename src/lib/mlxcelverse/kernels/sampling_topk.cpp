@@ -17,6 +17,9 @@
 #include "kernel_port.h"
 #include "sampling.h" // sample_key_override
 
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+#include <mlx/backend/rocm/rocm.h>
+#endif
 #include <mlx/fast.h>
 #include <mlx/ops.h>
 #include <mlx/random.h>
@@ -39,6 +42,21 @@ constexpr int TOPK_TG = 512;
 // Entries per slice of the first launch, sorted in shared memory (32 KiB).
 constexpr int TOPK_CHUNK = 4096;
 constexpr int TOPK_MAX_VOCAB = 262144;
+
+// A smaller slice doubles the merge's candidate count. Cap both launch
+// sizes at 4096 entries so the merge never needs a full 64 KiB of LDS.
+int slice_size(int vocab) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    static const bool small = [] {
+        const char* raw = std::getenv("MLXCEL_ROCM_TOPK_CHUNK");
+        return raw && std::string(raw) == "2048";
+    }();
+    if (small && vocab <= TOPK_MAX_VOCAB / 2) {
+        return TOPK_CHUNK / 2;
+    }
+#endif
+    return TOPK_CHUNK;
+}
 
 // Both kernels order (value descending, index ascending), so a tie at the
 // k-th place keeps the lower token id and the result does not depend on the
@@ -131,7 +149,7 @@ constexpr const char* TOPK_RADIX_SELECT = R"(
                 uint32_t incl = s;
                 #pragma unroll
                 for (uint32_t off = 1u; off < 32u; off <<= 1) {
-                    const uint32_t y = __shfl_up_sync(0xffffffffu, incl, off);
+                    const uint32_t y = TOPK_UP(incl, off);
                     if (lane >= off) {
                         incl += y;
                     }
@@ -169,7 +187,7 @@ constexpr const char* TOPK_RADIX_SELECT = R"(
         uint32_t incl = packed;
         #pragma unroll
         for (uint32_t off = 1u; off < 32u; off <<= 1) {
-            const uint32_t y = __shfl_up_sync(0xffffffffu, incl, off);
+            const uint32_t y = TOPK_UP(incl, off);
             if (lane >= off) {
                 incl += y;
             }
@@ -299,7 +317,7 @@ std::string partial_source(bool full_sort) {
         lmax = fmaxf(lmax, v);
     }
     for (int off = 16; off > 0; off /= 2) {
-        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, off));
+        lmax = fmaxf(lmax, TOPK_XOR(lmax, off));
     }
     if ((t & 31u) == 0u) {
         red[t >> 5] = lmax;
@@ -317,7 +335,7 @@ std::string partial_source(bool full_sort) {
         }
     }
     for (int off = 16; off > 0; off /= 2) {
-        lsum += __shfl_xor_sync(0xffffffffu, lsum, off);
+        lsum += TOPK_XOR(lsum, off);
     }
     if ((t & 31u) == 0u) {
         red[t >> 5] = lsum;
@@ -427,6 +445,20 @@ std::string finish_source(bool full_sort) {
 )";
 }
 
+// Use native wave32 shuffles on HIP. HIP's masked compatibility
+// intrinsics require 64-bit masks even when the wave has 32 lanes.
+constexpr const char* TOPK_HIP_HEADER = R"(
+#ifndef INFINITY
+#define INFINITY __builtin_huge_valf()
+#endif
+#define TOPK_UP(x, off) __shfl_up(x, off, 32)
+#define TOPK_XOR(x, off) __shfl_xor(x, off, 32)
+)";
+constexpr const char* TOPK_CUDA_HEADER = R"(
+#define TOPK_UP(x, off) __shfl_up_sync(0xffffffffu, x, off)
+#define TOPK_XOR(x, off) __shfl_xor_sync(0xffffffffu, x, off)
+)";
+
 struct TopkKernels {
     std::optional<mlx::core::fast::CustomKernelFunction> partial;
     std::optional<mlx::core::fast::CustomKernelFunction> finish;
@@ -434,19 +466,31 @@ struct TopkKernels {
     std::optional<mlx::core::fast::CustomKernelFunction> finish_sort;
     std::once_flag init;
 
+    static auto compile(
+        const std::string& name,
+        const std::vector<std::string>& inputs,
+        const std::vector<std::string>& outputs,
+        const std::string& source) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+        return mlx::core::fast::hip_kernel(name, inputs, outputs, source, TOPK_HIP_HEADER);
+#else
+        return mlx::core::fast::cuda_kernel(name, inputs, outputs, source, TOPK_CUDA_HEADER);
+#endif
+    }
+
     void build() {
         std::call_once(init, [this] {
             const std::vector<std::string> p_in = {"logits", "temp"};
             const std::vector<std::string> p_out = {"cand_val", "cand_idx", "part"};
             const std::vector<std::string> f_in = {
                 "cand_val", "cand_idx", "part", "rng_key", "params_i", "params_f"};
-            partial = mlx::core::fast::cuda_kernel(
+            partial = compile(
                 "mlxcel_topk_sample_partial_radix", p_in, p_out, partial_source(false));
-            finish = mlx::core::fast::cuda_kernel(
+            finish = compile(
                 "mlxcel_topk_sample_finish_merge", f_in, {"token"}, finish_source(false));
-            partial_sort = mlx::core::fast::cuda_kernel(
+            partial_sort = compile(
                 "mlxcel_topk_sample_partial", p_in, p_out, partial_source(true));
-            finish_sort = mlx::core::fast::cuda_kernel(
+            finish_sort = compile(
                 "mlxcel_topk_sample_finish", f_in, {"token"}, finish_source(true));
         });
     }
@@ -468,7 +512,11 @@ TopkKernels& topk_kernels() {
 
 const KernelPorts& topk_ports() {
     static const KernelPorts ports{
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+        .rocm = +[]() -> mlx::core::fast::CustomKernelFunction& {
+#else
         .cuda = +[]() -> mlx::core::fast::CustomKernelFunction& {
+#endif
             topk_kernels().build();
             return *topk_kernels().partial;
         },
@@ -490,7 +538,17 @@ bool topk_sample_supported() {
     if (mlx::core::default_device() != mlx::core::Device::gpu) {
         return false;
     }
-    return mlxcel::has_kernel_port(topk_ports());
+    if (!mlxcel::has_kernel_port(topk_ports())) {
+        return false;
+    }
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    // sv + si plus the per-wave reduction, histogram, selector and scan
+    // totals. Round the scratch allowance up for alignment.
+    constexpr int lds_bytes = TOPK_CHUNK * 8 + 2048;
+    return mlx::core::rocm::supports_kernel_block(TOPK_TG, lds_bytes);
+#else
+    return true;
+#endif
 }
 
 bool topk_sample_accepts(const mlx::core::array& logits) {
@@ -518,7 +576,8 @@ mlx::core::array topk_sample(
 
     const int batch = logits.shape(0);
     const int vocab = logits.shape(1);
-    const int splits = (vocab + TOPK_CHUNK - 1) / TOPK_CHUNK;
+    const int chunk = slice_size(vocab);
+    const int splits = (vocab + chunk - 1) / chunk;
     const int k = TOPK_SAMPLE_MAX_K;
 
     auto temp_arr = mlx::core::full(Shape{1}, temperature, mlx::core::float32);
@@ -531,7 +590,7 @@ mlx::core::array topk_sample(
         std::make_tuple(TOPK_TG, splits, batch),
         std::make_tuple(TOPK_TG, 1, 1),
         {{"TgSize", TOPK_TG},
-         {"SortSize", TOPK_CHUNK},
+         {"SortSize", chunk},
          {"K", k},
          {"LogitsType", logits.dtype()}},
         std::nullopt,

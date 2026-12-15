@@ -486,6 +486,8 @@ enum UiModelActionKind {
 }
 
 #[cfg(feature = "webui")]
+use super::webui::catalog::CatalogProjectionCache;
+#[cfg(feature = "webui")]
 use super::webui::load_profile::UiLoadProfile;
 
 #[cfg(feature = "webui")]
@@ -643,11 +645,12 @@ async fn ui_catalog_list(
     Query(query): Query<super::webui::catalog::CatalogQuery>,
 ) -> Response {
     let coordinator = state.pool.lifecycle_coordinator();
-    let models = state.pool.catalog_snapshot();
+    let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache.admit(|| state.pool.catalog_snapshot()).await;
     let server_instance_id = coordinator.server_instance_id().to_string();
     let snapshot_sequence = coordinator.snapshot_sequence();
-    let catalog_cache = state.catalog_cache.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::list_catalog_with_cache(
             &catalog_cache,
             models,
@@ -677,9 +680,12 @@ async fn ui_catalog_get(
     if let Some(response) = validate_model_id(&id, "id") {
         return response;
     }
-    let models = state.pool.catalog_snapshot();
     let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache
+        .admit(|| super::webui::catalog::select_model(state.pool.catalog_snapshot(), &id))
+        .await;
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::get_catalog_entry_with_cache(&catalog_cache, models, &id)
     })
     .await;
@@ -738,10 +744,13 @@ async fn ui_runtime(
     if let Some(response) = validate_model_id(&model_id, "model_id") {
         return response;
     }
-    let models = state.pool.catalog_snapshot();
     let catalog_cache = state.catalog_cache.clone();
+    let (models, slot) = catalog_cache
+        .admit(|| super::webui::catalog::select_model(state.pool.catalog_snapshot(), &model_id))
+        .await;
     let model_id_for_task = model_id.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         super::webui::catalog::get_catalog_entry_with_cache(
             &catalog_cache,
             models,
@@ -793,14 +802,15 @@ async fn ui_runtime(
 }
 
 #[cfg(feature = "webui")]
-async fn catalog_change_signatures_blocking(
+async fn catalog_signatures_blocking(
     pool: Arc<RouterPool>,
-    catalog_cache: Arc<super::webui::catalog::CatalogProjectionCache>,
+    catalog_cache: Arc<CatalogProjectionCache>,
+    signatures: fn(
+        &CatalogProjectionCache,
+        Vec<super::router_models::RouterCatalogModel>,
+    ) -> BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
-        catalog_cache.catalog_change_signatures(pool.catalog_snapshot())
-    })
-    .await
+    tokio::task::spawn_blocking(move || signatures(&catalog_cache, pool.catalog_snapshot())).await
 }
 
 #[cfg(feature = "webui")]
@@ -840,8 +850,12 @@ async fn ui_catalog_refresh(State(state): State<RouterServerState>) -> Response 
     let server_id = coordinator.server_instance_id().to_string();
     tokio::spawn(async move {
         coordinator.update_operation(&operation_id, OperationState::Running, None, None);
-        let before = match catalog_change_signatures_blocking(pool.clone(), catalog_cache.clone())
-            .await
+        let before = match catalog_signatures_blocking(
+            pool.clone(),
+            catalog_cache.clone(),
+            CatalogProjectionCache::catalog_baseline_signatures,
+        )
+        .await
         {
             Ok(signatures) => signatures,
             Err(err) => {
@@ -855,14 +869,17 @@ async fn ui_catalog_refresh(State(state): State<RouterServerState>) -> Response 
                 return;
             }
         };
-        catalog_cache.clear();
         let pool_for_rescan = pool.clone();
         let result = tokio::task::spawn_blocking(move || pool_for_rescan.rescan()).await;
         match result {
             Ok(Ok(())) => {
-                let after = match catalog_change_signatures_blocking(
+                // Not before the rescan: a failed one must leave the baseline
+                // of the next refresh in place.
+                catalog_cache.clear();
+                let after = match catalog_signatures_blocking(
                     pool.clone(),
                     catalog_cache.clone(),
+                    CatalogProjectionCache::catalog_change_signatures,
                 )
                 .await
                 {

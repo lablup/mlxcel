@@ -78,6 +78,8 @@ A full search over the eight exact knobs on Gemma 4 31B NVFP4 at 64 clients take
 
 ## Kernel tactics in a profile
 
+On wave32 ROCm, the experimental head normalization and RoPE port uses the same `head_norm_rope_hpb` profile entries. Run `MLXCEL_HEAD_NORM_ROPE=1 mlxcel tune --kernels --quick -m models/<model> --parallel 4` for head widths 128, 256 or 512. Leave `MLXCEL_HEAD_NORM_ROPE_HPB` unset. With an available HIP Gemma norm port, enable `MLXCEL_GEMMA_FUSED_NORMS=1` and unset `MLXCEL_GEMMA_NORM_LANE_ROWS` to include its layout search. The tuner measures eager launches and checks exact candidate outputs. Set `MLXCEL_HEAD_NORM_ROPE=1` again when serving to use the port. To compare one and two waves per head, set `MLXCEL_ROCM_HEAD_NORM_ROPE_WAVES` consistently during tuning and serving and keep the two profiles in separate output files. Unset the opt-in to restore separate operations.
+
 Some launch parameters of mlxcel's CUDA kernels depend on how many rows a launch has (a decode step's batch, a prefill chunk's tokens) and on the device (its SM count, shared memory, clocks), so one process-wide value cannot be right everywhere. Each launcher reads a table keyed by (op, geometry, row bucket) before falling back to its built-in rule (`src/lib/mlxcelverse/kernels/kernel_tactics.h`). Rows round up to the next power of two, so an entry for 64 rows serves 33 to 64; a bucket with no entry keeps the rule, and an explicitly set environment variable for the same knob still wins.
 
 | Op | Geometry | Values | Replaces |
@@ -97,3 +99,154 @@ mlxcel tune --kernels -m models/<model> --parallel 64
 ```
 
 measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), the Gemma norms at the hidden width, and, for an affine 4-bit checkpoint, the affine tensor-core kernel at each dense projection shape (q, k/v, o, gate/up, down, vocabulary), for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The affine layout is the exception: every layout sums the same products in fp32 in another order, so none is bit-identical to another, and a layout is admitted when each output is within one bf16 rounding step (2^-7 relative, plus 1e-4 of the largest output) of the rule's. One layout serves all row counts, so a candidate is timed over the whole decode bucket set at once, one launch of each row count per sample. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.
+
+## ROCm quantized matmul profiles
+
+Use the offline HIP search for the exact BF16 projection shapes of a local
+checkpoint. The quick pass chooses the smallest supported projection at
+exactly `--parallel` rows. On Qwen3-8B this selects the 1024 by 4096 KV
+projection. The full pass includes decode rows up to that limit and prefill
+at 128 and 512 rows. It reads the model configuration and creates seeded
+synthetic operands. It leaves the existing serving knobs and normalization
+tactics in the output file intact. Each run replaces the `rocm_qmm` section,
+so give an exploratory quick run a separate output file.
+
+```bash
+model=models/qwen3-8b-4bit
+profile="$PWD/qwen-kv.json"
+mlxcel tune --kernels --rocm-qmm --quick --parallel 9 -m "$model" \
+  --output "$profile"
+jq '.rocm_qmm' "$profile"
+MLXCEL_TUNING_PROFILE="$profile" MLXCEL_AUTOTUNE=cache \
+  MLXCEL_ROCM_QMM_TRACE=1 mlxcel generate -m "$model" \
+  --no-chat-template -p 'A B C D E F G H I' --temp 0 -n 8
+```
+
+Every route rounds its product to BF16, so routes that sum in a different
+order are not bit-identical to each other. The built-in rule already crosses
+such a boundary: between 8 and 9 rows it moves from QMV to WMMA. The tuner
+therefore measures each candidate against the exact float32 product of the
+same activations and dequantized weights, and admits a candidate that differs
+from the rule only when its relative RMS error is at most 1.5 times the
+rule's and its largest element error at most twice the rule's. A
+bit-identical candidate is always admitted, and nonfinite results never are.
+Pass `--rocm-qmm-exact` to admit bit-identical routes only.
+
+On gfx1151 with real Qwen3-8B weights (layers 0, 17 and 35, all seven
+projections, seeded activations with outlier channels, rows 2 to 32; see
+`examples/qmm_route_error.rs`), the relative RMS error against the exact
+product was 2.2e-3 for QMV and 1.7e-3 for WMMA and dequantization plus GEMM
+at every row count. Dequantization plus GEMM differed from WMMA by 1.1e-4.
+QMV and WMMA differed by 2.3e-3, the same difference the rule produces at the
+8 to 9 row boundary. A full profile at nine rows (QMV for gate and up,
+dequantization plus GEMM for the 4096-wide projections) scored 1,800 tokens
+of WikiText-2 in nine-token chunks, so every forward ran at nine rows. Mean
+next-token KL divergence from the untuned run was 1.1e-3 (99th percentile
+5.7e-3), top-1 agreement 98.7%, and perplexity 273.77 against 273.43. Two
+untuned runs were bitwise identical. The same size of change follows from any
+route change at nine rows: forcing only the dequantization plus GEMM cells
+(1.1e-4 from the rule per product) gave KL 1.06e-3 and perplexity 273.44, and
+forcing QMV on every nine-row cell, which is the arithmetic an eight-row batch
+already gets from the rule, gave KL 1.07e-3 and perplexity 273.61. A tuned
+profile therefore changes the output no more than moving a batch from eight
+to nine rows does under the default rule.
+
+The kernel tuner compares QMV, native wave32 WMMA for affine group 64 on
+eligible devices, and BF16 dequantization plus GEMM when rocBLAS is available.
+It excludes low-CU WMMA, nontransposed or batched weights, unsupported
+architectures and layouts, and weights requiring more than 256 MiB of dense
+BF16 scratch. A candidate's measured extra MLX allocation must fit within
+one sixteenth of device memory and 1 GiB. This per-launch check cannot
+predict peak memory across multiple in-flight projections. MXFP4 has only
+one supported route here and the tuner reports a skip without writing a
+profile. NVFP4 uses group 16 without bias and searches dense MLP shapes.
+Biased affine4 accepts groups 32, 64 and 128.
+
+Every admitted candidate goes through warm-up and interleaved sampling.
+A selection must beat two measurements of the built-in rule by the
+dispersion-adjusted threshold and win a second sweep. An empty cell list
+keeps defaults. No environment variables change between candidates.
+Run each process-wide override in a fresh process. Explicit ROCm QMM, QMV,
+WMMA, NVFP4, hardware override or BLAS settings suppress profile dispatch.
+
+The profile stores the architecture, runtime version, BLAS and WMMA
+capabilities, mlxcel-core version, kernel ABI, dtype, layout and quantization.
+Each cell stores exact M, N, K, group and route. The effective stride class
+is row-contiguous after backend normalization. Unsupported cells or a stale
+signature invalidate the section. Retune after an upgrade. An explicit
+`MLXCEL_AUTOTUNE=off` skips this section. Use `MLXCEL_TUNING_PROFILE=off`
+to ignore all profiles. With neither set, matching tuning profiles follow
+normal startup selection.
+
+For an isolated dispatch check use the example in a fresh process. On a
+profile containing only the 9-row KV tactic, only M=9 should print a
+`QMM tactic=` line. Routes 1, 2 and 3 denote QMV, WMMA and dequantization
+plus GEMM respectively. Disable tracing before timing.
+
+```bash
+QMM_PROFILE_MODEL="$model" MLXCEL_TUNING_PROFILE="$profile" \
+  MLXCEL_ROCM_QMM_TRACE=1 SHAPE=1024,4096 CHECK=1 QMM_REPORT=1 \
+  target/release/examples/qmm_rows_sweep 8,9,10 2 1
+```
+
+See the [gfx1151 profile smoke](../benchmarks/rocm_3996_gfx1151/README.md)
+for a full search and fresh-process checks. The quick KV shape did not
+appear in the tested Qwen generation. The full search covered additional
+projections that did receive hits.
+
+## ROCm automatic serving slots
+
+Leave automatic parallelism at four on gfx1151 for the tested E2B and
+Qwen3 workloads. The [slot sweep](../benchmarks/rocm_4001_gfx1151/README.md)
+compares the same requests at six slot counts. Changes in greedy output
+disqualify a candidate even when aggregate throughput rises.
+
+A serving tune measures knobs at a fixed width. On ROCm it checks memory
+before loading each candidate server and rejects explicitly requested
+knobs outside their device, model or numerical scope. The normal profile
+lacks cross-width evidence and cannot change the server's slot count.
+A serving retune clears old slot evidence. Retest after changing any
+launch settings, model weights, prompt mix or runtime.
+
+For a local experiment, first use the same model, context, unified KV
+setting, kernel profile and flags in every arm. Run the sweep with at
+least five matched rounds. Compare the intended workload and a held-out
+mix against four slots. Inspect peak memory, errors, tail latency and
+generated token IDs. Discard a faster candidate if tokens change, the
+gain is within the observed spread or it misses the latency budget.
+Use a separate file for each workload.
+
+Only after that check, copy the exact device and model fields from the
+tuning output into a dedicated profile. Include the measured slot count
+in `workload.parallel`, the package version in `measured.mlxcel_version`
+and the actual candidate and four-slot rates in `measured.output_tok_s`
+and `measured.baseline_tok_s`. Add a top-level `rocm_slots` object with
+the following fields. The server trusts this measurement declaration.
+It cannot inspect the traffic that produced it.
+
+| Field | Value from the qualifying run |
+| --- | --- |
+| `uma` | Boolean shared-memory classification, true for gfx1151 |
+| `ctx_size`, `kv_unified` | Context argument and effective unified KV setting |
+| `pairs`, `greedy_matches` | Number of matched pairs and whether every token matched |
+| `slab_plan`, `prefill_rows`, `kv_scatter` | Booleans for the bounded slab plan, batched prefill and decode scatter |
+
+For a profile measured at 16384 tokens with unified KV, start a fresh server.
+
+```bash
+MLXCEL_AUTOTUNE=cache MLXCEL_TUNING_PROFILE="$profile" \
+  mlxcel-server -m "$model" --ctx-size 16384 --kv-unified
+```
+
+Look for `ROCm tuning profile selected` in startup notices. Only an
+explicit profile with all six device and model fields can select 1, 2,
+4, 8, 16 or 32 slots. The check requires five or more pairs, exact greedy
+agreement, a measured gain, a matching version and settings, and a fresh
+memory estimate. It reserves 25% on known APUs and 10% on known discrete
+GPUs in addition to workspace and allocator cache. Missing information,
+unknown hardware or an explicit slab override keeps the previous automatic
+choice. Explicit parallel and batch limits take precedence.
+
+To roll back, set `MLXCEL_TUNING_PROFILE=off` and restart. Use
+`--parallel 4 --kv-unified` to pin the slot count while retaining
+unified KV.

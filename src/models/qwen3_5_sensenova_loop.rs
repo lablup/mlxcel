@@ -36,7 +36,7 @@ impl Qwen35Model {
     ) -> Result<(), String> {
         const FAMILY: &str = "SenseNova Loop";
         self.check_visits(FAMILY, &plan.visits)?;
-        self.speculative_refusal = SENSENOVA_SPECULATIVE_REFUSAL;
+        self.speculative_refusal = Some(SENSENOVA_SPECULATIVE_REFUSAL);
         if let Some(settings) = &plan.mhc {
             let hidden = self.config.hidden_size;
             for layer in settings.start..settings.end {
@@ -54,7 +54,7 @@ impl Qwen35Model {
             family: FAMILY,
             visits: &plan.visits,
             boundary: None,
-            speculative_refusal: SENSENOVA_SPECULATIVE_REFUSAL,
+            speculative_refusal: Some(SENSENOVA_SPECULATIVE_REFUSAL),
             preserve_delta_precision: false,
         })
     }

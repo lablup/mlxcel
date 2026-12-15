@@ -45,6 +45,12 @@ async fn paginate_catalog_ids(app: Router) -> BTreeSet<String> {
 }
 
 async fn wait_for_refresh_success(app: Router, operation_id: &str) -> serde_json::Value {
+    let body = wait_for_refresh_end(app, operation_id).await;
+    assert_eq!(body["state"], "succeeded", "{body}");
+    body
+}
+
+async fn wait_for_refresh_end(app: Router, operation_id: &str) -> serde_json::Value {
     for _ in 0..100 {
         let (status, body) = send(
             app.clone(),
@@ -55,7 +61,7 @@ async fn wait_for_refresh_success(app: Router, operation_id: &str) -> serde_json
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        if body["state"] == "succeeded" {
+        if body["state"] == "succeeded" || body["state"] == "failed" {
             return body;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -74,6 +80,11 @@ async fn small_catalog_page(app: Router) -> serde_json::Value {
 }
 
 async fn refresh_catalog(app: Router) -> serde_json::Value {
+    let operation_id = start_refresh(app.clone()).await;
+    wait_for_refresh_success(app, &operation_id).await
+}
+
+async fn start_refresh(app: Router) -> String {
     let (status, accepted) = send(
         app.clone(),
         Method::POST,
@@ -83,11 +94,10 @@ async fn refresh_catalog(app: Router) -> serde_json::Value {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    let operation_id = accepted["operation_id"]
+    accepted["operation_id"]
         .as_str()
         .expect("operation id")
-        .to_string();
-    wait_for_refresh_success(app, &operation_id).await
+        .to_string()
 }
 
 fn item_by_inference_id<'a>(
@@ -236,6 +246,7 @@ async fn catalog_route_cache_is_scoped_per_router_pool() {
 async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     let root = temp_models_dir("ui-catalog-same-size-refresh");
     add_catalog_model(&root, "alpha", "qwen3");
+    add_catalog_model(&root, "untouched", "qwen3");
     let indexed = root.join("indexed");
     std::fs::create_dir_all(&indexed).expect("indexed model dir");
     let config_qwen3 = r#"{"model_type":"qwen3","quantization_config":{"bits":4}}"#;
@@ -270,7 +281,7 @@ async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     std::fs::write(root.join("alpha/config.json"), config_qwen2).expect("edit config");
     std::fs::write(indexed.join("model.safetensors.index.json"), index_b).expect("edit index");
     let terminal = refresh_catalog(app.clone()).await;
-    assert_eq!(terminal["result"]["scanned_entries"], 2);
+    assert_eq!(terminal["result"]["scanned_entries"], 3);
     assert_eq!(terminal["result"]["changed_entries"], 2);
 
     let after = small_catalog_page(app).await;
@@ -283,6 +294,143 @@ async fn explicit_refresh_detects_same_size_config_and_index_edits() {
     assert_ne!(
         indexed_after["identity"]["content_fingerprint"],
         indexed_before_fingerprint
+    );
+}
+
+fn models_dir_app(root: &std::path::Path) -> Router {
+    create_router_app_with_authenticated_ui(router_state_from(
+        RouterSources {
+            models_dir: Some(root.to_path_buf()),
+            cache: None,
+            presets: Default::default(),
+        },
+        keyed_config(),
+        true,
+    ))
+}
+
+/// Refreshes and returns the reported `(scanned_entries, changed_entries)`.
+async fn refresh_counts(app: &Router) -> (u64, u64) {
+    let terminal = refresh_catalog(app.clone()).await;
+    let count = |field: &str| terminal["result"][field].as_u64().expect("count");
+    (count("scanned_entries"), count("changed_entries"))
+}
+
+#[tokio::test]
+async fn refresh_without_file_changes_reports_no_changed_entries() {
+    let root = temp_models_dir("ui-catalog-unchanged-refresh");
+    for name in ["alpha", "beta", "gamma"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let app = models_dir_app(&root);
+    assert_eq!(refresh_counts(&app).await, (3, 0), "never listed");
+    small_catalog_page(app.clone()).await;
+    assert_eq!(refresh_counts(&app).await, (3, 0), "listed");
+    assert_eq!(refresh_counts(&app).await, (3, 0), "refreshed twice");
+}
+
+#[tokio::test]
+async fn refresh_counts_each_changed_model_once() {
+    let root = temp_models_dir("ui-catalog-single-changes");
+    for name in ["alpha", "beta", "gamma"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let index = root.join("beta/model.safetensors.index.json");
+    let index_a = r#"{"weight_map":{"model.embed_tokens.weight":"a.safetensors"}}"#;
+    let index_b = r#"{"weight_map":{"model.embed_tokens.weight":"b.safetensors"}}"#;
+    assert_eq!(index_a.len(), index_b.len());
+    std::fs::write(&index, index_a).expect("index");
+    let app = models_dir_app(&root);
+    small_catalog_page(app.clone()).await;
+
+    let config = root.join("alpha/config.json");
+    let qwen3 = std::fs::read_to_string(&config).expect("config");
+    let qwen2 = qwen3.replace("qwen3", "qwen2");
+    assert_eq!(qwen3.len(), qwen2.len());
+    std::fs::write(&config, qwen2).expect("edit config");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "config edit");
+
+    // No listing in between: the refresh itself sets the next baseline.
+    std::fs::write(&index, index_b).expect("edit index");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "index edit");
+
+    add_catalog_model(&root, "delta", "qwen3");
+    assert_eq!(refresh_counts(&app).await, (4, 1), "added model");
+
+    std::fs::remove_dir_all(root.join("gamma")).expect("remove gamma");
+    assert_eq!(refresh_counts(&app).await, (3, 1), "removed model");
+
+    assert_eq!(refresh_counts(&app).await, (3, 0), "nothing left to report");
+}
+
+/// An edit stays reportable until a refresh has reported it.
+#[tokio::test]
+async fn refresh_counts_an_edit_after_a_reload_or_a_failed_refresh() {
+    let root = temp_models_dir("ui-catalog-pending-edit");
+    for name in ["alpha", "beta"] {
+        add_catalog_model(&root, name, "qwen3");
+    }
+    let app = models_dir_app(&root);
+    small_catalog_page(app.clone()).await;
+
+    add_catalog_model(&root, "alpha", "qwen2");
+    let (status, models) = send(
+        app.clone(),
+        Method::GET,
+        "/models?reload=1",
+        "",
+        Some(ROUTER_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert_eq!(refresh_counts(&app).await, (2, 1), "reload");
+
+    add_catalog_model(&root, "beta", "qwen2");
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).expect("move models dir away");
+    let operation_id = start_refresh(app.clone()).await;
+    let failed = wait_for_refresh_end(app.clone(), &operation_id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    std::fs::rename(&away, &root).expect("restore models dir");
+    assert_eq!(refresh_counts(&app).await, (2, 1), "failed refresh");
+}
+
+#[tokio::test]
+async fn refresh_counts_a_resourced_model_once() {
+    let root = temp_models_dir("ui-catalog-resourced");
+    add_catalog_model(&root, "alpha", "qwen3");
+    add_catalog_model(&root, "beta", "qwen3");
+    let preset_root = temp_models_dir("ui-catalog-resourced-preset");
+    let app = create_router_app_with_authenticated_ui(router_state_from(
+        RouterSources {
+            models_dir: Some(root),
+            cache: None,
+            presets: crate::server::router_presets::RouterPresets {
+                models: std::collections::BTreeMap::from([(
+                    "alpha".to_string(),
+                    crate::server::router_presets::PresetSection {
+                        model_path: Some(preset_root.join("alpha")),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        },
+        keyed_config(),
+        true,
+    ));
+    let before = small_catalog_page(app.clone()).await;
+    assert_eq!(
+        item_by_inference_id(&before, "alpha")["identity"]["source"],
+        "models_dir"
+    );
+
+    add_catalog_model(&preset_root, "alpha", "qwen3");
+    assert_eq!(refresh_counts(&app).await, (2, 1));
+    let after = small_catalog_page(app).await;
+    assert_eq!(
+        item_by_inference_id(&after, "alpha")["identity"]["source"],
+        "preset"
     );
 }
 

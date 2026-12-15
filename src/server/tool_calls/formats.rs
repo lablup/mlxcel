@@ -23,7 +23,12 @@
 use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
+pub(super) use super::json_calls::is_argument_object;
+use super::json_calls::{
+    ArgsKey, CallObject, cut_off_call, list_parts, value_arguments_text, value_end,
+};
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::wrapper_tags;
 use crate::server::types::request::Tool;
 
 /// Internal placeholder [`split_top_level_commas`] uses to mark string
@@ -38,18 +43,58 @@ const STR_DELIM: &str = "<|\"|\u{200b}>";
 /// Multiple tool calls may appear sequentially.
 pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
     // Functionary, Qwen3-Coder and MiniMax can use this same outer wrapper.
-    let (_, body) = text.split_once("<tool_call>")?;
-    let body = body.trim_start();
+    let start = text.find("<tool_call>")?;
+    let body = text[start + "<tool_call>".len()..].trim_start();
     if body.starts_with("<function=") || body.starts_with("<invoke ") {
         return None;
     }
-    tagged_calls(
+    let mut first_gap = true;
+    let mut result = tagged_calls_at(
         text,
+        start,
         "<tool_call>",
         "</tool_call>",
         ToolCallFormat::Hermes,
         parse_hermes_json,
-    )
+        |content, gap| {
+            // Before the first call the stream strips a stray
+            // `</minimax:tool_call>` as an exit marker (#4019); after it the
+            // tag is text the reply's family keeps.
+            if std::mem::take(&mut first_gap) {
+                content.push_str(&gap.replace(wrapper_tags::MINIMAX_BLOCK_CLOSE, ""));
+            } else {
+                content.push_str(gap);
+            }
+        },
+    );
+    push_unterminated_call(&mut result, text, start);
+    Some(result)
+}
+
+/// Keep the call of a `<tool_call>` block the reply ends inside, which the
+/// streamer has started (#4019): a JSON object that closed (the streamer
+/// then waits for `</tool_call>`), or a cut-off one with a name and object
+/// arguments ([`cut_off_call`]). `start` is the first block's opener, as in
+/// [`tagged_calls_at`].
+fn push_unterminated_call(result: &mut ToolCallParseResult, text: &str, start: usize) {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    let mut tail = &text[start + OPEN.len()..];
+    while let Some((_, after)) = tail.split_once(CLOSE) {
+        let Some((_, next)) = after.split_once(OPEN) else {
+            return;
+        };
+        tail = next;
+    }
+    let body = tail.trim_start();
+    if !body.starts_with('{') {
+        return;
+    }
+    let call = match value_end(body.as_bytes()) {
+        Some(end) => parse_hermes_json(&body[..end]),
+        None => cut_off_call(body, ArgsKey::Arguments),
+    };
+    result.tool_calls.extend(call);
 }
 
 /// Scan explicitly delimited regions without discarding the surrounding prose.
@@ -138,43 +183,19 @@ fn tagged_calls_at(
 }
 
 /// Parse a single Hermes-format JSON object.
-fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
+pub(super) fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = v
-        .get("name")?
+    let call = CallObject::new(&v, Some(json_str));
+    let name = call
+        .member("name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    let arguments = v.get("arguments")?;
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(arguments, Some(json_str), "arguments")?,
+        arguments: call.arguments_text("arguments")?,
         id: None,
     })
-}
-
-/// The `arguments` string for a JSON-bodied call (#2396).
-///
-/// A string value is unwrapped. An object value keeps the raw model text of
-/// the member (`raw_object` is the call object's source, already validated by
-/// `serde_json`), so the streamed argument deltas, which are slices of that
-/// text, concatenate to exactly this string. Encoded strings must also
-/// represent JSON objects; arrays, scalars and invalid JSON are rejected.
-fn arguments_text(
-    value: &serde_json::Value,
-    raw_object: Option<&str>,
-    key: &str,
-) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        return is_argument_object(text).then(|| text.to_string());
-    }
-    if !value.is_object() {
-        return None;
-    }
-    if let Some(raw) = raw_object.and_then(|raw| super::json_scan::raw_member(raw, key)) {
-        return Some(raw.to_string());
-    }
-    serde_json::to_string(value).ok()
 }
 
 /// Try parsing Llama 3.x format:
@@ -197,21 +218,35 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
     let tagged = text.contains(PYTHON_TAG);
     let mut result = ToolCallParseResult::none(content);
     result.format = Some(ToolCallFormat::Llama3);
-    let value: serde_json::Value = match serde_json::from_str(cleaned) {
-        Ok(value) => value,
+    // The streamer reads one JSON value after the tag; text after it is
+    // still inside the tag's block, which the stream suppresses (#4019).
+    // Bare JSON must be the whole reply. A value the reply ends inside
+    // keeps the calls the streamer has started.
+    let opens = cleaned.starts_with(['{', '[']);
+    let value = match value_end(cleaned.as_bytes()).filter(|_| opens) {
+        Some(end) if tagged => &cleaned[..end],
+        None if opens => return llama3_cut_off(result, cleaned, tagged),
+        _ => cleaned,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(value) {
+        Ok(parsed) => parsed,
         Err(err) if tagged => {
             result
                 .errors
                 .push(format!("invalid Llama tool call: {err}"));
+            // The elements before the malformed one were streamed.
+            if value.starts_with('[') {
+                for raw in list_parts(value).complete {
+                    push_llama3_element(&mut result, raw);
+                }
+            }
             return Some(result);
         }
         Err(_) => return None,
     };
-    let (items, raw) = match &value {
-        serde_json::Value::Array(items) => {
-            (items.as_slice(), raw_elements_for(cleaned, items.len()))
-        }
-        _ => (std::slice::from_ref(&value), Some(vec![cleaned])),
+    let (items, raw) = match &parsed {
+        serde_json::Value::Array(items) => (items.as_slice(), raw_elements_for(value, items.len())),
+        _ => (std::slice::from_ref(&parsed), Some(vec![value])),
     };
     if !tagged
         && !items.iter().any(|v| {
@@ -236,22 +271,59 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
     Some(result)
 }
 
+/// One complete element of a Llama 3 list that did not parse as a whole.
+fn push_llama3_element(result: &mut ToolCallParseResult, raw: &str) {
+    let call = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| parse_llama3_value(&v, Some(raw)));
+    match call {
+        Some(call) => result.tool_calls.push(call),
+        None => result
+            .errors
+            .push("expected a function name and object arguments".into()),
+    }
+}
+
+/// A Llama 3 object or list the reply ends inside (#4019): its complete
+/// elements and the cut-off call the streamer has started. Bare JSON is
+/// claimed only when it yields a call.
+fn llama3_cut_off(
+    mut result: ToolCallParseResult,
+    cleaned: &str,
+    tagged: bool,
+) -> Option<ToolCallParseResult> {
+    let (complete, cut) = if cleaned.starts_with('[') {
+        let parts = list_parts(cleaned);
+        (parts.complete, parts.cut)
+    } else {
+        (Vec::new(), Some(cleaned))
+    };
+    for raw in complete {
+        push_llama3_element(&mut result, raw);
+    }
+    result
+        .tool_calls
+        .extend(cut.and_then(|raw| cut_off_call(raw, ArgsKey::Llama3)));
+    if !tagged && !result.has_tool_calls() {
+        return None;
+    }
+    result.errors.push("truncated Llama tool call".into());
+    Some(result)
+}
+
 /// One Llama 3 call object. `raw` is the object's source text, which keeps
 /// the arguments as the model wrote them (see [`arguments_text`]).
 fn parse_llama3_value(v: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
-    let name = v
-        .get("name")?
+    let call = CallObject::new(v, raw);
+    let name = call
+        .member("name")?
         .as_str()
         .filter(|s| !s.trim().is_empty())?
         .to_string();
-    // Llama uses "parameters" instead of "arguments"
-    let (key, args) = match v.get("parameters") {
-        Some(args) => ("parameters", args),
-        None => ("arguments", v.get("arguments")?),
-    };
+    // Llama uses "parameters" instead of "arguments"; with both, the first.
     Some(ParsedToolCall {
         name,
-        arguments: arguments_text(args, raw, key)?,
+        arguments: call.arguments_text(call.llama3_args_key())?,
         id: None,
     })
 }
@@ -285,52 +357,79 @@ pub(super) fn is_valid_model_call_id(id: &str) -> bool {
 /// `[TOOL_CALLS] [{"name": "fn", "arguments": {...}}]`
 pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
     let trimmed = text.trim();
-    let json_part = trimmed.strip_prefix("[TOOL_CALLS]")?.trim();
+    let json_part = trimmed.strip_prefix(TOOL_CALLS_MARKER)?.trim();
 
-    let arr: Vec<serde_json::Value> = match serde_json::from_str(json_part) {
-        Ok(arr) => arr,
-        Err(err) => {
-            let mut result = ToolCallParseResult::none(String::new());
-            result.format = Some(ToolCallFormat::MistralNemo);
-            result
-                .errors
-                .push(format!("invalid Mistral tool call list: {err}"));
-            return Some(result);
-        }
+    // The streamer reads the list and nothing after it, and the stream
+    // filter suppresses the rest of the reply as the call region (#4019).
+    // A list the reply ends inside keeps its complete elements and the
+    // cut-off call the streamer has started.
+    let (list, complete) = match json_part.starts_with('[') {
+        true => match value_end(json_part.as_bytes()) {
+            Some(end) => (&json_part[..end], true),
+            None => (json_part, false),
+        },
+        false => (json_part, true),
     };
-    let raw = raw_elements_for(json_part, arr.len());
-    let calls: Vec<ParsedToolCall> = arr
+    let mut errors = Vec::new();
+    let (raw, cut): (Vec<&str>, Option<&str>) = if complete {
+        match serde_json::from_str::<Vec<serde_json::Value>>(list) {
+            Ok(arr) => match raw_elements_for(list, arr.len()) {
+                Some(raw) => (raw, None),
+                None => {
+                    errors.push("invalid Mistral tool call list".to_string());
+                    (Vec::new(), None)
+                }
+            },
+            Err(err) => {
+                errors.push(format!("invalid Mistral tool call list: {err}"));
+                let complete = if list.starts_with('[') {
+                    list_parts(list).complete
+                } else {
+                    Vec::new()
+                };
+                (complete, None)
+            }
+        }
+    } else {
+        errors.push("truncated Mistral tool call list".to_string());
+        let parts = list_parts(list);
+        (parts.complete, parts.cut)
+    };
+    let elements = raw.len();
+    let mut calls: Vec<ParsedToolCall> = raw
         .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            let name = v
-                .get("name")?
+        .filter_map(|raw| {
+            let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+            let call = CallObject::new(&v, Some(raw));
+            let name = call
+                .member("name")?
                 .as_str()
                 .filter(|s| !s.trim().is_empty())?
                 .to_string();
-            let arguments = v.get("arguments")?;
-            let id = v
-                .get("id")
-                .and_then(|i| i.as_str())
-                .filter(|i| is_valid_model_call_id(i))
-                .map(str::to_string);
+            let arguments = call.arguments_text("arguments")?;
+            let id = call
+                .member("id")
+                .and_then(|i| i.as_str().map(str::to_string))
+                .filter(|i| is_valid_model_call_id(i));
             Some(ParsedToolCall {
                 name,
-                arguments: arguments_text(arguments, raw.as_ref().map(|r| r[i]), "arguments")?,
+                arguments,
                 id,
             })
         })
         .collect();
-
-    let errors = vec![
-        "expected a function name and object arguments".to_string();
-        arr.len().max(1) - calls.len()
-    ];
+    if complete && errors.is_empty() {
+        errors.extend(vec![
+            "expected a function name and object arguments"
+                .to_string();
+            elements.max(1) - calls.len()
+        ]);
+    }
+    calls.extend(cut.and_then(|raw| cut_off_call(raw, ArgsKey::Arguments)));
 
     // Ids must be unique within the result: a repeated id falls back to a
     // minted one (the first occurrence keeps it).
     let mut seen = std::collections::HashSet::new();
-    let mut calls = calls;
     for call in &mut calls {
         if let Some(id) = &call.id
             && !seen.insert(id.clone())
@@ -346,6 +445,48 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         content: String::new(),
         reasoning_content: None,
     })
+}
+
+/// The Mistral call marker: one region from it on is suppressed by the stream
+/// filter, and a reply that starts with it is read by the streamer as Mistral
+/// calls only.
+pub(super) const TOOL_CALLS_MARKER: &str = "[TOOL_CALLS]";
+
+/// Call openers of other families that, ahead of a [`TOOL_CALLS_MARKER`],
+/// give the reply to their family on the stream (the streamer reads a
+/// Mistral marker only before any other opener).
+const OTHER_CALL_OPENERS: [&str; 9] = [
+    "<tool_call>",
+    "<function=",
+    "<invoke name=",
+    "<minimax:tool_call>",
+    "<|python_tag|>",
+    "<|tool_call|>",
+    "<|tool_call_start|>",
+    "<|tool_call>",
+    "<\u{ff5c}DSML\u{ff5c}",
+];
+
+/// Where the reply's Mistral calls start: its first [`TOOL_CALLS_MARKER`],
+/// when only prose comes before it (no other family's call opener, and no
+/// leading bare JSON call). Mistral models write `[TOOL_CALLS]` after a
+/// sentence of prose, and the streamer reads it there too (#4038).
+pub(super) fn mistral_call_start(text: &str) -> Option<usize> {
+    let at = text.find(TOOL_CALLS_MARKER)?;
+    let head = &text[..at];
+    let other = OTHER_CALL_OPENERS
+        .iter()
+        .any(|opener| head.contains(opener))
+        || (at > 0 && super::json_calls::leading_value_is_call(head));
+    (!other).then_some(at)
+}
+
+/// Whether a reply starting with [`TOOL_CALLS_MARKER`] yields a Mistral call,
+/// either format, before the request's tool filter.
+pub(super) fn mistral_yields_call(text: &str) -> bool {
+    try_mistral_bracket(text)
+        .or_else(|| try_mistral_nemo(text))
+        .is_some_and(|result| result.has_tool_calls())
 }
 
 /// Try parsing the bracketed Mistral tool-call format:
@@ -376,6 +517,14 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
     // previous JSON value directly (modulo whitespace).
     while pos < rest.len() && calls.len() + errors.len() < MISTRAL_MAX_CALLS {
         let tail = &rest[pos..];
+        // Models repeat the marker before each later call:
+        // `[TOOL_CALLS]a[ARGS]{..}[TOOL_CALLS]b[ARGS]{..}` (#4038).
+        if pos > 0
+            && let Some(after) = tail.trim_start().strip_prefix(TOOL_CALLS_MARKER)
+        {
+            pos = rest.len() - after.len();
+            continue;
+        }
         let Ok(Some(caps)) = re.captures(tail) else {
             break;
         };
@@ -391,6 +540,21 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
         let mut stream = serde_json::Deserializer::from_str(&rest[args_start..])
             .into_iter::<serde_json::Value>();
         let Some(Ok(value)) = stream.next() else {
+            // An object the reply ends inside: the streamer started the call
+            // at its `{` and sent the raw bytes since (#4019).
+            let args = rest[args_start..].trim_start();
+            if args.starts_with('{')
+                && value_end(args.as_bytes()).is_none()
+                && !name.as_str().trim().is_empty()
+            {
+                calls.push(ParsedToolCall {
+                    name: name.as_str().trim().to_string(),
+                    arguments: args.to_string(),
+                    id: None,
+                });
+                errors.push("truncated Mistral tool call arguments".into());
+                break;
+            }
             errors.push("invalid Mistral tool call arguments".into());
             if let Ok(Some(next)) = re.find(&rest[args_start..]) {
                 pos = args_start + next.start();
@@ -448,6 +612,7 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
 /// gap, so no marker is matched across a block the stream suppresses.
 pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallParseResult> {
     let mut gap_end = GapEnd::Open;
+    let mut first_gap = true;
     Some(tagged_calls_at(
         text,
         start,
@@ -458,7 +623,10 @@ pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallP
             let (name, arguments) = body.split_once('>')?;
             object_call(name, arguments)
         },
-        |content, gap| gap_end = push_qwen_prose_after(content, gap, gap_end),
+        |content, gap| {
+            let first = std::mem::take(&mut first_gap);
+            gap_end = push_qwen_prose_after(content, gap, gap_end, first);
+        },
     ))
 }
 
@@ -473,10 +641,6 @@ fn object_call(name: &str, arguments: &str) -> Option<ParsedToolCall> {
         arguments: arguments.to_string(),
         id: None,
     })
-}
-
-fn is_argument_object(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
 }
 
 /// Try parsing Functionary v3.2 format:
@@ -574,51 +738,39 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
 /// Try parsing Granite 3.3 format:
 /// `<response><tool_call>{"name": ..., "arguments": ...}</tool_call></response>`
 ///
-/// Strips the outer `<response>...</response>` wrapper and delegates to the
-/// Hermes parser, which handles the inner `<tool_call>` tags.
+/// Claims a reply only when a `<response>` wraps a JSON `<tool_call>`
+/// ([`wrapper_tags::granite_wrapper`]), and parses its calls as Hermes does.
+/// The wrapper tags are dropped from each prose gap, the way the stream
+/// filter strips them; any other `<response>` is text (#3973). Granite's
+/// native `<|tool_call|>[...]` list, also [`ToolCallFormat::Granite`], is
+/// parsed by `granite_native` just ahead of this in the dispatcher (#4018).
 pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
-    let trimmed = text.trim();
-    if !trimmed.contains("<response>") {
+    let tags = wrapper_tags::granite_tag_ranges(text, false);
+    if tags.is_empty() {
         return None;
     }
-
-    // Extract the content inside <response>...</response>
-    let start_tag = "<response>";
-    let end_tag = "</response>";
-
-    let inner_start = trimmed.find(start_tag)? + start_tag.len();
-    let inner_end = trimmed[inner_start..].find(end_tag);
-
-    let inner = if let Some(end_offset) = inner_end {
-        &trimmed[inner_start..inner_start + end_offset]
-    } else {
-        // No closing tag: take everything after the opening tag
-        &trimmed[inner_start..]
-    };
-
-    // Extract any content before the <response> tag
-    let prefix = trimmed[..trimmed.find(start_tag).unwrap_or(0)].trim();
-
-    // Delegate to the Hermes parser for the inner content
-    let mut result = try_hermes(inner.trim())?;
-
-    // Prepend any prefix content
-    if !prefix.is_empty() {
-        if result.content.is_empty() {
-            result.content = prefix.to_string();
-        } else {
-            result.content = format!("{prefix}\n{}", result.content);
-        }
+    // `try_hermes` declines the reply by its first `<tool_call>` body.
+    let start = text.find("<tool_call>")?;
+    let body = text[start + "<tool_call>".len()..].trim_start();
+    if body.starts_with("<function=") || body.starts_with("<invoke ") {
+        return None;
     }
-
-    if let Some(end) = inner_end {
-        result
-            .content
-            .push_str(&trimmed[inner_start + end + end_tag.len()..]);
-        result.content = result.content.trim().to_string();
-    }
-
-    // Override the format to Granite
+    let base = text.as_ptr() as usize;
+    let mut prose = wrapper_tags::GraniteProse::default();
+    let mut result = tagged_calls_at(
+        text,
+        start,
+        "<tool_call>",
+        "</tool_call>",
+        ToolCallFormat::Granite,
+        parse_hermes_json,
+        |content, gap| {
+            // Every gap is a slice of `text`; its offset places the tags.
+            let from = gap.as_ptr() as usize - base;
+            prose.push(content, text, from..from + gap.len());
+        },
+    );
+    push_unterminated_call(&mut result, text, start);
     result.format = Some(ToolCallFormat::Granite);
     Some(result)
 }
@@ -961,11 +1113,9 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let invoke_close = "</invoke>";
 
     let first = text.find(invoke_open)?;
-    let content = text[..first]
-        .trim_end()
-        .trim_end_matches("<tool_call>")
-        .trim()
-        .to_string();
+    // Every call region is dropped, as the stream filter suppresses it, and
+    // the prose around the regions stays (#3973).
+    let content = wrapper_tags::minimax_content(text);
 
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -1317,6 +1467,7 @@ pub(super) fn qwen3_coder_from(
     };
     let mut content = String::new();
     let mut prose = 0;
+    let mut first_gap = true;
     let mut capped = false;
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -1327,7 +1478,8 @@ pub(super) fn qwen3_coder_from(
             // Past the cap the rest of the text is dropped from the opener
             // on, which is where the stream filter stops emitting too.
             if start >= prose {
-                push_qwen_prose(&mut content, &text[prose..start]);
+                let first = std::mem::take(&mut first_gap);
+                push_qwen_prose(&mut content, &text[prose..start], first);
             }
             capped = true;
             break;
@@ -1336,7 +1488,8 @@ pub(super) fn qwen3_coder_from(
         // later-family region (`start < prose`), has no prose in front of it
         // and no wrapper of its own.
         let gap = if start >= prose {
-            push_qwen_prose(&mut content, &text[prose..start])
+            let first = std::mem::take(&mut first_gap);
+            push_qwen_prose(&mut content, &text[prose..start], first)
         } else {
             GapEnd::Open
         };
@@ -1395,7 +1548,7 @@ pub(super) fn qwen3_coder_from(
         }
     }
     if !capped {
-        push_qwen_prose(&mut content, &text[prose..]);
+        push_qwen_prose(&mut content, &text[prose..], first_gap);
     }
 
     Some(ToolCallParseResult {
@@ -1459,7 +1612,11 @@ enum GapEnd {
 /// `<function=` call, and a Pythonic or Llama 3.x call region through its
 /// end marker (#3968). One pass over the `<` bytes of `gap`, so a reply full
 /// of stray wrapper tags or regions stays linear.
-fn push_qwen_prose(content: &mut String, gap: &str) -> GapEnd {
+///
+/// The gap before the reply's first call (`first`) also drops a stray
+/// `</minimax:tool_call>`, which the stream strips as an exit marker until a
+/// call decides the reply (#4019).
+fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
     const WRAP_OPEN: &str = "<tool_call>";
     const WRAP_CLOSE: &str = "</tool_call>";
     let mut emit = 0;
@@ -1467,9 +1624,16 @@ fn push_qwen_prose(content: &mut String, gap: &str) -> GapEnd {
     while let Some(rel) = gap[at..].find('<') {
         let pos = at + rel;
         let tail = &gap[pos..];
-        if tail.starts_with(WRAP_CLOSE) {
+        let stray = if tail.starts_with(WRAP_CLOSE) {
+            Some(WRAP_CLOSE)
+        } else if first && tail.starts_with(wrapper_tags::MINIMAX_BLOCK_CLOSE) {
+            Some(wrapper_tags::MINIMAX_BLOCK_CLOSE)
+        } else {
+            None
+        };
+        if let Some(stray) = stray {
             content.push_str(&gap[emit..pos]);
-            at = pos + WRAP_CLOSE.len();
+            at = pos + stray.len();
             emit = at;
         } else if tail.starts_with(WRAP_OPEN) {
             content.push_str(&gap[emit..pos]);
@@ -1502,7 +1666,7 @@ fn push_qwen_prose(content: &mut String, gap: &str) -> GapEnd {
 /// the previous gap ended in `entry`: an open `<tool_call>` wrapper hides the
 /// gap through its `</tool_call>`, and an open later-family region through
 /// its end marker, before ordinary prose resumes.
-fn push_qwen_prose_after(content: &mut String, gap: &str, entry: GapEnd) -> GapEnd {
+fn push_qwen_prose_after(content: &mut String, gap: &str, entry: GapEnd, first: bool) -> GapEnd {
     const WRAP_CLOSE: &str = "</tool_call>";
     let resume = match entry {
         GapEnd::Open => 0,
@@ -1515,7 +1679,7 @@ fn push_qwen_prose_after(content: &mut String, gap: &str, entry: GapEnd) -> GapE
             None => return GapEnd::Hidden(0),
         },
     };
-    match push_qwen_prose(content, &gap[resume..]) {
+    match push_qwen_prose(content, &gap[resume..], first) {
         GapEnd::Hidden(at) => GapEnd::Hidden(resume + at),
         end => end,
     }
@@ -1608,10 +1772,18 @@ pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
 
+    // The raw text of each entry, so a repeated key keeps its first value
+    // as on every other JSON call path (`json_calls::CallObject`, #4040).
+    let trimmed = text.trim();
+    let raw = if value.is_array() {
+        raw_elements_for(trimmed, entries.len())
+    } else {
+        Some(vec![trimmed])
+    };
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    for entry in entries {
-        match parse_llama3_value(entry, None) {
+    for (i, entry) in entries.iter().enumerate() {
+        match parse_llama3_value(entry, raw.as_ref().map(|r| r[i])) {
             Some(call) => calls.push(call),
             None => errors.push("expected a tool name and an arguments object".to_string()),
         }
@@ -3380,31 +3552,34 @@ fn kv_call_from_json(body: &str, defer_hermes_json: bool) -> Option<ParsedToolCa
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = value.as_object()?;
 
-    if let Some(tool) = obj.get("tool").and_then(|t| t.as_object()) {
-        return kv_call_from_name_args(tool);
+    // A repeated key keeps its first value, as on every JSON call path
+    // (`json_calls::CallObject`, #4040).
+    let call = CallObject::new(&value, Some(body));
+    if let Some(tool) = call.member("tool").filter(|t| t.is_object()) {
+        return kv_call_from_name_args(&tool, call.raw("tool"));
     }
 
     if defer_hermes_json && obj.contains_key("name") {
         return None;
     }
-    kv_call_from_name_args(obj)
+    kv_call_from_name_args(&value, Some(body))
 }
 
-/// Build a call from a JSON object with a `name`/`function` field and an
-/// `arguments`/`parameters` field (the latter defaulting to `{}`).
-fn kv_call_from_name_args(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<ParsedToolCall> {
-    let name = obj
-        .get("name")
-        .or_else(|| obj.get("function"))
-        .and_then(|n| n.as_str())?
-        .to_string();
+/// Build a call from a JSON object (source text `raw`) with a
+/// `name`/`function` field and an `arguments`/`parameters` field (the latter
+/// defaulting to `{}`). A repeated key keeps its first value.
+fn kv_call_from_name_args(value: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
+    let call = CallObject::new(value, raw);
+    let name = call.member("name").or_else(|| call.member("function"))?;
+    let name = name.as_str()?.to_string();
     if name.trim().is_empty() {
         return None;
     }
-    let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
-        Some(value) => arguments_text(value, None, "arguments")?,
+    let arguments = call
+        .member("arguments")
+        .or_else(|| call.member("parameters"));
+    let arguments = match arguments {
+        Some(value) => value_arguments_text(&value)?,
         None => "{}".to_string(),
     };
     Some(ParsedToolCall {
@@ -4174,7 +4349,14 @@ mod tests {
             elapsed.as_secs() < 2,
             "parsing took {elapsed:?}; suggests catastrophic backtracking"
         );
-        assert!(result.unwrap().failed("stop"));
+        // The streamer started the call at its `{` (#4019).
+        let result = result.unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(
+            result.tool_calls[0].arguments.len(),
+            text.len() - "[TOOL_CALLS]fn[ARGS]".len()
+        );
+        assert_eq!(result.errors, ["truncated Mistral tool call arguments"]);
     }
 
     // -- Functionary v3.1 --
@@ -7619,18 +7801,27 @@ mod tests {
     }
 
     #[test]
-    fn mistral_bracket_truncated_second_call_returns_first_only() {
+    fn mistral_bracket_truncated_second_call_keeps_the_started_call() {
+        // The streamer started `b` at its `{` and sent the raw bytes since:
+        // the final parse keeps it with them (#4019).
         let text = r#"[TOOL_CALLS]a[ARGS]{"x":1}b[ARGS]{"y":"#;
         let r = try_mistral_bracket(text).unwrap();
-        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls.len(), 2);
         assert_eq!(r.tool_calls[0].name, "a");
         assert_eq!(r.tool_calls[0].arguments, r#"{"x":1}"#);
+        assert_eq!(r.tool_calls[1].name, "b");
+        assert_eq!(r.tool_calls[1].arguments, r#"{"y":"#);
+        assert_eq!(r.errors, ["truncated Mistral tool call arguments"]);
     }
 
     #[test]
     fn mistral_bracket_truncated_first_call_reports_error() {
+        let r = try_mistral_bracket(r#"[TOOL_CALLS]a[ARGS]{"x":"#).unwrap();
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.errors, ["truncated Mistral tool call arguments"]);
+        // Arguments that never start an object are no call.
         assert!(
-            try_mistral_bracket(r#"[TOOL_CALLS]a[ARGS]{"x":"#)
+            try_mistral_bracket(r#"[TOOL_CALLS]a[ARGS]"x"#)
                 .unwrap()
                 .failed("stop")
         );

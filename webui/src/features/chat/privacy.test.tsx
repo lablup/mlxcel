@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HistoryControls } from './privacy';
 import { exportConversations, type ChatConversation } from './history';
 import type { MediaImageLimits } from './images';
+import { isDisabled } from '../../design-system/disabled';
 const repository = vi.hoisted(() => ({ setEnabled: vi.fn(), load: vi.fn(), save: vi.fn(), clear: vi.fn(), close: vi.fn() }));
 vi.mock('./history', async () => ({ ...await vi.importActual<typeof import('./history')>('./history'), createHistoryRepository: () => repository }));
 const limits: MediaImageLimits = { max_images: 4, max_image_bytes: 8 * 1024 * 1024, max_width: 4096, max_height: 4096, max_decoded_bytes: 64 * 1024 * 1024, max_body_bytes: 16 * 1024 * 1024 };
@@ -53,12 +54,12 @@ afterEach(() => { act(() => root?.unmount()); root = null; host.remove(); vi.res
 describe('history async privacy boundaries', () => {
   it('disables sending and Clear All while import is pending, then restores controls', async () => {
     const reading = deferred<string>(); importFile(reading.promise);
-    expect(button('Send').disabled).toBe(true); expect(button('Clear All').disabled).toBe(true);
+    expect(isDisabled(button('Send'))).toBe(true); expect(isDisabled(button('Clear All'))).toBe(true);
     act(() => button('Clear All').click()); expect(repository.clear).not.toHaveBeenCalled();
     await act(async () => { reading.resolve(exportConversations(empty())); await reading.promise; });
-    expect(replace).not.toHaveBeenCalled(); expect(button('Send').disabled).toBe(false);
+    expect(replace).not.toHaveBeenCalled(); expect(isDisabled(button('Send'))).toBe(false);
     confirmDialog('chat-replace-import-dialog');
-    expect(replace).toHaveBeenCalledWith(empty()); expect(button('Send').disabled).toBe(false);
+    expect(replace).toHaveBeenCalledWith(empty()); expect(isDisabled(button('Send'))).toBe(false);
   });
   it('does not restore imported history after unmount invalidates its epoch', async () => {
     const reading = deferred<string>(); importFile(reading.promise);
@@ -75,7 +76,7 @@ describe('history async privacy boundaries', () => {
   it('disables sending during saved-history loading and rejects late unmounted results', async () => {
     const loading = deferred<ChatConversation[]>(); repository.load.mockReturnValue(loading.promise);
     const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    act(() => checkbox?.click()); expect(button('Send').disabled).toBe(true);
+    act(() => checkbox?.click()); expect(isDisabled(button('Send'))).toBe(true);
     act(() => { root?.unmount(); root = null; });
     await act(async () => { loading.resolve(empty()); await loading.promise; });
     expect(replace).not.toHaveBeenCalled();
@@ -83,7 +84,7 @@ describe('history async privacy boundaries', () => {
   it('marks Clear All pending and does not apply a late clear after unmount', async () => {
     const clearing = deferred<undefined>(); repository.clear.mockReturnValue(clearing.promise);
     act(() => button('Clear All').click()); expect(repository.clear).not.toHaveBeenCalled();
-    confirmDialog('chat-clear-history-dialog'); expect(button('Send').disabled).toBe(true); expect(input().disabled).toBe(true);
+    confirmDialog('chat-clear-history-dialog'); expect(isDisabled(button('Send'))).toBe(true); expect(isDisabled(input())).toBe(true);
     act(() => { root?.unmount(); root = null; });
     await act(async () => { clearing.resolve(undefined); await clearing.promise; });
     expect(replace).not.toHaveBeenCalled();
@@ -92,7 +93,7 @@ describe('history async privacy boundaries', () => {
     const clearing = deferred<undefined>(); repository.clear.mockReturnValue(clearing.promise);
     act(() => button('Clear All').click()); confirmDialog('chat-clear-history-dialog');
     await act(async () => { clearing.resolve(undefined); await clearing.promise; });
-    expect(replace).toHaveBeenCalledExactlyOnceWith([]); expect(button('Send').disabled).toBe(false);
+    expect(replace).toHaveBeenCalledExactlyOnceWith([]); expect(isDisabled(button('Send'))).toBe(false);
   });
   it('rejects imported giant-dimension images before invoking a browser decoder', async () => {
     const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB1kAAAAASUVORK5CYII='), (char) => char.charCodeAt(0));
@@ -106,6 +107,6 @@ describe('history async privacy boundaries', () => {
       await act(async () => { await Promise.resolve(); });
       expect(host.textContent).toContain('Import rejected');
     });
-    expect(replace).not.toHaveBeenCalled(); expect(decoder).not.toHaveBeenCalled(); expect(button('Send').disabled).toBe(false);
+    expect(replace).not.toHaveBeenCalled(); expect(decoder).not.toHaveBeenCalled(); expect(isDisabled(button('Send'))).toBe(false);
   });
 });

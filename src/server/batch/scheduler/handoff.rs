@@ -14,6 +14,11 @@
 
 use super::*;
 use crate::server::batch::generation_bounds::GenerationBounds;
+use mlxcel_core::sampling_row_step::AcceptedFeedback;
+
+// Keep the KV codec unchanged. Only ticketed peers exchange accepted
+// feedback, as part of the digest-bound request metadata.
+type PrefillHandoff = (Vec<u8>, Option<AcceptedFeedback>);
 
 impl BatchScheduler {
     pub(super) fn release_sequence_caches(&mut self, seq_id: SequenceId) {
@@ -151,6 +156,8 @@ impl BatchScheduler {
     pub(super) fn begin_prefill(seq: &mut SequenceInfo) -> Result<(), String> {
         seq.state.transition_to(SequenceState::Prefilling)?;
         seq.prefill_start = Some(Instant::now());
+        tracing::debug!(target: "mlxcel::admission_probe",
+            wait_us = seq.created_at.elapsed().as_micros() as u64, "admission_prefill");
         // b10621 opens a `return_progress` stream with one frame stating what
         // the cache already supplied, before any forward runs (#1477). Emitted
         // here because this is the single transition into prefill every
@@ -200,7 +207,7 @@ impl BatchScheduler {
     /// probing it once on the first call and caching it in
     /// `paged_handoff_geometry`. `ExpectedBlockGeometry` is `Copy`, so the
     /// cached value is returned by value and leaves no borrow on `self`.
-    pub(super) fn ensure_handoff_geometry(
+    pub(crate) fn ensure_handoff_geometry(
         &mut self,
     ) -> anyhow::Result<crate::distributed::kv_cache_serde::ExpectedBlockGeometry> {
         if let Some(geometry) = self.paged_handoff_geometry {
@@ -276,7 +283,7 @@ impl BatchScheduler {
     pub(crate) fn prefill_request_for_handoff(
         &mut self,
         mut seq: SequenceInfo,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> anyhow::Result<Option<PrefillHandoff>> {
         // The serving-role intake is strictly sequential, so a chunked prefill
         // left in progress would be a wiring bug; refuse rather than clobber it.
         if self.chunked_prefill_seq.is_some() {
@@ -321,7 +328,11 @@ impl BatchScheduler {
         // its pool slot.
         self.prompt_cache_seq_ctx.remove(&seq_id);
         self.release_sequence_caches(seq_id);
-        Ok(Some(bytes?))
+        let feedback = seq
+            .sampler
+            .accepted_feedback()
+            .map_err(anyhow::Error::msg)?;
+        Ok(Some((bytes?, feedback)))
     }
 
     /// Prefill role (#126 B3a): build a queued text sequence from the raw request
@@ -353,7 +364,7 @@ impl BatchScheduler {
         thinking_enter_block_on_start: bool,
         response_tx: mpsc::Sender<GenerateEvent>,
         cancelled: Arc<AtomicBool>,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> anyhow::Result<Option<PrefillHandoff>> {
         // Reject model-owned paged families up front, before any allocation or
         // prefill work: the pool-block handoff only supports pool-backed dense
         // Fp16 families (#125). A model-owned family keeps its KV model-internal,
@@ -473,14 +484,53 @@ impl BatchScheduler {
         thinking_enter_block_on_start: bool,
         response_tx: mpsc::Sender<GenerateEvent>,
     ) -> anyhow::Result<SequenceId> {
+        self.ingest_bound_handoff(
+            bytes,
+            max_tokens,
+            sampling,
+            reasoning_budget,
+            thinking_enter_block_on_start,
+            response_tx,
+            None,
+        )
+    }
+
+    /// A ticketed transfer must end at exactly the advertised prompt and
+    /// carry only the token already emitted by prefill. Check this before
+    /// restoring any KV blocks. Unticketed transports keep their old contract.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ingest_bound_handoff(
+        &mut self,
+        bytes: &[u8],
+        max_tokens: usize,
+        sampling: mlxcel_core::generate::SamplingConfig,
+        reasoning_budget: i32,
+        thinking_enter_block_on_start: bool,
+        response_tx: mpsc::Sender<GenerateEvent>,
+        boundary: Option<(u32, Option<AcceptedFeedback>)>,
+    ) -> anyhow::Result<SequenceId> {
         let geometry = self.ensure_handoff_geometry()?;
         let limits = crate::distributed::kv_cache_serde::CacheIngestLimits::default();
         // Deserialize once: the restore below consumes the KV blocks, and the
         // request context (prompt token history + the prefill node's generated
         // tokens) seeds the live decode sequence.
-        let state = crate::distributed::kv_cache_serde::deserialize_cache_state_with_limits(
-            bytes, &limits,
+        let state = crate::distributed::kv_cache_serde::deserialize::decode_cache_frame(
+            bytes,
+            &limits,
+            boundary.is_some(),
         )?;
+        let sampler = if let Some((n, feedback)) = boundary {
+            anyhow::ensure!(
+                n != 0
+                    && state.token_history.len() == n as usize
+                    && state.generated_tokens.len() == 1
+                    && max_tokens > 1,
+                "ticket does not match the prefill boundary"
+            );
+            RowSampler::resume(&sampling, feedback).map_err(anyhow::Error::msg)?
+        } else {
+            RowSampler::new(&sampling)
+        };
         let prompt_tokens = state.token_history.clone();
         let generated_tokens = state.generated_tokens.clone();
         // Validate the wire budget and rebuild its phase before restoring any
@@ -535,7 +585,6 @@ impl BatchScheduler {
         let decode_state = StreamingDecodeState::new(&self.tokenizer, &detok_seed);
         let prefill_offset = prompt_tokens.len();
 
-        let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
             routed: None,
             retention: Default::default(),

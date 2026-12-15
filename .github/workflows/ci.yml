@@ -925,7 +925,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.23.0
+        run: npm install --global pnpm@12.29.0
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       - name: Typecheck WebUI
@@ -1083,7 +1083,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.23.0
+        run: npm install --global pnpm@12.29.0
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       # The bundle is not committed (#3683): build it before Cargo embeds it.

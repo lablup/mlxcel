@@ -347,6 +347,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "src/musicgen/ace_music/real_tests.rs", (
         "MLXCEL_ACE_MUSIC_DIR",
     )),
+    ("test-only: drafter directory of the ignored real-checkpoint tests in "
+     "src/musicgen/ace_music/stages/drafted_real_tests.rs", (
+        "MLXCEL_ACE_MUSIC_DRAFTER_DIR",
+    )),
     ("test-only: reference run for the ignored parity test in "
      "src/musicgen/ace_music/streaming_real_tests.rs", (
         "MLXCEL_ACE_MUSIC_STREAM_REF",

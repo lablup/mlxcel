@@ -367,6 +367,20 @@ impl QuantizedEmbedding {
         // this affine default) load non-affine weights correctly instead of
         // aborting in quantized_matmul ("Biases must be provided for affine").
         let has_biases = weights.get(&format!("{}.biases", prefix)).is_some();
+        // The shapes of a bias-free table name its block-float layout, and the
+        // declared pair may be another one: a family default, or the single
+        // pair of a mixed-precision export. `dequantize` takes a block-float
+        // mode at that mode's own group size only, so a wrong guess throws at
+        // the first lookup. Same rule as `UnifiedLinear::from_weights`.
+        if !has_biases
+            && let (Some(weight), Some(scales)) = (
+                weights.get(&format!("{}.weight", prefix)),
+                weights.get(&format!("{}.scales", prefix)),
+            )
+            && let Some((mode, group_size, bits)) = infer_plane_block_float_layout(weight, scales)
+        {
+            return Self::from_weights_with_mode(weights, prefix, group_size, bits, mode);
+        }
         let mode = infer_quantization_mode(has_biases, group_size, bits);
         Self::from_weights_with_mode(weights, prefix, group_size, bits, mode)
     }
@@ -1503,7 +1517,7 @@ fn gemma_fused_norms_available() -> bool {
 
 /// Whether `MLXCEL_HEAD_NORM_ROPE` leaves the fused per-head norm + RoPE on
 /// (read once): anything but `0`, `false`, `off` or `no` keeps it on.
-fn head_norm_rope_enabled() -> bool {
+pub(crate) fn head_norm_rope_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
@@ -1535,7 +1549,7 @@ pub enum HeadRope<'a> {
 /// are fine) and token `t` of row `b` sits at position `offsets[b] + t`:
 /// batched decode at `L = 1`, or a uniform prefill chunk. The rounding follows
 /// `fast::rms_norm` and `fast::rope` (see `head_norm_rope.cpp`). `None` when
-/// the kernel cannot run or the inputs are not eligible (non-CUDA backend,
+/// the kernel cannot run or the inputs are not eligible (unsupported backend,
 /// head wider than 512, `MLXCEL_HEAD_NORM_ROPE=0`); the caller then runs the
 /// separate ops.
 ///
@@ -1565,7 +1579,7 @@ pub fn head_norm_rope_batched(
         || k_norm.keep_input_dtype
         || q_norm.eps != k_norm.eps
         || !head_norm_rope_enabled()
-        || !gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+        || !gpu_port_available(&PORTED, ffi::head_norm_rope_available)
     {
         return None;
     }
@@ -5361,9 +5375,11 @@ impl QuantizedMultiLinear {
 
     /// Load from weight map
     ///
-    /// This loader stores the declared `group_size` verbatim and the declared
-    /// `bits` unless an affine plane's shapes solve to another loadable width
-    /// (a per-path override, issue #2356), and the stored pair is handed to
+    /// For an affine plane this loader stores the declared `group_size` verbatim
+    /// and the declared `bits` unless the shapes solve to another loadable width
+    /// (a per-path override, issue #2356). A bias-free plane is stored with the
+    /// block-float layout its shapes name, and with the declared pair when they
+    /// name none (issue #4061). The stored pair is handed to
     /// `quantized_matmul` on every MLA forward, so it carries the bound itself
     /// (issue #958). It sits in the same blind spot
     /// `SwitchLinear::from_stacked_parts` did before #929: a shared quantized
@@ -5438,11 +5454,20 @@ impl QuantizedMultiLinear {
         } else {
             bits
         };
-
-        let mode = infer_quantization_mode(biases.is_some(), group_size, bits);
-        // Consistent by construction with the line above, which keys the mode
+        // A bias-free plane's shapes name its block-float layout, whatever pair
+        // is declared, as in `UnifiedLinear::from_weights`. Shapes that name
+        // none keep the declared pair.
+        let inferred = match &biases {
+            Some(_) => None,
+            None => infer_plane_block_float_layout(&weight, &scales),
+        };
+        let (mode, group_size, bits) = inferred.unwrap_or_else(|| {
+            let mode = infer_quantization_mode(biases.is_some(), group_size, bits);
+            (mode, group_size, bits)
+        });
+        // Consistent by construction with the lines above, which key the mode
         // on the same `biases.is_some()` this re-checks, so it cannot fire
-        // while that line stands. It is here because it is the assertion that
+        // while they stand. It is here because it is the assertion that
         // couples the two helpers, and it fires the moment the coupling breaks:
         // if the mode above ever comes from somewhere else (a declared
         // `quantization.mode`, a per-prefix override) or is regressed back to a
@@ -12256,3 +12281,7 @@ mod scales_axes_tests;
 #[cfg(test)]
 #[path = "layers_fused_qkv_rows_tests.rs"]
 mod fused_qkv_rows_tests;
+
+#[cfg(test)]
+#[path = "layers_block_float_layout_tests.rs"]
+mod block_float_layout_tests;

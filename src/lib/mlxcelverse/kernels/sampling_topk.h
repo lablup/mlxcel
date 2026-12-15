@@ -14,13 +14,13 @@
 
 #pragma once
 
-// Small-top-k filtered sampling (CUDA).
+// Small-top-k filtered sampling (CUDA and wave32 HIP).
 //
 // A draw with `2 <= top_k <= 64` needs the row's k largest logits and the
 // row's softmax normalizer, nothing else: top-p and min-p are then decided
 // among those k candidates against the full distribution. Two launches:
 //
-// 1. One CTA per 4096-entry slice of each row scales its slice by
+// 1. One CTA per 2048- or 4096-entry slice of each row scales its slice by
 //    `1 / temperature`, sorts it in shared memory and writes its 64 largest
 //    entries plus the slice's max and `sum(exp(x - max))`.
 // 2. One CTA per row sorts the slices' candidates, combines the slice
@@ -50,7 +50,7 @@ namespace mlxcel::turbo {
 constexpr int TOPK_SAMPLE_MAX_K = 64;
 
 // True when the kernel can run: a GPU default device on a backend with a port
-// (CUDA only).
+// (CUDA or wave32 HIP with sufficient LDS and workgroup capacity).
 bool topk_sample_supported();
 
 // True when `logits` is 2-D `[B, V]` with `B > 0`, `0 < V <= 262144`, in

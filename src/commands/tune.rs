@@ -160,9 +160,22 @@ pub(crate) struct TuneArgs {
     /// Measure per-row-bucket launch tactics of the in-tree CUDA kernels
     /// (head norm blocks, FP8 paged decode ring launch, Gemma norm layout,
     /// affine 4-bit matrix-vector block layout) for `-m`'s shapes, up to `--parallel` decode rows, and write them into
-    /// the tuning profile. Reads only `config.json`.
+    /// the tuning profile. Wave32 HIP tunes head blocks with
+    /// `MLXCEL_HEAD_NORM_ROPE=1`. Reads only `config.json`.
     #[arg(long)]
     pub(crate) kernels: bool,
+
+    /// Tune ROCm BF16 quantized matmul routes separately from normalization.
+    /// The quick pass uses one projection and the exact --parallel row count.
+    #[arg(long, requires = "kernels", conflicts_with = "serving")]
+    pub(crate) rocm_qmm: bool,
+
+    /// `--rocm-qmm`: keep only routes whose output is bit-identical to the
+    /// built-in rule. By default a faster route that changes the BF16 rounding
+    /// is admitted when it is at least as accurate as the rule against the
+    /// exact float32 product (see docs/tuning-profiles.md).
+    #[arg(long, requires = "rocm_qmm")]
+    pub(crate) rocm_qmm_exact: bool,
 
     /// `--kernels`: visible context per row for the paged decode cells
     /// (default: `--input-len` + `--output-len` / 2).

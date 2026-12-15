@@ -739,8 +739,10 @@ fn collect_shard_paths(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
 /// root or drive prefix) and end in `.safetensors`; anything else is an
 /// error rather than a file outside the model directory.
 ///
-/// Used by: [`declared_optiq_vision_sidecar`] (the shard and footprint checks)
-/// and the VLM loader's sidecar merge (`loading::vlm`).
+/// Used by: [`declared_optiq_vision_sidecar`] (the shard and footprint checks),
+/// the VLM loader's sidecar merge (`loading::vlm`) and the WebUI catalog
+/// (`src/server/webui/catalog_files.rs`), which applies it to the config bytes
+/// it has already read and bounded.
 pub fn optiq_vision_sidecar_path(
     config: &serde_json::Value,
 ) -> Result<Option<std::path::PathBuf>, String> {
@@ -782,14 +784,17 @@ pub fn optiq_vision_sidecar_path(
 ///
 /// Used by: `collect_shard_paths` and [`weight_footprint_bytes`] here, the
 /// downloader's offline snapshot classification
-/// (`src/downloader/completeness.rs`) and the WebUI catalog's completeness and
-/// fingerprint (`src/server/webui/catalog_fs.rs`), so they all accept exactly
-/// the entry the VLM loader merges (#2445, #2451).
+/// (`src/downloader/completeness.rs`) and the Qwen4 PLE footprint and prepare
+/// paths (`src/models/`). The WebUI catalog does not call it: it reads
+/// `config.json` once under its own size and value-count limits and applies
+/// [`optiq_vision_sidecar_path`] to those bytes (`src/server/webui/catalog_files.rs`),
+/// so all of them accept exactly the entry the VLM loader merges (#2445, #2451).
 pub fn declared_optiq_vision_sidecar(dir: &Path) -> Option<std::path::PathBuf> {
     use std::io::Read;
 
-    // The WebUI catalog calls this while scanning directories it does not
-    // control, so the read is bounded; real configs are well under 1 MiB.
+    // The read is bounded because model directories are not always trusted;
+    // real configs are well under 1 MiB. Callers that must also bound the
+    // number of JSON values (the WebUI catalog) do not call this function.
     const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
     let mut text = String::new();
     std::fs::File::open(dir.join("config.json"))
@@ -994,7 +999,8 @@ where
 ///
 /// Names the tensor when it is missing, misshaped or not floating.
 ///
-/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop.
+/// Used by: ACE-Music decoder, ACE-Music DiT, ACE-Music loop, DSpark drafter
+/// tensors.
 pub fn take_float_tensor(
     weights: &mut WeightMap,
     name: &str,
@@ -1065,8 +1071,8 @@ pub fn clone_weight(weights: &WeightMap, name: &str) -> Option<UniquePtr<MlxArra
 /// The Qwen 3.5 MTP drafter's `quantize_dense_projections` differs on purpose:
 /// it stays lazy, and leaves an indivisible or already packed tensor as it is.
 ///
-/// Used by: `Qwen35SequenceTower` and the ACE-Music text embeddings, which
-/// quantize a BF16 checkpoint at load.
+/// Used by: `Qwen35SequenceTower`, the ACE-Music text embeddings and the
+/// ACE-Music drafter, which quantize a BF16 checkpoint at load.
 pub fn quantize_matrices_in_place(
     weights: &mut WeightMap,
     group_size: i32,

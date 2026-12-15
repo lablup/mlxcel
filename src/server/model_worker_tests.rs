@@ -1783,3 +1783,28 @@ fn the_memory_plan_profiles_the_largest_prefill_step() {
     assert_eq!(prefill_step_tokens(2048, 4, Some(512)), 512);
     assert_eq!(prefill_step_tokens(0, 0, Some(0)), 1);
 }
+
+#[test]
+fn model_context_window_is_read_once_across_idle_wakes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for context in [Some(1024), None] {
+        let warned = AtomicBool::new(false);
+        let window = std::cell::OnceCell::new();
+        let mut reads = 0;
+        for _ in 0..3 {
+            super::check_worker_budget(
+                &window,
+                || {
+                    reads += 1;
+                    context
+                },
+                &warned,
+                Some(4096),
+                0,
+                4,
+            );
+        }
+        assert_eq!(reads, 1);
+        assert!(!warned.load(Ordering::Relaxed));
+    }
+}

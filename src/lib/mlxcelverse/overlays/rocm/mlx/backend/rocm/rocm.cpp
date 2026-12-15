@@ -144,6 +144,12 @@ int device_warp_size() {
   return warp;
 }
 
+bool supports_kernel_block(int threads, int shared_bytes) {
+  auto& gpu = device(mlx::core::default_device());
+  return threads <= gpu.max_threads_per_block() &&
+      shared_bytes <= gpu.max_shared_memory_per_block();
+}
+
 bool train_arena_begin(size_t capacity_bytes) {
   if (!is_available() || capacity_bytes == 0) {
     return false;

@@ -2483,5 +2483,135 @@ async fn probe_decides_transition_from_current_registry_status() {
     state.transport.shutdown().await.unwrap();
 }
 
+fn ownership_frame(phase: ResultPhase, piece: Option<&str>) -> ResultFrame {
+    let continuation = phase == ResultPhase::Continuation;
+    ResultFrame {
+        request_id: 42,
+        phase,
+        tokens: piece.into_iter().map(str::to_owned).collect(),
+        token_ids: Vec::new(),
+        start_sequence: u64::from(continuation),
+        done: continuation,
+        error: None,
+        generated_tokens: Some(1),
+        prompt_cache_enabled: None,
+    }
+}
+
+#[tokio::test]
+async fn ownership_buffered_first_byte_counts_without_emitting_an_empty_piece() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(ownership_frame(ResultPhase::FirstToken, None))
+        .unwrap();
+    tx.send(ownership_frame(ResultPhase::Continuation, Some("Ш")))
+        .unwrap();
+    drop(tx);
+    let mut pieces = Vec::new();
+    let result = drive_handoff_result(&mut rx, "42", Duration::from_secs(1), 2, |s, _| {
+        pieces.push(s.to_owned())
+    })
+    .await
+    .unwrap();
+    assert_eq!(pieces, ["Ш"]);
+    assert_eq!(result.generated_tokens, Some(2));
+}
+
+#[tokio::test]
+async fn ownership_fast_decode_cannot_overtake_prefill() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(ownership_frame(ResultPhase::Continuation, Some("B")))
+        .unwrap();
+    tx.send(ownership_frame(ResultPhase::FirstToken, Some("A")))
+        .unwrap();
+    drop(tx);
+    let mut text = String::new();
+    let result = drive_handoff_result(&mut rx, "42", Duration::from_secs(1), 2, |s, _| {
+        text.push_str(s)
+    })
+    .await
+    .unwrap();
+    assert_eq!(text, "AB");
+    assert_eq!(result.generated_tokens, Some(2));
+}
+
+#[tokio::test]
+async fn ownership_duplicate_first_token_is_not_a_continuation() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = ownership_frame(ResultPhase::FirstToken, Some("A"));
+    tx.send(first.clone()).unwrap();
+    tx.send(ResultFrame {
+        done: true,
+        ..first
+    })
+    .unwrap();
+    drop(tx);
+    let mut text = String::new();
+    let result = drive_handoff_result(&mut rx, "42", Duration::from_secs(1), 2, |s, _| {
+        text.push_str(s)
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(text, "A");
+}
+
 #[path = "router_front_qwen4_tool_call_tests.rs"]
 mod qwen4_tool_call_tests;
+
+#[tokio::test]
+async fn dropped_handoff_notifies_static_decode_peers_but_not_prefill() {
+    use crate::distributed::disaggregated::serving_protocol::cancel_request;
+
+    let auth = test_auth();
+    let prefill = bind_authenticated(auth.clone()).await;
+    let first = bind_authenticated(auth.clone()).await;
+    let second = bind_authenticated(auth.clone()).await;
+    let config = ServerConfig {
+        prefill_peers: vec![prefill.local_addr().unwrap().parse().unwrap()],
+        decode_peers: vec![
+            first.local_addr().unwrap().parse().unwrap(),
+            second.local_addr().unwrap().parse().unwrap(),
+        ],
+        ..ServerConfig::default()
+    };
+    let state =
+        Arc::new(build_router_state_with_config(bind_authenticated(auth).await, config).unwrap());
+    let drop_request = |id, decode, completed| {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.pending.lock().unwrap().insert(id, tx);
+        drop(HandoffGuard {
+            state: state.clone(),
+            response_id: format!("cmpl-{id}"),
+            request_id: id,
+            decode,
+            completed,
+        });
+        assert!(state.pending.lock().unwrap().is_empty());
+    };
+    let check = |node: Arc<TcpTransport>, id| {
+        let expected_peer = state.reply_to.clone();
+        async move {
+            let (peer, frame) = tokio::time::timeout(Duration::from_secs(2), node.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(peer, expected_peer);
+            assert_eq!(
+                control_parts(frame).unwrap(),
+                control_parts(cancel_request(id)).unwrap()
+            );
+        }
+    };
+    drop_request(41, None, false);
+    check(first.clone(), 41).await;
+    check(second.clone(), 41).await;
+    drop_request(42, None, true);
+    drop_request(43, Some(first.local_addr().unwrap()), false);
+    check(first, 43).await;
+    for other in [prefill, second] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), other.recv())
+                .await
+                .is_err()
+        );
+    }
+}

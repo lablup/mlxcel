@@ -874,6 +874,17 @@ struct ServerArgs {
     #[arg(long, value_name = "N", requires = "music_model")]
     music_loop_depth: Option<usize>,
 
+    /// Draft music tokens ahead with the checkpoint's drafter: `on`, `off`, or
+    /// a length per stage such as `plan=4,score=8,music=3`, 0 to 8 each
+    /// (default: on when the checkpoint has a drafter that fits)
+    ///
+    /// Drafting changes the speed and not how songs are distributed, but a
+    /// seed can give another song than without it. Without this option a
+    /// drafter that cannot be used is passed over with a warning; with it,
+    /// that is an error.
+    #[arg(long, value_name = "SETTING", requires = "music_model")]
+    music_draft: Option<String>,
+
     /// Per-request music reply timeout in seconds; 0 falls back to the default
     /// (default: 1800)
     ///
@@ -3249,6 +3260,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         music_load_options: mlxcel::musicgen::MusicLoadOptions {
             lm_variant: args.music_lm_variant.clone(),
             loop_depth: args.music_loop_depth,
+            draft: args.music_draft.clone(),
         },
         music_request_timeout_secs: args.music_request_timeout_secs,
         embedding_batch_size: args.embedding_batch_size,
@@ -5048,6 +5060,8 @@ mod tests {
             "small",
             "--music-loop-depth",
             "1",
+            "--music-draft",
+            "music=4",
             "--music-request-timeout-secs",
             "7",
         ]);
@@ -5059,6 +5073,7 @@ mod tests {
             Some("small")
         );
         assert_eq!(input.music_load_options.loop_depth, Some(1));
+        assert_eq!(input.music_load_options.draft.as_deref(), Some("music=4"));
         assert_eq!(input.music_request_timeout_secs, 7);
     }
 

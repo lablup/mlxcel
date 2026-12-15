@@ -294,6 +294,13 @@ pub fn compute_g_lower_bounded(
 ///
 /// Returns: (y: [B, H, Dv] in q dtype, new_state: [B, H, Dv, Dk] in float32)
 ///
+/// When the state or the gate is float32, every operand is cast to float32
+/// before the step, on both the fused and the masked path. Upstream MLX
+/// promotes bf16 with f32 to f32 on its own, but mlxcel's CUDA overlay
+/// (`overlays/cuda/mlx/dtype.cpp`) types it as bf16, which returned a bf16
+/// state and rounded long-memory heads on every decode step (issue #3961).
+/// Where promotion already gives float32 the casts are the ones MLX inserts.
+///
 /// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3
 pub fn gated_delta_step(
     q: &MlxArray,
@@ -327,6 +334,20 @@ pub fn gated_delta_step(
     }
 
     // Slow path: mask present (rare — only during batch dim mismatch recovery)
+    let q_dtype = mlxcel_core::array_dtype(q);
+    // Same float32 promotion as the fused path's `gated_delta_step_operands`,
+    // so the returned state dtype does not depend on whether a mask is set.
+    let promote = [q, k, v, g, beta, state]
+        .iter()
+        .any(|x| mlxcel_core::array_dtype(x) == dtype::FLOAT32);
+    let promoted = promote.then(|| (PreciseOperands::new(q, k, v, g, beta), to_float32(state)));
+    let (q, k, v, g, beta, state) = match &promoted {
+        Some((p, s)) => {
+            let (q, k, v, g, beta) = p.refs();
+            (q, k, v, g, beta, &**s)
+        }
+        None => (q, k, v, g, beta, state),
+    };
     let old_state = mlxcel_core::copy(state);
 
     // Decay: state = state * g
@@ -361,7 +382,6 @@ pub fn gated_delta_step(
     let m3 = mlxcel_core::expand_dims(&m2, 3);
     let new_state = mlxcel_core::where_cond(&m3, &new_state, &old_state);
 
-    let q_dtype = mlxcel_core::array_dtype(q);
     let y = if mlxcel_core::array_dtype(&y) != q_dtype {
         mlxcel_core::astype(&y, q_dtype)
     } else {
@@ -699,9 +719,10 @@ fn gated_delta_ops_with_parity(
 /// (`overlays/cuda/mlx/dtype.cpp`), so `state + k * delta` would store a bf16
 /// state there (issue #2739). Casting the operands first is exact and gives
 /// every backend the float32 step that upstream promotion computes; where the
-/// inputs are already float32 the casts are no-ops. Paths without the policy
-/// (Qwen3Next, Qwen3.5, KimiLinear) never build these and keep their state
-/// policy.
+/// inputs are already float32 the casts are no-ops. [`gated_delta_step`] now
+/// promotes the same way for every caller once the state or gate is float32
+/// (issue #3961); the policy still differs in casting every operand up even
+/// when none of them is float32. The masked step also uses these operands.
 struct PreciseOperands {
     q: UniquePtr<MlxArray>,
     k: UniquePtr<MlxArray>,
@@ -1011,7 +1032,8 @@ impl Default for GatedDeltaOptions {
 /// `beta_scale == 1.0` skips the multiply, so the default path stays
 /// byte-identical to the pre-options `sigmoid(b)` call.
 ///
-/// Used by: [`gated_delta_update_with_options`]
+/// Used by: [`gated_delta_update_with_options`],
+/// [`gated_delta_update_chain_parity_with_options`]
 pub(crate) fn scaled_beta(b: &MlxArray, beta_scale: f32) -> UniquePtr<MlxArray> {
     let beta = mlxcel_core::sigmoid(b);
     if beta_scale == 1.0 {
@@ -1167,9 +1189,8 @@ pub fn gated_delta_update_with_lower_bound(
 /// every in-block step, making `T = K` bit-equal to `K` consecutive `T = 1`
 /// calls. For `T = 1` it is byte-identical to [`gated_delta_update`].
 ///
-/// Used by: `Qwen35GatedDeltaNet::forward_hidden_internal_with_capture`
-/// (the speculative verify pass), `Qwen35Model::rollback_speculative_cache`
-/// (the GDN replay).
+/// Used by: the parity tests; Qwen3.5 calls
+/// [`gated_delta_update_chain_parity_with_options`].
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_chain_parity(
     q: &MlxArray,
@@ -1182,8 +1203,45 @@ pub fn gated_delta_update_chain_parity(
     state: Option<&MlxArray>,
     mask: Option<&MlxArray>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-    let beta = mlxcel_core::sigmoid(b);
-    let g = compute_g(a_log, a, dt_bias);
+    gated_delta_update_chain_parity_with_options(
+        q,
+        k,
+        v,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        state,
+        mask,
+        GatedDeltaOptions::default(),
+    )
+}
+
+/// [`gated_delta_update_chain_parity`] for a layer that runs with options.
+///
+/// With `preserve_precision` a decode step keeps the state in float32, so a
+/// block must too: the precise Metal kernel carries and stores float32 and
+/// needs no rounding between steps, and the ops fallback runs a short block as
+/// the same precise single steps. The default options are
+/// [`gated_delta_update_chain_parity`] exactly.
+///
+/// Used by: Qwen3.5 (the verify pass and the rollback replay),
+/// [`gated_delta_update_chain_parity`]
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_update_chain_parity_with_options(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    a: &MlxArray,
+    b: &MlxArray,
+    a_log: &MlxArray,
+    dt_bias: &MlxArray,
+    state: Option<&MlxArray>,
+    mask: Option<&MlxArray>,
+    options: GatedDeltaOptions,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let beta = scaled_beta(b, options.beta_scale);
+    let g = compute_g_lower_bounded(a_log, a, dt_bias, options.lower_bound);
     gated_delta_ops_with_parity(
         q,
         k,
@@ -1193,7 +1251,7 @@ pub fn gated_delta_update_chain_parity(
         state,
         mask,
         chain_parity_enabled(),
-        false,
+        options.preserve_precision,
     )
 }
 

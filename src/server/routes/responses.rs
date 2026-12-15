@@ -545,8 +545,22 @@ async fn non_stream_create_response(
     } else {
         None
     };
-    let (mut visible_text, mut reasoning_text) =
-        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking);
+    // The raw reasoning fallback replays the bare call spans the parse saw,
+    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
+    // same parse scope (#4072).
+    let (mut visible_text, mut reasoning_text) = {
+        let _scope = parse_tools.then(|| shaping.parse_scope());
+        split_tool_reply_reasoning(
+            parse_text,
+            parsed_tools.as_ref(),
+            primed_open_thinking,
+            translated
+                .chat_request
+                .tools
+                .as_deref()
+                .filter(|_| parse_tools),
+        )
+    };
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = reasoning_text.as_mut() {
         shaping.unmask_in_place(reasoning);
@@ -841,18 +855,85 @@ pub(crate) fn split_reasoning(
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
     primed_open_thinking: bool,
 ) -> (String, Option<String>) {
+    split_tool_reply_reasoning(raw, parsed, primed_open_thinking, None)
+}
+
+/// [`split_reasoning`] for a request that parses tool calls with `tools`,
+/// whose reasoning replay treats bare call blocks as the streaming filter
+/// does (`chat::extract_tool_reply_reasoning`, #4044).
+pub(crate) fn split_tool_reply_reasoning(
+    raw: &str,
+    parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> (String, Option<String>) {
+    split_reply_reasoning(
+        raw,
+        parsed,
+        primed_open_thinking,
+        tools,
+        ReasoningSources::ReplayFirst,
+    )
+}
+
+/// Which reasoning source a non-streamed reply reads first: the stream
+/// filter replay (`chat::extract_tool_reply_reasoning`) or the parser's own
+/// `reasoning_content` (Harmony and similar formats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningSources {
+    /// The Responses route: the replay, then the parser's reasoning, and the
+    /// result trimmed.
+    ReplayFirst,
+    /// The Anthropic route: the parser's reasoning as it is, then the
+    /// trimmed replay.
+    ParsedFirst,
+}
+
+/// Split a non-streamed reply into `(visible, reasoning)`, shared by the
+/// Responses and Anthropic routes, which differ only in the order of the
+/// reasoning sources (`sources`).
+///
+/// Visible text is the parser's `content` when tool parsing ran, else the
+/// structural cleanup with the request's primed state; a primed block that
+/// never closed leaves it empty, as on the stream. Reasoning that neither
+/// the replay nor the parser has falls back to the text before a lone close
+/// (`extract_reasoning_from_raw`), unless the reply holds calls: the
+/// fallback would cut at a `</think>` that is argument text on the stream
+/// (#4044).
+pub(crate) fn split_reply_reasoning(
+    raw: &str,
+    parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+    sources: ReasoningSources,
+) -> (String, Option<String>) {
     // Recover the reasoning chunk from the *raw* output before any
     // thinking-block stripping. `clean_structural_tokens` (and the tool
     // parser's internal `strip_thinking`) erase `<think>...</think>`
     // entirely, which would otherwise mask reasoning from this helper.
-    let reasoning = super::chat::extract_reasoning_content(raw, primed_open_thinking)
-        .or_else(|| parsed.and_then(|p| p.reasoning_content.clone()))
-        .or_else(|| extract_reasoning_from_raw(raw))
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty());
+    let holds_calls = tools.is_some() && parsed.is_some_and(|p| !p.tool_calls.is_empty());
+    let replay = || super::chat::extract_tool_reply_reasoning(raw, primed_open_thinking, tools);
+    let parser = || parsed.and_then(|p| p.reasoning_content.clone());
+    let raw_fallback = || {
+        if holds_calls {
+            None
+        } else {
+            extract_reasoning_from_raw(raw, primed_open_thinking, tools)
+        }
+    };
+    let trimmed = |r: String| Some(r.trim().to_string()).filter(|r| !r.is_empty());
+    let reasoning = match sources {
+        ReasoningSources::ReplayFirst => replay()
+            .or_else(parser)
+            .or_else(raw_fallback)
+            .and_then(trimmed),
+        ReasoningSources::ParsedFirst => parser()
+            .or_else(|| replay().and_then(trimmed))
+            .or_else(raw_fallback),
+    };
     let visible_source = match parsed {
         Some(p) => p.content.clone(),
-        None => tool_calls::clean_structural_tokens(raw),
+        None => tool_calls::clean_structural_tokens_with(raw, primed_open_thinking),
     };
     // A primed thinking block that never closed is reasoning only: the
     // StreamFilter fallback above already returns all of it, so the visible
@@ -860,12 +941,12 @@ pub(crate) fn split_reasoning(
     let visible_source =
         super::chat::strip_unclosed_primed_thinking(visible_source, raw, primed_open_thinking);
     // If the visible source still carries a `</think>` close tag (the
-    // open-primed-close-only case — `clean_structural_tokens` does not
+    // open-primed-close-only case, where `clean_structural_tokens` does not
     // strip a bare close marker), keep only the chunk after it. Any
     // reasoning before the close tag was already captured by
     // `extract_reasoning_from_raw`.
-    let visible = if let Some(after_close) = visible_source.split_once("</think>") {
-        after_close.1.trim_start().to_string()
+    let visible = if let Some((_, after_close)) = visible_source.split_once("</think>") {
+        after_close.trim_start().to_string()
     } else {
         visible_source.trim_start().to_string()
     };
@@ -876,7 +957,16 @@ pub(crate) fn split_reasoning(
 /// inline `<think>...</think>` form and the open-primed close-only
 /// `<reasoning text></think>...` form. Returns `None` if no reasoning
 /// can be recovered.
-fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
+///
+/// The close-only form ends where the content cleanup cuts the reply
+/// (`tool_calls::lone_think_close`): with `primed` false, a close inside a
+/// call block is call text, not the end of reasoning (#4067), and so is one
+/// after a bare call block the stream filter enters for `tools` (#4072).
+pub(super) fn extract_reasoning_from_raw(
+    raw: &str,
+    primed: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> Option<String> {
     // Inline `<think>...</think>` block.
     if let Some(rest) = raw.strip_prefix("<think>")
         && let Some(end) = rest.find("</think>")
@@ -892,7 +982,7 @@ fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
     // emitted text begins with the reasoning trace followed by
     // `</think>`. Anything before the close tag is the reasoning chunk;
     // we ignore content past the tag (the visible text path handles it).
-    if let Some(end) = raw.find("</think>") {
+    if let Some(end) = tool_calls::lone_think_close(raw, primed, tools) {
         let reason = raw[..end].trim();
         return if reason.is_empty() {
             None
@@ -1022,6 +1112,58 @@ mod tests {
         assert_eq!(response.status, StatusCode::BAD_REQUEST);
         assert_eq!(response.error.error_type, "invalid_request_error");
         assert_eq!(response.error.message, INPUT_IMAGE_FILE_ID_UNSUPPORTED);
+    }
+
+    fn tools_named(name: &str) -> Vec<crate::server::types::request::Tool> {
+        vec![crate::server::types::request::Tool {
+            tool_type: "function".to_string(),
+            function: crate::server::types::request::FunctionDefinition {
+                name: name.to_string(),
+                description: None,
+                parameters: None,
+            },
+        }]
+    }
+
+    /// #4044: with declared tools a `<think>` block inside a bare call is call
+    /// text, so no reasoning comes out of it; without tools the same reply
+    /// still splits as before.
+    #[test]
+    fn split_tool_reply_reasoning_keeps_a_bare_call_block_out_of_reasoning() {
+        let raw = "<function=get_time><parameter=tz><think>x</think>UTC</parameter></function>";
+        let tools = tools_named("get_time");
+        let parsed = tool_calls::parse_tool_calls_with_context(raw, Some(&tools), false);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let (_, reasoning) = split_tool_reply_reasoning(raw, Some(&parsed), false, Some(&tools));
+        assert_eq!(reasoning, None);
+        // A lone close inside a call's arguments is argument text too.
+        let raw2 = r#"<tool_call>{"name":"get_time","arguments":{"tz":"</think>UTC"}}</tool_call>"#;
+        let parsed = tool_calls::parse_tool_calls_with_context(raw2, Some(&tools), false);
+        let (visible, reasoning) =
+            split_tool_reply_reasoning(raw2, Some(&parsed), false, Some(&tools));
+        assert_eq!((visible.as_str(), reasoning), ("", None));
+        // Reasoning outside the call is still reasoning.
+        let raw = format!("<think>r</think>{raw}");
+        let parsed = tool_calls::parse_tool_calls_with_context(&raw, Some(&tools), false);
+        let (_, reasoning) = split_tool_reply_reasoning(&raw, Some(&parsed), false, Some(&tools));
+        assert_eq!(reasoning.as_deref(), Some("r"));
+    }
+
+    /// The primed flag keeps a primed reply's mention of a call opener inside
+    /// its reasoning.
+    #[test]
+    fn extract_tool_reply_reasoning_honours_the_primed_flag() {
+        use super::super::chat::extract_tool_reply_reasoning;
+        let tools = tools_named("get_time");
+        let raw = "I could use <tool_call> here</think>Answer";
+        assert_eq!(
+            extract_tool_reply_reasoning(raw, true, Some(&tools)).as_deref(),
+            Some("I could use <tool_call> here")
+        );
+        // A lone close inside a call's arguments is argument text unprimed.
+        let raw = r#"<tool_call>{"name":"get_time","arguments":{"tz":"</think>UTC"}}</tool_call>"#;
+        assert_eq!(extract_tool_reply_reasoning(raw, false, Some(&tools)), None);
+        assert_eq!(extract_tool_reply_reasoning("plain", false, None), None);
     }
 
     #[test]

@@ -95,3 +95,20 @@ fn non_finite_ratios_reach_interpolate_validation() {
         );
     }
 }
+
+#[test]
+fn quoted_numbers_are_strings_and_rejected() {
+    for (plain, quoted) in [
+        (
+            "version: 1\noperations: [{op: scale, pattern: '*', factor: 0.5}]",
+            "version: \"1\"\noperations: [{op: scale, pattern: '*', factor: 0.5}]",
+        ),
+        (
+            "version: 1\noperations: [{op: scale, pattern: '*', factor: 0.5}]",
+            "version: 1\noperations: [{op: scale, pattern: '*', factor: \"0.5\"}]",
+        ),
+    ] {
+        assert!(parse_config_str(plain, None).is_ok(), "{plain}");
+        assert!(parse_config_str(quoted, None).is_err(), "{quoted}");
+    }
+}

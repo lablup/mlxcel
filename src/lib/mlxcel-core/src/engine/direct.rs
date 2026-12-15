@@ -445,6 +445,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         if request.max_tokens == 0 {
             return Ok(DirectRun::empty(request.prompt_tokens.len()));
         }
+        let _paged_trace = crate::cache::PagedDecodeTrace::direct();
         let profile_ttft = self.ttft_profiled();
         let setup_start = Instant::now();
         install_thread_local_default_stream(self.generation_stream.as_ref());

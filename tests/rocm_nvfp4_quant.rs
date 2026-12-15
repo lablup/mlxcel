@@ -240,7 +240,8 @@ fn capability_table_reports_nvfp4_native_on_rocm() {
 }
 
 /// `quantized_matmul` with a transposed NVFP4 weight (as `QuantizedLinear`
-/// calls it) at every row count: 1 (decode), 6 and 16 (speculative-decode
+/// calls it) at every row count: 1 (decode), 2 to 4 (including the masked
+/// fourth row unless MLX_ROCM_NVFP4_QMV_SMALL_ROWS=0), 5 to 9 and 16 (speculative-decode
 /// verify widths) and 33 (a partial eight-row block) on `nvfp4_qmv_kernel`,
 /// and 64 and 300 on the dequantize + GEMM route (the gfx1151 crossover is
 /// 36 rows at these sizes, 24 above 2048).
@@ -260,7 +261,7 @@ fn quantized_matmul_matches_dequantized_reference() {
         let dense = dequantize_cpu(&packed, &scales);
         assert_reconstructs("qmm weight", &dense, &w);
         for dt in [dtype::FLOAT32, dtype::FLOAT16, dtype::BFLOAT16] {
-            for m in [1, 6, 16, 33, 64, 300] {
+            for m in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 33, 64, 300] {
                 let label = format!("qmm {out_features}x{in_features} M={m} {}", dtype_name(dt));
                 let x = normal(&[1, m, in_features], dt);
                 let got = qmm_gpu(&label, &x, &packed, &scales, true);
@@ -348,7 +349,7 @@ fn quantized_matmul_with_global_scale_matches_reference() {
     };
     assert_reconstructs("qmm global-scale weight", &dense, &w);
     for dt in [dtype::FLOAT32, dtype::FLOAT16, dtype::BFLOAT16] {
-        for m in [1, 8, 64] {
+        for m in [1, 2, 3, 4, 8, 64] {
             let label = format!("qmm global scale {n}x{k} M={m} {}", dtype_name(dt));
             let x = normal(&[1, m, k], dt);
             let got = {
