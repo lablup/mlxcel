@@ -33,6 +33,14 @@ namespace mlxcel::turbo {
 // [B]) times `scale`, over the first `rope_dims` channels, with base `base`,
 // or with `freqs` (float32 [D / 2]) when `use_freqs` is set, in which case
 // `rope_dims` must be D. Returns an empty vector when not eligible.
+//
+// `padded` (a prefill chunk, L > 1, on CUDA): every output is written into a
+// buffer of the rows a prefill attention call pads L to
+// (`mlxcel_sdpa_prefill_rows`), keys and values zero past L, and the result
+// is {q, k, v, q_buf, k_buf, v_buf}: the leading-L slices, then the three
+// whole buffers. A causal attention call over the buffers gives the first L
+// output rows exactly (no real query reaches a padding key) and needs no
+// padding copies. Empty when L is already a whole bucket or not eligible.
 std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& q,
     const mlx::core::array& k,
@@ -50,7 +58,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& offsets,
     const mlx::core::array& freqs,
     bool use_freqs,
-    bool v_norm);
+    bool v_norm,
+    bool padded = false);
 
 // The pool write of a decode step's keys and values with the key/value
 // launch above folded in (Gemma 4 sm_100 report, Step 97). `k_rows` and

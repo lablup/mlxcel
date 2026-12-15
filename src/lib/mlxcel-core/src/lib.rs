@@ -2168,6 +2168,36 @@ mod ffi {
             v_out: &mut UniquePtr<MlxArray>,
         ) -> Result<bool>;
 
+        /// [`head_norm_rope_batched`] for a prefill chunk with every output
+        /// in a buffer padded to the prefill attention bucket, keys and
+        /// values zero past L: the leading-L slices, then the buffers.
+        #[allow(clippy::too_many_arguments)]
+        fn head_norm_rope_padded(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            q_w: &MlxArray,
+            k_w: &MlxArray,
+            eps: f32,
+            eps_v: f32,
+            n_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            rope_dims: i32,
+            base: f32,
+            scale: f32,
+            offsets: &MlxArray,
+            freqs: &MlxArray,
+            use_freqs: bool,
+            v_norm: bool,
+            q_out: &mut UniquePtr<MlxArray>,
+            k_out: &mut UniquePtr<MlxArray>,
+            v_out: &mut UniquePtr<MlxArray>,
+            q_buf: &mut UniquePtr<MlxArray>,
+            k_buf: &mut UniquePtr<MlxArray>,
+            v_buf: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
         ///
         /// Takes the whole row-contiguous fused-QKV projection output
@@ -5056,7 +5086,7 @@ pub fn causal_attention(
         return layers::metal4_causal_attention(q, k, v, scale);
     }
 
-    if let Some(out) = batch_folded_causal_attention(q, k, v, scale) {
+    if let Some(out) = batch_folded_causal_attention(q, k, v, scale, None) {
         return out;
     }
 
@@ -5079,6 +5109,7 @@ fn batch_folded_causal_attention(
     k: &MlxArray,
     v: &MlxArray,
     scale: f32,
+    keep: Option<i32>,
 ) -> Option<UniquePtr<MlxArray>> {
     let (qs, ks, vs) = (
         ffi::array_shape(q),
@@ -5102,8 +5133,15 @@ fn batch_folded_causal_attention(
         reshape(&out, &[rows, qs[1], qs[2], vs[3]])
     };
     let rows = qs[0];
+    // The leading `keep` query rows of a piece's output, when the inputs
+    // are padded buffers ([`causal_attention_rows`]), so the join below
+    // copies only the rows the caller returns.
+    let lead = |out: UniquePtr<MlxArray>| match keep {
+        Some(len) => ffi::slice(&out, &[0, 0, 0, 0], &[i32::MAX, i32::MAX, len, i32::MAX]),
+        None => out,
+    };
     if (rows as u32).is_power_of_two() || fold_pow2_disabled() {
-        return Some(folded(q, k, v, rows));
+        return Some(lead(folded(q, k, v, rows)));
     }
     // cuDNN plans one SDPA graph per shape, and the folded head count carries
     // the row count, so every new cohort size cost a plan build on the host
@@ -5125,7 +5163,7 @@ fn batch_folded_causal_attention(
                     &[start + bit, i32::MAX, i32::MAX, i32::MAX],
                 )
             };
-            let out = folded(&take(q), &take(k), &take(v), bit);
+            let out = lead(folded(&take(q), &take(k), &take(v), bit));
             pieces.push(ffi::transpose_axes(&out, &[0, 2, 1, 3]));
             start += bit;
         }
@@ -5136,6 +5174,30 @@ fn batch_folded_causal_attention(
         &concatenate_many(&refs, 0),
         &[0, 2, 1, 3],
     ))
+}
+
+/// Causal attention over padded prefill buffers, returning the first `len`
+/// query rows: `q`, `k` and `v` are `[B, H, P, D]` with `P >= len` the
+/// buffers [`layers::head_norm_rope_padded`] wrote, keys and values zero past
+/// `len`. No real query row reaches a padding key under the causal mask (and
+/// a zero value adds nothing), so the rows equal a call over the first `len`
+/// rows, while the CUDA call over a whole prefill bucket needs no padding
+/// copies of its own (it copied q, k and v into zero-padded buffers before:
+/// about 600 us a layer of a 31-row Gemma 4 31B cohort on a B200).
+///
+/// Used by: Gemma 4 (`Attention::forward`, a fresh prefill)
+pub fn causal_attention_rows(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    len: i32,
+) -> UniquePtr<MlxArray> {
+    if let Some(out) = batch_folded_causal_attention(q, k, v, scale, Some(len)) {
+        return out;
+    }
+    let out = causal_attention(q, k, v, scale, 0.0, 0);
+    ffi::slice(&out, &[0, 0, 0, 0], &[i32::MAX, i32::MAX, len, i32::MAX])
 }
 
 /// `MLXCEL_SDPA_FOLD_POW2=0` runs a folded prefill of any row count as one

@@ -3108,6 +3108,34 @@ bool head_norm_rope_batched(
     std::unique_ptr<MlxArray>& k_out,
     std::unique_ptr<MlxArray>& v_out);
 
+// `head_norm_rope_batched` for a prefill chunk with every output in a buffer
+// padded to the prefill attention bucket (keys and values zero past L): the
+// leading-L slices, then the whole buffers. False when not eligible.
+bool head_norm_rope_padded(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    bool v_norm,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out,
+    std::unique_ptr<MlxArray>& q_buf,
+    std::unique_ptr<MlxArray>& k_buf,
+    std::unique_ptr<MlxArray>& v_buf);
+
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
 //
 // Wraps `mlxcel::turbo::fused_rope_qk_append`. Reads the row-contiguous fused

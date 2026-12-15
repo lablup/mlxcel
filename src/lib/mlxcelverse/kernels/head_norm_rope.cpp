@@ -105,30 +105,38 @@ constexpr const char* HEAD_NORM_ROPE_Q_PRELUDE = R"(
 
 constexpr const char* HEAD_NORM_ROPE_KV_PRELUDE = R"(
     const uint32_t hk = (uint32_t)Heads;
-    const uint32_t tokens = (uint32_t)k_shape[1];
     constexpr uint32_t groups = 2u * (uint32_t)Heads / (uint32_t)Hpb;
+    // As for the queries, the outputs may have more token rows than the
+    // input (`tokens`, the grid's), padded for the attention call. Keys and
+    // values are read by every query, so their padding rows are written as
+    // zeros, which no softmax weight can turn into a NaN.
+    const uint32_t tokens = gridDim.x / ((uint32_t)k_shape[0] * groups);
     const uint32_t bt = blockIdx.x / groups;
     // Hpb divides Heads, so a block holds only key heads or only value heads.
     const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + threadIdx.x / 64u;
     const uint32_t row = bt / tokens;
     const uint32_t t = bt % tokens;
     const bool plain = h >= hk;
+    const uint32_t hh = plain ? h - hk : h;
+    T* dst = (plain ? v_out : k_out) + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
+    if (t >= (uint32_t)k_shape[1]) {
+        for (uint32_t i = threadIdx.x % 64u; i < (uint32_t)Dim; i += 64u) {
+            dst[i] = T(0);
+        }
+        return;
+    }
     const T* src;
     const T* w;
-    T* dst;
     float e;
     if (!plain) {
         src = k + (int64_t)row * k_strides[0] + (int64_t)t * k_strides[1] +
             (int64_t)h * (uint32_t)Dim;
         w = k_w;
-        dst = k_out + (((uint64_t)row * hk + h) * tokens + t) * (uint32_t)Dim;
         e = __int_as_float(EpsBits);
     } else {
-        const uint32_t hh = h - hk;
         src = v + (int64_t)row * v_strides[0] + (int64_t)t * v_strides[1] +
             (int64_t)hh * (uint32_t)Dim;
         w = nullptr;
-        dst = v_out + (((uint64_t)row * hk + hh) * tokens + t) * (uint32_t)Dim;
         e = __int_as_float(EpsVBits);
     }
 )";
@@ -633,7 +641,8 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     const mlx::core::array& offsets,
     const mlx::core::array& freqs,
     bool use_freqs,
-    bool v_norm) {
+    bool v_norm,
+    bool padded) {
     using mlx::core::fast::TemplateArg;
     if (!(mlx::core::default_device() == mlx::core::Device::gpu &&
           mlx::core::cu::is_available())) {
@@ -730,13 +739,20 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
-    const int q_rows = pad_q && tokens > 1
+    const int q_rows = (pad_q || padded) && tokens > 1
         ? static_cast<int>(mlx::core::mlxcel_sdpa_prefill_rows(tokens))
         : tokens;
 #else
     const int q_rows = tokens;
     (void)pad_q;
 #endif
+    // `padded` asks for the keys and values in buffers of the same padded
+    // row count, zero past `tokens`, and for the three whole buffers as well
+    // (see the header).
+    if (padded && q_rows == tokens) {
+        return {};
+    }
+    const int kv_rows = padded ? q_rows : tokens;
     auto& ks = kernels();
     auto q_out = (*ks.q)(
         {q, q_w, offsets, freqs},
@@ -750,9 +766,9 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         {});
     auto kv_out = (*ks.kv)(
         {k, v, k_w, offsets, freqs},
-        {{batch, n_kv_heads, tokens, head_dim}, {batch, n_kv_heads, tokens, head_dim}},
+        {{batch, n_kv_heads, kv_rows, head_dim}, {batch, n_kv_heads, kv_rows, head_dim}},
         {t, t},
-        std::make_tuple(threads * batch * tokens * 2 * n_kv_heads, 1, 1),
+        std::make_tuple(threads * batch * kv_rows * 2 * n_kv_heads, 1, 1),
         std::make_tuple(threads * hpb_kv, 1, 1),
         args(n_kv_heads, hpb_kv),
         std::nullopt,
@@ -777,6 +793,12 @@ std::vector<mlx::core::array> head_norm_rope_batched(
     auto q_ret = q_rows == tokens
         ? q_out[0]
         : mlx::core::slice(q_out[0], {0, 0, 0, 0}, {batch, n_heads, tokens, head_dim});
+    if (padded) {
+        auto lead = [&](const mlx::core::array& a) {
+            return mlx::core::slice(a, {0, 0, 0, 0}, {batch, n_kv_heads, tokens, head_dim});
+        };
+        return {q_ret, lead(kv_out[0]), lead(kv_out[1]), q_out[0], kv_out[0], kv_out[1]};
+    }
     return {q_ret, kv_out[0], kv_out[1]};
 }
 

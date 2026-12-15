@@ -550,6 +550,46 @@ bool head_norm_rope_batched(
     return true;
 }
 
+bool head_norm_rope_padded(
+    const MlxArray& q,
+    const MlxArray& k,
+    const MlxArray& v,
+    const MlxArray& q_w,
+    const MlxArray& k_w,
+    float eps,
+    float eps_v,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rope_dims,
+    float base,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs,
+    bool use_freqs,
+    bool v_norm,
+    std::unique_ptr<MlxArray>& q_out,
+    std::unique_ptr<MlxArray>& k_out,
+    std::unique_ptr<MlxArray>& v_out,
+    std::unique_ptr<MlxArray>& q_buf,
+    std::unique_ptr<MlxArray>& k_buf,
+    std::unique_ptr<MlxArray>& v_buf) {
+    auto outs = mlxcel::turbo::head_norm_rope_batched(
+        q.inner, k.inner, v.inner, q_w.inner, k_w.inner, eps, eps_v, n_heads,
+        n_kv_heads, head_dim, rope_dims, base, scale, offsets.inner, freqs.inner,
+        use_freqs, v_norm, /* padded */ true);
+    if (outs.size() != 6) {
+        return false;
+    }
+    q_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    k_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    v_out = std::make_unique<MlxArray>(std::move(outs[2]));
+    q_buf = std::make_unique<MlxArray>(std::move(outs[3]));
+    k_buf = std::make_unique<MlxArray>(std::move(outs[4]));
+    v_buf = std::make_unique<MlxArray>(std::move(outs[5]));
+    return true;
+}
+
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
 // Implementation in `src/lib/mlxcelverse/kernels/fused_rope_append.cpp`.
 void fused_rope_qk_append(

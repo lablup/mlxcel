@@ -243,6 +243,85 @@ fn head_norm_rope_matches_the_separate_ops_over_a_prefill_chunk() {
     }
 }
 
+/// A prefill chunk's heads written into padded buffers
+/// (`head_norm_rope_padded`): the leading rows are the unpadded launch's bit
+/// for bit, the key and value rows past the chunk are zero, and causal
+/// attention over the buffers (`causal_attention_rows`, folded when there are
+/// several rows) returns what the attention call over the unpadded heads does.
+fn check_padded_prefill(dt: i32, batch: i32, l: i32, hq: i32, hk: i32, d: i32) {
+    let width = (hq + 2 * hk) * d;
+    let qkv = random(51, &[batch, l, width], dt, 0.0, 2.0);
+    let q = slice_last_dim(&qkv, 0, hq * d);
+    let k = slice_last_dim(&qkv, hq * d, (hq + hk) * d);
+    let v = slice_last_dim(&qkv, (hq + hk) * d, width);
+    let q_norm = RMSNorm::new(random(52, &[d], dt, 1.0, 0.3), 1e-6);
+    let k_norm = RMSNorm::new(random(53, &[d], dt, 1.0, 0.3), 1e-6);
+    let offsets = vec![0; batch as usize];
+    let rope = || HeadRope::Base {
+        dims: d,
+        base: 10_000.0,
+        scale: 1.0,
+    };
+    let label = format!("dtype {dt} batch {batch} l {l} hq {hq} hk {hk} d {d}");
+    let (wq, wk, wv) = head_norm_rope_batched(
+        &q,
+        &k,
+        &v,
+        &q_norm,
+        &k_norm,
+        Some(1e-6),
+        hq,
+        hk,
+        d,
+        rope(),
+        &offsets,
+    )
+    .expect("eligible inputs run fused");
+    let got = crate::layers::head_norm_rope_padded(
+        &q,
+        &k,
+        &v,
+        &q_norm,
+        &k_norm,
+        Some(1e-6),
+        hq,
+        hk,
+        d,
+        rope(),
+        &offsets,
+    )
+    .expect("a chunk that is not a whole bucket is padded");
+    assert_identical(&format!("{label} q"), &got.queries, &wq);
+    assert_identical(&format!("{label} k"), &got.keys, &wk);
+    assert_identical(&format!("{label} v"), &got.values, &wv);
+    let padded = array_shape(&got.key_buf)[2];
+    assert!(
+        padded > l && padded % 128 == 0,
+        "{label}: padded to {padded}"
+    );
+    for (name, buf) in [("k", &got.key_buf), ("v", &got.value_buf)] {
+        let tail = slice(buf, &[0, 0, l, 0], &[batch, hk, padded, d]);
+        assert!(
+            values(&tail).iter().all(|x| x.to_bits() == 0),
+            "{label}: {name} padding rows are not zero"
+        );
+    }
+    let want = crate::causal_attention(&wq, &wk, &wv, 0.0625, 0.0, 0);
+    let rows =
+        crate::causal_attention_rows(&got.query_buf, &got.key_buf, &got.value_buf, 0.0625, l);
+    assert_identical(&format!("{label} attention"), &rows, &want);
+}
+
+#[test]
+fn padded_prefill_heads_match_the_unpadded_launch_and_attention() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        check_padded_prefill(dt, 1, 526, 32, 16, 256);
+        check_padded_prefill(dt, 7, 77, 8, 2, 256);
+        check_padded_prefill(dt, 3, 200, 8, 4, 512);
+    }
+}
+
 /// The decode step's KV pool write with the key/value launch folded in
 /// (`kv_norm_rope_scatter`, Step 97) against the launch followed by the FP8
 /// scatter. The same rows must land at the same slab rows with the same

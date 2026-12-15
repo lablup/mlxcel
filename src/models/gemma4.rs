@@ -2554,14 +2554,18 @@ impl Attention {
         // The uniform path's head norms and rotation in two launches where
         // the kernel runs (CUDA): q in one, k and v in the other, written in
         // the `[B, H, L, D]` layout the cache and attention take.
+        // A fresh prefill (nothing cached, so attention reads exactly these
+        // keys) asks for padded buffers, which its attention call takes in
+        // place of padding q, k and v itself.
+        let pad = offset == 0 && l > 1 && !mtp_verify;
         let fused_heads = if !row_rope && tree_positions.is_none() && rope_offsets.is_none() {
-            self.fused_uniform_heads(x, &q_proj_out, fused_kv.as_ref(), b, offset)
+            self.fused_uniform_heads(x, &q_proj_out, fused_kv.as_ref(), b, offset, pad)
         } else {
             None
         };
-        let (fused_queries, fused_new_kv) = match fused_heads {
-            Some((q, k, v)) => (Some(q), Some((k, v))),
-            None => (None, None),
+        let (fused_queries, fused_new_kv, padded_heads) = match fused_heads {
+            Some((q, k, v, padded)) => (Some(q), Some((k, v)), padded),
+            None => (None, None, None),
         };
         let queries = if let Some(queries) = fused_queries {
             queries
@@ -2671,7 +2675,18 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
         let (keys, values) = cache.update_and_fetch(new_keys, new_values);
-        let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
+        let attn_out = match padded_heads {
+            Some(bufs) if self.padded_attention_applies(&bufs, mask, &keys, l) => {
+                mlxcel_core::causal_attention_rows(
+                    &bufs.query_buf,
+                    &bufs.key_buf,
+                    &bufs.value_buf,
+                    self.scale,
+                    l,
+                )
+            }
+            _ => self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor),
+        };
         let stored = if self.store_full_length_kv {
             Some((keys, values))
         } else {
@@ -2760,6 +2775,10 @@ impl Attention {
     /// cannot run, or when `MLXCEL_HEAD_NORM_ROPE=0`. The k and v projections
     /// built here for a separate-projection layer are lazy and only run when
     /// the kernel does.
+    ///
+    /// With `pad`, a prefill chunk's heads are written into padded buffers
+    /// when it is not a whole attention bucket, and the buffers come back as
+    /// well ([`mlxcel_core::layers::head_norm_rope_padded`]).
     fn fused_uniform_heads(
         &self,
         x: &MlxArray,
@@ -2767,10 +2786,12 @@ impl Attention {
         fused_kv: Option<&(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
         b: i32,
         offset: i32,
+        pad: bool,
     ) -> Option<(
         UniquePtr<MlxArray>,
         UniquePtr<MlxArray>,
         UniquePtr<MlxArray>,
+        Option<mlxcel_core::layers::PaddedHeads>,
     )> {
         if self.is_kv_shared_layer {
             return None;
@@ -2791,7 +2812,7 @@ impl Attention {
             }
             _ => return None,
         };
-        let rope = match self.proportional_rope_freqs.as_deref() {
+        let rope = || match self.proportional_rope_freqs.as_deref() {
             Some(freqs) => mlxcel_core::layers::HeadRope::Freqs(freqs),
             None => mlxcel_core::layers::HeadRope::Base {
                 dims: self.rope_dims,
@@ -2799,6 +2820,27 @@ impl Attention {
                 scale: 1.0,
             },
         };
+        let offsets = vec![offset; b.max(0) as usize];
+        if pad
+            && let Some(heads) = mlxcel_core::layers::head_norm_rope_padded(
+                q_proj_out,
+                raw_keys,
+                raw_values,
+                &self.q_norm,
+                k_norm,
+                Some(self.v_norm.eps()),
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                rope(),
+                &offsets,
+            )
+        {
+            let q = mlxcel_core::array_handle_clone(&heads.queries);
+            let k = mlxcel_core::array_handle_clone(&heads.keys);
+            let v = mlxcel_core::array_handle_clone(&heads.values);
+            return Some((q, k, v, Some(heads)));
+        }
         mlxcel_core::layers::head_norm_rope_batched(
             q_proj_out,
             raw_keys,
@@ -2809,9 +2851,27 @@ impl Attention {
             self.n_heads,
             self.n_kv_heads,
             self.head_dim,
-            rope,
-            &vec![offset; b.max(0) as usize],
+            rope(),
+            &offsets,
         )
+        .map(|(q, k, v)| (q, k, v, None))
+    }
+
+    /// Whether a prefill's attention can run over its padded head buffers
+    /// ([`mlxcel_core::causal_attention_rows`]): the plain causal call
+    /// [`Self::attend`] would make (no mask array, and a sliding window, if
+    /// any, covering the padded length) over exactly the chunk's own keys.
+    fn padded_attention_applies(
+        &self,
+        bufs: &mlxcel_core::layers::PaddedHeads,
+        mask: Option<&MlxArray>,
+        keys: &MlxArray,
+        l: i32,
+    ) -> bool {
+        let padded_len = mlxcel_core::array_shape(&bufs.key_buf)[2];
+        mlxcel_core::array_shape(keys)[2] == l
+            && trim_mask_to_keys(mask, keys, l).is_none()
+            && (self.window_size <= 0 || padded_len <= self.window_size)
     }
 
     #[allow(clippy::too_many_arguments)]

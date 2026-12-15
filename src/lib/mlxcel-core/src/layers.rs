@@ -1604,6 +1604,106 @@ pub fn head_norm_rope_batched(
     }
 }
 
+/// [`head_norm_rope_batched`]'s outputs for a prefill chunk, each also held
+/// in the whole buffer it was written into: `L` rounded up to the CUDA prefill
+/// attention bucket, keys and values zero past `L`.
+pub struct PaddedHeads {
+    /// `[B, H, L, D]` leading slices of the buffers, the usual outputs.
+    pub queries: UniquePtr<MlxArray>,
+    pub keys: UniquePtr<MlxArray>,
+    pub values: UniquePtr<MlxArray>,
+    /// The buffers, `[B, H, bucket, D]`.
+    pub query_buf: UniquePtr<MlxArray>,
+    pub key_buf: UniquePtr<MlxArray>,
+    pub value_buf: UniquePtr<MlxArray>,
+}
+
+/// [`head_norm_rope_batched`] for a prefill chunk (`L > 1`) whose length is
+/// not already a whole prefill attention bucket, with the padded buffers
+/// kept ([`PaddedHeads`]). A causal attention call over the buffers
+/// ([`crate::causal_attention_rows`]) then gives the first `L` rows exactly
+/// without copying q, k and v into padded buffers of its own. `None` where
+/// [`head_norm_rope_batched`] would be, and when there is nothing to pad.
+///
+/// Used by: Gemma 4 (`Attention::forward`, a fresh prefill)
+#[allow(clippy::too_many_arguments)]
+pub fn head_norm_rope_padded(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    q_norm: &RMSNorm,
+    k_norm: &RMSNorm,
+    v_eps: Option<f32>,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rope: HeadRope<'_>,
+    offsets: &[i32],
+) -> Option<PaddedHeads> {
+    static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if q_norm.keep_input_dtype
+        || k_norm.keep_input_dtype
+        || q_norm.eps != k_norm.eps
+        || !head_norm_rope_enabled()
+        || !padded_heads_enabled()
+        || !gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+    {
+        return None;
+    }
+    let offsets = crate::rope_offsets_array(offsets);
+    let (rope_dims, base, scale, freqs, use_freqs) = match rope {
+        HeadRope::Base { dims, base, scale } => (dims, base, scale, &*q_norm.weight, false),
+        HeadRope::Freqs(freqs) => (head_dim, 1.0, 1.0, freqs, true),
+    };
+    let mut out: [UniquePtr<MlxArray>; 6] = std::array::from_fn(|_| UniquePtr::null());
+    let [q_out, k_out, v_out, q_buf, k_buf, v_buf] = &mut out;
+    match ffi::head_norm_rope_padded(
+        q,
+        k,
+        v,
+        &q_norm.weight,
+        &k_norm.weight,
+        q_norm.eps,
+        v_eps.unwrap_or(0.0),
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dims,
+        base,
+        scale,
+        &offsets,
+        freqs,
+        use_freqs,
+        v_eps.is_some(),
+        q_out,
+        k_out,
+        v_out,
+        q_buf,
+        k_buf,
+        v_buf,
+    ) {
+        Ok(true) => {
+            let [queries, keys, values, query_buf, key_buf, value_buf] = out;
+            Some(PaddedHeads {
+                queries,
+                keys,
+                values,
+                query_buf,
+                key_buf,
+                value_buf,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `MLXCEL_PADDED_PREFILL_HEADS=0` turns [`head_norm_rope_padded`] off, for
+/// A/B runs against the attention call padding q, k and v itself.
+fn padded_heads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MLXCEL_PADDED_PREFILL_HEADS").as_deref() != Ok("0"))
+}
+
 /// `(residual + norm1(h), norm2(residual + norm1(h)))` in one CUDA kernel, the
 /// Gemma post-attention norm, residual add and pre-feed-forward norm. `None`
 /// when the kernel cannot run or the inputs are not eligible (non-CUDA
