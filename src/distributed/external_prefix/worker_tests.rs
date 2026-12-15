@@ -318,11 +318,13 @@ fn a_restore_past_its_deadline_mid_fetch_keeps_nothing() {
 #[test]
 fn a_chunk_evicted_between_lookup_and_fetch_ends_the_verified_prefix() {
     let chain = chain();
-    let victim = chain[1].key();
+    let mut victim = Some(chain[1].key());
     let rig = rig_with(
         limits(),
         Some(Box::new(move |store: &mut MemoryAdapter| {
-            store.evict(&victim)
+            if let Some(key) = victim.take() {
+                store.evict(&key);
+            }
         })),
     );
     for (spec, value) in chain.iter().zip([1u8, 2, 3]) {
@@ -341,6 +343,24 @@ fn a_chunk_evicted_between_lookup_and_fetch_ends_the_verified_prefix() {
     assert_eq!(done.chunks.len(), 1);
     assert_eq!(done.chunks[0].index, 0);
     drop(done);
+    at_rest(&rig);
+
+    // A stale lookup must not suppress donation of the missing chunk.
+    // Its neighbors are still stored; only the missing key needs a rewrite.
+    assert!(rig.worker.is_known(&chain[0].key()));
+    assert!(!rig.worker.is_known(&chain[1].key()));
+    assert!(rig.worker.is_known(&chain[2].key()));
+    assert!(publish(&rig, &chain[1], 2));
+    assert!(rig.worker.drain(WAIT));
+    rig.worker
+        .submit_restore(request(&chain, 10, 0))
+        .ok()
+        .unwrap();
+    let repaired = completion(&rig);
+    assert_eq!(repaired.status, RestoreStatus::Ready);
+    assert_eq!(repaired.chunks.len(), 3);
+    assert_eq!(repaired.chunks[1].shards, payloads(&chain[1], 2));
+    drop(repaired);
     at_rest(&rig);
 }
 
