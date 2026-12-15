@@ -270,3 +270,65 @@ fn lone_closes_between_bare_calls_keep_inner_blocks_in_linear_time() {
             .all(|call| call.arguments.contains("<think>x</think>UTC"))
     );
 }
+
+/// Item 1 guard: a call block in an unclosed reasoning block that the final
+/// parse executes makes it read the reply in that block's format, so a
+/// leading bare JSON call is content on both paths, not dropped by the
+/// stream.
+#[test]
+fn bare_json_before_an_executed_reasoning_call_stays_content() {
+    let tools = two_tools();
+    let json = r#"{"name": "get_time", "arguments": {}}"#;
+    let raw = format!(
+        r#"{json}<think>r<tool_call>{{"name": "get_weather", "arguments": {{}}}}</tool_call>"#
+    );
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, json);
+    assert_eq!(names(&calls.unwrap_or_default()), ["get_weather"]);
+}
+
+/// Item 1 guard: the leading-JSON hold is bounded. A reply that opens a
+/// value and keeps it open past the bound streams its text as content
+/// before the end of the stream, and loses none of it.
+#[test]
+fn a_huge_leading_json_value_is_released_past_the_hold_bound() {
+    let tools = two_tools();
+    let raw = format!(
+        r#"{{"name": "get_time", "arguments": {{"tz": "{}"#,
+        "a".repeat((1 << 20) + 4096)
+    );
+    let mut filter = StreamFilter::new().with_bare_function_calls(Some(&tools));
+    let mut streamed = String::new();
+    for chunk in raw.as_bytes().chunks(4096) {
+        let chunk = std::str::from_utf8(chunk).expect("ASCII input");
+        streamed.push_str(filter.feed(chunk).content.as_deref().unwrap_or(""));
+    }
+    assert!(
+        streamed.len() > 1 << 20,
+        "held {} bytes until the end of the stream",
+        raw.len() - streamed.len()
+    );
+    streamed.push_str(filter.flush().content.as_deref().unwrap_or(""));
+    assert_eq!(streamed, raw);
+}
+
+/// Item 4: removing many whitespace-separated thinking markers (lone closes,
+/// or empty blocks) checks the Granite seam without rescanning the growing
+/// whitespace run, so the cleanup stays linear.
+#[test]
+fn many_whitespace_separated_markers_are_removed_in_linear_time() {
+    let tools = two_tools();
+    let call = r#"<tool_call>{"name": "get_time", "arguments": {}}</tool_call>"#;
+    for marker in [" </think>", " <think></think>"] {
+        let raw = format!("{call}{}", marker.repeat((2 << 20) / marker.len()));
+        let started = std::time::Instant::now();
+        let parsed = parse_tool_calls(&raw, Some(&tools));
+        let elapsed = started.elapsed();
+        assert_eq!(names(&parsed.tool_calls), ["get_time"], "{marker:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{marker:?} x {} took {elapsed:?}",
+            (2 << 20) / marker.len()
+        );
+    }
+}

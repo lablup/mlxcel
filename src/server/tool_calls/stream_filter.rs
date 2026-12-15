@@ -904,9 +904,10 @@ pub struct StreamFilter {
     /// Content held because the reply opened with bare JSON on a request
     /// with tools ([`lead_json`], #4067).
     lead_json: Option<lead_json::LeadJson>,
-    /// The filter has entered a tool-call block. The final parse then reads
-    /// the reply in that block's format, never as one bare JSON value, so
-    /// leading JSON is content ([`lead_json`], #4067).
+    /// The filter has entered a tool-call block, or ended the stream on a
+    /// reasoning-block call the final parse executes. The final parse then
+    /// reads the reply in that block's format, never as one bare JSON value,
+    /// so leading JSON is content ([`lead_json`], #4067).
     entered_call: bool,
 }
 
@@ -1699,6 +1700,9 @@ impl StreamFilter {
                 if let Some(hold) = self.reasoning_tool.take() {
                     acc.suppress(hold.positions);
                 }
+                // The final parse executes this block, so it reads the reply
+                // in the block's format and leading JSON is content (#4067).
+                self.entered_call = true;
             }
             Some(false) => self.release_reasoning_tool(acc),
             None => {}

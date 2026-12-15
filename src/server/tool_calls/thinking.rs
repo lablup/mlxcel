@@ -110,10 +110,25 @@ pub(super) fn without_seams(text: &str) -> std::borrow::Cow<'_, str> {
 /// `before` ends inside a Granite wrapper tag, or with a `<response>` and
 /// whitespace, which the block keeps from wrapping what follows it on the
 /// stream.
-fn needs_thinking_seam(before: &str) -> bool {
+///
+/// `visible_end` is `before.trim_end().len()`, which the caller tracks as it
+/// builds `before`: trimming here would rescan a whitespace run that grows
+/// with every removed marker, quadratic in a reply of many whitespace-separated
+/// markers.
+fn needs_thinking_seam(before: &str, visible_end: usize) -> bool {
     use super::wrapper_tags::{GRANITE_CLOSE, GRANITE_OPEN};
     let split = |tag: &str| (2..tag.len()).any(|n| before.ends_with(&tag[..n]));
-    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before.trim_end().ends_with(GRANITE_OPEN)
+    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before[..visible_end].ends_with(GRANITE_OPEN)
+}
+
+/// Append `text` to `out`, moving `visible_end` (the length of `out` without
+/// its trailing whitespace) past the last non-whitespace character it adds.
+fn push_tracked(out: &mut String, visible_end: &mut usize, text: &str) {
+    let visible = text.trim_end().len();
+    if visible > 0 {
+        *visible_end = out.len() + visible;
+    }
+    out.push_str(text);
 }
 
 /// How a [`CallBlocks`] opener's block ends.
@@ -317,6 +332,8 @@ pub(super) fn strip_thinking_with(
         }
         let mut blocks = CallBlocks::new(bare);
         let mut out = String::with_capacity(result.len());
+        // `out.trim_end().len()`, kept as `out` grows ([`needs_thinking_seam`]).
+        let mut visible_end = 0;
         // `result[copied..]` is not in `out` yet; the next markers are
         // searched from `pos`. A found marker is kept while the scan skips
         // the call blocks before it, so many blocks ahead of one marker do
@@ -340,7 +357,7 @@ pub(super) fn strip_thinking_with(
                 pos = end;
                 continue;
             }
-            out.push_str(&result[copied..at]);
+            push_tracked(&mut out, &mut visible_end, &result[copied..at]);
             if is_open {
                 let Some(rel_close) = result[at..].find(close) else {
                     copied = result.len();
@@ -355,9 +372,9 @@ pub(super) fn strip_thinking_with(
                 (copied, pos) = (at + close.len(), at + close.len());
             }
             if let Some(seam) = seam
-                && needs_thinking_seam(&out)
+                && needs_thinking_seam(&out, visible_end)
             {
-                out.push(seam);
+                push_tracked(&mut out, &mut visible_end, seam.encode_utf8(&mut [0; 4]));
             }
         }
         out.push_str(&result[copied..]);

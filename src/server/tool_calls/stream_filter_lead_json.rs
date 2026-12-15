@@ -34,6 +34,14 @@ use super::super::formats;
 use super::super::json_scan::{ValuePush, ValueScanner};
 use super::{Drained, StreamFilter};
 
+/// Longest leading JSON the filter holds back while it is undecided whether
+/// the reply is one bare call, the bound the filter's other holds use
+/// (`MAX_REASONING_TOOL_HOLD_BYTES`, `incremental::MAX_HELD_BYTES`). Past it
+/// the held text is released as content, so a reply that opens a huge or
+/// never-closing value still streams instead of arriving whole at the end.
+/// A whole-reply call longer than this streams its JSON as content.
+const MAX_LEAD_JSON_HOLD_BYTES: usize = 1 << 20;
+
 /// Content held since the reply's first visible byte opened a JSON value.
 pub(super) struct LeadJson {
     text: String,
@@ -47,12 +55,16 @@ pub(super) struct LeadJson {
 
 impl LeadJson {
     /// Append `text` and scan it. Returns `true` once the hold must be
-    /// released: the value ended without being calls, or text other than
-    /// whitespace followed it.
+    /// released: the value ended without being calls, text other than
+    /// whitespace followed it, or the hold outgrew
+    /// [`MAX_LEAD_JSON_HOLD_BYTES`].
     fn push(&mut self, text: &str, positions: usize) -> bool {
         let from = self.text.len();
         self.text.push_str(text);
         self.positions += positions;
+        if self.text.len() > MAX_LEAD_JSON_HOLD_BYTES {
+            return true;
+        }
         let bytes = &self.text.as_bytes()[from..];
         if let Some(member) = self.member
             && let Some(&first) = bytes.iter().find(|b| !b.is_ascii_whitespace())
