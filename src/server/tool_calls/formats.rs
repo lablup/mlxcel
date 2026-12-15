@@ -129,7 +129,29 @@ fn tagged_calls_at(
     close: &str,
     format: ToolCallFormat,
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
+    push_prose: impl FnMut(&mut String, &str),
+) -> ToolCallParseResult {
+    tagged_calls_bounded(text, start, open, close, format, parse, push_prose, |_| {
+        None
+    })
+}
+
+/// [`tagged_calls_at`] where a region can end before its `close`: `bound`
+/// gets the text after a region's `open` and returns where the stream
+/// filter ends that region (a wrapper's close), if anywhere. A region whose
+/// `close` is missing or comes after that point is unterminated, and the
+/// text from that point on is the next prose gap, so `push_prose` drops the
+/// marker that ended it.
+#[allow(clippy::too_many_arguments)]
+fn tagged_calls_bounded(
+    text: &str,
+    start: usize,
+    open: &str,
+    close: &str,
+    format: ToolCallFormat,
+    parse: impl Fn(&str) -> Option<ParsedToolCall>,
     mut push_prose: impl FnMut(&mut String, &str),
+    mut bound: impl FnMut(&str) -> Option<usize>,
 ) -> ToolCallParseResult {
     let prefix = &text[..start];
     let mut tail = &text[start + open.len()..];
@@ -137,38 +159,28 @@ fn tagged_calls_at(
     push_prose(&mut result.content, prefix);
     result.format = Some(format);
     loop {
-        let (body, after) = match tail.split_once(close) {
-            Some(parts) => parts,
-            None => {
+        // The close is searched only up to the bound, so regions the bound
+        // ends keep the scan linear even when no close follows at all.
+        let cut = bound(tail);
+        let closed = tail[..cut.unwrap_or(tail.len())].find(close);
+        let cut = cut.filter(|_| closed.is_none());
+        let (body, after) = match (cut, closed) {
+            (Some(cut), _) => {
+                result
+                    .errors
+                    .push(format!("unterminated tool call: missing {close}"));
+                (None, &tail[cut..])
+            }
+            (None, Some(at)) => (Some(&tail[..at]), &tail[at + close.len()..]),
+            (None, None) => {
                 result
                     .errors
                     .push(format!("unterminated tool call: missing {close}"));
                 break;
             }
         };
-        match parse(body.trim()) {
-            Some(call) => result.tool_calls.push(call),
-            None => {
-                // If an earlier call lost its close marker, recover the last
-                // complete call. Only inspect nested openers after parsing fails
-                // so marker text inside valid string arguments remains literal.
-                let mut blocks = body.rsplit(open);
-                let last = blocks.next().unwrap_or_default();
-                if last.len() != body.len() {
-                    result
-                        .errors
-                        .extend(blocks.map(|_| format!("unterminated tool call: missing {close}")));
-                }
-                if last.len() != body.len()
-                    && let Some(call) = parse(last.trim())
-                {
-                    result.tool_calls.push(call);
-                } else {
-                    result.errors.push(
-                        "invalid tool call: expected a function name and object arguments".into(),
-                    );
-                }
-            }
+        if let Some(body) = body {
+            record_tagged_call(&mut result, body, open, close, &parse);
         }
         if let Some((prose, next)) = after.split_once(open) {
             push_prose(&mut result.content, prose);
@@ -180,6 +192,41 @@ fn tagged_calls_at(
     }
     result.content = result.content.trim().to_string();
     result
+}
+
+/// Parse one terminated region's `body` into `result`, recovering the last
+/// complete call when an earlier one lost its `close`.
+fn record_tagged_call(
+    result: &mut ToolCallParseResult,
+    body: &str,
+    open: &str,
+    close: &str,
+    parse: &impl Fn(&str) -> Option<ParsedToolCall>,
+) {
+    match parse(body.trim()) {
+        Some(call) => result.tool_calls.push(call),
+        None => {
+            // If an earlier call lost its close marker, recover the last
+            // complete call. Only inspect nested openers after parsing fails
+            // so marker text inside valid string arguments remains literal.
+            let mut blocks = body.rsplit(open);
+            let last = blocks.next().unwrap_or_default();
+            if last.len() != body.len() {
+                result
+                    .errors
+                    .extend(blocks.map(|_| format!("unterminated tool call: missing {close}")));
+            }
+            if last.len() != body.len()
+                && let Some(call) = parse(last.trim())
+            {
+                result.tool_calls.push(call);
+            } else {
+                result.errors.push(
+                    "invalid tool call: expected a function name and object arguments".into(),
+                );
+            }
+        }
+    }
 }
 
 /// Parse a single Hermes-format JSON object.
@@ -610,10 +657,17 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
 /// later-family call regions ([`push_qwen_prose`]). Each gap between blocks
 /// is filtered on its own, carrying an open wrapper or region into the next
 /// gap, so no marker is matched across a block the stream suppresses.
+///
+/// A block a `<tool_call>` wraps ends at that wrapper's `</tool_call>`, as
+/// the stream filter's tool-call block does: one whose `</function>` is
+/// missing or comes later is unterminated, and the text after the wrapper
+/// is prose (#4078).
 pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallParseResult> {
-    let mut gap_end = GapEnd::Open;
+    const WRAP_CLOSE: &str = "</tool_call>";
+    let gap_end = std::cell::Cell::new(GapEnd::Open);
     let mut first_gap = true;
-    Some(tagged_calls_at(
+    let mut next_wrap_close: Option<Option<usize>> = None;
+    Some(tagged_calls_bounded(
         text,
         start,
         "<function=",
@@ -625,7 +679,19 @@ pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallP
         },
         |content, gap| {
             let first = std::mem::take(&mut first_gap);
-            gap_end = push_qwen_prose_after(content, gap, gap_end, first);
+            gap_end.set(push_qwen_prose_after(content, gap, gap_end.get(), first));
+        },
+        |tail| {
+            if gap_end.get() != GapEnd::Wrapped {
+                return None;
+            }
+            // The next wrapper close, searched again only once the scan has
+            // passed the cached one, so the text is read forward once.
+            let pos = text.len() - tail.len();
+            if next_wrap_close.is_none_or(|found| found.is_some_and(|at| at < pos)) {
+                next_wrap_close = Some(text[pos..].find(WRAP_CLOSE).map(|rel| pos + rel));
+            }
+            next_wrap_close.flatten().map(|at| at - pos)
         },
     ))
 }

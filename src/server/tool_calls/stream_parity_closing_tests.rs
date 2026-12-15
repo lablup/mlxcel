@@ -106,3 +106,115 @@ fn leading_whitespace_before_a_held_lead_json_value_is_trimmed() {
     assert_eq!(content, "");
     assert_eq!(calls.map(|c| c.len()), Some(1));
 }
+
+/// Stream / non-stream divergences left after #4073 (#4078).
+mod remaining {
+    use super::*;
+
+    /// The three non-streamed shapings of a non-primed tools reply: chat
+    /// content, Responses visible text, Anthropic visible text.
+    fn final_texts(raw: &str, tools: &[Tool]) -> [String; 3] {
+        let (shaped, _) = chat::shape_tool_chat_reply(
+            raw,
+            Some(tools),
+            false,
+            false,
+            crate::server::ReasoningFormat::DeepSeek,
+        );
+        let parsed = parse_tool_calls_with_context(raw, Some(tools), false);
+        let (responses, _) =
+            responses::split_tool_reply_reasoning(raw, Some(&parsed), false, Some(tools));
+        let (anthropic, _) =
+            anthropic::split_tool_visible_reasoning(raw, Some(&parsed), false, Some(tools));
+        [shaped.content, responses, anthropic]
+    }
+
+    /// Item 1: a tagged block that holds no declared call, followed by text
+    /// and a lone close, keeps that text on the non-streamed routes as the
+    /// stream does.
+    #[test]
+    fn an_undeclared_tagged_call_before_a_lone_close_keeps_the_text() {
+        let tools = two_tools();
+        for raw in [
+            "<tool_call><function=nope></tool_call>r</think>A",
+            "<tool_call><function=nope><parameter=x>v</parameter></function></tool_call>r</think>A",
+        ] {
+            let (content, reasoning, calls) = assert_parity(raw, Some(&tools));
+            assert_eq!(content, "rA", "{raw}");
+            assert_eq!(reasoning, "", "{raw}");
+            assert_eq!(calls, Some(Vec::new()), "{raw}");
+            for (route, text) in ["chat", "responses", "anthropic"]
+                .into_iter()
+                .zip(final_texts(raw, &tools))
+            {
+                assert_eq!(text, "rA", "{route}: {raw}");
+            }
+        }
+        // The wrapper ends the block without `</function>` whether or not
+        // the name is declared or a lone close follows, and a later block
+        // still parses.
+        for (raw, want, calls) in [
+            ("<tool_call><function=get_time>{}</tool_call>rA", "rA", 0),
+            ("<tool_call><function=nope></tool_call>rA", "rA", 0),
+            (
+                "x<tool_call><function=nope></tool_call>y<tool_call><function=get_time>{}</function></tool_call>z",
+                "xyz",
+                1,
+            ),
+        ] {
+            let (content, _, parsed) = assert_parity(raw, Some(&tools));
+            assert_eq!(content, want, "{raw}");
+            assert_eq!(parsed.map(|c| c.len()), Some(calls), "{raw}");
+            for (route, text) in ["chat", "responses", "anthropic"]
+                .into_iter()
+                .zip(final_texts(raw, &tools))
+            {
+                assert_eq!(text, want, "{route}: {raw}");
+            }
+        }
+    }
+
+    /// Item 1 bound: wrapped blocks with no `</function>` anywhere, or no
+    /// `</tool_call>` anywhere, are each read forward once.
+    #[test]
+    fn many_unterminated_wrapped_blocks_parse_in_linear_time() {
+        let tools = two_tools();
+        for unit in [
+            "<tool_call><function=nope></tool_call>a",
+            "<tool_call><function=get_time>{}</function>a",
+        ] {
+            let raw = unit.repeat(20_000);
+            let started = std::time::Instant::now();
+            let _ = parse_tool_calls_with_context(&raw, Some(&tools), false);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{unit}: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// Item 2: leading whitespace before plain prose on a request with tools
+    /// is trimmed by the final path and dropped by the stream, with each of
+    /// its positions reported once (`streamed` asserts the count).
+    #[test]
+    fn leading_whitespace_before_prose_with_tools_is_trimmed() {
+        let tools = two_tools();
+        for (raw, want) in [
+            ("  hello", "hello"),
+            ("\n\n hello world ", "hello world"),
+            (" \t hi\n there", "hi\n there"),
+            ("<think>r</think>  hello", "hello"),
+            ("   ", ""),
+        ] {
+            let (content, _, _) = assert_parity(raw, Some(&tools));
+            assert_eq!(content, want, "{raw:?}");
+            for (route, text) in ["chat", "responses", "anthropic"]
+                .into_iter()
+                .zip(final_texts(raw, &tools))
+            {
+                assert_eq!(text, want, "{route}: {raw:?}");
+            }
+        }
+    }
+}
