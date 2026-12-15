@@ -759,9 +759,13 @@ impl BatchScheduler {
         // boundary. This single eval covers the whole batch, so an MLX C++ throw
         // (graph-cache abort, allocation failure) fails every sequence in this
         // cohort with the error instead of aborting the process.
-        if let Err(msg) =
-            self.record_eval_outcome(mlxcel_core::try_eval(&raw_logits).map_err(|e| e.to_string()))
-        {
+        // The cohort's pool writes are queued behind the logits first, so
+        // their encoding overlaps the forward instead of following the draw.
+        let evaluated = self
+            .engine
+            .queue_prefill_and_pool_writes(&raw_logits)
+            .and_then(|()| mlxcel_core::try_eval(&raw_logits).map_err(|e| e.to_string()));
+        if let Err(msg) = self.record_eval_outcome(evaluated) {
             for seq in seqs {
                 self.abort_sequence(seq, &msg);
             }

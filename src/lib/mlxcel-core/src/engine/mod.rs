@@ -562,6 +562,19 @@ impl<M: LanguageModel> Engine<M> {
         outcomes
     }
 
+    /// Queue a prefill forward's `logits` and then the paged pool's slab
+    /// writes, without waiting. The host encodes the writes while the GPU
+    /// still runs the forward, so the caller's wait on the logits ends with
+    /// them already queued; scheduled after the first-token draw, their
+    /// encoding (4 to 8 ms for a 31-row Gemma 4 31B cohort on a B200) ran
+    /// with the GPU idle. The writes queue behind the logits, so the wait on
+    /// the logits does not include them.
+    pub fn queue_prefill_and_pool_writes(&self, logits: &MlxArray) -> Result<(), String> {
+        crate::try_async_eval(logits).map_err(|e| e.to_string())?;
+        self.schedule_pool_writes();
+        Ok(())
+    }
+
     /// Queue the paged pool's pending slab writes (a prefill's KV) for
     /// evaluation, so the next decode step does not evaluate them and can
     /// replay a decode graph (`PagedBlockPool::schedule_slab_writes`).
