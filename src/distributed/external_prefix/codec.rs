@@ -102,7 +102,7 @@ impl Layout {
         bytes
     }
 
-    fn shard_payload_bytes(&self) -> Result<usize> {
+    pub(super) fn shard_payload_bytes(&self) -> Result<usize> {
         ensure!(
             self.layers > 0 && self.layers as usize <= MAX_LAYERS,
             "layer limit"

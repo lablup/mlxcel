@@ -62,13 +62,25 @@ pub(crate) struct ExternalPrefixRuntime {
 }
 
 impl ExternalPrefixRuntime {
-    /// Open the filesystem tier named by `config` and start its worker.
+    /// Open the configured external tier and start its worker.
     pub(crate) fn open(
         config: ExternalPrefixConfig,
         identity: ModelIdentity,
         geometry: PoolGeometry,
         metrics: Arc<ExternalPrefixMetrics>,
     ) -> anyhow::Result<Arc<Self>> {
+        if config.mooncake {
+            #[cfg(not(unix))]
+            anyhow::bail!("Mooncake Store requires a Unix socket");
+            #[cfg(unix)]
+            {
+                let layout = runtime_layout(geometry, config.chunk_tokens)?;
+                let adapter =
+                    crate::distributed::external_prefix::mooncake::Mooncake::new(&config, layout)?;
+                tracing::info!("External prefix tier: Mooncake Store TCP, registered host staging");
+                return Self::with_adapter(config, identity, geometry, Box::new(adapter), metrics);
+            }
+        }
         let limits = FsLimits {
             quota_bytes: config.quota_bytes,
             ttl: config.ttl,
