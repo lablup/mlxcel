@@ -31,7 +31,8 @@ use super::function_tags::later_family_region_end;
 use super::granite_native::{
     BlockEnd, ENCLOSING_BLOCKS, NextMatch, TOOL_CALL_LIST, block_end, region_end,
 };
-use super::parser::{THINKING_MARKER_PAIRS, has_inkling_primed_boundary};
+use super::parser::{THINKING_MARKER_PAIRS, bare_call_spans, has_inkling_primed_boundary};
+use crate::server::types::request::Tool;
 
 /// The seam character a reply gets when it does not contain it already.
 const DEFAULT_SEAM: char = '\u{FDD0}';
@@ -423,9 +424,26 @@ pub(super) fn lone_close_ends_block(text: &str, primed: bool, bare: BareSpans<'_
 /// `<think>` before it, outside call blocks unless `primed`, and only while
 /// [`lone_close_ends_block`] holds. The routes' raw reasoning fallback reads
 /// the reasoning up to it, so the two cannot disagree (#4067).
-pub(crate) fn lone_think_close(text: &str, primed: bool) -> Option<usize> {
+///
+/// `tools` are the request's tools when it parses tool calls: the bare call
+/// blocks the stream filter enters for them count as call blocks, as in the
+/// final parse, so a bare block the parse rejects (an undeclared name) does
+/// not turn its markup into reasoning (#4072).
+pub(crate) fn lone_think_close(text: &str, primed: bool, tools: Option<&[Tool]>) -> Option<usize> {
     let (open, close) = THINKING_MARKER_PAIRS[0];
-    let bare = BareSpans::default();
+    // A primed reply ends at its first close wherever it is, so it needs no
+    // spans (and its replay would record none).
+    let spans = if primed {
+        Vec::new()
+    } else {
+        bare_call_spans(
+            text,
+            tools,
+            false,
+            crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
+        )
+    };
+    let bare = BareSpans::new(&spans);
     if !lone_close_ends_block(text, primed, bare) {
         return None;
     }

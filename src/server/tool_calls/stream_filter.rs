@@ -1748,12 +1748,18 @@ impl StreamFilter {
         // Only the reply's first visible text, or text after a held JSON
         // value's start, can go to the lead-JSON hold (#4067); everything
         // else is written straight into the output.
-        let drop_ws = self.hold_ws_after_call && !self.content_started;
+        // A value that opens the lead-JSON hold is the reply's first visible
+        // text too: the hold is released as content, or dropped as a call,
+        // and either way the non-streamed content trims the whitespace in
+        // front of it, so it is dropped here, as after a call (#4072).
+        let lead_json = self.lead_json_possible();
+        let opens_lead_json =
+            lead_json && self.lead_json.is_none() && self.buffer[..n].starts_with(['{', '[']);
+        let drop_ws = (self.hold_ws_after_call || opens_lead_json) && !self.content_started;
         if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);
         }
-        let lead_json = self.lead_json_possible();
         let mut held = String::new();
         let mut positions = 0;
         let out = if lead_json {

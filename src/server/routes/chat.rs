@@ -2734,7 +2734,7 @@ fn chunk_carries_content(chunk: &ChatCompletionChunk) -> bool {
 }
 
 /// Shape the displayed channels and extract calls from the same complete reply.
-fn shape_tool_chat_reply(
+pub(crate) fn shape_tool_chat_reply(
     raw: &str,
     tools: Option<&[crate::server::types::request::Tool]>,
     primed: bool,

@@ -2210,3 +2210,6 @@ mod thinking_residuals;
 
 #[path = "stream_parity_followup_tests.rs"]
 mod followup;
+
+#[path = "stream_parity_closing_tests.rs"]
+mod closing;
