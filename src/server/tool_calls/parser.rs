@@ -1058,7 +1058,7 @@ fn owner_content(content: String) -> String {
 /// stream, so the thinking pass keeps it. Only a reply that has both a bare
 /// opener and a thinking marker is replayed. A Qwen4 reply under tool-call
 /// provenance has no bare calls.
-fn bare_call_spans(
+pub(super) fn bare_call_spans(
     raw: &str,
     tools: Option<&[Tool]>,
     primed: bool,

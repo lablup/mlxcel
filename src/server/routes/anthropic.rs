@@ -592,6 +592,10 @@ fn non_stream_messages(
     } else {
         None
     };
+    // The raw reasoning fallback replays the bare call spans the parse saw,
+    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
+    // same parse scope (#4072).
+    let split_scope = parse_tools.then(|| shaping.parse_scope());
     let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
         super::responses::split_tool_reply_reasoning(
             output,
@@ -615,6 +619,7 @@ fn non_stream_messages(
                 .filter(|_| parse_tools),
         )
     };
+    drop(split_scope);
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = &mut reasoning_text {
         shaping.unmask_in_place(reasoning);
@@ -1222,34 +1227,13 @@ pub(crate) fn split_tool_visible_reasoning(
     primed_open_thinking: bool,
     tools: Option<&[crate::server::types::request::Tool]>,
 ) -> (String, Option<String>) {
-    let holds_calls = tools.is_some() && parsed.is_some_and(|p| !p.tool_calls.is_empty());
-    let reasoning = parsed
-        .and_then(|p| p.reasoning_content.clone())
-        .or_else(|| {
-            super::chat::extract_tool_reply_reasoning(raw, primed_open_thinking, tools)
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-        })
-        .or_else(|| {
-            if holds_calls {
-                None
-            } else {
-                super::responses::extract_reasoning_from_raw(raw, primed_open_thinking)
-            }
-        });
-    let visible_source = match parsed {
-        Some(p) => p.content.clone(),
-        None => tool_calls::clean_structural_tokens_with(raw, primed_open_thinking),
-    };
-    // A primed block that never closed is reasoning only, as on the stream.
-    let visible_source =
-        super::chat::strip_unclosed_primed_thinking(visible_source, raw, primed_open_thinking);
-    let visible = if let Some((_, after_close)) = visible_source.split_once("</think>") {
-        after_close.trim_start().to_string()
-    } else {
-        visible_source.trim_start().to_string()
-    };
-    (visible, reasoning)
+    super::responses::split_reply_reasoning(
+        raw,
+        parsed,
+        primed_open_thinking,
+        tools,
+        super::responses::ReasoningSources::ParsedFirst,
+    )
 }
 
 /// [`split_tool_visible_reasoning`] for a reply whose prompt state and tools
@@ -1265,7 +1249,7 @@ pub(crate) fn split_visible_reasoning(
 /// The raw reasoning fallback with a close counted wherever it is.
 #[cfg(test)]
 fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
-    super::responses::extract_reasoning_from_raw(raw, true)
+    super::responses::extract_reasoning_from_raw(raw, true, None)
 }
 
 #[cfg(test)]
