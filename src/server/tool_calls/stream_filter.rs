@@ -901,6 +901,14 @@ pub struct StreamFilter {
     /// ([`spans::bare_call_spans`], #4044); the last one may still be open
     /// (`end == usize::MAX`).
     bare_spans: Option<Vec<std::ops::Range<usize>>>,
+    /// Content held because the reply opened with bare JSON on a request
+    /// with tools ([`lead_json`], #4067).
+    lead_json: Option<lead_json::LeadJson>,
+    /// The filter has entered a tool-call block, or ended the stream on a
+    /// reasoning-block call the final parse executes. The final parse then
+    /// reads the reply in that block's format, never as one bare JSON value,
+    /// so leading JSON is content ([`lead_json`], #4067).
+    entered_call: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1059,6 +1067,8 @@ impl StreamFilter {
             tool_call_close: None,
             granite_list: None,
             bare_spans: None,
+            lead_json: None,
+            entered_call: false,
         }
     }
 
@@ -1289,6 +1299,7 @@ impl StreamFilter {
             && self.held_ws.is_empty()
             && self.harmony_reasoning.held.is_empty()
             && self.reasoning_tool.is_none()
+            && self.lead_json.is_none()
         {
             self.fragment_lengths.clear();
             return FilterOutput::default();
@@ -1322,6 +1333,7 @@ impl StreamFilter {
             }
             self.buffer.clear();
         }
+        self.finish_lead_json(&mut acc);
         // Whitespace still held never reached visible text, so it is trailing
         // whitespace the non-streamed answer (and Harmony body) trims.
         self.take_post_close_gap(&mut acc);
@@ -1479,6 +1491,17 @@ impl StreamFilter {
                     let applied = self.apply_action(action);
                     if applied {
                         self.record_bare_span(before, action, delim_len);
+                    }
+                    if before == FilterState::Content
+                        && matches!(
+                            self.state,
+                            FilterState::ToolCall
+                                | FilterState::InklingInvoke
+                                | FilterState::BareFunction
+                        )
+                    {
+                        self.entered_call = true;
+                        self.release_lead_json(acc);
                     }
                     if granite
                         && before != FilterState::ToolCall
@@ -1677,6 +1700,9 @@ impl StreamFilter {
                 if let Some(hold) = self.reasoning_tool.take() {
                     acc.suppress(hold.positions);
                 }
+                // The final parse executes this block, so it reads the reply
+                // in the block's format and leading JSON is content (#4067).
+                self.entered_call = true;
             }
             Some(false) => self.release_reasoning_tool(acc),
             None => {}
@@ -1719,24 +1745,42 @@ impl StreamFilter {
         // Visible text: the held run belongs in front of it, unless it only
         // follows a tool call with nothing visible before (#2464), where the
         // non-streamed content trims it as leading whitespace.
-        if self.hold_ws_after_call && !self.content_started {
+        // Only the reply's first visible text, or text after a held JSON
+        // value's start, can go to the lead-JSON hold (#4067); everything
+        // else is written straight into the output.
+        let drop_ws = self.hold_ws_after_call && !self.content_started;
+        if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);
+        }
+        let lead_json = self.lead_json_possible();
+        let mut held = String::new();
+        let mut positions = 0;
+        let out = if lead_json {
+            &mut held
         } else {
+            &mut acc.content
+        };
+        if !drop_ws {
             self.post_close_ws = None;
-            acc.content.push_str(&self.held_ws);
-            acc.consumed_positions += self.held_ws_positions;
+            out.push_str(&self.held_ws);
+            positions += self.held_ws_positions;
             self.held_ws.clear();
             self.held_ws_positions = 0;
         }
         self.hold_ws_after_call = false;
         if std::mem::take(&mut self.content_separator) {
-            acc.content.push('\n');
+            out.push('\n');
         }
         let visible = self.buffer[..n].trim_end().len();
-        acc.content.push_str(&self.buffer[..visible]);
-        acc.consumed_positions += self.drain_fragment_lengths(visible);
+        out.push_str(&self.buffer[..visible]);
+        positions += self.drain_fragment_lengths(visible);
         self.buffer.drain(..visible);
+        if lead_json {
+            self.push_visible(held, positions, acc);
+        } else {
+            acc.consumed_positions += positions;
+        }
         self.content_started = true;
         self.muse_boundary = false;
         self.hold_ws(n - visible);
@@ -2664,6 +2708,9 @@ mod granite;
 
 #[path = "stream_filter_spans.rs"]
 mod spans;
+
+#[path = "stream_filter_lead_json.rs"]
+mod lead_json;
 
 pub(crate) use self::spans::bare_call_spans;
 

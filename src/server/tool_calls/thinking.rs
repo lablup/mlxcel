@@ -110,10 +110,25 @@ pub(super) fn without_seams(text: &str) -> std::borrow::Cow<'_, str> {
 /// `before` ends inside a Granite wrapper tag, or with a `<response>` and
 /// whitespace, which the block keeps from wrapping what follows it on the
 /// stream.
-fn needs_thinking_seam(before: &str) -> bool {
+///
+/// `visible_end` is `before.trim_end().len()`, which the caller tracks as it
+/// builds `before`: trimming here would rescan a whitespace run that grows
+/// with every removed marker, quadratic in a reply of many whitespace-separated
+/// markers.
+fn needs_thinking_seam(before: &str, visible_end: usize) -> bool {
     use super::wrapper_tags::{GRANITE_CLOSE, GRANITE_OPEN};
     let split = |tag: &str| (2..tag.len()).any(|n| before.ends_with(&tag[..n]));
-    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before.trim_end().ends_with(GRANITE_OPEN)
+    split(GRANITE_OPEN) || split(GRANITE_CLOSE) || before[..visible_end].ends_with(GRANITE_OPEN)
+}
+
+/// Append `text` to `out`, moving `visible_end` (the length of `out` without
+/// its trailing whitespace) past the last non-whitespace character it adds.
+fn push_tracked(out: &mut String, visible_end: &mut usize, text: &str) {
+    let visible = text.trim_end().len();
+    if visible > 0 {
+        *visible_end = out.len() + visible;
+    }
+    out.push_str(text);
 }
 
 /// How a [`CallBlocks`] opener's block ends.
@@ -269,7 +284,8 @@ pub(super) fn first_close_outside_calls(
 /// inside a tool-call block is call text, as on the stream
 /// ([`first_close_outside_calls`], #4044); a primed reply's reasoning can
 /// mention an unclosed call opener, so there the first close counts
-/// wherever it is.
+/// wherever it is. A reply that primed no block and holds a call block has
+/// its lone closes stripped as markers instead ([`lone_close_ends_block`]).
 ///
 /// `bare` are the bare call blocks the stream filter entered in `text`
 /// ([`BareSpans`]); inside one a thinking marker is call text too (#4044).
@@ -287,7 +303,11 @@ pub(super) fn strip_thinking_with(
     mut bare: BareSpans<'_>,
 ) -> String {
     let mut result = text.to_string();
+    let lone_close_ends_block = lone_close_ends_block(text, primed, bare);
     for &(open, close) in &THINKING_MARKER_PAIRS {
+        if !lone_close_ends_block {
+            break;
+        }
         let bare_close = if primed {
             result.find(close)
         } else {
@@ -302,43 +322,59 @@ pub(super) fn strip_thinking_with(
         }
     }
     for &(open, close) in &THINKING_MARKER_PAIRS {
-        if !result.contains(open) {
+        // A lone close the stream strips as a marker goes in the same pass,
+        // while the bare spans still map onto the text (#4067). Inkling's
+        // close also ends its call and answer messages, which the content
+        // cleanup handles.
+        let lone = !lone_close_ends_block && open != "<|content_thinking|>";
+        if !result.contains(open) && !(lone && result.contains(close)) {
             continue;
         }
         let mut blocks = CallBlocks::new(bare);
         let mut out = String::with_capacity(result.len());
-        // `result[copied..]` is not in `out` yet; the next open marker is
+        // `out.trim_end().len()`, kept as `out` grows ([`needs_thinking_seam`]).
+        let mut visible_end = 0;
+        // `result[copied..]` is not in `out` yet; the next markers are
         // searched from `pos`. A found marker is kept while the scan skips
         // the call blocks before it, so many blocks ahead of one marker do
         // not rescan the text between them for it once per block.
         let (mut copied, mut pos) = (0, 0);
-        let mut next_open: Option<usize> = None;
+        let (mut next_open, mut next_close) = (None, None);
         loop {
-            let at = match next_open {
-                Some(at) if at >= pos => at,
-                _ => match result[pos..].find(open) {
-                    Some(rel) => pos + rel,
-                    None => break,
-                },
+            let open_at = next_at(&result, open, pos, &mut next_open);
+            let close_at = if lone {
+                next_at(&result, close, pos, &mut next_close)
+            } else {
+                None
             };
-            next_open = Some(at);
+            let (at, is_open) = match (open_at, close_at) {
+                (Some(o), Some(c)) if c < o => (c, false),
+                (Some(o), _) => (o, true),
+                (None, Some(c)) => (c, false),
+                (None, None) => break,
+            };
             if let Some(end) = blocks.block_before(&result, pos, at) {
                 pos = end;
                 continue;
             }
-            out.push_str(&result[copied..at]);
-            let Some(rel_close) = result[at..].find(close) else {
-                copied = result.len();
-                break;
-            };
-            let after = at + rel_close + close.len();
-            let rest = &result[after..];
-            let newlines = rest.len() - rest.trim_start_matches(['\n', '\r']).len();
-            (copied, pos) = (after + newlines, after + newlines);
+            push_tracked(&mut out, &mut visible_end, &result[copied..at]);
+            if is_open {
+                let Some(rel_close) = result[at..].find(close) else {
+                    copied = result.len();
+                    break;
+                };
+                let after = at + rel_close + close.len();
+                let rest = &result[after..];
+                let newlines = rest.len() - rest.trim_start_matches(['\n', '\r']).len();
+                (copied, pos) = (after + newlines, after + newlines);
+            } else {
+                // The stream keeps the text on both sides of a lone close.
+                (copied, pos) = (at + close.len(), at + close.len());
+            }
             if let Some(seam) = seam
-                && needs_thinking_seam(&out)
+                && needs_thinking_seam(&out, visible_end)
             {
-                out.push(seam);
+                push_tracked(&mut out, &mut visible_end, seam.encode_utf8(&mut [0; 4]));
             }
         }
         out.push_str(&result[copied..]);
@@ -349,6 +385,56 @@ pub(super) fn strip_thinking_with(
         result = out;
     }
     result
+}
+
+/// The next `needle` of `text` at or after `pos`, searched again only once
+/// the scan has moved past the cached one (`cache`, `Some(None)` when there
+/// is none left), so each needle is read forward once.
+fn next_at(
+    text: &str,
+    needle: &str,
+    pos: usize,
+    cache: &mut Option<Option<usize>>,
+) -> Option<usize> {
+    if cache.is_none_or(|found| found.is_some_and(|at| at < pos)) {
+        *cache = Some(text[pos..].find(needle).map(|rel| pos + rel));
+    }
+    cache.flatten()
+}
+
+/// Whether a close marker with no open before it ends a block the prompt
+/// opened, which removes the text before it.
+///
+/// Always on a primed reply. On a reply whose prompt primed no block, the
+/// stream filter starts in content and strips such a close as a marker,
+/// keeping the text around it (#4067). The final parse does the same once
+/// the reply holds a tool-call block; a reply without one keeps the older
+/// reading of a lone close as the end of a block the prompt opened, for
+/// callers that do not know the prompt's state.
+pub(super) fn lone_close_ends_block(text: &str, primed: bool, bare: BareSpans<'_>) -> bool {
+    primed
+        || CallBlocks::new(bare)
+            .block_before(text, 0, text.len())
+            .is_none()
+}
+
+/// Where the `</think>` that ends a block the prompt opened starts, as
+/// [`strip_thinking_with`] cuts the reply at it: the first close with no
+/// `<think>` before it, outside call blocks unless `primed`, and only while
+/// [`lone_close_ends_block`] holds. The routes' raw reasoning fallback reads
+/// the reasoning up to it, so the two cannot disagree (#4067).
+pub(crate) fn lone_think_close(text: &str, primed: bool) -> Option<usize> {
+    let (open, close) = THINKING_MARKER_PAIRS[0];
+    let bare = BareSpans::default();
+    if !lone_close_ends_block(text, primed, bare) {
+        return None;
+    }
+    let at = if primed {
+        text.find(close)
+    } else {
+        first_close_outside_calls(text, close, bare)
+    }?;
+    (!text[..at].contains(open)).then_some(at)
 }
 
 #[cfg(test)]
@@ -432,17 +518,24 @@ mod tests {
         // Not primed: the close is argument text, so there is none outside.
         assert_eq!(first_close_outside_calls(call, "</think>", none), None);
         assert_eq!(strip_thinking_with(call, None, false, none), call);
-        // A close after the call counts, and a close before it ends the reasoning.
+        // A close after the call is outside it. In a reply that holds a call
+        // it is a stripped marker, as on the stream, before or after the
+        // call (#4067); without a call it still ends a block the prompt
+        // opened.
         let text = format!("{call}x</think>A");
         assert_eq!(
             first_close_outside_calls(&text, "</think>", none),
             Some(call.len() + 1)
         );
-        assert_eq!(strip_thinking_with(&text, None, false, none), "A");
+        assert_eq!(
+            strip_thinking_with(&text, None, false, none),
+            format!("{call}xA")
+        );
         assert_eq!(
             strip_thinking_with(&format!("r</think>{call}"), None, false, none),
-            call
+            format!("r{call}")
         );
+        assert_eq!(strip_thinking_with("r</think>A", None, false, none), "A");
         // Primed: the first close ends the reasoning wherever it is.
         assert_eq!(
             strip_thinking_with(call, None, true, none),

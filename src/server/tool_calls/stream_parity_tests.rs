@@ -22,7 +22,7 @@
 
 use super::StreamFilter;
 use crate::server::tool_calls::{
-    ParsedToolCall, clean_structural_tokens, parse_tool_calls, strip_answer_wrapper,
+    ParsedToolCall, clean_structural_tokens_with, parse_tool_calls, strip_answer_wrapper,
 };
 use crate::server::types::request::{FunctionDefinition, Tool};
 
@@ -121,7 +121,7 @@ fn streamed_with(
 }
 
 /// What a non-streaming client receives for the same text: the route's
-/// `clean_structural_tokens` on a no-tools request, `parse_tool_calls`
+/// `clean_structural_tokens_with` on a no-tools request, `parse_tool_calls`
 /// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
 /// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
 /// gets the request's tools as the streaming filter does (#4044).
@@ -156,7 +156,11 @@ fn non_streamed_plain(
         crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
             .unwrap_or_default();
     match tools {
-        None => (clean_structural_tokens(raw), filter_reasoning, None),
+        None => (
+            clean_structural_tokens_with(raw, false),
+            filter_reasoning,
+            None,
+        ),
         Some(tools) => {
             let parsed = parse_tool_calls(raw, Some(tools));
             let reasoning = parsed.reasoning_content.clone().unwrap_or(filter_reasoning);
@@ -2203,3 +2207,6 @@ mod divergence;
 
 #[path = "stream_parity_thinking_tests.rs"]
 mod thinking_residuals;
+
+#[path = "stream_parity_followup_tests.rs"]
+mod followup;
