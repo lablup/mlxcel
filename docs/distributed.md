@@ -843,6 +843,69 @@ The front serves chat and text completions only. `POST /v1/responses` returns
 a 400 that says to send Responses API requests, background mode included, to a
 serving node; see [`responses-api.md`](responses-api.md#serving-roles).
 
+### Optional NIXL host handoff
+
+The default provider, `tcp`, needs no Python installation. The optional
+provider changes only the KV payload path between native prefill and decode
+workers. It is a correctness profile for a **single trusted host**, not a
+performance mode. Each transfer starts two short-lived Python processes.
+
+**Trust boundary:** the cluster handshake and encrypted frame suite protect
+the control messages, including the registration descriptor. They do **not**
+authenticate or encrypt UCX traffic. Only run this profile where all local
+processes and cluster members are trusted and isolated from other tenants.
+The registration metadata grants access to memory; do not log or forward
+it. A payload digest detects corruption, not a malicious cluster member.
+
+Use the [three-process localhost example](CONTINUOUS_BATCHING.md#example-three-processes-on-localhost)
+with the same checkpoint and paged storage on both workers. Keep the router
+unchanged. Use numeric loopback addresses for all role connections, a shared
+cluster secret file and the default encrypted frame suite. Set these on the
+prefill and decode processes:
+
+```bash
+export MLXCEL_NIXL_PYTHON=/opt/nixl/bin/python
+export MLXCEL_HANDOFF_PROVIDER=nixl
+```
+
+Point to the absolute interpreter path **inside** a dedicated virtual
+environment. The helper runs with isolated Python and a clean environment.
+The pinned profile uses Linux aarch64, CPython 3.12, `nixl-cu13==1.6.0`,
+NumPy 2.2.6 and PyTorch 2.10.0+cpu. The helper checks the mapped UCX plugin
+and libucp 1.23.0 against the SHA-256 values in
+`scripts/nixl_handoff.py` before registering memory. A different build,
+including a different wheel for the same release, can fail these checks.
+
+- `nixl` requires a matching peer. `prefer-nixl` permits TCP when negotiating
+  with a TCP-only worker of this release or when the payload exceeds the
+  NIXL limit but fits the TCP limit. Upgrade both workers before opting in.
+  Neither mode retries a failed registration or partial read over TCP.
+- The grant binds the transport peer, receiver epoch, request, attempt,
+  layout, payload size and digests. The receiver allows one outstanding
+  registered transfer, at most 64 MiB and subject to the existing frame,
+  cache and aggregate admission limits. This bounds payload bytes, not RSS.
+- After the source device fence, serialized host bytes pass through a pipe
+  into a registered DRAM buffer. The receiver issues a UCX READ into a second
+  DRAM buffer (`UCX_TLS=tcp,cuda_copy`, `UCX_NET_DEVICES=lo`). Only after
+  completion does the helper deregister and pipe bytes back to the worker.
+  The worker validates the grant and digest, restores KV and synchronizes
+  before acknowledging import and scheduling decode. This is neither RDMA
+  nor direct GPU transfer.
+- A cancelled read retains its budget while draining. The receiver discards
+  late data and reaps a timed-out reader before returning capacity. The
+  source holds its registration until import acknowledgement or kills
+  the helper on failure. It waits for exit before the next registration.
+  No helper buffers are pooled. After failure,
+  retry as a new request, not by replaying a descriptor.
+
+To check the effective path, run the same deterministic completion with
+`tcp` and `nixl`. Temporarily enable
+`RUST_LOG=info,mlxcel::distributed::disaggregated::native_handoff=debug`
+on decode. Compare the output and the byte count and BLAKE3 digest in
+`native KV restored`; expect `tcp` then `nixl-ucx-tcp-lo-dram`. Keep these
+logs private: matching digests can reveal repeated inputs. A restore log
+alone does not establish that the request completed.
+
 ### Security and trust model
 
 The disaggregated role-transport connections (router to prefill, prefill to decode, and every result frame back to the router) authenticate with the same [cluster secret](#cluster-authentication) as the pipeline roles (issue #2655): every `--node-role prefill`, `decode` and `router` process must be given the secret and refuses to start without one, a peer holding a different secret is rejected at connect time, and a raw TCP client that skips the handshake never gets a frame to a role's receive loop. Every frame on those connections is then encrypted and authenticated with keys derived from the handshake (issue #2656, see [Threat model and per-frame protection](#threat-model-and-per-frame-protection)); there is no TLS. The entire disaggregated cluster, including the router's client-facing HTTP port and all internal role-transport ports, should still run inside a trusted network segment or behind a network isolation boundary (VPC security group, firewall rule, or Kubernetes NetworkPolicy) that prevents untrusted callers from reaching the internal ports; the secret keeps outsiders off the role ports, it does not replace the isolation.

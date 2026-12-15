@@ -737,7 +737,7 @@ impl ServingCoordinator {
                             feedback,
                             bytes: bytes.into(),
                         }
-                        .send(self.transport(), &decode_peer, &mut inbox)
+                        .send(self.transport(), &decode_peer, &mut inbox, endpoint.policy)
                         .await
                     } else {
                         self.forward_handoff_to(&decode_peer, &meta, &bytes).await
@@ -834,7 +834,9 @@ impl ServingCoordinator {
     // that path cannot answer probes and would stall P until its timeout.
     async fn reject_unsupported_handoffs(&self) -> Result<()> {
         while let Ok((peer, frame)) = self.transport.recv().await {
-            if let Ok(Control::Probe(attempt)) = Control::decode(frame) {
+            if let Ok(Control::Probe(attempt) | Control::BulkProbe(attempt, ..)) =
+                Control::decode(frame)
+            {
                 self.native_reply(&peer, Control::Reject(attempt)).await;
             }
         }
@@ -855,6 +857,7 @@ impl ServingCoordinator {
         streams: &mut Vec<(mlxcel_core::cache::SequenceId, DecodeStream)>,
         peer: String,
         frame: TransportMessage,
+        from_nixl: bool,
     ) {
         if let TransportMessage::Control {
             ref operation,
@@ -874,6 +877,11 @@ impl ServingCoordinator {
             let Ok((ticket, metadata)) = leases.metadata(&peer, tensor_id) else {
                 return;
             };
+            if leases.uses_nixl(ticket) != from_nixl {
+                self.native_reply(&peer, Control::Reject(ticket.attempt))
+                    .await;
+                return;
+            }
             let import = leases.import(
                 &peer,
                 &metadata,
@@ -892,6 +900,9 @@ impl ServingCoordinator {
                         tx,
                         Some((prompt, header.feedback)),
                     )?;
+                    if from_nixl {
+                        mlxcel_core::synchronize_default();
+                    }
                     Ok((
                         id,
                         DecodeStream {
@@ -949,7 +960,18 @@ impl ServingCoordinator {
                 }
             }
         } else {
-            match leases.handle(&peer, frame) {
+            let control = match Control::decode(frame) {
+                Ok(Control::Read(ticket, desc)) => {
+                    if let Err(e) = leases.start(&peer, ticket, desc) {
+                        tracing::warn!("NIXL read rejected: {e}");
+                        self.native_reply(&peer, Control::Reject(ticket.attempt))
+                            .await;
+                    }
+                    return;
+                }
+                other => other,
+            };
+            match control.and_then(|c| leases.control(&peer, c)) {
                 Ok(reply) => {
                     if let Control::Status(ticket, Phase::Cancelled) = &reply
                         && let Some(i) = streams.iter().position(|(_, s)| {
@@ -1009,6 +1031,26 @@ impl ServingCoordinator {
                     }
                     if streams.is_empty() { continue; }
                 }
+                (peer, ticket, result) = async {
+                    leases.as_mut().expect("native branch").completion().await
+                }, if leases.is_some() && intake_result.is_none() => {
+                    let leases = leases.as_mut().expect("native branch");
+                    match result {
+                        Ok(bytes) => {
+                            self.handle_native_frame(
+                                scheduler, leases, &mut streams, peer, ticket.payload(bytes), true,
+                            ).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("NIXL read failed: {e}");
+                            let _ = leases.transition(
+                                &peer, ticket, Phase::Cancelled, std::time::Instant::now(),
+                            );
+                            self.native_reply(&peer, Control::Reject(ticket.attempt)).await;
+                        }
+                    }
+                    if streams.is_empty() { continue; }
+                }
                 // Keep receiving cancellations even at the batch limit.
                 packet = self.transport.recv(), if leases.is_some() && intake_result.is_none() => {
                     let Ok((peer, frame)) = packet else {
@@ -1016,7 +1058,7 @@ impl ServingCoordinator {
                         continue;
                     };
                     let leases = leases.as_mut().expect("native branch");
-                    self.handle_native_frame(scheduler, leases, &mut streams, peer, frame).await;
+                    self.handle_native_frame(scheduler, leases, &mut streams, peer, frame, false).await;
                     if streams.is_empty() { continue; }
                 }
                 handoff = &mut incoming, if leases.is_none() && intake_result.is_none() && scheduler.can_admit_handoff() => {
@@ -1410,6 +1452,7 @@ pub(crate) fn serve_prefill_role_networked_blocking(
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,
                 max_frame: bind.max_frame_size,
+                policy: super::nixl::Policy::configured(&bind)?,
             })
         } else {
             None
@@ -1461,6 +1504,7 @@ pub(crate) fn serve_decode_role_networked_blocking(
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,
                 max_frame: bind.max_frame_size,
+                policy: super::nixl::Policy::configured(&bind)?,
             })
         } else {
             None
