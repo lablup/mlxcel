@@ -325,6 +325,25 @@ impl CacheEntry {
         }
     }
 
+    /// [`Self::evict_one_retired_block`] until `want_bytes` are freed, in one
+    /// pass over the parked set (see `DetachedPagedCacheSet::evict_retired_blocks`).
+    pub(crate) fn evict_retired_blocks(
+        &self,
+        unanchored_only: bool,
+        want_bytes: usize,
+    ) -> Vec<(mlxcel_core::cache::PagedBlockId, usize)> {
+        let mut guard = match self.detached.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.peek_mut() {
+            Some(DetachedKvSet::Paged(set)) => {
+                set.evict_retired_blocks(unanchored_only, want_bytes)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether this entry can be adopted at a partial block-aligned prefix
     /// even when APC is off (issue #3256: paged sliding-window entries clone
     /// at any block boundary whose sliding window is still held).

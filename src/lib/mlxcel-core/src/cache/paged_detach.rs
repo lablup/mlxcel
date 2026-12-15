@@ -191,6 +191,49 @@ impl DetachedPagedCacheSet {
         &mut self,
         unanchored_only: bool,
     ) -> Option<(PagedBlockId, usize)> {
+        let (block_id, freed_bytes) = self.take_oldest_retired_block(unanchored_only)?;
+        self.forget_retained(&[block_id], freed_bytes);
+        Some((block_id, freed_bytes))
+    }
+
+    /// [`Self::evict_one_retired_block`] repeated until `want_bytes` are
+    /// freed, a block frees nothing, or no eligible block is left. Returns
+    /// the blocks in eviction order with the bytes each freed, the same
+    /// blocks the one-block call would give one call at a time.
+    ///
+    /// `retained_blocks` is filtered once for the whole batch: filtering it
+    /// per block made trimming a 4096-token donation quadratic (65 ms for
+    /// Gemma 4 31B, while the GPU waited for the next step).
+    pub fn evict_retired_blocks(
+        &mut self,
+        unanchored_only: bool,
+        want_bytes: usize,
+    ) -> Vec<(PagedBlockId, usize)> {
+        let mut evicted = Vec::new();
+        let mut freed_total = 0usize;
+        while freed_total < want_bytes {
+            let Some((block_id, freed_bytes)) = self.take_oldest_retired_block(unanchored_only)
+            else {
+                break;
+            };
+            evicted.push((block_id, freed_bytes));
+            freed_total = freed_total.saturating_add(freed_bytes);
+            if freed_bytes == 0 {
+                break;
+            }
+        }
+        let ids: Vec<PagedBlockId> = evicted.iter().map(|&(id, _)| id).collect();
+        self.forget_retained(&ids, freed_total);
+        evicted
+    }
+
+    /// Remove the block [`Self::evict_one_retired_block`] would evict from
+    /// its layer's retired list, without touching `retained_blocks` or
+    /// `real_pool_bytes`.
+    fn take_oldest_retired_block(
+        &mut self,
+        unanchored_only: bool,
+    ) -> Option<(PagedBlockId, usize)> {
         let block_size = self.paged_layout.block_size.max(1);
         let find_oldest =
             |skip_anchored: bool, skip_first_anchor: bool| -> Option<(usize, usize)> {
@@ -238,7 +281,6 @@ impl DetachedPagedCacheSet {
                     .copied()
                     .unwrap_or(0)
             });
-        self.forget_retained(&[block_id], freed_bytes);
         Some((block_id, freed_bytes))
     }
 
