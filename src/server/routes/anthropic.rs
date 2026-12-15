@@ -592,6 +592,10 @@ fn non_stream_messages(
     } else {
         None
     };
+    // The raw reasoning fallback replays the bare call spans the parse saw,
+    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
+    // same parse scope (#4072).
+    let split_scope = parse_tools.then(|| shaping.parse_scope());
     let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
         super::responses::split_tool_reply_reasoning(
             output,
@@ -615,6 +619,7 @@ fn non_stream_messages(
                 .filter(|_| parse_tools),
         )
     };
+    drop(split_scope);
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = &mut reasoning_text {
         shaping.unmask_in_place(reasoning);

@@ -545,16 +545,22 @@ async fn non_stream_create_response(
     } else {
         None
     };
-    let (mut visible_text, mut reasoning_text) = split_tool_reply_reasoning(
-        parse_text,
-        parsed_tools.as_ref(),
-        primed_open_thinking,
-        translated
-            .chat_request
-            .tools
-            .as_deref()
-            .filter(|_| parse_tools),
-    );
+    // The raw reasoning fallback replays the bare call spans the parse saw,
+    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
+    // same parse scope (#4072).
+    let (mut visible_text, mut reasoning_text) = {
+        let _scope = parse_tools.then(|| shaping.parse_scope());
+        split_tool_reply_reasoning(
+            parse_text,
+            parsed_tools.as_ref(),
+            primed_open_thinking,
+            translated
+                .chat_request
+                .tools
+                .as_deref()
+                .filter(|_| parse_tools),
+        )
+    };
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = reasoning_text.as_mut() {
         shaping.unmask_in_place(reasoning);
