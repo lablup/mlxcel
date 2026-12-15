@@ -1748,14 +1748,16 @@ impl StreamFilter {
         // Only the reply's first visible text, or text after a held JSON
         // value's start, can go to the lead-JSON hold (#4067); everything
         // else is written straight into the output.
-        // A value that opens the lead-JSON hold is the reply's first visible
-        // text too: the hold is released as content, or dropped as a call,
-        // and either way the non-streamed content trims the whitespace in
-        // front of it, so it is dropped here, as after a call (#4072).
+        // On a request with tools the final parse trims the reply, so the
+        // whitespace in front of its first visible text is dropped here, as
+        // after a call (#4078), including before a value that opens the
+        // lead-JSON hold (#4072). Without tools it is kept: the no-tools
+        // filter also renders plain replies verbatim
+        // (`reasoning_display::render_full`), and the disaggregated router's
+        // stream keeps it the same way (#2715).
         let lead_json = self.lead_json_possible();
-        let opens_lead_json =
-            lead_json && self.lead_json.is_none() && self.buffer[..n].starts_with(['{', '[']);
-        let drop_ws = (self.hold_ws_after_call || opens_lead_json) && !self.content_started;
+        let drop_ws =
+            (self.hold_ws_after_call || self.bare_function_calls) && !self.content_started;
         if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);
