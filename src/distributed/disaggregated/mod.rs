@@ -33,6 +33,7 @@ pub mod coordinator;
 pub mod decode_scheduler;
 pub mod handoff_impl;
 mod native_handoff;
+mod nixl;
 pub(crate) use native_handoff::Checkpoint;
 pub mod prefill_scheduler;
 pub mod request_router;
