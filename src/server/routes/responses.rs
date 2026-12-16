@@ -478,6 +478,12 @@ async fn non_stream_create_response(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let slot = state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
@@ -518,7 +524,7 @@ async fn non_stream_create_response(
     // Qwen4 (#3796): only control-produced thinking markers are structural;
     // the shaping below reads a masked reply and its outputs are unmasked.
     let shaping = crate::server::qwen4_output_markers::ShapingText::new(
-        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        think_controls.as_ref(),
         &state.tokenizer,
         &result.generated_token_ids,
         &result.text,
@@ -844,7 +850,9 @@ fn translate_error_to_response(err: ResponsesTranslateError) -> ErrorResponse {
 ///   have identical text and token counts in both response modes. The parser
 ///   and close-only extraction remain fallbacks for unsupported marker forms.
 ///
-/// Used by: non-streamed Responses requests and response parity tests.
+/// Used by: response parity tests. The routes call
+/// [`split_reply_reasoning_with`] with their whole filter configuration.
+#[cfg(test)]
 pub(crate) fn split_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
@@ -856,6 +864,7 @@ pub(crate) fn split_reasoning(
 /// [`split_reasoning`] for a request that parses tool calls with `tools`,
 /// whose reasoning replay treats bare call blocks as the streaming filter
 /// does (`chat::extract_tool_reply_reasoning`, #4044).
+#[cfg(test)]
 pub(crate) fn split_tool_reply_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
@@ -895,6 +904,7 @@ pub(crate) enum ReasoningSources {
 /// (`extract_reasoning_from_raw`), unless the reply holds calls: the
 /// fallback would cut at a `</think>` that is argument text on the stream
 /// (#4044).
+#[cfg(test)]
 pub(crate) fn split_reply_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,

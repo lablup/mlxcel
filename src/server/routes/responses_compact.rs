@@ -774,6 +774,12 @@ pub(super) async fn generate_prepared_summary(
         &prepared.audio_data,
         prepared.boundary_renders(),
     );
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let slot = state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
@@ -827,7 +833,7 @@ pub(super) async fn generate_prepared_summary(
     let reached_budget = result.finish_reason == "length";
     // Qwen4 (#3796): a thinking marker the summary spells is text.
     let shaping = crate::server::qwen4_output_markers::ShapingText::new(
-        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        think_controls.as_ref(),
         &state.tokenizer,
         &result.generated_token_ids,
         &result.text,

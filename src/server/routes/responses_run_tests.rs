@@ -385,3 +385,42 @@ async fn cancel_before_the_first_token_records_an_empty_cancelled_response() {
     assert_eq!(terminal, calls.len() - 1, "{calls:?}");
     assert!(recorded[0] < terminal, "{calls:?}");
 }
+
+/// #4084: a failed streamed response takes its message text from the
+/// end-of-stream parse, read with the configuration the stream filter ran
+/// with. A reply that continues an assistant prefill keeps the leading
+/// whitespace its deltas carried; main read the parse with a bare
+/// configuration and returned `"world"`.
+#[test]
+fn failed_message_text_keeps_the_prefill_continuation_whitespace() {
+    use crate::server::tool_calls::{ReplyFilterConfig, parse_tool_calls_for_stream_with};
+    use crate::server::types::request::{FunctionDefinition, Tool};
+
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "get_time".to_string(),
+            description: None,
+            parameters: None,
+        },
+    }];
+    let raw = " world";
+    let shaping =
+        crate::server::qwen4_output_markers::ShapingText::from_control_ranges(None, raw, &[]);
+    for content_started in [true, false] {
+        let config =
+            ReplyFilterConfig::new(Some(&tools), false).with_content_started(content_started);
+        let mut filter = config.stream_filter();
+        let mut streamed = filter.feed(raw).content.unwrap_or_default();
+        streamed.push_str(&filter.flush().content.unwrap_or_default());
+        assert_eq!(streamed, if content_started { " world" } else { "world" });
+        let (parsed, _) = parse_tool_calls_for_stream_with(raw, &config);
+        assert_eq!(parsed.content, streamed);
+        for parsed in [Some(&parsed), None] {
+            assert_eq!(
+                super::failed_message_text(&shaping, raw, parsed, &config),
+                streamed
+            );
+        }
+    }
+}

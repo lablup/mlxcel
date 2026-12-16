@@ -744,6 +744,12 @@ pub(crate) async fn non_stream_chat_completion(
     // For non-video models the route guard above already rejected the
     // request, so `prepared.videos` is always empty here unless the
     // model supports video.
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
     let slot = state.slots.begin(
@@ -752,9 +758,11 @@ pub(crate) async fn non_stream_chat_completion(
         Some(options.max_tokens as i64),
     );
     // b10621 `echo` (#1470): `echo_prefill` (resolved with the render above)
-    // leads the response; prepending it to the generated text feeds the
-    // identical string through tool-call parsing, the reasoning split and the
-    // `--reasoning-format` placement.
+    // leads the response as literal text, as the stream sends it in its own
+    // delta ahead of the filter: the generated text alone goes through
+    // tool-call parsing, the reasoning split and the `--reasoning-format`
+    // placement, and the prefill is put in front of the shaped content
+    // (#4084). A prefill that spells `<tool_call>` hides nothing.
     let mut result = state
         .model_provider
         .generate_with_media_and_videos_declared_live_with_prefill(
@@ -771,9 +779,15 @@ pub(crate) async fn non_stream_chat_completion(
         )
         .map_err(generation_error_to_response)?;
 
+    let echo_len = echo_prefill.as_deref().map_or(0, str::len);
     if let Some(prefill) = echo_prefill.as_deref() {
         result.text.insert_str(0, prefill);
     }
+    let lead_with_prefill = |content: &mut String| {
+        if let Some(prefill) = echo_prefill.as_deref() {
+            content.insert_str(0, prefill);
+        }
+    };
 
     // Structured Florence-2 task output (issue #1073): produced only by the
     // seq2seq worker, `None` for every other family. Attached below as the
@@ -851,11 +865,11 @@ pub(crate) async fn non_stream_chat_completion(
     // tokens open and close the reasoning block. The shaping below matches
     // marker text, so it reads a masked reply and its outputs are unmasked.
     let shaping = crate::server::qwen4_output_markers::ShapingText::new(
-        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        think_controls.as_ref(),
         &state.tokenizer,
         &result.generated_token_ids,
-        &result.text,
-        echo_prefill.as_deref().map_or(0, str::len),
+        &result.text[echo_len..],
+        0,
         matches!(
             result.stop_kind,
             crate::server::model_provider::StopKind::Word(_)
@@ -877,6 +891,7 @@ pub(crate) async fn non_stream_chat_completion(
         };
         shaping.unmask_shaped(&mut shaped);
         shaping.unmask_parsed(&mut parsed);
+        lead_with_prefill(&mut shaped.content);
         if parsed.failed(&result.finish_reason) {
             return Err(tool_call_parse_error(&parsed.errors[0]));
         }
@@ -954,6 +969,8 @@ pub(crate) async fn non_stream_chat_completion(
     };
     shaping.unmask_in_place(&mut cleaned_text);
     shaping.unmask_shaped(&mut shaped);
+    lead_with_prefill(&mut cleaned_text);
+    lead_with_prefill(&mut shaped.content);
 
     // Record the reply's reasoning first (issue #2110), then warm the next
     // turn's history prefix in the background (issue #1144). The warm-up
@@ -1739,14 +1756,7 @@ async fn stream_chat_completion(
 
         let mut snapshot_mode = false;
         let mut previous_snapshot = None;
-        let shape_snapshot = |raw: &str| {
-            let combined;
-            let raw = if let Some(prefill) = &echo_prefill {
-                combined = format!("{prefill}{raw}");
-                &combined
-            } else {
-                raw
-            };
+        let shape_generated_snapshot = |raw: &str| {
             if skip_chat_parsing {
                 (
                     crate::server::ShapedResponse {
@@ -1773,6 +1783,15 @@ async fn stream_chat_completion(
                     None,
                 )
             }
+        };
+        // An echoed prefill is literal text in front of the shaped snapshot,
+        // as on the token stream and the non-streamed reply (#4084).
+        let shape_snapshot = |raw: &str| {
+            let (mut reply, parsed) = shape_generated_snapshot(raw);
+            if let Some(prefill) = &echo_prefill {
+                reply.content.insert_str(0, prefill);
+            }
+            (reply, parsed)
         };
         let result = state
             .model_provider

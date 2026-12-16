@@ -481,7 +481,8 @@ pub(crate) fn parse_tool_reply(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Option<String>) {
-    parse_with_origins(raw_output, config, |_| {})
+    let (result, reasoning, _) = parse_with_origins(raw_output, config);
+    (result, reasoning)
 }
 
 /// Streaming routes keep origins alongside the final parse, not in the public call records.
@@ -490,11 +491,21 @@ pub(crate) fn parse_tool_calls_for_stream(
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> (ToolCallParseResult, Vec<usize>) {
-    let mut origins = Vec::new();
-    let config = ReplyFilterConfig::new(tools, primed_open_thinking);
-    let (parsed, _) = parse_with_origins(raw_output, &config, |start| {
-        origins.push(start);
-    });
+    parse_tool_calls_for_stream_with(
+        raw_output,
+        &ReplyFilterConfig::new(tools, primed_open_thinking),
+    )
+}
+
+/// [`parse_tool_calls_for_stream`] for a route that reads the parse's
+/// `content` (the Responses failed-status text, #4084): `config` is the
+/// route's whole stream filter configuration, so that content is what its
+/// stream filter emitted (`content_started`, `answer_wrapper`).
+pub(crate) fn parse_tool_calls_for_stream_with(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let (parsed, _, origins) = parse_with_origins(raw_output, config);
     (parsed, origins)
 }
 
@@ -524,21 +535,31 @@ fn qwen4_inkling_spans(text: &str, primed: bool) -> Vec<(usize, &str)> {
     spans
 }
 
+/// The parse every route reads: the dispatcher's calls, bound to the calls a
+/// streaming client holds (`stream_commit`, #4084), the stream filter's
+/// content and reasoning, and the Inkling frame origins of the calls.
 fn parse_with_origins(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
-    record_origin: impl FnMut(usize),
-) -> (ToolCallParseResult, Option<String>) {
+) -> (ToolCallParseResult, Option<String>, Vec<usize>) {
+    let mut origins = Vec::new();
     let mut result = parse_reply(
         raw_output,
         config.tools,
         config.primed_open_thinking,
-        record_origin,
+        |start| origins.push(start),
     );
     keep_cut_off_whitespace(raw_output, &mut result);
+    super::stream_commit::bind_streamed_calls(
+        raw_output,
+        config.tools,
+        config.primed_open_thinking,
+        &mut result,
+        &mut origins,
+    );
     let reply = final_reply(raw_output, config);
     result.content = reply.content;
-    (result, reply.reasoning)
+    (result, reply.reasoning, origins)
 }
 
 /// Give a call the reply ends inside the whitespace the reply ends with

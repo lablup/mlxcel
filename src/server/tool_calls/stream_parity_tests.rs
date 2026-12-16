@@ -1611,32 +1611,43 @@ fn bare_block_before_a_hermes_call_owns_the_reply_on_both_paths() {
 /// A Pythonic or Llama 3.x call region suppresses the stream through its end
 /// marker (or the end), before or after a bare block, so the content of the
 /// bare block's parser drops the same region instead of keeping its markup.
+/// The reply's calls are the ones a stream sends (#4084): a `<|python_tag|>`
+/// call that streams before the bare block is the reply's call, and the
+/// block after it is not one on either path.
 #[test]
 fn later_family_regions_around_bare_blocks_agree_streamed_and_non_streamed() {
     let tools = [tool("f"), tool("g")];
     let pythonic = "<|tool_call_start|>[g()]<|tool_call_end|>";
     let llama = r#"<|python_tag|>{"name": "g", "parameters": {}}"#;
     let cases = [
-        (format!("A {pythonic} B\n{BARE_F}\nC"), "A"),
+        (format!("A {pythonic} B\n{BARE_F}\nC"), "A", "f"),
         (
             format!("A {pythonic} B <function=f>{{\"x\": 1}}</function> C"),
             "A",
+            "f",
         ),
-        (format!("A\n{BARE_F}\nB {pythonic} C"), "A\n\nB"),
-        (format!("A {llama}<|eom_id|> B\n{BARE_F}\nC"), "A  B\n\nC"),
-        (format!("A {llama} B\n{BARE_F}\nC"), "A"),
-        (format!("A\n{BARE_F}\nB {llama}<|eom_id|> C"), "A\n\nB  C"),
+        (format!("A\n{BARE_F}\nB {pythonic} C"), "A\n\nB", "f"),
+        (
+            format!("A {llama}<|eom_id|> B\n{BARE_F}\nC"),
+            "A  B\n\nC",
+            "g",
+        ),
+        (format!("A {llama} B\n{BARE_F}\nC"), "A", "g"),
+        (
+            format!("A\n{BARE_F}\nB {llama}<|eom_id|> C"),
+            "A\n\nB  C",
+            "f",
+        ),
     ];
-    for (raw, want) in cases {
+    for (raw, want, name) in cases {
         let (content, _, calls) = assert_parity(&raw, Some(&tools));
         assert_eq!(content, want, "{raw:?}");
-        assert!(
-            calls
-                .unwrap_or_default()
-                .iter()
-                .any(|call| call.name == "f"),
-            "{raw:?}"
-        );
+        let names: Vec<String> = calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| call.name)
+            .collect();
+        assert_eq!(names, [name], "{raw:?}");
     }
 }
 
@@ -2183,6 +2194,29 @@ fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
     ] {
         let (_, _, calls) = assert_parity(raw, Some(&tools));
         assert_eq!(calls.map(|c| c.len()), Some(1), "{raw:?}");
+    }
+}
+
+/// #4084 item 2: a header still waiting for its `<|message|>` used to
+/// release the text in front of it, an undecided `<function=` opener and the
+/// markers after it included, so fed per character the reply kept a
+/// `<|eom_id|>` that the whole reply strips.
+#[test]
+fn an_undecided_bare_opener_is_held_ahead_of_a_pending_header() {
+    let tools = [tool("get_time")];
+    for (raw, want) in [
+        (
+            "<function=nope><|eom_id|>\n\n<|channel|>analysis<|message|>A",
+            "<function=nope>",
+        ),
+        (
+            "<function=nope><tool_call|><|start|>assistant<|channel|>final<|message|>A",
+            "<function=nope>\nA",
+        ),
+    ] {
+        let (content, _, calls) = assert_parity(raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert!(calls.unwrap_or_default().is_empty(), "{raw:?}");
     }
 }
 

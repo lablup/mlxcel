@@ -37,6 +37,7 @@
 
 use super::*;
 use crate::server::routes::{anthropic, chat, responses};
+use crate::server::tool_calls::incremental::IncrementalToolCallStreamer;
 use crate::server::tool_calls::thinking::cuts_at_lone_close;
 use crate::server::tool_calls::{parse_tool_calls_for_stream, parse_tool_calls_with_context};
 
@@ -153,10 +154,23 @@ const FAMILY_VOCABULARY: &[&str] = &[
 const SEED: u64 = 0x4082;
 const REPLIES: usize = 1500;
 const FAMILY_REPLIES: usize = 1500;
-const MAX_PIECES: usize = 8;
+const MIXED_REPLIES: usize = 1500;
+const MAX_PIECES: usize = 16;
 
-fn reply(rng: &mut Rng, vocabulary: &[&str]) -> String {
-    let pieces = 1 + rng.below(MAX_PIECES);
+/// Both vocabularies together: the chunking divergences of #4084 need one
+/// family's opener beside another's markers (`<function=nope><|eom_id|>`).
+fn mixed_vocabulary() -> Vec<&'static str> {
+    let mut all = VOCABULARY.to_vec();
+    for piece in FAMILY_VOCABULARY {
+        if !all.contains(piece) {
+            all.push(piece);
+        }
+    }
+    all
+}
+
+fn reply(rng: &mut Rng, vocabulary: &[&str], max_pieces: usize) -> String {
+    let pieces = 1 + rng.below(max_pieces);
     (0..pieces)
         .map(|_| vocabulary[rng.below(vocabulary.len())])
         .collect()
@@ -219,21 +233,108 @@ fn keeps_the_lone_close_cut(raw: &str, tools: Option<&[Tool]>, primed: bool) -> 
     !primed && cuts_at_lone_close(raw, tools)
 }
 
-/// Every divergence of the seeded corpus drawn from `vocabulary`, as
-/// `(mode, reply, detail)`.
-fn divergences(vocabulary: &[&str], replies: usize) -> (usize, Vec<String>) {
+/// What a streaming client assembles from the incremental call deltas plus
+/// the end-of-stream emission (`ChatToolCallStream::finish`,
+/// `ResponsesToolCallStream`): `Err` names a call the client holds that the
+/// final parse does not return, or one whose streamed arguments are not a
+/// prefix of the final ones.
+fn streamed_calls(
+    pieces: &[&str],
+    tools: &[Tool],
+    primed: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let mut streamer = IncrementalToolCallStreamer::new(tools, None, primed);
+    let mut accumulated = String::new();
+    for piece in pieces {
+        accumulated.push_str(piece);
+        streamer.feed(piece);
+    }
+    let (parsed, origins) = parse_tool_calls_for_stream(&accumulated, Some(tools), primed);
+    let mut parsed = parsed.tool_calls;
+    let plan = streamer.plan_final_with_origins(&mut parsed, &origins, "fuzz");
+    if let Some(&pos) = plan.orphans.first() {
+        let call = &streamer.calls()[pos];
+        return Err(format!(
+            "orphan: streamed {}({}) at index {} is not a final call",
+            call.name, call.sent, call.index
+        ));
+    }
+    let mut calls = Vec::new();
+    for entry in &plan.calls {
+        let call = &parsed[entry.parsed_index];
+        if let Some(pos) = entry.streamed
+            && entry.remainder.is_none()
+        {
+            return Err(format!(
+                "arguments: streamed {}({}) but the final call has ({})",
+                call.name,
+                streamer.calls()[pos].sent,
+                call.arguments
+            ));
+        }
+        calls.push((call.name.clone(), call.arguments.clone()));
+    }
+    Ok(calls)
+}
+
+/// The divergences of one corpus: content (stream filter against the
+/// non-streamed routes) and calls (streamed deltas, and the end-of-stream
+/// parse, against the non-streamed calls).
+#[derive(Default)]
+struct Divergences {
+    compared: usize,
+    content: Vec<String>,
+    excepted: Vec<String>,
+    orphans: Vec<String>,
+    arguments: Vec<String>,
+    calls: Vec<String>,
+}
+
+impl Divergences {
+    fn first(&self) -> Option<&String> {
+        [
+            &self.content,
+            &self.excepted,
+            &self.orphans,
+            &self.arguments,
+            &self.calls,
+        ]
+        .into_iter()
+        .find_map(|list| list.first())
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "compared={} content={} excepted={} orphans={} arguments={} calls={}",
+            self.compared,
+            self.content.len(),
+            self.excepted.len(),
+            self.orphans.len(),
+            self.arguments.len(),
+            self.calls.len()
+        )
+    }
+}
+
+/// Every divergence of the corpus of `replies` replies of up to
+/// `max_pieces` pieces drawn from `vocabulary` with `seed`.
+fn divergences(vocabulary: &[&str], replies: usize, max_pieces: usize, seed: u64) -> Divergences {
     let tools = [tool("get_weather"), tool("get_time")];
-    let mut rng = Rng(SEED);
-    let mut compared = 0;
-    let mut found = Vec::new();
+    let mut rng = Rng(seed);
+    let mut found = Divergences::default();
     for _ in 0..replies {
-        let raw = reply(&mut rng, vocabulary);
+        let raw = reply(&mut rng, vocabulary, max_pieces);
         for (tools, primed) in [
             (Some(&tools[..]), false),
             (None, false),
             (Some(&tools[..]), true),
             (None, true),
         ] {
+            let mode = format!("tools={} primed={primed}", tools.is_some());
+            let chunkings = fuzz_chunkings(&raw, &mut rng);
+            if let Some(tools) = tools {
+                compare_calls(&raw, tools, primed, &chunkings, &mode, &mut found);
+            }
             if keeps_the_lone_close_cut(&raw, tools, primed) {
                 // The exception is itself a stream result: the content of
                 // the same reply streamed as a primed one, when it applies.
@@ -241,22 +342,21 @@ fn divergences(vocabulary: &[&str], replies: usize) -> (usize, Vec<String>) {
                 let as_primed = streamed_content(&[&raw], tools, true);
                 for content in final_contents(&raw, tools, false) {
                     if content != as_stream && content != as_primed {
-                        found.push(format!(
+                        found.excepted.push(format!(
                             "excepted reply {raw:?}: {content:?} is neither the stream's \
                              {as_stream:?} nor the primed stream's {as_primed:?}"
                         ));
+                        break;
                     }
                 }
                 continue;
             }
-            compared += 1;
-            let mode = format!("tools={} primed={primed}", tools.is_some());
+            found.compared += 1;
             let finals = final_contents(&raw, tools, primed);
-            let mut diverged = None;
-            for pieces in fuzz_chunkings(&raw, &mut rng) {
-                let stream = streamed_content(&pieces, tools, primed);
+            for pieces in &chunkings {
+                let stream = streamed_content(pieces, tools, primed);
                 if let Some(route) = finals.iter().position(|content| *content != stream) {
-                    diverged = Some(format!(
+                    found.content.push(format!(
                         "{mode} reply {raw:?}: stream {stream:?} != {} {:?} for chunking {pieces:?}",
                         ["chat", "responses", "anthropic"][route],
                         finals[route]
@@ -264,55 +364,129 @@ fn divergences(vocabulary: &[&str], replies: usize) -> (usize, Vec<String>) {
                     break;
                 }
             }
-            // The stream route's end-of-stream parse of the accumulated text.
-            if diverged.is_none()
-                && let Some(tools) = tools
-            {
-                let accumulated: String = chunkings(&raw)[1].concat();
-                let stream_calls = parse_tool_calls_for_stream(&accumulated, Some(tools), primed)
-                    .0
-                    .tool_calls;
-                let (_, parsed) = chat::shape_tool_chat_reply(
-                    &raw,
-                    Some(tools),
-                    primed,
-                    false,
-                    crate::server::ReasoningFormat::DeepSeek,
-                );
-                if stream_calls != parsed.tool_calls {
-                    diverged = Some(format!("{mode} reply {raw:?}: calls differ"));
-                }
-            }
-            found.extend(diverged);
         }
     }
-    (compared, found)
+    found
+}
+
+/// The calls of `raw`: what each chunking's streamed deltas assemble, and
+/// the stream route's end-of-stream parse, against the non-streamed parse.
+fn compare_calls(
+    raw: &str,
+    tools: &[Tool],
+    primed: bool,
+    chunkings: &[Vec<&str>],
+    mode: &str,
+    found: &mut Divergences,
+) {
+    let (_, parsed) = chat::shape_tool_chat_reply(
+        raw,
+        Some(tools),
+        primed,
+        false,
+        crate::server::ReasoningFormat::DeepSeek,
+    );
+    let finals: Vec<(String, String)> = parsed
+        .tool_calls
+        .iter()
+        .map(|call| (call.name.clone(), call.arguments.clone()))
+        .collect();
+    let stream_calls = parse_tool_calls_for_stream(raw, Some(tools), primed)
+        .0
+        .tool_calls;
+    if stream_calls != parsed.tool_calls {
+        found
+            .calls
+            .push(format!("{mode} reply {raw:?}: end-of-stream calls differ"));
+        return;
+    }
+    for pieces in chunkings {
+        match streamed_calls(pieces, tools, primed) {
+            Ok(calls) if calls == finals => {}
+            Ok(calls) => {
+                found.calls.push(format!(
+                    "{mode} reply {raw:?}: streamed {calls:?} != final {finals:?} for chunking {pieces:?}"
+                ));
+                return;
+            }
+            Err(detail) => {
+                let list = if detail.starts_with("orphan") {
+                    &mut found.orphans
+                } else {
+                    &mut found.arguments
+                };
+                list.push(format!(
+                    "{mode} reply {raw:?}: {detail} (final {finals:?}) for chunking {pieces:?}"
+                ));
+                return;
+            }
+        }
+    }
 }
 
 #[test]
-fn seeded_replies_give_the_same_content_streamed_and_non_streamed() {
+fn seeded_replies_give_the_same_content_and_calls_streamed_and_non_streamed() {
     let started = std::time::Instant::now();
+    let mixed = mixed_vocabulary();
     for (corpus, vocabulary, replies) in [
         ("review", VOCABULARY, REPLIES),
         ("families", FAMILY_VOCABULARY, FAMILY_REPLIES),
+        ("mixed", &mixed[..], MIXED_REPLIES),
     ] {
-        let (compared, found) = divergences(vocabulary, replies);
+        let found = divergences(vocabulary, replies, MAX_PIECES, SEED);
         assert!(
-            compared > replies * 3,
-            "{corpus}: only {compared} cases compared"
+            found.compared > replies * 3,
+            "{corpus}: only {} cases compared",
+            found.compared
         );
         assert!(
-            found.is_empty(),
-            "{corpus}: {} of {compared} cases diverge; first: {}",
-            found.len(),
-            found[0]
+            found.first().is_none(),
+            "{corpus}: {}; first: {}",
+            found.summary(),
+            found.first().map_or("", String::as_str)
         );
     }
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
+        started.elapsed() < std::time::Duration::from_secs(60),
         "{:?}",
         started.elapsed()
     );
+}
+
+/// The wider probe behind the counts in #4084: more seeds, printed per
+/// kind. `MLXCEL_FUZZ_SEEDS` sets the seed count (default 8).
+#[test]
+#[ignore = "probe: prints divergence counts, run with --ignored --nocapture"]
+fn probe_divergence_counts() {
+    let seeds: u64 = std::env::var("MLXCEL_FUZZ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut total = Divergences::default();
+    for seed in 0..seeds {
+        let mixed = mixed_vocabulary();
+        for vocabulary in [VOCABULARY, FAMILY_VOCABULARY, &mixed[..]] {
+            let found = divergences(vocabulary, 500, MAX_PIECES, SEED + seed);
+            total.compared += found.compared;
+            total.content.extend(found.content);
+            total.excepted.extend(found.excepted);
+            total.orphans.extend(found.orphans);
+            total.arguments.extend(found.arguments);
+            total.calls.extend(found.calls);
+        }
+    }
+    println!("PROBE {}", total.summary());
+    for (kind, list) in [
+        ("content", &total.content),
+        ("excepted", &total.excepted),
+        ("orphan", &total.orphans),
+        ("arguments", &total.arguments),
+        ("calls", &total.calls),
+    ] {
+        for line in list.iter().take(40) {
+            println!("PROBE {kind}: {line}");
+        }
+    }
 }
 
 /// The exception itself: the stream keeps the text around a lone close, the

@@ -291,8 +291,10 @@ pub(crate) fn append_structural_range(ranges: &mut Vec<Range<usize>>, range: Ran
     }
 }
 
-/// The controls to use for one request's stream, or `None` to keep plain
-/// marker matching.
+/// The controls to use for one request, streamed or not, or `None` to keep
+/// plain marker matching. The constraint below is the stream's, and the
+/// non-streamed routes apply the same rule so a request reads its markers
+/// the same way on both paths (#4084).
 ///
 /// A stop string that contains `<` or `>` can make the stop matcher hold a
 /// control marker's text (its head, or a tail such as `k>`) back and release

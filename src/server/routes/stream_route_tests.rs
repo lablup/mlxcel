@@ -1140,3 +1140,6 @@ async fn anthropic_prefill_continuation_keeps_its_leading_space_on_both_paths() 
         .collect();
     assert_eq!(streamed, " world", "{frames:?}");
 }
+
+#[path = "prefill_parity_route_tests.rs"]
+mod prefill_parity_route_tests;

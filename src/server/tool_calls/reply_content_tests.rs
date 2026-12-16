@@ -243,3 +243,35 @@ fn a_prefill_continuation_keeps_its_leading_whitespace() {
         );
     }
 }
+
+/// Item 4 of #4084: after a prefill, a reply that is one bare JSON call is
+/// still a call to the final parse, so it is dropped from content on both
+/// paths; bare JSON followed by text stays content, with its whitespace.
+#[test]
+fn a_prefill_continuation_that_is_one_call_is_dropped_from_content() {
+    let tools = [tool("get_time")];
+    let continuing = config(Some(&tools), false).with_content_started(true);
+    for raw in [
+        r#"{"name": "get_time", "arguments": {}}"#,
+        r#" {"name": "get_time", "arguments": {"tz": "UTC"}}
+"#,
+        r#"[{"name": "get_time", "arguments": {}}]"#,
+    ] {
+        assert_eq!(streamed(raw, &continuing).content, "", "{raw:?}");
+        let (parsed, _) = crate::server::tool_calls::parse_tool_reply(raw, &continuing);
+        assert_eq!(parsed.tool_calls.len(), 1, "{raw:?}");
+        assert_eq!(parsed.content, "", "{raw:?}");
+    }
+    for (raw, expected) in [
+        (
+            r#" {"name": "get_time", "arguments": {}} ok"#,
+            r#" {"name": "get_time", "arguments": {}} ok"#,
+        ),
+        (r#" {"a": 1}"#, r#" {"a": 1}"#),
+    ] {
+        assert_eq!(streamed(raw, &continuing).content, expected, "{raw:?}");
+        let (parsed, _) = crate::server::tool_calls::parse_tool_reply(raw, &continuing);
+        assert!(parsed.tool_calls.is_empty(), "{raw:?}");
+        assert_eq!(parsed.content, expected, "{raw:?}");
+    }
+}

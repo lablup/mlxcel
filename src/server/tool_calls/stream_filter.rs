@@ -809,6 +809,12 @@ pub struct StreamFilter {
     post_close_ws: Option<(usize, Option<usize>)>,
     /// Whether visible content has been emitted yet.
     content_started: bool,
+    /// Whether the reply itself has emitted visible text. Differs from
+    /// `content_started` only after an assistant prefill
+    /// ([`Self::with_content_started`]): the prefill started the content,
+    /// but the reply's first visible text can still open the lead-JSON hold
+    /// (#4084).
+    reply_started: bool,
     /// Keep the whitespace in front of the reply's first visible text
     /// ([`Self::with_plain_leading_whitespace`]). Off for every chat route.
     keep_leading_whitespace: bool,
@@ -1046,6 +1052,7 @@ impl StreamFilter {
             held_ws_positions: 0,
             post_close_ws: None,
             content_started: false,
+            reply_started: false,
             keep_leading_whitespace: false,
             content_separator: false,
             harmony_reasoning: HarmonyReasoning::default(),
@@ -1095,9 +1102,10 @@ impl StreamFilter {
     /// Start the filter after visible content the reply already has: an
     /// assistant prefill the prompt continues (`"Hello"`, echoed to the
     /// client or not, #1470). The continuation's leading whitespace is then
-    /// content (`" world"`), and no lead-JSON hold opens, on the stream and
-    /// in the non-streamed replay alike (`reply_content::ReplyFilterConfig`,
-    /// #4082).
+    /// content (`" world"`) on the stream and in the non-streamed replay
+    /// alike (`reply_content::ReplyFilterConfig`, #4082). A continuation
+    /// that is one bare JSON call is still held and dropped from content, as
+    /// the final parse returns it as a call (#4084).
     #[must_use]
     pub fn with_content_started(mut self, started: bool) -> Self {
         self.content_started |= started;
@@ -1839,6 +1847,7 @@ impl StreamFilter {
             acc.consumed_positions += positions;
         }
         self.content_started = true;
+        self.reply_started = true;
         self.muse_boundary = false;
         self.hold_ws(n - visible);
     }
@@ -2495,13 +2504,16 @@ impl StreamFilter {
                 .map_or(buf_len, |len| buf_len - len);
         }
 
-        if let Some(header) = self.unterminated_header_start() {
-            return header;
-        }
-        if let Some(safe) = self.bare_safe_emit_length() {
-            return safe;
-        }
-        if let Some(safe) = self.wrapper_safe_emit_length() {
+        // Each hold keeps the text from its own start, so the earliest one
+        // bounds what is safe: a header still waiting for its `<|message|>`
+        // must not release an undecided `<function=` opener in front of it,
+        // or the output would depend on where the fragments were cut (#4084).
+        let holds = [
+            self.unterminated_header_start(),
+            self.bare_safe_emit_length(),
+            self.wrapper_safe_emit_length(),
+        ];
+        if let Some(safe) = holds.into_iter().flatten().min() {
             return safe;
         }
 
