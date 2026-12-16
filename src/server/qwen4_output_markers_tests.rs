@@ -205,12 +205,17 @@ fn chat_reply(
 ) -> (String, String) {
     let raw = path.decode(ids);
     let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0, false);
-    let mut shaped = crate::server::routes::chat::shape_plain_chat_reply(
-        &shaping.text,
-        primed,
-        false,
-        crate::server::ReasoningFormat::DeepSeek,
-    );
+    // The routes shape inside the parse scope, where the stream filter
+    // replay reads the reply's control-id provenance (#4082).
+    let mut shaped = {
+        let _scope = shaping.parse_scope();
+        crate::server::routes::chat::shape_plain_chat_reply(
+            &shaping.text,
+            primed,
+            false,
+            crate::server::ReasoningFormat::DeepSeek,
+        )
+    };
     shaping.unmask_shaped(&mut shaped);
     (shaped.reasoning_content.unwrap_or_default(), shaped.content)
 }
@@ -224,8 +229,10 @@ fn responses_reply(
 ) -> (String, String) {
     let raw = path.decode(ids);
     let shaping = ShapingText::new(controls, &path.tokenizer, ids, &raw, 0, false);
-    let (mut visible, reasoning) =
-        crate::server::routes::responses::split_reasoning(&shaping.text, None, primed);
+    let (mut visible, reasoning) = {
+        let _scope = shaping.parse_scope();
+        crate::server::routes::responses::split_reasoning(&shaping.text, None, primed)
+    };
     shaping.unmask_in_place(&mut visible);
     let mut reasoning = reasoning.unwrap_or_default();
     shaping.unmask_in_place(&mut reasoning);
@@ -295,6 +302,58 @@ fn control_ids_still_switch_channel() {
         assert_eq!(streamed, ("plan".into(), "answer".into()), "{}", path.name);
         let replied = chat_reply(&path, Some(&controls), &ids, false);
         assert_eq!(replied, ("plan".into(), "answer".into()), "{}", path.name);
+    }
+}
+
+/// The non-streamed replay feeds a reply with control-id provenance the way
+/// the stream feeds its tokens (#4082): a spelled close stays text on both
+/// paths, and a control close in a reply whose prompt primed no block keeps
+/// the documented final cut (`r</think>A` gives `A`, the stream `rA`).
+#[test]
+fn the_replay_follows_control_provenance_without_a_primed_block() {
+    for path in paths() {
+        let controls = path.controls();
+        let spelled = path.text("r </think> A");
+        assert_eq!(
+            chat_reply(&path, Some(&controls), &spelled, false),
+            (String::new(), "r </think> A".into()),
+            "{}",
+            path.name
+        );
+        assert_eq!(
+            responses_reply(&path, Some(&controls), &spelled, false),
+            (String::new(), "r </think> A".into()),
+            "{}",
+            path.name
+        );
+        assert_eq!(
+            stream(&path, Some(&controls), &spelled, false),
+            (String::new(), "r </think> A".into()),
+            "{}",
+            path.name
+        );
+
+        let mut ids = path.text("r <think> x");
+        ids.push(path.close);
+        ids.extend(path.text("A"));
+        assert_eq!(
+            stream(&path, Some(&controls), &ids, false),
+            (String::new(), "r <think> xA".into()),
+            "{}",
+            path.name
+        );
+        assert_eq!(
+            chat_reply(&path, Some(&controls), &ids, false),
+            (String::new(), "A".into()),
+            "{}",
+            path.name
+        );
+        assert_eq!(
+            responses_reply(&path, Some(&controls), &ids, false).1,
+            "A",
+            "{}",
+            path.name
+        );
     }
 }
 

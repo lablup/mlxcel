@@ -16,22 +16,29 @@
 //!
 //! Replies are built from the markup the #4079 security review used: think
 //! tags, `<tool_call>` wrappers, Hermes JSON, `<function=...>` blocks,
-//! Functionary bodies, bare JSON, stray closers and whitespace. Each one goes
+//! Functionary bodies, bare JSON, stray closers and whitespace. A second
+//! corpus mixes in the other families' markup the filter owns (Gemma,
+//! Harmony, Mistral, Llama 3, Granite, MiniMax, DSML, `<invoke name=`,
+//! ATEM, Kimi K3, Inkling, the answer wrappers). Each reply goes
 //! through the stream filter under several chunkings and through the three
 //! non-streamed route shapings (chat, Responses, Anthropic), with and without
 //! tools and with and without a primed thinking block. The content must be
-//! the same everywhere, and the calls the stream route parses from the
-//! accumulated text must be the calls of the final parse.
+//! the same everywhere, and the calls the stream route's end-of-stream parse
+//! (`parse_tool_calls_for_stream` over the accumulated text) reports must be
+//! the calls of the non-streamed parse. The call deltas the incremental
+//! streamer sends while the reply streams are not compared here.
 //!
 //! One case is excluded on purpose (`reply_content::final_reply`): a reply
 //! whose prompt primed no thinking block, that holds no call block and has
-//! a lone close marker (`r</think>A`), keeps the final cut at that close
-//! (maintainer decision 2026-12-15).
+//! a lone close marker (`r</think>A`, or another family's close such as
+//! Gemma's `<channel|>`), keeps the final cut at that close (maintainer
+//! decision 2026-12-15). Its content must still be the stream's content of
+//! the same reply read as primed.
 
 use super::*;
 use crate::server::routes::{anthropic, chat, responses};
-use crate::server::tool_calls::parse_tool_calls_with_context;
-use crate::server::tool_calls::thinking::lone_think_close;
+use crate::server::tool_calls::thinking::cuts_at_lone_close;
+use crate::server::tool_calls::{parse_tool_calls_for_stream, parse_tool_calls_with_context};
 
 /// SplitMix64: a fixed, dependency-free sequence.
 struct Rng(u64);
@@ -84,14 +91,74 @@ const VOCABULARY: &[&str] = &[
     "\n\n",
 ];
 
+/// The other families' markup, mixed with the core of [`VOCABULARY`].
+const FAMILY_VOCABULARY: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    r#"{"name": "get_time", "arguments": {}}"#,
+    "<|tool_call>call:get_time{}<tool_call|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|channel>thought\n",
+    "<channel|>",
+    "<|turn>",
+    "<turn|>",
+    "[TOOL_CALLS]get_time[ARGS]{}",
+    "[TOOL_CALLS]",
+    r#"<|python_tag|>{"name": "get_time", "parameters": {}}"#,
+    "<|python_tag|>",
+    "<|eom_id|>",
+    r#"<|tool_call|>[{"name": "get_time", "arguments": {}}]"#,
+    "<|tool_call|>",
+    "<response>",
+    "</response>",
+    "<answer>",
+    "</answer>",
+    "<|START_RESPONSE|>",
+    "<|END_RESPONSE|>",
+    "<|begin_of_box|>",
+    "<\u{ff5c}DSML\u{ff5c}tool_calls>",
+    "</\u{ff5c}DSML\u{ff5c}tool_calls>",
+    "<minimax:tool_call>",
+    "</minimax:tool_call>",
+    r#"<invoke name="get_time"><parameter name="tz">UTC</parameter></invoke>"#,
+    "<atem:function_calls>",
+    "</atem:function_calls>",
+    r#"<atem:invoke name="get_time">"#,
+    "</atem:invoke>",
+    "<|open|>tools<|sep|>",
+    "<|close|>tools<|sep|>",
+    "<|close|>message<|sep|>",
+    "<|open|>response<|sep|>",
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|end_message|>",
+    "<|content_thinking|>",
+    "<|channel|>analysis<|message|>",
+    "<|channel|>final<|message|>",
+    "<|end|>",
+    "<|start|>assistant",
+    "<|return|>",
+    "<function=get_time>",
+    "</function>",
+    "{}",
+    "a",
+    "A",
+    " ",
+    "\n",
+];
+
 const SEED: u64 = 0x4082;
 const REPLIES: usize = 1500;
+const FAMILY_REPLIES: usize = 1500;
 const MAX_PIECES: usize = 8;
 
-fn reply(rng: &mut Rng) -> String {
+fn reply(rng: &mut Rng, vocabulary: &[&str]) -> String {
     let pieces = 1 + rng.below(MAX_PIECES);
     (0..pieces)
-        .map(|_| VOCABULARY[rng.below(VOCABULARY.len())])
+        .map(|_| vocabulary[rng.below(vocabulary.len())])
         .collect()
 }
 
@@ -147,19 +214,20 @@ fn final_contents(raw: &str, tools: Option<&[Tool]>, primed: bool) -> [String; 3
 }
 
 /// The documented exception: a non-primed reply without a call block that
-/// has a lone close.
+/// has a lone close of any thinking family, the replies `final_reply` cuts.
 fn keeps_the_lone_close_cut(raw: &str, tools: Option<&[Tool]>, primed: bool) -> bool {
-    !primed && lone_think_close(raw, false, tools).is_some()
+    !primed && cuts_at_lone_close(raw, tools)
 }
 
-/// Every divergence of the seeded corpus, as `(mode, reply, detail)`.
-fn divergences() -> (usize, Vec<String>) {
+/// Every divergence of the seeded corpus drawn from `vocabulary`, as
+/// `(mode, reply, detail)`.
+fn divergences(vocabulary: &[&str], replies: usize) -> (usize, Vec<String>) {
     let tools = [tool("get_weather"), tool("get_time")];
     let mut rng = Rng(SEED);
     let mut compared = 0;
     let mut found = Vec::new();
-    for _ in 0..REPLIES {
-        let raw = reply(&mut rng);
+    for _ in 0..replies {
+        let raw = reply(&mut rng, vocabulary);
         for (tools, primed) in [
             (Some(&tools[..]), false),
             (None, false),
@@ -196,13 +264,14 @@ fn divergences() -> (usize, Vec<String>) {
                     break;
                 }
             }
-            // The stream route parses its calls from the accumulated text.
+            // The stream route's end-of-stream parse of the accumulated text.
             if diverged.is_none()
                 && let Some(tools) = tools
             {
                 let accumulated: String = chunkings(&raw)[1].concat();
-                let stream_calls =
-                    parse_tool_calls_with_context(&accumulated, Some(tools), primed).tool_calls;
+                let stream_calls = parse_tool_calls_for_stream(&accumulated, Some(tools), primed)
+                    .0
+                    .tool_calls;
                 let (_, parsed) = chat::shape_tool_chat_reply(
                     &raw,
                     Some(tools),
@@ -223,14 +292,22 @@ fn divergences() -> (usize, Vec<String>) {
 #[test]
 fn seeded_replies_give_the_same_content_streamed_and_non_streamed() {
     let started = std::time::Instant::now();
-    let (compared, found) = divergences();
-    assert!(compared > REPLIES * 3, "only {compared} cases compared");
-    assert!(
-        found.is_empty(),
-        "{} of {compared} cases diverge; first: {}",
-        found.len(),
-        found[0]
-    );
+    for (corpus, vocabulary, replies) in [
+        ("review", VOCABULARY, REPLIES),
+        ("families", FAMILY_VOCABULARY, FAMILY_REPLIES),
+    ] {
+        let (compared, found) = divergences(vocabulary, replies);
+        assert!(
+            compared > replies * 3,
+            "{corpus}: only {compared} cases compared"
+        );
+        assert!(
+            found.is_empty(),
+            "{corpus}: {} of {compared} cases diverge; first: {}",
+            found.len(),
+            found[0]
+        );
+    }
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "{:?}",
@@ -255,5 +332,10 @@ fn the_lone_close_exception_is_the_only_excluded_case() {
             tools,
             false
         ));
+        // Another family's lone close is the same exception.
+        let gemma = "r<channel|>A";
+        assert!(keeps_the_lone_close_cut(gemma, tools, false));
+        assert_eq!(streamed_content(&[gemma], tools, false), "rA");
+        assert_eq!(final_contents(gemma, tools, false), ["A", "A", "A"]);
     }
 }
