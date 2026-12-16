@@ -587,7 +587,10 @@ fn rewrite_honours_the_e8m0_range() {
     assert_eq!(byte_for(f32::MIN_POSITIVE), Ok(1));
     assert_eq!(byte_for(2f32.powi(-127)), Ok(0));
     // Below byte 0 there is no encoding.
-    let error = byte_for(2f32.powi(-130)).unwrap_err();
+    // Build 2^-130 exactly: powi can overflow the positive power before
+    // taking its reciprocal, testing zero instead in unoptimized builds.
+    let below_range = f32::from_bits(1 << 19); // 2^19 * 2^-149
+    let error = byte_for(below_range).unwrap_err();
     assert!(
         error.contains(prefix) && error.contains("E8M0 range"),
         "unhelpful error: {error}"
