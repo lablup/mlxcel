@@ -49,6 +49,7 @@ use std::path::Path;
 
 use super::config::{DFlashConfig, DSPARK_MAX_VERIFY_WIDTH};
 use super::model::DFlashDraftModel;
+use super::pairing::plain_pairing;
 
 /// Boxed [`Drafter`] implementation for the Qwen 3.5 DFlash drafter.
 ///
@@ -91,6 +92,11 @@ pub struct DFlashDrafter {
     /// round-loop driver in sub-12 reads this flag to confirm
     /// the drafter is wired before invoking `draft_block`.
     bound: bool,
+
+    /// How many logits the bound target emits, which is the bound on the ids
+    /// it can look up. `None` before `bind`, for a target that does not tell,
+    /// and for a DSpark drafter, whose vocabulary has to equal the target's.
+    target_vocabulary: Option<i32>,
 }
 
 impl DFlashDrafter {
@@ -122,13 +128,18 @@ impl DFlashDrafter {
         let model = DFlashDraftModel::from_weights(&weights, config)
             .and_then(|model| model.check_mask_token().map(|()| model))
             .map_err(|msg| DrafterError::LoadFailed { reason: msg })?;
-        let caches = model.make_cache();
+        Ok(Self::new(model))
+    }
 
-        Ok(Self {
+    /// Wrap a loaded `model`, not bound to a target yet.
+    pub(super) fn new(model: DFlashDraftModel) -> Self {
+        let caches = model.make_cache();
+        Self {
             model,
             caches,
             bound: false,
-        })
+            target_vocabulary: None,
+        }
     }
 
     /// Whether `bind` has been called at least once on this drafter.
@@ -510,6 +521,24 @@ impl DFlashDrafter {
             None => Ok(()),
         }
     }
+
+    /// [`plain_pairing`] as a bind error.
+    fn check_plain_pairing(&self, target: &dyn LanguageModel) -> Result<Option<i32>, DrafterError> {
+        plain_pairing(&self.model, target).map_err(|reason| DrafterError::BindFailed { reason })
+    }
+
+    /// `logits` without the columns past the target's vocabulary. A drafter's
+    /// head may be padded further than the target's, and the target has no row
+    /// to look such a proposal up in.
+    fn within_target_vocabulary(&self, logits: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+        let shape = ffi::array_shape(&logits);
+        match (self.target_vocabulary, &shape[..]) {
+            (Some(vocabulary), &[batch, length, columns]) if columns > vocabulary => {
+                ffi::slice(&logits, &[0, 0, 0], &[batch, length, vocabulary])
+            }
+            _ => logits,
+        }
+    }
 }
 
 impl Drafter for DFlashDrafter {
@@ -519,9 +548,8 @@ impl Drafter for DFlashDrafter {
     /// target's tied embedding table as both its input embedding and its
     /// LM head, and chains proposals over the target's vocabulary, so the
     /// target's hidden size, layer count and vocabulary must all match the
-    /// drafter config. A Qwen 3.5 DFlash drafter keeps the no-op default:
-    /// the Qwen family has no such gate today and adding one would change
-    /// which pairings it accepts.
+    /// drafter config. A plain DFlash drafter is held to less, in
+    /// `pairing.rs` (issue #4061).
     ///
     /// The three measured quantities stand in for the `model_type in {lfm2,
     /// lfm2_moe}` check the issue describes, because [`LanguageModel`]
@@ -531,7 +559,7 @@ impl Drafter for DFlashDrafter {
     /// `lfm2` and still cannot be paired with each other's drafter.
     fn validate_target_compat(&self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
         if !self.is_dspark() {
-            return Ok(());
+            return self.check_plain_pairing(target).map(drop);
         }
         self.validate_dspark_config()?;
         let config = &self.model.config;
@@ -562,6 +590,9 @@ impl Drafter for DFlashDrafter {
     }
 
     fn bind(&mut self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
+        if !self.is_dspark() {
+            self.target_vocabulary = self.check_plain_pairing(target)?;
+        }
         // Two embedding cases, mirroring upstream Python's lazy-bind shape
         // (https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/speculative/drafters/qwen3_dflash/dflash.py
         // lines 88, 92-108):
@@ -731,6 +762,7 @@ impl Drafter for DFlashDrafter {
         let inputs = ffi::from_slice_i32(&block, &[1, block_size as i32]);
 
         let logits = self.model.forward(&inputs, target_hidden, &mut self.caches);
+        let logits = self.within_target_vocabulary(logits);
 
         // Sample one token per masked position. The block layout is
         // [last_bonus, mask, mask, ..., mask], so positions [1, ..., L-1]
@@ -778,6 +810,7 @@ impl Drafter for DFlashDrafter {
         let inputs = ffi::from_slice_i32(&block, &[1, block_size as i32]);
 
         let logits = self.model.forward(&inputs, target_hidden, &mut self.caches);
+        let logits = self.within_target_vocabulary(logits);
         sample_block_per_position_array(&logits, block_size, sampler)
     }
 
@@ -833,6 +866,7 @@ impl Drafter for DFlashDrafter {
         // The model's forward already handles [B, L] inputs; the
         // returned logits are [B, L, vocab].
         let logits = self.model.forward(&inputs, target_hidden, &mut self.caches);
+        let logits = self.within_target_vocabulary(logits);
 
         // Sample one token per (row, masked-position) pair.
         sample_block_per_position_batched(&logits, batch_size, block_size, sampler)

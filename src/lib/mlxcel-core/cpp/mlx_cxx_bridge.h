@@ -1433,6 +1433,9 @@ std::unique_ptr<MlxArray> fast_scaled_dot_product_attention_causal(
     float scale
 );
 
+std::unique_ptr<MlxArray> try_cuda_causal_row_products(
+    const MlxArray& q, const MlxArray& k, const MlxArray& v, float scale);
+
 // Upstream MLX SDPA capability helpers for Metal/NAX instrumentation.
 bool sdpa_supports_fast_path(
     const MlxArray& q,

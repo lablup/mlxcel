@@ -592,6 +592,10 @@ fn non_stream_messages(
     } else {
         None
     };
+    // The raw reasoning fallback replays the bare call spans the parse saw,
+    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
+    // same parse scope (#4072).
+    let split_scope = parse_tools.then(|| shaping.parse_scope());
     let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
         super::responses::split_tool_reply_reasoning(
             output,
@@ -604,8 +608,18 @@ fn non_stream_messages(
                 .filter(|_| parse_tools),
         )
     } else {
-        split_visible_reasoning(output, parsed_tools.as_ref())
+        split_tool_visible_reasoning(
+            output,
+            parsed_tools.as_ref(),
+            primed_open_thinking,
+            translated
+                .chat_request
+                .tools
+                .as_deref()
+                .filter(|_| parse_tools),
+        )
     };
+    drop(split_scope);
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = &mut reasoning_text {
         shaping.unmask_in_place(reasoning);
@@ -1201,53 +1215,41 @@ pub async fn anthropic_count_tokens(
 /// Split the raw generation output into `(visible_text, reasoning?)`.
 ///
 /// Mirrors the chat/responses split: when tool parsing ran, the parser's
-/// `content` is the visible text; otherwise structural tokens are stripped.
-/// Reasoning is recovered from a `<think>...</think>` block (inline or
-/// open-primed close-only) so it can populate a dedicated `thinking` block.
+/// `content` is the visible text; otherwise structural tokens are stripped
+/// with the request's primed state. Reasoning is the parser's own (Harmony),
+/// else the stream filter replay the chat route uses, configured with the
+/// request's primed state and `tools` as the streaming filter is, so a
+/// thinking marker inside a call is call text on both paths (#4067). A
+/// reply that holds no call falls back to the text before a primed close.
+pub(crate) fn split_tool_visible_reasoning(
+    raw: &str,
+    parsed: Option<&tool_calls::ToolCallParseResult>,
+    primed_open_thinking: bool,
+    tools: Option<&[crate::server::types::request::Tool]>,
+) -> (String, Option<String>) {
+    super::responses::split_reply_reasoning(
+        raw,
+        parsed,
+        primed_open_thinking,
+        tools,
+        super::responses::ReasoningSources::ParsedFirst,
+    )
+}
+
+/// [`split_tool_visible_reasoning`] for a reply whose prompt state and tools
+/// a test does not set.
+#[cfg(test)]
 pub(crate) fn split_visible_reasoning(
     raw: &str,
     parsed: Option<&tool_calls::ToolCallParseResult>,
 ) -> (String, Option<String>) {
-    // Harmony (GPT-OSS) carries its `analysis` channel as reasoning inside the
-    // parse result; prefer it, falling back to the raw `<think>` scan for
-    // families whose reasoning is a separable block.
-    let reasoning = parsed
-        .and_then(|p| p.reasoning_content.clone())
-        .or_else(|| extract_reasoning_from_raw(raw));
-    let visible_source = match parsed {
-        Some(p) => p.content.clone(),
-        None => tool_calls::clean_structural_tokens(raw),
-    };
-    let visible = if let Some((_, after_close)) = visible_source.split_once("</think>") {
-        after_close.trim_start().to_string()
-    } else {
-        visible_source.trim_start().to_string()
-    };
-    (visible, reasoning)
+    split_tool_visible_reasoning(raw, parsed, false, None)
 }
 
-/// Recover the reasoning chunk from raw output (inline `<think>...</think>`
-/// or open-primed close-only `...</think>`). Returns `None` when empty.
+/// The raw reasoning fallback with a close counted wherever it is.
+#[cfg(test)]
 fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
-    if let Some(rest) = raw.strip_prefix("<think>")
-        && let Some(end) = rest.find("</think>")
-    {
-        let reason = rest[..end].trim();
-        return if reason.is_empty() {
-            None
-        } else {
-            Some(reason.to_string())
-        };
-    }
-    if let Some(end) = raw.find("</think>") {
-        let reason = raw[..end].trim();
-        return if reason.is_empty() {
-            None
-        } else {
-            Some(reason.to_string())
-        };
-    }
-    None
+    super::responses::extract_reasoning_from_raw(raw, true, None)
 }
 
 #[cfg(test)]

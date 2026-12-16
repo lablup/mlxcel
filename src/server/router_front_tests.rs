@@ -2055,7 +2055,9 @@ async fn prompt_tokens_details_falls_back_to_the_router_flag_for_an_older_worker
 /// #2715: the router's non-stream chat reply goes through single node's
 /// no-tools shaping, so the SentencePiece leading space of `" Café"` is
 /// trimmed exactly as single node trims it. The streamed reply is not
-/// shaped on either side, so its concatenated content keeps the space.
+/// shaped on either side, so its concatenated content keeps the space: the
+/// single-node stream drops leading whitespace only on a request with tools
+/// (#4078), which the router does not serve.
 #[tokio::test]
 async fn router_non_stream_chat_content_is_shaped_like_single_node() {
     let (state, prefill) = router_with_fake_prefill(&[" Café"], None, true).await;

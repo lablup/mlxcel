@@ -825,3 +825,7 @@ where
     };
     Ok((tokens, stats))
 }
+
+#[cfg(test)]
+#[path = "generate_dflash_tests.rs"]
+mod tests;

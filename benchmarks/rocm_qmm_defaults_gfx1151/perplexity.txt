@@ -1,0 +1,5 @@
+off tokens=1800 mean_nll=5.61106 perplexity=273.4343
+prof tokens=1800 mean_nll=5.61229 perplexity=273.7718
+off2 tokens=1800 mean_nll=5.61106 perplexity=273.4343
+allqmv tokens=1800 mean_nll=5.61171 perplexity=273.6108
+dqonly tokens=1800 mean_nll=5.61108 perplexity=273.4407

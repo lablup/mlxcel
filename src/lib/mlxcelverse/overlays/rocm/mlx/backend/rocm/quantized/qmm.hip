@@ -4084,8 +4084,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (x_batch_count == 1) ? 0 : static_cast<int64_t>(M) * K;
     a.w_batched = w_batch_count > 1;
     a.multi_row = M > 1;
+    // On by default: the compact tile sums in the same order, so decode
+    // output is bitwise identical, and on gfx1151 batched NVFP4 serving rose
+    // 7.5% at 2 and 4 clients on Qwen3-4B (lablup/mlxcel#3994,
+    // scripts/bench/nvfp4_rows/README.md). `0` restores the eight-row tile.
     static const bool small_rows =
-        parse_warp_kernel_env("MLX_ROCM_NVFP4_QMV_SMALL_ROWS", false);
+        parse_warp_kernel_env("MLX_ROCM_NVFP4_QMV_SMALL_ROWS", true);
     a.small_rows = small_rows && batch_count == 1 && !a.w_batched &&
         M >= 2 && M <= 4 && (x.dtype() == float16 || x.dtype() == bfloat16) &&
         rocm::device_warp_size() == 32;

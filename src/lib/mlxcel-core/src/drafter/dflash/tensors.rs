@@ -212,6 +212,28 @@ fn wrong_shape(name: &str, found: &[i32], expected: &[i32]) -> String {
     format!("{name} has shape {found:?}, but config.json gives it {expected:?}")
 }
 
+/// The features a row of `matrix` reads, whatever its packing.
+pub(super) fn matrix_width(matrix: &UnifiedLinear) -> i32 {
+    match matrix {
+        UnifiedLinear::Regular(dense) => row_width(&dense.weight, None),
+        UnifiedLinear::Quantized { weight, .. }
+        | UnifiedLinear::HadamardQuantized { weight, .. } => {
+            row_width(&weight.weight, Some(weight.bits))
+        }
+    }
+}
+
+/// The features of a row of `table`, whatever its packing.
+pub(super) fn table_width(table: &UnifiedEmbedding) -> i32 {
+    row_width(table.weight(), table.quantized().map(|packed| packed.bits))
+}
+
+/// The length of a row of `weight`, whose words hold elements of `bits`.
+fn row_width(weight: &MlxArray, bits: Option<i32>) -> i32 {
+    let columns = ffi::array_shape(weight).last().copied().unwrap_or(0);
+    bits.map_or(columns, |bits| columns * 32 / bits.max(1))
+}
+
 /// Check that `matrix` maps `width` features to `rows`, or to any number of
 /// them, and that a bias has one element for each.
 ///
@@ -352,8 +374,9 @@ impl Packed<'_> {
                  is uint32"
             ));
         }
-        // The other modes have one layout each, with byte scales. The loader
-        // reads an embedding table without biases as MXFP4, whatever it is.
+        // The other modes have one layout each, with byte scales. The loaders
+        // read it from the shapes, and one that is none of the three with the
+        // declared group size and bits, which MLX cannot run.
         let scales = ffi::array_dtype(self.scales);
         let layout = (self.group_size, self.bits);
         let runs = match self.mode {

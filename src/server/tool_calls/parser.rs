@@ -300,12 +300,30 @@ fn strip_python_tag_blocks(text: &str) -> String {
 /// of whether tool-call parsing is enabled.  Without this pass, Gemma 4 leaks
 /// `<channel|>`, `<turn|>`, and related markers into plain chat content when
 /// no tools are present in the request.
-// Used by: routes/chat (non-streaming path)
+///
+/// This form does not know whether the prompt primed a thinking block, so a
+/// bare close counts wherever it is; the routes, which know, call
+/// [`clean_structural_tokens_with`].
 pub fn clean_structural_tokens(raw: &str) -> String {
+    clean_structural_tokens_with(raw, true)
+}
+
+/// [`clean_structural_tokens`] with the request's primed state, as the
+/// stream filter is built from it (#4067). With `primed_open_thinking`
+/// false the filter starts in content, so a close inside a call block is
+/// call text there, and the cleanup does not cut the reply at it.
+// Used by: routes/chat, routes/responses, routes/anthropic (non-streaming,
+// no tool parsing)
+pub fn clean_structural_tokens_with(raw: &str, primed_open_thinking: bool) -> String {
     // Harmony (gpt-oss) owns its whole channel stream, exactly as on the
     // tool-call path in `parse_tool_calls`; without this the `analysis`
     // channel and its markup reached a no-tools `message.content` (#2394).
-    let without_thinking = strip_thinking(raw);
+    let without_thinking = thinking::strip_thinking_with(
+        raw,
+        None,
+        primed_open_thinking,
+        thinking::BareSpans::default(),
+    );
     if let Some(result) = formats::try_harmony(without_thinking.trim()) {
         return result.content;
     }
@@ -487,7 +505,9 @@ fn unclosed_reasoning(
                 thinking::first_close_outside_calls(text, close, bare).map(|at| at + close.len())
             })
             .min();
-        if let Some(end) = first_close.filter(|&end| end <= first_open) {
+        if let Some(end) = first_close.filter(|&end| end <= first_open)
+            && thinking::lone_close_ends_block(text, primed, bare)
+        {
             pos = end;
         }
     }
@@ -1038,7 +1058,7 @@ fn owner_content(content: String) -> String {
 /// stream, so the thinking pass keeps it. Only a reply that has both a bare
 /// opener and a thinking marker is replayed. A Qwen4 reply under tool-call
 /// provenance has no bare calls.
-fn bare_call_spans(
+pub(super) fn bare_call_spans(
     raw: &str,
     tools: Option<&[Tool]>,
     primed: bool,

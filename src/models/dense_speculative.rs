@@ -304,11 +304,11 @@ pub(crate) fn rollback(caches: &mut [KVCache], accepted: i32, block_size: i32) {
 /// numbers the target knows and the two the drafter declares, or `None`.
 ///
 /// The drafter's own gate (`DFlashDrafter::validate_target_compat`) measures
-/// the same things for a DSpark drafter. This is the target's half, run for
-/// every drafter family these targets admit (they name no required family,
-/// as Qwen 3.5 does not), so a plain DFlash drafter whose taps or vocabulary
-/// do not fit is refused by name too rather than reaching MLX as a zero slab
-/// or an out-of-range gather. `drafter_vocab` is `None` for a drafter that
+/// the same things for a DSpark drafter, and width, taps and table rows for a
+/// plain one. This is the target's half, run for every drafter family these
+/// targets admit (they name no required family, as Qwen 3.5 does not), so a
+/// plain DFlash drafter that declares another vocabulary is refused by name
+/// too. `drafter_vocab` is `None` for a drafter that
 /// does not report one.
 ///
 /// Used by: [`DenseSpeculativeTarget::dflash_drafter_pairing_error`].

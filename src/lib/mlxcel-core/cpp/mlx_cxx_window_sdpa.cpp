@@ -43,6 +43,13 @@ bool is_nax_available();
 }  // namespace mlx::core::metal
 #endif
 
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+namespace mlx::core::fast {
+std::optional<array> try_causal_row_products(
+    const array& q, const array& k, const array& v, float scale);
+}
+#endif
+
 namespace mlx_cxx {
 
 std::unique_ptr<MlxArray> fast_scaled_dot_product_attention_causal_window(
@@ -85,6 +92,22 @@ std::unique_ptr<MlxArray> fast_scaled_dot_product_attention_with_sinks_causal(
     auto sinks_cast = sdpa_mask_for_inputs(sinks.inner, q.inner, k.inner, v.inner);
     return std::make_unique<MlxArray>(mlx::core::fast::scaled_dot_product_attention(
         q.inner, k.inner, v.inner, scale, window_size, "causal", std::nullopt, sinks_cast));
+}
+
+std::unique_ptr<MlxArray> try_cuda_causal_row_products(
+    const MlxArray& q, const MlxArray& k, const MlxArray& v, float scale) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    auto out = mlx::core::fast::try_causal_row_products(q.inner, k.inner, v.inner, scale);
+    if (out) {
+        return std::make_unique<MlxArray>(std::move(*out));
+    }
+#else
+    (void)q;
+    (void)k;
+    (void)v;
+    (void)scale;
+#endif
+    return nullptr;
 }
 
 // Whether upstream MLX would run a fused attention kernel (rather than its

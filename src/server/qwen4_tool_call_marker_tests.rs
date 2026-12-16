@@ -191,3 +191,43 @@ fn a_stop_string_with_an_angle_bracket_drops_the_tool_call_half_too() {
         Some(&controls)
     );
 }
+
+/// #4072: the routes' raw reasoning fallback replays bare call spans only
+/// where the parse does, so under tool-call provenance (where a spelled
+/// `<invoke name=` is text) a control close still ends the reasoning, as
+/// before #4072, instead of dropping the text before it. The Responses and
+/// Anthropic routes run the split in the parse scope for this.
+#[test]
+fn a_spelled_bare_call_before_a_control_close_keeps_the_qwen4_reasoning() {
+    use crate::server::routes::{anthropic, responses};
+    use crate::server::types::request::{FunctionDefinition, Tool};
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "get_time".to_string(),
+            description: None,
+            parameters: None,
+        },
+    }];
+    let controls = controls(true);
+    let raw = "<invoke name=\"nope\"><parameter name=\"x\">v</think>A";
+    let close = raw.find(THINK_CLOSE).unwrap();
+    let ranges = [std::ops::Range {
+        start: close,
+        end: close + THINK_CLOSE.len(),
+    }];
+    let shaping = ShapingText::from_control_ranges(Some(&controls), raw, &ranges);
+    let _scope = shaping.parse_scope();
+    let parsed = parse_tool_calls_with_context(&shaping.text, Some(&tools), false);
+    assert!(parsed.tool_calls.is_empty());
+    let want = (
+        "A".to_string(),
+        Some("<invoke name=\"nope\"><parameter name=\"x\">v".to_string()),
+    );
+    let split =
+        responses::split_tool_reply_reasoning(&shaping.text, Some(&parsed), false, Some(&tools));
+    assert_eq!(split, want);
+    let split =
+        anthropic::split_tool_visible_reasoning(&shaping.text, Some(&parsed), false, Some(&tools));
+    assert_eq!(split, want);
+}

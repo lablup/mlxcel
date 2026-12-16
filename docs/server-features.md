@@ -169,7 +169,7 @@ mlxcel-server -m Qwen2.5-0.5B-Instruct-bf16 --parallel 4 \
 
 The local prompt cache is always probed first and its hit is kept. The store
 is asked only when it could cover more block-aligned tokens than the local
-hit, and only the chunks past the local boundary are read. Storage I/O runs on
+hit, and only the chunks past the local boundary are adopted. Storage I/O runs on
 its own thread; the scheduler never waits on it. A request waits for its
 restore for at most `--external-prefix-restore-timeout-ms` while other
 requests keep decoding, then prefills from its local boundary. A waiting
@@ -192,6 +192,7 @@ instead of serving without the tier.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `--external-prefix-lmcache-dir DIR` | unset (off) | Optional LMCache bridge socket directory. Also `MLXCEL_EXTERNAL_PREFIX_LMCACHE_DIR`. |
 | `--external-prefix-dir DIR` | unset (off) | Private directory of the tier. Also `MLXCEL_EXTERNAL_PREFIX_DIR`. |
 | `--external-prefix-namespace NAME` | `default` | Deployment namespace bound into every key. Also `MLXCEL_EXTERNAL_PREFIX_NAMESPACE`. |
 | `--external-prefix-chunk-tokens N` | `256` | Tokens per chunk, a multiple of the 32-token KV block. Only full chunks are published. |
@@ -220,7 +221,7 @@ checks only the serving user or root can swap a path component after startup.
 Collection and quota eviction never follow a link found inside the directory.
 
 Publication is optional work: a chunk is dropped, and counted, when staging,
-the write queue or the quota is full. Files are written to a temporary name,
+the write queue or the quota is full. On the filesystem tier, files are written to a temporary name,
 fsynced and renamed, and a chunk becomes visible only when its manifest is
 linked last; a crash before that leaves nothing a reader can hit, and the next
 start collects the remains. A graceful shutdown gives queued writes up to ten
@@ -237,6 +238,111 @@ an `external_prefix` object. The ones to watch:
 | `mlxcel_external_prefix_chunks_published_total`, `..._publish_dropped_total{reason}` | Chunks committed, and publications dropped by reason. |
 | `mlxcel_external_prefix_pending_reads`, `..._pending_writes`, `..._staging_bytes`, `..._reserved_blocks` | Bounded work in flight. |
 | `mlxcel_external_prefix_last_manifest_frontier_tokens`, `..._last_verified_frontier_tokens`, `..._last_attached_frontier_tokens` | How far the most recent restore got at each stage. |
+
+### Optional LMCache bridge (Unix)
+
+Use `--external-prefix-lmcache-dir DIR` or `MLXCEL_EXTERNAL_PREFIX_LMCACHE_DIR`
+**instead of** the filesystem tier. The directory contains a Unix socket, not
+the cache. The model, identity and prompt-cache restrictions above apply.
+The only supported chunk size is 256 tokens. Do not set the filesystem TTL or
+quota: the manager controls eviction. No Python dependency, subprocess or
+network connection is added to default serving.
+
+Use a dedicated, trusted deployment: the gRPC data and HTTP control ports
+must not be accessible to untrusted clients, including other local users.
+Keep the socket directory private to the serving account (0700), with trusted
+ancestors. Checksums detect corruption, not malicious substitutions.
+
+Install the same **LMCache 0.5.9** wheel in both environments. The example
+uses Python 3.12 and PyTorch 2.14.0. Run each command in its own terminal:
+
+```bash
+lmcache server --transport grpc --host 127.0.0.1 --port 5555 \
+  --http-host 127.0.0.1 --http-port 8089 --chunk-size 256 \
+  --supported-transfer-mode engine_driven --l1-size-gb 1 \
+  --no-l1-use-lazy --eviction-policy LRU
+# For file-backed L2, add to the manager command before starting it:
+#   --l2-adapter '{"type":"fs","base_path":"/private/lmcache-l2"}'
+
+# Example: 16 global layers, 8 KV heads of dimension 64.
+python scripts/lmcache_bridge.py /private/bridge --port 5555 --http-port 8089 \
+  --layers 16 --kv-width 512
+
+mlxcel-server -m "$MODEL" --parallel 2 --metrics \
+  --external-prefix-lmcache-dir /private/bridge \
+  --external-prefix-namespace deployment-a
+```
+
+Wait for `ready` from the bridge, not just the socket file. This means that
+the version and chunk checks passed and the manager accepted an inline
+engine-driven context. A mismatched layout, missing socket, failed RPC or
+expired restore leaves the ordinary local prefill path available. Restart
+the bridge after changing the deployment geometry. Only one request runs
+in the sidecar at once. Use a dedicated manager directory on a volume
+with an enforced quota; successful publication is not a disk durability
+guarantee.
+
+**Mapping and copies.** For L layers and KV width W, the frame contains
+128 + L × (32 + 136 + 1024 × W) bytes: one XPM1 manifest followed by
+L complete XPS1 shards. One LMCache object holds one frame, zero padded
+to 1024 bytes, as a CPU FP16 tensor [2, 1, 256, ceil(bytes / 1024)].
+This is an opaque container, not a numerical conversion or an interchange
+format for other engines. The original FP16/BF16 bit patterns and the
+layout fingerprint stay intact. The namespace-bound SHA-256 chain key
+becomes eight synthetic uint32 IDs padded with zeros to 256 IDs. The
+manager hashes those IDs with a fixed salt, avoiding per-prompt metric
+labels. No request token IDs leave mlxcel.
+
+The worker serializes full chunks to the socket and waits for inline
+commit. This is **not** zero-copy: the sidecar buffers a chunk, gRPC
+serializes it, and retrieval copies the tensor before returning it to the
+manager. The worker retains at most one staging budget of encoded frames
+in addition to the existing queue/staging budget, and verifies every
+shard before handing a dense copy to the scheduler. Each frame is capped
+at 128 MiB. Allow extra host memory for the SDK, serialization buffers and
+the manager's L1 allocation. Put the bridge and manager in separate
+memory-limited services.
+
+The first missing chunk stops the chain. Unlike the filesystem tier,
+the manager cannot return just the manifest. Checking continuity from the
+root therefore transfers complete frames even for chunks already local.
+Only the additional verified payload counts towards the worker's bytes
+read. The default 256 MiB staging limit fits 31 encoded frames in the
+16-layer example, or at most 7,936 tokens before accounting for deadlines.
+If that frontier does not extend the local hit, no external tokens are
+adopted. The configured restore deadline covers the entire worker lookup,
+not each shard. Abandoning a request does not cancel a manager RPC already
+in flight.
+
+**Recovery and qualification.** Each SDK wait has a five-second limit;
+the sidecar retries registration after a one-second backoff. It logs
+`ready <frame bytes> LMCache 0.5.9` only after confirming the HTTP server version, the
+gRPC chunk size and inline registration. Use both ports of the same
+manager. The bridge checks the engine registration before each transfer
+and once per idle second, including after a transparent gRPC reconnect.
+A restart can lose the working set; the next successful cold
+prefill can repopulate it. Failed checks never bypass the native codec.
+The bridge has no per-key delete operation: stale frames may keep missing
+until eviction or a namespace change. Check the manager's L2 completion
+metrics before clearing L1.
+
+To reproduce with a local Llama 3.2 1B Instruct checkpoint and a new
+output directory on a disk volume, run in the bridge environment:
+
+```bash
+python scripts/qualify_lmcache.py /path/to/mlxcel-server "$MODEL" ./new-run
+```
+
+This starts its own loopback manager and uses a fresh server process per
+request. It checks that both L1 and (after clearing L1) filesystem L2
+supply 512 of 527 prompt tokens, with zero local hits and 15 prefilled.
+All 16 greedy tokens must agree with the disabled run. The selected-token
+log-probabilities must agree exactly with a cold run split at 512 tokens
+and within 0.5 of a single-pass cold run (different prefill rounding).
+It also checks namespace isolation, an invalid frame, a stalled and stopped
+manager, and a cold restart followed by reuse. Response JSON, cache stats,
+Prometheus snapshots and process logs stay in the new directory. Treat it
+as private: the disk tier contains KV data.
 
 ## Multi-model router mode
 
@@ -445,7 +551,7 @@ Tool-call ids: when the model emits an id with the call (for example the
 
 The end-of-generation parse stays authoritative. A call is streamed only after its name passes the declared-tool filter, and a named `tool_choice` keeps the other calls off the stream entirely (they keep their `index` slot, as before). Text inside a thinking block is never streamed. The id in the first chunk is the call's id for the rest of the stream: a model-supplied Mistral list `id` is used only when it precedes `name` (validated and de-duplicated as in the non-streamed parse), otherwise the server mints one at the first chunk and a later model id is ignored. When the final parse disagrees with what was streamed (a different call count, name, or arguments), the server logs a `warn` with the request id, sends no further fragment for that call, and emits the parsed call in one shot, under a new `index` when the streamed call already used its slot. `finish_reason` still follows the parsed calls.
 
-**Thinking markers inside calls** (#4044). On a request that declares `tools`, a `<think>...</think>` block inside a bare `<function=` or `<invoke name=` call that owns the reply is part of the call's arguments, and on a request whose prompt did not open a thinking block a lone `</think>` inside a call's arguments is argument text, in the stream and in the non-streamed reply alike. A request without `tools`, and an Anthropic Messages non-streamed reply other than the Qwen4 branch, still split reasoning at the first close marker, so a lone `</think>` inside call markup there can still differ from the stream. See `docs/supported-models.md` for the full rules.
+**Thinking markers inside calls** (#4044). On a request that declares `tools`, a `<think>...</think>` block inside a bare `<function=` or `<invoke name=` call that owns the reply is part of the call's arguments, and on a request whose prompt did not open a thinking block a lone `</think>` inside a call's arguments is argument text, in the stream and in the non-streamed reply alike. A request without `tools`, and every Anthropic Messages non-streamed reply, follow the same rule since #4067. A whole reply that is one bare JSON tool call is a call with empty `content` on the stream as well as the final reply. Since #4072 an undeclared bare call before a lone `</think>` never becomes non-streamed reasoning, and whitespace in front of a leading JSON value is dropped on the stream as the final reply trims it. An unprimed reply with a lone `</think>` and no call block still differs on purpose: the final reply cuts at the close, the stream does not. Since #4078 a `<tool_call>` wrapping a `<function=` block that lacks `</function>` ends at its `</tool_call>` on the final parse as on the stream, so the text after it stays in `content`, and with tools declared the stream drops whitespace in front of the first visible text as the final reply trims it. A literal `</tool_call>` spelled inside the arguments of a `<tool_call>`-wrapped call (Functionary or Qwen3-Coder body) ends the block on the final parse, as it already did on the stream and for Hermes JSON calls, so such a call is cut where it used to parse; Qwen4 is unaffected because its spelled markers are masked before the parse. Without `tools` that leading whitespace still streams as written while the final reply trims it. See `docs/supported-models.md` for the full rules.
 
 **A call cut off by the output limit** (`finish_reason: "length"`) is returned by the non-streamed reply as well as the stream, for the JSON families above (#4019). Its `arguments` are the same text the stream sent, including any whitespace the reply ends with (#4040), so they may not be valid JSON (`{"city": "Pa`). The server keeps `length` as the `finish_reason` in both modes, so a client should check it before running a call. A call whose arguments never reached an object (`<tool_call>{"name": "get_weather"`) is not returned. The Responses MCP loop does not run a call from a length-capped turn, and the in-process chat turn (the CLI REPL and `mlxcel run`) reports `length` rather than `tool_calls` for such a turn.
 

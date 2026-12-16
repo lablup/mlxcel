@@ -105,7 +105,7 @@ impl Mooncake {
         Ok(())
     }
 
-    fn deadline(&mut self, ttl: u64) -> Result<Instant, StoreError> {
+    fn deadline(&mut self, ttl: u64, timeout: Duration) -> Result<Instant, StoreError> {
         let now = Instant::now();
         if ttl == 0 || self.active.as_ref().is_some_and(|(_, end, _)| *end > now) {
             return Err(StoreError::Limit);
@@ -122,7 +122,7 @@ impl Mooncake {
                     .map_err(|_| StoreError::Io)?,
             );
         }
-        now.checked_add(self.timeout.min(Duration::from_secs(ttl)))
+        now.checked_add(timeout.min(Duration::from_secs(ttl)))
             .ok_or(StoreError::Limit)
     }
 
@@ -187,7 +187,7 @@ impl PrefixAdapter for Mooncake {
         if chain.len() > self.capabilities().max_batch_chunks {
             return Err(StoreError::Limit);
         }
-        let end = self.deadline(ttl)?;
+        let end = self.deadline(ttl, self.timeout)?;
         let mut hits = Vec::new();
         let mut parent = [0; 32];
         let mut start = 0;
@@ -269,7 +269,8 @@ impl PrefixAdapter for Mooncake {
         ttl: u64,
     ) -> Result<Generation, StoreError> {
         self.check(&spec)?;
-        let end = self.deadline(ttl)?;
+        let write_timeout = self.timeout.max(Duration::from_secs(10));
+        let end = self.deadline(ttl, write_timeout)?;
         let id = Generation::fresh()?;
         let shards = vec![None; spec.shard_count()];
         let entry = Manifest::new(spec, &manifest)?;
@@ -309,16 +310,10 @@ impl PrefixAdapter for Mooncake {
         if w.shards.iter().any(Option::is_none) {
             return Err(StoreError::Incomplete);
         }
-        self.rpc(
-            *end,
-            &w.entry.spec,
-            b"MCP1",
-            &w.entry.encode()?,
-            &w.shards,
-            0,
-        )?;
+        let encoded = w.entry.encode()?;
+        let result = self.rpc(*end, &w.entry.spec, b"MCP1", &encoded, &w.shards, 0);
         self.release(writer);
-        Ok(())
+        result.map(|_| ())
     }
 
     fn release(&mut self, handle: Generation) {

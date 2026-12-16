@@ -40,7 +40,7 @@ def receive(peer, size):
         if not n:
             raise EOFError
         view = view[n:]
-    return bytes(data)
+    return data
 
 
 def handle(peer, client):
@@ -66,12 +66,15 @@ def worker(control, args):
         while True:
             try:
                 control.sendall(b"R")
-            except BrokenPipeError:
+            except ConnectionError:
                 # Shutdown can close the control socket during an SDK call.
                 # The lease has drained; leave through normal SDK teardown.
                 return
             if args.owner_mib:
-                control.recv(1)
+                try:
+                    control.recv(1)
+                except ConnectionError:
+                    pass
                 return
             _, fds, _, _ = socket.recv_fds(control, 1, 1)
             if not fds:
@@ -113,7 +116,7 @@ def supervised():
         )
         child.close()
         try:
-            control.settimeout(TIMEOUT)
+            control.settimeout(TIMEOUT + 1)
             ready(control)
             yield control
         finally:
@@ -130,25 +133,47 @@ def supervised():
 
 @contextmanager
 def listen(directory):
+    euid = os.geteuid()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != euid
         or info.st_mode & 0o077
     ):
         raise ValueError("expected a private, owner-only directory")
-    path = directory / "mooncake.sock"
+    canonical = directory.resolve(strict=True)
+    for ancestor in canonical.parents:
+        ameta = ancestor.lstat()
+        if stat.S_ISLNK(ameta.st_mode) or not stat.S_ISDIR(ameta.st_mode):
+            raise ValueError("socket directory ancestor must be a real directory")
+        if ameta.st_uid not in (euid, 0):
+            raise ValueError("socket directory ancestor must be owned by this user or root")
+        if ameta.st_mode & 0o022 and not (
+            ameta.st_uid == 0 and (ameta.st_mode & stat.S_ISVTX)
+        ):
+            raise ValueError("socket directory ancestor must not be group/world writable")
+    path = canonical / "mooncake.sock"
+    lock_fd = os.open(
+        canonical / "mooncake.lock",
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
     with (
-        (directory / "mooncake.lock").open("a") as lock,
+        os.fdopen(lock_fd, "a") as lock,
         socket.socket(socket.AF_UNIX) as server,
     ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if path.is_socket():
             path.unlink()
-        server.bind(str(path))
+        old_umask = os.umask(0o077)
         try:
-            server.listen(8)
+            server.bind(str(path))
+        finally:
+            os.umask(old_umask)
+        try:
+            server.listen(64)
             yield server
         finally:
             path.unlink(missing_ok=True)
@@ -204,6 +229,8 @@ if __name__ == "__main__":
     mode.add_argument("--directory", type=Path)
     parser.add_argument("--control", type=int, help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if not 1 <= options.port <= 65535:
+        parser.error("expected port in 1..65535")
     if options.directory is None and not 64 <= options.owner_mib <= 65536:
         parser.error("expected 64..65536 MiB")
     if options.control is None:

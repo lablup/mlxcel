@@ -241,7 +241,7 @@ fn capability_table_reports_nvfp4_native_on_rocm() {
 
 /// `quantized_matmul` with a transposed NVFP4 weight (as `QuantizedLinear`
 /// calls it) at every row count: 1 (decode), 2 to 4 (including the masked
-/// fourth row with MLX_ROCM_NVFP4_QMV_SMALL_ROWS=1), 5 to 9 and 16 (speculative-decode
+/// fourth row unless MLX_ROCM_NVFP4_QMV_SMALL_ROWS=0), 5 to 9 and 16 (speculative-decode
 /// verify widths) and 33 (a partial eight-row block) on `nvfp4_qmv_kernel`,
 /// and 64 and 300 on the dequantize + GEMM route (the gfx1151 crossover is
 /// 36 rows at these sizes, 24 above 2048).

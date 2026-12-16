@@ -328,3 +328,59 @@ fn a_request_for_one_entry_reads_only_its_files() {
     assert_eq!(entry.identity.id, id);
     assert_eq!(cache.heavy_metadata_probe_count(), 1);
 }
+
+/// Loading or unloading a model is not a catalog change, even though it makes
+/// the cached projection stale.
+#[test]
+fn lifecycle_changes_are_not_catalog_changes() {
+    let cache = test_cache();
+    let root = temp_dir("lifecycle-signature");
+    let path = write_model(&root, "qwen", "qwen3");
+    let idle = model("qwen", path.clone(), RouterModelSource::ModelsDir);
+    let mut loaded = model_with_lifecycle(
+        "qwen",
+        path.clone(),
+        RouterModelSource::ModelsDir,
+        lifecycle_with(ModelLifecycleState::Ready, true, 1),
+        7,
+    );
+    loaded.generation = 5;
+    loaded.catalog_epoch = 2;
+
+    cache.cached_catalog_entry(idle.clone());
+    let before = cache.catalog_baseline_signatures(vec![idle]);
+    let after = cache.catalog_change_signatures(vec![loaded.clone()]);
+    assert_eq!(after.len(), 1);
+    assert_eq!(count_changed_entries(&before, &after), 0);
+
+    // An edit made before the load still counts.
+    std::fs::write(path.join("config.json"), r#"{"model_type":"qwen2"}"#).expect("edit config");
+    loaded.generation = 6;
+    loaded.catalog_epoch = 3;
+    let before = cache.catalog_baseline_signatures(vec![loaded.clone()]);
+    let after = cache.catalog_change_signatures(vec![loaded]);
+    assert_eq!(count_changed_entries(&before, &after), 1);
+}
+
+/// Signatures cover the rows the catalog lists: the first `MAX_INVENTORY`
+/// models without the hidden ones.
+#[test]
+fn change_signatures_cover_the_visible_inventory() {
+    let cache = test_cache();
+    let root = temp_dir("signature-inventory");
+    let mut models: Vec<_> = (0..=MAX_INVENTORY)
+        .map(|idx| {
+            let name = format!("model-{idx:04}");
+            let path = root.join(&name);
+            model(&name, path, RouterModelSource::ModelsDir)
+        })
+        .collect();
+    let before = cache.catalog_baseline_signatures(models.clone());
+    assert_eq!(before.len(), MAX_INVENTORY);
+    assert!(!before.contains_key("model-1000"));
+
+    models[0].hidden = true;
+    let after = cache.catalog_change_signatures(models);
+    assert_eq!(after.len(), MAX_INVENTORY - 1);
+    assert_eq!(count_changed_entries(&before, &after), 1);
+}
