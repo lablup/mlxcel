@@ -424,3 +424,343 @@ fn failed_message_text_keeps_the_prefill_continuation_whitespace() {
         }
     }
 }
+
+impl Harness {
+    async fn wire(&self, method: Method, path: &str, body: Value) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        let response = create_app(self.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn create(&self, body: Value, expected: StatusCode) -> Value {
+        let (status, text) = self.wire(Method::POST, "/v1/responses", body).await;
+        assert_eq!(status, expected, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn retrieve(&self, id: &str, suffix: &str, expected: StatusCode) -> Value {
+        let path = format!("/v1/responses/{id}{suffix}");
+        let (status, text) = self.wire(Method::GET, &path, Value::Null).await;
+        assert_eq!(status, expected, "{text}");
+        serde_json::from_str(&text).expect("Responses JSON envelope")
+    }
+}
+
+fn namespace_tool() -> Value {
+    json!({"type":"namespace","name":"ns","tools":[{"type":"function","name":"a"}]})
+}
+
+async fn namespace_reply(truncated: bool) -> Value {
+    let h = harness();
+    h.handle
+        .token(r#"<tool_call>{"name":"ns__a","arguments":{}}</tool_call>"#);
+    if truncated {
+        h.handle.finish_length();
+    } else {
+        h.handle.finish();
+    }
+    let response = h.create(json!({
+        "model":"run-test-model","input":"hi","tools":[namespace_tool()],"max_output_tokens":32
+    }), StatusCode::OK).await;
+    assert_eq!(response["tools"][0], namespace_tool());
+    let call = &response["output"][0];
+    assert_eq!(call["type"], "function_call", "{response}");
+    assert_eq!(call["name"], "a");
+    assert_eq!(call["namespace"], "ns");
+    response
+}
+
+#[tokio::test]
+async fn namespace_call_returns_the_inner_name() {
+    assert_eq!(namespace_reply(false).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn namespace_survives_the_token_limit() {
+    let response = namespace_reply(true).await;
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(
+        response["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+}
+
+#[tokio::test]
+async fn namespace_requires_an_array() {
+    let h = harness();
+    h.script(&["unexpected"]);
+    let response = h
+        .create(
+            json!({
+                "model":"run-test-model","input":"hi",
+                "tools":[{"type":"namespace","name":"ns","tools":{}}]
+            }),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("array"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn namespace_collisions_are_rejected_in_either_order() {
+    let plain = json!({"type":"function","name":"ns__a"});
+    let left = json!({"type":"namespace","name":"ns__a","tools":[{"type":"function","name":"b"}]});
+    let right = json!({"type":"namespace","name":"ns","tools":[{"type":"function","name":"a__b"}]});
+    for tools in [
+        json!([namespace_tool(), plain]),
+        json!([plain, namespace_tool()]),
+        json!([left, right]),
+    ] {
+        let h = harness();
+        h.script(&["unexpected"]);
+        let response = h
+            .create(
+                json!({"model":"run-test-model","input":"hi","tools":tools}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        assert_eq!(response["error"]["type"], "invalid_request_error");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ambiguous tool name"),
+            "{response}"
+        );
+    }
+}
+
+async fn assert_stored_timings(h: &Harness, response: &Value) {
+    let timings = &response["timings"];
+    assert_eq!(timings["cache_n"], 0);
+    assert_eq!(timings["prompt_n"], 1);
+    assert_eq!(timings["predicted_n"], 2);
+    for key in [
+        "prompt_ms",
+        "prompt_per_token_ms",
+        "prompt_per_second",
+        "predicted_ms",
+        "predicted_per_token_ms",
+        "predicted_per_second",
+        "peak_memory",
+    ] {
+        assert!(
+            timings[key].as_f64().is_some_and(|v| v >= 0.0),
+            "{key}: {timings}"
+        );
+    }
+    let stored = h
+        .retrieve(response["id"].as_str().unwrap(), "", StatusCode::OK)
+        .await;
+    assert_eq!(&stored["timings"], timings);
+}
+
+#[tokio::test]
+async fn response_timings_are_stored_without_a_drafter() {
+    let h = harness();
+    h.script(&["hello", " world"]);
+    let response = h
+        .create(
+            json!({"model":"run-test-model","input":"hi","store":true}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_stored_timings(&h, &response).await;
+}
+
+#[tokio::test]
+async fn response_timings_match_the_completed_event_and_store() {
+    let h = harness();
+    h.script(&["hello", " world"]);
+    let (status, text) = h.wire(Method::POST, "/v1/responses", request_body()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let created = events
+        .iter()
+        .find(|e| e["type"] == "response.created")
+        .unwrap();
+    assert!(created["response"].get("timings").is_none());
+    let done = events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .unwrap();
+    assert_stored_timings(&h, &done["response"]).await;
+    assert_eq!(done["timings"], done["response"]["timings"]);
+}
+
+#[tokio::test]
+async fn input_items_round_trip_through_the_request_parser() {
+    let h = harness();
+    h.script(&["hello"]);
+    let input = json!([
+        {"type":"message","role":"user","content":"hi"},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"there"}]}
+    ]);
+    let response = h
+        .create(
+            json!({"model":"run-test-model","input":input,"store":true}),
+            StatusCode::OK,
+        )
+        .await;
+    let list = h
+        .retrieve(
+            response["id"].as_str().unwrap(),
+            "/input_items",
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        list,
+        json!({"object":"list","data":input,"first_id":null,"last_id":null,"has_more":false})
+    );
+    serde_json::from_value::<CreateResponseRequest>(
+        json!({"model":"run-test-model","input":list["data"]}),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn input_items_unknown_id_uses_the_retrieve_error() {
+    let h = harness();
+    let body = h
+        .retrieve("resp_missing", "/input_items", StatusCode::NOT_FOUND)
+        .await;
+    assert_eq!(body["error"]["type"], "not_found");
+    assert_eq!(
+        body,
+        h.retrieve("resp_missing", "", StatusCode::NOT_FOUND).await
+    );
+}
+
+#[tokio::test]
+async fn namespace_stream_preserves_names_on_added_done_and_final_items() {
+    let h = harness();
+    h.script(&[r#"<tool_call>{"name":"ns__a","arguments":{}}</tool_call>"#]);
+    let mut request = request_body();
+    request["tools"] = json!([namespace_tool()]);
+    let (status, text) = h.wire(Method::POST, "/v1/responses", request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let event = |kind: &str| {
+        events
+            .iter()
+            .find(|e| e["type"] == kind)
+            .expect("missing SSE event")
+    };
+    for item in [
+        &event("response.output_item.added")["item"],
+        &event("response.output_item.done")["item"],
+        &event("response.completed")["response"]["output"][0],
+    ] {
+        assert_eq!(item["type"], "function_call", "{events:?}");
+        assert_eq!(item["namespace"], "ns");
+        assert_eq!(item["name"], "a");
+    }
+}
+
+#[tokio::test]
+async fn input_items_uses_stored_ids_and_preserves_function_namespaces() {
+    let h = harness();
+    h.script(&["hello"]);
+    let response = h
+        .create(
+            json!({"model":"run-test-model","input":"hi","store":true}),
+            StatusCode::OK,
+        )
+        .await;
+    let id = response["id"].as_str().unwrap();
+    let store = h.state.responses_store.as_ref().unwrap();
+    let mut saved = store.get(id).unwrap();
+    // Exercise stored MCP items without a live MCP server.
+    let input = json!([
+        {"type":"mcp_call","id":"first","server_label":"s","name":"a","arguments":"{}"},
+        {"type":"function_call","call_id":"call_1","name":"a","namespace":"ns","arguments":"{}"},
+        {"type":"mcp_call","id":"last","server_label":"s","name":"b","arguments":"{}"}
+    ]);
+    saved.input_items = serde_json::from_value(input.clone()).unwrap();
+    store.insert(id.to_owned(), saved);
+    let list = h.retrieve(id, "/input_items", StatusCode::OK).await;
+    assert_eq!(list["first_id"], "first");
+    assert_eq!(list["last_id"], "last");
+    assert_eq!(list["data"], input);
+}
+
+#[tokio::test]
+async fn input_items_lists_a_running_background_response_only_when_stored() {
+    let h = harness();
+    h.script(&["hello"]);
+    let response = h
+        .create(
+            json!({"model":"run-test-model","input":"hi","store":true}),
+            StatusCode::OK,
+        )
+        .await;
+    let store = h.state.responses_store.as_ref().unwrap();
+    let template = store.get(response["id"].as_str().unwrap()).unwrap();
+    let input = json!([{"type":"message","role":"user","content":"queued"}]);
+    for (id, effective_store) in [("resp_bg_stored", true), ("resp_bg_ephemeral", false)] {
+        let mut snapshot = template.response.clone();
+        snapshot.id = id.to_owned();
+        store
+            .admit_background(
+                snapshot,
+                serde_json::from_value(input.clone()).unwrap(),
+                effective_store,
+            )
+            .expect("admits the job");
+        // Retrieve answers for both while the job is active.
+        h.retrieve(id, "", StatusCode::OK).await;
+    }
+    let list = h
+        .retrieve("resp_bg_stored", "/input_items", StatusCode::OK)
+        .await;
+    assert_eq!(list["data"], input);
+    let body = h
+        .retrieve("resp_bg_ephemeral", "/input_items", StatusCode::NOT_FOUND)
+        .await;
+    assert_eq!(body["error"]["type"], "not_found");
+}
+
+#[tokio::test]
+async fn input_items_without_storage_matches_retrieve() {
+    let mut h = harness();
+    h.state.responses_store = None;
+    let get = |path| h.wire(Method::GET, path, Value::Null);
+    let expected = get("/v1/responses/resp_missing").await;
+    assert_eq!(expected.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get("/v1/responses/resp_missing/input_items").await,
+        expected
+    );
+}

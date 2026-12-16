@@ -349,6 +349,8 @@ fn non_user_message_preserves_video_and_audio_when_moving_images() {
 
 fn completed_response(request: &CreateResponseRequest) -> ResponseObject {
     build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_image_tool".to_string(),
         model_id: "m".to_string(),
         created_at: 1.0,

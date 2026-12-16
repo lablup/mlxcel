@@ -392,7 +392,7 @@ async fn unknown_response_id_is_404_not_a_missing_model() {
 }
 
 #[test]
-fn affinity_covers_retrieve_delete_and_cancel_only() {
+fn affinity_covers_retrieve_delete_cancel_and_input_items_only() {
     let id = |method: Method, path: &str| response_affinity_id(&method, path);
     assert_eq!(
         id(Method::GET, "/v1/responses/resp_1").as_deref(),
@@ -410,6 +410,10 @@ fn affinity_covers_retrieve_delete_and_cancel_only() {
         id(Method::GET, "/v1/responses/resp%5F1").as_deref(),
         Some("resp_1")
     );
+    assert_eq!(
+        id(Method::GET, "/v1/responses/resp_1/input_items").as_deref(),
+        Some("resp_1")
+    );
     // Creates, the static routes, other methods and deeper paths keep the
     // ordinary model resolution.
     assert_eq!(id(Method::POST, "/v1/responses"), None);
@@ -418,7 +422,8 @@ fn affinity_covers_retrieve_delete_and_cancel_only() {
     assert_eq!(id(Method::GET, "/v1/responses/compact"), None);
     assert_eq!(id(Method::POST, "/v1/responses/input_tokens"), None);
     assert_eq!(id(Method::GET, "/v1/responses/"), None);
-    assert_eq!(id(Method::GET, "/v1/responses/resp_1/input_items"), None);
+    assert_eq!(id(Method::POST, "/v1/responses/resp_1/input_items"), None);
+    assert_eq!(id(Method::GET, "/v1/responses/resp_1/other"), None);
     assert_eq!(id(Method::PATCH, "/v1/responses/resp_1"), None);
     assert_eq!(id(Method::GET, "/v1/chat/completions/resp_1"), None);
 }

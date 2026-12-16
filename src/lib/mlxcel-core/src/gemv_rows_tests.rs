@@ -243,7 +243,12 @@ fn a_vector_product_reads_a_column_slice_of_wider_rows() {
     let _device = crate::streams::lock_default_device();
     let (n, k, w, at) = (12, 32, 96, 64);
     let values = |len: i32, seed: f32| -> Vec<f32> {
-        (0..len).map(|i| (i as f32 * 0.37 + seed).sin()).collect()
+        // Sliced and packed layouts can use different reduction orders.
+        // Keep every partial sum exact in f32 (32 * 64^2 < 2^24) so a
+        // bitwise mismatch tests the row stride, not rounding.
+        (0..len)
+            .map(|i| ((i as f32 * 0.37 + seed).sin() * 64.0).round())
+            .collect()
     };
     let to_f32 = |a: &MlxArray| -> Vec<f32> {
         eval(a);

@@ -4158,6 +4158,17 @@ mod tests {
     }
 }
 
+// Test the unquantized fallback with a dtype that gather_mm supports.
+// Keep exercising bf16 on GPUs; CPU gather_mm only accepts float32.
+#[cfg(test)]
+pub(crate) fn test_expert_plane_dtype() -> i32 {
+    if mlxcel_core::default_device_is_gpu() {
+        mlxcel_core::dtype::BFLOAT16
+    } else {
+        mlxcel_core::dtype::FLOAT32
+    }
+}
+
 #[cfg(test)]
 mod cpu_half_expert_plane_tests {
     use super::cpu_half_expert_plane_refusal;

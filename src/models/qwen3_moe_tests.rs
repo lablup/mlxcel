@@ -271,13 +271,13 @@ fn qwen3_moe_switch_linear_rejects_quantization_params_that_would_abort_gather_q
         );
     }
 
-    // A bf16 expert plane carries no packing at all, so the declared pair is
-    // irrelevant there and must not gate the non-quantized fallback.
+    // Unpacked weights must load even with invalid quantization settings.
+    let dtype = crate::models::switch_layers::test_expert_plane_dtype();
     let mut regular = WeightMap::new();
     for leaf in ["gate_proj", "up_proj", "down_proj"] {
         regular.insert(
             format!("{BLOCK_PREFIX}.switch_mlp.{leaf}.weight"),
-            mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], mlxcel_core::dtype::BFLOAT16),
+            mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], dtype),
         );
     }
     insert_tensor(
@@ -287,7 +287,7 @@ fn qwen3_moe_switch_linear_rejects_quantization_params_that_would_abort_gather_q
         &[EXPERTS, OUT],
     );
     if let Err(e) = SparseMoeBlock::from_weights(&regular, &args_with(0, 0), BLOCK_PREFIX) {
-        panic!("a bf16 expert plane must not be gated on quantization params: {e}");
+        panic!("an unpacked expert plane must not be gated on quantization params: {e}");
     }
 }
 

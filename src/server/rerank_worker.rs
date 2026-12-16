@@ -103,6 +103,7 @@ impl RerankWorker {
         queue_depth: usize,
         request_timeout: Duration,
         loader: L,
+        after_command: fn(),
     ) -> anyhow::Result<Self>
     where
         L: FnOnce() -> anyhow::Result<LoadedReranker> + Send + 'static,
@@ -118,7 +119,7 @@ impl RerankWorker {
 
         let handle = thread::Builder::new()
             .name(thread_name.to_string())
-            .spawn(move || worker_loop(loader, command_rx, ready_tx))
+            .spawn(move || worker_loop(loader, command_rx, ready_tx, after_command))
             .map_err(|e| anyhow::anyhow!("failed to spawn rerank worker thread: {e}"))?;
 
         match ready_rx.recv() {
@@ -221,6 +222,7 @@ fn worker_loop<L>(
     loader: L,
     commands: mpsc::Receiver<RerankCommand>,
     ready: mpsc::Sender<Result<RerankWorkerInfo, String>>,
+    after_command: fn(),
 ) where
     L: FnOnce() -> anyhow::Result<LoadedReranker>,
 {
@@ -266,6 +268,9 @@ fn worker_loop<L>(
                         .map_err(|err| RerankError::Internal(format!("{err:#}")))
                 });
                 let _ = respond.send(result);
+                // Variable-length pairs leave buffers of rarely reusable sizes.
+                // Release them here, even on errors or a dropped reply channel.
+                after_command();
             }
             RerankCommand::Shutdown => break,
         }
@@ -348,7 +353,33 @@ impl RerankWorkerProvider {
     where
         L: FnOnce() -> anyhow::Result<LoadedReranker> + Send + 'static,
     {
-        let worker = RerankWorker::spawn("rerank-worker", queue_depth, request_timeout, loader)?;
+        Self::from_loader_with_after_command(
+            model_id,
+            queue_depth,
+            request_timeout,
+            loader,
+            mlxcel_core::memory::clear_cache,
+        )
+    }
+
+    /// Tests inject a counter in place of the worker-thread cache clear.
+    pub(crate) fn from_loader_with_after_command<L>(
+        model_id: String,
+        queue_depth: usize,
+        request_timeout: Duration,
+        loader: L,
+        after_command: fn(),
+    ) -> anyhow::Result<Self>
+    where
+        L: FnOnce() -> anyhow::Result<LoadedReranker> + Send + 'static,
+    {
+        let worker = RerankWorker::spawn(
+            "rerank-worker",
+            queue_depth,
+            request_timeout,
+            loader,
+            after_command,
+        )?;
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

@@ -408,36 +408,34 @@ fn chunked_prefill_and_single_token_decode_match_all_full_prefill_rows() {
 fn bfloat16_activations_reach_an_fp32_output_head() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{array_dtype, astype, dtype, eval, from_slice_i32};
-    let w = fixture_weights();
-    let mut weights = w
-        .into_iter()
-        .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
-        .collect();
-    let LoadedModel::Flint(wrapper) = load(&config(), &mut weights).unwrap() else {
-        unreachable!()
-    };
-    let model = &wrapper.model;
-    let logits =
-        model.forward_with_caches(&from_slice_i32(&[3], &[1, 1]), &mut model.make_caches());
-    eval(&logits);
-    assert_eq!(array_dtype(&logits), dtype::FLOAT32);
-
-    // A tied head projects through the embedding planes, also in FP32.
-    let mut cfg = config();
-    cfg["tie_word_embeddings"] = json!(true);
-    let mut weights: WeightMap = fixture_weights()
-        .into_iter()
-        .filter(|(key, _)| !key.contains("lm_head"))
-        .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
-        .collect();
-    let LoadedModel::Flint(wrapper) = load(&cfg, &mut weights).unwrap() else {
-        unreachable!()
-    };
-    let model = &wrapper.model;
-    let logits =
-        model.forward_with_caches(&from_slice_i32(&[3], &[1, 1]), &mut model.make_caches());
-    eval(&logits);
-    assert_eq!(array_dtype(&logits), dtype::FLOAT32);
+    for tied in [false, true] {
+        let mut cfg = config();
+        if tied {
+            cfg["tie_word_embeddings"] = json!(true);
+        }
+        // The fixture already includes dense weights for both layers.
+        // CPU gather_mm cannot execute bf16 experts.
+        if !mlxcel_core::default_device_is_gpu() {
+            cfg["mlp_only_layers"] = json!([0, 1]);
+        }
+        let mut weights: WeightMap = fixture_weights()
+            .into_iter()
+            .filter(|(key, _)| !tied || !key.contains("lm_head"))
+            .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
+            .collect();
+        let LoadedModel::Flint(wrapper) = load(&cfg, &mut weights).unwrap() else {
+            unreachable!()
+        };
+        let model = &wrapper.model;
+        let (logits, hidden) = model.forward_with_capture(
+            &from_slice_i32(&[3], &[1, 1]),
+            &mut model.make_caches(),
+            &[model.layers.len() - 1],
+        );
+        eval(&logits);
+        assert_eq!(array_dtype(&hidden[0]), dtype::BFLOAT16, "tied={tied}");
+        assert_eq!(array_dtype(&logits), dtype::FLOAT32, "tied={tied}");
+    }
 }
 
 #[test]

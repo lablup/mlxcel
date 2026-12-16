@@ -419,6 +419,8 @@ pub(crate) fn drive_response_run(
 
     let mut emitter = ResponseStreamEmitter::starting_at(background_opening.unwrap_or(0));
     let initial_response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: response_id.clone(),
         model_id: model_id.clone(),
         created_at,
@@ -504,7 +506,7 @@ pub(crate) fn drive_response_run(
     // authoritative.
     let tool_stream = tools_for_parser.as_deref().map(|tools| {
         Arc::new(std::sync::Mutex::new(
-            super::tool_call_stream::ResponsesToolCallStream::new(
+            super::tool_call_stream::ResponsesToolCallStream::with_names(
                 tools,
                 translated
                     .chat_request
@@ -512,6 +514,7 @@ pub(crate) fn drive_response_run(
                     .as_ref()
                     .and_then(|choice| choice.specific_function()),
                 primed_open_thinking,
+                translated.tool_names.clone(),
             ),
         ))
     });
@@ -813,6 +816,8 @@ pub(crate) fn drive_response_run(
             // turn produced no output.
             if cancel_acknowledged {
                 let mut response = build_response_object(OutboundContext {
+                    tool_names: None,
+                    timings: None,
                     response_id: response_id.clone(),
                     model_id,
                     created_at,
@@ -841,6 +846,7 @@ pub(crate) fn drive_response_run(
                     let sequence_number = em.next_seq();
                     events.emit(&ResponseStreamEvent::Completed {
                         sequence_number,
+                        timings: response.timings.clone(),
                         response,
                     });
                 }
@@ -1064,6 +1070,10 @@ pub(crate) fn drive_response_run(
         message_text
     };
     let mut final_response = build_response_object(OutboundContext {
+        tool_names: Some(&translated.tool_names),
+        timings: Some(crate::server::types::native_completion::response_timings(
+            &result,
+        )),
         response_id: response_id.clone(),
         model_id,
         created_at,
@@ -1123,6 +1133,7 @@ pub(crate) fn drive_response_run(
         },
         _ => ResponseStreamEvent::Completed {
             sequence_number: seq,
+            timings: final_response.timings.clone(),
             response: final_response,
         },
     });

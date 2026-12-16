@@ -242,8 +242,15 @@ impl ToolLoop<'_> {
     }
 
     /// A call to a client-declared function tool, delivered whole.
-    pub(super) fn function_call(&mut self, call_id: &str, name: &str, arguments: &str) {
+    pub(super) fn function_call(
+        &mut self,
+        call_id: &str,
+        namespace: Option<String>,
+        name: &str,
+        arguments: &str,
+    ) {
         let mut item = ResponseFunctionCallOutput {
+            namespace,
             id: format!("fc_{}", short_uuid()),
             call_id: call_id.to_string(),
             name: name.to_string(),

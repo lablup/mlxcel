@@ -75,6 +75,10 @@ const UNSUPPORTED_TOOL_TYPES: &[&str] = &[
 /// Translation errors surfaced as 400 by the route layer.
 #[derive(Debug, thiserror::Error)]
 pub enum ResponsesTranslateError {
+    #[error("namespace '{0}' tools must be an array")]
+    InvalidNamespace(String),
+    #[error("Ambiguous tool name: {0}")]
+    AmbiguousTool(String),
     #[error("previous_response_id and conversation are mutually exclusive")]
     PreviousAndConversation,
     #[error("previous_response_id '{0}' was not found or has expired")]
@@ -83,7 +87,7 @@ pub enum ResponsesTranslateError {
         "conversation '{0}' was referenced but the conversation store is disabled on this server (--conversation-store-max-entries 0)"
     )]
     ConversationStoreDisabled(String),
-    #[error("tool type '{0}' is not supported by mlxcel; Phase 1 supports only 'function' tools")]
+    #[error("tool type '{0}' is not supported by mlxcel")]
     UnsupportedToolType(String),
     /// `previous_response_id` names a background response that is still
     /// `queued` or `in_progress`.
@@ -118,6 +122,7 @@ pub enum ResponsesTranslateError {
 /// route handler needs to persist for chain rehydration.
 #[derive(Debug)]
 pub struct TranslatedRequest {
+    pub tool_names: ToolNames,
     pub chat_request: ChatCompletionRequest,
     pub canonical_input_items: Vec<ResponseInputItem>,
     pub effective_store: bool,
@@ -284,7 +289,7 @@ pub fn responses_request_to_chat_with_mcp(
         input_items_to_messages(&all_items).map_err(ResponsesTranslateError::InvalidInputPart)?,
     );
 
-    let tools = function_tools(request.tools.as_deref());
+    let (tools, tool_names) = function_tools(request.tools.as_deref())?;
     let tool_choice = request.tool_choice.clone();
     let response_format = request
         .text
@@ -343,6 +348,7 @@ pub fn responses_request_to_chat_with_mcp(
     let resolved_items = request.context_management.is_some().then_some(all_items);
 
     Ok(TranslatedRequest {
+        tool_names,
         chat_request,
         canonical_input_items,
         effective_store,
@@ -376,20 +382,76 @@ fn reject_unsupported_tools(
     Ok(())
 }
 
-fn function_tools(tools: Option<&[ResponseTool]>) -> Option<Vec<Tool>> {
-    let tools = tools?;
-    let out: Vec<Tool> = tools
-        .iter()
-        .filter_map(|t| match t {
-            ResponseTool::Function(f) => Some(Tool {
-                tool_type: "function".to_string(),
-                function: f.to_function_definition(),
-            }),
-            // The route adds an MCP server's tools once it has listed them.
-            ResponseTool::Mcp(_) | ResponseTool::Unsupported => None,
-        })
-        .collect();
-    if out.is_empty() { None } else { Some(out) }
+/// Do not split on "__": it is legal in both names and namespaces.
+#[derive(Debug, Clone, Default)]
+pub struct ToolNames(std::collections::HashMap<String, (Option<String>, String)>);
+
+impl ToolNames {
+    pub(crate) fn resolve(&self, name: &str) -> (Option<String>, String) {
+        self.0
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| (None, name.to_owned()))
+    }
+}
+
+fn chat_name(namespace: Option<&str>, name: &str) -> String {
+    namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}__{name}"))
+}
+
+pub(crate) fn function_tools(
+    tools: Option<&[ResponseTool]>,
+) -> Result<(Option<Vec<Tool>>, ToolNames), ResponsesTranslateError> {
+    use crate::server::types::request::FunctionDefinition;
+    let mut out = Vec::new();
+    let mut names = ToolNames::default();
+    let mut add = |namespace: Option<&str>, mut function: FunctionDefinition| {
+        let flat = chat_name(namespace, &function.name);
+        let origin = (
+            namespace.map(str::to_owned),
+            std::mem::replace(&mut function.name, flat.clone()),
+        );
+        if let Some(previous) = names.0.get(&flat)
+            && previous != &origin
+        {
+            return Err(ResponsesTranslateError::AmbiguousTool(flat));
+        }
+        names.0.insert(flat, origin);
+        out.push(Tool {
+            tool_type: "function".to_owned(),
+            function,
+        });
+        Ok(())
+    };
+    for tool in tools.unwrap_or_default() {
+        match tool {
+            ResponseTool::Function(f) => add(None, f.to_function_definition())?,
+            ResponseTool::Namespace(ns) => {
+                let inner = ns
+                    .tools
+                    .as_array()
+                    .ok_or_else(|| ResponsesTranslateError::InvalidNamespace(ns.name.clone()))?;
+                for entry in inner {
+                    if entry["type"] != "function" {
+                        continue;
+                    }
+                    let Some(name) = entry["name"].as_str().filter(|n| !n.is_empty()) else {
+                        continue;
+                    };
+                    add(
+                        Some(&ns.name),
+                        FunctionDefinition {
+                            name: name.to_owned(),
+                            description: entry["description"].as_str().map(str::to_owned),
+                            parameters: entry.get("parameters").filter(|v| !v.is_null()).cloned(),
+                        },
+                    )?;
+                }
+            }
+            ResponseTool::Mcp(_) | ResponseTool::Unsupported => {}
+        }
+    }
+    Ok(((!out.is_empty()).then_some(out), names))
 }
 
 const IMAGE_OUTPUT_FOLLOWUP: &str = "[Image output attached in the next message]";
@@ -575,6 +637,7 @@ fn input_items_to_messages(items: &[ResponseInputItem]) -> Result<Vec<Message>, 
                 pending_reasoning = None;
             }
             ResponseInputItem::FunctionCall {
+                namespace,
                 call_id,
                 name,
                 arguments,
@@ -583,7 +646,7 @@ fn input_items_to_messages(items: &[ResponseInputItem]) -> Result<Vec<Message>, 
                     id: call_id.clone(),
                     call_type: "function".to_string(),
                     function: ToolCallFunction {
-                        name: name.clone(),
+                        name: chat_name(namespace.as_deref(), name),
                         arguments: arguments.clone(),
                     },
                 });
@@ -717,6 +780,7 @@ fn output_to_input_items(output: &ResponseOutputItem) -> Vec<ResponseInputItem> 
         // An incomplete call is visible in the response, but was never issued.
         ResponseOutputItem::FunctionCall(f) if f.status == ResponseItemStatus::Incomplete => vec![],
         ResponseOutputItem::FunctionCall(f) => vec![ResponseInputItem::FunctionCall {
+            namespace: f.namespace.clone(),
             call_id: f.call_id.clone(),
             name: f.name.clone(),
             arguments: f.arguments.clone(),
@@ -759,6 +823,8 @@ fn output_to_input_items(output: &ResponseOutputItem) -> Vec<ResponseInputItem> 
 /// Built once per request and passed into [`build_response_object`] to
 /// avoid threading dozens of fields through the call site.
 pub struct OutboundContext<'a> {
+    pub tool_names: Option<&'a ToolNames>,
+    pub timings: Option<super::types::native_completion::NativeTimings>,
     pub response_id: String,
     pub model_id: String,
     pub created_at: f64,
@@ -805,6 +871,10 @@ pub fn build_response_object(ctx: OutboundContext<'_>) -> ResponseObject {
             {
                 break;
             }
+            let (namespace, name) = ctx.tool_names.map_or_else(
+                || (None, call.name.clone()),
+                |names| names.resolve(&call.name),
+            );
             output.push(ResponseOutputItem::FunctionCall(
                 ResponseFunctionCallOutput {
                     id: format!("fc_{}", short_uuid()),
@@ -812,7 +882,8 @@ pub fn build_response_object(ctx: OutboundContext<'_>) -> ResponseObject {
                         .id
                         .clone()
                         .unwrap_or_else(|| format!("call_{}", short_uuid())),
-                    name: call.name.clone(),
+                    namespace,
+                    name,
                     arguments: call.arguments.clone(),
                     status: ResponseItemStatus::Completed,
                 },
@@ -877,6 +948,7 @@ pub fn build_response_object(ctx: OutboundContext<'_>) -> ResponseObject {
         output,
         output_text: output_text_acc,
         usage,
+        timings: ctx.timings,
         error: ctx.error,
         incomplete_details,
         instructions: ctx.request.instructions.clone(),
@@ -917,6 +989,13 @@ fn echo_tools(tools: &[ResponseTool]) -> Vec<serde_json::Value> {
                 "parameters": f.parameters,
                 "strict": f.strict,
             })),
+            ResponseTool::Namespace(ns) => {
+                let mut echo = ns.extra.clone();
+                echo.insert("type".into(), serde_json::json!("namespace"));
+                echo.insert("name".into(), serde_json::json!(ns.name));
+                echo.insert("tools".into(), ns.tools.clone());
+                Some(serde_json::Value::Object(echo))
+            }
             ResponseTool::Mcp(mcp) => Some(mcp.echo()),
             ResponseTool::Unsupported => None,
         })
@@ -944,6 +1023,7 @@ mod tests {
     #[test]
     fn truncated_inkling_call_is_not_replayed_as_history() {
         let mut call = ResponseFunctionCallOutput {
+            namespace: None,
             id: "fc_1".into(),
             call_id: "call_1".into(),
             name: "weather".into(),
@@ -1290,6 +1370,7 @@ mod tests {
                 }],
             },
             ResponseInputItem::FunctionCall {
+                namespace: None,
                 call_id: "call_1".to_string(),
                 name: "do_thing".to_string(),
                 arguments: "{}".to_string(),
@@ -1407,6 +1488,42 @@ mod tests {
     }
 
     #[test]
+    fn namespace_flattens_only_named_functions() {
+        let req: CreateResponseRequest = serde_json::from_value(serde_json::json!({
+            "model":"test", "input":"hi",
+            "tools":[{"type":"namespace","name":"ns","tools":[
+                {"type":"function","name":"a","description":"first"},
+                {"type":"other","name":"skip"}, {"type":"function","name":""},
+                null, {"type":"function"}, {"type":"function","name":"b"}
+            ]}]
+        }))
+        .unwrap();
+        let translated = responses_request_to_chat(&req, None, None).unwrap();
+        let tools = translated.chat_request.tools.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].function.name, "ns__a");
+        assert_eq!(tools[0].function.description.as_deref(), Some("first"));
+        assert_eq!(tools[1].function.name, "ns__b");
+    }
+
+    #[test]
+    fn namespace_history_restores_the_flattened_chat_name() {
+        let req: CreateResponseRequest = serde_json::from_value(serde_json::json!({
+            "model":"test", "input":[
+                {"type":"function_call","call_id":"c","namespace":"ns","name":"a","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"ok"}
+            ]
+        }))
+        .unwrap();
+        let translated = responses_request_to_chat(&req, None, None).unwrap();
+        let calls = translated.chat_request.messages[0]
+            .tool_calls
+            .as_ref()
+            .unwrap();
+        assert_eq!(calls[0].function.name, "ns__a");
+    }
+
+    #[test]
     fn function_tool_propagates_to_chat_tools() {
         let mut req = make_request(ResponseInput::Text("hi".to_string()));
         req.tools = Some(vec![ResponseTool::Function(
@@ -1466,6 +1583,8 @@ mod tests {
             summary: None,
         });
         let ctx = OutboundContext {
+            tool_names: None,
+            timings: None,
             response_id: "resp_test".to_string(),
             model_id: "m".to_string(),
             created_at: 0.0,

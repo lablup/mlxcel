@@ -174,15 +174,15 @@ fn deepseek_switch_linear_rejects_quantization_params_that_would_abort_gather_qm
         );
     }
 
-    // A bf16 expert plane carries no packing at all, so the declared pair is
-    // irrelevant there and must not gate the non-quantized fallback.
+    // Unpacked weights must load even with invalid quantization settings.
+    let dtype = crate::models::switch_layers::test_expert_plane_dtype();
     let mut regular = WeightMap::new();
     regular.insert(
         format!("{PREFIX}.weight"),
-        mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], mlxcel_core::dtype::BFLOAT16),
+        mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], dtype),
     );
     SwitchLinear::from_weights(&regular, &quant_args(0, 0), PREFIX)
-        .expect("a bf16 expert plane must not be gated on quantization params");
+        .expect("an unpacked expert plane must not be gated on quantization params");
 }
 
 /// The MoE half of issue #975. `SwitchLinear::from_stacked_parts` stores the

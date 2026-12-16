@@ -223,16 +223,7 @@ pub(crate) fn input_item_to_json(item: &ResponseInputItem) -> Value {
             }
             value
         }
-        ResponseInputItem::FunctionCall {
-            call_id,
-            name,
-            arguments,
-        } => json!({
-            "type": "function_call",
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-        }),
+        ResponseInputItem::FunctionCall { .. } => json!(item),
         ResponseInputItem::FunctionCallOutput { call_id, output } => {
             let output = match output {
                 ResponseToolOutput::Text(text) => json!(text),

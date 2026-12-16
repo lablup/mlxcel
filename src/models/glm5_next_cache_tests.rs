@@ -190,11 +190,25 @@ fn a_state_whose_offset_outruns_its_buffer_is_refused() {
 /// The fixture model with every weight cast to bf16, so its activations (and
 /// the keys the indexer pools) are bf16 like a released checkpoint's weights.
 fn load_bf16_model() -> Glm5NextModel {
+    let mut config = text_config();
+    let cpu = !mlxcel_core::default_device_is_gpu();
+    // CPU gather_mm cannot run bf16 routed experts. Use each MoE layer's
+    // own shared MLP as its dense FFN, leaving attention and pooling intact.
+    if cpu {
+        config.mlp_layer_types = Some(vec!["dense".into(); config.num_hidden_layers]);
+    }
     let weights = sanitized_fixture_weights()
         .into_iter()
-        .map(|(name, w)| (name, mlxcel_core::astype(&w, dtype::BFLOAT16)))
+        .map(|(name, w)| {
+            let name = if cpu {
+                name.replace(".mlp.shared_experts.", ".mlp.")
+            } else {
+                name
+            };
+            (name, mlxcel_core::astype(&w, dtype::BFLOAT16))
+        })
         .collect();
-    Glm5NextModel::from_weights(&weights, &text_config()).expect("load bf16 model")
+    Glm5NextModel::from_weights(&weights, &config).expect("load bf16 model")
 }
 
 /// Issue #3895: scoring reads the pools in float32, so a bf16 buffer was cast

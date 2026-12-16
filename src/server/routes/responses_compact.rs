@@ -323,6 +323,8 @@ fn compaction_response_object(
 ) -> crate::server::types::responses_response::ResponseObject {
     let usage = |pick: fn(&SummaryPass) -> usize| answer.map(|a| pick(&a.summary)).unwrap_or(0);
     let mut response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: frame.response_id,
         model_id: state.display_model_id().to_string(),
         created_at: frame.created_at,
@@ -425,6 +427,7 @@ fn stream_compaction_answer(
                     },
                     ResponseStreamEvent::Completed {
                         sequence_number: emitter.next_seq(),
+                        timings: completed.timings.clone(),
                         response: completed,
                     },
                 ]
