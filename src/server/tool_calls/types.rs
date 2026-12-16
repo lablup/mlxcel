@@ -225,7 +225,10 @@ pub struct ToolCallParseResult {
     pub tool_calls: Vec<ParsedToolCall>,
     /// Diagnostics for claimed call regions that did not decode or match a declared tool.
     pub errors: Vec<String>,
-    /// Any text content before/outside the tool calls (may be empty)
+    /// The reply's visible content (may be empty). From `parse_tool_calls*`
+    /// this is the stream filter replayed over the reply (#4082), the text a
+    /// streaming client receives; a single format parser fills it with the
+    /// text outside its calls, which the entry points replace.
     pub content: String,
     /// Chain-of-thought / scratchpad text that the format carries inline and
     /// that should surface as `reasoning_content` rather than `content`.

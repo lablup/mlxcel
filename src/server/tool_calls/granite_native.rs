@@ -354,30 +354,19 @@ fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
 }
 
 /// Parse a reply whose first call is a `<|tool_call|>` list ([`owns_reply`]).
-/// Every region's calls are returned in order, and the prose around the
-/// regions, cleaned by `clean`, is the content.
-pub(super) fn try_granite_native(
-    text: &str,
-    clean: impl Fn(&str) -> String,
-) -> Option<ToolCallParseResult> {
+/// Every region's calls are returned in order. The content around the
+/// regions is the stream filter's (`reply_content::final_reply`).
+pub(super) fn try_granite_native(text: &str) -> Option<ToolCallParseResult> {
     if !owns_reply(text) {
         return None;
     }
     let mut result = ToolCallParseResult::none(String::new());
     result.format = Some(ToolCallFormat::Granite);
-    let mut prose = String::with_capacity(text.len());
-    let mut from = 0;
-    let tags = list_wrapper_tags(text);
-    let mut tags = tags.iter().peekable();
     for region in owned_regions(text) {
-        push_without_tags(&mut prose, text, &mut tags, from..region.span.start);
-        from = region.span.end;
         if let Some(value) = region.value {
             parse_value(&mut result, &text[value], region.complete);
         }
     }
-    push_without_tags(&mut prose, text, &mut tags, from..text.len());
-    result.content = clean(&prose);
     Some(result)
 }
 
@@ -393,43 +382,6 @@ fn owned_regions(text: &str) -> Vec<Region> {
     let mut out = vec![first];
     out.extend(regions_outside_blocks_from(text, rest));
     out
-}
-
-/// The `<response>` / `</response>` tags that wrap a `<|tool_call|>` list,
-/// which the stream strips as the list's wrapper (#4019). A wrapper around
-/// another family's `<tool_call>` block is text in a reply the list owns.
-fn list_wrapper_tags(text: &str) -> Vec<Range<usize>> {
-    use super::wrapper_tags::GRANITE_OPEN;
-    let mut wraps_list = false;
-    super::wrapper_tags::granite_tag_ranges(text, true)
-        .into_iter()
-        .filter(|tag| {
-            if text[tag.clone()] == *GRANITE_OPEN {
-                wraps_list = text[tag.end..].trim_start().starts_with(TOOL_CALL_LIST);
-            }
-            wraps_list
-        })
-        .collect()
-}
-
-/// Append `text[range]` to `prose` without Granite's `<response>` wrapper
-/// tags, which the stream strips in a reply the list owns (#4019).
-/// `tags` are the remaining tag ranges in order; the gaps come in order too,
-/// so each tag is visited once.
-fn push_without_tags<'a>(
-    prose: &mut String,
-    text: &str,
-    tags: &mut std::iter::Peekable<impl Iterator<Item = &'a Range<usize>>>,
-    range: Range<usize>,
-) {
-    let mut at = range.start;
-    while let Some(tag) = tags.next_if(|tag| tag.start < range.end) {
-        if tag.start >= at {
-            prose.push_str(&text[at..tag.start]);
-            at = tag.end.min(range.end);
-        }
-    }
-    prose.push_str(&text[at..range.end]);
 }
 
 #[cfg(test)]

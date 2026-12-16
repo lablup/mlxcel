@@ -234,27 +234,6 @@ fn append_channel_text(target: &mut String, text: &str) {
     target.push_str(text);
 }
 
-/// Remove ATEM control markup from user-visible content.
-pub fn strip_atem_markup(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find(FUNCTION_CALLS_OPEN) {
-        out.push_str(&remaining[..start]);
-        let body_start = start + FUNCTION_CALLS_OPEN.len();
-        match remaining[body_start..].find(FUNCTION_CALLS_CLOSE) {
-            Some(end) => {
-                remaining = &remaining[body_start + end + FUNCTION_CALLS_CLOSE.len()..];
-            }
-            None => {
-                remaining = "";
-                break;
-            }
-        }
-    }
-    out.push_str(remaining);
-    strip_stray_atem_tags(&out)
-}
-
 fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>) {
     let mut remaining = body;
     while let Some(start) = remaining.find(INVOKE_OPEN) {

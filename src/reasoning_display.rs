@@ -89,15 +89,19 @@ fn render_output(out: &FilterOutput, show_reasoning: bool, dim: bool, into: &mut
 /// terminal-visible text: content always, reasoning (dimmed when `dim`) only
 /// with `show_reasoning`. `primed_open` starts the filter inside the
 /// reasoning channel, for a prompt that primed the open marker.
-/// Plain replies retain their trailing whitespace, matching raw completions;
+/// Plain replies retain their leading and trailing whitespace, matching raw
+/// completions;
 /// structured replies retain the filter's reasoning/tool cleanup policy.
 #[must_use]
 pub fn render_full(text: &str, primed_open: bool, show_reasoning: bool, dim: bool) -> String {
+    // A raw-completion display: plain text is rendered byte for byte, so the
+    // chat routes' leading-whitespace drop is opted out of (#4082).
     let mut filter = if primed_open {
         StreamFilter::new_primed_open_thinking()
     } else {
         StreamFilter::new()
-    };
+    }
+    .with_plain_leading_whitespace();
     let mut out = String::new();
     render_output(&filter.feed(text), show_reasoning, dim, &mut out);
     render_output(

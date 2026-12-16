@@ -22,7 +22,7 @@
 
 use super::StreamFilter;
 use crate::server::tool_calls::{
-    ParsedToolCall, clean_structural_tokens_with, parse_tool_calls, strip_answer_wrapper,
+    ParsedToolCall, ReplyFilterConfig, final_reply, parse_tool_calls, parse_tool_reply,
 };
 use crate::server::types::request::{FunctionDefinition, Tool};
 
@@ -120,11 +120,10 @@ fn streamed_with(
     (content, reasoning, calls)
 }
 
-/// What a non-streaming client receives for the same text: the route's
-/// `clean_structural_tokens_with` on a no-tools request, `parse_tool_calls`
-/// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
-/// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
-/// gets the request's tools as the streaming filter does (#4044).
+/// What a non-streaming client receives for the same text: the routes'
+/// `final_reply` on a no-tools request, `parse_tool_reply` otherwise, both
+/// with the configuration the streaming filter is built from. Reasoning is
+/// the parser's own (Harmony) when it has one, else the filter's.
 fn non_streamed(
     raw: &str,
     tools: Option<&[Tool]>,
@@ -132,38 +131,26 @@ fn non_streamed(
     non_streamed_with(raw, tools, false)
 }
 
-/// [`non_streamed`] with the routes' `strip_answer_wrapper` post-pass applied
-/// when `answer_wrapper` is set.
+/// [`non_streamed`] for a model with (`answer_wrapper`) or without the
+/// GLM-4.1V-Thinking `<answer>` tokens.
 fn non_streamed_with(
     raw: &str,
     tools: Option<&[Tool]>,
     answer_wrapper: bool,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let (content, reasoning, calls) = non_streamed_plain(raw, tools);
-    let content = if answer_wrapper {
-        strip_answer_wrapper(&content)
-    } else {
-        content
-    };
-    (content, reasoning, calls)
-}
-
-fn non_streamed_plain(
-    raw: &str,
-    tools: Option<&[Tool]>,
-) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let filter_reasoning =
-        crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
-            .unwrap_or_default();
+    let config = ReplyFilterConfig::new(tools, false).with_answer_wrapper(answer_wrapper);
     match tools {
-        None => (
-            clean_structural_tokens_with(raw, false),
-            filter_reasoning,
-            None,
-        ),
-        Some(tools) => {
-            let parsed = parse_tool_calls(raw, Some(tools));
-            let reasoning = parsed.reasoning_content.clone().unwrap_or(filter_reasoning);
+        None => {
+            let reply = final_reply(raw, &config);
+            (reply.content, reply.reasoning.unwrap_or_default(), None)
+        }
+        Some(_) => {
+            let (parsed, filter_reasoning) = parse_tool_reply(raw, &config);
+            let reasoning = parsed
+                .reasoning_content
+                .clone()
+                .or(filter_reasoning)
+                .unwrap_or_default();
             (parsed.content, reasoning, Some(parsed.tool_calls))
         }
     }
@@ -2213,3 +2200,6 @@ mod followup;
 
 #[path = "stream_parity_closing_tests.rs"]
 mod closing;
+
+#[path = "stream_parity_fuzz_tests.rs"]
+mod fuzz;

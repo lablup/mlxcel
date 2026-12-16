@@ -59,8 +59,8 @@
 //!
 //! **Tool markup is never content (#1743):** a tool-call block is suppressed
 //! whether or not the request declared `tools` and whether or not it is closed
-//! by end of stream, and the non-streamed cleanup
-//! (`tool_calls::parser::clean_content_markers`) drops the same blocks, so both
+//! by end of stream. The non-streamed content is this filter replayed over
+//! the whole reply (`tool_calls::reply_content::final_reply`, #4082), so both
 //! shapes agree instead of echoing raw call syntax as text.
 //!
 //! **Whitespace around structure (#2394, #2464):** trailing whitespace of the
@@ -372,8 +372,8 @@ const HARMONY_TERMINATORS: &[&str] = &["<|end|>", "<|return|>", "<|call|>"];
 /// 151348). Unlike the `<|...|>` markers in [`CHAT_DELIMITERS`] these are
 /// ordinary text for every other model (prompts ask for `<answer>` tags), so
 /// they are stripped only under [`StreamFilter::with_answer_wrapper`], and
-/// only from content. Shared with `parser::strip_answer_wrapper`, the
-/// non-streamed counterpart. `<a` / `</a` stay distinct from every table entry
+/// only from content, streamed or replayed for a non-streamed reply
+/// (`reply_content::ReplyFilterConfig`). `<a` / `</a` stay distinct from every table entry
 /// at the byte where they could collide (`<atem:` diverges at byte 2).
 pub(super) const ANSWER_WRAPPER: &[&str] = &["<answer>", "</answer>"];
 
@@ -809,6 +809,9 @@ pub struct StreamFilter {
     post_close_ws: Option<(usize, Option<usize>)>,
     /// Whether visible content has been emitted yet.
     content_started: bool,
+    /// Keep the whitespace in front of the reply's first visible text
+    /// ([`Self::with_plain_leading_whitespace`]). Off for every chat route.
+    keep_leading_whitespace: bool,
     /// A Harmony content message opened after earlier content: `try_harmony`
     /// joins message bodies with `\n`, so one is written before its first
     /// visible character (#2464).
@@ -909,6 +912,9 @@ pub struct StreamFilter {
     /// reads the reply in that block's format, never as one bare JSON value,
     /// so leading JSON is content ([`lead_json`], #4067).
     entered_call: bool,
+    /// A thinking close arrived in content and was stripped as a stray
+    /// marker. See [`Self::stripped_lone_close`].
+    lone_close_stripped: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1040,6 +1046,7 @@ impl StreamFilter {
             held_ws_positions: 0,
             post_close_ws: None,
             content_started: false,
+            keep_leading_whitespace: false,
             content_separator: false,
             harmony_reasoning: HarmonyReasoning::default(),
             leading_trim: LeadingTrim::None,
@@ -1069,17 +1076,43 @@ impl StreamFilter {
             bare_spans: None,
             lead_json: None,
             entered_call: false,
+            lone_close_stripped: false,
         }
     }
 
     /// Also strip GLM-4.1V-Thinking's `<answer>` / `</answer>` wrapper from
     /// content (#2394). Callers enable it when the model's tokenizer defines
-    /// both as added tokens (`tool_calls::answer_wrapper_enabled`), and pair it
-    /// with `tool_calls::strip_answer_wrapper` on the non-streamed content so
-    /// both paths agree. Reasoning text keeps the tags on both paths.
+    /// both as added tokens (`tool_calls::answer_wrapper_enabled`). The
+    /// non-streamed content is replayed through a filter built the same way
+    /// (`reply_content::ReplyFilterConfig`), so both paths agree. Reasoning
+    /// text keeps the tags on both paths.
     #[must_use]
     pub fn with_answer_wrapper(mut self, enabled: bool) -> Self {
         self.answer_wrapper = enabled;
+        self
+    }
+
+    /// Start the filter after visible content the reply already has: an
+    /// assistant prefill the prompt continues (`"Hello"`, echoed to the
+    /// client or not, #1470). The continuation's leading whitespace is then
+    /// content (`" world"`), and no lead-JSON hold opens, on the stream and
+    /// in the non-streamed replay alike (`reply_content::ReplyFilterConfig`,
+    /// #4082).
+    #[must_use]
+    pub fn with_content_started(mut self, started: bool) -> Self {
+        self.content_started |= started;
+        self
+    }
+
+    /// Keep the whitespace in front of the reply's first visible text when
+    /// no tool calls are parsed, for a raw-completion display that renders
+    /// plain text byte for byte (`reasoning_display::render_full`, paired
+    /// with [`Self::flush_preserving_plain_whitespace`]). Chat routes do not
+    /// set it: their content starts at the first visible character, streamed
+    /// or not (#4082).
+    #[must_use]
+    pub fn with_plain_leading_whitespace(mut self) -> Self {
+        self.keep_leading_whitespace = true;
         self
     }
 
@@ -1272,6 +1305,16 @@ impl StreamFilter {
             .match_indices(delim)
             .map(|(pos, _)| pos)
             .find(|&pos| !self.is_literal_at(pos))
+    }
+
+    /// Whether a thinking close marker arrived while the filter was in
+    /// content, with no block open, and was stripped as a stray marker
+    /// (Inkling's `<|end_message|>`, which also ends its answer messages,
+    /// counts). The non-streamed routes may read such a reply as one whose
+    /// prompt opened the block (`reply_content::final_reply`'s documented
+    /// exception).
+    pub(crate) fn stripped_lone_close(&self) -> bool {
+        self.lone_close_stripped
     }
 
     /// Flush any remaining buffered content at the end of generation.
@@ -1489,6 +1532,12 @@ impl StreamFilter {
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied
+                        && before == FilterState::Content
+                        && matches!(action, DelimiterAction::ExitThinking)
+                    {
+                        self.lone_close_stripped = true;
+                    }
                     if applied {
                         self.record_bare_span(before, action, delim_len);
                     }
@@ -1748,16 +1797,16 @@ impl StreamFilter {
         // Only the reply's first visible text, or text after a held JSON
         // value's start, can go to the lead-JSON hold (#4067); everything
         // else is written straight into the output.
-        // On a request with tools the final parse trims the reply, so the
-        // whitespace in front of its first visible text is dropped here, as
-        // after a call (#4078), including before a value that opens the
-        // lead-JSON hold (#4072). Without tools it is kept: the no-tools
-        // filter also renders plain replies verbatim
-        // (`reasoning_display::render_full`), and the disaggregated router's
-        // stream keeps it the same way (#2715).
+        // The whitespace in front of the reply's first visible text is
+        // dropped, as after a call (#4078), including before a value that
+        // opens the lead-JSON hold (#4072): content starts at its first
+        // visible character on every chat route, with or without tools
+        // (#4082). Only the raw-completion display keeps it, and only on a
+        // filter that parses no calls (`with_plain_leading_whitespace`).
         let lead_json = self.lead_json_possible();
-        let drop_ws =
-            (self.hold_ws_after_call || self.bare_function_calls) && !self.content_started;
+        let keep_ws =
+            self.keep_leading_whitespace && !self.hold_ws_after_call && !self.bare_function_calls;
+        let drop_ws = !keep_ws && !self.content_started;
         if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);

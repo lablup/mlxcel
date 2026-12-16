@@ -113,11 +113,16 @@ fn muse_prompt_primed_tool_recipient_and_post_eom_boundary_headers_route_cleanly
 
 #[test]
 fn plain_prose_starting_with_to_equals_streams_through_unchanged() {
+    // The leading space of the second reply is dropped like any whitespace
+    // in front of a reply's first visible text (#4082), and its position is
+    // reported as suppressed, once.
     for prose in ["to=user is a query flag", " to= or not to= in plain prose"] {
         let chunks: Vec<String> = prose.chars().map(|c| c.to_string()).collect();
         let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
-        let (visible, _, consumed) = collect_visible(&refs);
-        assert_eq!(visible, prose);
+        let (visible, suppressed, consumed) = collect_visible(&refs);
+        let lead = prose.len() - prose.trim_start().len();
+        assert_eq!(visible, prose.trim_start());
+        assert_eq!(suppressed, lead);
         assert_eq!(consumed, refs.len());
     }
 }

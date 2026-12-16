@@ -4172,35 +4172,6 @@ fn strip_kimi_k3_open_tag_headers(text: &str) -> String {
     out
 }
 
-/// Drop a `<|open|>tools<|sep|>...<|close|>tools<|sep|>` block, contents
-/// included, from text that reaches a plain content-cleaning pass rather than
-/// [`try_kimi_k3`]'s own tool-call extraction: a no-tools request whose
-/// generation still carries a tool-call block (the request declared no
-/// `tools`, so `should_parse_tool_calls` is false and `try_kimi_k3` never
-/// runs), or an output the claim predicate above declined.
-///
-/// Matches what the streaming `CHAT_DELIMITERS` table
-/// (`super::stream_filter`) does with the same two markers: `EnterToolCall`
-/// then `ExitToolCall` suppress the whole span from `delta.content`. Without
-/// this, the non-streaming no-tools path only strips the marker strings
-/// themselves via [`super::parser::clean_content_markers`] and leaves the raw
-/// call syntax inside as visible `message.content`, disagreeing with what the
-/// same generation looks like streamed.
-pub(crate) fn strip_kimi_k3_tools_block(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(K3_TOOLS_OPEN) {
-        out.push_str(&rest[..start]);
-        rest = match rest[start..].find(K3_TOOLS_CLOSE) {
-            Some(close_rel) => &rest[start + close_rel + K3_TOOLS_CLOSE.len()..],
-            // Unclosed: nothing after the open marker is trustworthy content.
-            None => "",
-        };
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7772,6 +7743,8 @@ mod tests {
     /// streaming `CHAT_DELIMITERS` table suppresses for the same markers.
     #[test]
     fn kimi_k3_strip_tools_block_drops_contents_and_survives_unclosed_input() {
+        let strip_kimi_k3_tools_block =
+            |raw: &str| crate::server::tool_calls::clean_structural_tokens_with(raw, false);
         let closed = concat!(
             "before ",
             "<|open|>tools<|sep|>",
@@ -7786,7 +7759,7 @@ mod tests {
             "<|open|>tools<|sep|>",
             r#"<|open|>call tool="t" index="1"<|sep|>"#,
         );
-        assert_eq!(strip_kimi_k3_tools_block(unclosed), "before ");
+        assert_eq!(strip_kimi_k3_tools_block(unclosed), "before");
 
         assert_eq!(
             strip_kimi_k3_tools_block("plain text, no tools"),

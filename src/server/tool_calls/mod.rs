@@ -30,6 +30,7 @@ mod inkling;
 mod json_calls;
 mod json_scan;
 pub mod parser;
+pub(crate) mod reply_content;
 pub mod stream_filter;
 mod thinking;
 pub mod types;
@@ -39,12 +40,13 @@ pub use atem::render_muse_channels_for_display;
 pub(crate) use inkling::{
     END_MESSAGE as INKLING_END_MESSAGE, inkling_invoke_end_offsets, inkling_output_at_limit,
 };
-pub(crate) use parser::parse_tool_calls_for_stream;
 pub use parser::{
     clean_structural_tokens, clean_structural_tokens_with, content_with_thinking_block,
-    generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, strip_answer_wrapper,
-    thinking_marker_pair, thinking_marker_pair_for_close,
+    generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, thinking_marker_pair,
+    thinking_marker_pair_for_close,
 };
+pub(crate) use parser::{parse_tool_calls_for_stream, parse_tool_reply};
+pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, filtered_reply, final_reply};
 pub(crate) use thinking::lone_think_close;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 
@@ -383,8 +385,8 @@ pub fn special_token_id(tokenizer: &crate::tokenizer::MlxcelTokenizer, text: &st
 /// Whether the loaded model wraps its answer in GLM-4.1V-Thinking's
 /// `<answer>` / `</answer>` (#2394): true when the tokenizer defines both as
 /// added tokens, as the GLM-4.1V checkpoints do. Gates
-/// [`stream_filter::StreamFilter::with_answer_wrapper`] and
-/// [`strip_answer_wrapper`], so a model whose tags are ordinary text keeps
+/// [`stream_filter::StreamFilter::with_answer_wrapper`] through
+/// [`ReplyFilterConfig`], so a model whose tags are ordinary text keeps
 /// them on both the streamed and the non-streamed path.
 // Used by: routes/chat, routes/responses, routes/anthropic, router_front, in_process
 pub fn answer_wrapper_enabled(tokenizer: &crate::tokenizer::MlxcelTokenizer) -> bool {
