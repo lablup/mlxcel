@@ -1092,6 +1092,19 @@ impl StreamFilter {
         self
     }
 
+    /// Start the filter after visible content the client already received
+    /// outside the filter: an echoed assistant prefill (b10621 `echo`,
+    /// #1470), sent as its own delta ahead of the token stream. The
+    /// non-streamed reply replays the prefill and the continuation as one
+    /// text, where the continuation's leading whitespace is inside the
+    /// content, so the stream keeps it too (`"Hello"` then `" world"`), and
+    /// no lead-JSON hold opens (#4082).
+    #[must_use]
+    pub fn with_content_started(mut self, started: bool) -> Self {
+        self.content_started |= started;
+        self
+    }
+
     /// Keep the whitespace in front of the reply's first visible text when
     /// no tool calls are parsed, for a raw-completion display that renders
     /// plain text byte for byte (`reasoning_display::render_full`, paired

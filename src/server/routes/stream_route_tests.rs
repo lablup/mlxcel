@@ -989,3 +989,53 @@ async fn messages_failure_of_another_kind_stays_an_api_error() {
 
 #[path = "diffusion_stream_route_tests.rs"]
 mod diffusion_stream_route_tests;
+
+/// b10621 `echo` (#1470) with an assistant prefill: the prefill goes out as
+/// its own delta ahead of the token stream, so the continuation's leading
+/// whitespace is not the start of the reply and must reach the client. The
+/// concatenated stream is the non-streamed content (#4082).
+#[tokio::test]
+async fn echo_prefill_keeps_the_continuation_space_on_the_token_stream() {
+    let body = |stream: bool| {
+        serde_json::json!({
+            "model": "route-test-model",
+            "stream": stream,
+            "echo": true,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Hello"},
+            ],
+        })
+        .to_string()
+    };
+
+    let (app, handle, _options) = scripted_app(ServerConfig::default());
+    handle.token(" world");
+    handle.finish();
+    let response = app
+        .oneshot(post_json("/v1/chat/completions", body(false), None))
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: serde_json::Value =
+        serde_json::from_slice(&collect_body(response).await).expect("json reply");
+    assert_eq!(reply["choices"][0]["message"]["content"], "Hello world");
+
+    let (app, handle, _options) = scripted_app(ServerConfig::default());
+    handle.token(" world");
+    handle.finish();
+    let response = app
+        .oneshot(post_json("/v1/chat/completions", body(true), None))
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let streamed: String = sse_frames(&collect_body(response).await)
+        .iter()
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(streamed, "Hello world");
+}

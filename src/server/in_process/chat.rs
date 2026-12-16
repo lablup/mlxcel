@@ -256,7 +256,13 @@ impl InProcessServer {
             primed_open_thinking,
         )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        .stream_filter();
+        .stream_filter()
+        // An echoed prefill is delivered as content ahead of the tokens.
+        .with_content_started(
+            echo_prefill
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty()),
+        );
         let mut text = TurnText {
             raw: String::new(),
             content: String::new(),

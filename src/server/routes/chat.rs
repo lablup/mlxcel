@@ -1713,12 +1713,18 @@ async fn stream_chat_completion(
             echo_reasoning: String::new(),
             // The configuration a non-streamed reply is replayed with (#4082):
             // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
+            // An echoed prefill already went out as content.
             stream_filter: crate::server::tool_calls::ReplyFilterConfig::new(
                 tools_for_parser.as_deref(),
                 primed_open_thinking,
             )
             .with_answer_wrapper(answer_wrapper)
-            .stream_filter(),
+            .stream_filter()
+            .with_content_started(
+                echo_prefill
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty()),
+            ),
             lp_buffer: std::collections::VecDeque::new(),
             thinking_echo: ThinkingDelimiterEcho::new(primed_close_marker.as_deref()),
             saw_content: false,
