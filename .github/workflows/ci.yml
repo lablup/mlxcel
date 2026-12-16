@@ -1921,11 +1921,10 @@ jobs:
   # `__CUDA_ARCH_SPECIFIC__`, and so the tests that were supposed to cover
   # block-float quantization exercised only the scalar CUTLASS fallback.
   #
-  # It also proves the converter reached *only* there. The architecture lists
-  # stay plain and `src/lib/mlxcelverse/CMakeLists.txt` gives the extra image to
-  # `fp_quantize.cu` alone, so an architecture-specific image anywhere else
-  # means the injection was replaced by a target-level list and every kernel on
-  # every Blackwell host now runs different machine code. `cuda-arch-lists`
+  # Only two sources get an extra image: fp_quantize.cu for conversion and,
+  # since #3650, fp_qmv.cu for hardware NVFP4 unpack on decode. An extra
+  # image anywhere else could mean a target-wide architecture list changed
+  # the machine code for every kernel on Blackwell. `cuda-arch-lists`
   # above catches that spelling in the YAML; this catches it in the artifact,
   # which also covers a list that never reaches CMake at all (build.rs
   # auto-detects and falls back to `90a` when it cannot see the host). That
@@ -2057,24 +2056,31 @@ jobs:
           # at all" read differently from "the fp4 gate is off".
           echo "F2FP.SATFINITE.E4M3 occurrences (ungated control): $(grep -c 'F2FP.SATFINITE.E4M3' "$WORK/sass.txt" || true)"
 
-          # 2. The converter is compiled ONLY there. This is the half that separates the
-          #    per-source injection from naming Blackwell `121a` in the architecture
-          #    list. The list form gives every object an architecture-specific image, and
-          #    on a matching device that is the image the driver loads, so every kernel
-          #    on every Blackwell host would run different machine code than it does
-          #    today. Decode is supposed to be untouched by a converter fix.
-          for obj in qmv.cu.o fp_qmv.cu.o; do
-            IMAGES=$("$CUOBJDUMP" --list-elf "$WORK/$obj" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' ')
+          # 2. Check both opt-ins and a plain decode control. The archive count
+          # rules out a third opt-in even in an object we did not extract.
+          for obj in fp_quantize.cu.o fp_qmv.cu.o qmv.cu.o; do
+            EXPECTED="sm_121 sm_121a"
+            if [ "$obj" = qmv.cu.o ]; then
+              EXPECTED="sm_121"
+            fi
+            IMAGES=$("$CUOBJDUMP" --list-elf "$WORK/$obj" | grep -oE 'sm_[0-9]+[af]?' | sort | paste -sd ' ' -)
             echo "$obj images: $IMAGES"
-            if printf '%s' "$IMAGES" | grep -qE 'sm_[0-9]+[af]'; then
-              echo "$obj carries an architecture-specific image; decode was not supposed to change (issue #1934)" >&2
+            if [ "$IMAGES" != "$EXPECTED" ]; then
+              echo "expected $EXPECTED in $obj, found $IMAGES" >&2
               exit 1
             fi
           done
-          ARCH_SPECIFIC=$("$CUOBJDUMP" --list-elf "$LIB" | grep -cE 'sm_[0-9]+a' || true)
+          "$CUOBJDUMP" --list-elf "$LIB" > "$WORK/images.txt"
+          ARCH_SPECIFIC=$(grep -cE 'sm_[0-9]+[af]' "$WORK/images.txt" || true)
           echo "architecture-specific cubin images in the whole archive: $ARCH_SPECIFIC"
-          if [ "$ARCH_SPECIFIC" -ne 1 ]; then
-            echo "expected exactly one architecture-specific image in libmlx.a, the one in fp_quantize.cu.o, found $ARCH_SPECIFIC" >&2
+          if [ "$ARCH_SPECIFIC" -ne 2 ]; then
+            echo "expected exactly two architecture-specific images (fp_quantize.cu.o and fp_qmv.cu.o)" >&2
+            exit 1
+          fi
+          # A second image alone does not prove the hardware unpack survived.
+          "$CUOBJDUMP" --dump-sass "$WORK/fp_qmv.cu.o" > "$WORK/decode.txt"
+          if ! grep -Fq 'F2FP.F16.E2M1.UNPACK' "$WORK/decode.txt"; then
+            echo "no hardware e2m1 unpack in fp_qmv.cu.o" >&2
             exit 1
           fi
 
@@ -2088,11 +2094,7 @@ jobs:
             exit 1
           fi
 
-          # 4. The assumption the per-source injection rests on: `nvfp4_quantize.cuh` is
-          #    the only place in MLX that gates code on an architecture-specific target.
-          #    If a pin bump adds another, a quantized GEMM say, the injection silently
-          #    stops covering the arch-specific surface, and this is the only place that
-          #    would notice.
+          # 4. A new guard may require another per-source opt-in in CMake.
           MLX_SRC="$BUILD_DIR/_deps/mlx-src/mlx"
           if [ ! -d "$MLX_SRC" ]; then
             echo "MLX source tree not found at $MLX_SRC; cannot check the arch-specific surface" >&2
@@ -2100,8 +2102,8 @@ jobs:
           fi
           GATED=$(grep -rl '__CUDA_ARCH_SPECIFIC__\|__CUDA_ARCH_FAMILY_SPECIFIC__' "$MLX_SRC" | sed "s|$MLX_SRC/||" | sort | tr '\n' ' ' | sed 's/ $//')
           echo "MLX files gated on an architecture-specific target: $GATED"
-          if [ "$GATED" != "backend/cuda/quantized/nvfp4_quantize.cuh" ]; then
-            echo "the arch-specific surface of the pinned MLX has changed; the per-source injection in src/lib/mlxcelverse/CMakeLists.txt covers only fp_quantize.cu, so decide whether to extend it or move to a target-level architecture list (issue #1934)" >&2
+          if [ "$GATED" != "backend/cuda/quantized/nvfp4_quantize.cuh backend/cuda/quantized/qmm/fp_qmv.cu" ]; then
+            echo "MLX architecture guards changed; review per-source flags in src/lib/mlxcelverse/CMakeLists.txt" >&2
             exit 1
           fi
           rm -rf "$WORK"
