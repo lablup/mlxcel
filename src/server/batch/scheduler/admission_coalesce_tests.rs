@@ -35,70 +35,73 @@ fn the_window_setting_parses_microseconds_and_zero_turns_it_off() {
     );
 }
 
+// Each delay starts at the previous arrival. An exhausted script leaves
+// the channel open: silence is a timeout, not a disconnection.
+fn scripted_burst(gap_ms: u64, delays_ms: &[u64]) -> (Vec<usize>, Duration) {
+    let start = Instant::now();
+    let clock = std::cell::Cell::new(start);
+    let mut arrivals = delays_ms.iter().enumerate();
+    let mut got = Vec::new();
+    let stopped = super::receive_burst_with(
+        Duration::from_millis(gap_ms),
+        || clock.get(),
+        |wait| {
+            assert!(!wait.is_zero());
+            if let Some((index, &delay)) = arrivals.next() {
+                let delay = Duration::from_millis(delay);
+                if delay <= wait {
+                    clock.set(clock.get() + delay);
+                    return Ok(index);
+                }
+            }
+            clock.set(clock.get() + wait);
+            Err(mpsc::RecvTimeoutError::Timeout)
+        },
+        |msg| {
+            got.push(msg);
+            false
+        },
+    );
+    assert!(!stopped);
+    (got, clock.get() - start)
+}
+
 #[test]
 fn a_burst_spaced_under_the_gap_is_received_whole() {
-    let (tx, rx) = mpsc::channel();
-    let sender = std::thread::spawn(move || {
-        for i in 0..3 {
-            std::thread::sleep(Duration::from_millis(2));
-            tx.send(i).unwrap();
-        }
-        // Keep the channel open past the window, so it ends by timeout.
-        std::thread::sleep(Duration::from_millis(200));
-    });
-    let mut got = Vec::new();
-    let stopped = receive_burst(&rx, Duration::from_millis(50), |m| {
-        got.push(m);
-        false
-    });
-    assert!(!stopped);
+    // The third message is well past the first gap. Each arrival renews it.
+    let (got, elapsed) = scripted_burst(50, &[40, 40, 40]);
     assert_eq!(got, vec![0, 1, 2]);
-    sender.join().unwrap();
+    assert_eq!(elapsed, Duration::from_millis(170));
 }
 
 #[test]
 fn a_silence_longer_than_the_gap_ends_the_window() {
-    let (tx, rx) = mpsc::channel();
-    let sender = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = tx.send(1);
-    });
-    let start = Instant::now();
-    let mut got = Vec::new();
-    receive_burst(&rx, Duration::from_millis(5), |m| {
-        got.push(m);
-        false
-    });
+    let (got, elapsed) = scripted_burst(5, &[6]);
     assert!(got.is_empty(), "the late message is left for the next tick");
-    assert!(start.elapsed() < Duration::from_millis(80));
-    sender.join().unwrap();
+    assert_eq!(elapsed, Duration::from_millis(5));
 }
 
 #[test]
 fn the_window_is_capped_at_four_gaps_under_a_steady_stream() {
-    let (tx, rx) = mpsc::channel();
-    let sender = std::thread::spawn(move || {
-        for i in 0..200 {
-            if tx.send(i).is_err() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+    // At 36 ms only 4 ms remain, even though every spacing is below 10 ms.
+    let (got, elapsed) = scripted_burst(10, &[6; 8]);
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(elapsed, Duration::from_millis(40));
+
+    // Hitting the deadline exactly must not start another receive.
+    let (got, elapsed) = scripted_burst(10, &[8; 6]);
+    assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    assert_eq!(elapsed, Duration::from_millis(40));
+}
+
+#[test]
+fn an_open_empty_channel_times_out_without_stopping() {
+    let (tx, rx) = mpsc::channel::<i32>();
+    let gap = Duration::from_millis(5);
     let start = Instant::now();
-    let mut got = 0;
-    receive_burst(&rx, Duration::from_millis(10), |_| {
-        got += 1;
-        false
-    });
-    let took = start.elapsed();
-    assert!(
-        took >= Duration::from_millis(40) && took < Duration::from_millis(120),
-        "{took:?}"
-    );
-    assert!(got > 1);
-    drop(rx);
-    sender.join().unwrap();
+    assert!(!receive_burst(&rx, gap, |_| unreachable!()));
+    assert!(start.elapsed() >= gap);
+    drop(tx);
 }
 
 #[test]
