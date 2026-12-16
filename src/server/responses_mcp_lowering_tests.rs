@@ -80,6 +80,7 @@ fn a_transcript_without_mcp_items_is_untouched() {
     let items = vec![
         user("hi"),
         ResponseInputItem::FunctionCall {
+            namespace: None,
             call_id: "c1".to_string(),
             name: "f".to_string(),
             arguments: "{}".to_string(),
@@ -181,6 +182,7 @@ fn mcp_and_function_calls_of_one_turn_share_the_run() {
     let items = vec![
         call("mcp_1", Some("3"), None, None),
         ResponseInputItem::FunctionCall {
+            namespace: None,
             call_id: "c1".to_string(),
             name: "f".to_string(),
             arguments: "{}".to_string(),

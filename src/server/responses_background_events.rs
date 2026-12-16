@@ -168,6 +168,7 @@ fn terminal_event(sequence_number: u64, response: ResponseObject) -> ResponseStr
         },
         _ => ResponseStreamEvent::Completed {
             sequence_number,
+            timings: response.timings.clone(),
             response,
         },
     }

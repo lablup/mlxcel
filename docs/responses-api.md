@@ -32,19 +32,18 @@ Implementation source map:
 |--------|------|-------------|
 | POST | `/v1/responses` | Create a response: non-streaming, streaming, or as a background job (`background: true`, see [Background mode](#background-mode)). |
 | GET | `/v1/responses/{id}` | Retrieve a stored response, or poll a background response. |
+| GET | `/v1/responses/{id}/input_items` | List the stored inputs for this turn. Pass the returned `data` array back as `input`. The list has `has_more: false`; `first_id` and `last_id` are null when the corresponding items have no id. |
 | GET | `/v1/responses/{id}?stream=true&starting_after=N` | Replay and tail the events of a streamed background response after `sequence_number` `N` (all of them without `starting_after`); see [Streaming and resuming](#streaming-and-resuming). |
 | DELETE | `/v1/responses/{id}` | Delete a stored response. A background response that has not finished returns `400`; cancel it first. |
 | POST | `/v1/responses/{id}/cancel` | Cancel a background job or an in-flight foreground stream. A background job answers with its full final Response object (`status: "cancelled"`), the same object a following `GET` and a repeated cancel return; see [Background mode](#background-mode). A foreground stream answers with a minimal `{id, object, status: "cancelled"}` envelope and ends with `response.completed` whose `response.status` is `cancelled`; once stored, a repeated cancel returns the stored object. A response that already finished otherwise returns `400 invalid_request_error` and keeps its result. |
 | POST | `/v1/responses/compact` | Summarize older turns into a `compaction` item; see [Conversation compaction](#conversation-compaction). |
 | POST | `/v1/responses/input_tokens` | Count the prompt tokens a body would prefill; see `docs/llama-server-compat.md`. |
 
-Aliases without `/v1` are also mounted for the same implemented routes:
+The following aliases are also mounted without `/v1`:
 `/responses`, `/responses/{id}`, `/responses/{id}/cancel`,
 `/responses/compact`, and `/responses/input_tokens`.
 
-The following OpenAI-style surface is **not mounted** in this implementation:
-
-- `GET /v1/responses/{id}/input_items`
+The `input_items` route requires the `/v1` prefix. It returns 404 for an unknown response and 400 when storage is disabled. In multi-model router mode, supply `?model=` for this route.
 
 ## Quickstart
 
@@ -79,7 +78,7 @@ with client.responses.stream(
 | `model` | required | Must match the loaded model alias/path accepted by the server. |
 | `input` | supported | String or typed input item array. |
 | `instructions` | supported | Prepended as a system-style message; not inherited through `previous_response_id`. |
-| `tools` | function, `mcp` opt-in | `{"type":"function", ...}` is always accepted. `{"type":"mcp", ...}` is accepted when the server runs with `--mcp-tools`; see [MCP tools](#mcp-tools-server-side-tool-loop). |
+| `tools` | function, namespace, `mcp` opt-in | `{"type":"function", ...}` is always accepted. `{"type":"mcp", ...}` is accepted when the server runs with `--mcp-tools`; see [MCP tools](#mcp-tools-server-side-tool-loop). |
 | `tool_choice` | supported | `auto`, `none`, `required`, or a named function. `required` and the named form are enforced, not just accepted; see [Tool choice enforcement](#tool-choice-enforcement). |
 | `parallel_tool_calls` | accepted | Forwarded to existing tool-call handling. |
 | `text.format` | supported subset | `text` and `json_schema` shapes are handled through existing structured-output code. |
@@ -98,6 +97,13 @@ with client.responses.stream(
 | `truncation` | only `disabled` | Other values, including `auto`, return 400. |
 | `service_tier` | accepted | Echoed/ignored; no scheduling tier is implemented. |
 | `context_management` | supported subset | `[{"type":"compaction","compact_threshold":N}]` enables automatic compaction; see [Automatic compaction](#automatic-compaction). `[]` or `null` disables it. |
+
+A namespace groups client functions. For example,
+`{"type":"namespace","name":"ns","tools":[{"type":"function","name":"a"}]}`
+exposes `ns__a` to the model. The returned function call has `name: "a"` and
+`namespace: "ns"`, even at the output limit. Preserve both when replaying it.
+A non-array `tools` value or two different origins for the same flattened
+name yield a 400 error.
 
 ## Input items
 
@@ -183,6 +189,13 @@ surface, not as proof that every echoed field changes runtime behavior.
 
 mlxcel adds a small number of non-OpenAI fields to its response bodies. Each is optional and omitted (`skip_serializing_if`) unless the loaded model produces it. The convention started with `reasoning_content` on Chat Completions (mirroring vLLM), which now also carries an identical `reasoning` alias by default for OpenRouter-style clients. The alias is limited to Chat Completions and can be disabled with `--reasoning-alias-field none` or `MLXCEL_REASONING_ALIAS_FIELD=none`; Responses API reasoning continues to use its native `response.reasoning_text.delta` events and is unchanged. The extension convention also covers:
 
+- A generated Response reports `timings` with prompt, cached and generated
+  token counts, durations, rates and MLX `peak_memory` in decimal GB. Draft
+  counters appear only when a drafter ran. The stored response preserves
+  the block, and `response.completed` also carries it at the event level.
+  Queued and initial objects have no timings. The server does not report
+  single-generation timings for the server-side MCP tool loop or for
+  compaction responses.
 - `choices[0].message.florence2_result` on non-streaming
   `POST /v1/chat/completions` (issue #1073): the structured form of a
   Florence-2 task answer, present only when the loaded model is Florence-2.

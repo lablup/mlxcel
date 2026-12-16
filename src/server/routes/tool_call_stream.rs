@@ -22,7 +22,7 @@
 //! Used by: routes/chat, routes/responses
 
 use crate::server::qwen4_output_markers::ThinkControls;
-use crate::server::responses_translator::short_uuid;
+use crate::server::responses_translator::{ToolNames, short_uuid};
 use crate::server::streaming_responses::ResponseStreamEmitter;
 use crate::server::tool_calls::incremental::{IncrementalToolCallStreamer, ToolCallStreamEvent};
 use crate::server::tool_calls::{self, ParsedToolCall};
@@ -213,6 +213,7 @@ struct StreamedItem {
 /// `response.function_call_arguments.delta` events.
 #[derive(Debug)]
 pub(crate) struct ResponsesToolCallStream {
+    names: ToolNames,
     streamer: IncrementalToolCallStreamer,
     /// One entry per streamed call, aligned with `streamer.calls()`.
     items: Vec<StreamedItem>,
@@ -221,12 +222,28 @@ pub(crate) struct ResponsesToolCallStream {
 }
 
 impl ResponsesToolCallStream {
+    #[cfg(test)]
     pub(crate) fn new(
         tools: &[Tool],
         specific_function: Option<&str>,
         primed_open_thinking: bool,
     ) -> Self {
+        Self::with_names(
+            tools,
+            specific_function,
+            primed_open_thinking,
+            ToolNames::default(),
+        )
+    }
+
+    pub(crate) fn with_names(
+        tools: &[Tool],
+        specific_function: Option<&str>,
+        primed_open_thinking: bool,
+        names: ToolNames,
+    ) -> Self {
         Self {
+            names,
             streamer: IncrementalToolCallStreamer::new(
                 tools,
                 specific_function,
@@ -273,6 +290,7 @@ impl ResponsesToolCallStream {
                         sequence_number: em.next_seq(),
                         output_index,
                         item: function_call_item(
+                            &self.names,
                             &fc_id,
                             id,
                             name,
@@ -348,6 +366,7 @@ impl ResponsesToolCallStream {
                         sequence_number: em.next_seq(),
                         output_index,
                         item: function_call_item(
+                            &self.names,
                             &fc_id,
                             call_id.clone(),
                             call.name.clone(),
@@ -374,6 +393,7 @@ impl ResponsesToolCallStream {
                 sequence_number: em.next_seq(),
                 output_index,
                 item: function_call_item(
+                    &self.names,
                     &fc_id,
                     call_id,
                     call.name.clone(),
@@ -399,6 +419,7 @@ impl ResponsesToolCallStream {
                 sequence_number: em.next_seq(),
                 output_index: item.output_index,
                 item: function_call_item(
+                    &self.names,
                     &item.fc_id,
                     call.id.clone(),
                     call.name.clone(),
@@ -412,13 +433,16 @@ impl ResponsesToolCallStream {
 }
 
 fn function_call_item(
+    names: &ToolNames,
     fc_id: &str,
     call_id: String,
     name: String,
     arguments: String,
     status: ResponseItemStatus,
 ) -> ResponseOutputItem {
+    let (namespace, name) = names.resolve(&name);
     ResponseOutputItem::FunctionCall(ResponseFunctionCallOutput {
+        namespace,
         id: fc_id.to_string(),
         call_id,
         name,

@@ -1015,10 +1015,12 @@ pub(crate) fn response_input_item_size_bytes(item: &ResponseInputItem) -> usize 
             .saturating_add(response_input_content_size_bytes(content))
             .saturating_add(name.as_deref().map(str_size_bytes).unwrap_or(0)),
         ResponseInputItem::FunctionCall {
+            namespace,
             call_id,
             name,
             arguments,
         } => 56usize
+            .saturating_add(namespace.as_deref().map(str_size_bytes).unwrap_or(0))
             .saturating_add(str_size_bytes(call_id))
             .saturating_add(str_size_bytes(name))
             .saturating_add(str_size_bytes(arguments)),
@@ -1169,6 +1171,7 @@ mod tests {
                 model: "m".to_string(),
                 output: vec![],
                 output_text: String::new(),
+                timings: None,
                 usage: ResponseUsage {
                     input_tokens: 0,
                     output_tokens: 0,

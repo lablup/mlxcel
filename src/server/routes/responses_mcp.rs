@@ -136,14 +136,13 @@ pub(super) async fn prepare_mcp(
              without 'background'",
         ));
     }
-    let client_functions: HashSet<String> = request
-        .tools
-        .iter()
+    let (functions, _) =
+        crate::server::responses_translator::function_tools(request.tools.as_deref())
+            .map_err(|error| bad_request(error.to_string()))?;
+    let client_functions: HashSet<String> = functions
+        .into_iter()
         .flatten()
-        .filter_map(|tool| match tool {
-            ResponseTool::Function(function) => Some(function.name.clone()),
-            _ => None,
-        })
+        .map(|tool| tool.function.name)
         .collect();
     let plan = plan_request(runtime, &declarations, &client_functions)
         .await

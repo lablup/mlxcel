@@ -102,6 +102,9 @@ pub struct NativeTimings {
     pub predicted_ms: f64,
     pub predicted_per_token_ms: f64,
     pub predicted_per_second: f64,
+    /// MLX peak in decimal GB, only on the Responses surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_memory: Option<f64>,
     /// Speculative acceptance, flattened onto the block so its keys sit
     /// alongside the rest of `timings` exactly as upstream's `draft_n` pair
     /// does (issue #1314). Absent, key and all, on a request no drafter
@@ -160,8 +163,15 @@ impl NativeTimings {
             predicted_ms,
             predicted_per_token_ms: per_token(predicted_ms, predicted_intervals),
             predicted_per_second: per_second(predicted_ms, predicted_intervals),
+            peak_memory: None,
             speculative: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_peak_memory(mut self, peak_memory: f64) -> Self {
+        self.peak_memory = Some(peak_memory);
+        self
     }
 
     /// Attach this request's speculative acceptance counters (issue #1314).
@@ -195,17 +205,25 @@ impl NativeTimings {
 /// quantities for the same request.
 #[must_use]
 pub fn chat_timings(result: &GenerationResult) -> Option<NativeTimings> {
-    let stats = result.speculative.as_ref()?;
-    Some(
-        NativeTimings::new(
-            result.cached_tokens,
-            result.prompt_tokens,
-            result.prompt_eval_ms as f64,
-            result.completion_tokens,
-            result.generation_only_ms as f64,
-        )
-        .with_speculative(Some(stats)),
+    result.speculative.as_ref()?;
+    Some(generation_timings(result))
+}
+
+fn generation_timings(result: &GenerationResult) -> NativeTimings {
+    NativeTimings::new(
+        result.cached_tokens,
+        result.prompt_tokens,
+        result.prompt_eval_ms as f64,
+        result.completion_tokens,
+        result.generation_only_ms as f64,
     )
+    .with_speculative(result.speculative.as_ref())
+}
+
+/// Responses always reports timings, even when no drafter ran.
+#[must_use]
+pub(crate) fn response_timings(result: &GenerationResult) -> NativeTimings {
+    generation_timings(result).with_peak_memory(mlxcel_core::memory::peak_memory() as f64 / 1e9)
 }
 
 /// Apply b10621's `response_fields` projection to a finished native response

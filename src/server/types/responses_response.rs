@@ -46,6 +46,8 @@ pub struct ResponseObject {
     /// where the part is `output_text`.
     pub output_text: String,
     pub usage: ResponseUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<super::native_completion::NativeTimings>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseErrorBody>,
@@ -180,6 +182,8 @@ impl ResponseOutputMessage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResponseFunctionCallOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub id: String,
     pub call_id: String,
     pub name: String,
@@ -398,6 +402,7 @@ mod tests {
             model: "m".to_string(),
             output: vec![],
             output_text: "hello".to_string(),
+            timings: None,
             usage: ResponseUsage {
                 input_tokens: 1,
                 output_tokens: 1,
@@ -459,6 +464,7 @@ mod tests {
     #[test]
     fn function_call_output_serializes_with_required_fields() {
         let item = ResponseOutputItem::FunctionCall(ResponseFunctionCallOutput {
+            namespace: None,
             id: "fc_1".to_string(),
             call_id: "call_abc".to_string(),
             name: "do_thing".to_string(),
