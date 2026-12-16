@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 const MAX_FRAME: usize = 128 << 20;
+const MIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Writer {
     spec: ChunkSpec,
@@ -50,6 +51,7 @@ pub(crate) struct LmCache {
     path: PathBuf,
     timeout: Duration,
     capacity: usize,
+    runtime: tokio::runtime::Runtime,
     active: Option<(Generation, Instant, Job)>,
 }
 
@@ -59,10 +61,15 @@ impl LmCache {
             config.chunk_tokens == 256,
             "LMCache requires 256-token chunks"
         );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
         Ok(Self {
             path: operator_dir(&config.dir)?.join("bridge.sock"),
             timeout: config.restore_timeout,
             capacity: config.staging_bytes,
+            runtime,
             active: None,
         })
     }
@@ -82,21 +89,17 @@ impl LmCache {
 }
 
 // A single deadline covers the entire chain, including connects and partial
-// reads. Build the current-thread reactor here, never on the scheduler.
+// reads. Run on the adapter's current-thread reactor, never on the scheduler.
 fn bounded<T>(
+    runtime: &tokio::runtime::Runtime,
     timeout: Duration,
     task: impl Future<Output = Result<T, StoreError>>,
 ) -> Result<T, StoreError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|_| StoreError::Io)?
-        .block_on(async {
-            tokio::time::timeout(timeout, task)
-                .await
-                .map_err(|_| StoreError::Io)?
-        })
+    runtime.block_on(async {
+        tokio::time::timeout(timeout, task)
+            .await
+            .map_err(|_| StoreError::Io)?
+    })
 }
 
 fn frame_size(spec: &ChunkSpec) -> Result<usize, StoreError> {
@@ -155,7 +158,7 @@ impl PrefixAdapter for LmCache {
             return Err(StoreError::Limit);
         }
         let (generation, end) = self.reserve(ttl)?;
-        let hits = bounded(self.timeout, async {
+        let hits = bounded(&self.runtime, self.timeout, async {
             let mut remaining = self.capacity;
             let mut hits = Vec::new();
             let mut parent = [0; 32];
@@ -173,8 +176,12 @@ impl PrefixAdapter for LmCache {
                 else {
                     break;
                 };
-                let refs = verify_manifest(spec, &bytes[..spec.manifest_bytes()])
-                    .map_err(|_| StoreError::Invalid)?;
+                let Ok(refs) = verify_manifest(spec, &bytes[..spec.manifest_bytes()]) else {
+                    if hits.is_empty() {
+                        return Err(StoreError::Invalid);
+                    }
+                    break;
+                };
                 hits.push(Hit {
                     spec: spec.clone(),
                     bytes,
@@ -262,21 +269,26 @@ impl PrefixAdapter for LmCache {
         let Some((id, end, Job::Write(w))) = &self.active else {
             return Err(StoreError::Inactive);
         };
-        if *id != writer || Instant::now() >= *end {
+        let now = Instant::now();
+        if *id != writer || now >= *end {
             return Err(StoreError::Inactive);
         }
         if w.shards.iter().any(Option::is_none) {
             return Err(StoreError::Incomplete);
         }
         let size = frame_size(&w.spec)?;
-        bounded(self.timeout, async {
+        let write_timeout = self
+            .timeout
+            .max(MIN_WRITE_TIMEOUT)
+            .min(end.saturating_duration_since(now));
+        let result = bounded(&self.runtime, write_timeout, async {
             exchange(&self.path, &w.spec, size, Some(w))
                 .await
                 .map_err(|_| StoreError::Io)?;
             Ok(())
-        })?;
+        });
         self.release(writer);
-        Ok(())
+        result
     }
 
     fn release(&mut self, handle: Generation) {

@@ -19,6 +19,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import struct
 import time
 import uuid
@@ -26,7 +27,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 import torch
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
@@ -42,18 +43,20 @@ VERSION = "0.5.9"
 TOKENS = 256
 HEADER = struct.Struct("!4sI32s")
 TIMEOUT = 5.0
+CLEANUP_TIMEOUT = 1.0
+LOCAL_HTTP = build_opener(ProxyHandler({}))
 
 
-def wait(future):
-    return future.result(timeout=TIMEOUT)
+def wait(future, timeout=TIMEOUT):
+    return future.result(timeout=timeout)
 
 
 @contextmanager
 def registered(args, size):
-    with urlopen(
+    with LOCAL_HTTP.open(
         f"http://127.0.0.1:{args.http_port}/lmc_version", timeout=TIMEOUT
     ) as r:
-        if json.load(r) != VERSION:
+        if json.loads(r.read(64)) != VERSION:
             raise RuntimeError("incompatible LMCache server")
     # One opaque tensor, never numerically converted. The native manifest and
     # all shard envelopes travel atomically with the KV, including BF16 bits.
@@ -89,8 +92,11 @@ def registered(args, size):
         finally:
             # Cleanup must not mask termination or the original RPC error
             # when the manager has already gone away.
-            with suppress(OSError, RuntimeError):
-                wait(client.unregister_kv_cache_engine_driven_context(instance))
+            with suppress(Exception):
+                wait(
+                    client.unregister_kv_cache_engine_driven_context(instance),
+                    timeout=CLEANUP_TIMEOUT,
+                )
     finally:
         client.close()
 
@@ -110,6 +116,7 @@ def transfer(session, digest, data):
         request_id=uuid.uuid4().hex,
         cache_salt="mlxcel-v1",
     )
+    session_failed = False
     try:
         if data is not None:
             tensor = torch.frombuffer(data, dtype=torch.float16).reshape(shape)
@@ -124,6 +131,7 @@ def transfer(session, digest, data):
         if hit != TOKENS:
             raise RuntimeError("partial LMCache object")
         valid = False
+        retrieve_failed = False
         try:
             chunks = ctx.prepare_retrieve(key, instance, 1)
             if chunks is None or len(chunks) != 1:
@@ -134,10 +142,30 @@ def transfer(session, digest, data):
             owned = chunk.contiguous().numpy().tobytes()
             valid = True
             return owned
+        except BaseException:
+            retrieve_failed = True
+            raise
         finally:
-            wait(client.commit_retrieve(key, instance, not valid))
+            try:
+                wait(
+                    client.commit_retrieve(key, instance, not valid),
+                    timeout=CLEANUP_TIMEOUT if retrieve_failed else TIMEOUT,
+                )
+            except Exception:
+                if not retrieve_failed:
+                    raise
+    except BaseException:
+        session_failed = True
+        raise
     finally:
-        wait(client.end_session(key.request_id))
+        try:
+            wait(
+                client.end_session(key.request_id),
+                timeout=CLEANUP_TIMEOUT if session_failed else TIMEOUT,
+            )
+        except Exception:
+            if not session_failed:
+                raise
 
 
 def receive(conn, buf):
@@ -147,6 +175,15 @@ def receive(conn, buf):
         if not count:
             raise EOFError
         view = view[count:]
+
+
+def peer_closed(conn):
+    try:
+        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
 
 
 def check_registration(session):
@@ -175,40 +212,90 @@ def serve(listener, args, size):
                     with conn:
                         conn.settimeout(TIMEOUT)
                         header = bytearray(HEADER.size)
+                        data = None
+                        result = None
                         try:
-                            receive(conn, header)
-                            op, length, digest = HEADER.unpack(header)
-                            if op not in (b"XPG1", b"XPP1") or length != size:
+                            try:
+                                receive(conn, header)
+                                op, length, digest = HEADER.unpack(header)
+                                if op not in (b"XPG1", b"XPP1") or length != size:
+                                    continue
+                                if op == b"XPP1":
+                                    data = bytearray(session[-1].numel() * 2)
+                                    receive(conn, memoryview(data)[:size])
+                            except (EOFError, OSError):
                                 continue
-                            data = None
-                            if op == b"XPP1":
-                                data = bytearray(session[-1].numel() * 2)
-                                receive(conn, memoryview(data)[:size])
-                        except (EOFError, OSError):
-                            continue
-                        start = time.monotonic()
-                        check_registration(session)
-                        result = transfer(session, digest, data)
-                        print(
-                            op.decode(),
-                            "miss" if result is None else "ok",
-                            round((time.monotonic() - start) * 1000, 2),
-                            "ms",
-                            flush=True,
-                        )
-                        try:
-                            conn.sendall(b"MISS" if result is None else b"OKAY")
-                            if isinstance(result, bytes):
-                                conn.sendall(memoryview(result)[:size])
-                        except OSError:
-                            pass  # The worker's deadline won.
+                            if peer_closed(conn):
+                                continue
+                            start = time.monotonic()
+                            check_registration(session)
+                            result = transfer(session, digest, data)
+                            print(
+                                op.decode(),
+                                "miss" if result is None else "ok",
+                                round((time.monotonic() - start) * 1000, 2),
+                                "ms",
+                                flush=True,
+                            )
+                            try:
+                                conn.sendall(b"MISS" if result is None else b"OKAY")
+                                if isinstance(result, bytes):
+                                    conn.sendall(memoryview(result)[:size])
+                            except OSError:
+                                pass  # The worker's deadline won.
                         finally:
-                            del result, data
-        except (OSError, RuntimeError, ValueError) as exc:
+                            data = None
+                            result = None
+        except Exception as exc:
             print(
                 "manager unavailable:", type(exc).__name__, str(exc)[:160], flush=True
             )
             time.sleep(1)
+
+
+def trusted_socket_dir(directory, parser):
+    euid = os.geteuid()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    meta = directory.lstat()
+    if (
+        stat.S_ISLNK(meta.st_mode)
+        or not stat.S_ISDIR(meta.st_mode)
+        or meta.st_uid != euid
+        or meta.st_mode & 0o077
+    ):
+        parser.error("socket directory must be private (0700) and owned by this user")
+    canonical = directory.resolve(strict=True)
+    for ancestor in canonical.parents:
+        ameta = ancestor.lstat()
+        if stat.S_ISLNK(ameta.st_mode) or not stat.S_ISDIR(ameta.st_mode):
+            parser.error("socket directory ancestor must be a real directory")
+        if ameta.st_uid not in (euid, 0):
+            parser.error("socket directory ancestor must be owned by this user or root")
+        if ameta.st_mode & 0o022 and not (
+            ameta.st_uid == 0 and (ameta.st_mode & stat.S_ISVTX)
+        ):
+            parser.error("socket directory ancestor must not be group/world writable")
+    return canonical
+
+
+def prepare_socket_path(directory, parser):
+    path = directory / "bridge.sock"
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISSOCK(meta.st_mode):
+        parser.error("existing bridge.sock is not a Unix domain socket")
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(1.0)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            path.unlink(missing_ok=True)
+            return path
+        except OSError as exc:
+            parser.error(f"cannot probe existing bridge.sock: {exc}")
+    parser.error("another lmcache_bridge.py instance is already listening on bridge.sock")
 
 
 def terminate(signum, frame):
@@ -233,11 +320,8 @@ def main():
         parser.error("unsupported geometry or encoded chunk larger than 128 MiB")
     signal.signal(signal.SIGTERM, terminate)
     os.umask(0o077)
-    args.directory.mkdir(mode=0o700, exist_ok=True)
-    meta = args.directory.stat()
-    if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-        parser.error("socket directory must be private (0700) and owned by this user")
-    path = args.directory / "bridge.sock"
+    directory = trusted_socket_dir(args.directory, parser)
+    path = prepare_socket_path(directory, parser)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
         try:

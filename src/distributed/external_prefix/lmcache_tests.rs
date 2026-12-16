@@ -38,8 +38,10 @@ fn spec(parent: Option<&ChunkSpec>) -> ChunkSpec {
 }
 
 fn bridge() -> (tempfile::TempDir, LmCache, UnixListener) {
+    use std::os::unix::fs::PermissionsExt;
     // Keep sun_path short even when the build tree has a long TMPDIR.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = ExternalPrefixConfig::new(dir.path().into());
     config.restore_timeout = Duration::from_secs(5);
     let adapter = LmCache::new(&config).unwrap();
@@ -142,11 +144,44 @@ fn stalled_bridge_does_not_pin_a_generation() {
     drop(listener);
     let id = stage(&mut adapter, &chain[0]);
     assert_eq!(adapter.commit(id), Err(StoreError::Io));
-    adapter.cancel(id);
+    // A failed commit releases the active writer slot immediately without
+    // requiring a separate cancel call.
     adapter.capacity = frame_size(&chain[0]).unwrap() - 1;
     let hit = adapter.lookup(&chain, 10).unwrap();
     assert_eq!(hit.chunks, 0);
     adapter.release(hit.generation);
+}
+
+#[test]
+fn corrupt_later_manifest_preserves_verified_prefix() {
+    let (_dir, mut adapter, listener) = bridge();
+    let first = spec(None);
+    let second = spec(Some(&first));
+    let chain = [first.clone(), second.clone()];
+    let writer = stage(&mut adapter, &first);
+    let service = thread::spawn(move || {
+        let mut put = request(&listener, b"XPP1", &first);
+        let mut frame = vec![0; frame_size(&first).unwrap()];
+        put.read_exact(&mut frame).unwrap();
+        put.write_all(b"OKAY").unwrap();
+
+        let mut get0 = request(&listener, b"XPG1", &first);
+        get0.write_all(b"OKAY").unwrap();
+        get0.write_all(&frame).unwrap();
+
+        let mut bad = frame;
+        bad[4] ^= 1;
+        let mut get1 = request(&listener, b"XPG1", &second);
+        get1.write_all(b"OKAY").unwrap();
+        get1.write_all(&bad).unwrap();
+    });
+    adapter.commit(writer).unwrap();
+    let hit = adapter.lookup(&chain, 10).unwrap();
+    assert_eq!(hit.chunks, 1);
+    let owned = adapter.fetch(hit.generation, 0, 1, usize::MAX).unwrap();
+    assert_eq!(&*owned, vec![1; chain[0].payload_bytes()]);
+    adapter.release(hit.generation);
+    service.join().unwrap();
 }
 
 #[test]

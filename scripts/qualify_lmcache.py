@@ -71,6 +71,9 @@ def run(label, args):
                 raise RuntimeError(f"{label} exit {p.returncode}")
 
 
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http(port, path, body=None, timeout=5):
     req = urllib.request.Request(
         "http://127.0.0.1:" + str(port) + path,
@@ -78,7 +81,7 @@ def http(port, path, body=None, timeout=5):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with LOCAL_HTTP.open(req, timeout=timeout) as r:
             assert r.status == 200
             return r.read()
     except urllib.error.HTTPError as e:
