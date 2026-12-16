@@ -26,7 +26,10 @@
 //! the same everywhere, and the calls the stream route's end-of-stream parse
 //! (`parse_tool_calls_for_stream` over the accumulated text) reports must be
 //! the calls of the non-streamed parse. The call deltas the incremental
-//! streamer sends while the reply streams are not compared here.
+//! streamer sends under each chunking, reconciled as the routes do, must
+//! assemble those calls too (#4084). A streamed call whose arguments never
+//! became one whole JSON value is an unfinished fragment, no call on either
+//! path; it is counted (`fragments`), not compared.
 //!
 //! One case is excluded on purpose (`reply_content::final_reply`): a reply
 //! whose prompt primed no thinking block, that holds no call block and has
@@ -235,14 +238,20 @@ fn keeps_the_lone_close_cut(raw: &str, tools: Option<&[Tool]>, primed: bool) -> 
 
 /// What a streaming client assembles from the incremental call deltas plus
 /// the end-of-stream emission (`ChatToolCallStream::finish`,
-/// `ResponsesToolCallStream`): `Err` names a call the client holds that the
-/// final parse does not return, or one whose streamed arguments are not a
-/// prefix of the final ones.
+/// `ResponsesToolCallStream`), and how many unfinished fragments it holds:
+/// `Err` names a call the client holds that the final parse does not return,
+/// or one whose streamed arguments are not a prefix of the final ones.
+///
+/// An unfinished fragment is a streamed call whose arguments never became
+/// one whole JSON value (another family's markup cut it off, `{` of a
+/// `<function=` block that never closed). It is not a call on either path
+/// (`stream_commit`); Responses closes it `incomplete`. It is counted, not a
+/// divergence.
 fn streamed_calls(
     pieces: &[&str],
     tools: &[Tool],
     primed: bool,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<(Vec<(String, String)>, usize), String> {
     let mut streamer = IncrementalToolCallStreamer::new(tools, None, primed);
     let mut accumulated = String::new();
     for piece in pieces {
@@ -252,8 +261,14 @@ fn streamed_calls(
     let (parsed, origins) = parse_tool_calls_for_stream(&accumulated, Some(tools), primed);
     let mut parsed = parsed.tool_calls;
     let plan = streamer.plan_final_with_origins(&mut parsed, &origins, "fuzz");
-    if let Some(&pos) = plan.orphans.first() {
+    let unfinished = |sent: &str| serde_json::from_str::<serde::de::IgnoredAny>(sent).is_err();
+    let mut fragments = 0;
+    for &pos in &plan.orphans {
         let call = &streamer.calls()[pos];
+        if unfinished(&call.sent) {
+            fragments += 1;
+            continue;
+        }
         return Err(format!(
             "orphan: streamed {}({}) at index {} is not a final call",
             call.name, call.sent, call.index
@@ -274,7 +289,7 @@ fn streamed_calls(
         }
         calls.push((call.name.clone(), call.arguments.clone()));
     }
-    Ok(calls)
+    Ok((calls, fragments))
 }
 
 /// The divergences of one corpus: content (stream filter against the
@@ -288,6 +303,8 @@ struct Divergences {
     orphans: Vec<String>,
     arguments: Vec<String>,
     calls: Vec<String>,
+    /// Unfinished streamed fragments, which are no call on either path.
+    fragments: usize,
 }
 
 impl Divergences {
@@ -305,13 +322,14 @@ impl Divergences {
 
     fn summary(&self) -> String {
         format!(
-            "compared={} content={} excepted={} orphans={} arguments={} calls={}",
+            "compared={} content={} excepted={} orphans={} arguments={} calls={} fragments={}",
             self.compared,
             self.content.len(),
             self.excepted.len(),
             self.orphans.len(),
             self.arguments.len(),
-            self.calls.len()
+            self.calls.len(),
+            self.fragments
         )
     }
 }
@@ -402,8 +420,8 @@ fn compare_calls(
     }
     for pieces in chunkings {
         match streamed_calls(pieces, tools, primed) {
-            Ok(calls) if calls == finals => {}
-            Ok(calls) => {
+            Ok((calls, fragments)) if calls == finals => found.fragments += fragments,
+            Ok((calls, _)) => {
                 found.calls.push(format!(
                     "{mode} reply {raw:?}: streamed {calls:?} != final {finals:?} for chunking {pieces:?}"
                 ));
@@ -473,6 +491,7 @@ fn probe_divergence_counts() {
             total.orphans.extend(found.orphans);
             total.arguments.extend(found.arguments);
             total.calls.extend(found.calls);
+            total.fragments += found.fragments;
         }
     }
     println!("PROBE {}", total.summary());

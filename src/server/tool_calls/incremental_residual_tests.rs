@@ -370,3 +370,33 @@ fn a_single_format_reply_keeps_the_dispatcher_calls() {
         assert_no_orphan(&text);
     }
 }
+
+/// #4084 item 1: a streamed call that another family's markup cut off before
+/// it closed sent an unfinished fragment (`{"tz":"UTC"`, then the foreign
+/// markup as argument text). It must not bind the parse: the reply's calls
+/// never carry arguments that are not one whole JSON value, and the
+/// dispatcher's reading of the reply stays.
+#[test]
+fn an_unfinished_streamed_fragment_does_not_bind_the_final_parse() {
+    for text in [
+        "<function=get_time><parameter=tz>UTC</parameter><|channel|>final<|message|>A",
+        "<function=get_time><parameter=tz>UT<|channel|>final<|message|>A",
+        r#"<tool_call>{"name": "get_time", "arguments": {"tz": "UTC"<|channel|>analysis<|message|>x"#,
+        r#"[TOOL_CALLS]get_time[ARGS]{"tz": "UTC"<|channel|>final<|message|>x"#,
+        r#"<|python_tag|>{"name": "get_time", "parameters": {"tz": "UTC"<|channel|>final<|message|>x"#,
+    ] {
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        for call in &parsed.tool_calls {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&call.arguments).is_ok(),
+                "{text}: {call:?}"
+            );
+        }
+        assert_eq!(
+            parsed.format,
+            Some(crate::server::tool_calls::ToolCallFormat::Harmony),
+            "{text}"
+        );
+        assert!(parsed.tool_calls.is_empty(), "{text}: {parsed:?}");
+    }
+}

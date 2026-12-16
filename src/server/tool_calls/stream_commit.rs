@@ -33,10 +33,16 @@
 //! call a reply completes in a streamed format decides its family, as it
 //! does on the wire.
 //!
-//! One disagreement is left alone: a call whose streamed arguments stopped
-//! part-way (the streamer bails at an argument cap, `incremental::dsml`) and
-//! are not a prefix of the parsed ones. The fragment is not a value a
-//! client can run, so the parsed arguments stay.
+//! A call whose streamed arguments are not one whole JSON value is an
+//! unfinished fragment: the streamer bailed at an argument cap
+//! (`incremental::dsml`), or another family's markup cut the call off before
+//! it closed (`<function=f><parameter=a>1</parameter><|channel|>final...`,
+//! where the streamer sent `{"a":1` and then the foreign markup as argument
+//! text). A fragment is not a value a client can run, so it never binds the
+//! parse: a call both sides return keeps the parsed arguments, and a
+//! fragment the dispatcher does not return is neither a disagreement nor one
+//! of the reply's calls. The streaming routes close such a call as they did
+//! before (Responses marks it `incomplete`).
 //!
 //! Bare JSON is not part of this: it is a call only as the whole reply
 //! (`formats::try_llama3`), so the streamer never sends it
@@ -125,14 +131,15 @@ pub(super) fn bind_streamed_calls(
     let with_origins = (!origins.is_empty()).then(|| streamer.plan_quiet(&parsed, origins));
     let calls = streamer.calls();
     let discarded = |pos: usize| Some(calls[pos].index) == streamer.discarded_index();
+    let finished = |pos: usize| is_complete_json(&calls[pos].sent);
     let conflicts = |plan: &FinalPlan| {
-        plan.orphans.iter().any(|&pos| !discarded(pos))
-            || plan.calls.iter().any(|entry| {
-                entry.remainder.is_none()
-                    && entry
-                        .streamed
-                        .is_some_and(|pos| is_complete_json(&calls[pos].sent))
-            })
+        plan.orphans
+            .iter()
+            .any(|&pos| !discarded(pos) && finished(pos))
+            || plan
+                .calls
+                .iter()
+                .any(|entry| entry.remainder.is_none() && entry.streamed.is_some_and(finished))
     };
     if !conflicts(&plan) && !with_origins.as_ref().is_some_and(conflicts) {
         return;
@@ -141,20 +148,26 @@ pub(super) fn bind_streamed_calls(
         .iter()
         .enumerate()
         .filter(|&(pos, _)| !discarded(pos))
-        .map(|(pos, call)| {
+        .filter_map(|(pos, call)| {
             // A call both sides return keeps the parsed arguments when the
             // stream sent a prefix of them, or a fragment it bailed out of.
             let agreed = plan
                 .calls
                 .iter()
                 .find(|entry| entry.streamed == Some(pos))
-                .filter(|entry| entry.remainder.is_some() || !is_complete_json(&call.sent))
+                .filter(|entry| entry.remainder.is_some() || !finished(pos))
                 .map(|entry| parsed[entry.parsed_index].arguments.clone());
-            ParsedToolCall {
+            // A fragment the dispatcher does not return is not a call.
+            let arguments = match agreed {
+                Some(arguments) => arguments,
+                None if finished(pos) => call.sent.clone(),
+                None => return None,
+            };
+            Some(ParsedToolCall {
                 name: call.name.clone(),
-                arguments: agreed.unwrap_or_else(|| call.sent.clone()),
+                arguments,
                 id: None,
-            }
+            })
         })
         .collect();
     tracing::warn!(

@@ -1045,3 +1045,85 @@ async fn prose_with_a_bracketed_call_is_an_ordinary_answer() {
     assert_eq!(response["choices"][0]["finish_reason"], "stop");
     assert_eq!(response["choices"][0]["message"]["content"], raw);
 }
+
+/// #4084: a marker-less bare JSON reply (Llama 3.x, Mistral, Qwen bare) is
+/// no longer streamed incrementally. Its calls still reach both streaming
+/// routes at end of stream, each once, under its parsed index and its own
+/// id, with a tool-call finish and no message text.
+#[tokio::test]
+async fn bare_json_calls_arrive_whole_at_end_of_stream_on_chat_and_responses() {
+    let raw = r#"[{"name": "get_weather", "parameters": {"city": "Paris"}}, {"name": "get_time", "arguments": {"tz": "UTC"}}]"#;
+    let expected = [
+        ("get_weather", r#"{"city": "Paris"}"#),
+        ("get_time", r#"{"tz": "UTC"}"#),
+    ];
+
+    let (calls, finish_reason) = chat_stream(raw, json!({})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        calls.keys().copied().collect::<Vec<_>>(),
+        [0, 1],
+        "{calls:?}"
+    );
+    let mut ids = std::collections::HashSet::new();
+    for (index, (name, arguments)) in expected.iter().enumerate() {
+        let call = &calls[&(index as u64)];
+        assert_eq!(call.name.as_deref(), Some(*name), "{call:?}");
+        assert_eq!(call.arguments, *arguments, "{call:?}");
+        assert_eq!(call.argument_chunks, 1, "sent whole: {call:?}");
+        assert!(ids.insert(call.id.clone().expect("call id")), "{calls:?}");
+    }
+
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "stream": true,
+        "input": "weather in Paris?",
+        "tools": [
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object"}},
+            {"type": "function", "name": "get_time", "parameters": {"type": "object"}}
+        ]
+    });
+    let frames = post_sse(app_generating(raw), "/v1/responses", body).await;
+    let named = |name: &str| -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|(event, data)| {
+                event.as_deref() == Some(name) || data["type"].as_str() == Some(name)
+            })
+            .map(|(_, data)| data)
+            .collect()
+    };
+    let item_done: Vec<&Value> = named("response.output_item.done")
+        .into_iter()
+        .filter(|e| e["item"]["type"] == "function_call")
+        .collect();
+    let streamed: Vec<(&str, &str)> = item_done
+        .iter()
+        .map(|e| {
+            assert_eq!(e["item"]["status"], "completed", "{e}");
+            (
+                e["item"]["name"].as_str().expect("name"),
+                e["item"]["arguments"].as_str().expect("arguments"),
+            )
+        })
+        .collect();
+    assert_eq!(streamed, expected, "{frames:?}");
+    let output = named("response.completed")[0]["response"]["output"]
+        .as_array()
+        .expect("output items")
+        .clone();
+    assert!(
+        output.iter().all(|item| item["type"] != "message"),
+        "{output:?}"
+    );
+    let completed: Vec<&str> = output
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| item["call_id"].as_str().expect("call id"))
+        .collect();
+    let done_ids: Vec<&str> = item_done
+        .iter()
+        .map(|e| e["item"]["call_id"].as_str().expect("call id"))
+        .collect();
+    assert_eq!(completed, done_ids);
+}
