@@ -352,7 +352,7 @@ fn write_safetensors(path: &std::path::Path, files: &[(String, UniquePtr<MlxArra
 }
 
 /// Load the export from disk and its dense twin; `None` on a backend that
-/// refuses native NVFP4 (the load error must then name it).
+/// refuses the export's NVFP4 planes (the load error must then name them).
 pub(super) fn load_pair(export: Export) -> Option<(Raon1MiniModel, Raon1MiniModel)> {
     let b = build(export);
     let tag = if export == Export::Mlx {
@@ -368,13 +368,25 @@ pub(super) fn load_pair(export: Export) -> Option<(Raon1MiniModel, Raon1MiniMode
     )
     .unwrap();
     write_safetensors(&dir.join("model.safetensors"), &b.files);
-    let loaded = crate::models::switch_layers::expect_native_nvfp4_load(
-        Raon1MiniModel::load(&dir).map(|(m, _)| m),
-        "",
-        "the export loads",
-    );
+    let loaded = Raon1MiniModel::load(&dir).map(|(m, _)| m);
     let _ = std::fs::remove_dir_all(&dir);
-    let model = loaded?;
+
+    // CPU supports NVFP4, but not gather_qmm with per-expert tensor
+    // scales. Only the MLX export needs them; still run ModelOpt on CPU.
+    if export == Export::Mlx && !mlxcel_core::default_device_is_gpu() {
+        let Err(err) = loaded else {
+            panic!("the CPU must refuse the MLX export's per-expert scales");
+        };
+        assert!(
+            err.contains("model.layers.1.moe.switch_mlp.gate_proj")
+                && err.contains("per-expert NVFP4 global_scale")
+                && err.contains("CPU stream"),
+            "{err}"
+        );
+        return None;
+    }
+    let model =
+        crate::models::switch_layers::expect_native_nvfp4_load(loaded, "", "the export loads")?;
     let mut twin_config: Raon1MiniConfig = tiny_config();
     twin_config.reasoning_effort_steering = Some(
         crate::models::reasoning_effort_steering::ReasoningEffortSteering::from_config_value(

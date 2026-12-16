@@ -276,7 +276,7 @@ fn nvfp4_exports_get_a_deterministic_gate_answer_and_an_allowed_block_is_exact()
     use super::super::export_tests::{Export, load_pair};
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for export in [Export::Mlx, Export::ModelOpt] {
-        // `None`: a backend without native NVFP4, where the load is refused.
+        // `None`: the backend refuses this export's NVFP4 planes at load.
         let Some((model, _twin)) = load_pair(export) else {
             continue;
         };
