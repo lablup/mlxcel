@@ -123,7 +123,12 @@ pub(super) fn restore(
                     stop = Some(RestoreStatus::Corrupt);
                     break 'chunks;
                 }
-                Err(_) => {
+                Err(error) => {
+                    // A manifest hit can outlive a shard. Let the next donation
+                    // refill it without discarding a concurrent writer's data.
+                    if error == StoreError::Miss {
+                        shared.lock().known.remove(&spec.key());
+                    }
                     stop = Some(RestoreStatus::StoreError);
                     break 'chunks;
                 }
