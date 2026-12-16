@@ -146,7 +146,8 @@ fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     // `nn.GELU(approx="tanh")` outputs recorded by tests/fixtures/idol/generate_reference.py
     // on each GPU backend: MLX's compiled kernel rounds 30 of these inputs
     // differently on Metal than on CUDA (issue #3797), and mlxcel must match
-    // mlx.nn on the backend it runs on.
+    // mlx.nn on the backend it runs on. ROCm has no recording of its own; its
+    // kernel was measured to round all 8193 inputs exactly as Metal's does.
     let reference = mx::weights::load_safetensors(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/idol/reference.safetensors"
@@ -157,7 +158,8 @@ fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     let got = gelu_tanh(x).unwrap();
     assert_eq!(mx::array_dtype(&got), mx::dtype::FLOAT16);
     let key = match mlxcel_core::hardware::gpu_backend_kind() {
-        mlxcel_core::hardware::GpuBackendKind::Metal => "gelu.y_metal",
+        mlxcel_core::hardware::GpuBackendKind::Metal
+        | mlxcel_core::hardware::GpuBackendKind::Rocm => "gelu.y_metal",
         _ => "gelu.y",
     };
     let (got, want) = (host(&got), host(&reference[key]));

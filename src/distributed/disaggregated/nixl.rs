@@ -318,11 +318,13 @@ async fn reader_rejects_short_extra_and_nonzero_exit_helpers() {
 fn policy_resolve_enforces_loopback_auth_encryption_and_python_path() {
     use crate::distributed::{ClusterAuth, ClusterSecret, FrameSuite};
 
-    let mut bind = TcpTransportConfig::default();
-    bind.bind_address = "127.0.0.1:0".into();
     let secret = ClusterSecret::from_bytes([7; 32]).unwrap();
-    bind.auth = Some(std::sync::Arc::new(ClusterAuth::new(&secret)));
-    bind.frame_suite = FrameSuite::Aes256Gcm;
+    let bind = TcpTransportConfig {
+        bind_address: "127.0.0.1:0".into(),
+        auth: Some(std::sync::Arc::new(ClusterAuth::new(&secret))),
+        frame_suite: FrameSuite::Aes256Gcm,
+        ..Default::default()
+    };
     let py = Path::new("/bin/sh");
 
     assert_eq!(Policy::resolve(None, &bind, None).unwrap(), Policy::Tcp);

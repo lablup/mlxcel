@@ -37,6 +37,10 @@ static inline int __builtin_clz(unsigned int x) {
 //     mutex and published through an atomic flag (ensure_handle); the handle
 //     is never mutated after that, which is what hipblaslt.h asks callers to
 //     synchronize;
+//   - one more handle per (device, stream) for the GEMMs themselves, created
+//     under g_sh_mutex (stream_handle) and destroyed with the stream's
+//     workspace, because Stream-K kernels need a flag region per stream and a
+//     handle has a fixed number of them;
 //   - one workspace buffer per (device, stream), handed out under g_ws_mutex
 //     (stream_workspace) and released with the stream's CommandEncoder, so two
 //     GEMMs that overlap on the GPU never share scratch memory;
@@ -132,6 +136,44 @@ hipblasLtHandle_t get_handle(int device_id) {
     throw std::runtime_error("hipBLASLt is not available on this device.");
   }
   return state.handle;
+}
+
+// Matmul handles, one per (device, stream). hipBLASLt hands each handle a
+// fixed number of Stream-K flag regions, one per distinct stream that runs a
+// Stream-K kernel on it, and never returns one when the stream goes away.
+// With the device's one handle shared by every stream, a process that keeps
+// creating streams (a test binary, a server whose workers come and go) runs
+// out after c_syncSkStreamSlots streams, and from then on every GEMM that
+// picks a Stream-K kernel on a new stream fails with
+// HIPBLAS_STATUS_INTERNAL_ERROR ("no Stream-K flag region left"). A handle of
+// its own per stream needs one region, and goes with the stream
+// (hipblaslt_release_stream_workspace). Heuristic results stay shared: the
+// solution library is per process, not per handle. Leaked like g_ws.
+static std::mutex g_sh_mutex;
+static auto* g_sh = new std::unordered_map<hipStream_t, hipblasLtHandle_t>[kMaxDevices];
+
+// The stream's own handle, created on first use with `device_id` current.
+// Falls back to the device's handle if a create fails, so a GEMM never fails
+// for want of a second handle.
+hipblasLtHandle_t stream_handle(int device_id, hipStream_t stream) {
+  hipblasLtHandle_t device_handle = get_handle(device_id);
+  std::lock_guard<std::mutex> lock(g_sh_mutex);
+  auto& table = g_sh[device_id];
+  auto it = table.find(stream);
+  if (it != table.end()) {
+    return it->second;
+  }
+  int prev_dev = 0;
+  (void)hipGetDevice(&prev_dev);
+  (void)hipSetDevice(device_id);
+  hipblasLtHandle_t handle = nullptr;
+  const hipblasStatus_t status = hipblasLtCreate(&handle);
+  (void)hipSetDevice(prev_dev);
+  if (status != HIPBLAS_STATUS_SUCCESS || handle == nullptr) {
+    return device_handle;
+  }
+  table.emplace(stream, handle);
+  return handle;
 }
 
 // Workspace buffers, one per (device, stream). hipblasLtMatmul only enqueues,
@@ -469,6 +511,7 @@ void hipblaslt_gemm_impl(
     const void* bias_ptr = nullptr,
     int epilogue_i = 1 /* HIPBLASLT_EPILOGUE_DEFAULT */) {
   hipblasStatus_t status;
+  handle = stream_handle(device_id, stream);
 
   // Discover this device's GEMM capability table on first use (prints once).
   GemmPrecision precision = preferred_gemm_precision(device_id);
@@ -1144,6 +1187,23 @@ bool is_hipblaslt_available() {
 }
 
 void hipblaslt_release_stream_workspace(hipStream_t stream) {
+  hipblasLtHandle_t handle = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_sh_mutex);
+    for (int d = 0; d < kMaxDevices; ++d) {
+      auto it = g_sh[d].find(stream);
+      if (it != g_sh[d].end()) {
+        handle = it->second;
+        g_sh[d].erase(it);
+        break;
+      }
+    }
+  }
+  if (handle != nullptr) {
+    // A GEMM queued on the stream may still use the handle's Stream-K flags.
+    (void)hipStreamSynchronize(stream);
+    (void)hipblasLtDestroy(handle);
+  }
   void* buffer = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_ws_mutex);
@@ -1524,7 +1584,7 @@ void hipblaslt_gemm_fp8_raw(
     const float* b_scale) {
   int device_id = 0;
   (void)hipGetDevice(&device_id);
-  hipblasLtHandle_t handle = get_handle(device_id);
+  hipblasLtHandle_t handle = stream_handle(device_id, stream);
 
   MatmulDescGuard desc_guard;
   if (hipblasLtMatmulDescCreate(

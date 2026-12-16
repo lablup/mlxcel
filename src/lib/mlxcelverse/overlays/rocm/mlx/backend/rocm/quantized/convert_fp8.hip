@@ -1,5 +1,6 @@
 // Copyright © 2025 Apple Inc.
 
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/rocm/copy/copy.hpp"
 #include "mlx/backend/rocm/device.h"
 #include "mlx/backend/rocm/allocator.h"
@@ -15,50 +16,36 @@ namespace rocm {
 // FP8 E4M3 format: 1 sign bit, 4 exponent bits, 3 mantissa bits
 // Range: [-448, 448], no inf, has NaN
 
+// Round to nearest even, saturating finite overflow and infinity to the
+// largest normal (448) and mapping NaN to 0x7F. This is the Metal backend's
+// conversion (mlx/backend/metal/kernels/fp8.h, itself PyTorch's
+// Float8_e4m3fn), so every backend rounds the same values the same way. The
+// previous port truncated subnormals (0.003 became 2^-9 instead of 2^-8) and
+// rounded ties away from zero.
 template <typename T>
 __device__ uint8_t float_to_fp8_e4m3(T val) {
-  float f = static_cast<float>(val);
-  
-  // Handle special cases
-  if (::isnan(f)) {
-    return 0x7F;  // NaN in E4M3
+  constexpr uint32_t fp8_max = 543u << 21; // 480.0f: first value past 448
+  constexpr uint32_t denorm_mask = 141u << 23; // 2^14 as a float
+  uint32_t f_bits = __float_as_uint(static_cast<float>(val));
+  const uint32_t sign = f_bits & 0x80000000u;
+  f_bits ^= sign;
+  uint8_t bits;
+  if (f_bits >= fp8_max) {
+    bits = (f_bits > 0x7F800000u) ? 0x7F : 0x7E;
+  } else if (f_bits < (121u << 23)) {
+    // Below the smallest normal (2^-6): adding 2^14 lines the subnormal
+    // steps up with the float's low mantissa bits, and the FPU's own
+    // round-to-nearest-even does the rounding.
+    f_bits = __float_as_uint(
+        __uint_as_float(f_bits) + __uint_as_float(denorm_mask));
+    bits = static_cast<uint8_t>(f_bits - denorm_mask);
+  } else {
+    const uint32_t mant_odd = (f_bits >> 20) & 1u;
+    f_bits += (static_cast<uint32_t>(7 - 127) << 23) + 0x7FFFFu;
+    f_bits += mant_odd;
+    bits = static_cast<uint8_t>(f_bits >> 20);
   }
-  
-  uint32_t bits = __float_as_uint(f);
-  uint32_t sign = (bits >> 31) & 0x1;
-  int32_t exp = ((bits >> 23) & 0xFF) - 127;  // Unbias from float
-  uint32_t mant = bits & 0x7FFFFF;
-  
-  // Clamp to E4M3 range
-  if (exp < -9) {  // Underflow to zero
-    return sign << 7;
-  }
-  if (exp > 8) {  // Overflow to max
-    return (sign << 7) | 0x7E;  // Max normal value
-  }
-  
-  // Rebias for E4M3 (bias = 7)
-  int32_t new_exp = exp + 7;
-  
-  // Round mantissa to 3 bits (round to nearest, ties to even)
-  // We're discarding 20 bits, so add 0.5 ULP = 1 << 19 = 0x80000
-  uint32_t new_mant = (mant + 0x80000) >> 20;
-  if (new_mant > 7) {
-    new_mant = 0;
-    new_exp++;
-    if (new_exp > 15) {
-      return (sign << 7) | 0x7E;  // Overflow
-    }
-  }
-  
-  if (new_exp <= 0) {
-    // Denormal handling
-    int shift = 1 - new_exp;
-    new_mant = ((mant | 0x800000) >> (20 + shift));
-    new_exp = 0;
-  }
-  
-  return (sign << 7) | ((new_exp & 0xF) << 3) | (new_mant & 0x7);
+  return bits | static_cast<uint8_t>(sign >> 24);
 }
 
 template <typename T>
@@ -122,9 +109,16 @@ void fast::ConvertFP8::eval_gpu(
   auto& d = rocm::device(s.device);
   auto& enc = d.get_command_encoder(s);
   
-  const auto& in = inputs[0];
+  // The kernels walk the input as one flat buffer, so a strided view (a
+  // transposed or sliced K/V block, say) is copied to row-major order first;
+  // reading it flat would scramble the elements.
+  array in = inputs[0];
+  if (!in.flags().row_contiguous) {
+    in = contiguous_copy_gpu(in, s);
+    enc.add_temporary(in);
+  }
   auto& out = outputs[0];
-  
+
   out.set_data(mlx::core::rocm::malloc_async(out.nbytes(), enc));
 
   size_t size = in.size();
