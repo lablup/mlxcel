@@ -421,6 +421,8 @@ async fn non_stream_create_response(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -548,7 +550,8 @@ async fn non_stream_create_response(
                 .filter(|_| parse_tools),
             primed_open_thinking,
         )
-        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        .with_content_started(content_started);
         let _scope = shaping.parse_scope();
         let parsed_tools =
             parse_tools.then(|| tool_calls::parse_tool_reply(parse_text, &reply_config).0);

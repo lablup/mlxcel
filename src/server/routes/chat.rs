@@ -735,6 +735,8 @@ pub(crate) async fn non_stream_chat_completion(
         &state, request, priority, admission, prepared,
     )
     .await?;
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let prompt_cache_enabled = state.prompt_cache.is_some();
 
     // Generate (blocking call handled by model provider's worker thread).
@@ -866,14 +868,12 @@ pub(crate) async fn non_stream_chat_completion(
             tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason);
         let parse_text = complete_prefix.unwrap_or(&shaping.text);
         let (mut shaped, mut parsed) = {
+            let config =
+                tool_calls::ReplyFilterConfig::new(request.tools.as_deref(), primed_open_thinking)
+                    .with_answer_wrapper(answer_wrapper)
+                    .with_content_started(content_started);
             let _scope = shaping.parse_scope();
-            shape_tool_chat_reply(
-                parse_text,
-                request.tools.as_deref(),
-                primed_open_thinking,
-                answer_wrapper,
-                reasoning_format,
-            )
+            shape_tool_chat_reply_with(parse_text, &config, reasoning_format)
         };
         shaping.unmask_shaped(&mut shaped);
         shaping.unmask_parsed(&mut parsed);
@@ -946,13 +946,11 @@ pub(crate) async fn non_stream_chat_completion(
     // The stream filter replay reads a Qwen4 reply's provenance from the
     // parse scope (#4082).
     let (mut cleaned_text, mut shaped) = {
+        let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
+            .with_answer_wrapper(answer_wrapper)
+            .with_content_started(content_started);
         let _scope = shaping.parse_scope();
-        plain_chat_reply(
-            &shaping.text,
-            primed_open_thinking,
-            answer_wrapper,
-            reasoning_format,
-        )
+        plain_chat_reply(&shaping.text, &config, reasoning_format)
     };
     shaping.unmask_in_place(&mut cleaned_text);
     shaping.unmask_shaped(&mut shaped);
@@ -1523,6 +1521,8 @@ async fn stream_chat_completion(
         primed_close_marker,
         echo_prefill,
     } = generation;
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     options.diffusion.diffusing = request.params.diffusion.diffusing;
     // Retained for the post-completion warm-up (issue #1144). `warmup_enabled`
     // gates the per-token accumulation in the callback so a request that can
@@ -1712,19 +1712,15 @@ async fn stream_chat_completion(
             echo_content: String::new(),
             echo_reasoning: String::new(),
             // The configuration a non-streamed reply is replayed with (#4082):
-            // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
-            // An echoed prefill already went out as content.
+            // primed state, `<answer>` wrapper (#2394), tools when calls are
+            // parsed, and a visible assistant prefill's started content.
             stream_filter: crate::server::tool_calls::ReplyFilterConfig::new(
                 tools_for_parser.as_deref(),
                 primed_open_thinking,
             )
             .with_answer_wrapper(answer_wrapper)
-            .stream_filter()
-            .with_content_started(
-                echo_prefill
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty()),
-            ),
+            .with_content_started(content_started)
+            .stream_filter(),
             lp_buffer: std::collections::VecDeque::new(),
             thinking_echo: ThinkingDelimiterEcho::new(primed_close_marker.as_deref()),
             saw_content: false,
@@ -1760,22 +1756,20 @@ async fn stream_chat_completion(
                     None,
                 )
             } else if parse_tools {
-                let (reply, parsed) = shape_tool_chat_reply(
-                    raw,
+                let config = tool_calls::ReplyFilterConfig::new(
                     tools_for_parser.as_deref(),
                     primed_open_thinking,
-                    answer_wrapper,
-                    reasoning_format,
-                );
+                )
+                .with_answer_wrapper(answer_wrapper)
+                .with_content_started(content_started);
+                let (reply, parsed) = shape_tool_chat_reply_with(raw, &config, reasoning_format);
                 (reply, Some(parsed))
             } else {
+                let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
+                    .with_answer_wrapper(answer_wrapper)
+                    .with_content_started(content_started);
                 (
-                    shape_plain_chat_reply(
-                        raw,
-                        primed_open_thinking,
-                        answer_wrapper,
-                        reasoning_format,
-                    ),
+                    shape_plain_chat_reply_with(raw, &config, reasoning_format),
                     None,
                 )
             }
@@ -2708,6 +2702,9 @@ fn chunk_carries_content(chunk: &ChatCompletionChunk) -> bool {
 }
 
 /// Shape the displayed channels and extract calls from the same complete reply.
+/// The routes call [`shape_tool_chat_reply_with`] with their whole
+/// configuration; this form is for tests.
+#[cfg(test)]
 pub(crate) fn shape_tool_chat_reply(
     raw: &str,
     tools: Option<&[crate::server::types::request::Tool]>,
@@ -2718,11 +2715,24 @@ pub(crate) fn shape_tool_chat_reply(
     crate::server::ShapedResponse,
     tool_calls::ToolCallParseResult,
 ) {
-    // The content is the stream filter's, replayed with the configuration
-    // the streaming route builds its filter from (#4082).
     let config =
         tool_calls::ReplyFilterConfig::new(tools, primed).with_answer_wrapper(answer_wrapper);
-    let (parsed, filter_reasoning) = tool_calls::parse_tool_reply(raw, &config);
+    shape_tool_chat_reply_with(raw, &config, format)
+}
+
+/// `shape_tool_chat_reply` with the route's whole stream filter
+/// configuration (an assistant prefill's `content_started` included).
+pub(crate) fn shape_tool_chat_reply_with(
+    raw: &str,
+    config: &tool_calls::ReplyFilterConfig<'_>,
+    format: crate::server::ReasoningFormat,
+) -> (
+    crate::server::ShapedResponse,
+    tool_calls::ToolCallParseResult,
+) {
+    // The content is the stream filter's, replayed with the configuration
+    // the streaming route builds its filter from (#4082).
+    let (parsed, filter_reasoning) = tool_calls::parse_tool_reply(raw, config);
     let answer = parsed.content.clone();
     // Harmony's analysis channel is recognized by the tool parser.
     let reasoning = parsed.reasoning_content.clone().or(filter_reasoning);
@@ -2746,24 +2756,38 @@ pub(crate) fn shape_tool_chat_reply(
 /// `<answer>` wrapper is stripped when `answer_wrapper` is set (#2394), an
 /// unclosed primed thinking block leaves the answer empty, and the answer
 /// starts at its first visible character, as the stream's does (a
-/// SentencePiece `" Café"` is `"Café"`).
-/// `reasoning_format` places the thoughts (#1447).
+/// SentencePiece `" Café"` is `"Café"`) unless an assistant prefill has
+/// started the content. `reasoning_format` places the thoughts (#1447). The
+/// routes call [`shape_plain_chat_reply_with`] with their whole
+/// configuration; this form is for tests.
+#[cfg(test)]
 pub(crate) fn shape_plain_chat_reply(
     raw: &str,
     primed_open_thinking: bool,
     answer_wrapper: bool,
     reasoning_format: crate::server::ReasoningFormat,
 ) -> crate::server::ShapedResponse {
-    plain_chat_reply(raw, primed_open_thinking, answer_wrapper, reasoning_format).1
+    let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
+        .with_answer_wrapper(answer_wrapper);
+    plain_chat_reply(raw, &config, reasoning_format).1
 }
 
-/// [`shape_plain_chat_reply`] plus the cleaned answer before
+/// `shape_plain_chat_reply` with the route's whole stream filter
+/// configuration (an assistant prefill's `content_started` included).
+pub(crate) fn shape_plain_chat_reply_with(
+    raw: &str,
+    config: &tool_calls::ReplyFilterConfig<'_>,
+    reasoning_format: crate::server::ReasoningFormat,
+) -> crate::server::ShapedResponse {
+    plain_chat_reply(raw, config, reasoning_format).1
+}
+
+/// [`shape_plain_chat_reply_with`] plus the cleaned answer before
 /// `--reasoning-format` placement, which the single-node route also feeds to
 /// the next-turn prompt-cache warm-up.
 fn plain_chat_reply(
     raw: &str,
-    primed_open_thinking: bool,
-    answer_wrapper: bool,
+    config: &tool_calls::ReplyFilterConfig<'_>,
     reasoning_format: crate::server::ReasoningFormat,
 ) -> (String, crate::server::ShapedResponse) {
     // One replay through the filter the streaming route builds gives both
@@ -2772,12 +2796,10 @@ fn plain_chat_reply(
     // wrapper when `answer_wrapper` is set and leaves the answer empty for a
     // primed thinking block that never closed. Content starts at its first
     // visible character on both paths (a SentencePiece `" Café"` is `"Café"`).
-    let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
-        .with_answer_wrapper(answer_wrapper);
     let tool_calls::FilteredReply {
         content: answer,
         reasoning,
-    } = tool_calls::final_reply(raw, &config);
+    } = tool_calls::final_reply(raw, config);
     let shaped = crate::server::shape_response(
         reasoning_format,
         answer.clone(),

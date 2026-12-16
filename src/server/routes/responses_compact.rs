@@ -755,6 +755,7 @@ pub(super) async fn generate_prepared_summary(
         resolve_server_max_tokens_with_live(&state.config, live, chat.params.max_tokens);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(&chat.params, &state.config, live, false);
     options.image_soft_tokens = prepared.image_soft_tokens;
     // The model-side reasoning effort (#3435); `None` unless the model steers.
@@ -838,7 +839,8 @@ pub(super) async fn generate_prepared_summary(
     );
     let mut text = {
         let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
-            .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+            .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+            .with_content_started(content_started);
         let _scope = shaping.parse_scope();
         tool_calls::final_reply(&shaping.text, &config).content
     };

@@ -459,6 +459,8 @@ fn non_stream_messages(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -589,7 +591,8 @@ fn non_stream_messages(
             .filter(|_| parse_tools),
         primed_open_thinking,
     )
-    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+    .with_content_started(content_started);
     let scope = shaping.parse_scope();
     let mut parsed_tools = if parse_tools {
         let (mut parsed, _) = tool_calls::parse_tool_reply(output, &reply_config);
@@ -731,6 +734,8 @@ async fn stream_messages(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -877,6 +882,7 @@ async fn stream_messages(
             primed_open_thinking,
         )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        .with_content_started(content_started)
         .stream_filter();
         let mut call_stream = tools_for_parser.as_deref().map(|tools| {
             AnthropicToolStream::new(tools, primed_open_thinking, allow_parallel_calls)

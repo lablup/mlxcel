@@ -51,6 +51,11 @@ pub(crate) struct ReplyFilterConfig<'a> {
     /// The tokenizer defines GLM-4.1V-Thinking's `<answer>` wrapper
     /// (`tool_calls::answer_wrapper_enabled`).
     pub(crate) answer_wrapper: bool,
+    /// The reply continues an assistant prefill with visible text
+    /// (`PreparedChatRequest::continues_content`): content has already
+    /// started, so the whitespace in front of the reply's first visible text
+    /// is content on both paths (`"Hello"` continued by `" world"`).
+    pub(crate) content_started: bool,
 }
 
 impl<'a> ReplyFilterConfig<'a> {
@@ -59,12 +64,21 @@ impl<'a> ReplyFilterConfig<'a> {
             tools,
             primed_open_thinking,
             answer_wrapper: false,
+            content_started: false,
         }
     }
 
     #[must_use]
     pub(crate) fn with_answer_wrapper(mut self, answer_wrapper: bool) -> Self {
         self.answer_wrapper = answer_wrapper;
+        self
+    }
+
+    /// Continue content an assistant prefill started (see
+    /// [`Self::content_started`]).
+    #[must_use]
+    pub(crate) fn with_content_started(mut self, content_started: bool) -> Self {
+        self.content_started = content_started;
         self
     }
 
@@ -78,6 +92,7 @@ impl<'a> ReplyFilterConfig<'a> {
         }
         .with_answer_wrapper(self.answer_wrapper)
         .with_bare_function_calls(self.tools)
+        .with_content_started(self.content_started)
     }
 }
 

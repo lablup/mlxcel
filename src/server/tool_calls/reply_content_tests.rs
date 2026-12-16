@@ -224,3 +224,22 @@ fn dropped_leading_whitespace_positions_are_counted_once() {
         }
     }
 }
+
+/// A reply that continues an assistant prefill with visible text keeps its
+/// leading whitespace, streamed and replayed, with or without tools (#4082).
+#[test]
+fn a_prefill_continuation_keeps_its_leading_whitespace() {
+    let tools = [tool("get_time")];
+    for tools in [None, Some(&tools[..])] {
+        let continuing = config(tools, false).with_content_started(true);
+        for (raw, expected) in [(" world", " world"), ("\n\nworld \n", "\n\nworld")] {
+            assert_eq!(streamed(raw, &continuing).content, expected, "{raw:?}");
+            assert_eq!(final_reply(raw, &continuing).content, expected, "{raw:?}");
+        }
+        // Without a prefill the same reply starts at its first visible text.
+        assert_eq!(
+            final_reply(" world", &config(tools, false)).content,
+            "world"
+        );
+    }
+}

@@ -249,6 +249,17 @@ pub(crate) struct BoundaryRenders<'a> {
 }
 
 impl PreparedChatRequest {
+    /// Whether the prompt continues an assistant prefill with visible text,
+    /// so the reply's content has already started (#4082): its leading
+    /// whitespace is content on the stream and in the non-streamed reply,
+    /// with or without `echo`. A prefill that is empty or only whitespace
+    /// does not count.
+    pub(crate) fn continues_content(&self) -> bool {
+        self.assistant_prefill
+            .as_deref()
+            .is_some_and(|prefill| !prefill.trim().is_empty())
+    }
+
     /// The boundary renders for
     /// [`super::routes::chat::build_prompt_cache_request_context`].
     pub(crate) fn boundary_renders(&self) -> BoundaryRenders<'_> {

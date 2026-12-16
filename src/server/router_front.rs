@@ -1062,6 +1062,8 @@ async fn route_chat(
         );
     }
 
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let prompt = prepared.prompt;
 
     // Stream filter (issue #198): mirror the single-node chat route, including
@@ -1077,11 +1079,13 @@ async fn route_chat(
     // route.
     let answer_wrapper = crate::server::tool_calls::answer_wrapper_enabled(&state.tokenizer);
     // The configuration a non-streamed reply is replayed with (#4082):
-    // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
-    let stream_filter =
+    // primed state, `<answer>` wrapper (#2394), and a visible assistant
+    // prefill's started content. The router parses no tool calls.
+    let reply_config =
         crate::server::tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
             .with_answer_wrapper(answer_wrapper)
-            .stream_filter();
+            .with_content_started(content_started);
+    let stream_filter = reply_config.stream_filter();
 
     // b10621 chat-parsing and reasoning-placement settings (issue #1447). This
     // route serves the same `/v1/chat/completions` as the single-node one, so
@@ -1374,8 +1378,7 @@ async fn route_chat(
             controls,
             &control_ranges,
             skip_chat_parsing,
-            primed_open_thinking,
-            answer_wrapper,
+            &reply_config,
             reasoning_format,
         );
         // Single node's rule (#2729). `--skip-chat-parsing` shapes no
@@ -1408,7 +1411,7 @@ async fn route_chat(
 ///
 /// `--skip-chat-parsing` returns the text verbatim, as single node does
 /// (`chat.rs` returns `result.text` before any shaping). Otherwise the reply
-/// goes through [`super::routes::chat::shape_plain_chat_reply`], the
+/// goes through [`super::routes::chat::shape_plain_chat_reply_with`], the
 /// single-node no-tools shaping, so the router's `content` and
 /// `reasoning_content` are the bytes single node returns for the same
 /// generation (a SentencePiece `" Café"` becomes `"Café"` on both). Since
@@ -1418,8 +1421,7 @@ fn shape_router_chat_reply(
     controls: Option<&ThinkControls>,
     control_ranges: &[Range<usize>],
     skip_chat_parsing: bool,
-    primed_open_thinking: bool,
-    answer_wrapper: bool,
+    config: &crate::server::tool_calls::ReplyFilterConfig<'_>,
     reasoning_format: crate::server::ReasoningFormat,
 ) -> crate::server::ShapedResponse {
     if skip_chat_parsing {
@@ -1431,12 +1433,7 @@ fn shape_router_chat_reply(
     let shaping = ShapingText::from_control_ranges(controls, raw, control_ranges);
     let mut shaped = {
         let _scope = shaping.parse_scope();
-        super::routes::chat::shape_plain_chat_reply(
-            &shaping.text,
-            primed_open_thinking,
-            answer_wrapper,
-            reasoning_format,
-        )
+        super::routes::chat::shape_plain_chat_reply_with(&shaping.text, config, reasoning_format)
     };
     shaping.unmask_shaped(&mut shaped);
     shaped

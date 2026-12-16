@@ -24,6 +24,7 @@
 //! usage chunk is sent at all (issue #398).
 
 use super::*;
+use crate::server::tool_calls::ReplyFilterConfig;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
@@ -2118,8 +2119,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         true,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(skipped.content, " Café");
@@ -2130,8 +2130,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         false,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(shaped.content, "Café");
@@ -2144,7 +2143,14 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         ReasoningFormat::DeepSeekLegacy,
     ] {
         assert_eq!(
-            shape_router_chat_reply(raw, None, &[], false, false, false, format),
+            shape_router_chat_reply(
+                raw,
+                None,
+                &[],
+                false,
+                &ReplyFilterConfig::new(None, false),
+                format
+            ),
             crate::server::routes::chat::shape_plain_chat_reply(raw, false, false, format),
             "{format:?}"
         );
@@ -2154,8 +2160,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         false,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(split.content, "4");

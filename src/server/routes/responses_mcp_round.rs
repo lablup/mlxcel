@@ -268,6 +268,7 @@ pub(super) fn run_round(
     let mut filter =
         crate::server::tool_calls::ReplyFilterConfig::new(parse_tools, primed_open_thinking)
             .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+            .with_content_started(prepared.continues_content())
             .stream_filter();
 
     let result = state

@@ -494,6 +494,8 @@ pub(crate) fn drive_response_run(
             primed_open_thinking,
         )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        // A visible assistant prefill has started the content.
+        .with_content_started(prepared.continues_content())
         .stream_filter(),
     ));
     let filter_for_callback = stream_filter.clone();
