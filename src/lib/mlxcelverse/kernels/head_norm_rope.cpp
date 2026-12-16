@@ -276,6 +276,270 @@ constexpr const char* HEAD_NORM_ROPE_BODY = R"(
     store_vector<NR>(dst, lid, o, dim);
 )";
 
+// Prefill form (CUDA, more than one token): one warp per head row, `Rpw`
+// consecutive tokens a warp, `Hpb` warps (heads) a block. The launch above
+// gives each head 64 lanes of one 16-byte vector and finishes one token's
+// rows before the block exits, so at head dim 256 half its lanes load nothing
+// and an SM keeps about 16 KB of reads in flight; at 16k prefill rows that ran
+// at about 1.4 TB/s, bound by read latency (Gemma 4 sm_100 report, Step 121).
+// Here every lane loads, and a warp issues the loads of all its tokens before
+// it reduces any. The arithmetic is the launch above's, value for value: lane
+// l holds vectors l and l + 32, which the 64-lane layout gave to its two
+// warps, each vector's squares are added in the same order, each 32-vector
+// half is summed by the same butterfly, and the halves are added as that
+// layout's second-stage butterfly adds them (lane 0's and lane 1's values,
+// every other term zero). The rotation reads its pairs through the warp's
+// own shared row, and the angles are the same expressions, once a block.
+// The grid is (B * head groups) blocks by out_tokens / Rpw, so the output
+// row count is gridDim.y * Rpw.
+constexpr const char* HEAD_NORM_ROPE_TOK_Q_PRELUDE = R"(
+    constexpr uint32_t groups = (uint32_t)Heads / (uint32_t)Hpb;
+    const uint32_t warp = threadIdx.x / 32u;
+    const uint32_t lane = threadIdx.x % 32u;
+    const uint32_t row = blockIdx.x / groups;
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + warp;
+    const uint32_t out_tokens = gridDim.y * (uint32_t)Rpw;
+    const uint32_t t0 = blockIdx.y * (uint32_t)Rpw;
+    const uint32_t n_in = (uint32_t)q_shape[1];
+    const T* src0 = q + (int64_t)row * q_strides[0] + (int64_t)h * (uint32_t)Dim;
+    const int64_t sstride = q_strides[1];
+    T* dst0 = q_out + ((uint64_t)row * (uint32_t)Heads + h) * out_tokens * (uint32_t)Dim;
+    const T* w = q_w;
+    const float e = __int_as_float(EpsBits);
+    const bool plain = false;
+    const bool zero_pad = false;
+)";
+
+constexpr const char* HEAD_NORM_ROPE_TOK_KV_PRELUDE = R"(
+    const uint32_t hk = (uint32_t)Heads;
+    constexpr uint32_t groups = 2u * (uint32_t)Heads / (uint32_t)Hpb;
+    const uint32_t warp = threadIdx.x / 32u;
+    const uint32_t lane = threadIdx.x % 32u;
+    const uint32_t row = blockIdx.x / groups;
+    // Hpb divides Heads, so a block holds only key heads or only value heads.
+    const uint32_t h = (blockIdx.x % groups) * (uint32_t)Hpb + warp;
+    const uint32_t out_tokens = gridDim.y * (uint32_t)Rpw;
+    const uint32_t t0 = blockIdx.y * (uint32_t)Rpw;
+    const uint32_t n_in = (uint32_t)k_shape[1];
+    const bool plain = h >= hk;
+    const uint32_t hh = plain ? h - hk : h;
+    T* dst0 = (plain ? v_out : k_out) + ((uint64_t)row * hk + hh) * out_tokens * (uint32_t)Dim;
+    const T* src0 = plain
+        ? v + (int64_t)row * v_strides[0] + (int64_t)hh * (uint32_t)Dim
+        : k + (int64_t)row * k_strides[0] + (int64_t)h * (uint32_t)Dim;
+    const int64_t sstride = plain ? v_strides[1] : k_strides[1];
+    const T* w = plain ? nullptr : k_w;
+    const float e = __int_as_float(plain ? EpsVBits : EpsBits);
+    // Padding rows of the keys and values are written as zeros, as above.
+    const bool zero_pad = true;
+)";
+
+constexpr const char* HEAD_NORM_ROPE_TOK_BODY = R"(
+    constexpr uint32_t dim = (uint32_t)Dim;
+    constexpr int NR = 16 / (int)sizeof(T);
+    constexpr uint32_t nvec = dim / (uint32_t)NR;
+    constexpr uint32_t vpl = (nvec + 31u) / 32u;
+    constexpr uint32_t half = (uint32_t)RopeHalf;
+    __shared__ __align__(16) float cos_t[Rpw][half];
+    __shared__ __align__(16) float sin_t[Rpw][half];
+    __shared__ __align__(16) T sx_all[Hpb][dim];
+    T* sx = sx_all[warp];
+    // The row's position, read before the head loads so its latency overlaps
+    // theirs instead of following them into the angle table's barrier.
+    const int pos0 = (int)offsets[row] + (int)t0;
+
+    AlignedVector<T, NR> xv[Rpw][vpl];
+    #pragma unroll
+    for (int r = 0; r < Rpw; r++) {
+        const uint32_t t = t0 + (uint32_t)r;
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            const uint32_t vi = lane + 32u * c;
+            if (t < n_in && vi < nvec) {
+                xv[r][c] = load_vector<NR>(src0 + (int64_t)t * sstride, vi, dim, T(0));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    xv[r][c][j] = T(0);
+                }
+            }
+        }
+    }
+    AlignedVector<T, NR> gw[vpl];
+    if (w != nullptr) {
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            const uint32_t vi = lane + 32u * c;
+            if (vi < nvec) {
+                gw[c] = load_vector<NR>(w, vi, dim, T(0));
+            }
+        }
+    }
+    // `plain` is block-uniform, so is this barrier.
+    const bool rope = !plain;
+    if (rope) {
+        for (uint32_t idx = threadIdx.x; idx < (uint32_t)Rpw * half; idx += blockDim.x) {
+            const uint32_t r = idx / half;
+            const uint32_t p = idx % half;
+            const float L = __int_as_float(ScaleBits) * (float)(pos0 + (int)r);
+            float inv_freq;
+            if constexpr (UseFreqs) {
+                inv_freq = 1.0 / (double)(float)freqs[p];
+            } else {
+                const float d = (float)p / (float)half;
+                inv_freq = exp2(-d * __int_as_float(Log2BaseBits));
+            }
+            const float theta = L * inv_freq;
+            cos_t[r][p] = cos(theta);
+            sin_t[r][p] = sin(theta);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < Rpw; r++) {
+        const uint32_t t = t0 + (uint32_t)r;
+        T* dst = dst0 + (uint64_t)t * dim;
+        if (t >= n_in) {
+            // Warp-uniform: every lane of the warp is on token t.
+            if (zero_pad && t < out_tokens) {
+                AlignedVector<T, NR> z;
+                #pragma unroll
+                for (int j = 0; j < NR; j++) {
+                    z[j] = T(0);
+                }
+                #pragma unroll
+                for (uint32_t c = 0; c < vpl; c++) {
+                    if (lane + 32u * c < nvec) {
+                        store_vector<NR>(dst, lane + 32u * c, z, dim);
+                    }
+                }
+            }
+            continue;
+        }
+        if constexpr (!VNorm) {
+            if (plain) {
+                #pragma unroll
+                for (uint32_t c = 0; c < vpl; c++) {
+                    if (lane + 32u * c < nvec) {
+                        store_vector<NR>(dst, lane + 32u * c, xv[r][c], dim);
+                    }
+                }
+                continue;
+            }
+        }
+        float half_sum[2] = {0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const float v = (float)xv[r][c][j];
+                acc += v * v;
+            }
+            half_sum[c] = mlxcel_warp_sum(acc);
+        }
+        const float n = rsqrtf((half_sum[0] + half_sum[1]) / (float)dim + e);
+        AlignedVector<T, NR> y[vpl];
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                if (w != nullptr) {
+                    const T tn = (T)((float)xv[r][c][j] * n);
+                    y[c][j] = (T)((float)gw[c][j] * (float)tn);
+                } else {
+                    y[c][j] = (T)((float)xv[r][c][j] * n);
+                }
+            }
+        }
+        if (!rope) {
+            #pragma unroll
+            for (uint32_t c = 0; c < vpl; c++) {
+                if (lane + 32u * c < nvec) {
+                    store_vector<NR>(dst, lane + 32u * c, y[c], dim);
+                }
+            }
+            continue;
+        }
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            const uint32_t vi = lane + 32u * c;
+            if (vi < nvec) {
+                *reinterpret_cast<AlignedVector<T, NR>*>(sx + vi * NR) = y[c];
+            }
+        }
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t c = 0; c < vpl; c++) {
+            const uint32_t vi = lane + 32u * c;
+            if (vi >= nvec) {
+                continue;
+            }
+            AlignedVector<T, NR> o;
+            if constexpr (half % (uint32_t)NR == 0u) {
+                // A vector lies wholly in one half of the rotated dims or
+                // past them, so its pairs are one partner vector: one 16-byte
+                // shared read, and the angles as float4s.
+                const uint32_t i0 = vi * (uint32_t)NR;
+                if (i0 < 2u * half) {
+                    const bool lo = i0 < half;
+                    const uint32_t p0 = lo ? i0 : i0 - half;
+                    const AlignedVector<T, NR> pv =
+                        *reinterpret_cast<const AlignedVector<T, NR>*>(sx + (lo ? i0 + half : p0));
+                    float cs[NR];
+                    float sn[NR];
+                    #pragma unroll
+                    for (int j = 0; j < NR; j += 4) {
+                        *reinterpret_cast<float4*>(cs + j) = *reinterpret_cast<const float4*>(&cos_t[r][p0 + j]);
+                        *reinterpret_cast<float4*>(sn + j) = *reinterpret_cast<const float4*>(&sin_t[r][p0 + j]);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < NR; j++) {
+                        const float x1 = lo ? (float)y[c][j] : (float)pv[j];
+                        const float x2 = lo ? (float)pv[j] : (float)y[c][j];
+                        float rx;
+                        if (lo) {
+                            rx = __fmaf_rn(x1, cs[j], -__fmul_rn(x2, sn[j]));
+                        } else {
+                            rx = __fmaf_rn(x1, sn[j], __fmul_rn(x2, cs[j]));
+                        }
+                        o[j] = (T)rx;
+                    }
+                } else {
+                    o = y[c];
+                }
+                store_vector<NR>(dst, vi, o, dim);
+                continue;
+            }
+            #pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const uint32_t i = vi * NR + j;
+                if (i < 2u * half) {
+                    const uint32_t p = i < half ? i : i - half;
+                    const float costheta = cos_t[r][p];
+                    const float sintheta = sin_t[r][p];
+                    const float x1 = (float)sx[p];
+                    const float x2 = (float)sx[p + half];
+                    // `rope_rotate`'s FMA sequence, as in HEAD_NORM_ROPE_BODY.
+                    float rx;
+                    if (i < half) {
+                        rx = __fmaf_rn(x1, costheta, -__fmul_rn(x2, sintheta));
+                    } else {
+                        rx = __fmaf_rn(x1, sintheta, __fmul_rn(x2, costheta));
+                    }
+                    o[j] = (T)rx;
+                } else {
+                    o[j] = sx[i];
+                }
+            }
+            store_vector<NR>(dst, vi, o, dim);
+        }
+        // The next token's rows overwrite this warp's shared row.
+        __syncwarp();
+    }
+)";
+
 int float_bits(float f) {
     int i;
     std::memcpy(&i, &f, sizeof(i));
@@ -287,6 +551,37 @@ struct Kernels {
     std::optional<mlx::core::fast::CustomKernelFunction> kv;
     std::once_flag flag;
 };
+
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+Kernels& tok_kernels() {
+    static Kernels k;
+    std::call_once(k.flag, [] {
+        k.q = mlx::core::fast::cuda_kernel(
+            "mlxcel_head_norm_rope_tok_q",
+            {"q", "q_w", "offsets", "freqs"},
+            {"q_out"},
+            std::string(HEAD_NORM_ROPE_TOK_Q_PRELUDE) + HEAD_NORM_ROPE_TOK_BODY,
+            HEAD_NORM_ROPE_HEADER,
+            /*ensure_row_contiguous=*/false);
+        k.kv = mlx::core::fast::cuda_kernel(
+            "mlxcel_head_norm_rope_tok_kv",
+            {"k", "v", "k_w", "offsets", "freqs"},
+            {"k_out", "v_out"},
+            std::string(HEAD_NORM_ROPE_TOK_KV_PRELUDE) + HEAD_NORM_ROPE_TOK_BODY,
+            HEAD_NORM_ROPE_HEADER,
+            /*ensure_row_contiguous=*/false);
+    });
+    return k;
+}
+
+// MLXCEL_HEAD_NORM_ROPE_TOK: the prefill form (default on; 0 keeps the
+// per-head-block launch for prefill too). MLXCEL_HEAD_NORM_ROPE_TOK_RPW and
+// MLXCEL_HEAD_NORM_ROPE_TOK_HPB set tokens a warp and warps a block.
+int tok_env(const char* name, int fallback) {
+    const char* e = std::getenv(name);
+    return e ? std::atoi(e) : fallback;
+}
+#endif
 
 Kernels& kernels() {
     static Kernels k;
@@ -827,6 +1122,75 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         return {};
     }
     const int kv_rows = padded ? q_rows : tokens;
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    static const bool tok_on = tok_env("MLXCEL_HEAD_NORM_ROPE_TOK", 1) != 0;
+    static const int tok_rpw = [] {
+        const int v = tok_env("MLXCEL_HEAD_NORM_ROPE_TOK_RPW", 2);
+        return v == 1 || v == 2 || v == 4 || v == 8 ? v : 2;
+    }();
+    static const int tok_hpb = [] {
+        const int v = tok_env("MLXCEL_HEAD_NORM_ROPE_TOK_HPB", 4);
+        return v == 1 || v == 2 || v == 4 || v == 8 || v == 16 ? v : 4;
+    }();
+    if (tok_on && tokens > 1 && mlx::core::cu::is_available()) {
+        auto& tk = tok_kernels();
+        // Rpw must divide the output rows (the grid gives the row count as
+        // gridDim.y * Rpw), and Hpb the head count.
+        auto rpw_for = [](int rows) {
+            int r = tok_rpw;
+            while (r > 1 && rows % r != 0) {
+                r /= 2;
+            }
+            return r;
+        };
+        auto hpb_for = [](int heads) {
+            int h = tok_hpb;
+            while (h > 1 && heads % h != 0) {
+                h /= 2;
+            }
+            return h;
+        };
+        auto tok_args = [&](int heads, int hpb, int rpw) {
+            auto a = args(heads, hpb);
+            a.emplace_back("Rpw", rpw);
+            return a;
+        };
+        const int rq = rpw_for(q_rows);
+        const int hq = hpb_for(n_heads);
+        const int rkv = rpw_for(kv_rows);
+        const int hkv = hpb_for(n_kv_heads);
+        auto q_out = (*tk.q)(
+            {q, q_w, offsets, freqs},
+            {{batch, n_heads, q_rows, head_dim}},
+            {t},
+            std::make_tuple(32 * hq * batch * (n_heads / hq), q_rows / rq, 1),
+            std::make_tuple(32 * hq, 1, 1),
+            tok_args(n_heads, hq, rq),
+            std::nullopt,
+            false,
+            {});
+        auto kv_out = (*tk.kv)(
+            {k, v, k_w, offsets, freqs},
+            {{batch, n_kv_heads, kv_rows, head_dim}, {batch, n_kv_heads, kv_rows, head_dim}},
+            {t, t},
+            std::make_tuple(32 * hkv * batch * (2 * n_kv_heads / hkv), kv_rows / rkv, 1),
+            std::make_tuple(32 * hkv, 1, 1),
+            tok_args(n_kv_heads, hkv, rkv),
+            std::nullopt,
+            false,
+            {});
+        auto q_ret = q_rows == tokens
+            ? q_out[0]
+            : mlx::core::slice(q_out[0], {0, 0, 0, 0}, {batch, n_heads, tokens, head_dim});
+        if (padded) {
+            auto lead = [&](const mlx::core::array& a) {
+                return mlx::core::slice(a, {0, 0, 0, 0}, {batch, n_kv_heads, tokens, head_dim});
+            };
+            return {q_ret, lead(kv_out[0]), lead(kv_out[1]), q_out[0], kv_out[0], kv_out[1]};
+        }
+        return {q_ret, kv_out[0], kv_out[1]};
+    }
+#endif
     auto& q_kernel = select_kernel_port(
         "head_norm_rope_q", "separate RMSNorm and RoPE", head_ports<true>());
     auto& kv_kernel = select_kernel_port(
