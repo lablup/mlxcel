@@ -24,7 +24,11 @@ pub mod codec;
 pub mod config;
 pub mod fs_adapter;
 pub mod identity;
+#[cfg(unix)]
+pub(crate) mod lmcache;
 pub mod metrics;
+#[cfg(unix)]
+pub(crate) mod mooncake;
 pub mod worker;
 
 use crate::server::prompt_cache::{BlockHashChain, PromptCacheKey};

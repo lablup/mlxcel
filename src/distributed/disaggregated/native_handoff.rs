@@ -14,6 +14,7 @@
 
 //! Decode-side admission for native TCP. The coordinator supplies the peer
 //! reported by the transport, not a peer name read from a control frame.
+use super::nixl::{self, Policy, Profile};
 use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
 use crate::distributed::transport::{Transport, TransportMessage};
 use anyhow::{Context, ensure};
@@ -36,6 +37,8 @@ pub(super) struct Offer {
     pub attempt: u128,
     pub receiver_epoch: u128,
     pub version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
     pub model_layout: [u8; 32],
     pub prompt_tokens: u32,
     pub payload_bytes: u64,
@@ -62,7 +65,17 @@ struct Entry {
     metadata: Bytes,
 }
 
+type Completion = (String, Ticket, anyhow::Result<Bytes>);
+
+struct PendingRead {
+    ticket: Ticket,
+    size: u64,
+    task: futures::future::BoxFuture<'static, Completion>,
+}
+
 pub(super) struct Reservations {
+    policy: Policy,
+    pending: Option<PendingRead>,
     epoch: u128,
     model_layout: [u8; 32],
     max_entries: usize,
@@ -83,6 +96,8 @@ impl Reservations {
         byte_limit: u64,
     ) -> Self {
         Self {
+            policy: Policy::Tcp,
+            pending: None,
             epoch,
             model_layout,
             max_entries,
@@ -120,7 +135,12 @@ impl Reservations {
         }
         let ttl = offer.expires_ms.saturating_sub(wall_ms.max(floor));
         if !(1..=60_000).contains(&ttl)
-            || offer.version != 1
+            || match offer.profile {
+                None => offer.version != 1 || self.policy == Policy::Required,
+                Some(Profile::Host) => {
+                    offer.version != 2 || !self.policy.accepts(peer, offer.payload_bytes)
+                }
+            }
             || offer.receiver_epoch != self.epoch
             || offer.model_layout != self.model_layout
             || peer.is_empty()
@@ -142,13 +162,31 @@ impl Reservations {
                 Err("request already owned")
             };
         }
+        // Grant at most one registered read. A cancelled/expired lease can
+        // still own a reader until its completion or deadline is observed.
+        if offer.profile.is_some() && self.pending.is_some() {
+            return Err("NIXL registration draining");
+        }
         let mut remaining = self.byte_limit;
         let mut slots = self.max_transfers;
+        // Charge the read itself, even when cancellation or expiry removes
+        // its reservation from the active set. Do not count a live grant twice.
+        let reading = self.pending.as_ref().map(|read| {
+            remaining -= read.size;
+            slots -= 1;
+            read.ticket
+        });
         for e in self
             .entries
             .values()
             .filter(|e| matches!(e.phase, Phase::Reserved | Phase::Imported))
         {
+            if Some(e.ticket) == reading {
+                continue;
+            }
+            if offer.profile.is_some() && e.offer.profile.is_some() {
+                return Err("NIXL registration reserved");
+            }
             remaining -= e.offer.payload_bytes;
             slots -= 1;
         }
@@ -221,6 +259,9 @@ pub(super) struct Ticket {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Control {
     Probe(u128),
+    BulkProbe(u128, Profile, u64, bool),
+    BulkCapabilities(u128, u128, [u8; 32], u64, Profile),
+    Read(Ticket, String),
     Capabilities(u128, u128, [u8; 32], u64),
     Reserve(Offer, String),
     Reject(u128),
@@ -349,6 +390,8 @@ impl Reservations {
             self.transition(peer, ticket, Phase::Cancelled, now)?;
             anyhow::bail!("mismatched handoff");
         }
+        let digest = e.offer.payload_digest;
+        let profile = e.offer.profile;
         match restore(
             meta.context("missing metadata")?,
             &data,
@@ -356,6 +399,12 @@ impl Reservations {
         ) {
             Ok(id) => {
                 self.transition(peer, ticket, Phase::Imported, now)?;
+                let provider = if profile.is_some() {
+                    "nixl-ucx-tcp-lo-dram"
+                } else {
+                    "tcp"
+                };
+                tracing::debug!(provider, size = data.len(), digest = %blake3::Hash::from_bytes(digest), "native KV restored");
                 Ok((Control::Status(ticket, Phase::Imported), Some(id)))
             }
             Err(err) => {
@@ -491,7 +540,11 @@ async fn reply(
         }
         match Control::decode(frame)? {
             Control::Reject(a) if a == attempt => anyhow::bail!("handoff refused"),
-            c @ Control::Capabilities(a, ..) if a == attempt => return Ok(c),
+            c @ (Control::Capabilities(a, ..) | Control::BulkCapabilities(a, ..))
+                if a == attempt =>
+            {
+                return Ok(c);
+            }
             Control::Status(t, p) if t.attempt == attempt => return Ok(Control::Status(t, p)),
             _ => continue,
         }
@@ -522,24 +575,38 @@ impl Transfer<'_> {
         transport: &dyn Transport,
         peer: &str,
         inbox: &mut Inbox,
+        policy: Policy,
     ) -> anyhow::Result<()> {
         let attempt = uuid::Uuid::new_v4().as_u128();
         let metadata = serde_json::to_string(&Header {
             meta: self.metadata,
             feedback: self.feedback,
         })?;
-        let (epoch, layout, max_payload) = tokio::time::timeout(Duration::from_secs(10), async {
-            transport
-                .send(peer, Control::Probe(attempt).encode()?)
-                .await?;
-            let Control::Capabilities(_, epoch, layout, max_payload) =
-                reply(transport, peer, inbox, attempt).await?
-            else {
-                anyhow::bail!("expected capabilities")
-            };
-            Ok::<_, anyhow::Error>((epoch, layout, max_payload))
-        })
-        .await??;
+        let size = self.bytes.len() as u64;
+        let bulk = policy.accepts(peer, size);
+        ensure!(
+            bulk || policy != Policy::Required,
+            "NIXL requires a local peer and 1..=64 MiB"
+        );
+        let probe = if bulk {
+            Control::BulkProbe(attempt, Profile::Host, size, policy == Policy::Prefer)
+        } else {
+            Control::Probe(attempt)
+        };
+        let (epoch, layout, max_payload, profile) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                transport.send(peer, probe.encode()?).await?;
+                match reply(transport, peer, inbox, attempt).await? {
+                    Control::Capabilities(_, epoch, layout, max) if policy != Policy::Required => {
+                        Ok((epoch, layout, max, None))
+                    }
+                    Control::BulkCapabilities(_, epoch, layout, max, profile) if bulk => {
+                        Ok((epoch, layout, max, Some(profile)))
+                    }
+                    _ => anyhow::bail!("incompatible handoff capabilities"),
+                }
+            })
+            .await??;
         ensure!(layout == self.layout, "incompatible native model/layout");
         ensure!(
             self.bytes.len() as u64 <= max_payload,
@@ -549,7 +616,8 @@ impl Transfer<'_> {
             request: self.request,
             attempt,
             receiver_epoch: epoch,
-            version: 1,
+            version: if profile.is_some() { 2 } else { 1 },
+            profile,
             model_layout: layout,
             prompt_tokens: self.prompt,
             payload_bytes: self.bytes.len() as u64,
@@ -576,8 +644,19 @@ impl Transfer<'_> {
             Ok::<_, anyhow::Error>(ticket)
         })
         .await??;
+        // Own the child outside the timed future, including during registration.
+        let mut source = None;
         let result = tokio::time::timeout_at(deadline, async {
-            transport.send(peer, ticket.payload(self.bytes)).await?;
+            if profile.is_some() {
+                mlxcel_core::synchronize_default();
+                let helper = source.insert(nixl::Source::new(size)?);
+                let descriptor = helper.register(&self.bytes).await?;
+                transport
+                    .send(peer, Control::Read(ticket, descriptor).encode()?)
+                    .await?;
+            } else {
+                transport.send(peer, ticket.payload(self.bytes)).await?;
+            }
             loop {
                 match reply(transport, peer, inbox, attempt).await? {
                     // Ignore only an exact repeat under the original deadline.
@@ -600,6 +679,11 @@ impl Transfer<'_> {
             )
             .await;
         }
+        if let Some(source) = source
+            && let Err(error) = source.finish(result.is_ok()).await
+        {
+            tracing::warn!("NIXL source cleanup failed: {error}");
+        }
         result
     }
 }
@@ -608,6 +692,7 @@ impl Transfer<'_> {
 pub(super) struct Endpoint {
     pub layout: [u8; 32],
     pub max_frame: usize,
+    pub policy: Policy,
 }
 
 impl Reservations {
@@ -625,6 +710,7 @@ impl Reservations {
             64,
             limit as u64,
         );
+        leases.policy = endpoint.policy;
         leases.payload_limit = limit.min(endpoint.max_frame.saturating_sub(OVERHEAD)) as u64;
         leases
     }
@@ -684,11 +770,74 @@ impl Reservations {
         self.cancelled.insert(key, now + Duration::from_secs(60));
         Ok(None)
     }
+    // One outstanding read, including cancelled registrations. Poll it alongside
+    // control and decode ticks. Never release capacity just because the grant
+    // was cancelled; import rechecks the ticket after completion.
+    pub async fn completion(&mut self) -> Completion {
+        let Some(pending) = &mut self.pending else {
+            return std::future::pending().await;
+        };
+        let result = (&mut pending.task).await;
+        self.pending = None;
+        result
+    }
+
+    pub fn start(&mut self, peer: &str, t: Ticket, descriptor: String) -> anyhow::Result<()> {
+        let e = self.entries.get(&t.request).context("unknown NIXL grant")?;
+        ensure!(
+            e.ticket == t
+                && e.peer == peer
+                && e.phase == Phase::Reserved
+                && e.offer.profile == Some(Profile::Host)
+                && Instant::now() < e.until,
+            "inactive or mismatched NIXL grant"
+        );
+        ensure!(self.pending.is_none(), "NIXL registration busy");
+        let peer = peer.to_owned();
+        let size = e.offer.payload_bytes;
+        let deadline = e.until;
+        let task = Box::pin(async move {
+            let bytes = nixl::read(size, descriptor, deadline.into()).await;
+            (peer, t, bytes)
+        });
+        self.pending = Some(PendingRead {
+            ticket: t,
+            size,
+            task,
+        });
+        Ok(())
+    }
+
+    pub fn uses_nixl(&self, t: Ticket) -> bool {
+        self.entries
+            .get(&t.request)
+            .is_some_and(|e| e.ticket == t && e.offer.profile.is_some())
+    }
+
+    #[cfg(test)]
     pub fn handle(&mut self, peer: &str, frame: TransportMessage) -> anyhow::Result<Control> {
+        self.control(peer, Control::decode(frame)?)
+    }
+    pub fn control(&mut self, peer: &str, control: Control) -> anyhow::Result<Control> {
         let now = Instant::now();
         self.expire(now);
-        match Control::decode(frame)? {
-            Control::Probe(a) => Ok(Control::Capabilities(
+        match control {
+            Control::BulkProbe(a, Profile::Host, size, _)
+                if self.policy.accepts(peer, size) && size <= self.payload_limit =>
+            {
+                Ok(Control::BulkCapabilities(
+                    a,
+                    self.epoch,
+                    self.model_layout,
+                    self.payload_limit.min(nixl::LIMIT),
+                    Profile::Host,
+                ))
+            }
+            Control::BulkProbe(a, _, _, false) => Ok(Control::Reject(a)),
+            Control::Probe(a) | Control::BulkProbe(a, ..) if self.policy == Policy::Required => {
+                Ok(Control::Reject(a))
+            }
+            Control::Probe(a) | Control::BulkProbe(a, ..) => Ok(Control::Capabilities(
                 a,
                 self.epoch,
                 self.model_layout,

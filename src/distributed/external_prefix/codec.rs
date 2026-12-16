@@ -102,7 +102,7 @@ impl Layout {
         bytes
     }
 
-    fn shard_payload_bytes(&self) -> Result<usize> {
+    pub(super) fn shard_payload_bytes(&self) -> Result<usize> {
         ensure!(
             self.layers > 0 && self.layers as usize <= MAX_LAYERS,
             "layer limit"
@@ -210,6 +210,10 @@ impl ChunkSpec {
     }
     pub fn payload_bytes(&self) -> usize {
         self.payload_bytes
+    }
+    #[cfg(unix)]
+    pub(super) fn manifest_bytes(&self) -> usize {
+        self.header(b"XPM1").len() + 32 * self.shard_count()
     }
     /// Size of one encoded shard: its header plus [`Self::payload_bytes`].
     pub fn shard_object_bytes(&self) -> usize {

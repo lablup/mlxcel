@@ -548,6 +548,9 @@ mod tests {
         eval(&y);
         let _ = ffi::array_to_raw_bytes(&y);
         drop(y);
+        // The stream can still hold the last reference to the moved buffer.
+        // Drain its completion handlers before asking the cache to serve z.
+        crate::synchronize_default();
         let read = unified_alloc_stats().expect("CUDA backend");
         assert!(read.moves > before.moves, "the host read moved no buffer");
         let z = ffi::add(&x, &x);

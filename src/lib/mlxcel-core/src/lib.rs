@@ -1867,6 +1867,13 @@ mod ffi {
             sinks: *const MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        fn try_cuda_causal_row_products(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            scale: f32,
+        ) -> UniquePtr<MlxArray>;
+
         /// SDPA with explicit causal masking for prefill
         #[rust_name = "ffi_fast_scaled_dot_product_attention_causal"]
         fn fast_scaled_dot_product_attention_causal(
@@ -5067,11 +5074,15 @@ pub fn causal_attention(
     ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
 }
 
-/// A multi-row causal prefill on CUDA, run as one row whose heads are the
+/// A multi-row causal prefill on CUDA normally runs as one row whose heads are the
 /// rows' heads side by side: `[B, H, L, D]` becomes `[1, B*H, L, D]`, and the
 /// keys and values `[1, B*Hkv, L, D]`. Query head `b*H + h` then reads key head
-/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had, so the result is
-/// bit-identical. cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
+/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had. In the wide
+/// single-KV fallback, folding can change the reduction order despite that
+/// pairing. Keep QK and PV row-sized there, sharing the mask and softmax
+/// only for small score matrices.
+///
+/// cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
 /// over the same total work (a 526-token Gemma 4 cohort: 388 against 71 us at
 /// head_dim 256, 540 against 245 us at head_dim 512, Gemma 4 sm_100 report
 /// Step 71). `None` off CUDA, for one row, and for a single query.
@@ -5095,8 +5106,26 @@ fn batch_folded_causal_attention(
     if hardware::gpu_backend_kind() != hardware::GpuBackendKind::Cuda {
         return None;
     }
+    // The wide CUDA fallback uses FP32 products whose reduction order
+    // can depend on the batch size. Keep each row's GEMM shape for both products.
+    let row_products = ks.len() == 4
+        && vs.len() == 4
+        && ks[0] == qs[0]
+        && vs[0] == qs[0]
+        && ks[1] == 1
+        && vs[1] == 1
+        && qs[3] > 128
+        && matches!(ffi::array_dtype(q), dtype::BFLOAT16 | dtype::FLOAT16)
+        && ffi::array_dtype(q) == ffi::array_dtype(k)
+        && ffi::array_dtype(q) == ffi::array_dtype(v);
     let fold = |a: &MlxArray, s: &[i32]| reshape(a, &[1, s[0] * s[1], s[2], s[3]]);
     let folded = |q: &MlxArray, k: &MlxArray, v: &MlxArray, rows: i32| {
+        if row_products && rows > 1 {
+            let out = ffi::try_cuda_causal_row_products(q, k, v, scale);
+            if !out.is_null() {
+                return out;
+            }
+        }
         let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
             &fold(q, &[rows, qs[1], qs[2], qs[3]]),
             &fold(k, &[rows, ks[1], ks[2], ks[3]]),
@@ -5150,8 +5179,8 @@ fn fold_pow2_disabled() -> bool {
     *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_FOLD_POW2").as_deref() == Ok("0"))
 }
 
-/// `MLXCEL_SDPA_BATCH_FOLD=0` keeps a multi-row causal prefill as one cuDNN
-/// call over the batch axis, for A/B traces of
+/// `MLXCEL_SDPA_BATCH_FOLD=0` bypasses both folding and row-wise products
+/// to run the original batched SDPA, for A/B traces of
 /// [`batch_folded_causal_attention`].
 fn batch_fold_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -15,7 +15,7 @@ All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 2. Regenerate the recipes registry with a release build: `make recipes-registry` on macOS, `make recipes-registry RELEASE_FEATURES=cuda` on Linux (about 23 minutes on GB10). It writes `recipes/registry/<version>.json` from `mlxcel arch --json` and repoints `recipes/registry/CURRENT`. Compare the family list with the previous snapshot; a family that disappears needs an explanation.
 3. Add the `## [vX.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` above the previous release, and its compare link (`[vX.Y.Z]: https://github.com/lablup/mlxcel/compare/<previous>...vX.Y.Z`) above the previous link at the bottom. Every Known Issues entry cites an open issue.
 4. Update the release pointers. Grep the tree for the previous tag and the previous minor line rather than trusting this list:
-   - `README.md`: the "current `main` branch is vX.Y.Z plus" line and the highlights list under it.
+   - [Current main highlights](../CHANGELOG.md#current-main-highlights): update the version and the highlights for the new release.
    - `CITATION.cff`: `version` and `date-released`.
    - `.github/ISSUE_TEMPLATE/bug_report.yml`: the version placeholder.
    - `docs/distributed.md` and `src/distributed/cluster_handshake.rs`: the note that the previous and new release cannot share a cluster.
