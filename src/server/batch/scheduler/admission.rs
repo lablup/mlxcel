@@ -1117,15 +1117,31 @@ pub(super) fn opens_admission_window(req: &ModelRequest) -> bool {
 pub(super) fn receive_burst<T>(
     rx: &mpsc::Receiver<T>,
     gap: std::time::Duration,
+    handle: impl FnMut(T) -> bool,
+) -> bool {
+    receive_burst_with(
+        gap,
+        std::time::Instant::now,
+        |wait| rx.recv_timeout(wait),
+        handle,
+    )
+}
+
+// Keep the clock and timed receive together at the boundary so tests can
+// advance through a burst without depending on two threads being scheduled.
+fn receive_burst_with<T>(
+    gap: std::time::Duration,
+    now: impl Fn() -> std::time::Instant,
+    mut recv: impl FnMut(std::time::Duration) -> Result<T, mpsc::RecvTimeoutError>,
     mut handle: impl FnMut(T) -> bool,
 ) -> bool {
-    let deadline = std::time::Instant::now() + gap * 4;
+    let deadline = now() + gap * 4;
     loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
+        let current = now();
+        if current >= deadline {
             return false;
         }
-        match rx.recv_timeout(gap.min(deadline - now)) {
+        match recv(gap.min(deadline - current)) {
             Ok(msg) => {
                 if handle(msg) {
                     return true;
