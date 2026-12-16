@@ -1755,19 +1755,19 @@ mod tests {
             );
         }
 
-        // A bf16 expert plane carries no packing at all, so the declared pair
-        // is irrelevant there and must not gate either non-quantized fallback.
+        // Unpacked weights must load even with invalid quantization settings.
+        let dtype = crate::models::switch_layers::test_expert_plane_dtype();
         let mut regular = WeightMap::new();
         for prefix in [DOWN_PREFIX, GATE_PREFIX, UP_PREFIX] {
             regular.insert(
                 format!("{prefix}.weight"),
-                mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], mlxcel_core::dtype::BFLOAT16),
+                mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], dtype),
             );
         }
         SwitchLinear::from_weights(&regular, &quant_args(0, 0), DOWN_PREFIX)
-            .expect("a bf16 expert plane must not be gated on quantization params");
+            .expect("an unpacked expert plane must not be gated on quantization params");
         SwitchLinear::from_separate_gate_up(&regular, &quant_args(0, 0), GATE_PREFIX, UP_PREFIX)
-            .expect("a bf16 fused expert plane must not be gated on quantization params");
+            .expect("an unpacked fused expert plane must not be gated on quantization params");
     }
     #[test]
     fn glm4_moe_last_row_logits_match_the_full_forward() {
