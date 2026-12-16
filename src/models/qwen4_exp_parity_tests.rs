@@ -219,7 +219,7 @@ fn gated_delta_net_matches_upstream_across_a_split_prefill() {
     );
 }
 
-/// The float16 q/k normalization reproduces upstream bit for bit, and
+/// The float16 q/k normalization reproduces upstream on GPU, and
 /// Qwen3.5's fused normalization, mathematically the same function, does not.
 #[test]
 fn qk_normalization_matches_upstream_where_qwen35_normalization_does_not() {
@@ -232,11 +232,36 @@ fn qk_normalization_matches_upstream_where_qwen35_normalization_does_not() {
     let k = mlxcel_core::astype(&hashed("input.norm_k", &shape, scale, 0.0), dtype::FLOAT16);
     let (expected_q, expected_k) = (expected(&spec["q"]), expected(&spec["k"]));
 
-    let (nq, nk) = normalize_qk(&q, &k);
-    assert_eq!(values(&nq), expected_q, "q");
-    assert_eq!(values(&nk), expected_k, "k");
-
     let head_dim = *shape.last().unwrap() as f32;
+    let (nq, nk) = normalize_qk(&q, &k);
+    if mlxcel_core::default_device_is_gpu() {
+        assert_eq!(values(&nq), expected_q, "q");
+        assert_eq!(values(&nk), expected_k, "k");
+    } else {
+        // Every square rounds to zero in float16 for this fixture. The
+        // entire row therefore uses rsqrt(float16(1e-6)). The GPU fixture
+        // rounds once (993.5); CPU MLX can round sqrt before dividing (993).
+        assert_eq!(scale, 1e-4);
+        let reference = |inv| {
+            let unit_q = mlxcel_core::multiply_scalar(&q, inv);
+            let scaled_q = mlxcel_core::multiply_scalar(&unit_q, head_dim.powf(-0.5));
+            (
+                values(&scaled_q),
+                values(&mlxcel_core::multiply_scalar(&k, inv)),
+            )
+        };
+        let (gpu_q, gpu_k) = reference(993.5);
+        assert_eq!(gpu_q, expected_q, "fixture q");
+        assert_eq!(gpu_k, expected_k, "fixture k");
+
+        let eps = mlxcel_core::full_f32(&[1], 1e-6, dtype::FLOAT16);
+        let inv = values(&mlxcel_core::rsqrt(&eps))[0];
+        assert!(inv == 993.0 || inv == 993.5, "rsqrt(eps) = {inv}");
+        let (cpu_q, cpu_k) = reference(inv);
+        assert_eq!(values(&nq), cpu_q, "q");
+        assert_eq!(values(&nk), cpu_k, "k");
+    }
+
     let (q35, k35) = crate::models::gated_delta::normalize_qk(
         &q,
         &k,
