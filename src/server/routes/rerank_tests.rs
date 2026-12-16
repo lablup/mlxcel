@@ -683,3 +683,80 @@ async fn late_interaction_rejects_non_finite_scores() {
         );
     }
 }
+
+// A malformed request never reaches the worker. Fail inside score instead.
+struct FailingReranker;
+
+impl crate::rerank::Reranker for FailingReranker {
+    fn kind(&self) -> RerankerKind {
+        RerankerKind::GenerativeText
+    }
+
+    fn score(
+        &self,
+        _: &RerankItem,
+        _: &[RerankItem],
+        _: Option<&str>,
+    ) -> anyhow::Result<RerankScores> {
+        anyhow::bail!("scripted score failure")
+    }
+
+    fn max_length(&self) -> usize {
+        64
+    }
+
+    fn batch_size(&self) -> usize {
+        4
+    }
+}
+
+#[tokio::test]
+async fn rerank_worker_clears_after_success_and_score_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CLEARS: AtomicUsize = AtomicUsize::new(0);
+    let mut observed = Vec::new();
+    for fail in [false, true] {
+        let worker = Arc::new(
+            RerankWorkerProvider::from_loader_with_after_command(
+                STUB_MODEL_ID.to_string(),
+                8,
+                Duration::from_secs(30),
+                move || {
+                    let mut loaded = stub_loaded_reranker(RerankerKind::GenerativeText, false);
+                    if fail {
+                        loaded.reranker = Box::new(FailingReranker);
+                    }
+                    Ok(loaded)
+                },
+                || {
+                    CLEARS.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap(),
+        );
+        let app = app_with(Some(worker.clone()));
+        let (status, _) = post(
+            app.clone(),
+            "/v1/rerank",
+            json!({"query":"a","documents":[]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            CLEARS.load(Ordering::SeqCst),
+            observed.last().copied().unwrap_or(0)
+        );
+        let (status, body) = post(app, "/v1/rerank", json!({"query":"a","documents":["a"]})).await;
+        let expected = if fail {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected, "{body}");
+        // The hook follows send. Joining avoids racing it or guessing a delay.
+        worker.shutdown_and_wait(Duration::from_secs(30)).unwrap();
+        observed.push(CLEARS.load(Ordering::SeqCst));
+    }
+    assert_eq!(observed, [1, 2]);
+}

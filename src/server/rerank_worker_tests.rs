@@ -265,6 +265,7 @@ fn queue_full_returns_queuefull_error() {
                 model_type: "blocking".to_string(),
             })
         },
+        || {},
     )
     .expect("worker spawns");
 

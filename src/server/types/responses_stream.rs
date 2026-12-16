@@ -75,6 +75,8 @@ pub enum ResponseStreamEvent {
     #[serde(rename = "response.completed")]
     Completed {
         sequence_number: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timings: Option<super::native_completion::NativeTimings>,
         response: ResponseObject,
     },
     #[serde(rename = "response.failed")]
@@ -502,6 +504,7 @@ mod tests {
             model: "m".to_string(),
             output: vec![],
             output_text: String::new(),
+            timings: None,
             usage: ResponseUsage {
                 input_tokens: 0,
                 output_tokens: 0,

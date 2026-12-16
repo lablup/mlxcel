@@ -353,6 +353,8 @@ where
 /// and zero usage. Partial output is not exposed by polling.
 fn queued_response(job: &BackgroundJob) -> ResponseObject {
     let mut response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: job.response_id.clone(),
         model_id: job.state.display_model_id().to_string(),
         created_at: job.created_at,

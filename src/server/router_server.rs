@@ -1425,7 +1425,8 @@ fn dispatch_model_name(method: &Method, query: &HashMap<String, String>, body: &
 
 /// The response id of a request that addresses one stored or running
 /// response and normally names no model: `GET` or `DELETE
-/// /v1/responses/{id}` and `POST /v1/responses/{id}/cancel`, with or without
+/// /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` and
+/// `POST /v1/responses/{id}/cancel`, with or without
 /// the `/v1` prefix. A `GET` covers every retrieve form, `?stream=true` and
 /// `starting_after` included, since the query is not part of the path.
 ///
@@ -1436,7 +1437,9 @@ fn response_affinity_id(method: &Method, path: &str) -> Option<String> {
         .or_else(|| path.strip_prefix("/responses/"))?;
     let segment = if method == Method::POST {
         rest.strip_suffix("/cancel")?
-    } else if method == Method::GET || method == Method::DELETE {
+    } else if method == Method::GET {
+        rest.strip_suffix("/input_items").unwrap_or(rest)
+    } else if method == Method::DELETE {
         rest
     } else {
         return None;

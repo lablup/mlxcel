@@ -151,6 +151,8 @@ fn stream_responses(request: &CreateResponseRequest, chunks: Vec<String>) -> Res
     let mut filter = tool_calls::stream_filter::StreamFilter::new();
     let mut accumulated = String::new();
     let initial = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_stream".to_string(),
         model_id: support::MODEL.to_string(),
         created_at: 1.0,
@@ -252,6 +254,7 @@ fn stream_responses(request: &CreateResponseRequest, chunks: Vec<String>) -> Res
     if let Some(parsed) = parsed_tools.as_ref() {
         for (idx, call) in parsed.tool_calls.iter().enumerate() {
             let fc = ResponseFunctionCallOutput {
+                namespace: None,
                 id: format!("fc_stream_{idx}"),
                 call_id: format!("call_stream_{idx}"),
                 name: call.name.clone(),
@@ -285,6 +288,8 @@ fn stream_responses(request: &CreateResponseRequest, chunks: Vec<String>) -> Res
         }
     }
     let completed = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_stream".to_string(),
         model_id: support::MODEL.to_string(),
         created_at: 1.0,
@@ -305,6 +310,7 @@ fn stream_responses(request: &CreateResponseRequest, chunks: Vec<String>) -> Res
     });
     events.push(ResponseStreamEvent::Completed {
         sequence_number: em.next_seq(),
+        timings: completed.timings.clone(),
         response: completed,
     });
     summarize(events)
@@ -363,6 +369,8 @@ fn responses_streaming_atem_parallel_calls_match_non_streaming() {
     assert_eq!(parsed.format, Some(ToolCallFormat::Atem));
     let (visible, reasoning) = responses::split_reasoning(support::RAW_ATEM, Some(&parsed), false);
     let non_streaming = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_nonstream".to_string(),
         model_id: support::MODEL.to_string(),
         created_at: 1.0,

@@ -116,7 +116,9 @@ pub use native_completion::native_completion;
 pub use prompt_inspection::{apply_template, chat_input_tokens, responses_input_tokens};
 pub use props::{post_props, props};
 pub use rerank::create_rerank;
-pub use responses::{cancel_response, create_response, delete_response, retrieve_response};
+pub use responses::{
+    cancel_response, create_response, delete_response, response_input_items, retrieve_response,
+};
 pub use responses_compact::compact_response;
 pub use settings::{get_settings, patch_settings};
 pub use slots::{slot_action, slots};

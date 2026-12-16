@@ -593,6 +593,10 @@ async fn non_stream_create_response(
         final_status(at_limit)
     };
     let mut response = build_response_object(OutboundContext {
+        tool_names: Some(&translated.tool_names),
+        timings: Some(crate::server::types::native_completion::response_timings(
+            &result,
+        )),
         response_id: response_id.clone(),
         model_id: model_id.clone(),
         created_at,
@@ -678,6 +682,47 @@ async fn stream_create_response(
     sse_response(stream, keepalive)
 }
 
+fn response_storage_disabled() -> Response {
+    ErrorResponse::new(
+            "response storage is disabled on this server; restart with --responses-store-max-entries > 0",
+            "invalid_request_error",
+        )
+        .into_response()
+}
+
+/// GET /v1/responses/:id/input_items returns only the saved turn's inputs.
+pub async fn response_input_items(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(store) = state.responses_store.as_ref() else {
+        return response_storage_disabled();
+    };
+    // A `store: true` background response is listable before it is stored,
+    // like retrieve; a `store: false` one never is.
+    let items = store
+        .get(&id)
+        .map(|stored| stored.input_items)
+        .or_else(|| store.background_input_items(&id));
+    let Some(items) = items else {
+        return response_not_found(&id);
+    };
+    let Ok(serde_json::Value::Array(data)) = serde_json::to_value(&items) else {
+        return ErrorResponse::internal_server_error("could not serialize response input items")
+            .into_response();
+    };
+    let first_id = data.first().and_then(|item| item.get("id"));
+    let last_id = data.last().and_then(|item| item.get("id"));
+    Json(serde_json::json!({
+        "object": "list",
+        "first_id": first_id,
+        "last_id": last_id,
+        "has_more": false,
+        "data": data,
+    }))
+    .into_response()
+}
+
 /// GET /v1/responses/:id
 ///
 /// With `?stream=true` it replays and tails the events of a streamed
@@ -688,11 +733,7 @@ pub async fn retrieve_response(
     Query(query): Query<super::responses_background_stream::RetrieveResponseQuery>,
 ) -> Response {
     let Some(store) = state.responses_store.as_ref() else {
-        return ErrorResponse::new(
-            "response storage is disabled on this server; restart with --responses-store-max-entries > 0",
-            "invalid_request_error",
-        )
-        .into_response();
+        return response_storage_disabled();
     };
     if let Some(response) =
         super::responses_background_stream::resume_stream(&state, store, &id, &query)
@@ -1273,6 +1314,8 @@ mod tests {
         let tokenizer = word_tokenizer();
         let reasoning_tokens = count_reasoning_tokens(&tokenizer, reasoning_text.as_deref());
         let response = build_response_object(OutboundContext {
+            tool_names: None,
+            timings: None,
             response_id: "resp_1".to_string(),
             model_id: "m".to_string(),
             created_at: 0.0,

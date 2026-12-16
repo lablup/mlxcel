@@ -34,6 +34,8 @@ fn response(status: ResponseStatus) -> ResponseObject {
     }))
     .expect("request parses");
     build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_log".to_string(),
         model_id: "log-test-model".to_string(),
         created_at: 0.0,

@@ -54,6 +54,7 @@ fn system(text: &str) -> ResponseInputItem {
 
 fn call(id: &str) -> ResponseInputItem {
     ResponseInputItem::FunctionCall {
+        namespace: None,
         call_id: id.to_string(),
         name: "lookup".to_string(),
         arguments: "{}".to_string(),

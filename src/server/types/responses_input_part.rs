@@ -15,7 +15,7 @@
 //! Content parts accepted by the OpenAI Responses API request surface.
 
 use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::request::{ContentPart, ImageUrl, InputAudio, VideoUrl};
 
@@ -65,6 +65,12 @@ pub enum ResponseInputPart {
         part_type: String,
         raw: serde_json::Map<String, serde_json::Value>,
     },
+}
+
+impl Serialize for ResponseInputPart {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json_value().serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for ResponseInputPart {
@@ -279,7 +285,7 @@ impl TryFrom<ResponseInputPart> for ContentPart {
 }
 
 /// String or content-part-array form of a function call result.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ResponseToolOutput {
     Text(String),
