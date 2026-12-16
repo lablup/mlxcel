@@ -21,6 +21,8 @@ use std::time::Duration;
 /// Resolved configuration. Present only when the operator enabled the tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalPrefixConfig {
+    /// Use a local Mooncake Store bridge instead of files.
+    pub mooncake: bool,
     /// Private filesystem or bridge socket directory.
     pub dir: PathBuf,
     /// Use the LMCache socket instead of filesystem storage.
@@ -71,6 +73,7 @@ impl ExternalPrefixConfig {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            mooncake: false,
             lmcache: false,
             namespace: Self::DEFAULT_NAMESPACE.to_string(),
             chunk_tokens: Self::DEFAULT_CHUNK_TOKENS,
@@ -101,6 +104,11 @@ pub struct ExternalPrefixArgs {
         env = "MLXCEL_EXTERNAL_PREFIX_DIR"
     )]
     pub external_prefix_dir: Option<PathBuf>,
+
+    /// Use the Mooncake Store TCP bridge in --external-prefix-dir instead
+    /// of local files. The store manages capacity and eviction.
+    #[arg(long)]
+    pub external_prefix_mooncake: bool,
 
     /// Private directory containing bridge.sock from scripts/lmcache_bridge.py.
     /// Alternative to --external-prefix-dir. Unix, 256-token chunks only.
@@ -191,6 +199,7 @@ impl ExternalPrefixArgs {
             .or(self.external_prefix_lmcache_dir.as_ref())
         else {
             let stray = [
+                ("--external-prefix-mooncake", self.external_prefix_mooncake),
                 (
                     "--external-prefix-namespace",
                     self.external_prefix_namespace.is_some(),
@@ -240,6 +249,22 @@ impl ExternalPrefixArgs {
         }
         let mut config = ExternalPrefixConfig::new(dir.clone());
         config.lmcache = lmcache;
+        if self.external_prefix_mooncake {
+            if lmcache {
+                return Err(
+                    "Mooncake Store cannot be combined with --external-prefix-lmcache-dir".into(),
+                );
+            }
+            if !cfg!(unix) {
+                return Err("Mooncake Store requires a Unix socket".into());
+            }
+            if self.external_prefix_quota_bytes.is_some()
+                || self.external_prefix_ttl_seconds.is_some()
+            {
+                return Err("Mooncake Store does not support filesystem quota or TTL flags".into());
+            }
+            config.mooncake = true;
+        }
         if let Some(namespace) = &self.external_prefix_namespace {
             config.namespace = namespace.clone();
         }
@@ -357,6 +382,37 @@ mod tests {
         assert_eq!(config.dir, PathBuf::from("/bridge"));
         assert_eq!(config.directory_flag(), flag);
         assert_eq!(config.chunk_tokens, 256);
+    }
+
+    #[test]
+    fn mooncake_requires_a_directory_and_rejects_filesystem_limits() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Wrapper::try_parse_from(args)
+                .unwrap()
+                .external_prefix
+                .resolve()
+        };
+        assert!(parse(&["test", "--external-prefix-mooncake"]).is_err());
+        let args = [
+            "test",
+            "--external-prefix-mooncake",
+            "--external-prefix-dir",
+            "/x",
+        ];
+        if cfg!(unix) {
+            assert!(parse(&args).unwrap().unwrap().mooncake);
+        } else {
+            assert!(parse(&args).is_err());
+        }
+        for flag in [
+            "--external-prefix-quota-bytes",
+            "--external-prefix-ttl-seconds",
+        ] {
+            let mut invalid = args.to_vec();
+            invalid.extend([flag, "42"]);
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

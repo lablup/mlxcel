@@ -69,6 +69,22 @@ impl ExternalPrefixRuntime {
         geometry: PoolGeometry,
         metrics: Arc<ExternalPrefixMetrics>,
     ) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(
+            !(config.mooncake && config.lmcache),
+            "Mooncake Store and LMCache external prefix bridges cannot both be enabled"
+        );
+        if config.mooncake {
+            #[cfg(not(unix))]
+            anyhow::bail!("Mooncake Store requires a Unix socket");
+            #[cfg(unix)]
+            {
+                let layout = runtime_layout(geometry, config.chunk_tokens)?;
+                let adapter =
+                    crate::distributed::external_prefix::mooncake::Mooncake::new(&config, layout)?;
+                tracing::info!("External prefix tier: Mooncake Store TCP, registered host staging");
+                return Self::with_adapter(config, identity, geometry, Box::new(adapter), metrics);
+            }
+        }
         if config.lmcache {
             #[cfg(not(unix))]
             anyhow::bail!("LMCache requires Unix sockets");

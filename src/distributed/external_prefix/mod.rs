@@ -27,6 +27,8 @@ pub mod identity;
 #[cfg(unix)]
 pub(crate) mod lmcache;
 pub mod metrics;
+#[cfg(unix)]
+pub(crate) mod mooncake;
 pub mod worker;
 
 use crate::server::prompt_cache::{BlockHashChain, PromptCacheKey};
