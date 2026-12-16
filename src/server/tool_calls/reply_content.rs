@@ -188,9 +188,8 @@ pub(crate) fn filtered_reply(raw: &str, config: &ReplyFilterConfig<'_>) -> Filte
 
 /// What a non-streaming client receives for `raw`: [`filtered_reply`], with
 /// the one documented exception below. Everything else is the stream's,
-/// including the whitespace in front of the first visible text, which the
-/// filter keeps on a request without tools (a SentencePiece `" Café"`) and
-/// drops on one with tools (#4078).
+/// including the start of the content at its first visible character (a
+/// SentencePiece `" Café"` is `"Café"`, with or without tools).
 ///
 /// # The lone-close exception
 ///

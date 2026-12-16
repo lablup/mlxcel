@@ -809,6 +809,9 @@ pub struct StreamFilter {
     post_close_ws: Option<(usize, Option<usize>)>,
     /// Whether visible content has been emitted yet.
     content_started: bool,
+    /// Keep the whitespace in front of the reply's first visible text
+    /// ([`Self::with_plain_leading_whitespace`]). Off for every chat route.
+    keep_leading_whitespace: bool,
     /// A Harmony content message opened after earlier content: `try_harmony`
     /// joins message bodies with `\n`, so one is written before its first
     /// visible character (#2464).
@@ -1043,6 +1046,7 @@ impl StreamFilter {
             held_ws_positions: 0,
             post_close_ws: None,
             content_started: false,
+            keep_leading_whitespace: false,
             content_separator: false,
             harmony_reasoning: HarmonyReasoning::default(),
             leading_trim: LeadingTrim::None,
@@ -1085,6 +1089,18 @@ impl StreamFilter {
     #[must_use]
     pub fn with_answer_wrapper(mut self, enabled: bool) -> Self {
         self.answer_wrapper = enabled;
+        self
+    }
+
+    /// Keep the whitespace in front of the reply's first visible text when
+    /// no tool calls are parsed, for a raw-completion display that renders
+    /// plain text byte for byte (`reasoning_display::render_full`, paired
+    /// with [`Self::flush_preserving_plain_whitespace`]). Chat routes do not
+    /// set it: their content starts at the first visible character, streamed
+    /// or not (#4082).
+    #[must_use]
+    pub fn with_plain_leading_whitespace(mut self) -> Self {
+        self.keep_leading_whitespace = true;
         self
     }
 
@@ -1769,16 +1785,16 @@ impl StreamFilter {
         // Only the reply's first visible text, or text after a held JSON
         // value's start, can go to the lead-JSON hold (#4067); everything
         // else is written straight into the output.
-        // On a request with tools the final parse trims the reply, so the
-        // whitespace in front of its first visible text is dropped here, as
-        // after a call (#4078), including before a value that opens the
-        // lead-JSON hold (#4072). Without tools it is kept: the no-tools
-        // filter also renders plain replies verbatim
-        // (`reasoning_display::render_full`), and the disaggregated router's
-        // stream keeps it the same way (#2715).
+        // The whitespace in front of the reply's first visible text is
+        // dropped, as after a call (#4078), including before a value that
+        // opens the lead-JSON hold (#4072): content starts at its first
+        // visible character on every chat route, with or without tools
+        // (#4082). Only the raw-completion display keeps it, and only on a
+        // filter that parses no calls (`with_plain_leading_whitespace`).
         let lead_json = self.lead_json_possible();
-        let drop_ws =
-            (self.hold_ws_after_call || self.bare_function_calls) && !self.content_started;
+        let keep_ws =
+            self.keep_leading_whitespace && !self.hold_ws_after_call && !self.bare_function_calls;
+        let drop_ws = !keep_ws && !self.content_started;
         if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);

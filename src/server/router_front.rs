@@ -1411,8 +1411,8 @@ async fn route_chat(
 /// goes through [`super::routes::chat::shape_plain_chat_reply`], the
 /// single-node no-tools shaping, so the router's `content` and
 /// `reasoning_content` are the bytes single node returns for the same
-/// generation, which since #4082 are the stream's: a SentencePiece
-/// `" Café"` keeps its leading space streamed and non-streamed.
+/// generation (a SentencePiece `" Café"` becomes `"Café"` on both). Since
+/// #4082 the streamed reply is trimmed the same way, by the same filter.
 fn shape_router_chat_reply(
     raw: &str,
     controls: Option<&ThinkControls>,

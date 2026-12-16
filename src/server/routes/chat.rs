@@ -2738,8 +2738,9 @@ pub(crate) fn shape_tool_chat_reply(
 /// are what the stream filter gives the reply ([`tool_calls::final_reply`],
 /// #4082): structural markers and thinking blocks are removed, the
 /// `<answer>` wrapper is stripped when `answer_wrapper` is set (#2394), an
-/// unclosed primed thinking block leaves the answer empty, and leading
-/// whitespace stays as the stream sends it (a SentencePiece `" Café"`).
+/// unclosed primed thinking block leaves the answer empty, and the answer
+/// starts at its first visible character, as the stream's does (a
+/// SentencePiece `" Café"` is `"Café"`).
 /// `reasoning_format` places the thoughts (#1447).
 pub(crate) fn shape_plain_chat_reply(
     raw: &str,
@@ -2763,8 +2764,8 @@ fn plain_chat_reply(
     // channels, so streaming and non-streaming responses split reasoning
     // from content identically (#4082). The filter strips the `<answer>`
     // wrapper when `answer_wrapper` is set and leaves the answer empty for a
-    // primed thinking block that never closed. Leading whitespace is the
-    // stream's too: a SentencePiece `" Café"` stays as written.
+    // primed thinking block that never closed. Content starts at its first
+    // visible character on both paths (a SentencePiece `" Café"` is `"Café"`).
     let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
         .with_answer_wrapper(answer_wrapper);
     let tool_calls::FilteredReply {

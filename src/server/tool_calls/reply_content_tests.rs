@@ -171,16 +171,56 @@ fn a_long_reply_is_replayed_in_linear_time() {
     }
 }
 
-/// Leading whitespace is the stream's on both kinds of request: kept as
-/// written without tools, dropped by the filter with tools (#4078).
+/// Content starts at its first visible character on both kinds of
+/// request, streamed and non-streamed; only the raw-completion display
+/// opts out.
 #[test]
-fn leading_whitespace_follows_the_stream() {
+fn leading_whitespace_is_dropped_on_both_paths() {
     let tools = [tool("get_time")];
     let raw = " Caf\u{e9}";
-    let plain = config(None, false);
-    assert_eq!(streamed(raw, &plain).content, " Caf\u{e9}");
-    assert_eq!(final_reply(raw, &plain).content, " Caf\u{e9}");
-    let with_tools = config(Some(&tools), false);
-    assert_eq!(streamed(raw, &with_tools).content, "Caf\u{e9}");
-    assert_eq!(final_reply(raw, &with_tools).content, "Caf\u{e9}");
+    for config in [config(None, false), config(Some(&tools), false)] {
+        assert_eq!(streamed(raw, &config).content, "Caf\u{e9}");
+        assert_eq!(final_reply(raw, &config).content, "Caf\u{e9}");
+    }
+    let mut display = StreamFilter::new().with_plain_leading_whitespace();
+    let mut shown = display.feed(raw).content.unwrap_or_default();
+    shown.push_str(
+        display
+            .flush_preserving_plain_whitespace()
+            .content
+            .as_deref()
+            .unwrap_or(""),
+    );
+    assert_eq!(shown, raw);
+}
+
+/// Each token position of dropped whitespace is reported exactly once, as
+/// suppressed, so the logprobs stay aligned with the content that is sent
+/// (#4078 with tools, #4082 without). The thinking markers and the trailing
+/// whitespace dropped at the end count as suppressed too.
+#[test]
+fn dropped_leading_whitespace_positions_are_counted_once() {
+    let tools = [tool("get_time")];
+    for (tokens, dropped) in [
+        (&[" ", "Caf", "\u{e9}"][..], 1),
+        (&["\n", " \t", "hi", " ", "there", " "][..], 3),
+        (&["<think>", "r", "</think>", "\n\n", " ", "A"][..], 4),
+        (&[" ", "\n"][..], 2),
+    ] {
+        for config in [config(None, false), config(Some(&tools), false)] {
+            let mut filter = config.stream_filter();
+            let (mut suppressed, mut consumed) = (0, 0);
+            for token in tokens {
+                let out = filter.feed(token);
+                suppressed += out.suppressed_positions;
+                consumed += out.consumed_positions;
+            }
+            let out = filter.flush();
+            suppressed += out.suppressed_positions;
+            consumed += out.consumed_positions;
+            // `consumed` counts every position once, suppressed included.
+            assert_eq!(consumed, tokens.len(), "{tokens:?}");
+            assert_eq!(suppressed, dropped, "{tokens:?}");
+        }
+    }
 }
