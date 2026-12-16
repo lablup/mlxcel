@@ -148,6 +148,8 @@ fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     // differently on Metal than on CUDA (issue #3797), and mlxcel must match
     // mlx.nn on the backend it runs on. ROCm has no recording of its own; its
     // kernel was measured to round all 8193 inputs exactly as Metal's does.
+    // MLX 0.32.5 on Linux arm64 CPU also matches the Metal recording
+    // exactly. Check the active stream, not just the available GPU.
     let reference = mx::weights::load_safetensors(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/idol/reference.safetensors"
@@ -158,11 +160,13 @@ fn tanh_gelu_matches_mlx_nn_bit_for_bit_in_f16() {
     let got = gelu_tanh(x).unwrap();
     assert_eq!(mx::array_dtype(&got), mx::dtype::FLOAT16);
     let key = match mlxcel_core::hardware::gpu_backend_kind() {
+        _ if !mlxcel_core::default_device_is_gpu() => "gelu.y_metal",
         mlxcel_core::hardware::GpuBackendKind::Metal
         | mlxcel_core::hardware::GpuBackendKind::Rocm => "gelu.y_metal",
         _ => "gelu.y",
     };
     let (got, want) = (host(&got), host(&reference[key]));
+    assert_eq!(got.len(), want.len());
     let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
     assert_eq!(
         differ,
