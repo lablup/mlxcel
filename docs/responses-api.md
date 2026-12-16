@@ -43,7 +43,7 @@ The following aliases are also mounted without `/v1`:
 `/responses`, `/responses/{id}`, `/responses/{id}/cancel`,
 `/responses/compact`, and `/responses/input_tokens`.
 
-The `input_items` route requires the `/v1` prefix. It returns 404 for an unknown response and 400 when storage is disabled. In multi-model router mode, supply `?model=` for this route.
+The `input_items` route requires the `/v1` prefix. It returns 404 for an unknown response and 400 when storage is disabled. A `store: true` background response lists its inputs while it is `queued` or `in_progress`; a `store: false` one returns 404. The route always returns every item of the turn in stored order: the OpenAI list parameters `limit`, `order`, `after` and `include` are accepted but ignored.
 
 ## Quickstart
 
@@ -190,7 +190,10 @@ surface, not as proof that every echoed field changes runtime behavior.
 mlxcel adds a small number of non-OpenAI fields to its response bodies. Each is optional and omitted (`skip_serializing_if`) unless the loaded model produces it. The convention started with `reasoning_content` on Chat Completions (mirroring vLLM), which now also carries an identical `reasoning` alias by default for OpenRouter-style clients. The alias is limited to Chat Completions and can be disabled with `--reasoning-alias-field none` or `MLXCEL_REASONING_ALIAS_FIELD=none`; Responses API reasoning continues to use its native `response.reasoning_text.delta` events and is unchanged. The extension convention also covers:
 
 - A generated Response reports `timings` with prompt, cached and generated
-  token counts, durations, rates and MLX `peak_memory` in decimal GB. Draft
+  token counts, durations, rates and MLX `peak_memory` in decimal GB.
+  `peak_memory` is the process-wide MLX high-water mark since the server
+  started (model load and concurrent requests included), not a
+  per-response figure. Draft
   counters appear only when a drafter ran. The stored response preserves
   the block, and `response.completed` also carries it at the event level.
   Queued and initial objects have no timings. The server does not report
@@ -331,7 +334,7 @@ A response, running or stored, lives in the memory of the one process and the on
 
 Because the limits are per loaded model, the router can retain up to `--models-max` times the single-server amount: `--models-max` x (`--responses-store-max-bytes` + `--responses-background-max-jobs` x `--responses-background-event-log-bytes`). With the defaults (4 models, 256 MiB store, 64 jobs, 4 MiB event log) that is 4 x (256 MiB + 256 MiB) = 2 GiB in the worst case, and up to 4 x 64 = 256 background generation threads. `--models-max 0` (unlimited) removes the model-count factor, so lower the per-store flags when you run an unbounded pool.
 
-- `GET` and `DELETE /v1/responses/{id}` and `POST /v1/responses/{id}/cancel` (and the `/responses/...` aliases) need no `model`: the router asks each loaded model's store whether it knows the id and forwards the request to the one that does. This covers every form of retrieve, including `?stream=true` and `starting_after`, and it covers stored foreground responses and a foreground stream being cancelled as well as background jobs. The OpenAI SDK calls `client.responses.retrieve(id)`, `.cancel(id)` and `.delete(id)` therefore work unchanged.
+- `GET` and `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` and `POST /v1/responses/{id}/cancel` (and the `/responses/...` aliases) need no `model`: the router asks each loaded model's store whether it knows the id and forwards the request to the one that does. This covers every form of retrieve, including `?stream=true` and `starting_after`, and it covers stored foreground responses and a foreground stream being cancelled as well as background jobs. The OpenAI SDK calls `client.responses.retrieve(id)`, `.cancel(id)`, `.delete(id)` and `.input_items.list(id)` therefore work unchanged.
 - The lookup is in-process and read-only: it does not refresh a stored response's LRU position, does not load a model, and touches at most the loaded models, which `--models-max` bounds. Ids are random, so two models holding the same id is not expected; if it happens the first model in name order answers.
 - An id no loaded model knows returns `404` with `error.type: "not_found"`, the same body the single-model server returns, instead of the router's `model name is missing from the request` 400.
 - `?model=<name>` still works and skips the lookup: the named model answers, with `404` if it does not hold the id. On the cancel route the router accepts `?model=` in the query as well as `model` in a JSON body.

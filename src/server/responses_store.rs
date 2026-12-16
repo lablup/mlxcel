@@ -805,6 +805,20 @@ impl ResponsesStore {
         Self::retained_response_locked(&mut state, &self.config, id, now)
     }
 
+    /// Input items of an active job that will be stored (`store: true`);
+    /// `None` for a `store: false` job, a terminal job or an unknown id.
+    ///
+    /// Used by: `GET /v1/responses/{id}/input_items`, so a background
+    /// response lists its inputs while `queued` or `in_progress`, as
+    /// retrieve already answers through [`Self::background_snapshot`].
+    pub fn background_input_items(&self, id: &str) -> Option<Vec<ResponseInputItem>> {
+        self.lock_jobs()
+            .jobs
+            .get(id)
+            .filter(|job| job.effective_store)
+            .map(|job| job.input_items.clone())
+    }
+
     /// Status of an active job; `None` once the job is terminal or unknown.
     pub fn background_status(&self, id: &str) -> Option<ResponseStatus> {
         self.lock_jobs().jobs.get(id).map(|job| job.snapshot.status)

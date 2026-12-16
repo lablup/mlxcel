@@ -678,6 +678,42 @@ async fn input_items_uses_stored_ids_and_preserves_function_namespaces() {
 }
 
 #[tokio::test]
+async fn input_items_lists_a_running_background_response_only_when_stored() {
+    let h = harness();
+    h.script(&["hello"]);
+    let response = h
+        .create(
+            json!({"model":"run-test-model","input":"hi","store":true}),
+            StatusCode::OK,
+        )
+        .await;
+    let store = h.state.responses_store.as_ref().unwrap();
+    let template = store.get(response["id"].as_str().unwrap()).unwrap();
+    let input = json!([{"type":"message","role":"user","content":"queued"}]);
+    for (id, effective_store) in [("resp_bg_stored", true), ("resp_bg_ephemeral", false)] {
+        let mut snapshot = template.response.clone();
+        snapshot.id = id.to_owned();
+        store
+            .admit_background(
+                snapshot,
+                serde_json::from_value(input.clone()).unwrap(),
+                effective_store,
+            )
+            .expect("admits the job");
+        // Retrieve answers for both while the job is active.
+        h.retrieve(id, "", StatusCode::OK).await;
+    }
+    let list = h
+        .retrieve("resp_bg_stored", "/input_items", StatusCode::OK)
+        .await;
+    assert_eq!(list["data"], input);
+    let body = h
+        .retrieve("resp_bg_ephemeral", "/input_items", StatusCode::NOT_FOUND)
+        .await;
+    assert_eq!(body["error"]["type"], "not_found");
+}
+
+#[tokio::test]
 async fn input_items_without_storage_matches_retrieve() {
     let mut h = harness();
     h.state.responses_store = None;

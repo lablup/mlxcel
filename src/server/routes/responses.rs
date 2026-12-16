@@ -698,7 +698,13 @@ pub async fn response_input_items(
     let Some(store) = state.responses_store.as_ref() else {
         return response_storage_disabled();
     };
-    let Some(items) = store.get(&id).map(|stored| stored.input_items) else {
+    // A `store: true` background response is listable before it is stored,
+    // like retrieve; a `store: false` one never is.
+    let items = store
+        .get(&id)
+        .map(|stored| stored.input_items)
+        .or_else(|| store.background_input_items(&id));
+    let Some(items) = items else {
         return response_not_found(&id);
     };
     let Ok(serde_json::Value::Array(data)) = serde_json::to_value(&items) else {
