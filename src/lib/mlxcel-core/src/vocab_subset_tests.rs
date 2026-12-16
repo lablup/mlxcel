@@ -117,13 +117,25 @@ fn scores_equal_the_full_head_on_the_kept_tokens() {
                     .chunks_exact(ROWS as usize)
                     .flat_map(|row| kept.iter().map(|&id| row[id]))
                     .collect();
+                // A dense float32 subset can run another GEMM kernel than the
+                // full product and sum in another order, so it is allowed the
+                // probabilistic bound of a WIDTH-term sum, sqrt(WIDTH) * u *
+                // sum |h * w|, with sum |h * w| = WIDTH / 4 for these uniform
+                // [-1, 1] inputs (3.4e-4; measured up to 3.4e-5 on ROCm). A
+                // wrong token is off by O(1). Every other table is exact, except
+                // on ROCm, where the narrower product can run another kernel
+                // (hipBLASLt for a dense bf16 table, the QMM tuner's routes for
+                // a packed one) and land one bf16 step (2^-7 relative) off.
+                let bf16_step = cfg!(feature = "rocm") && name != "f32";
                 let worst = read(&scores)
                     .iter()
                     .zip(&expected)
-                    .fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
-                // Dense float32 subsets of one or two tokens were measured up to
-                // 1.9e-6 away from the full product; every other case is exact.
-                let bound = if name == "f32" { 4e-6 } else { 0.0 };
+                    .fold(0.0f32, |worst, (a, b)| {
+                        let allowed = if bf16_step { b.abs() / 128.0 } else { 0.0 };
+                        worst.max((a - b).abs() - allowed)
+                    });
+                let f32_bound = (WIDTH as f32).sqrt() * f32::EPSILON * (WIDTH / 4) as f32;
+                let bound = if name == "f32" { f32_bound } else { 0.0 };
                 assert!(worst <= bound, "{name}, {rows} rows, {ranges:?}: {worst:e}");
             }
         }

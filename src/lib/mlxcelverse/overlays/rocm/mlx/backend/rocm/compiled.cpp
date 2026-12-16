@@ -822,25 +822,26 @@ struct Square {
   }
 };
 
+// Same formula as Sigmoid in device/unary_ops.hpp (see there).
 struct Sigmoid {
   __device__ hip_bfloat16 operator()(hip_bfloat16 x) {
     float fx = static_cast<float>(x);
-    float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-    return hip_bfloat16((fx < 0.0f) ? 1.0f - y : y);
+    float y = 1.0f / (1.0f + expf(fabsf(fx)));
+    return hip_bfloat16((fx < 0.0f) ? y : 1.0f - y);
   }
 
   __device__ __half operator()(__half x) {
     float fx = __half2float(x);
-    float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-    return __float2half((fx < 0.0f) ? 1.0f - y : y);
+    float y = 1.0f / (1.0f + expf(fabsf(fx)));
+    return __float2half((fx < 0.0f) ? y : 1.0f - y);
   }
 
   template <typename T>
   __device__ T operator()(T x) {
     MLX_ROCM_REAL_ONLY(T);
     float fx = static_cast<float>(x);
-    float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-    return T((fx < 0.0f) ? 1.0f - y : y);
+    float y = 1.0f / (1.0f + expf(fabsf(fx)));
+    return T((fx < 0.0f) ? y : 1.0f - y);
   }
 };
 

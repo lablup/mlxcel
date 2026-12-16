@@ -5162,6 +5162,9 @@ fn batch_fold_disabled() -> bool {
 #[path = "causal_attention_batch_fold_tests.rs"]
 mod causal_attention_batch_fold_tests;
 #[cfg(test)]
+#[path = "cpu_parity_tests.rs"]
+mod cpu_parity_tests;
+#[cfg(test)]
 #[path = "strided_copy_tests.rs"]
 mod strided_copy_tests;
 

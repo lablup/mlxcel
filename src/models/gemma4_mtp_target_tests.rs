@@ -1325,8 +1325,9 @@ fn divergent_round_hidden_matches_b1_replay() {
             .zip(&want)
             .map(|(g, w)| (g - w).abs())
             .fold(0.0f32, f32::max);
-        if cfg!(feature = "cuda") {
-            // On CUDA the batched and B=1 forwards are no longer bitwise
+        if cfg!(any(feature = "cuda", feature = "rocm")) {
+            // On CUDA (and ROCm, one ulp off on gfx1151) the batched and B=1
+            // forwards are no longer bitwise
             // identical: since MLX #3704 (rope without copy, pin e9463bb) RoPE
             // preserves the input layout instead of canonicalizing it with a
             // copy, so downstream GEMM/SDPA kernels can see different strides

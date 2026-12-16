@@ -15,7 +15,8 @@
 //! `batch_folded_causal_attention`: a multi-row causal prefill on CUDA runs
 //! as one row with the rows' heads side by side, and must give each row
 //! exactly what it gets alone (the GQA pairing survives the fold), also when
-//! a row count that is not a power of two runs as power-of-two pieces.
+//! a row count that is not a power of two runs as power-of-two pieces. Where
+//! nothing folds, the batch must still match its rows within bf16 rounding.
 
 use crate::{causal_attention, concatenate_many, dtype, ffi};
 
@@ -41,9 +42,18 @@ fn bits(a: &ffi::MlxArray) -> Vec<u8> {
     ffi::array_to_raw_bytes(&f)
 }
 
+fn values(a: &ffi::MlxArray) -> Vec<f32> {
+    bits(a)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
 #[test]
 fn a_batched_causal_prefill_matches_each_row_alone() {
     let _device = crate::streams::lock_default_device();
+    // The fold (and with it the bitwise guarantee) is CUDA only.
+    let folds = crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda;
     for &(b, hq, hk, l, offset, d) in &[
         (3, 8, 2, 200, 0, 256),
         (4, 8, 1, 96, 32, 512),
@@ -63,9 +73,28 @@ fn a_batched_causal_prefill_matches_each_row_alone() {
         ffi::eval(&v);
         let batched = causal_attention(&q, &k, &v, 0.0625, 0.0, 0);
         assert_eq!(ffi::array_shape(&batched), vec![b, hq, l, d]);
-        assert!(
-            bits(&batched) == bits(&rows_alone(&q, &k, &v, b)),
-            "B={b} Hq={hq} Hkv={hk} L={l} offset={offset} D={d}: the batched causal attention differs from its rows alone"
-        );
+        let alone = rows_alone(&q, &k, &v, b);
+        let what = format!("B={b} Hq={hq} Hkv={hk} L={l} offset={offset} D={d}");
+        if folds {
+            assert!(
+                bits(&batched) == bits(&alone),
+                "{what}: the batched causal attention differs from its rows alone"
+            );
+        } else {
+            // Without the fold the batch is one attention call over B rows.
+            // ROCm's D=512 route is MLX's matmul fallback, where hipBLASLt
+            // may pick a different algorithm for B rows than for one, so
+            // only the values (not the bits) are row-invariant there.
+            let (got, want) = (values(&batched), values(&alone));
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst <= 1.0 / 64.0,
+                "{what}: the batched causal attention is {worst} off its rows alone"
+            );
+        }
     }
 }

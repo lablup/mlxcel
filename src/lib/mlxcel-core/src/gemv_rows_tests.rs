@@ -231,3 +231,37 @@ fn unavailable_off_cuda() {
     let x = crate::ones(&[1, 2, 8], dtype::FLOAT32);
     assert!(product(&x, &w).is_none());
 }
+
+/// A one-row (or one-column) matmul against a column slice of wider rows
+/// gives the product of the packed copy on every backend. ROCm's GEMV
+/// shortcut read such a view as packed and took every row after the first
+/// from the wrong place (the DeepSeek V3.2 indexer's decode scores).
+#[test]
+fn a_vector_product_reads_a_column_slice_of_wider_rows() {
+    use super::super::*;
+    use crate::{contiguous, eval, matmul, slice, transpose_axes};
+    let _device = crate::streams::lock_default_device();
+    let (n, k, w, at) = (12, 32, 96, 64);
+    let values = |len: i32, seed: f32| -> Vec<f32> {
+        (0..len).map(|i| (i as f32 * 0.37 + seed).sin()).collect()
+    };
+    let to_f32 = |a: &MlxArray| -> Vec<f32> {
+        eval(a);
+        crate::utils::array_to_vec_f32(a)
+    };
+    let wide = ffi::from_slice_f32(&values(n * w, 0.1), &[1, 1, n, w]);
+    let keys = slice(&wide, &[0, 0, 0, at], &[1, 1, n, at + k]);
+    let packed = contiguous(&keys, false);
+    // [1, H, 1, K] queries against the transposed slice, heads broadcast.
+    let q = ffi::from_slice_f32(&values(4 * k, 0.7), &[1, 4, 1, k]);
+    let got = to_f32(&matmul(&q, &transpose_axes(&keys, &[0, 1, 3, 2])));
+    let want = to_f32(&matmul(&q, &transpose_axes(&packed, &[0, 1, 3, 2])));
+    assert_eq!(got, want, "one query row against a sliced B");
+    // The other GEMV shape: sliced A rows against one column.
+    let v = ffi::from_slice_f32(&values(k, 0.3), &[1, 1, k, 1]);
+    assert_eq!(
+        to_f32(&matmul(&keys, &v)),
+        to_f32(&matmul(&packed, &v)),
+        "sliced A rows against one column"
+    );
+}

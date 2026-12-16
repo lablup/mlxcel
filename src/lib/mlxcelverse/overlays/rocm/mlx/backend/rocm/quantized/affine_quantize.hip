@@ -38,15 +38,31 @@ __global__ void affine_quantize_kernel(
     max_val = fmaxf(max_val, val);
   }
 
-  // Compute scale and bias
-  float range = max_val - min_val;
-  float max_quant = static_cast<float>((1 << BITS) - 1);
-  float scale = range / max_quant;
-  float bias = min_val;
-
-  // Avoid division by zero
-  if (scale == 0.0f) {
-    scale = 1.0f;
+  // MLX's affine codec (backend/cpu/quantized.cpp `quantize`, and the CUDA
+  // and Metal kernels): the scale is signed so the edge of larger magnitude
+  // sits exactly on a code, the bias is that edge, and a group whose edge
+  // rounds to code 0 keeps a zero bias. The previous port used min as the
+  // bias with a positive scale, so ROCm stored other codes, scales and biases
+  // than every other backend for the same weights (a runtime-quantized model
+  // or KV/latent cache dequantized to different values).
+  constexpr float n_bins = static_cast<float>((1 << BITS) - 1);
+  constexpr float eps = 1e-7f;
+  float scale;
+  float bias;
+  if (BITS == 1) {
+    scale = fmaxf(max_val - min_val, eps);
+    bias = min_val;
+  } else {
+    const bool side = fabsf(min_val) > fabsf(max_val);
+    scale = fmaxf((max_val - min_val) / n_bins, eps);
+    scale = side ? scale : -scale;
+    const float edge = side ? min_val : max_val;
+    const float q0 = rintf(edge / scale);
+    bias = 0.0f;
+    if (q0 != 0.0f) {
+      scale = edge / q0;
+      bias = edge;
+    }
   }
 
   scales[group_idx] = static_cast<ScaleT>(scale);
@@ -63,8 +79,8 @@ __global__ void affine_quantize_kernel(
 
   for (int i = 0; i < group_size; ++i) {
     float val = static_cast<float>(group_input[i]);
-    int quant_val = static_cast<int>((val - bias) / scale + 0.5f);
-    quant_val = max(0, min(static_cast<int>(max_quant), quant_val));
+    const float q = fminf(fmaxf(rintf((val - bias) / scale), 0.0f), n_bins);
+    const int quant_val = static_cast<int>(q);
 
     int bit_index = i * BITS;
     int64_t byte_idx = output_idx + (bit_index >> 3);

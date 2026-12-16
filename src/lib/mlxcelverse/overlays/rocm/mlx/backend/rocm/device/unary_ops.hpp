@@ -402,21 +402,25 @@ struct Round {
   }
 };
 
+// sigmoid(x) = y for x < 0 and 1 - y otherwise, with y = 1 / (1 + exp(|x|))
+// = sigmoid(-|x|), as MLX's Metal kernel computes it. Forming 1 - sigmoid(|x|)
+// for a negative x instead cancels to exactly 0 once sigmoid(|x|) rounds to 1
+// (|x| above about 17 in f32), so a router logit of -46 scored 0, not 1e-20.
 struct Sigmoid {
   template <typename T>
   __device__ T operator()(T x) {
     if constexpr (std::is_same_v<T, hip_bfloat16>) {
       float fx = static_cast<float>(x);
-      float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-      return T((fx < 0.0f) ? 1.0f - y : y);
+      float y = 1.0f / (1.0f + expf(fabsf(fx)));
+      return T((fx < 0.0f) ? y : 1.0f - y);
     } else if constexpr (std::is_same_v<T, __half>) {
       float fx = __half2float(x);
-      float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-      return __float2half((fx < 0.0f) ? 1.0f - y : y);
+      float y = 1.0f / (1.0f + expf(fabsf(fx)));
+      return __float2half((fx < 0.0f) ? y : 1.0f - y);
     } else {
       float fx = static_cast<float>(x);
-      float y = 1.0f / (1.0f + expf(-fabsf(fx)));
-      return T((fx < 0.0f) ? 1.0f - y : y);
+      float y = 1.0f / (1.0f + expf(fabsf(fx)));
+      return T((fx < 0.0f) ? y : 1.0f - y);
     }
   }
 };

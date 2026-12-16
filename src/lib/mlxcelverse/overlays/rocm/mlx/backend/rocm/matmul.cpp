@@ -132,6 +132,28 @@ check_transpose(rocm::CommandEncoder& enc, const Stream& s, const array& arr) {
   }
 }
 
+// The GEMV kernels (`gemv`, `gather_mv`) take no leading dimensions: they
+// read A as packed [M, K] rows and B as packed [N, K] (`b_transposed`) or
+// [K, N] rows. `check_transpose` also passes padded views (a column slice of
+// wider rows, such as one part of a concatenated K/V row) through to the
+// library GEMMs, which honor `ld`; on the GEMV route such a view was read as
+// packed, so every row after the first came from the wrong place (the
+// DeepSeek V3.2 indexer's decode query against a column slice of the cached
+// keys picked the wrong top-k). A leading dimension only matters along an axis longer
+// than one: a single row of A or column of B is contiguous whatever `ld` says.
+bool gemv_layout_packed(
+    int M,
+    int N,
+    int K,
+    bool a_transposed,
+    int64_t lda,
+    bool b_transposed,
+    int64_t ldb) {
+  const bool a_ok = a_transposed ? lda == M : (M == 1 || lda == K);
+  const bool b_ok = b_transposed ? (N == 1 || ldb == K) : ldb == N;
+  return a_ok && b_ok;
+}
+
 std::tuple<bool, int64_t, array> ensure_batch_contiguous(
     const array& x,
     rocm::CommandEncoder& encoder,
@@ -755,7 +777,8 @@ void gemm_and_bias(
   }
 
   // Use GEMV when possible
-  if (rocm::can_use_gemv(M, N, K, a_transposed, b_transposed)) {
+  if (rocm::can_use_gemv(M, N, K, a_transposed, b_transposed) &&
+      gemv_layout_packed(M, N, K, a_transposed, lda, b_transposed, ldb)) {
     rocm::gemv(
         a,
         b,
@@ -1817,7 +1840,8 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
 
-  auto use_gemv = rocm::can_use_gemv(M, N, K, transposed_a, transposed_b);
+  auto use_gemv = rocm::can_use_gemv(M, N, K, transposed_a, transposed_b) &&
+      gemv_layout_packed(M, N, K, transposed_a, lda, transposed_b, ldb);
 
   if (M == 1 && use_gemv) {
     rocm::gather_mv(b_, a_, rhs_indices, lhs_indices, out, N, K, encoder);
