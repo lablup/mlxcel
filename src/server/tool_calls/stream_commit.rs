@@ -44,6 +44,14 @@
 //! of the reply's calls. The streaming routes close such a call as they did
 //! before (Responses marks it `incomplete`).
 //!
+//! With a named `tool_choice` the routes stream only the chosen function's
+//! calls (`specific_function`), so only those can bind: a call of another
+//! function a client never received is no disagreement. Binding to it would
+//! hand the reply to a family whose calls the route then filters out, and
+//! the chosen call the dispatcher found would be lost on both paths. The
+//! replay itself streams every call, so the calls it binds keep the indices
+//! the route's stream gave them.
+//!
 //! Bare JSON is not part of this: it is a call only as the whole reply
 //! (`formats::try_llama3`), so the streamer never sends it
 //! (`incremental::json_call`) and there is nothing to bind.
@@ -102,6 +110,7 @@ pub(super) fn bind_streamed_calls(
     raw_output: &str,
     tools: Option<&[Tool]>,
     primed: bool,
+    specific_function: Option<&str>,
     result: &mut ToolCallParseResult,
     origins: &mut Vec<usize>,
 ) {
@@ -132,14 +141,20 @@ pub(super) fn bind_streamed_calls(
     let calls = streamer.calls();
     let discarded = |pos: usize| Some(calls[pos].index) == streamer.discarded_index();
     let finished = |pos: usize| is_complete_json(&calls[pos].sent);
+    // The calls a client received: with a named `tool_choice`, only the
+    // chosen function's (`IncrementalToolCallStreamer::new`).
+    let sent_to_client =
+        |pos: usize| specific_function.is_none_or(|chosen| calls[pos].name == chosen);
     let conflicts = |plan: &FinalPlan| {
         plan.orphans
             .iter()
-            .any(|&pos| !discarded(pos) && finished(pos))
-            || plan
-                .calls
-                .iter()
-                .any(|entry| entry.remainder.is_none() && entry.streamed.is_some_and(finished))
+            .any(|&pos| !discarded(pos) && finished(pos) && sent_to_client(pos))
+            || plan.calls.iter().any(|entry| {
+                entry.remainder.is_none()
+                    && entry
+                        .streamed
+                        .is_some_and(|pos| finished(pos) && sent_to_client(pos))
+            })
     };
     if !conflicts(&plan) && !with_origins.as_ref().is_some_and(conflicts) {
         return;

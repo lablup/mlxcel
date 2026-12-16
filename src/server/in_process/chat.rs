@@ -328,11 +328,17 @@ impl InProcessServer {
                 &raw_controls,
             );
             let _scope = shaping.parse_scope();
-            let mut parsed = tool_calls::parse_tool_calls_with_context(
-                &shaping.text,
-                request.tools.as_deref(),
-                primed_open_thinking,
-            );
+            // A named `tool_choice` binds the parse only to the chosen
+            // function's calls, as on the HTTP routes (#4084).
+            let config =
+                tool_calls::ReplyFilterConfig::new(request.tools.as_deref(), primed_open_thinking)
+                    .with_specific_function(
+                        request
+                            .tool_choice
+                            .as_ref()
+                            .and_then(|choice| choice.specific_function()),
+                    );
+            let mut parsed = tool_calls::parse_tool_reply(&shaping.text, &config).0;
             shaping.unmask_parsed(&mut parsed);
             if parsed.has_tool_calls() {
                 let specific = request

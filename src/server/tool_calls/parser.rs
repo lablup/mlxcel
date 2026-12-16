@@ -554,6 +554,7 @@ fn parse_with_origins(
         raw_output,
         config.tools,
         config.primed_open_thinking,
+        config.specific_function,
         &mut result,
         &mut origins,
     );

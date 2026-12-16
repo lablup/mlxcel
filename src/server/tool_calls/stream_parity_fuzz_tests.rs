@@ -27,11 +27,16 @@
 //! (`parse_tool_calls_for_stream` over the accumulated text) reports must be
 //! the calls of the non-streamed parse. The call deltas the incremental
 //! streamer sends under each chunking, reconciled as the routes do, must
-//! assemble those calls too (#4084). A streamed call whose arguments never
-//! became one whole JSON value is an unfinished fragment, no call on either
-//! path; it is counted (`fragments`), not compared.
+//! assemble those calls too (#4084).
 //!
-//! One case is excluded on purpose (`reply_content::final_reply`): a reply
+//! One call case is a known exception, next to the lone-close cut below: a
+//! streamed call whose arguments never became one whole JSON value (another
+//! family's markup cut it off) is an unfinished fragment. It is no call on
+//! either path (`stream_commit`), but a Chat streaming client already holds
+//! its partial delta, as before #4084; Responses closes the item
+//! `incomplete`. Fragments are counted (`fragments`), not compared.
+//!
+//! One content case is excluded on purpose (`reply_content::final_reply`): a reply
 //! whose prompt primed no thinking block, that holds no call block and has
 //! a lone close marker (`r</think>A`, or another family's close such as
 //! Gemma's `<channel|>`), keeps the final cut at that close (maintainer

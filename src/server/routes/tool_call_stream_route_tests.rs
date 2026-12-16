@@ -1127,3 +1127,51 @@ async fn bare_json_calls_arrive_whole_at_end_of_stream_on_chat_and_responses() {
         .collect();
     assert_eq!(completed, done_ids);
 }
+
+/// #4084: with a named `tool_choice` the stream sends only the chosen
+/// function's calls, so only those bind the final parse to what a stream
+/// sent. A reply that streams another function's `<|python_tag|>` call before
+/// the chosen function's MiniMax invoke returns the chosen call, streamed and
+/// non-streamed alike. Binding to the unchosen call dropped it on both paths.
+#[tokio::test]
+async fn a_named_tool_choice_keeps_the_chosen_call_in_a_mixed_format_reply() {
+    let raw = concat!(
+        r#"<|python_tag|>{"name": "get_time", "parameters": {"tz": "UTC"}}"#,
+        r#"<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>"#,
+    );
+    let choice = json!({"type": "function", "function": {"name": "get_weather"}});
+
+    let (calls, finish_reason) = chat_stream(raw, json!({"tool_choice": choice})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"), "{calls:?}");
+    let streamed: Vec<(Option<&str>, &str)> = calls
+        .values()
+        .map(|call| (call.name.as_deref(), call.arguments.as_str()))
+        .collect();
+    assert_eq!(streamed, [(Some("get_weather"), r#"{"city":"Paris"}"#)]);
+
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "stream": false,
+        "messages": [{"role": "user", "content": "weather in Paris?"}],
+        "tools": tools(),
+        "tool_choice": choice,
+    });
+    let reply: Value = serde_json::from_slice(
+        &post_bytes(app_generating(raw), "/v1/chat/completions", body).await,
+    )
+    .expect("json reply");
+    let choice = &reply["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{reply}");
+    let finals: Vec<(&str, &str)> = choice["message"]["tool_calls"]
+        .as_array()
+        .expect("tool calls")
+        .iter()
+        .map(|call| {
+            (
+                call["function"]["name"].as_str().expect("name"),
+                call["function"]["arguments"].as_str().expect("arguments"),
+            )
+        })
+        .collect();
+    assert_eq!(finals, [("get_weather", r#"{"city":"Paris"}"#)], "{reply}");
+}

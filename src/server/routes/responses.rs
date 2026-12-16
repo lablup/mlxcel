@@ -557,7 +557,14 @@ async fn non_stream_create_response(
             primed_open_thinking,
         )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        .with_content_started(content_started);
+        .with_content_started(content_started)
+        .with_specific_function(
+            translated
+                .chat_request
+                .tool_choice
+                .as_ref()
+                .and_then(|choice| choice.specific_function()),
+        );
         let _scope = shaping.parse_scope();
         let parsed_tools =
             parse_tools.then(|| tool_calls::parse_tool_reply(parse_text, &reply_config).0);

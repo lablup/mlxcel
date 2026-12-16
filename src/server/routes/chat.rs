@@ -885,7 +885,13 @@ pub(crate) async fn non_stream_chat_completion(
             let config =
                 tool_calls::ReplyFilterConfig::new(request.tools.as_deref(), primed_open_thinking)
                     .with_answer_wrapper(answer_wrapper)
-                    .with_content_started(content_started);
+                    .with_content_started(content_started)
+                    .with_specific_function(
+                        request
+                            .tool_choice
+                            .as_ref()
+                            .and_then(|choice| choice.specific_function()),
+                    );
             let _scope = shaping.parse_scope();
             shape_tool_chat_reply_with(parse_text, &config, reasoning_format)
         };
@@ -1771,7 +1777,12 @@ async fn stream_chat_completion(
                     primed_open_thinking,
                 )
                 .with_answer_wrapper(answer_wrapper)
-                .with_content_started(content_started);
+                .with_content_started(content_started)
+                .with_specific_function(
+                    tool_choice
+                        .as_ref()
+                        .and_then(|choice| choice.specific_function()),
+                );
                 let (reply, parsed) = shape_tool_chat_reply_with(raw, &config, reasoning_format);
                 (reply, Some(parsed))
             } else {
@@ -2218,10 +2229,14 @@ async fn stream_chat_completion(
                 None => {
                     let (mut parsed, origins) = {
                         let _scope = shaping.parse_scope();
-                        tool_calls::parse_tool_calls_for_stream(
+                        tool_calls::parse_tool_calls_for_stream_with(
                             complete_prefix.unwrap_or(&shaping.text),
-                            tools_ref,
-                            primed_open_thinking,
+                            &tool_calls::ReplyFilterConfig::new(tools_ref, primed_open_thinking)
+                                .with_specific_function(
+                                    tool_choice
+                                        .as_ref()
+                                        .and_then(|choice| choice.specific_function()),
+                                ),
                         )
                     };
                     shaping.unmask_parsed(&mut parsed);

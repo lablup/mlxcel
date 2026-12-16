@@ -895,7 +895,14 @@ pub(crate) fn drive_response_run(
     let reply_config =
         tool_calls::ReplyFilterConfig::new(tools_for_parser.as_deref(), primed_open_thinking)
             .with_answer_wrapper(answer_wrapper)
-            .with_content_started(content_started);
+            .with_content_started(content_started)
+            .with_specific_function(
+                translated
+                    .chat_request
+                    .tool_choice
+                    .as_ref()
+                    .and_then(|choice| choice.specific_function()),
+            );
     let (mut parsed_tools, origins) = if parse_tools {
         let (mut parsed, origins) = {
             let _scope = shaping.parse_scope();
