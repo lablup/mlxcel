@@ -19,9 +19,9 @@
 //! This trait is the integration boundary for every external store. The
 //! serving scheduler never calls it: [`super::worker`] owns one boxed adapter
 //! on its own thread and is the only caller, so an implementation may block
-//! on disk or network. The filesystem tier ([`super::fs_adapter`]) and the
-//! planned LMCache (#3700) and Mooncake Store (#3701) bridges implement this
-//! trait and are handed to [`super::worker::PrefixWorker::spawn`]; atomic
+//! on disk or network. The filesystem tier ([`super::fs_adapter`]) and
+//! optional LMCache bridge (#3700) implement this trait and are handed to
+//! [`super::worker::PrefixWorker::spawn`]; atomic
 //! TP/PP group restore (#3703) composes several lookups behind the same
 //! worker. `ttl` is in adapter ticks: seconds for the filesystem tier.
 

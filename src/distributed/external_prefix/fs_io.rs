@@ -69,7 +69,9 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
 /// as `/tmp` accepted), so no other account can rename a component of the
 /// path after open; the tier looks its subdirectories up by path again on
 /// every publish and collection.
-pub(super) fn operator_dir(path: &Path) -> io::Result<std::path::PathBuf> {
+pub(in crate::distributed::external_prefix) fn operator_dir(
+    path: &Path,
+) -> io::Result<std::path::PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

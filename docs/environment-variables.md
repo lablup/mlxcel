@@ -538,6 +538,7 @@ These variables are applied when the corresponding CLI flag is absent.
 | `MLXCEL_PROMPT_CACHE_SNAPSHOT_MAX_ENTRIES` | unsigned integer | `4096` | `--prompt-cache-snapshot-max-entries` |
 | `MLXCEL_PROMPT_CACHE_SNAPSHOT_TTL` | unsigned integer seconds | `7200` | `--prompt-cache-snapshot-ttl` |
 | `MLXCEL_ENABLE_VLM_PREFIX_CACHE` | boolean | `false` | `--enable-vlm-prefix-cache` |
+| `MLXCEL_EXTERNAL_PREFIX_LMCACHE_DIR` | socket directory | unset (tier off) | `--external-prefix-lmcache-dir` |
 | `MLXCEL_EXTERNAL_PREFIX_DIR` | directory path | unset (tier off) | `--external-prefix-dir` |
 | `MLXCEL_EXTERNAL_PREFIX_NAMESPACE` | string | `default` | `--external-prefix-namespace` |
 | `MLXCEL_RESPONSES_STORE_MAX_BYTES` | unsigned integer bytes | `268435456` | `--responses-store-max-bytes` |
@@ -615,8 +616,9 @@ supersede from capacity thrash.
 prompt-prefix sharing while leaving text-only prompt-cache behavior unchanged.
 
 `MLXCEL_EXTERNAL_PREFIX_DIR` enables the external prefix tier on a private
-directory, and `MLXCEL_EXTERNAL_PREFIX_NAMESPACE` sets the namespace bound into
-its keys. See
+directory. Alternatively, set `MLXCEL_EXTERNAL_PREFIX_LMCACHE_DIR` to the
+private directory of the LMCache bridge socket. Both stores use
+`MLXCEL_EXTERNAL_PREFIX_NAMESPACE` to scope keys. See
 [External prefix tier](server-features.md#external-prefix-tier) for the scope,
 the remaining `--external-prefix-*` flags and the metrics.
 

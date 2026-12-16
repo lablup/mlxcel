@@ -62,13 +62,24 @@ pub(crate) struct ExternalPrefixRuntime {
 }
 
 impl ExternalPrefixRuntime {
-    /// Open the filesystem tier named by `config` and start its worker.
+    /// Open the external tier named by `config` and start its worker.
     pub(crate) fn open(
         config: ExternalPrefixConfig,
         identity: ModelIdentity,
         geometry: PoolGeometry,
         metrics: Arc<ExternalPrefixMetrics>,
     ) -> anyhow::Result<Arc<Self>> {
+        if config.lmcache {
+            #[cfg(not(unix))]
+            anyhow::bail!("LMCache requires Unix sockets");
+            #[cfg(unix)]
+            {
+                use crate::distributed::external_prefix::lmcache::LmCache;
+                let adapter = LmCache::new(&config)?;
+                tracing::info!(dir = %config.dir.display(), "LMCache prefix bridge configured");
+                return Self::with_adapter(config, identity, geometry, Box::new(adapter), metrics);
+            }
+        }
         let limits = FsLimits {
             quota_bytes: config.quota_bytes,
             ttl: config.ttl,
@@ -234,7 +245,7 @@ impl BatchScheduler {
 
     /// Build the tier's runtime for this scheduler's model: check the
     /// configuration is supported, derive the identity from the model
-    /// directory's content, and open the filesystem tier.
+    /// directory's content, and open the selected tier.
     ///
     /// An error is fatal to serving: the operator asked for the tier, and
     /// silently serving without it would hide the misconfiguration.
@@ -244,10 +255,9 @@ impl BatchScheduler {
         model_dir: &std::path::Path,
         adapter: Option<&std::path::Path>,
     ) -> Result<Arc<ExternalPrefixRuntime>, String> {
+        let flag = config.directory_flag();
         let geometry = self.external_prefix_geometry().map_err(|why| {
-            format!(
-                "--external-prefix-dir is not supported for this model and configuration: {why}"
-            )
+            format!("{flag} is not supported for this model and configuration: {why}")
         })?;
         // A runtime RoPE override changes every key the model writes; bind
         // it. Families whose table depends on the prompt length are declined
@@ -265,7 +275,7 @@ impl BatchScheduler {
             &regime,
         )
         .map_err(|err| {
-            format!("--external-prefix-dir: the model identity is unknown, so external reuse is refused: {err:#}")
+            format!("{flag}: the model identity is unknown, so external reuse is refused: {err:#}")
         })?;
         tracing::info!(
             seconds = started.elapsed().as_secs_f64(),
@@ -278,7 +288,7 @@ impl BatchScheduler {
             geometry,
             Arc::clone(&self.batch_metrics.external_prefix),
         )
-        .map_err(|err| format!("--external-prefix-dir: {err:#}"))
+        .map_err(|err| format!("{flag}: {err:#}"))
     }
 
     /// Install (or leave off, with `None`) the external prefix tier.

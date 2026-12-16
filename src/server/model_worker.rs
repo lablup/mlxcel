@@ -1333,8 +1333,9 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     ) {
                         chat_unavailable.store(true, Ordering::Release);
                         tracing::error!(
-                            "--external-prefix-dir is not supported on a prefill-only or \
-                             decode-only node (--node-role)"
+                            "{} is not supported on a prefill-only or \
+                             decode-only node (--node-role)",
+                            config.directory_flag()
                         );
                         return;
                     }

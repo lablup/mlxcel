@@ -521,7 +521,7 @@ impl PrefixAdapter for FsAdapter {
 #[path = "fs_gc.rs"]
 mod gc;
 #[path = "fs_io.rs"]
-mod io_support;
+pub(super) mod io_support;
 use io_support::{
     age, hex, io_error, operator_dir, private_dir, private_file, read_bounded, sync_dir,
 };

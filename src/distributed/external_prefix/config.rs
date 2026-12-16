@@ -21,8 +21,10 @@ use std::time::Duration;
 /// Resolved configuration. Present only when the operator enabled the tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalPrefixConfig {
-    /// Private directory of the filesystem tier.
+    /// Private filesystem or bridge socket directory.
     pub dir: PathBuf,
+    /// Use the LMCache socket instead of filesystem storage.
+    pub lmcache: bool,
     /// Deployment namespace bound into every chunk key.
     pub namespace: String,
     /// Tokens per published chunk; a multiple of the pool block size.
@@ -47,6 +49,15 @@ pub struct ExternalPrefixConfig {
 }
 
 impl ExternalPrefixConfig {
+    /// Identify the configured store in startup diagnostics.
+    pub(crate) fn directory_flag(&self) -> &'static str {
+        if self.lmcache {
+            "--external-prefix-lmcache-dir"
+        } else {
+            "--external-prefix-dir"
+        }
+    }
+
     pub const DEFAULT_NAMESPACE: &'static str = "default";
     pub const DEFAULT_CHUNK_TOKENS: usize = 256;
     pub const DEFAULT_QUOTA_BYTES: u64 = 4 << 30;
@@ -60,6 +71,7 @@ impl ExternalPrefixConfig {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            lmcache: false,
             namespace: Self::DEFAULT_NAMESPACE.to_string(),
             chunk_tokens: Self::DEFAULT_CHUNK_TOKENS,
             quota_bytes: Self::DEFAULT_QUOTA_BYTES,
@@ -89,6 +101,16 @@ pub struct ExternalPrefixArgs {
         env = "MLXCEL_EXTERNAL_PREFIX_DIR"
     )]
     pub external_prefix_dir: Option<PathBuf>,
+
+    /// Private directory containing bridge.sock from scripts/lmcache_bridge.py.
+    /// Alternative to --external-prefix-dir. Unix, 256-token chunks only.
+    /// LMCache controls its own eviction policy and storage limits.
+    #[arg(
+        long = "external-prefix-lmcache-dir",
+        value_name = "DIR",
+        env = "MLXCEL_EXTERNAL_PREFIX_LMCACHE_DIR"
+    )]
+    pub external_prefix_lmcache_dir: Option<PathBuf>,
 
     /// Deployment namespace bound into every external prefix key. Replicas
     /// share prefixes only under the same namespace (default `default`).
@@ -145,7 +167,29 @@ impl ExternalPrefixArgs {
     /// Resolve the flags. `Ok(None)` when the tier is off; an error when a
     /// tuning flag is given without the directory or a value is unusable.
     pub fn resolve(&self) -> Result<Option<ExternalPrefixConfig>, String> {
-        let Some(dir) = self.external_prefix_dir.clone() else {
+        let lmcache = self.external_prefix_lmcache_dir.is_some();
+        if lmcache {
+            if !cfg!(unix) {
+                return Err("LMCache requires Unix sockets".into());
+            }
+            if self.external_prefix_dir.is_some()
+                || self.external_prefix_ttl_seconds.is_some()
+                || self.external_prefix_quota_bytes.is_some()
+            {
+                return Err(
+                    "LMCache cannot be combined with filesystem directory, TTL or quota flags"
+                        .into(),
+                );
+            }
+            if self.external_prefix_chunk_tokens.is_some_and(|n| n != 256) {
+                return Err("LMCache requires 256-token chunks".into());
+            }
+        }
+        let Some(dir) = self
+            .external_prefix_dir
+            .as_ref()
+            .or(self.external_prefix_lmcache_dir.as_ref())
+        else {
             let stray = [
                 (
                     "--external-prefix-namespace",
@@ -185,14 +229,17 @@ impl ExternalPrefixArgs {
                 ),
             ];
             return match stray.iter().find(|(_, set)| *set) {
-                Some((flag, _)) => Err(format!("{flag} requires --external-prefix-dir")),
+                Some((flag, _)) => Err(format!(
+                    "{flag} requires --external-prefix-dir or --external-prefix-lmcache-dir"
+                )),
                 None => Ok(None),
             };
         };
         if dir.as_os_str().is_empty() {
-            return Err("--external-prefix-dir must not be empty".to_string());
+            return Err("external prefix directory must not be empty".to_string());
         }
-        let mut config = ExternalPrefixConfig::new(dir);
+        let mut config = ExternalPrefixConfig::new(dir.clone());
+        config.lmcache = lmcache;
         if let Some(namespace) = &self.external_prefix_namespace {
             config.namespace = namespace.clone();
         }
@@ -278,6 +325,7 @@ mod tests {
             ..Default::default()
         };
         let config = args.resolve().unwrap().unwrap();
+        assert_eq!(config.directory_flag(), "--external-prefix-dir");
         assert_eq!(config.namespace, "team-a");
         assert_eq!(config.chunk_tokens, 64);
         assert_eq!(config.restore_timeout, Duration::from_millis(250));
@@ -296,6 +344,19 @@ mod tests {
     struct Wrapper {
         #[command(flatten)]
         external_prefix: ExternalPrefixArgs,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lmcache_directory_selects_the_bridge() {
+        use clap::Parser;
+        let flag = "--external-prefix-lmcache-dir";
+        let args = Wrapper::try_parse_from(["test", flag, "/bridge"]).unwrap();
+        let config = args.external_prefix.resolve().unwrap().unwrap();
+        assert!(config.lmcache);
+        assert_eq!(config.dir, PathBuf::from("/bridge"));
+        assert_eq!(config.directory_flag(), flag);
+        assert_eq!(config.chunk_tokens, 256);
     }
 
     #[test]
@@ -326,6 +387,7 @@ mod tests {
         ])
         .unwrap();
         let config = parsed.external_prefix.resolve().unwrap().unwrap();
+        assert_eq!(config.directory_flag(), "--external-prefix-dir");
         assert_eq!(config.namespace, "team-a");
         assert_eq!(config.chunk_tokens, 64);
         assert_eq!(config.quota_bytes, 1_048_576);
