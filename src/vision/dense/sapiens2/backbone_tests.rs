@@ -169,31 +169,44 @@ impl Sapiens2Backbone {
     }
 }
 
+// Probe MLX's CPU JIT, not Rust's target features: the compiler may contract
+// a multiply and add even when the host and the MLX version are unchanged.
+fn cpu_jit_contracts_mul_add() -> bool {
+    // The compiled residual is a + b * c. For d = 2^-13 the product
+    // (1 + d)(1 - d) rounds to 1 in f32, but a fused sum retains -d².
+    let d = 1.0_f32 / 8192.0;
+    let pair = |v| mlxcel_core::from_slice_f32(&[v, v], &[2]);
+    let probe =
+        mlxcel_core::compiled_objects_gated_residual(&pair(-1.0), &pair(1.0 + d), &pair(1.0 - d))
+            .expect("compile CPU multiply-add probe");
+    let values = mlxcel_core::utils::array_to_vec_f32(&probe);
+    if values == [0.0; 2] {
+        return false;
+    }
+    assert_eq!(values, [-d * d; 2]);
+    true
+}
+
 #[test]
 fn sapiens2_bf16_rope_matches_upstream_compiled_graph() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Exact MLX 0.32.5 / bff10220 ROCm oracle sampled from block zero of
-    // facebook/sapiens2-pose-0.4b. On ROCm the second element distinguishes
-    // the upstream compiled graph from the previous eager slice/concatenate
-    // path, because ROCm's fused kernel rounds `x * cos + reversed * sin`
-    // differently from the eager ops. Metal's fused kernel and the CPU stream
-    // do not: upstream `mlx` 0.32.4 on an Apple M1 Ultra gives
-    // -4.589557647705078e-6 for both graphs on GPU and CPU, and
-    // `tests/fixtures/sapiens2/generate_rope_oracle.py` refuses to write a
-    // fixture on that host because the two agree. So the compiled route is
-    // only observable by value on ROCm, and elsewhere the oracle is upstream's
-    // value for that backend. CUDA's fused kernel rounds like ROCm's:
-    // upstream `mlx` 0.32.4 CUDA on an NVIDIA GB10 (sm_121, aarch64,
-    // `MLX_ENABLE_TF32=0`, this test's inputs through the
-    // `generate_rope_oracle.py` graphs) gives -4.559755325317383e-6 compiled
-    // and -4.589557647705078e-6 eager (issue #2739), so CUDA is keyed with ROCm.
+    // facebook/sapiens2-pose-0.4b. The second element distinguishes the
+    // compiled graph from eager on ROCm and CUDA (#2739). On an M1 Ultra
+    // both graphs agree on Metal and CPU (MLX 0.32.4). On a GB10 CPU with
+    // MLX 0.32.5 the same generate_rope_oracle.py inputs distinguish the
+    // graphs with g++ 13 contraction enabled, but not with -ffp-contract=off.
     let eager_value = -4.589557647705078e-6;
-    let compiled_value = if mlxcel_core::default_device_is_gpu()
-        && matches!(
+    let contracted = if mlxcel_core::default_device_is_gpu() {
+        matches!(
             mlxcel_core::hardware::gpu_backend_kind(),
             mlxcel_core::hardware::GpuBackendKind::Rocm
                 | mlxcel_core::hardware::GpuBackendKind::Cuda
-        ) {
+        )
+    } else {
+        cpu_jit_contracts_mul_add()
+    };
+    let compiled_value = if contracted {
         -4.559755325317383e-6
     } else {
         eager_value
