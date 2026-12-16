@@ -31,6 +31,7 @@ mod json_calls;
 mod json_scan;
 pub mod parser;
 pub(crate) mod reply_content;
+mod stream_commit;
 pub mod stream_filter;
 mod thinking;
 pub mod types;
@@ -45,7 +46,9 @@ pub use parser::{
     generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, thinking_marker_pair,
     thinking_marker_pair_for_close,
 };
-pub(crate) use parser::{parse_tool_calls_for_stream, parse_tool_reply};
+pub(crate) use parser::{
+    parse_tool_calls_for_stream, parse_tool_calls_for_stream_with, parse_tool_reply,
+};
 pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, filtered_reply, final_reply};
 pub(crate) use thinking::lone_think_close;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};

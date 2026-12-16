@@ -50,6 +50,22 @@ pub(super) fn scripted_state(
     close_reasoning: bool,
     default_stops: &[&str],
 ) -> AppState {
+    scripted_state_with(Some(REASONING), answer, close_reasoning, default_stops)
+}
+
+/// A reply that is `answer` alone, every byte an ordinary piece (plus the
+/// `REAL_OPEN` / `REAL_CLOSE` control ids it scripts): no reasoning and no
+/// `</think>` control, for a request whose prompt primes no thinking block.
+pub(super) fn scripted_answer_state(answer: &str, default_stops: &[&str]) -> AppState {
+    scripted_state_with(None, answer, true, default_stops)
+}
+
+fn scripted_state_with(
+    reasoning: Option<&str>,
+    answer: &str,
+    close_reasoning: bool,
+    default_stops: &[&str],
+) -> AppState {
     let dir = tempfile::tempdir().unwrap();
     let vocab: String = std::iter::once(b'\n')
         .chain(b' '..=b'~')
@@ -86,9 +102,11 @@ pub(super) fn scripted_state(
     let ordinary_ids = |text| tiktoken.encode_without_special_parsing(text).unwrap();
     // The template primes the opening block. Only the close between the two
     // channels is a control id, while the visible spellings use byte ranks.
-    let mut ids = ordinary_ids(REASONING);
+    let mut ids = reasoning.map(ordinary_ids).unwrap_or_default();
     if close_reasoning {
-        ids.push(CLOSE);
+        if reasoning.is_some() {
+            ids.push(CLOSE);
+        }
         let mut rest = answer;
         while let Some(at) = rest.find([REAL_OPEN, REAL_CLOSE]) {
             ids.extend(ordinary_ids(&rest[..at]));

@@ -56,6 +56,10 @@ pub(crate) struct ReplyFilterConfig<'a> {
     /// started, so the whitespace in front of the reply's first visible text
     /// is content on both paths (`"Hello"` continued by `" world"`).
     pub(crate) content_started: bool,
+    /// The function a named `tool_choice` selects. The streaming routes
+    /// stream only its calls, so only those can bind the final parse to the
+    /// calls a stream sent (`stream_commit`, #4084).
+    pub(crate) specific_function: Option<&'a str>,
 }
 
 impl<'a> ReplyFilterConfig<'a> {
@@ -65,7 +69,16 @@ impl<'a> ReplyFilterConfig<'a> {
             primed_open_thinking,
             answer_wrapper: false,
             content_started: false,
+            specific_function: None,
         }
+    }
+
+    /// Bind the final parse only to the calls of the function a named
+    /// `tool_choice` selects (see [`Self::specific_function`]).
+    #[must_use]
+    pub(crate) fn with_specific_function(mut self, specific_function: Option<&'a str>) -> Self {
+        self.specific_function = specific_function;
+        self
     }
 
     #[must_use]

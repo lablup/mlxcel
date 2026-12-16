@@ -1045,3 +1045,133 @@ async fn prose_with_a_bracketed_call_is_an_ordinary_answer() {
     assert_eq!(response["choices"][0]["finish_reason"], "stop");
     assert_eq!(response["choices"][0]["message"]["content"], raw);
 }
+
+/// #4084: a marker-less bare JSON reply (Llama 3.x, Mistral, Qwen bare) is
+/// no longer streamed incrementally. Its calls still reach both streaming
+/// routes at end of stream, each once, under its parsed index and its own
+/// id, with a tool-call finish and no message text.
+#[tokio::test]
+async fn bare_json_calls_arrive_whole_at_end_of_stream_on_chat_and_responses() {
+    let raw = r#"[{"name": "get_weather", "parameters": {"city": "Paris"}}, {"name": "get_time", "arguments": {"tz": "UTC"}}]"#;
+    let expected = [
+        ("get_weather", r#"{"city": "Paris"}"#),
+        ("get_time", r#"{"tz": "UTC"}"#),
+    ];
+
+    let (calls, finish_reason) = chat_stream(raw, json!({})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        calls.keys().copied().collect::<Vec<_>>(),
+        [0, 1],
+        "{calls:?}"
+    );
+    let mut ids = std::collections::HashSet::new();
+    for (index, (name, arguments)) in expected.iter().enumerate() {
+        let call = &calls[&(index as u64)];
+        assert_eq!(call.name.as_deref(), Some(*name), "{call:?}");
+        assert_eq!(call.arguments, *arguments, "{call:?}");
+        assert_eq!(call.argument_chunks, 1, "sent whole: {call:?}");
+        assert!(ids.insert(call.id.clone().expect("call id")), "{calls:?}");
+    }
+
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "stream": true,
+        "input": "weather in Paris?",
+        "tools": [
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object"}},
+            {"type": "function", "name": "get_time", "parameters": {"type": "object"}}
+        ]
+    });
+    let frames = post_sse(app_generating(raw), "/v1/responses", body).await;
+    let named = |name: &str| -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|(event, data)| {
+                event.as_deref() == Some(name) || data["type"].as_str() == Some(name)
+            })
+            .map(|(_, data)| data)
+            .collect()
+    };
+    let item_done: Vec<&Value> = named("response.output_item.done")
+        .into_iter()
+        .filter(|e| e["item"]["type"] == "function_call")
+        .collect();
+    let streamed: Vec<(&str, &str)> = item_done
+        .iter()
+        .map(|e| {
+            assert_eq!(e["item"]["status"], "completed", "{e}");
+            (
+                e["item"]["name"].as_str().expect("name"),
+                e["item"]["arguments"].as_str().expect("arguments"),
+            )
+        })
+        .collect();
+    assert_eq!(streamed, expected, "{frames:?}");
+    let output = named("response.completed")[0]["response"]["output"]
+        .as_array()
+        .expect("output items")
+        .clone();
+    assert!(
+        output.iter().all(|item| item["type"] != "message"),
+        "{output:?}"
+    );
+    let completed: Vec<&str> = output
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| item["call_id"].as_str().expect("call id"))
+        .collect();
+    let done_ids: Vec<&str> = item_done
+        .iter()
+        .map(|e| e["item"]["call_id"].as_str().expect("call id"))
+        .collect();
+    assert_eq!(completed, done_ids);
+}
+
+/// #4084: with a named `tool_choice` the stream sends only the chosen
+/// function's calls, so only those bind the final parse to what a stream
+/// sent. A reply that streams another function's `<|python_tag|>` call before
+/// the chosen function's MiniMax invoke returns the chosen call, streamed and
+/// non-streamed alike. Binding to the unchosen call dropped it on both paths.
+#[tokio::test]
+async fn a_named_tool_choice_keeps_the_chosen_call_in_a_mixed_format_reply() {
+    let raw = concat!(
+        r#"<|python_tag|>{"name": "get_time", "parameters": {"tz": "UTC"}}"#,
+        r#"<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>"#,
+    );
+    let choice = json!({"type": "function", "function": {"name": "get_weather"}});
+
+    let (calls, finish_reason) = chat_stream(raw, json!({"tool_choice": choice})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"), "{calls:?}");
+    let streamed: Vec<(Option<&str>, &str)> = calls
+        .values()
+        .map(|call| (call.name.as_deref(), call.arguments.as_str()))
+        .collect();
+    assert_eq!(streamed, [(Some("get_weather"), r#"{"city":"Paris"}"#)]);
+
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "stream": false,
+        "messages": [{"role": "user", "content": "weather in Paris?"}],
+        "tools": tools(),
+        "tool_choice": choice,
+    });
+    let reply: Value = serde_json::from_slice(
+        &post_bytes(app_generating(raw), "/v1/chat/completions", body).await,
+    )
+    .expect("json reply");
+    let choice = &reply["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{reply}");
+    let finals: Vec<(&str, &str)> = choice["message"]["tool_calls"]
+        .as_array()
+        .expect("tool calls")
+        .iter()
+        .map(|call| {
+            (
+                call["function"]["name"].as_str().expect("name"),
+                call["function"]["arguments"].as_str().expect("arguments"),
+            )
+        })
+        .collect();
+    assert_eq!(finals, [("get_weather", r#"{"city":"Paris"}"#)], "{reply}");
+}

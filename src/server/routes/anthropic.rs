@@ -528,6 +528,12 @@ fn non_stream_messages(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let slot = state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
@@ -566,7 +572,6 @@ fn non_stream_messages(
     // Parse tool calls and recover the visible/reasoning split using the
     // shared chat helpers.
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
-    let think_controls = ThinkControls::for_state(&state);
     let shaping = ShapingText::new(
         think_controls.as_ref(),
         &state.tokenizer,

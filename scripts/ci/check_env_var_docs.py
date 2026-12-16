@@ -274,6 +274,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_GUMBEL_SAMPLES",
         "MLXCEL_TEST_REJECTION_SAMPLES",
     )),
+    ("test-only: seed count of the stream vs final parity fuzz test in "
+     "stream_parity_fuzz_tests.rs (#4084)", (
+        "MLXCEL_FUZZ_SEEDS",
+    )),
     ("test-only: fixture input and probe parameters of the #[ignore] Greedy "
      "margin probes in vlm_gemma3_margin_tests.rs and vlm_phi4mm_margin_tests.rs "
      "(#3391)", (

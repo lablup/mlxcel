@@ -24,7 +24,8 @@
 //!
 //! Formats streamed: Hermes `<tool_call>{json}</tool_call>`, Mistral
 //! `[TOOL_CALLS]NAME[ARGS]{json}` and the `[TOOL_CALLS] [{..}]` list, Llama 3
-//! JSON (bare, or after `<|python_tag|>`), Granite 3.x `<|tool_call|>[{..}]`
+//! JSON after `<|python_tag|>` (bare JSON is a call only as the whole reply,
+//! so the final emission sends it, #4084), Granite 3.x `<|tool_call|>[{..}]`
 //! lists (#4018), Qwen3-Coder
 //! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
 //! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Inkling streams the object-valued

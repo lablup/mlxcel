@@ -458,22 +458,23 @@ fn mistral_list_uses_an_id_that_arrives_before_the_name() {
 }
 
 #[test]
-fn llama3_python_tag_and_bare_json_stream() {
+fn llama3_python_tag_json_streams() {
     let tagged =
         r#"Let me check.<|python_tag|>{"name": "get_weather", "parameters": {"city": "Seoul"}}"#;
     let calls = assert_streams_like_final(tagged, None, false);
     assert_eq!(calls[&0].arguments, r#"{"city": "Seoul"}"#);
-
-    let bare = r#"{"name": "get_weather", "parameters": {"city": "Seoul"}}"#;
-    let calls = assert_streams_like_final(bare, None, false);
-    assert_eq!(calls[&0].arguments, r#"{"city": "Seoul"}"#);
 }
 
-/// A reply that is one bare JSON value streams every call the final parse
-/// returns, in every shape the stream filter holds as a call (#4067).
+/// Bare JSON is a call only as the whole reply, which no fragment can
+/// confirm: its calls are never streamed, and the final plan sends every
+/// one of them under its parsed index (#4084, #4067 for the shapes).
 #[test]
-fn whole_reply_bare_json_streams_every_final_call() {
+fn whole_reply_bare_json_is_sent_by_the_final_plan() {
     for (text, count) in [
+        (
+            r#"{"name": "get_weather", "parameters": {"city": "Seoul"}}"#,
+            1,
+        ),
         (r#"{"name": "get_time", "arguments": {"tz": "UTC"}}"#, 1),
         (
             r#"  {"name": "get_time", "parameters": {"tz": "UTC"}}  "#,
@@ -488,8 +489,61 @@ fn whole_reply_bare_json_streams_every_final_call() {
             1,
         ),
     ] {
-        let calls = assert_streams_like_final(text, None, false);
-        assert_eq!(calls.len(), count, "{text}");
+        let tools = tools();
+        let parsed = parse_tool_calls(text, Some(&tools));
+        assert_eq!(parsed.tool_calls.len(), count, "{text}");
+        for pieces in chunkings(text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+            assert!(events.is_empty(), "{pieces:?}: {events:?}");
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert!(plan.orphans.is_empty(), "{pieces:?}");
+            let sent: Vec<(usize, Option<usize>)> = plan
+                .calls
+                .iter()
+                .map(|entry| (entry.index, entry.streamed))
+                .collect();
+            let expected: Vec<(usize, Option<usize>)> = (0..count).map(|i| (i, None)).collect();
+            assert_eq!(sent, expected, "{pieces:?}");
+        }
+    }
+}
+
+/// Item 1 of #4084: a leading bare JSON call followed by anything else is
+/// not a call to the final parse, so the stream must not have started it.
+#[test]
+fn a_leading_bare_json_call_with_text_after_it_never_streams() {
+    let call = r#"{"name": "get_time", "arguments": {"tz": "UTC"}}"#;
+    for rest in [
+        " and then prose",
+        r#"{"tz": "UTC"}"#,
+        "<function=nope>",
+        "<function=get_time>",
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "P"}}</tool_call>"#,
+        r#"<function=get_weather>{"city": "P"}</function>"#,
+        "</think>\n<tool_call> ",
+    ] {
+        let text = format!("{call}{rest}");
+        assert_no_orphan(&text);
+        let tools = tools();
+        let parsed = parse_tool_calls(&text, Some(&tools));
+        for pieces in chunkings(&text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+            for (index, streamed) in collect(&events) {
+                let final_call = &parsed.tool_calls[index];
+                assert_eq!(
+                    (&streamed.name, &streamed.arguments),
+                    (&final_call.name, &final_call.arguments),
+                    "{pieces:?}"
+                );
+            }
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert!(
+                plan.calls
+                    .iter()
+                    .all(|entry| entry.streamed.is_none() || entry.remainder.is_some()),
+                "{pieces:?}: {plan:?}"
+            );
+        }
     }
 }
 

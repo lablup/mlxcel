@@ -28,6 +28,13 @@
 //! after it. An element dropped that way gives its index back. A call the
 //! reply ends inside is kept by the final parse (`json_calls::cut_off_call`).
 //!
+//! Bare JSON (no `<|python_tag|>`) is read but never streamed (#4084): the
+//! final parse takes it as calls only when it is the whole reply
+//! (`formats::try_llama3`), and any later fragment can still add text after
+//! it. The stream filter holds the same value back as content until end of
+//! stream (`stream_filter_lead_json`), and the final emission sends the
+//! calls once the reply is known to be only that value.
+//!
 //! Used by: tool_calls::incremental
 
 use super::super::json_calls::CallObject;
@@ -139,7 +146,13 @@ impl JsonCallState {
             walker: ObjectWalker::new(),
             family,
             container,
-            ctx: CallCtx::default(),
+            // Bare JSON is a call only as the whole reply, which is known
+            // at end of stream alone: its calls are never streamed, and the
+            // final emission sends them (#4084). They keep their index.
+            ctx: CallCtx {
+                suppressed: gate_on_args && family == JsonFamily::Llama3,
+                ..CallCtx::default()
+            },
             member: Member::Other,
             sink: Sink::None,
             args_key: None,

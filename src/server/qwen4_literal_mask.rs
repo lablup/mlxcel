@@ -321,7 +321,8 @@ pub(crate) struct ShapingText<'a> {
 impl<'a> ShapingText<'a> {
     /// Prepare `raw` for the text parsers. `raw[generated_from..]` is the
     /// text decoded from `ids`; anything before it (an echoed prefill) is
-    /// text. Without controls (not Qwen4), or when `ids` cannot locate the
+    /// text. Without controls (not Qwen4, or a request `stream_controls`
+    /// leaves on marker matching), or when `ids` cannot locate the
     /// controls in the generated text, `raw` is returned unchanged. A stop
     /// match may have cut off some of the decoded text, so use the decoded
     /// runs to locate the controls in that case.
@@ -333,13 +334,20 @@ impl<'a> ShapingText<'a> {
         generated_from: usize,
         stop_truncated: bool,
     ) -> Self {
-        let ranges = controls
-            .filter(|controls| controls.spellings().any(|marker| raw.contains(marker)))
-            .and_then(|controls| {
-                let generated = raw.get(generated_from..)?;
-                if ids.is_empty() && !generated.is_empty() {
-                    return None;
-                }
+        let ranges = controls.and_then(|controls| {
+            let generated = raw.get(generated_from..)?;
+            if ids.is_empty() && !generated.is_empty() {
+                return None;
+            }
+            // A reply that spells no marker still has provenance: no
+            // control produced anything in it, so every piece is literal
+            // text, as `ThinkControls::feed` streams it. Without this a
+            // bare-JSON or `[TOOL_CALLS]` reply was a call non-streamed and
+            // text streamed (#4084).
+            if !controls.spellings().any(|marker| raw.contains(marker)) {
+                return Some(Vec::new());
+            }
+            {
                 let exact = (!stop_truncated)
                     .then(|| exact_control_ranges(controls, ids, generated))
                     .flatten();
@@ -353,7 +361,8 @@ impl<'a> ShapingText<'a> {
                         .map(|range| range.start + generated_from..range.end + generated_from)
                         .collect::<Vec<_>>(),
                 )
-            });
+            }
+        });
         let tool_calls = controls.is_some_and(ThinkControls::covers_tool_calls);
         Self::with_ranges(raw, ranges.as_deref(), tool_calls)
     }
