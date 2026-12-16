@@ -878,6 +878,12 @@ impl ServingCoordinator {
                 return;
             };
             if leases.uses_nixl(ticket) != from_nixl {
+                let _ = leases.transition(
+                    &peer,
+                    ticket,
+                    super::native_handoff::Phase::Cancelled,
+                    std::time::Instant::now(),
+                );
                 self.native_reply(&peer, Control::Reject(ticket.attempt))
                     .await;
                 return;

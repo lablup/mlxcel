@@ -52,7 +52,16 @@ def run():
     # Bound even a stopped or unresponsive registration if the worker dies.
     # Check the original parent again after arming to close the startup race.
     parent = int(os.environ["MLXCEL_NIXL_PARENT"])
-    require(ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0)  # PR_SET_PDEATHSIG
+    libc = ctypes.CDLL(None)
+    libc.prctl.argtypes = (
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    )
+    libc.prctl.restype = ctypes.c_int
+    require(libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0)  # PR_SET_PDEATHSIG
     require(os.getppid() == parent)
     role, size = sys.argv[1:]
     size = int(size)
@@ -76,7 +85,11 @@ def run():
     # This wheel contains two UCX plugins. Check what was actually mapped,
     # not an adjacent copy that the dynamic loader did not select.
     with open("/proc/self/maps") as maps:
-        libs = {Path(line.split()[-1]) for line in maps if "/" in line}
+        libs = {
+            Path(parts[5])
+            for line in maps
+            if "/" in line and len(parts := line.rstrip("\n").split(maxsplit=5)) == 6
+        }
     for prefix, digest in (
         ("libplugin_UCX.so", "62fd461ae5865576910cb63333032baa38990be256e04a49323c1941a52d516e"),
         ("libucp-", "051ad55e0e146b3b818dc41548c74c6f9402b0ea33f239f57f363bf00eeea206"),
@@ -120,5 +133,9 @@ if __name__ == "__main__":
         run()
     except BaseException as error:
         # Keep the traceback (and its registered buffers) live until _exit.
-        print("NIXL handoff failed:", type(error).__name__, file=sys.stderr, flush=True)
-        os._exit(1)
+        try:
+            print("NIXL handoff failed:", type(error).__name__, file=sys.stderr, flush=True)
+        except OSError:
+            pass
+        finally:
+            os._exit(1)

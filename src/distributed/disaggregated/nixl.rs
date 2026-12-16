@@ -14,12 +14,16 @@
 
 //! A single disposable registration per worker. Only the descriptor crosses
 //! the authenticated control connection. UCX itself requires a trusted host.
-use crate::distributed::{FrameSuite, tcp_transport::TcpTransportConfig};
+use crate::distributed::tcp_transport::TcpTransportConfig;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, process::Stdio};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -49,33 +53,53 @@ pub(super) fn local(peer: &str) -> bool {
         .is_ok_and(|addr| addr.ip().is_loopback())
 }
 
-fn python() -> Result<PathBuf> {
-    let path =
-        PathBuf::from(std::env::var_os("MLXCEL_NIXL_PYTHON").context("set MLXCEL_NIXL_PYTHON")?);
+fn validate_python(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute() && path.is_file(),
         "expected absolute NIXL Python executable"
     );
+    Ok(())
+}
+
+fn python() -> Result<PathBuf> {
+    let path =
+        PathBuf::from(std::env::var_os("MLXCEL_NIXL_PYTHON").context("set MLXCEL_NIXL_PYTHON")?);
+    validate_python(&path)?;
     Ok(path)
 }
 
 impl Policy {
-    pub fn configured(bind: &TcpTransportConfig) -> Result<Self> {
-        let policy = match std::env::var("MLXCEL_HANDOFF_PROVIDER") {
-            Err(std::env::VarError::NotPresent) => return Ok(Self::Tcp),
-            Ok(v) if v == "tcp" => return Ok(Self::Tcp),
-            Ok(v) if v == "prefer-nixl" => Self::Prefer,
-            Ok(v) if v == "nixl" => Self::Required,
-            _ => anyhow::bail!("expected tcp, prefer-nixl or nixl"),
+    fn resolve(
+        provider: Option<&str>,
+        bind: &TcpTransportConfig,
+        python_path: Option<&Path>,
+    ) -> Result<Self> {
+        let policy = match provider {
+            None | Some("tcp") => return Ok(Self::Tcp),
+            Some("prefer-nixl") => Self::Prefer,
+            Some("nixl") => Self::Required,
+            Some(_) => anyhow::bail!("expected tcp, prefer-nixl or nixl"),
         };
         ensure!(
-            local(&bind.bind_address)
-                && bind.auth.is_some()
-                && bind.frame_suite != FrameSuite::HmacSha256,
+            cfg!(target_os = "linux"),
+            "NIXL host handoff is supported on Linux only"
+        );
+        ensure!(
+            local(&bind.bind_address) && bind.auth.is_some() && bind.frame_suite.encrypts(),
             "NIXL requires trusted loopback and encrypted authenticated control"
         );
-        python()?;
+        validate_python(python_path.context("set MLXCEL_NIXL_PYTHON")?)?;
         Ok(policy)
+    }
+
+    pub fn configured(bind: &TcpTransportConfig) -> Result<Self> {
+        let provider = match std::env::var("MLXCEL_HANDOFF_PROVIDER") {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok(v) => Some(v),
+            Err(_) => anyhow::bail!("expected tcp, prefer-nixl or nixl"),
+        };
+        let python_path = std::env::var_os("MLXCEL_NIXL_PYTHON").map(PathBuf::from);
+        Self::resolve(provider.as_deref(), bind, python_path.as_deref())
     }
 
     pub fn accepts(self, peer: &str, size: u64) -> bool {
@@ -83,6 +107,9 @@ impl Policy {
     }
 }
 
+// Callers must run on a thread that outlives the helper (e.g., the persistent
+// current-thread role runtime) because Linux PR_SET_PDEATHSIG binds to the
+// spawning thread's lifetime.
 fn spawn(role: &str, size: u64) -> Result<Child> {
     ensure!(
         (1..=LIMIT).contains(&size),
@@ -99,15 +126,25 @@ fn spawn(role: &str, size: u64) -> Result<Child> {
         .spawn()?)
 }
 
-pub(super) struct Source(Child);
+pub(super) struct Source {
+    child: Child,
+    size: u64,
+}
 
 impl Source {
     pub fn new(size: u64) -> Result<Self> {
-        Ok(Self(spawn("source", size)?))
+        Ok(Self {
+            child: spawn("source", size)?,
+            size,
+        })
     }
 
     pub async fn register(&mut self, bytes: &[u8]) -> Result<String> {
-        let child = &mut self.0;
+        ensure!(
+            bytes.len() as u64 == self.size,
+            "NIXL source payload length mismatch"
+        );
+        let child = &mut self.child;
         child
             .stdin
             .as_mut()
@@ -128,13 +165,16 @@ impl Source {
     // Called only after the matching import ACK. A cleanup error cannot
     // undo an already committed decode or trigger a second transfer.
     async fn release(&mut self) -> Result<()> {
-        self.0
+        self.child
             .stdin
             .take()
             .context("source stdin")?
             .write_all(b"A")
             .await?;
-        ensure!(self.0.wait().await?.success(), "NIXL source cleanup failed");
+        ensure!(
+            self.child.wait().await?.success(),
+            "NIXL source cleanup failed"
+        );
         Ok(())
     }
 
@@ -142,14 +182,14 @@ impl Source {
     // this one has exited, even on a failed grant exchange or a stuck ACK.
     pub async fn finish(mut self, imported: bool) -> Result<()> {
         if !imported {
-            return terminate(&mut self.0).await;
+            return terminate(&mut self.child).await;
         }
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), self.release())
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
         if result.is_err() {
-            terminate(&mut self.0).await?;
+            terminate(&mut self.child).await?;
         }
         result
     }
@@ -224,7 +264,7 @@ fn blocked_helper() -> Child {
 async fn cancelled_source_is_reaped_before_next_registration() {
     let child = blocked_helper();
     let pid = child.id().unwrap();
-    Source(child).finish(false).await.unwrap();
+    Source { child, size: 1 }.finish(false).await.unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
 }
 
@@ -237,4 +277,80 @@ async fn timed_out_reader_is_reaped_before_returning_capacity() {
     let err = receive(child, 1, &[0; 17], deadline).await.unwrap_err();
     assert!(err.is::<tokio::time::error::Elapsed>());
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn reader_rejects_short_extra_and_nonzero_exit_helpers() {
+    let spawn_sh = |script: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert!(
+        receive(spawn_sh("printf ab"), 4, &[0; 17], deadline)
+            .await
+            .is_err()
+    );
+    assert!(
+        receive(spawn_sh("printf abcde"), 4, &[0; 17], deadline)
+            .await
+            .is_err()
+    );
+    assert!(
+        receive(spawn_sh("printf abcd; exit 1"), 4, &[0; 17], deadline)
+            .await
+            .is_err()
+    );
+    let ok = receive(spawn_sh("printf abcd"), 4, &[0; 17], deadline)
+        .await
+        .unwrap();
+    assert_eq!(&ok[..], b"abcd");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn policy_resolve_enforces_loopback_auth_encryption_and_python_path() {
+    use crate::distributed::{ClusterAuth, ClusterSecret, FrameSuite};
+
+    let mut bind = TcpTransportConfig::default();
+    bind.bind_address = "127.0.0.1:0".into();
+    let secret = ClusterSecret::from_bytes([7; 32]).unwrap();
+    bind.auth = Some(std::sync::Arc::new(ClusterAuth::new(&secret)));
+    bind.frame_suite = FrameSuite::Aes256Gcm;
+    let py = Path::new("/bin/sh");
+
+    assert_eq!(Policy::resolve(None, &bind, None).unwrap(), Policy::Tcp);
+    assert_eq!(
+        Policy::resolve(Some("tcp"), &bind, None).unwrap(),
+        Policy::Tcp
+    );
+    assert_eq!(
+        Policy::resolve(Some("prefer-nixl"), &bind, Some(py)).unwrap(),
+        Policy::Prefer
+    );
+    assert_eq!(
+        Policy::resolve(Some("nixl"), &bind, Some(py)).unwrap(),
+        Policy::Required
+    );
+    assert!(Policy::resolve(Some("rdma"), &bind, Some(py)).is_err());
+    assert!(Policy::resolve(Some("nixl"), &bind, None).is_err());
+    assert!(Policy::resolve(Some("nixl"), &bind, Some(Path::new("relative/python"))).is_err());
+
+    let mut unencrypted = bind.clone();
+    unencrypted.frame_suite = FrameSuite::HmacSha256;
+    assert!(Policy::resolve(Some("nixl"), &unencrypted, Some(py)).is_err());
+
+    let mut unauth = bind.clone();
+    unauth.auth = None;
+    assert!(Policy::resolve(Some("nixl"), &unauth, Some(py)).is_err());
+
+    let mut remote = bind;
+    remote.bind_address = "0.0.0.0:9000".into();
+    assert!(Policy::resolve(Some("nixl"), &remote, Some(py)).is_err());
 }
