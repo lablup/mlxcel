@@ -25,7 +25,6 @@ use crate::server::model_provider::GenerationResult;
 use crate::server::responses_translator::short_uuid;
 use crate::server::streaming_responses::{CancellationToken, ResponseStreamEmitter};
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::responses_response::{
     ResponseItemStatus, ResponseOutputContent, ResponseOutputItem, ResponseOutputMessage,
     ResponseReasoningOutput, ResponseReasoningPart,
@@ -264,13 +263,12 @@ pub(super) fn run_round(
         crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
         options.stop_sequences.as_deref(),
     );
-    let mut filter = if primed_open_thinking {
-        StreamFilter::new_primed_open_thinking()
-    } else {
-        StreamFilter::new()
-    }
-    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-    .with_bare_function_calls(parse_tools);
+    // The configuration a non-streamed reply is replayed with (#4082):
+    // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
+    let mut filter =
+        crate::server::tool_calls::ReplyFilterConfig::new(parse_tools, primed_open_thinking)
+            .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+            .stream_filter();
 
     let result = state
         .model_provider

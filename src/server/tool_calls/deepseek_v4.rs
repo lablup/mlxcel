@@ -107,7 +107,7 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
     // A stray block close outside every block is a delimiter the stream
-    // filter drops, and `clean_content_markers` drops it on the no-call path.
+    // filter drops, and the non-streamed content is that filter's replay.
     if content.contains(DSML_BLOCK_CLOSE) {
         content = content.replace(DSML_BLOCK_CLOSE, "");
     }

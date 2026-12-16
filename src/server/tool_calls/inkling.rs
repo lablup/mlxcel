@@ -149,21 +149,6 @@ fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
     })
 }
 
-/// The text with every invoke message removed.
-pub(super) fn strip_invoke_messages(text: &str) -> String {
-    if !text.contains(INVOKE) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for message in invoke_messages(text) {
-        out.push_str(&text[last..message.span.start]);
-        last = message.span.end;
-    }
-    out.push_str(&text[last..]);
-    out
-}
-
 /// Extract calls in order from visible spans, preserving original body offsets.
 /// Return the remaining visible text and any errors for rejected invokes.
 pub(super) fn extract_calls<'a>(

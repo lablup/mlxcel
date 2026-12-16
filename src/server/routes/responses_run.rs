@@ -43,7 +43,6 @@ use crate::server::streaming_responses::{
     CancellationToken, ResponseStreamEmitter, ResponseStreamSender,
 };
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::ErrorResponse;
 use crate::server::types::responses_request::CreateResponseRequest;
 use crate::server::types::responses_response::{
@@ -487,15 +486,15 @@ pub(crate) fn drive_response_run(
     // close-only trace streams as reasoning rather than answer text
     // (#2123), matching the non-streaming split.
     let stream_filter = Arc::new(std::sync::Mutex::new(
-        if primed_open_thinking {
-            StreamFilter::new_primed_open_thinking()
-        } else {
-            StreamFilter::new()
-        }
-        // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as non-streamed.
+        // The configuration a non-streamed reply is replayed with (#4082):
+        // primed state, `<answer>` wrapper (#2394), and the tools when calls
+        // are parsed (#3959).
+        crate::server::tool_calls::ReplyFilterConfig::new(
+            tools_for_parser.as_deref(),
+            primed_open_thinking,
+        )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(tools_for_parser.as_deref()),
+        .stream_filter(),
     ));
     let filter_for_callback = stream_filter.clone();
     // Incremental tool-call argument streaming (#2396), when tool calls

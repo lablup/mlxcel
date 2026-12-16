@@ -943,12 +943,17 @@ pub(crate) async fn non_stream_chat_completion(
 
     // The no-tools reply shaping, shared with the disaggregated router's
     // non-stream chat reply so both return the same bytes (#2715).
-    let (mut cleaned_text, mut shaped) = plain_chat_reply(
-        &shaping.text,
-        primed_open_thinking,
-        answer_wrapper,
-        reasoning_format,
-    );
+    // The stream filter replay reads a Qwen4 reply's provenance from the
+    // parse scope (#4082).
+    let (mut cleaned_text, mut shaped) = {
+        let _scope = shaping.parse_scope();
+        plain_chat_reply(
+            &shaping.text,
+            primed_open_thinking,
+            answer_wrapper,
+            reasoning_format,
+        )
+    };
     shaping.unmask_in_place(&mut cleaned_text);
     shaping.unmask_shaped(&mut shaped);
 
@@ -1706,14 +1711,14 @@ async fn stream_chat_completion(
             warmup_content: String::new(),
             echo_content: String::new(),
             echo_reasoning: String::new(),
-            stream_filter: if primed_open_thinking {
-                StreamFilter::new_primed_open_thinking()
-            } else {
-                StreamFilter::new()
-            }
+            // The configuration a non-streamed reply is replayed with (#4082):
+            // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
+            stream_filter: crate::server::tool_calls::ReplyFilterConfig::new(
+                tools_for_parser.as_deref(),
+                primed_open_thinking,
+            )
             .with_answer_wrapper(answer_wrapper)
-            // #3959: a bare `<function=` block is a call when tools are parsed.
-            .with_bare_function_calls(tools_for_parser.as_deref()),
+            .stream_filter(),
             lp_buffer: std::collections::VecDeque::new(),
             thinking_echo: ThinkingDelimiterEcho::new(primed_close_marker.as_deref()),
             saw_content: false,
@@ -2570,44 +2575,6 @@ pub(crate) fn primed_open_thinking_close_marker(
     legacy_primed_close_marker(prompt).map(str::to_string)
 }
 
-/// Close markers for each supported open-thinking priming convention. Paired
-/// by family with [`OPEN_THINKING_SUFFIXES`] — either one closes "a block
-/// the prompt opened", so the post-processor treats the generation as
-/// closed when any of them appears in the raw output.
-const OPEN_THINKING_CLOSE_MARKERS: &[&str] = &[
-    "<channel|>",
-    "</think>",
-    "<|close|>think<|sep|>",
-    "</ifm|think>",
-    "</ifm|think_fast>",
-    "</ifm|think_faster>",
-    "</think:opensource>",
-];
-
-/// Whether the prompt primed an open thinking block that the raw output never
-/// closed.
-///
-/// True exactly when `primed` is set (the generation prompt ended with an open
-/// thinking marker) and `raw_output` contains none of the close markers
-/// (`<channel|>` for Gemma 4, `</think>` for Qwen-style). In that state the
-/// whole generation is reasoning and the non-streaming `content` is emptied by
-/// [`strip_unclosed_primed_thinking`], the only remaining caller.
-///
-/// This used to be the condition [`log_if_reasoning_only`] logged directly
-/// (issue #467), scoped to prompts that primed an open thinking block. That
-/// scope missed the far more common shape: a plain, unprimed request that
-/// opens `<think>` on its own and exhausts `max_tokens` (or a reasoning
-/// budget) before closing it, which empties `content` exactly the same way
-/// with `primed` never true. [`log_if_reasoning_only`] now covers both by
-/// checking the actually-shaped `content` instead of re-deriving emptiness
-/// from `primed`, so this predicate's job is purely `content`-emptying.
-fn primed_thinking_unclosed(raw_output: &str, primed: bool) -> bool {
-    primed
-        && !OPEN_THINKING_CLOSE_MARKERS
-            .iter()
-            .any(|m| raw_output.contains(m))
-}
-
 /// Whether this response's `content` came back empty despite real generation,
 /// and log a diagnostic when so. `content` is the *already-shaped* text the
 /// client is about to receive (post `shape_response`), not the raw model
@@ -2621,9 +2588,10 @@ fn primed_thinking_unclosed(raw_output: &str, primed: bool) -> bool {
 /// `false`: unlike the CLI, the server never suppresses reasoning into a
 /// hidden channel (`reasoning_content` is always additive alongside
 /// `content`), so the check here fires whenever `content` is empty and
-/// generation happened, regardless of priming — see
-/// [`primed_thinking_unclosed`]'s doc comment for why that generalizes past
-/// the narrower condition this used to log under issue #467.
+/// generation happened, regardless of priming: a primed block that never
+/// closes and an unprimed `<think>` that exhausts its budget both leave the
+/// stream filter's content empty, which generalizes past the primed-only
+/// condition this used to log under issue #467.
 ///
 /// Callers surface the resulting flag to the client via
 /// `ChatCompletionResponse::with_reasoning_only` /
@@ -2744,18 +2712,14 @@ pub(crate) fn shape_tool_chat_reply(
     crate::server::ShapedResponse,
     tool_calls::ToolCallParseResult,
 ) {
-    let parsed = tool_calls::parse_tool_calls_with_context(raw, tools, primed);
-    let answer = if answer_wrapper {
-        tool_calls::strip_answer_wrapper(&parsed.content)
-    } else {
-        parsed.content.clone()
-    };
-    let answer = strip_unclosed_primed_thinking(answer, raw, primed);
+    // The content is the stream filter's, replayed with the configuration
+    // the streaming route builds its filter from (#4082).
+    let config =
+        tool_calls::ReplyFilterConfig::new(tools, primed).with_answer_wrapper(answer_wrapper);
+    let (parsed, filter_reasoning) = tool_calls::parse_tool_reply(raw, &config);
+    let answer = parsed.content.clone();
     // Harmony's analysis channel is recognized by the tool parser.
-    let reasoning = parsed
-        .reasoning_content
-        .clone()
-        .or_else(|| extract_tool_reply_reasoning(raw, primed, tools));
+    let reasoning = parsed.reasoning_content.clone().or(filter_reasoning);
     let shaped = crate::server::shape_response(
         format,
         answer.clone(),
@@ -2770,12 +2734,13 @@ pub(crate) fn shape_tool_chat_reply(
 /// non-stream chat reply both build `message.content` and
 /// `message.reasoning_content` here, so the two cannot drift apart (#2715).
 ///
-/// `raw` is the generated text exactly as detokenized. Structural markers and
-/// thinking blocks are removed by [`tool_calls::clean_structural_tokens_with`]
-/// (which also trims, so a SentencePiece leading space such as `" Café"`
-/// becomes `"Café"`), the `<answer>` wrapper is stripped when
-/// `answer_wrapper` is set (#2394), an unclosed primed thinking block empties
-/// the answer, and `reasoning_format` places the thoughts (#1447).
+/// `raw` is the generated text exactly as detokenized. Content and reasoning
+/// are what the stream filter gives the reply ([`tool_calls::final_reply`],
+/// #4082): structural markers and thinking blocks are removed, the
+/// `<answer>` wrapper is stripped when `answer_wrapper` is set (#2394), an
+/// unclosed primed thinking block leaves the answer empty, and leading
+/// whitespace stays as the stream sends it (a SentencePiece `" Café"`).
+/// `reasoning_format` places the thoughts (#1447).
 pub(crate) fn shape_plain_chat_reply(
     raw: &str,
     primed_open_thinking: bool,
@@ -2794,22 +2759,18 @@ fn plain_chat_reply(
     answer_wrapper: bool,
     reasoning_format: crate::server::ReasoningFormat,
 ) -> (String, crate::server::ShapedResponse) {
-    // Surface the thinking scratchpad as `reasoning_content`, replayed through
-    // the streaming `StreamFilter` so streaming and non-streaming responses
-    // split reasoning from content identically. `None` for non-thinking models
-    // leaves the field absent (Qwen `<think>`, Gemma 4 `<|channel>`).
-    let reasoning = extract_reasoning_content(raw, primed_open_thinking);
-    // Strip structural tokens so Gemma 4 (and similar) markers like
-    // `<channel|>` / `<turn|>` never leak into plain chat responses. The
-    // primed state decides where a lone close ends reasoning, as it does for
-    // the stream filter (#4067).
-    let cleaned = tool_calls::clean_structural_tokens_with(raw, primed_open_thinking);
-    let cleaned = if answer_wrapper {
-        tool_calls::strip_answer_wrapper(&cleaned)
-    } else {
-        cleaned
-    };
-    let answer = strip_unclosed_primed_thinking(cleaned, raw, primed_open_thinking);
+    // One replay through the filter the streaming route builds gives both
+    // channels, so streaming and non-streaming responses split reasoning
+    // from content identically (#4082). The filter strips the `<answer>`
+    // wrapper when `answer_wrapper` is set and leaves the answer empty for a
+    // primed thinking block that never closed. Leading whitespace is the
+    // stream's too: a SentencePiece `" Café"` stays as written.
+    let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
+        .with_answer_wrapper(answer_wrapper);
+    let tool_calls::FilteredReply {
+        content: answer,
+        reasoning,
+    } = tool_calls::final_reply(raw, &config);
     let shaped = crate::server::shape_response(
         reasoning_format,
         answer.clone(),
@@ -2833,51 +2794,31 @@ fn set_snapshot_delta(
     delta.reasoning_content = Some(reasoning);
 }
 
-/// Strip reasoning content that would otherwise leak when the prompt primed
-/// an open thinking block and the model never emitted its close marker.
-///
-/// * Returns `content` unchanged when the prompt did not prime open thinking.
-/// * Returns `content` unchanged when `raw_output` contains any known close
-///   marker (`<channel|>` for Gemma 4, `</think>` for Qwen-style) — the
-///   regular parsers already handle that case.
-/// * Returns an empty string when the whole generation was unclosed thinking
-///   (see [`primed_thinking_unclosed`], the shared predicate the caller also
-///   uses to emit the unclosed-thinking warning).
-pub(crate) fn strip_unclosed_primed_thinking(
-    content: String,
-    raw_output: &str,
-    primed: bool,
-) -> String {
-    if primed_thinking_unclosed(raw_output, primed) {
-        String::new()
-    } else {
-        content
-    }
-}
-
 /// Extract the reasoning / thinking scratchpad from a completed generation by
 /// replaying the raw text through the same [`StreamFilter`] the streaming path
 /// uses (`stream_chat_completion` builds the identical filter at the SSE
 /// construction site). Reusing the filter is what guarantees streaming and
 /// non-streaming surface the same `reasoning_content`: the filter's state
-/// machine is deterministic over the concatenated input, so feeding the string
-/// in fixed-size chunks (see [`collect_reasoning_chunked`]) accumulates the same
-/// reasoning/content split as feeding it token-by-token (the parity is locked
-/// by a unit test).
+/// machine is deterministic over the concatenated input, so the replay
+/// (`tool_calls::filtered_reply`) accumulates the same reasoning/content
+/// split as feeding it token-by-token (the parity is locked by a unit test).
 ///
 /// `primed_open_thinking` selects the filter's start state. A prompt that
 /// primed an open thinking block (`<think>\n` for Qwen-style, or
 /// `<|channel>thought\n` for Gemma 4 `enable_thinking=true`) starts the filter
 /// inside `Thinking` so the leading generated tokens route to reasoning even
-/// though the opening marker lives in the prompt, not the output. This mirrors
-/// the non-streaming content path in [`strip_unclosed_primed_thinking`]: when
-/// the whole window is unclosed thinking, all of it becomes `reasoning` and the
+/// though the opening marker lives in the prompt, not the output. When the
+/// whole window is unclosed thinking, all of it becomes `reasoning` and the
 /// user-facing `content` is empty.
 ///
 /// Returns `Some(reasoning)` when any reasoning text was captured, `None`
 /// otherwise (so the response omits `reasoning_content` for non-thinking
 /// models). Tool-call blocks are suppressed by the filter and never leak into
 /// reasoning; they are materialized by the parser path instead.
+///
+/// The routes take this reasoning from the replay that also gives their
+/// content (`tool_calls::final_reply`, #4082); the tests read it alone.
+#[cfg(test)]
 pub(crate) fn extract_reasoning_content(
     raw_text: &str,
     primed_open_thinking: bool,
@@ -2891,60 +2832,14 @@ pub(crate) fn extract_reasoning_content(
 /// (`StreamFilter::with_bare_function_calls`), so a `<think>` block inside
 /// one is call text on both paths, not reasoning (#4044).
 ///
-/// This is the second replay of a tool-parsing reply: `parse_reply` already
-/// replays it through an identically configured filter for the bare call
-/// spans (`stream_filter::bare_call_spans`) when the reply has a bare opener
-/// and a thinking marker. Both are linear, about 0.1 s per 500 KB together.
-/// They stay separate because the spans are computed inside `tool_calls`,
-/// below the routes that own the reasoning, and every route would have to
-/// carry them across the parse to share one replay (#4067).
+#[cfg(test)]
 pub(crate) fn extract_tool_reply_reasoning(
     raw_text: &str,
     primed_open_thinking: bool,
     tools: Option<&[crate::server::types::request::Tool]>,
 ) -> Option<String> {
-    let mut filter = if primed_open_thinking {
-        StreamFilter::new_primed_open_thinking()
-    } else {
-        StreamFilter::new()
-    }
-    .with_bare_function_calls(tools);
-    let reasoning = collect_reasoning_chunked(&mut filter, raw_text);
-    if reasoning.is_empty() {
-        None
-    } else {
-        Some(reasoning)
-    }
-}
-
-/// Chunk size for [`collect_reasoning_chunked`], in bytes.
-const REASONING_REPLAY_CHUNK_BYTES: usize = 128;
-
-/// Feed `text` through `filter` in roughly fixed-size chunks, then flush, and
-/// return all reasoning the filter emitted.
-///
-/// Each `feed()` rescans its whole pending buffer once per delimiter hit, so a
-/// single feed of untrusted model output packed with delimiters is quadratic
-/// (tens of seconds for 32k repeated tool markers). Bounded chunks keep the
-/// buffer small, matching the per-token feeding of the streaming path. Cuts are
-/// moved forward to a UTF-8 char boundary so no multibyte char is split.
-pub(crate) fn collect_reasoning_chunked(filter: &mut StreamFilter, text: &str) -> String {
-    let mut reasoning = String::new();
-    let mut start = 0;
-    while start < text.len() {
-        let mut end = (start + REASONING_REPLAY_CHUNK_BYTES).min(text.len());
-        while !text.is_char_boundary(end) {
-            end += 1;
-        }
-        if let Some(r) = filter.feed(&text[start..end]).reasoning {
-            reasoning.push_str(&r);
-        }
-        start = end;
-    }
-    if let Some(r) = filter.flush().reasoning {
-        reasoning.push_str(&r);
-    }
-    reasoning
+    let config = tool_calls::ReplyFilterConfig::new(tools, primed_open_thinking);
+    tool_calls::filtered_reply(raw_text, &config).reasoning
 }
 
 /// Build ServerGenerateOptions using request params with server config as defaults
@@ -3492,96 +3387,40 @@ mod tests {
         ));
     }
 
-    // -- strip_unclosed_primed_thinking --
+    // -- unclosed primed thinking empties the content --
+
+    fn plain_content(raw: &str, primed: bool) -> String {
+        shape_plain_chat_reply(raw, primed, false, crate::server::ReasoningFormat::DeepSeek).content
+    }
 
     #[test]
-    fn strip_unclosed_primed_thinking_empties_when_primed_and_no_close() {
+    fn unclosed_primed_thinking_empties_the_content() {
         // Classic failure mode: model hit max_tokens inside the primed
         // channel, raw output contains no `<channel|>`. Return empty content.
-        let content = "reasoning overflow".to_string();
-        let raw = "reasoning overflow";
+        assert_eq!(plain_content("reasoning overflow", true), "");
+    }
+
+    #[test]
+    fn primed_thinking_that_closes_keeps_the_answer() {
         assert_eq!(
-            strip_unclosed_primed_thinking(content, raw, true),
-            String::new()
+            plain_content("thinking<channel|>the answer", true),
+            "the answer"
         );
     }
 
     #[test]
-    fn strip_unclosed_primed_thinking_preserves_when_close_present() {
-        // Primed but model DID close the channel. The parser already
-        // stripped the thinking block; whatever remains in `content` is
-        // real user-visible text and must pass through.
-        let content = "the answer".to_string();
-        let raw = "thinking<channel|>the answer";
-        assert_eq!(
-            strip_unclosed_primed_thinking(content.clone(), raw, true),
-            content
-        );
+    fn a_reply_that_primed_no_block_is_content() {
+        let raw = "whatever the model returned";
+        assert_eq!(plain_content(raw, false), raw);
     }
 
     #[test]
-    fn strip_unclosed_primed_thinking_noop_when_not_primed() {
-        // Non-primed requests (enable_thinking=false, or non-Gemma model)
-        // must never be touched by this helper — preserves backward compat
-        // for every other template.
-        let content = "whatever the parser returned".to_string();
-        let raw = "whatever the parser returned";
-        assert_eq!(
-            strip_unclosed_primed_thinking(content.clone(), raw, false),
-            content
-        );
-    }
-
-    // -- primed_thinking_unclosed (issue #467 unclosed-thinking surface) --
-
-    #[test]
-    fn primed_thinking_unclosed_true_when_primed_and_no_close_marker() {
-        // The reported failure shape: primed Gemma 4 channel, degenerate output
-        // with no `<channel|>` close marker anywhere. This is the condition the
-        // non-streaming path warns on instead of silently emptying content.
-        assert!(primed_thinking_unclosed(
-            "1\n//\n same////\n1 uma\n//\n//",
-            true
-        ));
-    }
-
-    #[test]
-    fn primed_thinking_unclosed_false_when_close_marker_present() {
-        // A real close marker (either family) means the block closed normally.
-        assert!(!primed_thinking_unclosed(
-            "thinking<channel|>the answer",
-            true
-        ));
-        assert!(!primed_thinking_unclosed("reasoning</think>done", true));
-    }
-
-    #[test]
-    fn primed_thinking_unclosed_false_when_not_primed() {
-        // Non-primed requests are never flagged, even without a close marker.
-        assert!(!primed_thinking_unclosed(
-            "plain answer with no markers",
-            false
-        ));
-    }
-
-    #[test]
-    fn primed_thinking_unclosed_is_the_content_emptying_predicate() {
-        // The predicate is the single source of truth: it is true exactly when
-        // strip_unclosed_primed_thinking empties content, so the two can never
-        // disagree about what content ends up empty.
-        let unclosed = "all reasoning, never closed";
-        assert!(primed_thinking_unclosed(unclosed, true));
-        assert_eq!(
-            strip_unclosed_primed_thinking("x".to_string(), unclosed, true),
-            String::new()
-        );
-
-        let closed = "reasoning<channel|>answer";
-        assert!(!primed_thinking_unclosed(closed, true));
-        assert_eq!(
-            strip_unclosed_primed_thinking("answer".to_string(), closed, true),
-            "answer"
-        );
+    fn a_degenerate_primed_reply_without_a_close_is_all_reasoning() {
+        // The reported failure shape (issue #467): primed Gemma 4 channel,
+        // degenerate output with no `<channel|>` close marker anywhere.
+        let raw = "1\n//\n same////\n1 uma\n//\n//";
+        assert_eq!(plain_content(raw, true), "");
+        assert_eq!(plain_content("reasoning</think>done", true), "done");
     }
 
     // -- log_if_reasoning_only --
@@ -3618,25 +3457,22 @@ mod tests {
     }
 
     #[test]
-    fn log_if_reasoning_only_generalizes_primed_thinking_unclosed() {
-        // Whenever the narrower primed-only condition fires, the general
-        // content-emptying check must also fire: `primed_thinking_unclosed`
-        // driving `strip_unclosed_primed_thinking` to empty `content` is
-        // exactly the situation this function names from the shaped result.
+    fn log_if_reasoning_only_fires_for_an_unclosed_primed_block() {
+        // A primed block that never closes leaves the shaped content empty,
+        // which is exactly the situation this function names.
         let raw = "all reasoning, never closed";
-        assert!(primed_thinking_unclosed(raw, true));
+        assert_eq!(plain_content(raw, true), "");
         assert!(log_if_reasoning_only(raw, "", Some(raw), 32, "length"));
     }
 
     #[test]
-    fn log_if_reasoning_only_covers_the_unprimed_case_primed_thinking_unclosed_misses() {
-        // The common real-world shape this generalizes to (issue #467 only
-        // covered the primed case): a plain, unprimed request opens its own
-        // `<think>` block and exhausts its token budget before closing it.
-        // `primed` is false here, so `primed_thinking_unclosed` never fires,
-        // but `content` still ends up empty and generation still happened.
+    fn log_if_reasoning_only_covers_the_unprimed_case() {
+        // The common real-world shape (issue #467 only covered the primed
+        // case): a plain, unprimed request opens its own `<think>` block and
+        // exhausts its token budget before closing it. `content` still ends
+        // up empty and generation still happened.
         let raw = "<think>still reasoning when the budget ran out";
-        assert!(!primed_thinking_unclosed(raw, false));
+        assert_eq!(plain_content(raw, false), "");
         assert!(log_if_reasoning_only(raw, "", Some(raw), 512, "length"));
     }
 
@@ -3942,7 +3778,7 @@ mod tests {
     // Delimiter-dense and multibyte inputs: the chunked non-stream replay must
     // emit the same reasoning as a per-char feed (the streaming shape).
     #[test]
-    fn collect_reasoning_chunked_matches_per_char_feed() {
+    fn the_reasoning_replay_matches_per_char_feed() {
         let python_tags = "<|python_tag|>".repeat(3000);
         let tool_calls = "<tool_call>".repeat(3000);
         // Long enough that 128-byte cuts land inside 3-byte Hangul chars.
@@ -3959,12 +3795,7 @@ mod tests {
             ),
         ];
         for (text, primed) in samples {
-            let mut f = if primed {
-                StreamFilter::new_primed_open_thinking()
-            } else {
-                StreamFilter::new()
-            };
-            let chunked = super::collect_reasoning_chunked(&mut f, text);
+            let chunked = super::extract_reasoning_content(text, primed).unwrap_or_default();
             let (_, per_char) = split_chunked(text, primed);
             assert_eq!(
                 chunked,

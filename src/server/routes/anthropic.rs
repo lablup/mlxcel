@@ -57,7 +57,6 @@ use crate::server::streaming_anthropic::{
 };
 use crate::server::thinking_budget::{pick_budget_alias, resolve_request_budget};
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::anthropic_request::AnthropicRequest;
 use crate::server::types::anthropic_response::{
     AnthropicErrorResponse, AnthropicMessageResponse, AnthropicUsage,
@@ -578,13 +577,22 @@ fn non_stream_messages(
         .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
     let output = truncated.unwrap_or(&shaping.text);
+    // One stream filter configuration for the parse and the split, built
+    // from what the streaming route gives its filter (#4082). The replay
+    // reads a Qwen4 reply's provenance from the parse scope, so the scope
+    // covers a no-tools reply too.
+    let reply_config = tool_calls::ReplyFilterConfig::new(
+        translated
+            .chat_request
+            .tools
+            .as_deref()
+            .filter(|_| parse_tools),
+        primed_open_thinking,
+    )
+    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
+    let scope = shaping.parse_scope();
     let mut parsed_tools = if parse_tools {
-        let _scope = shaping.parse_scope();
-        let mut parsed = tool_calls::parse_tool_calls_with_context(
-            output,
-            translated.chat_request.tools.as_deref(),
-            primed_open_thinking,
-        );
+        let (mut parsed, _) = tool_calls::parse_tool_reply(output, &reply_config);
         if translated.chat_request.parallel_tool_calls == Some(false) {
             parsed.tool_calls.truncate(1);
         }
@@ -592,34 +600,17 @@ fn non_stream_messages(
     } else {
         None
     };
-    // The raw reasoning fallback replays the bare call spans the parse saw,
-    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
-    // same parse scope (#4072).
-    let split_scope = parse_tools.then(|| shaping.parse_scope());
-    let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
-        super::responses::split_tool_reply_reasoning(
-            output,
-            parsed_tools.as_ref(),
-            primed_open_thinking,
-            translated
-                .chat_request
-                .tools
-                .as_deref()
-                .filter(|_| parse_tools),
-        )
-    } else {
-        split_tool_visible_reasoning(
-            output,
-            parsed_tools.as_ref(),
-            primed_open_thinking,
-            translated
-                .chat_request
-                .tools
-                .as_deref()
-                .filter(|_| parse_tools),
-        )
-    };
-    drop(split_scope);
+    let (mut visible_text, mut reasoning_text) = super::responses::split_reply_reasoning_with(
+        output,
+        parsed_tools.as_ref(),
+        &reply_config,
+        if think_controls.is_some() {
+            super::responses::ReasoningSources::ReplayFirst
+        } else {
+            super::responses::ReasoningSources::ParsedFirst
+        },
+    );
+    drop(scope);
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = &mut reasoning_text {
         shaping.unmask_in_place(reasoning);
@@ -640,14 +631,6 @@ fn non_stream_messages(
         .as_ref()
         .filter(|p| p.has_tool_calls())
         .map(|p| p.tool_calls.as_slice());
-
-    // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
-    // that defines it, as the streaming filter does.
-    let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
-        tool_calls::strip_answer_wrapper(&visible_text)
-    } else {
-        visible_text
-    };
 
     // Anthropic stop sequences: the scheduler now truncates on a native stop
     // sequence and reports which one matched (issue #1466), so prefer its
@@ -887,14 +870,14 @@ async fn stream_messages(
         );
         let mut raw_controls = Vec::new();
         let mut full_raw = String::new();
-        let mut stream_filter = if primed_open_thinking {
-            StreamFilter::new_primed_open_thinking()
-        } else {
-            StreamFilter::new()
-        }
+        // The configuration a non-streamed reply is replayed with (#4082):
+        // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
+        let mut stream_filter = crate::server::tool_calls::ReplyFilterConfig::new(
+            tools_for_parser.as_deref(),
+            primed_open_thinking,
+        )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(tools_for_parser.as_deref());
+        .stream_filter();
         let mut call_stream = tools_for_parser.as_deref().map(|tools| {
             AnthropicToolStream::new(tools, primed_open_thinking, allow_parallel_calls)
         });
@@ -1221,6 +1204,7 @@ pub async fn anthropic_count_tokens(
 /// request's primed state and `tools` as the streaming filter is, so a
 /// thinking marker inside a call is call text on both paths (#4067). A
 /// reply that holds no call falls back to the text before a primed close.
+#[cfg(test)]
 pub(crate) fn split_tool_visible_reasoning(
     raw: &str,
     parsed: Option<&tool_calls::ToolCallParseResult>,

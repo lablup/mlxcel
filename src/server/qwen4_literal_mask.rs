@@ -18,9 +18,10 @@
 //! shared shaping code.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::{
     FOREIGN_HEADER_SPELLINGS, FUNCTION_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, ThinkControls,
@@ -237,8 +238,43 @@ thread_local! {
     static ACTIVE_PARSE: Cell<ParseState> = const { Cell::new((None, false, false)) };
 }
 
+thread_local! {
+    /// The control-produced marker ranges of the reply the running parse
+    /// shapes, in offsets of the unmasked reply. `None` outside a parse scope
+    /// and for a reply without control-id provenance.
+    static ACTIVE_CONTROLS: RefCell<Option<Arc<[Range<usize>]>>> = const { RefCell::new(None) };
+}
+
+/// What the stream filter replay of a non-streamed reply needs to feed the
+/// reply the way `ThinkControls::feed` feeds its tokens (#4082).
+#[derive(Debug, Clone)]
+pub(crate) struct ReplayProvenance {
+    /// The mask character the shaped text carries, if a marker was masked.
+    pub(crate) mark: Option<char>,
+    /// The ranges of the unmasked reply a control token produced, sorted.
+    pub(crate) controls: Arc<[Range<usize>]>,
+    /// Whether `<tool_call>` / `</tool_call>` follow provenance too.
+    pub(crate) tool_calls: bool,
+}
+
+/// The provenance of the Qwen4 reply the running parse shapes, `None` for
+/// every other reply.
+pub(crate) fn replay_provenance() -> Option<ReplayProvenance> {
+    let (mark, has_provenance, tool_calls) = ACTIVE_PARSE.get();
+    if !has_provenance {
+        return None;
+    }
+    let controls = ACTIVE_CONTROLS.with_borrow(Clone::clone)?;
+    Some(ReplayProvenance {
+        mark,
+        controls,
+        tool_calls,
+    })
+}
+
 struct ParseScope {
     previous: ParseState,
+    previous_controls: Option<Arc<[Range<usize>]>>,
     // The guard must restore the mark on the thread where it was installed.
     _thread: PhantomData<*mut ()>,
 }
@@ -246,6 +282,7 @@ struct ParseScope {
 impl Drop for ParseScope {
     fn drop(&mut self) {
         ACTIVE_PARSE.set(self.previous);
+        ACTIVE_CONTROLS.set(self.previous_controls.take());
     }
 }
 
@@ -276,6 +313,9 @@ pub(crate) struct ShapingText<'a> {
     pub(crate) mask: Option<LiteralThinkMask>,
     has_provenance: bool,
     tool_call_provenance: bool,
+    /// The control-produced marker ranges of the unmasked reply, when it
+    /// has provenance.
+    controls: Option<Arc<[Range<usize>]>>,
 }
 
 impl<'a> ShapingText<'a> {
@@ -333,18 +373,21 @@ impl<'a> ShapingText<'a> {
     fn with_ranges(raw: &'a str, ranges: Option<&[Range<usize>]>, tool_calls: bool) -> Self {
         let has_provenance = ranges.is_some();
         let tool_call_provenance = has_provenance && tool_calls;
+        let controls = ranges.map(Arc::from);
         match ranges.and_then(|ranges| LiteralThinkMask::mask_with(raw, ranges, tool_calls)) {
             Some((mask, text)) => Self {
                 text: Cow::Owned(text),
                 mask: Some(mask),
                 has_provenance,
                 tool_call_provenance,
+                controls,
             },
             None => Self {
                 text: Cow::Borrowed(raw),
                 mask: None,
                 has_provenance,
                 tool_call_provenance,
+                controls,
             },
         }
     }
@@ -357,6 +400,7 @@ impl<'a> ShapingText<'a> {
                 self.has_provenance,
                 self.tool_call_provenance,
             )),
+            previous_controls: ACTIVE_CONTROLS.replace(self.controls.clone()),
             _thread: PhantomData,
         }
     }

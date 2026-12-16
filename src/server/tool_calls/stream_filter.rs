@@ -59,8 +59,8 @@
 //!
 //! **Tool markup is never content (#1743):** a tool-call block is suppressed
 //! whether or not the request declared `tools` and whether or not it is closed
-//! by end of stream, and the non-streamed cleanup
-//! (`tool_calls::parser::clean_content_markers`) drops the same blocks, so both
+//! by end of stream. The non-streamed content is this filter replayed over
+//! the whole reply (`tool_calls::reply_content::final_reply`, #4082), so both
 //! shapes agree instead of echoing raw call syntax as text.
 //!
 //! **Whitespace around structure (#2394, #2464):** trailing whitespace of the
@@ -372,8 +372,8 @@ const HARMONY_TERMINATORS: &[&str] = &["<|end|>", "<|return|>", "<|call|>"];
 /// 151348). Unlike the `<|...|>` markers in [`CHAT_DELIMITERS`] these are
 /// ordinary text for every other model (prompts ask for `<answer>` tags), so
 /// they are stripped only under [`StreamFilter::with_answer_wrapper`], and
-/// only from content. Shared with `parser::strip_answer_wrapper`, the
-/// non-streamed counterpart. `<a` / `</a` stay distinct from every table entry
+/// only from content, streamed or replayed for a non-streamed reply
+/// (`reply_content::ReplyFilterConfig`). `<a` / `</a` stay distinct from every table entry
 /// at the byte where they could collide (`<atem:` diverges at byte 2).
 pub(super) const ANSWER_WRAPPER: &[&str] = &["<answer>", "</answer>"];
 
@@ -909,6 +909,9 @@ pub struct StreamFilter {
     /// reads the reply in that block's format, never as one bare JSON value,
     /// so leading JSON is content ([`lead_json`], #4067).
     entered_call: bool,
+    /// A thinking close arrived in content and was stripped as a stray
+    /// marker. See [`Self::stripped_lone_close`].
+    lone_close_stripped: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1069,14 +1072,16 @@ impl StreamFilter {
             bare_spans: None,
             lead_json: None,
             entered_call: false,
+            lone_close_stripped: false,
         }
     }
 
     /// Also strip GLM-4.1V-Thinking's `<answer>` / `</answer>` wrapper from
     /// content (#2394). Callers enable it when the model's tokenizer defines
-    /// both as added tokens (`tool_calls::answer_wrapper_enabled`), and pair it
-    /// with `tool_calls::strip_answer_wrapper` on the non-streamed content so
-    /// both paths agree. Reasoning text keeps the tags on both paths.
+    /// both as added tokens (`tool_calls::answer_wrapper_enabled`). The
+    /// non-streamed content is replayed through a filter built the same way
+    /// (`reply_content::ReplyFilterConfig`), so both paths agree. Reasoning
+    /// text keeps the tags on both paths.
     #[must_use]
     pub fn with_answer_wrapper(mut self, enabled: bool) -> Self {
         self.answer_wrapper = enabled;
@@ -1272,6 +1277,16 @@ impl StreamFilter {
             .match_indices(delim)
             .map(|(pos, _)| pos)
             .find(|&pos| !self.is_literal_at(pos))
+    }
+
+    /// Whether a thinking close marker arrived while the filter was in
+    /// content, with no block open, and was stripped as a stray marker
+    /// (Inkling's `<|end_message|>`, which also ends its answer messages,
+    /// counts). The non-streamed routes may read such a reply as one whose
+    /// prompt opened the block (`reply_content::final_reply`'s documented
+    /// exception).
+    pub(crate) fn stripped_lone_close(&self) -> bool {
+        self.lone_close_stripped
     }
 
     /// Flush any remaining buffered content at the end of generation.
@@ -1489,6 +1504,12 @@ impl StreamFilter {
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied
+                        && before == FilterState::Content
+                        && matches!(action, DelimiterAction::ExitThinking)
+                    {
+                        self.lone_close_stripped = true;
+                    }
                     if applied {
                         self.record_bare_span(before, action, delim_len);
                     }

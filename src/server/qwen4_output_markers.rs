@@ -67,7 +67,8 @@ mod literal_mask;
 #[cfg(test)]
 pub(crate) use literal_mask::{LiteralThinkMask, free_private_use_char};
 pub(crate) use literal_mask::{
-    ShapingText, has_qwen4_parse_provenance, has_qwen4_tool_call_provenance, unmask_xml_param,
+    ReplayProvenance, ShapingText, has_qwen4_parse_provenance, has_qwen4_tool_call_provenance,
+    replay_provenance, unmask_xml_param,
 };
 
 /// The two Qwen-style thinking markers.
