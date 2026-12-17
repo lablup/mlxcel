@@ -408,7 +408,14 @@ fn forward_cast_restores_the_activation_dtype_below_float32_affine_scales() {
         mlxcel_core::dtype::BFLOAT16,
     );
     let raw = linear.forward(&x);
-    assert_eq!(mlxcel_core::array_dtype(&raw), mlxcel_core::dtype::FLOAT32);
+    // Metal and CPU promote to the f32 scales; a backend whose quantized
+    // kernel already returns the activation dtype (CUDA on GB10) makes the
+    // cast a no-op. Either way the wrapper must hand back bf16.
+    let raw_dtype = mlxcel_core::array_dtype(&raw);
+    assert!(
+        raw_dtype == mlxcel_core::dtype::FLOAT32 || raw_dtype == mlxcel_core::dtype::BFLOAT16,
+        "unexpected projection dtype {raw_dtype}"
+    );
     let cast = forward_cast(&linear, &x);
     assert_eq!(
         mlxcel_core::array_dtype(&cast),
