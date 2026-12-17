@@ -342,6 +342,10 @@ enum DelimiterAction {
     /// A bare MiniMax M2 `<invoke name=` in a reply M2 owns (#3973):
     /// suppress the block through `</invoke>`.
     EnterMinimaxInvoke,
+    /// A bare MiniCPM5 `<function name="...">` in a reply MiniCPM5 owns:
+    /// suppress the block through `</function>`.
+    EnterMiniCPM5Function,
+    MiniCpmCdata(bool),
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -2025,6 +2029,18 @@ impl StreamFilter {
         if self.state == FilterState::ToolCall
             && let Some(close) = self.tool_call_close
         {
+            if close == "]]>" {
+                return self
+                    .buffer
+                    .find(close)
+                    .map(|pos| (pos, close.len(), DelimiterAction::MiniCpmCdata(false)));
+            }
+            if close == super::formats::MINICPM5_FN_CLOSE
+                && let Some(pos) = self.buffer.find("<![CDATA[")
+                && !self.buffer[..pos].contains(close)
+            {
+                return Some((pos, "<![CDATA[".len(), DelimiterAction::MiniCpmCdata(true)));
+            }
             return self
                 .find_delimiter(close, DelimiterAction::ExitToolCall)
                 .map(|pos| (pos, close.len(), DelimiterAction::ExitToolCall));
@@ -2691,6 +2707,18 @@ impl StreamFilter {
             DelimiterAction::ExitGraniteWrapper => self.granite_open = false,
             DelimiterAction::EnterMinimaxInvoke => {
                 self.bare_family = Some(BareFamily::MinimaxM2);
+                self.bare_by_wrapper = false;
+                self.state = FilterState::ToolCall;
+            }
+            DelimiterAction::MiniCpmCdata(inside) => {
+                self.tool_call_close = Some(if inside {
+                    "]]>"
+                } else {
+                    super::formats::MINICPM5_FN_CLOSE
+                });
+            }
+            DelimiterAction::EnterMiniCPM5Function => {
+                self.bare_family = Some(BareFamily::MiniCPM5);
                 self.bare_by_wrapper = false;
                 self.state = FilterState::ToolCall;
             }

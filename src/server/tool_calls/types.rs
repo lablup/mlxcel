@@ -126,6 +126,12 @@ pub enum ToolCallFormat {
     /// `<longcat_tool_call>`, `<longcat_arg_key>`, and `<longcat_arg_value>`; a
     /// block body that starts with `{` is treated as a raw JSON tool object.
     Longcat,
+    /// MiniCPM5 (`minicpm5_moe`): bare XML function calls taught by the
+    /// checkpoint's `chat_template.jinja`,
+    /// `<function name="NAME"><param name="KEY">VALUE</param></function>`,
+    /// with values wrapped in `<![CDATA[...]]>` when they contain `<`, `&`
+    /// or a newline. Values are coerced against the request tool schema.
+    MiniCPM5,
     /// DeepSeek-V4 DSML (#3205): a `<｜DSML｜tool_calls>` block (the `｜` is
     /// U+FF5C, not ASCII `|`) wrapping one `<｜DSML｜invoke name="NAME">`
     /// element per call, each holding
@@ -172,6 +178,7 @@ impl ToolCallFormat {
             Self::Pythonic => "pythonic",
             Self::Glm47 => "glm47",
             Self::Longcat => "longcat",
+            Self::MiniCPM5 => "minicpm5",
             Self::DeepSeekV4 => "deepseek_v4",
         }
     }
@@ -210,6 +217,7 @@ impl FromStr for ToolCallFormat {
             "pythonic" => Ok(Self::Pythonic),
             "glm47" | "glm4.7" | "glm-4.7" => Ok(Self::Glm47),
             "longcat" => Ok(Self::Longcat),
+            "minicpm5" | "minicpm5_moe" | "minicpm5-moe" => Ok(Self::MiniCPM5),
             "deepseek_v4" | "deepseek-v4" | "dsml" => Ok(Self::DeepSeekV4),
             _ => Err(()),
         }

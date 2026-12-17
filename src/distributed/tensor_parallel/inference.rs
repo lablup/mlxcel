@@ -440,6 +440,9 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Ricursive => "ricursive",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",
         ModelType::MiniCPM3 => "minicpm3",
+        // Not tensor-parallel enabled; this arm keeps the dispatch table total
+        // (the refusal comes from `runtime_kind_for`).
+        ModelType::MiniCPM5Moe => "minicpm5_moe",
         ModelType::StableLM => "stablelm",
         ModelType::SmolLM3 => "smollm3",
         ModelType::Ministral3 => "ministral3",
