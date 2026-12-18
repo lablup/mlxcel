@@ -164,6 +164,8 @@ hipblasLtHandle_t get_handle(int device_id) {
 // for diagnostics; above 64 GEMMs fail once a handle passes 64 streams.
 // Leaked like g_ws.
 constexpr int kStreamsPerHandle = 64;
+// Measured Stream-K flag regions per handle.
+constexpr int kStreamFlagRegions = 64;
 
 int streams_per_handle() {
   static const int seats = [] {
@@ -177,6 +179,15 @@ int streams_per_handle() {
       std::cerr << "Warning: ignoring MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE="
                 << e << " (expected an integer in 1..4096)." << std::endl;
       return kStreamsPerHandle;
+    }
+    if (v > kStreamFlagRegions) {
+      std::cerr << "Warning: MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE=" << v
+                << " is above " << kStreamFlagRegions
+                << ", the number of Stream-K flag regions per hipBLASLt "
+                   "handle. GEMMs on streams past "
+                << kStreamFlagRegions
+                << " per handle will fail on hipBLASLt and fall back or throw."
+                << std::endl;
     }
     return static_cast<int>(v);
   }();

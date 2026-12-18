@@ -195,7 +195,10 @@ fn child_one_gemm_on_each_of_many_streams() {
     if mode == CHILD_RELEASE {
         let regions = FLAG_REGIONS as usize;
         one_gemm_per_new_stream(0, regions + 1, &mut streams);
-        mlxcel_core::rocm_hipblaslt_handles::clear_streams_for_test();
+        // SAFETY: this child process runs a single test thread and spawns no
+        // other threads, so nothing else uses MLX streams or command
+        // encoders while they are destroyed.
+        unsafe { mlxcel_core::rocm_hipblaslt_handles::clear_streams_for_test() };
         one_gemm_per_new_stream(regions + 1, regions, &mut streams);
     } else {
         one_gemm_per_new_stream(0, STREAMS, &mut streams);

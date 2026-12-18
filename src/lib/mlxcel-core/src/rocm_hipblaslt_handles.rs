@@ -69,8 +69,14 @@ pub fn handle_stats() -> HandleStats {
 /// handle seat, so a full handle with no streams left is destroyed. Later
 /// ops on any stream get a new encoder. Only for a test process of its own:
 /// it also clears the compile cache and the CPU streams.
+///
+/// # Safety
+///
+/// No other thread may be using MLX streams, arrays evaluated on them, or
+/// command encoders while this runs: `Device::clear_encoders` destroys the
+/// encoders, and another thread may hold a reference to one.
 #[doc(hidden)]
-pub fn clear_streams_for_test() {
+pub unsafe fn clear_streams_for_test() {
     crate::ffi::clear_streams_for_test();
 }
 
