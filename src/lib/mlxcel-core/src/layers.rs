@@ -5349,7 +5349,9 @@ impl QuantizedMultiLinear {
     /// disagree with the rest of the model. `kimi_linear`'s private
     /// `MultiLinear` was corrected the same way in issue #1026.
     ///
-    /// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash NGram
+    /// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash NGram,
+    /// and the quantized branch of `kimi_linear`'s private `MultiLinear`
+    /// (KimiLinear, Kimi K3, GLM-5 Next; issue #4113)
     pub fn from_weights(
         weights: &crate::weights::WeightMap,
         prefix: &str,
