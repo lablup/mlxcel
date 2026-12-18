@@ -2,37 +2,19 @@
 
 **작성일**: 2026-10-22
 **상태**: 완료 (PR open; #1558 참조, 이슈는 열린 상태 유지)
-**위험도**: Low
-**언어**: Rust
-
----
 
 ## 요약
 
 `tests/cuda_qmm_determinism.rs`를 재작업했다. 이 테스트는 체크포인트가 모든 호스트에 없었고 체크포인트 부재가 조용한 early return이었기 때문에, 아무것도 실행하지 않고 모든 호스트에서 `ok`를 보고했다. sm_70에서 gemma-4-12B로 실행했을 때(#1558) 실패했지만 원인은 커널이 아니었다. Gemma는 K/V를 모델 소유 상태에 두는데, 테스트가 반복 사이에 그 상태를 리셋하지 않았다. 실모델 테스트는 이제 `#[ignore]`이며, 체크포인트가 없으면 `MLXCEL_REQUIRE_MODELS=1`에서 panic하고, 반복마다 `reset_runtime_state`를 호출하며, make 타깃이 있다. 체크포인트가 필요 없는 커널 테스트 4개를 추가했다. sm_70에서는 아무것도 실행하지 못했으므로 #1558은 열어 두고 PR은 `Refs`를 쓴다. 6개 파일, +393/-57, 테스트 파일이 약 320줄.
 
----
+## 1. 변경 요약
 
-## 1. 문제 정의
-
-### 1.1 배경
-
-#1558은 sm_70(V100)에서 gemma-4-12B의 prefill 로짓이 반복마다 달라진다고 보고했고, 이를 `qmm_naive`의 경쟁 상태로 의심했다.
-
-### 1.2 기존 문제점
-
-- 체크포인트 부재가 조용한 early return이라 게이트가 모든 호스트에서 `ok`였다.
-- Gemma 3/4는 `ModelOwnedSequenceState`로 K/V를 보유하고 `make_caches`가 빈 슬라이스를 반환하므로, 테스트의 "fresh caches"는 새 시퀀스가 아니었다. 각 반복이 이전 반복 위에 prefill했다.
-- 테스트가 `reset_runtime_state`를 호출하지 않았다.
-
-### 1.3 위험성
-
-| 위험 | 영향 | 가능성 |
-|------|------|--------|
-| 게이트가 실행되지 않고 통과 | Medium (결정성 회귀를 못 잡음) | 모든 호스트에서 결정론적 |
-| 테스트 결함이 커널 경쟁 상태로 오진됨 | Medium (잘못된 방향의 조사) | 보고 시점에 발생 |
-
----
+| 영역 | 변경 |
+|---|---|
+| `tests/cuda_qmm_determinism.rs` | 실모델 테스트는 `#[ignore]`이고, `tests/common`을 통해 체크포인트를 해석하며, 해석되지 않으면 `MLXCEL_REQUIRE_MODELS=1`에서 panic하고, 반복마다 런타임 상태를 리셋하며, 스텝당 서로 다른 로짓 수를 보고한다. 커널 테스트 4개 |
+| `tests/common/mod.rs` | 새 `repo_model_dir_any`; models 루트로 폴백하는 대신 비어 있지 않은 이름 목록을 assert |
+| `Makefile` | `verify-test-cuda-qmm-determinism`은 모델 테스트를 실제로 실행; `verify-test-cuda`는 이를 `ignored`로 보고하지만 커널 테스트는 계속 실행 |
+| 문서 | `docs/environment-variables.md`, `docs/installation.md`, `CONTRIBUTING.md` |
 
 ## 2. 기술적 검토 사항
 
@@ -66,8 +48,6 @@ Llama-3.2-1B의 모든 projection은 N % 128 == 0이라 `qmm_sm80`만 탄다. �
 - 문서 정정: f32 커널 테스트가 `UniversalFMA`를 실행하면서 `MmaPath::Sm80`으로 추적됨, make 타깃의 TF32 이유, `qmm_sm80` 전체 조건, `CONTRIBUTING.md`의 타깃 언급.
 - `repo_model_dir_any`가 models 루트로 폴백하는 대신 비어 있지 않은 이름 목록을 assert.
 
----
-
 ## 3. 검증
 
 모두 GB10(sm_121, `MLX_ENABLE_TF32=0`)에서 측정했다.
@@ -83,15 +63,11 @@ Llama-3.2-1B의 모든 projection은 N % 128 == 0이라 `qmm_sm80`만 탄다. �
 | `cargo fmt --all -- --check` | Clean |
 | `cuda_qmm_determinism`, `sampling_top_k_above_vocab_e2e` 테스트 크레이트의 clippy `-D warnings` | Clean; 부하 높은 호스트에서 `cargo clippy`가 MLX CUDA CMake 빌드를 재실행하여 cargo가 캡처한 rustc 호출에 `clippy-driver`로 실행 |
 
----
-
 ## 4. 미검증 및 후속 항목
 
 - **미실행:** sm_70에서의 모든 동작, Volta `SM70_8x8x4` atom 포함. #1558이 열려 있는 이유다.
 - **미실행:** make를 통한 `make verify-test-cuda-qmm-determinism` 호출. 정확한 플래그는 테스트 바이너리에 직접 실행했다.
 - **후속:** 타깃은 `nightly-verify.yml`에 연결되지 않았다.
-
----
 
 ## 5. 학습 포인트
 
