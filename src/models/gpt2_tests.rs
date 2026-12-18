@@ -597,7 +597,13 @@ fn from_weights_rejects_a_position_table_of_the_wrong_width() {
 fn quantize_position_table(args: &ModelArgs, weights: &mut WeightMap, groups: i32) {
     let rows = args.n_positions as i32;
     let packed_in = args.n_embd as i32 * 4 / 32; // 4-bit packs 8 values per uint32
-    weights.insert("wpe.weight".into(), ones(&[rows, packed_in]));
+    // Packed words are uint32, as MLX writes them; the quantized embedding
+    // loader refuses any other dtype.
+    let words = vec![0_u32; (rows * packed_in) as usize];
+    weights.insert(
+        "wpe.weight".into(),
+        mlxcel_core::from_slice_u32(&words, &[rows, packed_in]),
+    );
     weights.insert("wpe.scales".into(), filled(&[rows, groups]));
     weights.insert("wpe.biases".into(), filled(&[rows, groups]));
 }

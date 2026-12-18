@@ -144,7 +144,7 @@ fn affine_embedding_weights(prefix: &str) -> WeightMap {
     let mut weights = embedding_test_base_weights();
     weights.insert(
         format!("{prefix}.weight"),
-        mlxcel_core::from_slice_f32(&[0.0; 8], &[8, 1]),
+        mlxcel_core::from_slice_u32(&[0; 8], &[8, 1]),
     );
     weights.insert(
         format!("{prefix}.scales"),
@@ -166,7 +166,7 @@ fn block_float_embedding_weights(prefix: &str, packed_in: i32) -> WeightMap {
     let elems = 8 * packed_in as usize;
     weights.insert(
         format!("{prefix}.weight"),
-        mlxcel_core::from_slice_f32(&vec![0.0; elems], &[8, packed_in]),
+        mlxcel_core::from_slice_u32(&vec![0; elems], &[8, packed_in]),
     );
     weights.insert(
         format!("{prefix}.scales"),
