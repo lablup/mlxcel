@@ -139,3 +139,48 @@ fn a_broadcast_expert_id_selects_its_expert_for_every_sorted_row() {
         }
     }
 }
+
+/// This fork sets `right_sorted_` whenever `sorted_indices` is passed, even
+/// with an explicit `lhs_indices`, and the sorted-rhs segments took token `i`
+/// from `a` row `i`. A permuted lhs must still pick `a[lhs[i]]`: row `i` is
+/// `(rhs[i] + 1) * rowsum(a[lhs[i]])`.
+#[test]
+fn a_permuted_lhs_selects_its_rows_for_a_sorted_rhs() {
+    let (experts, batch, k, n) = (3usize, 4usize, 64usize, 16usize);
+    let a_host: Vec<f32> = (0..batch * k)
+        .map(|i| ((i / k) as f32 + 1.0) * (((i % 7) as f32) * 0.25 + 0.5))
+        .collect();
+    let a = ffi::from_slice_f32(&a_host, &[batch as i32, 1, k as i32]);
+    let b_host: Vec<f32> = (0..experts)
+        .flat_map(|e| std::iter::repeat_n((e + 1) as f32, k * n))
+        .collect();
+    let b = ffi::from_slice_f32(&b_host, &[experts as i32, k as i32, n as i32]);
+    let lhs_ids = [3u32, 1, 0, 2];
+    let rhs_ids = [0u32, 0, 1, 2];
+    let lhs = ffi::from_slice_u32(&lhs_ids, &[batch as i32]);
+    let rhs = ffi::from_slice_u32(&rhs_ids, &[batch as i32]);
+    // SAFETY: both pointers borrow arrays that outlive the call.
+    let out = unsafe {
+        ffi::gather_mm(
+            &a,
+            &b,
+            lhs.as_ref().unwrap() as *const ffi::MlxArray,
+            rhs.as_ref().unwrap() as *const ffi::MlxArray,
+            true,
+        )
+    };
+    ffi::eval(&out);
+    let got = array_to_vec_f32(&out);
+    assert_eq!(got.len(), batch * n);
+    for row in 0..batch {
+        let src = lhs_ids[row] as usize;
+        let row_sum: f32 = a_host[src * k..(src + 1) * k].iter().sum();
+        let want = (rhs_ids[row] + 1) as f32 * row_sum;
+        for (col, &v) in got[row * n..(row + 1) * n].iter().enumerate() {
+            assert!(
+                (v - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "row {row} col {col}: got {v}, want {want}"
+            );
+        }
+    }
+}

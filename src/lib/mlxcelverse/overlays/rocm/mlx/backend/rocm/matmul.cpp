@@ -1645,6 +1645,7 @@ static bool try_sorted_rhs_gather_mm(
     rocm::CommandEncoder& encoder,
     const array& a,
     const array& b,
+    const array& lhs_indices,
     const array& rhs_indices,
     array& out,
     int N,
@@ -1690,9 +1691,19 @@ static bool try_sorted_rhs_gather_mm(
       !rhs_indices.flags().row_contiguous) {
     return false;
   }
+  // This fork sets right_sorted_ whenever sorted_indices is passed, even with
+  // an explicit lhs_indices (ops.cpp), so lhs is not known to be the identity
+  // here. The segments take a row i for token i; a permuted lhs must take
+  // a[lhs[i]] (lablup/mlxcel#4118). lhs is copied with the expert ids, inside
+  // the same stream sync, and anything but a dense identity falls back.
+  if (static_cast<size_t>(lhs_indices.size()) != static_cast<size_t>(batch) ||
+      !lhs_indices.flags().row_contiguous) {
+    return false;
+  }
 
   encoder.set_input_array(a);
   encoder.set_input_array(b);
+  encoder.set_input_array(lhs_indices);
   encoder.set_input_array(rhs_indices);
   encoder.set_output_array(out);
 
@@ -1709,17 +1720,21 @@ static bool try_sorted_rhs_gather_mm(
   // and the host reads stale/garbage expert ids. Pinned staging keeps the copy
   // off the pageable path (same pattern as try_moe_segment_gather_mm).
   hipStream_t hs_rhs = static_cast<hipStream_t>(encoder.stream());
+  // pin_rhs holds the expert ids in [0, cap) and the lhs ids in [cap, 2cap).
   static thread_local uint32_t* pin_rhs = nullptr;
   static thread_local size_t pin_rhs_cap = 0;
   const size_t need_rhs = static_cast<size_t>(batch);
   if (need_rhs > pin_rhs_cap) {
     if (pin_rhs)
       (void)hipHostFree(pin_rhs);
-    pin_rhs_cap = need_rhs + need_rhs / 2 + 1024;
+    pin_rhs = nullptr;
+    pin_rhs_cap = 0;
+    const size_t cap = need_rhs + need_rhs / 2 + 1024;
     CHECK_HIP_ERROR(hipHostMalloc(
         reinterpret_cast<void**>(&pin_rhs),
-        pin_rhs_cap * sizeof(uint32_t),
+        2 * cap * sizeof(uint32_t),
         hipHostMallocDefault));
+    pin_rhs_cap = cap;
   }
   CHECK_HIP_ERROR(hipMemcpyAsync(
       pin_rhs,
@@ -1727,8 +1742,20 @@ static bool try_sorted_rhs_gather_mm(
       need_rhs * sizeof(uint32_t),
       hipMemcpyDeviceToHost,
       hs_rhs));
+  uint32_t* lhs = pin_rhs + pin_rhs_cap;
+  CHECK_HIP_ERROR(hipMemcpyAsync(
+      lhs,
+      gpu_ptr<const uint32_t>(lhs_indices),
+      need_rhs * sizeof(uint32_t),
+      hipMemcpyDeviceToHost,
+      hs_rhs));
   CHECK_HIP_ERROR(hipStreamSynchronize(hs_rhs));
   const uint32_t* rhs = pin_rhs;
+  for (size_t i = 0; i < need_rhs; ++i) {
+    if (lhs[i] != static_cast<uint32_t>(i)) {
+      return false;
+    }
+  }
 
   // Bound the expert ids before they are used as a pointer offset into b. Same
   // class of bug as the moe_pack aperture fix (f99ec23e): a garbage or signed
@@ -1839,6 +1866,7 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
             encoder,
             a_,
             b_,
+            lhs_indices,
             rhs_indices,
             out,
             N,
