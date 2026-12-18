@@ -386,9 +386,12 @@ MLA one takes `Option<biases>` and derives the mode from it with the same
 `infer_quantization_mode` call the loader uses (issue #1028), so it can describe
 every plane layout the loader can and cannot store a mode that contradicts them.
 Both entry points also bound the declared `group_size` / `bits` pair, which
-matters more here than elsewhere because this is the one shared quantized loader
-that stores the declared pair verbatim rather than reconciling it against the
-tensor shapes.
+matters more here than elsewhere because this loader does not reconcile a
+plane against the model's declared pair the way `reconcile_quantization_layout`
+does. `from_weights` also checks the tensors themselves: the packed weight must
+be `uint32`, and a bias-free plane must carry `uint8` scales whose shapes name a
+block-float layout MLX runs (mxfp4 32/4, nvfp4 16/4, mxfp8 32/8). Anything else
+is a load error, because MLX would otherwise abort at the first MLA forward.
 
 What you must do yourself:
 
