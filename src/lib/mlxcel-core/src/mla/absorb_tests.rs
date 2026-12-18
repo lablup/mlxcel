@@ -275,3 +275,48 @@ fn quantized_fold_refuses_a_non_uint32_or_width_mismatched_plane() {
         "{err}"
     );
 }
+
+#[test]
+fn quantized_fold_refuses_scales_rows_or_biases_shape_that_disagree() {
+    // Issue #4115: the per-head slices are cut from the scales and biases with
+    // the weight's row count, so a scales plane with fewer rows or a biases
+    // plane of a different shape must be refused before slicing.
+    let fx = MlaFixture::new(TINY, 1, 1, 4, 0x4115);
+
+    let (mut short_scales, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut short_scales {
+        let shape = ffi::array_shape(&weight.scales);
+        weight.scales = ffi::contiguous(
+            &ffi::slice(&weight.scales, &[0, 0], &[shape[0] - 1, shape[1]]),
+            false,
+        );
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&short_scales, TINY) else {
+        panic!("a scales plane with too few rows must be refused");
+    };
+    assert!(
+        err.contains("kv_b_proj") && err.contains("disagrees with geometry"),
+        "{err}"
+    );
+
+    let (mut odd_biases, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut odd_biases {
+        let biases = weight.biases.as_ref().expect("affine fixture has biases");
+        let shape = ffi::array_shape(biases);
+        weight.biases = Some(ffi::contiguous(
+            &ffi::slice(biases, &[0, 0], &[shape[0] - 1, shape[1]]),
+            false,
+        ));
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&odd_biases, TINY) else {
+        panic!("a biases plane whose shape differs from the scales must be refused");
+    };
+    assert!(
+        err.contains("kv_b_proj") && err.contains("disagrees with geometry"),
+        "{err}"
+    );
+}

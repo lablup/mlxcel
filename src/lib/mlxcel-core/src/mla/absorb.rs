@@ -198,7 +198,7 @@ impl MlaAbsorbedProjections {
         let b_shape = weight.biases.as_ref().map(|b| ffi::array_shape(b));
         if w_shape.len() != 2
             || s_shape.len() != 2
-            || w_shape[0] != heads * rows_per_head
+            || i64::from(w_shape[0]) != i64::from(heads) * i64::from(rows_per_head)
             || s_shape[0] != w_shape[0]
             || b_shape.as_ref().is_some_and(|b| *b != s_shape)
         {
@@ -207,7 +207,7 @@ impl MlaAbsorbedProjections {
                  {b_shape:?}) disagrees with geometry [{heads}*{rows_per_head}, ..]"
             ));
         }
-        if s_shape[1] * weight.group_size != geometry.kv_lora_rank as i32 {
+        if i64::from(s_shape[1]) * i64::from(weight.group_size) != geometry.kv_lora_rank as i64 {
             return Err(format!(
                 "mla: quantized kv_b_proj scales {s_shape:?} at group size {} do not cover \
                  kv_lora_rank {}",
