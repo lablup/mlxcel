@@ -5635,6 +5635,27 @@ rust::Vec<uint64_t> rocm_dequant_cache_stats() {
     return out;
 }
 
+rust::Vec<uint64_t> rocm_hipblaslt_handle_stats() {
+    rust::Vec<uint64_t> out;
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto s = mlx::core::rocm::hipblaslt_handle_stats();
+    for (uint64_t v : {s.created, s.destroyed, s.streams_assigned,
+                       s.create_failures, s.matmul_failures,
+                       s.streams_per_handle}) {
+        out.push_back(v);
+    }
+#else
+    for (int i = 0; i < 6; ++i) {
+        out.push_back(0);
+    }
+#endif
+    return out;
+}
+
+void clear_streams_for_test() {
+    mlx::core::clear_streams();
+}
+
 rust::Vec<uint64_t> rocm_host_shadow_stats() {
     rust::Vec<uint64_t> out;
 #ifdef MLXCEL_BRIDGE_ROCM_BACKEND

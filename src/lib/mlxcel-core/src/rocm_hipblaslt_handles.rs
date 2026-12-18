@@ -1,0 +1,101 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Counters of the ROCm hipBLASLt matmul handles (issue #4117).
+//!
+//! Every `hipblasLtMatmul` claims one of its handle's Stream-K flag regions
+//! for the stream it runs on and never returns it, and a handle has 64 of
+//! them (`c_syncSkStreamSlots` in the installed hipBLASLt 1.4). The overlay's
+//! GEMM route therefore seats up to 64 streams on one handle and opens a new
+//! handle when the current one is full, instead of one handle per stream
+//! (about 34 MiB of device memory each). These counters say how many handles
+//! a process has made and how many it still holds.
+
+/// A snapshot of the handle counters, process-wide since start and summed
+/// over devices. All zero on every backend other than ROCm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HandleStats {
+    /// `hipblasLtCreate` calls for matmul handles that succeeded.
+    pub created: u64,
+    /// Matmul handles destroyed: full handles whose last stream was released.
+    pub destroyed: u64,
+    /// Stream seats handed out, one per stream that ran a hipBLASLt GEMM.
+    pub streams_assigned: u64,
+    /// Creates that failed, after which the GEMM ran on the device handle.
+    pub create_failures: u64,
+    /// GEMMs whose `hipblasLtMatmul` failed even after its retry. The dense
+    /// matmul route reruns them on rocBLAS, so the result is still right and
+    /// this counter is the only trace (a handle out of flag regions, say).
+    pub matmul_failures: u64,
+    /// Seats per handle in effect: 64 unless
+    /// `MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE` overrides it.
+    pub streams_per_handle: u64,
+}
+
+impl HandleStats {
+    /// Handles held now.
+    pub fn live(&self) -> u64 {
+        self.created.saturating_sub(self.destroyed)
+    }
+}
+
+/// Reads the counters: six relaxed atomic loads.
+pub fn handle_stats() -> HandleStats {
+    let raw = crate::ffi::rocm_hipblaslt_handle_stats();
+    let at = |i: usize| raw.get(i).copied().unwrap_or(0);
+    HandleStats {
+        created: at(0),
+        destroyed: at(1),
+        streams_assigned: at(2),
+        create_failures: at(3),
+        matmul_failures: at(4),
+        streams_per_handle: at(5),
+    }
+}
+
+/// Test-only: destroys every MLX stream's command encoder
+/// (`mlx::core::clear_streams()`), which on ROCm releases each stream's
+/// handle seat, so a full handle with no streams left is destroyed. Later
+/// ops on any stream get a new encoder. Only for a test process of its own:
+/// it also clears the compile cache and the CPU streams.
+#[doc(hidden)]
+pub fn clear_streams_for_test() {
+    crate::ffi::clear_streams_for_test();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::{GpuBackendKind, gpu_backend_kind};
+
+    #[test]
+    fn stats_are_zero_off_rocm() {
+        if gpu_backend_kind() == GpuBackendKind::Rocm {
+            eprintln!("skipping: ROCm counts real handles");
+            return;
+        }
+        assert_eq!(handle_stats(), HandleStats::default());
+    }
+
+    #[test]
+    fn live_is_created_minus_destroyed() {
+        let stats = HandleStats {
+            created: 3,
+            destroyed: 1,
+            ..HandleStats::default()
+        };
+        assert_eq!(stats.live(), 2);
+        assert_eq!(HandleStats::default().live(), 0);
+    }
+}

@@ -1727,6 +1727,18 @@ rust::Vec<uint64_t> rocm_dequant_cache_stats();
 // stream-ordered pool buffers are counted.
 rust::Vec<uint64_t> rocm_host_shadow_stats();
 
+// Counters of the hipBLASLt matmul handles (lablup/mlxcel#4117), as
+// `mlx::core::rocm::hipblaslt_handle_stats()` returns them: handles created,
+// handles destroyed, stream seats assigned, creates that failed, GEMMs whose
+// hipblasLtMatmul failed, seats per handle, in that order. Six zeros off
+// ROCm.
+rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
+
+// Test-only (lablup/mlxcel#4117): `mlx::core::clear_streams()`, which on ROCm
+// destroys every CommandEncoder and so releases each stream's hipBLASLt seat.
+// Later ops on any stream get a new encoder.
+void clear_streams_for_test();
+
 // Test-only (lablup/mlxcel#2643): element `index` of an evaluated,
 // row-contiguous float32 array through the bridge's read-only host path (the
 // one `item_*` and the byte readers use), and a write of one element through

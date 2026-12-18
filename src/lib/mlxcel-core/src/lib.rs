@@ -3408,6 +3408,19 @@ mod ffi {
         /// [`crate::rocm_host_shadow::host_shadow_stats`].
         fn rocm_host_shadow_stats() -> Vec<u64>;
 
+        /// Raw counters of the ROCm hipBLASLt matmul handles (issue
+        /// #4117): handles created, handles destroyed, stream seats
+        /// assigned, failed creates, failed GEMMs, seats per handle. Six
+        /// zeros off ROCm.
+        /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
+        fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
+
+        /// Test-only (issue #4117): `mlx::core::clear_streams()`. On ROCm it
+        /// destroys every command encoder, releasing each stream's hipBLASLt
+        /// handle seat; later ops get new encoders. Prefer
+        /// [`crate::rocm_hipblaslt_handles::clear_streams_for_test`].
+        fn clear_streams_for_test();
+
         /// Test-only (issue #2643): one element of an evaluated,
         /// row-contiguous float32 array through the bridge's read-only host
         /// path. Errors for another dtype, a non-contiguous array or an
@@ -5383,6 +5396,10 @@ pub mod rocm_arch;
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;
+
+// Counters of the ROCm hipBLASLt matmul handles, shared by up to 64 streams
+// each (issue #4117).
+pub mod rocm_hipblaslt_handles;
 
 // Counters of the Windows ROCm host shadows (#2643): the pinned bytes they
 // hold, read into `memory::snapshot`, and the copy counts
