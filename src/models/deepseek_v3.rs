@@ -1132,6 +1132,19 @@ impl QuantizedSwitchGLU {
         let gate_bits = plane_bits("gate_proj", &gate_weight, &gate_scales)?;
         let up_bits = plane_bits("up_proj", &up_weight, &up_scales)?;
         let down_bits = plane_bits("down_proj", &down_weight, &down_scales)?;
+        // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+        for (proj, w, s) in [
+            ("gate_proj", &gate_weight, &gate_scales),
+            ("up_proj", &up_weight, &up_scales),
+            ("down_proj", &down_weight, &down_scales),
+        ] {
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                &format!("{prefix}.{proj}"),
+                w,
+                s,
+                true,
+            )?;
+        }
 
         Ok(Self {
             gate_weight,
@@ -1813,6 +1826,12 @@ impl DeepSeekV3Model {
                         config.kv_lora_rank as i32,
                         &format!("{prefix}.kv_b_proj"),
                     )?;
+                // dequantize throws on a non-uint32 packed plane, an uncatchable
+                // abort; refuse it as a load error instead (issue #4119).
+                mlxcel_core::layers::check_packed_weight_dtype(
+                    &format!("{prefix}.kv_b_proj.weight"),
+                    mlxcel_core::array_dtype(&w),
+                )?;
 
                 unsafe {
                     mlxcel_core::dequantize(

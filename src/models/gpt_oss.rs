@@ -1732,13 +1732,21 @@ mod tests {
         // `affine` mode used to be built without complaint and abort in
         // `gather_qmm`. This is MLX's own precondition, so it can only refuse a
         // load that was already going to abort.
+        // uint32 codes and uint8 E8M0 scales, as MLX packs mxfp4: the loader
+        // refuses any other dtype for either (issue #4119). Scales of 127
+        // encode 1.0.
         let mut no_biases = WeightMap::new();
-        for (leaf, last, value) in [("weight", 8, 0.0), ("scales", 1, 1.0)] {
-            no_biases.insert(
-                format!("{prefix}.{leaf}"),
-                mlxcel_core::from_slice_f32(&vec![value; (3 * 4 * last) as usize], &[3, 4, last]),
-            );
-        }
+        no_biases.insert(
+            format!("{prefix}.weight"),
+            mlxcel_core::zeros(&[3, 4, 8], mlxcel_core::dtype::UINT32),
+        );
+        no_biases.insert(
+            format!("{prefix}.scales"),
+            mlxcel_core::astype(
+                &mlxcel_core::from_slice_f32(&[127.0; 3 * 4 * 2], &[3, 4, 2]),
+                mlxcel_core::dtype::UINT8,
+            ),
+        );
         // The shape the canonical mxfp4 checkpoint actually ships: 72 expert
         // planes with scales, no zero points, on the top-level block-float mode.
         ExpertLinear::from_weights(&no_biases, prefix, 32, 4, "mxfp4")

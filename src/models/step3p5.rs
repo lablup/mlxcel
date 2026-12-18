@@ -888,6 +888,19 @@ impl Step3p5SwitchGLU {
         let down_weight = get_weight_copy(weights, &format!("{}.down_proj.weight", prefix))?;
         let down_scales = get_weight_copy(weights, &format!("{}.down_proj.scales", prefix))?;
         let down_biases = get_weight_copy(weights, &format!("{}.down_proj.biases", prefix))?;
+        // gather_qmm throws on each non-uint32 packed plane (issue #4119).
+        for (proj, w, s) in [
+            ("gate_proj", &gate_weight, &gate_scales),
+            ("up_proj", &up_weight, &up_scales),
+            ("down_proj", &down_weight, &down_scales),
+        ] {
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                &format!("{prefix}.{proj}"),
+                w,
+                s,
+                true,
+            )?;
+        }
 
         Ok(Self {
             gate_weight,

@@ -1569,6 +1569,13 @@ fn load_switch_linear(
         validate_expert_quantization_params(&format!("{prefix}.{weight_name}"), group_size, bits)?;
         let scales = mlxcel_core::copy(weights.get(&scales_key).unwrap());
         let biases = get_weight_copy(weights, &format!("{}.{}.biases", prefix, weight_name))?;
+        // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+        crate::models::switch_layers::check_expert_plane_dtypes(
+            &format!("{prefix}.{weight_name}"),
+            &weight,
+            &scales,
+            true,
+        )?;
         Ok(SwitchLinear::Quantized {
             weight,
             scales,

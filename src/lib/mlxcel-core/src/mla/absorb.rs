@@ -55,7 +55,7 @@ use cxx::UniquePtr;
 
 use crate::ffi::{self, MlxArray};
 use crate::layers::{
-    QuantizedMultiLinear, QuantizedWeight, UnifiedLinear, check_packed_mla_weight_dtype,
+    QuantizedMultiLinear, QuantizedWeight, UnifiedLinear, check_packed_weight_dtype,
     check_packed_width_against_scales,
 };
 use crate::mla::MlaGeometry;
@@ -222,7 +222,7 @@ impl MlaAbsorbedProjections {
         // either mismatch is an MLX throw at the first decode, which crosses
         // the cxx bridge as an uncatchable abort (issue #4115). Slicing keeps
         // the last axis, so checking the source planes checks both slices.
-        check_packed_mla_weight_dtype(
+        check_packed_weight_dtype(
             "mla: quantized kv_b_proj.weight",
             ffi::array_dtype(&weight.weight),
         )?;

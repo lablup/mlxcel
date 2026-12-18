@@ -383,6 +383,42 @@ pub(crate) fn validate_expert_quantization_shapes(
     ))
 }
 
+/// Refuse a quantized expert plane whose dtypes `gather_qmm` would throw on.
+///
+/// MLX checks that the packed weight is `uint32` and, for a bias-free
+/// (block-float) plane, that the scales are `uint8`, but only inside
+/// `gather_qmm` at the first routed forward pass, where the throw crosses the
+/// cxx bridge as an uncatchable abort. Every expert loader that stores a
+/// quantized plane runs this first, so the same mistake is a load error naming
+/// the tensor (issue #4119). An affine plane keeps its float scales. Check the
+/// arrays that are stored, after any stacking or concatenation, so the check
+/// and the stored plane cannot disagree.
+///
+/// Used by: [`SwitchLinear::from_weights`] and
+///          [`SwitchLinear::from_weights_with_mode`] (through
+///          `from_stacked_parts`, which covers the per-expert stacking path),
+///          and the family-local expert loaders of DeepSeek (v1, v2, v3,
+///          v3.2), ERNIE 4.5 MoE (text and VL), EXAONE MoE, GLM-4 MoE,
+///          GLM-4 MoE Lite, gpt-oss, Hunyuan MoE, Llama 4, Qwen3-Next and
+///          Step 3.5
+pub(crate) fn check_expert_plane_dtypes(
+    prefix: &str,
+    weight: &MlxArray,
+    scales: &MlxArray,
+    has_biases: bool,
+) -> Result<(), String> {
+    let weight_name = format!("{prefix}.weight");
+    mlxcel_core::layers::check_packed_weight_dtype(&weight_name, mlxcel_core::array_dtype(weight))?;
+    if !has_biases {
+        mlxcel_core::layers::check_block_float_scales_dtype(
+            &weight_name,
+            &format!("{prefix}.scales"),
+            mlxcel_core::array_dtype(scales),
+        )?;
+    }
+    Ok(())
+}
+
 /// Insert one affine expert plane in the pre-stacked `switch_mlp` layout that
 /// mlx-community conversions ship: a `[experts, out, packed_in]` packed weight
 /// with `[experts, out, num_groups]` scales and zero points.
@@ -410,7 +446,12 @@ pub(crate) fn insert_stacked_quantized_expert_plane(
         let n = (experts * out * last) as usize;
         mlxcel_core::from_slice_f32(&vec![value; n], &[experts, out, last])
     };
-    weights.insert(format!("{prefix}.weight"), plane(packed_in, 0.0));
+    // Packed codes are uint32, as MLX packs them; the loaders refuse any other
+    // dtype (issue #4119).
+    weights.insert(
+        format!("{prefix}.weight"),
+        mlxcel_core::zeros(&[experts, out, packed_in], dtype::UINT32),
+    );
     weights.insert(format!("{prefix}.scales"), plane(num_groups, 1.0));
     weights.insert(format!("{prefix}.biases"), plane(num_groups, 0.0));
 }
@@ -1015,6 +1056,9 @@ impl SwitchLinear {
                         }
                     }
                 }
+                // Last of the plane checks, so a shape or mode problem keeps
+                // its more specific error (issue #4119).
+                check_expert_plane_dtypes(prefix, &weight, &scales, biases.is_some())?;
                 let native_global_scale = match native_global_scale {
                     Some(scale) => {
                         if inv_global_scale.is_some() {
@@ -2794,11 +2838,13 @@ pub(crate) fn expect_native_nvfp4_load<T>(
 /// no kernel runs on it.
 #[cfg(test)]
 pub(crate) fn nvfp4_expert_plane(prefix: &str) -> WeightMap {
+    // uint32 codes and uint8 E4M3 scales, as MLX packs NVFP4; the loaders
+    // refuse any other dtype for either (issue #4119).
     let mut plane = WeightMap::new();
-    for (leaf, last) in [("weight", 8), ("scales", 4)] {
+    for (leaf, last, dt) in [("weight", 8, dtype::UINT32), ("scales", 4, dtype::UINT8)] {
         plane.insert(
             format!("{prefix}.{leaf}"),
-            mlxcel_core::from_slice_f32(&vec![0.0; (3 * 4 * last) as usize], &[3, 4, last]),
+            mlxcel_core::zeros(&[3, 4, last], dt),
         );
     }
     plane
@@ -2879,6 +2925,10 @@ mod global_scale_tests;
 #[cfg(test)]
 #[path = "switch_layers_expert_shape_tests.rs"]
 mod expert_shape_tests;
+
+#[cfg(test)]
+#[path = "switch_layers_plane_dtype_tests.rs"]
+mod plane_dtype_tests;
 
 #[cfg(test)]
 #[path = "switch_layers_sorted_gather_test_support.rs"]
@@ -3472,12 +3522,10 @@ mod tests {
 
         let mut weights = WeightMap::new();
         for e in 0..3 {
+            // Packed codes are uint32, as MLX packs them (issue #4119).
             weights.insert(
                 format!("{root}.experts.{e}.gate_proj.weight"),
-                mlxcel_core::from_slice_f32(
-                    &vec![0.0; (out * packed_in) as usize],
-                    &[out, packed_in],
-                ),
+                mlxcel_core::zeros(&[out, packed_in], dtype::UINT32),
             );
             weights.insert(
                 format!("{root}.experts.{e}.gate_proj.scales"),
@@ -3640,11 +3688,12 @@ mod tests {
         // `stack_individual_experts` instead.
         let mut per_expert = WeightMap::new();
         for e in 0..3 {
-            for (leaf, last, value) in [
-                ("weight", packed_in, 0.0),
-                ("scales", num_groups, 1.0),
-                ("biases", num_groups, 0.0),
-            ] {
+            // Packed codes are uint32, as MLX packs them (issue #4119).
+            per_expert.insert(
+                format!("{root}.experts.{e}.gate_proj.weight"),
+                mlxcel_core::zeros(&[4, packed_in], dtype::UINT32),
+            );
+            for (leaf, last, value) in [("scales", num_groups, 1.0), ("biases", num_groups, 0.0)] {
                 per_expert.insert(
                     format!("{root}.experts.{e}.gate_proj.{leaf}"),
                     mlxcel_core::from_slice_f32(&vec![value; (4 * last) as usize], &[4, last]),
@@ -3715,11 +3764,16 @@ mod tests {
         // And the mirror: an affine declaration over a plane with no zero points
         // is the case that reaches `Biases must be provided for affine
         // quantization`.
+        // uint32 codes and uint8 scales, as MLX packs a block-float plane;
+        // the loader refuses any other dtype for either (issue #4119).
         let mut no_biases = WeightMap::new();
-        for (leaf, last, value) in [("weight", packed_in, 0.0), ("scales", num_groups, 1.0)] {
+        for (leaf, last, dt) in [
+            ("weight", packed_in, dtype::UINT32),
+            ("scales", num_groups, dtype::UINT8),
+        ] {
             no_biases.insert(
                 format!("{prefix}.{leaf}"),
-                mlxcel_core::from_slice_f32(&vec![value; (3 * 4 * last) as usize], &[3, 4, last]),
+                mlxcel_core::zeros(&[3, 4, last], dt),
             );
         }
         SwitchLinear::from_weights_with_mode(&no_biases, prefix, group, 4, "mxfp4")
@@ -3825,12 +3879,10 @@ mod tests {
         let mut weights = WeightMap::new();
         for e in 0..3 {
             for leaf in ["w1", "w2", "w3"] {
+                // Packed codes are uint32, as MLX packs them (issue #4119).
                 weights.insert(
                     format!("{root}.experts.{e}.{leaf}.weight"),
-                    mlxcel_core::from_slice_f32(
-                        &vec![0.0; (out * packed_in) as usize],
-                        &[out, packed_in],
-                    ),
+                    mlxcel_core::zeros(&[out, packed_in], dtype::UINT32),
                 );
                 weights.insert(
                     format!("{root}.experts.{e}.{leaf}.scales"),
