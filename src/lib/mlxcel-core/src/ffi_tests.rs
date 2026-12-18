@@ -5740,9 +5740,31 @@ fn skinny_matmul_rows_match_f32_reference() {
     }
 }
 
+/// A row of a 3-row NVFP4 product has the bytes of the 1-row product, with
+/// mixed-magnitude activations that make the summation order visible. This
+/// is a property of the CUDA kernels (#3650: the single- and multi-row
+/// `fp_qmv` kernels walk K in the same order), so the test runs on CUDA only.
+///
+/// Metal does not have it, by design of MLX's dispatch: `dispatch_qmv` sends
+/// `M >= 2` non-affine products to `qmv_wide` on every GPU generation while
+/// `M == 1` takes `qmv`, and the two reduce over K with different lane counts
+/// (issue #4109; measured on an M3 Ultra, where `MLXCEL_QMV_WIDE=0` makes both
+/// sides take `qmv` and the rows match again). Nothing on Metal assumes the
+/// property: MTP's block-vs-chain contract is measured per model by the
+/// runtime probe in `models::speculative_exactness`, which retries with
+/// `qmv_wide` off and declines MTP if the logits still differ, and batched
+/// decode is not batch-invariant on any backend (docs/CONTINUOUS_BATCHING.md).
+/// ROCm is unmeasured.
 #[test]
 fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
-    if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
+    let backend = crate::hardware::gpu_backend_kind();
+    if backend != crate::hardware::GpuBackendKind::Cuda {
+        eprintln!(
+            "skipping nvfp4_vector_and_multi_row_paths_sum_rows_identically: single- and \
+             multi-row NVFP4 products are bit-identical only on CUDA's fp_qmv kernels, not on \
+             the {} backend (Metal sends M >= 2 rows to qmv_wide and M == 1 to qmv, issue #4109)",
+            backend.display_name()
+        );
         return;
     }
     random_seed(3650);
