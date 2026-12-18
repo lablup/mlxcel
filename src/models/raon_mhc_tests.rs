@@ -229,6 +229,16 @@ fn raw(a: &MlxArray) -> Vec<u8> {
 /// Decode exactness does not rest on this: a verify block runs the compiled
 /// graphs too (see the next test).
 fn assert_same_or_close(got: &MlxArray, want: &MlxArray, what: &str) {
+    assert_eq!(
+        mlxcel_core::array_shape(got),
+        mlxcel_core::array_shape(want),
+        "{what}"
+    );
+    assert_eq!(
+        mlxcel_core::array_dtype(got),
+        mlxcel_core::array_dtype(want),
+        "{what}"
+    );
     if !cfg!(any(feature = "cuda", feature = "rocm")) {
         assert_eq!(raw(got), raw(want), "{what}");
         return;
@@ -246,6 +256,11 @@ fn assert_same_or_close(got: &MlxArray, want: &MlxArray, what: &str) {
         1.0 / 128.0
     };
     let (got, want) = (f32s(got), f32s(want));
+    // f32::max skips NaNs, and an infinite reference makes the bound infinite.
+    assert!(
+        got.iter().chain(&want).all(|v| v.is_finite()),
+        "{what}: non-finite compiled or eager value"
+    );
     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
     let worst = got
         .iter()
