@@ -538,6 +538,8 @@ fn load_switch_linear(
             .get(&biases_key)
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| format!("Weight not found: {biases_key}"))?;
+        // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+        crate::models::switch_layers::check_expert_plane_dtypes(prefix, &weight, scales, true)?;
         Ok(SwitchLinear::Quantized {
             weight,
             scales: mlxcel_core::copy(scales),

@@ -231,6 +231,62 @@ fn a_scale_plane_with_the_wrong_row_count_is_rejected() {
     assert!(err.contains("scales has 1 rows"), "{err}");
 }
 
+/// Write a two-row table whose weight and scales carry the given dtypes, with
+/// `.biases` only when `with_biases` (issue #4119).
+fn write_typed_table(dir: &Path, weight_dtype: Dtype, scales_dtype: Dtype, with_biases: bool) {
+    let weight_bytes: Vec<u8> = vec![0_u8; 2 * 8 * 4];
+    let weight = TensorView::new(weight_dtype, vec![2, 8], &weight_bytes).expect("weight view");
+    let scale_size = if scales_dtype == Dtype::U8 { 1 } else { 4 };
+    let scale_bytes: Vec<u8> = vec![0_u8; 2 * scale_size];
+    let scale = TensorView::new(scales_dtype, vec![2, 1], &scale_bytes).expect("scale view");
+    let bias_bytes = f32_bytes(&[0.0, 0.0]);
+    let mut tensors = vec![
+        ("model.layers.1.engram.embed.weight", weight),
+        ("model.layers.1.engram.embed.scales", scale),
+    ];
+    if with_biases {
+        let bias = TensorView::new(Dtype::F32, vec![2, 1], &bias_bytes).expect("bias view");
+        tensors.push(("model.layers.1.engram.embed.biases", bias));
+    }
+    safetensors::serialize_to_file(tensors, None, &dir.join("model.safetensors"))
+        .expect("serialize");
+}
+
+#[test]
+fn a_quantized_table_with_a_float_packed_weight_is_rejected() {
+    // Every lookup dequantizes the table, and MLX throws on a non-uint32
+    // packed plane mid-generation; refuse it at open instead (issue #4119).
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_typed_table(dir.path(), Dtype::F32, Dtype::F32, true);
+    let err = open_raw(dir.path()).expect_err("a float packed table must fail");
+    assert!(
+        err.contains("model.layers.1.engram.embed.weight") && err.contains("uint32"),
+        "{err}"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_typed_table(dir.path(), Dtype::U32, Dtype::F32, true);
+    open_raw(dir.path()).expect("an honest affine table must open");
+}
+
+#[test]
+fn a_bias_free_table_with_float_scales_is_rejected() {
+    let open = |dir: &Path| {
+        OffloadedEngramTable::open(dir, "model.layers.1.engram.embed", 32, 4, "mxfp4").map(|_| ())
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_typed_table(dir.path(), Dtype::U32, Dtype::F32, false);
+    let err = open(dir.path()).expect_err("float block-float scales must fail");
+    assert!(
+        err.contains("model.layers.1.engram.embed.scales") && err.contains("uint8"),
+        "{err}"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_typed_table(dir.path(), Dtype::U32, Dtype::U8, false);
+    open(dir.path()).expect("an honest mxfp4 table must open");
+}
+
 #[test]
 fn gathering_out_of_range_ids_clamps_instead_of_panicking() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();

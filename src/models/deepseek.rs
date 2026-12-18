@@ -1081,6 +1081,10 @@ impl SwitchLinear {
                     group_size,
                     bits,
                 )?;
+                // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+                crate::models::switch_layers::check_expert_plane_dtypes(
+                    prefix, &weight, &scales, true,
+                )?;
                 Self::Quantized {
                     weight,
                     scales,

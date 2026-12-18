@@ -1482,6 +1482,12 @@ pub(crate) fn decompose_kv_b_proj(
             kv_lora_rank,
             &format!("{attn_prefix}.kv_b_proj"),
         )?;
+        // dequantize throws on a non-uint32 packed plane, an uncatchable
+        // abort; refuse it as a load error instead (issue #4119).
+        mlxcel_core::layers::check_packed_weight_dtype(
+            &format!("{attn_prefix}.kv_b_proj.weight"),
+            mlxcel_core::array_dtype(&w),
+        )?;
         unsafe {
             mlxcel_core::dequantize(
                 &w,

@@ -30,9 +30,10 @@ use crate::dtype;
 ///
 /// Used by: [`super::UnifiedLinear::from_weights_with_mode`],
 ///          [`super::QuantizedEmbedding::from_weights_with_mode`],
-///          [`super::QuantizedMultiLinear::from_weights`] and `mla::absorb`'s
-///          quantized `kv_b_proj` fold (issue #4115)
-pub(crate) fn check_packed_weight_dtype(weight_name: &str, dt: i32) -> Result<(), String> {
+///          [`super::QuantizedMultiLinear::from_weights`], `mla::absorb`'s
+///          quantized `kv_b_proj` fold (issue #4115) and the MoE expert-plane
+///          loaders in the model crate (`switch_layers::check_expert_plane_dtypes`)
+pub fn check_packed_weight_dtype(weight_name: &str, dt: i32) -> Result<(), String> {
     if dt != dtype::UINT32 {
         return Err(format!(
             "unexpected {weight_name} dtype {}: a packed quantized plane must be uint32",
@@ -50,9 +51,11 @@ pub(crate) fn check_packed_weight_dtype(weight_name: &str, dt: i32) -> Result<()
 /// `.biases`, keeps its float scales and does not reach this check.
 ///
 /// Used by: [`super::UnifiedLinear::from_weights_with_mode`],
-///          [`super::QuantizedEmbedding::from_weights_with_mode`] and
-///          [`super::QuantizedMultiLinear::from_weights`]
-pub(crate) fn check_block_float_scales_dtype(
+///          [`super::QuantizedEmbedding::from_weights_with_mode`],
+///          [`super::QuantizedMultiLinear::from_weights`] and the MoE
+///          expert-plane loaders in the model crate
+///          (`switch_layers::check_expert_plane_dtypes`)
+pub fn check_block_float_scales_dtype(
     weight_name: &str,
     scales_name: &str,
     dt: i32,

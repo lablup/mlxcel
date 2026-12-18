@@ -380,6 +380,21 @@ impl OffloadedEngramTable {
                 biases.rows
             ));
         }
+        // A quantized table is dequantized on every lookup, and MLX's
+        // `dequantize` throws on a non-uint32 packed plane, or on non-uint8
+        // scales of a bias-free (block-float) one, mid-generation where the
+        // throw is an uncatchable abort. Refuse both at open (issue #4119).
+        if let Some(scales) = &scales {
+            let weight_name = format!("{prefix}.weight");
+            mlxcel_core::layers::check_packed_weight_dtype(&weight_name, weight.dtype)?;
+            if biases.is_none() {
+                mlxcel_core::layers::check_block_float_scales_dtype(
+                    &weight_name,
+                    &format!("{prefix}.scales"),
+                    scales.dtype,
+                )?;
+            }
+        }
         // A packed plane stores `dims * bits / 32` uint32 per row.
         let dims = if scales.is_some() && weight.dtype == mlxcel_core::dtype::UINT32 {
             if bits <= 0 {

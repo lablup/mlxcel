@@ -5916,7 +5916,7 @@ mod mla_plane;
 #[path = "layers_plane_dtype.rs"]
 mod plane_dtype;
 pub use mla_plane::{MlaPlaneDims, check_dense_mla_plane, check_mla_plane_dims};
-pub(crate) use plane_dtype::{check_block_float_scales_dtype, check_packed_weight_dtype};
+pub use plane_dtype::{check_block_float_scales_dtype, check_packed_weight_dtype};
 
 // MultiLinear Layer (for MLA attention: embed_q, unembed_out).
 /// MultiLinear layer for per-head linear projections.
