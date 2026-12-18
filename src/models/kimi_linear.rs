@@ -221,9 +221,10 @@ impl MultiLinear {
     /// DeepSeek V3 and its siblings use, and its resolved weight, scales,
     /// biases, `group_size`, `bits` and mode are moved into this struct. That
     /// loader owns every check on the pair `forward` hands `quantized_matmul`:
-    /// the `group_size` / `bits` bound (issue #958), the scales and biases
-    /// leading axes against the weight's (issue #4107, an out-of-bounds GPU
-    /// read otherwise), a `uint32` packed weight, the packed width against
+    /// the `group_size` / `bits` bound (issue #958) and its refusal of 1-bit
+    /// planes, the scales and biases leading axes against the weight's (issue
+    /// #4107, an out-of-bounds GPU read otherwise), a `uint32` packed weight,
+    /// the packed width against
     /// the scales width with the affine width solved from the shapes (issue
     /// #2356), a bias-free plane's `uint8` scales and block-float layout read
     /// from its shapes (issues #4061, #4110), the mode/biases pairing (issue

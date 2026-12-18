@@ -34,9 +34,8 @@ use mlxcel_core::weights::WeightMap;
 
 /// Honest 4-bit geometry: `packed_in * 32 == bits * num_groups * group_size`
 /// (8 * 32 == 4 * 1 * 64), so the positive control below is a projection MLX can
-/// actually describe. `MultiLinear` is a per-head projection rather than an
-/// expert plane, but its tensors carry the same `[heads, out, packed_in]` /
-/// `[heads, out, num_groups]` shapes the shared fixture helper builds.
+/// actually describe. [`insert_mla_plane`] builds the `[heads, out, packed_in]`
+/// / `[heads, out, num_groups]` planes from these.
 const HEADS: i32 = 3;
 const OUT: i32 = 4;
 const PACKED_IN: i32 = 8;
@@ -774,7 +773,10 @@ fn kimi_linear_multi_linear_refuses_a_packed_weight_that_is_not_uint32() {
 fn kimi_linear_multi_linear_refuses_a_packed_width_the_scales_do_not_describe() {
     let weights = mla_plane(PACKED_IN, 3, true);
     let err = refusal(&weights, GROUP_SIZE, BITS, "a packed/scales width mismatch");
-    assert!(err.contains(PREFIX), "{err}");
+    assert!(
+        err.contains(PREFIX) && err.contains("cannot derive integer bits"),
+        "{err}"
+    );
 }
 
 /// A bias-free plane is block-float, whose scales MLX requires to be `uint8`;
