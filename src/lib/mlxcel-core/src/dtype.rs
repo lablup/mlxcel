@@ -74,3 +74,23 @@ pub fn size_bytes(dtype: i32) -> Option<usize> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_maps_known_codes() {
+        assert_eq!(name(BOOL), "bool");
+        assert_eq!(name(UINT32), "uint32");
+        assert_eq!(name(FLOAT32), "float32");
+        assert_eq!(name(BFLOAT16), "bfloat16");
+        assert_eq!(name(COMPLEX64), "complex64");
+    }
+
+    #[test]
+    fn name_returns_unknown_for_unmapped_code() {
+        assert_eq!(name(-1), "unknown");
+        assert_eq!(name(9999), "unknown");
+    }
+}
