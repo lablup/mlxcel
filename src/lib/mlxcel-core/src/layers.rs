@@ -3330,8 +3330,9 @@ pub fn check_scales_leading_axes(
 /// is not `uint32`. That is not checked here, because many of this check's
 /// in-tree test fixtures still build packed weights as f32. The quantized
 /// embedding loader ([`QuantizedEmbedding::from_weights_with_mode`]) does
-/// refuse a non-`uint32` table (issue #4107), and the fixtures that reach it
-/// build `uint32` planes.
+/// refuse a non-`uint32` table (issue #4107), as does
+/// [`QuantizedMultiLinear::from_weights`] (issue #4110), and the fixtures that
+/// reach them build `uint32` planes.
 ///
 /// `label` names the tensor in the rejection message; callers pass the weight
 /// prefix so the message points at a key the reader can find in the
@@ -3410,6 +3411,51 @@ pub fn validate_quantized_packing(
              the same shape as {label}.scales ({s_shape:?}). MLX rejects a mismatch by \
              throwing, which crosses the cxx bridge as an uncatchable abort at the first \
              forward pass."
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a `QuantizedMultiLinear` plane whose packed weight width and scales
+/// width disagree at the `group_size` / `bits` it is about to be stored with.
+///
+/// A bias-free plane whose shapes name no block-float layout keeps the
+/// declared pair, which nothing else on that path checks against the shapes.
+/// MLX compares `weight.shape(-1) * 32 / bits` with
+/// `scales.shape(-1) * group_size` in `validate_quantized_input` and throws on
+/// a mismatch inside `quantized_matmul`, which crosses the cxx bridge as an
+/// uncatchable abort at the first MLA forward (issue #4110). This is the same
+/// predicate as the weight-side check in [`validate_quantized_packing`],
+/// computed in i64 so the multiply cannot wrap. An affine plane whose width was
+/// solved from the shapes, and a block-float plane whose layout was inferred
+/// from them, satisfy it by construction, so it only refuses a pair that MLX
+/// would refuse too.
+///
+/// Used by: [`QuantizedMultiLinear::from_weights`]
+fn check_multi_linear_packed_width(
+    prefix: &str,
+    w_shape: &[i32],
+    s_shape: &[i32],
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
+    // `check_scales_leading_axes` has already required both to be at least
+    // 2-D, and `validate_quantization_params` bounds `bits` above zero.
+    let (Some(&packed_in), Some(&groups)) = (w_shape.last(), s_shape.last()) else {
+        return Err(format!(
+            "{prefix}: quantized weight and scales must not be scalars"
+        ));
+    };
+    let packed_width = i64::from(packed_in) * 32 / i64::from(bits.max(1));
+    let claimed = i64::from(groups) * i64::from(group_size);
+    if packed_width != claimed {
+        return Err(format!(
+            "unexpected {prefix}.weight shape {w_shape:?}: a packed width of {packed_in} at \
+             {bits}-bit describes an input width of {packed_width}, but {prefix}.scales \
+             {s_shape:?} at group_size {group_size} describes {claimed}. MLX compares exactly \
+             these two in validate_quantized_input and throws inside quantized_matmul, which \
+             crosses the cxx bridge as an uncatchable abort at the first MLA forward rather than \
+             a load error."
         ));
     }
     Ok(())
@@ -5294,7 +5340,9 @@ impl QuantizedMultiLinear {
     /// and the declared `bits` unless the shapes solve to another loadable width
     /// (a per-path override, issue #2356). A bias-free plane is stored with the
     /// block-float layout its shapes name, and with the declared pair when they
-    /// name none (issue #4061). The stored pair is handed to
+    /// name none (issue #4061), after checking that pair against the packed
+    /// and scales widths (issue #4110). The packed weight must be `uint32`.
+    /// The stored pair is handed to
     /// `quantized_matmul` on every MLA forward, so it carries the bound itself
     /// (issue #958). It sits in the same blind spot
     /// `SwitchLinear::from_stacked_parts` did before #929: a shared quantized
@@ -5345,6 +5393,19 @@ impl QuantizedMultiLinear {
         let s_shape = ffi::array_shape(&scales);
         let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
         check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
+        // MLX's `validate_quantized_input` refuses a packed plane that is not
+        // `uint32`, and it runs inside `quantized_matmul` at the first MLA
+        // forward, where the throw crosses the cxx bridge as an uncatchable
+        // abort. Refuse it here as a load error instead (issue #4110), as
+        // `QuantizedEmbedding::from_weights_with_mode` does (issue #4107).
+        let w_dtype = ffi::array_dtype(&weight);
+        if w_dtype != crate::dtype::UINT32 {
+            return Err(format!(
+                "unexpected {weight_name} dtype {}: a packed quantized MLA projection must be \
+                 uint32",
+                crate::dtype::name(w_dtype)
+            ));
+        }
 
         // A per-path override (mlx-lm's `class_predicate` quantization, e.g.
         // the OptiQ Xing4.0 export with its MLA projections at 8 bits under a
@@ -5384,6 +5445,7 @@ impl QuantizedMultiLinear {
             let mode = infer_quantization_mode(biases.is_some(), group_size, bits);
             (mode, group_size, bits)
         });
+        check_multi_linear_packed_width(prefix, &w_shape, &s_shape, group_size, bits)?;
         // Consistent by construction with the lines above, which key the mode
         // on the same `biases.is_some()` this re-checks, so it cannot fire
         // while they stand. It is here because it is the assertion that
@@ -8801,9 +8863,8 @@ mod tests {
     /// `.biases` plane present only when the mode carries zero points.
     ///
     /// Callers pass honest geometry (`packed_in * 32 == bits * num_groups *
-    /// group_size`) even though this loader deliberately never reconciles the
-    /// declared pair against the shapes, so the fixtures do not teach a layout
-    /// MLX would reject one call later.
+    /// group_size`), which the loader checks against the stored pair (issue
+    /// #4110).
     fn mla_quantized_weights(
         prefix: &str,
         packed_in: i32,
@@ -8811,7 +8872,12 @@ mod tests {
         with_biases: bool,
     ) -> crate::weights::WeightMap {
         let mut weights = crate::weights::WeightMap::new();
-        weights.insert(format!("{prefix}.weight"), mla_plane(packed_in));
+        // MLX packs quantized words as uint32, and the loader refuses any
+        // other dtype (issue #4110).
+        weights.insert(
+            format!("{prefix}.weight"),
+            ffi::zeros(&[2, 4, packed_in], crate::dtype::UINT32),
+        );
         weights.insert(format!("{prefix}.scales"), mla_plane(num_groups));
         if with_biases {
             weights.insert(format!("{prefix}.biases"), mla_plane(num_groups));

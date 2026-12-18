@@ -210,3 +210,77 @@ fn quantized_embedding_refuses_a_packed_table_that_is_not_uint32() {
         assert!(err.contains("p.weight") && err.contains(name), "{err}");
     }
 }
+
+#[test]
+fn quantized_multi_linear_refuses_a_packed_weight_that_is_not_uint32() {
+    // Issue #4110: MLX throws on a non-uint32 packed plane inside
+    // `quantized_matmul` at the first MLA forward, as an uncatchable abort
+    // across the bridge, so the loader refuses it. Both the affine plane and a
+    // bias-free one take the guard.
+    for float in [dtype::FLOAT32, dtype::BFLOAT16] {
+        for with_biases in [true, false] {
+            let mut weights = multi_linear_plane(4, 16, 4);
+            if !with_biases {
+                weights.remove("m.biases");
+            }
+            weights.insert("m.weight".into(), ffi::zeros(&[4, 16, 8], float));
+            let err = QuantizedMultiLinear::from_weights(&weights, "m", 64, 4)
+                .err()
+                .expect("a float packed MLA plane must be refused");
+            let name = dtype::name(float);
+            assert!(err.contains("m.weight") && err.contains(name), "{err}");
+        }
+    }
+}
+
+#[test]
+fn quantized_multi_linear_checks_a_declared_pair_against_the_widths() {
+    // Issue #4110: a bias-free plane whose shapes name no block-float layout
+    // keeps the declared pair, which MLX checks against the packed and scales
+    // widths only inside `quantized_matmul`. `[4, 16, 8]` packed words at
+    // 4-bit describe 64 inputs.
+    let bias_free = |scales: crate::UniquePtr<crate::MlxArray>| {
+        let mut weights = WeightMap::new();
+        weights.insert("m.weight".into(), ffi::zeros(&[4, 16, 8], dtype::UINT32));
+        weights.insert("m.scales".into(), scales);
+        weights
+    };
+
+    // Float scales name no block-float layout: one group of 64 does not match
+    // a declared group of 32 (64 inputs vs 32), nor 8-bit (32 inputs vs 64).
+    for (group_size, bits) in [(32, 4), (64, 8)] {
+        let weights = bias_free(ffi::zeros(&[4, 16, 1], dtype::FLOAT16));
+        let err = QuantizedMultiLinear::from_weights(&weights, "m", group_size, bits)
+            .err()
+            .unwrap_or_else(|| panic!("{group_size} / {bits} must be refused against the widths"));
+        assert!(
+            err.contains("m.weight") && err.contains("m.scales"),
+            "{err}"
+        );
+    }
+
+    // Byte scales whose ratio (8 words per group of 1) names no block-float
+    // layout either: 8 groups of 64 claim 512 inputs where the weight packs 64.
+    let weights = bias_free(ffi::zeros(&[4, 16, 8], dtype::UINT8));
+    let err = QuantizedMultiLinear::from_weights(&weights, "m", 64, 4)
+        .err()
+        .expect("a declared pair the widths contradict must be refused");
+    assert!(
+        err.contains("m.weight") && err.contains("[4, 16, 8]"),
+        "{err}"
+    );
+
+    // Positive controls: a declared pair that matches the widths still loads
+    // when the backend runs its mode, and the affine plane keeps loading.
+    let weights = bias_free(ffi::zeros(&[4, 16, 2], dtype::FLOAT16));
+    let runnable = crate::hardware::QuantMode::from_mlx_name("mxfp4")
+        .map(crate::hardware::quant_mode_support)
+        == Some(crate::hardware::QuantModeSupport::Native);
+    let result = QuantizedMultiLinear::from_weights(&weights, "m", 32, 4);
+    if runnable {
+        let layer = result.expect("a matching declared pair must load");
+        assert_eq!((layer.mode, layer.group_size, layer.bits), ("mxfp4", 32, 4));
+    }
+    QuantizedMultiLinear::from_weights(&multi_linear_plane(4, 16, 4), "m", 64, 4)
+        .expect("an honest affine plane must still load");
+}
