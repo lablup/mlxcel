@@ -1,0 +1,97 @@
+// Copyright 2025-2026 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Axis-0 row gathers (`take(table, idx, 0)`, the embedding lookup) whose
+//! index is not stored in logical row-major order (issue #4118).
+//!
+//! The ROCm row-gather fast path read `idx[row]` for every output row once
+//! the index had MLX's `contiguous` flag. That flag also holds for a
+//! broadcast view, which stores fewer elements than it has, and for a
+//! column-major view, which stores them in another order. The Raon DFlash2
+//! selector gathers its predecessor codebook with the bonus token broadcast
+//! across the candidates, so the kernel read past the four-byte bonus buffer
+//! into whatever the allocator kept next to it, and faulted when that was a
+//! float. Each index below sits inside a larger buffer whose other elements
+//! are valid but wrong rows, so a kernel that walks the storage instead of
+//! the strides returns the wrong rows on every run instead of faulting
+//! sometimes. The property is backend independent; the CPU and other GPU
+//! backends run it too.
+
+use crate::ffi;
+use crate::utils::array_to_vec_f32;
+
+/// `[rows, 4]` float32 table whose row `r` holds `r * 10 + column`.
+fn table(rows: i32) -> cxx::UniquePtr<ffi::MlxArray> {
+    let data: Vec<f32> = (0..rows)
+        .flat_map(|r| (0..4).map(move |c| (r * 10 + c) as f32))
+        .collect();
+    ffi::from_slice_f32(&data, &[rows, 4])
+}
+
+/// The rows `take(table, idx, 0)` must produce for the logical index values.
+fn expected(ids: &[i32]) -> Vec<f32> {
+    ids.iter()
+        .flat_map(|&r| (0..4).map(move |c| (r * 10 + c) as f32))
+        .collect()
+}
+
+fn gathered(src: &ffi::MlxArray, idx: &ffi::MlxArray) -> Vec<f32> {
+    let out = ffi::take(src, idx, 0);
+    ffi::eval(&out);
+    array_to_vec_f32(&out)
+}
+
+/// One stored element broadcast to three rows: only row 0 may come back,
+/// never the rows 1 and 2 that follow it in the buffer.
+#[test]
+fn a_broadcast_index_gathers_its_one_row_for_every_output_row() {
+    let src = table(8);
+    let storage = ffi::from_slice_i32(&[0, 1, 2], &[3]);
+    let one = ffi::slice(&storage, &[0], &[1]);
+    let idx = ffi::broadcast_to(&one, &[3]);
+    assert_eq!(gathered(&src, &idx), expected(&[0, 0, 0]));
+}
+
+/// The selector's predecessor gather: the `[1]` bonus token reshaped to
+/// `[1, 1]`, broadcast across `k` candidates and copied (a copy of a
+/// broadcast keeps the broadcast storage). Output `[1, k, 4]`.
+#[test]
+fn the_selector_bonus_broadcast_gathers_the_bonus_row() {
+    let src = table(8);
+    let storage = ffi::from_slice_i32(&[5, 6, 7, 1], &[4]);
+    let bonus = ffi::slice(&storage, &[0], &[1]);
+    let k = 3;
+    let first = ffi::broadcast_to(&ffi::reshape(&bonus, &[1, 1]), &[1, k]);
+    let pred_ids = ffi::copy(&first);
+    assert_eq!(gathered(&src, &pred_ids), expected(&[5, 5, 5]));
+}
+
+/// A transposed index is contiguous in column-major order: the rows come
+/// back in logical order, not storage order.
+#[test]
+fn a_column_major_index_gathers_in_logical_order() {
+    let src = table(8);
+    // Storage [[0, 1], [2, 3], [4, 5]] transposed is [[0, 2, 4], [1, 3, 5]].
+    let storage = ffi::from_slice_i32(&[0, 1, 2, 3, 4, 5], &[3, 2]);
+    let idx = ffi::transpose_axes(&storage, &[1, 0]);
+    assert_eq!(gathered(&src, &idx), expected(&[0, 2, 4, 1, 3, 5]));
+}
+
+/// A dense index keeps the fast path's answer.
+#[test]
+fn a_row_contiguous_index_gathers_its_rows() {
+    let src = table(8);
+    let idx = ffi::from_slice_i32(&[7, 0, 3, -1], &[2, 2]);
+    assert_eq!(gathered(&src, &idx), expected(&[7, 0, 3, 7]));
+}

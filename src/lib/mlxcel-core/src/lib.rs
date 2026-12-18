@@ -5710,6 +5710,12 @@ mod sampling_rejection_tests;
 #[path = "sampling_topk_tests.rs"]
 mod sampling_topk_tests;
 
+// Axis-0 row gathers with a broadcast or column-major index (#4118): the
+// rows come back in logical order on every backend.
+#[cfg(test)]
+#[path = "gather_index_layout_tests.rs"]
+mod gather_index_layout_tests;
+
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
 // two-sample test against the graph sampler. GPU-only; they skip without a port.
