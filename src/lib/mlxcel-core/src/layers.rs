@@ -3421,8 +3421,9 @@ pub fn validate_quantized_packing(
 /// find in the checkpoint.
 ///
 /// Used by: [`validate_quantized_packing`] (the weight-side half of its check)
-///          and [`QuantizedMultiLinear::from_weights`] (issue #4110)
-fn check_packed_width_against_scales(
+///          [`QuantizedMultiLinear::from_weights`] (issue #4110), and the
+///          per-head slices `mla::absorb`'s quantized fold builds (issue #4115)
+pub(crate) fn check_packed_width_against_scales(
     label: &str,
     w_shape: &[i32],
     s_shape: &[i32],
@@ -5390,14 +5391,7 @@ impl QuantizedMultiLinear {
         // forward, where the throw crosses the cxx bridge as an uncatchable
         // abort. Refuse it here as a load error instead (issue #4110), as
         // `QuantizedEmbedding::from_weights_with_mode` does (issue #4107).
-        let w_dtype = ffi::array_dtype(&weight);
-        if w_dtype != crate::dtype::UINT32 {
-            return Err(format!(
-                "unexpected {weight_name} dtype {}: a packed quantized MLA projection must be \
-                 uint32",
-                crate::dtype::name(w_dtype)
-            ));
-        }
+        check_packed_mla_weight_dtype(&weight_name, ffi::array_dtype(&weight))?;
 
         // A per-path override (mlx-lm's `class_predicate` quantization, e.g.
         // the OptiQ Xing4.0 export with its MLA projections at 8 bits under a
@@ -5896,6 +5890,11 @@ impl Attention {
     }
 }
 
+#[path = "layers_mla_plane.rs"]
+mod mla_plane;
+pub(crate) use mla_plane::check_packed_mla_weight_dtype;
+pub use mla_plane::{MlaPlaneDims, check_dense_mla_plane, check_mla_plane_dims};
+
 // MultiLinear Layer (for MLA attention: embed_q, unembed_out).
 /// MultiLinear layer for per-head linear projections.
 ///
@@ -5906,8 +5905,13 @@ impl Attention {
 /// - `unembed_out`: projects attention output from latent space to V dimensions
 ///
 /// Supports both quantized and non-quantized weights.
-/// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash NGram, Bailing Hybrid,
-/// BailingMoeV3
+/// Every loader checks the plane against its config's `[heads, out, in]`
+/// with [`MultiLinear::check_dims`] or one of the loaders built on it
+/// (issue #4115).
+///
+/// Used by: DeepSeek V3, DeepSeek V3.2, DeepSeek V4 (`wo_a`), DeepSeek V4.1
+/// (`o_a_proj`), GLM4 MoE Lite, LongCat Flash NGram, Bailing Hybrid,
+/// BailingMoeV3, Omoikane
 pub enum MultiLinear {
     Quantized(QuantizedMultiLinear),
     Regular(RegularMultiLinear),
@@ -5953,6 +5957,9 @@ impl MultiLinear {
                 .get(&weight_name)
                 .map(|w| ffi::copy(w))
                 .ok_or_else(|| format!("Weight not found: {}", weight_name))?;
+            // Rank and dtype here; the config dims are the caller's to check
+            // with [`Self::check_dims`] (issue #4115).
+            check_dense_mla_plane(prefix, &weight)?;
             Ok(MultiLinear::Regular(RegularMultiLinear { weight }))
         }
     }

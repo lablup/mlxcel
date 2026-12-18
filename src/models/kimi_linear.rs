@@ -30,7 +30,7 @@ use mlxcel_core::cache::{
 };
 use mlxcel_core::dtype;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, MlaPlaneDims, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{silu, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
@@ -280,6 +280,9 @@ impl MultiLinear {
             .get(&format!("{}.weight", prefix))
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| format!("Missing MultiLinear weight: {}", prefix))?;
+        // A 1-D, 2-D or integer plane throws inside `swap_axes` / `matmul` at
+        // the first forward, uncatchably (issue #4115).
+        mlxcel_core::layers::check_dense_mla_plane(prefix, &weight)?;
 
         // The pair and the mode are inert on the dense `matmul` path, so they
         // are neither resolved nor enforced for a projection with no packing.
@@ -292,6 +295,45 @@ impl MultiLinear {
             is_quantized: false,
             mode: "affine",
         })
+    }
+}
+
+impl MultiLinear {
+    /// Check the loaded plane against the `[heads, out, in]` the config
+    /// implies, `in` unpacked at the resolved bits for a quantized plane
+    /// (issue #4115). The same check the core `MultiLinear::check_dims` runs.
+    pub(crate) fn check_dims(
+        &self,
+        prefix: &str,
+        heads: usize,
+        out: usize,
+        input: usize,
+    ) -> Result<(), String> {
+        let shape = mlxcel_core::array_shape(&self.weight);
+        let packed_bits = self.is_quantized.then_some(self.bits);
+        mlxcel_core::layers::check_mla_plane_dims(prefix, &shape, packed_bits, heads, out, input)
+    }
+
+    /// Load `{prefix}.embed_q` and `{prefix}.unembed_out` and check each
+    /// against `dims`, as the core `MultiLinear::load_mla_pair` does.
+    ///
+    /// Used by: KimiLinear, Kimi K3, GLM-5 Next
+    pub(crate) fn load_mla_pair(
+        weights: &WeightMap,
+        prefix: &str,
+        group_size: i32,
+        bits: i32,
+        dims: MlaPlaneDims,
+    ) -> Result<(Self, Self), String> {
+        let embed_prefix = format!("{prefix}.embed_q");
+        let unembed_prefix = format!("{prefix}.unembed_out");
+        let embed_q = Self::from_weights(weights, &embed_prefix, group_size, bits)?;
+        let (h, o, i) = dims.embed_q();
+        embed_q.check_dims(&embed_prefix, h, o, i)?;
+        let unembed_out = Self::from_weights(weights, &unembed_prefix, group_size, bits)?;
+        let (h, o, i) = dims.unembed_out();
+        unembed_out.check_dims(&unembed_prefix, h, o, i)?;
+        Ok((embed_q, unembed_out))
     }
 }
 
@@ -823,9 +865,18 @@ impl KimiMLAAttention {
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| format!("Missing kv_a_layernorm weight: {}", prefix))?;
 
-        let embed_q = MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), gs, bits)?;
-        let unembed_out =
-            MultiLinear::from_weights(weights, &format!("{}.unembed_out", prefix), gs, bits)?;
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
+            weights,
+            prefix,
+            gs,
+            bits,
+            MlaPlaneDims {
+                heads: config.num_attention_heads,
+                kv_lora_rank: config.kv_lora_rank,
+                qk_nope: config.qk_nope(),
+                v_head: config.v_head(),
+            },
+        )?;
         let o_proj = UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), gs, bits)?;
 
         Ok(Self {
@@ -2292,3 +2343,7 @@ mod tests;
 #[cfg(test)]
 #[path = "kimi_linear_latent_tests.rs"]
 mod latent_tests;
+
+#[cfg(test)]
+#[path = "kimi_linear_plane_dims_tests.rs"]
+mod plane_dims_tests;

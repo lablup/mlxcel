@@ -255,22 +255,18 @@ impl Mla {
                 MultiLinear::Regular(RegularMultiLinear { weight: values }),
             )
         } else {
+            // Checked after loading, so a quantized plane's input width is
+            // compared unpacked at its resolved bits (issue #4115).
             let plane = |name, out, input| {
-                let path = format!("{prefix}.{name}");
-                let key = format!("{path}.weight");
-                let w = weights.get(&key).ok_or_else(|| format!("Missing {key}"))?;
-                let shape = mx::array_shape(w);
-                if shape.len() != 3
-                    || shape[0] != heads as i32
-                    || shape[1] != out as i32
-                    || (!weights.contains_key(&format!("{path}.scales"))
-                        && shape[2] != input as i32)
-                {
-                    return Err(format!(
-                        "{key}: expected [{heads},{out},{input}] per-head matrix, got {shape:?}"
-                    ));
-                }
-                MultiLinear::from_weights(weights, &path, quant.0, quant.1)
+                MultiLinear::from_weights_checked(
+                    weights,
+                    &format!("{prefix}.{name}"),
+                    quant.0,
+                    quant.1,
+                    heads,
+                    out,
+                    input,
+                )
             };
             (
                 plane("embed_q", rank, nope)?,
