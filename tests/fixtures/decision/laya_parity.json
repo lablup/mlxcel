@@ -1,6 +1,6 @@
 {
  "generator": "mlx-vlm 0.8.1 mlx_vlm.models.laya (Laya._sequence and mlx_vlm.decision.predict)",
- "backend": "Device(gpu, 0)",
+ "metal_backend": "Device(gpu, 0) Metal, mlx 0.33.0",
  "checkpoint": "nativ-community/laya",
  "sequences": [
   {
@@ -1406,6 +1406,40 @@
      "input_tokens": 63,
      "output_tokens": 0
     }
+   },
+   "expected_metal": {
+    "model": "rl-agent",
+    "answers": {
+     "department": {
+      "type": "choice",
+      "value": "billing",
+      "probabilities": {
+       "billing": 0.9414,
+       "technical": 0.0335,
+       "sales": 0.0252
+      },
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       },
+       "confidence": 0.7604
+      }
+     },
+     "refund": {
+      "type": "bool",
+      "value": true,
+      "probability": 0.8679,
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       }
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 63,
+     "output_tokens": 0
+    }
    }
   },
   {
@@ -1573,7 +1607,103 @@
      "input_tokens": 481,
      "output_tokens": 0
     }
+   },
+   "expected_metal": {
+    "model": "rl-agent",
+    "answers": {
+     "team": {
+      "type": "choice",
+      "value": "billing",
+      "probabilities": {
+       "billing": 0.9255,
+       "technical": 0.0299,
+       "sales": 0.0446
+      },
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       },
+       "confidence": 0.7129
+      }
+     },
+     "urgency": {
+      "type": "score",
+      "value": 1.1715,
+      "probabilities": {
+       "0": 0.2171,
+       "1": 0.3944,
+       "2": 0.3886
+      },
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       },
+       "confidence": 0.0298,
+       "legend": {
+        "0": "not urgent",
+        "1": "somewhat urgent",
+        "2": {
+         "level": "critical",
+         "weight": 1.5
+        }
+       }
+      }
+     },
+     "money": {
+      "type": "choice",
+      "value": "yes [MASK]",
+      "probabilities": {
+       "yes [MASK]": 0.9453,
+       "no": 0.0547
+      },
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       },
+       "confidence": 0.6941
+      }
+     },
+     "line": {
+      "type": "choice",
+      "value": "line_01",
+      "probabilities": {
+       "line_00": 0.001,
+       "line_01": 0.754,
+       "line_02": 0.2448,
+       "line_03": 0.0,
+       "line_04": 0.0,
+       "line_05": 0.0,
+       "line_06": 0.0,
+       "line_07": 0.0,
+       "line_08": 0.0,
+       "line_09": 0.0,
+       "line_10": 0.0,
+       "line_11": 0.0
+      },
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       },
+       "confidence": 0.7721
+      }
+     },
+     "angry": {
+      "type": "bool",
+      "value": true,
+      "probability": 0.5968,
+      "metadata": {
+       "rl_agent": {
+        "act_probability": 1.0
+       }
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 481,
+     "output_tokens": 0
+    }
    }
   }
- ]
+ ],
+ "backend": "Device(gpu, 0)"
 }
