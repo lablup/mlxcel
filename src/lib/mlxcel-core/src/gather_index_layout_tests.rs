@@ -95,3 +95,47 @@ fn a_row_contiguous_index_gathers_its_rows() {
     let idx = ffi::from_slice_i32(&[7, 0, 3, -1], &[2, 2]);
     assert_eq!(gathered(&src, &idx), expected(&[7, 0, 3, 7]));
 }
+
+/// The sorted-rhs `gather_mm` segments (`M == 1`, `sorted_indices`) read one
+/// expert id per batch row from the id buffer. A `[1]` id broadcast across
+/// the batch stores one id, so reading `batch` of them took the wrong
+/// experts from the rest of the buffer. Expert `e` is the constant `e + 1`,
+/// so every output is `3 * rowsum(a)` only if each row used expert 2.
+#[test]
+fn a_broadcast_expert_id_selects_its_expert_for_every_sorted_row() {
+    let (experts, batch, k, n) = (3usize, 4usize, 64usize, 16usize);
+    let a_host: Vec<f32> = (0..batch * k).map(|i| ((i % 7) as f32) * 0.25).collect();
+    let a = ffi::from_slice_f32(&a_host, &[batch as i32, 1, k as i32]);
+    let b_host: Vec<f32> = (0..experts)
+        .flat_map(|e| std::iter::repeat_n((e + 1) as f32, k * n))
+        .collect();
+    let b = ffi::from_slice_f32(&b_host, &[experts as i32, k as i32, n as i32]);
+    // Other stored ids are valid experts, so the defect shows as wrong
+    // values instead of an out-of-range fallback.
+    let storage = ffi::from_slice_u32(&[2, 0, 1, 1], &[4]);
+    let one = ffi::slice(&storage, &[0], &[1]);
+    let ids = ffi::broadcast_to(&one, &[batch as i32]);
+    // SAFETY: both pointers are null or borrow arrays that outlive the call.
+    let out = unsafe {
+        ffi::gather_mm(
+            &a,
+            &b,
+            std::ptr::null(),
+            ids.as_ref().unwrap() as *const ffi::MlxArray,
+            true,
+        )
+    };
+    ffi::eval(&out);
+    let got = array_to_vec_f32(&out);
+    assert_eq!(got.len(), batch * n);
+    for row in 0..batch {
+        let row_sum: f32 = a_host[row * k..(row + 1) * k].iter().sum();
+        for (col, &v) in got[row * n..(row + 1) * n].iter().enumerate() {
+            let want = 3.0 * row_sum;
+            assert!(
+                (v - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "row {row} col {col}: got {v}, want {want}"
+            );
+        }
+    }
+}

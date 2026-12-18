@@ -5832,6 +5832,12 @@ mod ssm_update_parity_tests;
 #[path = "rms_norm_small_axis_tests.rs"]
 mod rms_norm_small_axis_tests;
 
+// `fast::rms_norm` over a broadcast input (#4118): the ROCm packed path
+// counts the stored rows, not the logical ones. GPU-only.
+#[cfg(test)]
+#[path = "rms_norm_broadcast_input_tests.rs"]
+mod rms_norm_broadcast_input_tests;
+
 // The wavefront rule every ROCm port table lookup applies (#2147). Pure, so
 // it runs on every backend; the device-level tests are in the root crate's
 // `tests/rocm_wave_size.rs` and `tests/rocm_wave64_port_refusal.rs`.

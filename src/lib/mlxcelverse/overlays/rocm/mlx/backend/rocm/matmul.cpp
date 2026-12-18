@@ -1679,6 +1679,17 @@ static bool try_sorted_rhs_gather_mm(
   if (!a.flags().row_contiguous) {
     return false;
   }
+  // The segments below take token i from a at i * K and expert id i from
+  // rhs_indices[i], so both must store exactly `batch` rows in order. A
+  // broadcast rhs_indices view (stride 0, as the gather_mm VJP passes back
+  // when the forward ids were broadcast) is `contiguous` but stores fewer ids,
+  // so the host copy read past it and took the wrong experts
+  // (lablup/mlxcel#4118, the same guard try_moe_segment_gather_mm has).
+  if (a.size() != static_cast<size_t>(batch) * static_cast<size_t>(K) ||
+      static_cast<size_t>(rhs_indices.size()) != static_cast<size_t>(batch) ||
+      !rhs_indices.flags().row_contiguous) {
+    return false;
+  }
 
   encoder.set_input_array(a);
   encoder.set_input_array(b);
