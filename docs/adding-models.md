@@ -392,6 +392,10 @@ does. `from_weights` also checks the tensors themselves: the packed weight must
 be `uint32`, and a bias-free plane must carry `uint8` scales whose shapes name a
 block-float layout MLX runs (mxfp4 32/4, nvfp4 16/4, mxfp8 32/8). Anything else
 is a load error, because MLX would otherwise abort at the first MLA forward.
+A family that keeps its own per-head projection type (KimiLinear's private
+`MultiLinear`, shared by Kimi K3 and GLM-5 Next) loads its quantized branch
+through `QuantizedMultiLinear::from_weights` and moves the fields over, rather
+than repeating these checks (issue #4113).
 
 What you must do yourself:
 
