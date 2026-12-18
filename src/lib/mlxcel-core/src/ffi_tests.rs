@@ -5740,33 +5740,63 @@ fn skinny_matmul_rows_match_f32_reference() {
     }
 }
 
+/// Restores the `qmv_wide` switch a test turned off. The flag is process-wide
+/// and is read at eval time, so the guard must outlive every eval of the
+/// products it pins.
+struct QmvWideRestore {
+    previous: bool,
+}
+
+impl QmvWideRestore {
+    fn narrow() -> Self {
+        let previous = qmv_wide_enabled();
+        set_qmv_wide(false);
+        Self { previous }
+    }
+}
+
+impl Drop for QmvWideRestore {
+    fn drop(&mut self) {
+        set_qmv_wide(self.previous);
+    }
+}
+
 /// A row of a 3-row NVFP4 product has the bytes of the 1-row product, with
-/// mixed-magnitude activations that make the summation order visible. This
-/// is a property of the CUDA kernels (#3650: the single- and multi-row
-/// `fp_qmv` kernels walk K in the same order), so the test runs on CUDA only.
+/// mixed-magnitude activations that make the summation order visible.
 ///
-/// Metal does not have it, by design of MLX's dispatch: `dispatch_qmv` sends
-/// `M >= 2` non-affine products to `qmv_wide` on every GPU generation while
+/// On CUDA this is a property of the kernels (#3650: the single- and
+/// multi-row `fp_qmv` kernels walk K in the same order) and holds as shipped.
+///
+/// On Metal it holds only with `qmv_wide` off, so the test runs there under
+/// that switch. By default `dispatch_qmv` sends `M >= 2` nvfp4 products
+/// without a global scale to `qmv_wide` on every GPU generation while
 /// `M == 1` takes `qmv`, and the two reduce over K with different lane counts
-/// (issue #4109; measured on an M3 Ultra, where `MLXCEL_QMV_WIDE=0` makes both
-/// sides take `qmv` and the rows match again). Nothing on Metal assumes the
-/// property: MTP's block-vs-chain contract is measured per model by the
-/// runtime probe in `models::speculative_exactness`, which retries with
-/// `qmv_wide` off and declines MTP if the logits still differ, and batched
-/// decode is not batch-invariant on any backend (docs/CONTINUOUS_BATCHING.md).
-/// ROCm is unmeasured.
+/// (issue #4109; measured on an M3 Ultra). No Metal path assumes the default
+/// state is row-identical: MTP's block-vs-chain contract is measured per
+/// model by the runtime probe in `models::speculative_exactness`, which
+/// retries with `qmv_wide` off and declines MTP if the logits still differ,
+/// and batched decode is not batch-invariant on any backend
+/// (docs/CONTINUOUS_BATCHING.md). The narrow state is what that retry and
+/// `row_invariant::linear_whole_block` (with `MLXCEL_QMV_WIDE=0`) rely on,
+/// and this test pins it for nvfp4. ROCm and the CPU backend are unmeasured
+/// and skip.
 #[test]
 fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
-    let backend = crate::hardware::gpu_backend_kind();
-    if backend != crate::hardware::GpuBackendKind::Cuda {
-        eprintln!(
-            "skipping nvfp4_vector_and_multi_row_paths_sum_rows_identically: single- and \
-             multi-row NVFP4 products are bit-identical only on CUDA's fp_qmv kernels, not on \
-             the {} backend (Metal sends M >= 2 rows to qmv_wide and M == 1 to qmv, issue #4109)",
-            backend.display_name()
-        );
-        return;
-    }
+    use crate::hardware::{GpuBackendKind, gpu_backend_kind};
+    let backend = gpu_backend_kind();
+    let _narrow = match backend {
+        GpuBackendKind::Cuda => None,
+        GpuBackendKind::Metal => Some(QmvWideRestore::narrow()),
+        _ => {
+            eprintln!(
+                "skipping nvfp4_vector_and_multi_row_paths_sum_rows_identically: row \
+                 bit-identity of NVFP4 products is measured only on CUDA and on Metal with \
+                 qmv_wide off, not on the {} backend (issue #4109)",
+                backend.display_name()
+            );
+            return;
+        }
+    };
     random_seed(3650);
     let (group_size, bits, mode) = (16, 4, "nvfp4");
     let n = 512;
