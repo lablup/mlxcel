@@ -33,7 +33,11 @@
 //! mlx-vlm on Metal (#4122). mlx-vlm itself moves by up to 5.8e-3 between the
 //! two on the mixed request (`line`), so the CUDA answers cannot bound a
 //! Metal run at 1e-3. Against its own backend's answers mlxcel stays within
-//! 3e-4 on Metal. Other backends compare against the CUDA answers.
+//! 3e-4 on Metal. Other backends (ROCm, CPU-only builds) have no answers of
+//! their own and compare against the CUDA answers. To refresh both sets, run
+//! `tests/fixtures/decision/generate_laya_fixture.py` on CUDA and then on
+//! Apple Silicon: each run rewrites its own backend's answers and keeps the
+//! other's.
 //!
 //! The mixed request is the sensitive one: long rows, and the `11+` bucket's
 //! temperature (0.1, clamped to 0.5) doubles every logit gap. With the erf
@@ -72,19 +76,23 @@ const HALF_ULP4: f64 = 5e-5;
 /// held to `tolerance`.
 ///
 /// The value is `sum(i * p_i)` over the level indices `0..n` (the levels'
-/// `weight` metadata does not enter it, see `Answer::score`). Both sides sum
-/// their probabilities to one, so the differences `d_i` sum to zero and
-/// `sum(i * d_i) = sum((i - c) * d_i)` for any `c`; with `c = (n - 1) / 2`,
-/// `|i - c| <= (n - 1) / 2`, so the value moves by at most
-/// `(n - 1) / 2 * sum|d_i|`. The test sees probabilities rounded to four
+/// `weight` metadata does not enter it, see `Answer::score`). Write the
+/// difference as `sum(i * d_i) = sum(T_k)` over `k = 1..n - 1`, where
+/// `T_k = sum(d_i for i >= k)` is a tail sum. Both sides sum their
+/// probabilities to one, so the `d_i` sum to zero and `T_k` is also minus the
+/// head sum `sum(d_i for i < k)`; hence `|T_k| <= min(k, n - k) * |d|max`, and
+/// the value moves by at most `sum(min(k, n - k)) * |d|max =
+/// floor(n * n / 4) * |d|max`. The bound is attained (`+|d|` on the top half
+/// of the levels, `-|d|` on the bottom half), so it is the tightest the
+/// probability bound allows. The test sees probabilities rounded to four
 /// places, so each unrounded `|d_i|` is at most `tolerance + 2 * HALF_ULP4`,
 /// and both values are rounded too. For the three-level fixture score at
-/// 1e-3 the bound is 3.4e-3. A probability-consistent value cannot exceed it,
+/// 1e-3 the bound is 2.3e-3. A probability-consistent value cannot exceed it,
 /// while a wrong formula (weights applied, levels misindexed) moves the value
 /// by tenths, so the check still catches the computation.
 fn score_value_tolerance(levels: usize, tolerance: f64) -> f64 {
-    let span = levels.saturating_sub(1) as f64 / 2.0;
-    span * levels as f64 * (tolerance + 2.0 * HALF_ULP4) + 2.0 * HALF_ULP4
+    let span = (levels * levels / 4) as f64;
+    span * (tolerance + 2.0 * HALF_ULP4) + 2.0 * HALF_ULP4
 }
 
 /// The fixture's answers for the backend this binary runs on: mlx-vlm's
@@ -163,12 +171,14 @@ fn laya_matches_mlx_vlm_on_the_published_checkpoint() {
     }
 }
 
-/// The score bound is the level span times the summed probability bound,
-/// plus rounding: 3.4e-3 for three levels at 1e-3, and a two-level score
-/// (one step) gets `2 * (1e-3 + 1e-4) / 2 + 1e-4`.
+/// The score bound is `floor(n * n / 4)` times the per-level probability
+/// bound, plus rounding: 2.3e-3 for three levels at 1e-3 (`+d` on the top
+/// level and `-d` on the bottom one move the value by `2d`), 1.2e-3 for a
+/// two-level score (one step), and 4.5e-3 for four levels.
 #[test]
 fn score_value_tolerance_follows_the_level_span() {
-    assert!((score_value_tolerance(3, TOLERANCE) - 3.4e-3).abs() < 1e-12);
+    assert!((score_value_tolerance(3, TOLERANCE) - 2.3e-3).abs() < 1e-12);
+    assert!((score_value_tolerance(4, TOLERANCE) - 4.5e-3).abs() < 1e-12);
     assert!((score_value_tolerance(2, TOLERANCE) - 1.2e-3).abs() < 1e-12);
     assert!((score_value_tolerance(1, TOLERANCE) - 1e-4).abs() < 1e-12);
 }

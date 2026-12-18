@@ -149,6 +149,10 @@ requests = [
     },
 ]
 metal = mx.metal.is_available()
+if mx.default_device().type != mx.gpu:
+    # A CPU run has no answer set of its own (and overflows f16 on the mixed
+    # request), so it must not be written under the CUDA key.
+    sys.exit(f"{mx.default_device()} is not a GPU; run on CUDA or Metal")
 key, backend_key = ("expected_metal", "metal_backend") if metal else ("expected", "backend")
 other, other_backend = ("expected", "backend") if metal else ("expected_metal", "metal_backend")
 try:
