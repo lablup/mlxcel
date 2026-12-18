@@ -28,7 +28,8 @@
 //! so the final emission sends it, #4084), Granite 3.x `<|tool_call|>[{..}]`
 //! lists (#4018), Qwen3-Coder
 //! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
-//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Inkling streams the object-valued
+//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205), also in the V3.2
+//! `<｜DSML｜function_calls>` block (#4123). Inkling streams the object-valued
 //! args member of framed invoke messages. Every other format
 //! produces no events, and the routes emit its calls in one shot as before.
 //!
@@ -56,7 +57,7 @@ use self::dsml::DsmlState;
 use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
-use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::deepseek_v4::{DSML_BLOCKS, DSML_MAX_INPUT_BYTES, capped_prefix};
 use super::granite_native::{BlockEnd, ENCLOSING_BLOCKS, PRECEDING_OPENERS, TOOL_CALL_LIST};
 use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
@@ -447,7 +448,8 @@ impl IncrementalToolCallStreamer {
             let mode = std::mem::replace(&mut self.mode, Mode::Done);
             let thinking = matches!(mode, Mode::Thinking { .. });
             let dsml_region = matches!(mode, Mode::Dsml(_))
-                || matches!(mode, Mode::SkipUntil { marker } if marker == DSML_BLOCK_CLOSE);
+                || matches!(mode, Mode::SkipUntil { marker }
+                    if DSML_BLOCKS.iter().any(|(_, close)| *close == marker));
             let (mode, progress) = self.step(mode, &input[pos..]);
             if !thinking
                 && !matches!(mode, Mode::Thinking { .. })
@@ -609,6 +611,7 @@ impl IncrementalToolCallStreamer {
             Mode::Mistral(state) => mistral::step_mistral(self, state, s),
             Mode::Qwen(state) => qwen::step_qwen(self, state, s),
             Mode::Dsml(state) => {
+                let close = state.close;
                 let prefix = capped_prefix(s, self.dsml_bytes_left);
                 if !prefix.is_empty() {
                     let result = dsml::step_dsml(self, state, prefix);
@@ -617,12 +620,7 @@ impl IncrementalToolCallStreamer {
                     }
                 }
                 // No further header or invoke close can fit in the budget.
-                (
-                    Mode::SkipUntil {
-                        marker: DSML_BLOCK_CLOSE,
-                    },
-                    Progress::Consumed(0),
-                )
+                (Mode::SkipUntil { marker: close }, Progress::Consumed(0))
             }
             Mode::Done => (Mode::Done, Progress::Consumed(s.len())),
         }
@@ -760,7 +758,7 @@ impl IncrementalToolCallStreamer {
             let open_to = |f: Family| {
                 self.family.is_none_or(|locked| locked == f) && !self.locked_out.contains(&f)
             };
-            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(5);
+            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(6);
             if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
                 openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
             }
@@ -776,13 +774,15 @@ impl IncrementalToolCallStreamer {
             if open_to(Family::Llama3) {
                 openers.push((PYTHON_TAG, Mode::List(json_call::ListState::python_tag())));
             }
-            // Only a `<` can start the DSML opener, so the state is not
-            // allocated for every other character of visible text.
+            // Only a `<` can start a DSML opener, and a state is allocated
+            // only for a spelling the text can still become.
             if b == b'<' && open_to(Family::DeepSeekV4) {
-                openers.push((
-                    super::deepseek_v4::DSML_BLOCK_OPEN,
-                    Mode::Dsml(Box::default()),
-                ));
+                for (open, close) in DSML_BLOCKS {
+                    if prefix_state(rest, open) == Prefix::No {
+                        continue;
+                    }
+                    openers.push((open, Mode::Dsml(Box::new(dsml::DsmlState::new(close)))));
+                }
             }
             // A Mistral model may write prose before `[TOOL_CALLS]`; the
             // marker opens its calls until another family's opener has come
@@ -1059,3 +1059,7 @@ fn step_skip_to_any(
 #[cfg(test)]
 #[path = "incremental_tests.rs"]
 mod incremental_tests;
+
+#[cfg(test)]
+#[path = "incremental_dsml_v32_tests.rs"]
+mod incremental_dsml_v32_tests;

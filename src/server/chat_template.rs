@@ -1020,10 +1020,26 @@ impl ChatTemplateProcessor {
     /// template identity is enough to select ATEM without relying on route-
     /// local parser ordering. The native DeepSeek-V4 encoder teaches the
     /// model DSML, so an attached encoder selects `deepseek_v4` (#3205), the
-    /// analogue of mlx-vlm's processor-declared `tool_parser_type`.
+    /// analogue of mlx-vlm's processor-declared `tool_parser_type`. The
+    /// native `deepseek_v32` template teaches DSML too and selects the same
+    /// parser (#4123).
     pub fn default_tool_call_format(&self) -> Option<ToolCallFormat> {
-        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
-        tool_calls::infer_default_tool_call_format(None, model_type, Some(&self.template))
+        tool_calls::infer_default_tool_call_format(
+            None,
+            self.native_dsml_model_type(),
+            Some(&self.template),
+        )
+    }
+
+    /// The model type whose native renderer teaches DSML tool calls, if one
+    /// renders this processor's prompts.
+    fn native_dsml_model_type(&self) -> Option<&'static str> {
+        if self.deepseek_v4.is_some() {
+            return Some("deepseek_v4");
+        }
+        match self.native_template? {
+            super::chat_template_type::NativeChatTemplate::DeepSeekV32 => Some("deepseek_v32"),
+        }
     }
 
     /// Resolve a tool-call format while preserving an explicit operator choice.
@@ -1031,8 +1047,12 @@ impl ChatTemplateProcessor {
         &self,
         explicit: Option<ToolCallFormat>,
     ) -> Option<ToolCallFormat> {
-        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
-        tool_calls::resolve_tool_call_format(explicit, None, model_type, Some(&self.template))
+        tool_calls::resolve_tool_call_format(
+            explicit,
+            None,
+            self.native_dsml_model_type(),
+            Some(&self.template),
+        )
     }
 
     /// The tool-call format a forced `tool_choice` (`"required"` or a named
@@ -1048,7 +1068,7 @@ impl ChatTemplateProcessor {
     pub fn forced_tool_call_format(&self) -> Option<ToolCallFormat> {
         // DSML has no JSON wire shape to force, and the template the marker
         // scan read is not the one this request renders with (#3205).
-        if self.deepseek_v4.is_some() {
+        if self.deepseek_v4.is_some() || self.native_dsml_model_type().is_some() {
             return None;
         }
         self.forced_tool_call_format

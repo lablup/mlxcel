@@ -27,6 +27,11 @@
 //! with DeepSeek-V4 (`format_template`, `encode_arguments_to_dsml`, the token
 //! spellings) come from [`super::deepseek_v4_chat`].
 //!
+//! The model answers with the `<｜DSML｜function_calls>` block taught here.
+//! `tool_calls::deepseek_v4` parses it (the V4 grammar in a differently named
+//! block), and the processor selects that format for this template
+//! (`ChatTemplateProcessor::default_tool_call_format`).
+//!
 //! Deliberate differences from the reference, each where the reference would
 //! raise or print Python-specific text:
 //!

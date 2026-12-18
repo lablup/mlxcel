@@ -38,7 +38,9 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN};
+use super::deepseek_v4::{
+    DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN, DSML_V32_BLOCK_CLOSE, DSML_V32_BLOCK_OPEN,
+};
 use super::formats::parse_hermes_json;
 pub(super) use super::json_calls::opens_value;
 use super::json_calls::{ArgsKey, cut_off_call, leading_value_is_call, list_parts, value_end};
@@ -83,7 +85,7 @@ pub(super) enum BlockEnd {
 /// Other families' call blocks the stream filter enters, and where each
 /// ends. The filter reads a `<|tool_call|>` inside one as that block's
 /// payload, not as a Granite list.
-pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
+pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 9] = [
     ("<tool_call>", BlockEnd::Marker("</tool_call>")),
     ("<|python_tag|>", BlockEnd::JsonValue),
     ("<|tool_call>", BlockEnd::Marker("<tool_call|>")),
@@ -96,6 +98,7 @@ pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
         BlockEnd::Marker("</longcat_tool_call>"),
     ),
     (DSML_BLOCK_OPEN, BlockEnd::Marker(DSML_BLOCK_CLOSE)),
+    (DSML_V32_BLOCK_OPEN, BlockEnd::Marker(DSML_V32_BLOCK_CLOSE)),
     (
         "<|tool_calls_section_begin|>",
         BlockEnd::Marker("<|tool_calls_section_end|>"),

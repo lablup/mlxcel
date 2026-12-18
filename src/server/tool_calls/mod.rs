@@ -77,9 +77,11 @@ pub fn infer_default_tool_call_format(
         || template_source.is_some_and(template_uses_minicpm5_tools)
     {
         Some(ToolCallFormat::MiniCPM5)
-    } else if model_type == Some("deepseek_v4") {
+    } else if matches!(model_type, Some("deepseek_v4" | "deepseek_v32")) {
         // The native DeepSeek-V4 encoder teaches the model DSML (#3205); the
-        // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`.
+        // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`. The
+        // native DeepSeek-V3.2 template teaches the same invokes in a
+        // `function_calls` block, which the same parser reads (#4123).
         Some(ToolCallFormat::DeepSeekV4)
     } else if template_source.is_some_and(|t| {
         t.contains("macro flint_text(") && t.contains("<arg_key>") && t.contains("<arg_value>")

@@ -33,7 +33,7 @@
 //!
 //! Used by: tool_calls::stream_filter
 
-use super::super::deepseek_v4::DSML_INVOKE_OPEN;
+use super::super::deepseek_v4::{DSML_BLOCKS, DSML_INVOKE_OPEN};
 use super::super::formats::{MINICPM5_FN_CLOSE, MINICPM5_FN_OPEN};
 use super::super::wrapper_tags::{
     GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
@@ -82,6 +82,11 @@ pub(super) fn block_close(marker: &str, action: DelimiterAction) -> Option<&'sta
         DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(WRAP_CLOSE),
         DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(MINIMAX_BLOCK_CLOSE),
         DelimiterAction::EnterMinimaxInvoke => Some(INVOKE_CLOSE),
+        // Either DSML block spelling ends at its own close (#4123).
+        DelimiterAction::EnterToolCall => DSML_BLOCKS
+            .iter()
+            .find(|(open, _)| *open == marker)
+            .map(|&(_, close)| close),
         DelimiterAction::EnterMiniCPM5Function => Some(MINICPM5_FN_CLOSE),
         _ => None,
     }
