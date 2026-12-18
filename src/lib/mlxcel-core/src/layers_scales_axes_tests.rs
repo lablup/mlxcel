@@ -19,7 +19,10 @@
 //! check (issue #3568): its lookup gathers `scales` and `biases` rows by token
 //! id, and its tied head indexes `scales` by output row in qmv.
 
-use super::{QuantizedEmbedding, UnifiedEmbedding, UnifiedLinear, check_scales_leading_axes};
+use super::{
+    QuantizedEmbedding, QuantizedMultiLinear, UnifiedEmbedding, UnifiedLinear,
+    check_scales_leading_axes,
+};
 use crate::{dtype, ffi, weights::WeightMap};
 
 /// A 4-bit affine plane: `[64, 8]` packed words describe 64 inputs, one group
@@ -133,4 +136,77 @@ fn block_float_embedding_checks_scales_rows_without_biases() {
         .err()
         .expect("short block-float scales must be refused");
     assert!(err.contains("p.scales") && err.contains("[16, 2]"), "{err}");
+}
+
+/// A 4-bit affine MLA multi-linear plane: 4 heads of `[16, 8]` packed words,
+/// one group of 64 inputs per row, with `scale_heads` x `scale_rows` scales and
+/// `bias_heads` x `scale_rows` biases.
+fn multi_linear_plane(scale_heads: i32, scale_rows: i32, bias_heads: i32) -> WeightMap {
+    let mut weights = WeightMap::new();
+    weights.insert("m.weight".into(), ffi::zeros(&[4, 16, 8], dtype::UINT32));
+    weights.insert(
+        "m.scales".into(),
+        ffi::zeros(&[scale_heads, scale_rows, 1], dtype::FLOAT16),
+    );
+    weights.insert(
+        "m.biases".into(),
+        ffi::zeros(&[bias_heads, scale_rows, 1], dtype::FLOAT16),
+    );
+    weights
+}
+
+#[test]
+fn quantized_multi_linear_refuses_short_scales_leading_axes() {
+    // Issue #4107: the MLA `embed_q` / `unembed_out` loader skipped the check,
+    // so a short head or row axis loaded and qmv read past the scales buffer.
+    let err = QuantizedMultiLinear::from_weights(&multi_linear_plane(4, 8, 4), "m", 64, 4)
+        .err()
+        .expect("short scales rows must be refused");
+    assert!(
+        err.contains("m.scales") && err.contains("[4, 8, 1]"),
+        "{err}"
+    );
+    assert!(err.contains("[4, 16, 8]"), "{err}");
+
+    let err = QuantizedMultiLinear::from_weights(&multi_linear_plane(2, 16, 2), "m", 64, 4)
+        .err()
+        .expect("short scales heads must be refused");
+    assert!(
+        err.contains("m.scales") && err.contains("[2, 16, 1]"),
+        "{err}"
+    );
+
+    let layer = QuantizedMultiLinear::from_weights(&multi_linear_plane(4, 16, 4), "m", 64, 4)
+        .expect("a well-formed plane still loads");
+    assert_eq!((layer.group_size, layer.bits), (64, 4));
+}
+
+#[test]
+fn quantized_multi_linear_refuses_biases_that_differ_from_scales() {
+    let err = QuantizedMultiLinear::from_weights(&multi_linear_plane(4, 16, 2), "m", 64, 4)
+        .err()
+        .expect("short biases must be refused");
+    assert!(
+        err.contains("m.biases") && err.contains("[2, 16, 1]"),
+        "{err}"
+    );
+}
+
+#[test]
+fn quantized_embedding_refuses_a_packed_table_that_is_not_uint32() {
+    // Issue #4107: MLX throws on a non-uint32 packed table at the first lookup,
+    // as an uncatchable abort across the bridge, so the loader refuses it.
+    for float in [dtype::FLOAT32, dtype::BFLOAT16] {
+        let mut weights = affine_plane(64);
+        weights.insert("p.weight".into(), ffi::zeros(&[64, 8], float));
+        let err = QuantizedEmbedding::from_weights_with_mode(&weights, "p", 64, 4, "affine")
+            .err()
+            .expect("a float packed table must be refused");
+        let name = dtype::name(float);
+        assert!(err.contains("p.weight") && err.contains(name), "{err}");
+        let err = UnifiedEmbedding::from_weights(&weights, "p", 64, 4)
+            .err()
+            .expect("a float packed table must be refused through the auto-detecting loader");
+        assert!(err.contains("p.weight") && err.contains(name), "{err}");
+    }
 }

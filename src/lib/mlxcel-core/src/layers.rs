@@ -428,6 +428,18 @@ impl QuantizedEmbedding {
         // (issue #3568, the embedding half of #3457).
         let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
         check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
+        // MLX's `validate_quantized_input` refuses a packed plane that is not
+        // `uint32`, and it runs at the first lookup or tied-head matmul, where
+        // the throw crosses the cxx bridge as an uncatchable abort. Refuse it
+        // here as a load error instead (issue #4107).
+        let w_dtype = ffi::array_dtype(&weight);
+        if w_dtype != crate::dtype::UINT32 {
+            return Err(format!(
+                "unexpected {weight_name} dtype {}: a packed quantized embedding table must be \
+                 uint32",
+                crate::dtype::name(w_dtype)
+            ));
+        }
         let layout = reconcile_quantization_layout_logged(
             &w_shape, &s_shape, group_size, bits, mode, prefix,
         )?;
@@ -3255,7 +3267,8 @@ pub struct QuantizedTensorShapes<'a> {
 ///          [`UnifiedLinear::from_weights_with_mode`],
 ///          [`QuantizedEmbedding::from_weights_with_mode`] (and so
 ///          `QuantizedEmbedding::from_weights` and
-///          `UnifiedEmbedding::from_weights`), SwitchLayers
+///          `UnifiedEmbedding::from_weights`),
+///          [`QuantizedMultiLinear::from_weights`], SwitchLayers
 ///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
 ///          (`check_scales_match_weight`) and Lille130mShapes
 ///          (`check_packing`, which also covers the quantized embedding)
@@ -3314,9 +3327,11 @@ pub fn check_scales_leading_axes(
 /// leading axes are required to agree between weight and scales.
 ///
 /// Not covered: `validate_quantized_input` also rejects a `weight` whose dtype
-/// is not `uint32`. That is deliberately not checked here, because the in-tree
-/// test fixtures build packed weights as f32 and a dtype guard would reject them
-/// while a real checkpoint never trips it.
+/// is not `uint32`. That is not checked here, because many of this check's
+/// in-tree test fixtures still build packed weights as f32. The quantized
+/// embedding loader ([`QuantizedEmbedding::from_weights_with_mode`]) does
+/// refuse a non-`uint32` table (issue #4107), and the fixtures that reach it
+/// build `uint32` planes.
 ///
 /// `label` names the tensor in the rejection message; callers pass the weight
 /// prefix so the message points at a key the reader can find in the
@@ -5322,6 +5337,15 @@ impl QuantizedMultiLinear {
         // `infer_quantization_mode` keys on.
         let biases = weights.get(&biases_name).map(|w| ffi::copy(w));
 
+        // Before the width solve and layout inference, which read the last
+        // axis only: `quantized_matmul` indexes `scales` (and `biases`) by
+        // head and output row, so a short leading axis on either plane reads
+        // past its buffer on the GPU (issue #4107).
+        let w_shape = ffi::array_shape(&weight);
+        let s_shape = ffi::array_shape(&scales);
+        let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
+        check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
+
         // A per-path override (mlx-lm's `class_predicate` quantization, e.g.
         // the OptiQ Xing4.0 export with its MLA projections at 8 bits under a
         // 4-bit default, issue #2356) stores an affine plane at a width the
@@ -5329,13 +5353,8 @@ impl QuantizedMultiLinear {
         // as `UnifiedLinear` does, instead of handing `quantized_matmul` a pair
         // it aborts on. A plane that matches the declared width keeps it.
         let bits = if biases.is_some() {
-            let solved = infer_quantization_bits(
-                &ffi::array_shape(&weight),
-                &ffi::array_shape(&scales),
-                group_size,
-                bits,
-            )
-            .map_err(|e| format!("{prefix}: {e}"))?;
+            let solved = infer_quantization_bits(&w_shape, &s_shape, group_size, bits)
+                .map_err(|e| format!("{prefix}: {e}"))?;
             if solved != bits {
                 tracing::warn!(
                     target: "mlxcel::quant",
@@ -8398,7 +8417,12 @@ mod tests {
         let plane = |last: i32| ffi::from_slice_f32(&vec![0.0; (4 * last) as usize], &[4, last]);
         let embed_weights = || {
             let mut weights = WeightMap::new();
-            weights.insert("embed.weight".to_string(), plane(8));
+            // MLX packs quantized words as uint32, and the embedding loader
+            // refuses any other dtype (issue #4107).
+            weights.insert(
+                "embed.weight".to_string(),
+                ffi::zeros(&[4, 8], crate::dtype::UINT32),
+            );
             weights.insert("embed.scales".to_string(), plane(1));
             weights.insert("embed.biases".to_string(), plane(1));
             weights
@@ -8711,7 +8735,12 @@ mod tests {
         // Honest affine 4-bit geometry: 8 * 32 == 4 * 1 * 64.
         let plane = |last: i32| ffi::from_slice_f32(&vec![0.0; (4 * last) as usize], &[4, last]);
         let mut affine = crate::weights::WeightMap::new();
-        affine.insert("q_proj.weight".to_string(), plane(8));
+        // uint32, as MLX packs it: the embedding loader refuses any other
+        // packed dtype (issue #4107).
+        affine.insert(
+            "q_proj.weight".to_string(),
+            ffi::zeros(&[4, 8], crate::dtype::UINT32),
+        );
         affine.insert("q_proj.scales".to_string(), plane(1));
         affine.insert("q_proj.biases".to_string(), plane(1));
 
