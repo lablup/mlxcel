@@ -3417,9 +3417,7 @@ pub fn validate_quantized_packing(
 /// find in the checkpoint.
 ///
 /// Used by: [`validate_quantized_packing`] (the weight-side half of its check)
-///          and [`QuantizedMultiLinear::from_weights`], whose bias-free plane
-///          keeps the declared pair when its shapes name no block-float layout
-///          and nothing else on that path checks it (issue #4110)
+///          and [`QuantizedMultiLinear::from_weights`] (issue #4110)
 fn check_packed_width_against_scales(
     label: &str,
     w_shape: &[i32],
@@ -5327,9 +5325,9 @@ impl QuantizedMultiLinear {
     /// For an affine plane this loader stores the declared `group_size` verbatim
     /// and the declared `bits` unless the shapes solve to another loadable width
     /// (a per-path override, issue #2356). A bias-free plane is stored with the
-    /// block-float layout its shapes name, and with the declared pair when they
-    /// name none (issue #4061), after checking that pair against the packed
-    /// and scales widths (issue #4110). The packed weight must be `uint32`.
+    /// block-float layout its shapes name (issue #4061); one whose scales are
+    /// not `uint8`, or whose shapes name no layout MLX has a kernel for, is
+    /// refused (issue #4110). The packed weight must be `uint32`.
     /// The stored pair is handed to
     /// `quantized_matmul` on every MLA forward, so it carries the bound itself
     /// (issue #958). It sits in the same blind spot
@@ -5423,16 +5421,39 @@ impl QuantizedMultiLinear {
             bits
         };
         // A bias-free plane's shapes name its block-float layout, whatever pair
-        // is declared, as in `UnifiedLinear::from_weights`. Shapes that name
-        // none keep the declared pair.
-        let inferred = match &biases {
-            Some(_) => None,
-            None => infer_plane_block_float_layout(&weight, &scales),
+        // is declared, as in `UnifiedLinear::from_weights`. A bias-free plane
+        // whose shapes name none is refused rather than run at the declared
+        // pair: MLX's `validate_mode_with_type` throws "Scale type must be
+        // uint8" for any block-float plane whose scales are not uint8, and the
+        // only block-float kernels MLX instantiates are mxfp4 (32, 4), nvfp4
+        // (16, 4) and mxfp8 (32, 8), each of which the ratio rule recognises.
+        // Either way the declared pair would reach `quantized_matmul` and abort
+        // uncatchably at the first MLA forward (issue #4110).
+        let (mode, group_size, bits) = if biases.is_some() {
+            (
+                infer_quantization_mode(true, group_size, bits),
+                group_size,
+                bits,
+            )
+        } else {
+            let s_dtype = ffi::array_dtype(&scales);
+            if s_dtype != crate::dtype::UINT8 {
+                return Err(format!(
+                    "unexpected {scales_name} dtype {}: {weight_name} ships no .biases plane, \
+                     so it is block-float, whose scales MLX requires to be uint8; it throws \
+                     \"Scale type must be uint8\" inside quantized_matmul, an uncatchable abort \
+                     at the first forward rather than a load error",
+                    crate::dtype::name(s_dtype)
+                ));
+            }
+            infer_plane_block_float_layout(&weight, &scales).ok_or_else(|| {
+                format!(
+                    "{weight_name} {w_shape:?} and {scales_name} {s_shape:?} describe no \
+                     block-float layout MLX runs: a bias-free plane must pack 2 (nvfp4), 4 \
+                     (mxfp4) or 8 (mxfp8) words per scale group"
+                )
+            })?
         };
-        let (mode, group_size, bits) = inferred.unwrap_or_else(|| {
-            let mode = infer_quantization_mode(biases.is_some(), group_size, bits);
-            (mode, group_size, bits)
-        });
         check_packed_width_against_scales(prefix, &w_shape, &s_shape, group_size, bits)?;
         // Consistent by construction with the lines above, which key the mode
         // on the same `biases.is_some()` this re-checks, so it cannot fire
@@ -8866,9 +8887,16 @@ mod tests {
             format!("{prefix}.weight"),
             ffi::zeros(&[2, 4, packed_in], crate::dtype::UINT32),
         );
-        weights.insert(format!("{prefix}.scales"), mla_plane(num_groups));
+        // A bias-free plane is block-float, whose scales MLX requires to be
+        // uint8; the loader refuses any other dtype there (issue #4110).
         if with_biases {
+            weights.insert(format!("{prefix}.scales"), mla_plane(num_groups));
             weights.insert(format!("{prefix}.biases"), mla_plane(num_groups));
+        } else {
+            weights.insert(
+                format!("{prefix}.scales"),
+                ffi::zeros(&[2, 4, num_groups], crate::dtype::UINT8),
+            );
         }
         weights
     }
@@ -8929,13 +8957,13 @@ mod tests {
     fn multi_linear_loader_infers_its_quantization_mode_from_the_biases_plane() {
         // Geometry per mode, all satisfying packed_in * 32 == bits *
         // num_groups * group_size: 4-bit at group_size 64 packs 8 uint32 into
-        // one group, nvfp4's group_size 16 splits the same width into four,
-        // and mxfp8 needs twice the packed width for one group.
+        // one group, mxfp4's group_size 32 splits the same width into two,
+        // nvfp4's 16 into four, and mxfp8 packs 8 uint32 per group of 32.
         for (packed_in, num_groups, with_biases, group_size, bits, expected) in [
             (8, 1, true, 64, 4, "affine"),
-            (8, 1, false, 64, 4, "mxfp4"),
+            (8, 2, false, 32, 4, "mxfp4"),
             (8, 4, false, 16, 4, "nvfp4"),
-            (16, 1, false, 64, 8, "mxfp8"),
+            (8, 1, false, 32, 8, "mxfp8"),
         ] {
             let weights = mla_quantized_weights("embed_q", packed_in, num_groups, with_biases);
             let result = QuantizedMultiLinear::from_weights(&weights, "embed_q", group_size, bits);
@@ -8969,7 +8997,7 @@ mod tests {
 
         // The four MLA families reach the layer through the enum, so pin the
         // mode on that path too rather than only on the inner loader.
-        let block_float = mla_quantized_weights("unembed_out", 8, 1, false);
+        let block_float = mla_quantized_weights("unembed_out", 8, 2, false);
         match MultiLinear::from_weights(&block_float, "unembed_out", 64, 4)
             .expect("a block-float unembed_out must load as quantized")
         {
@@ -9023,9 +9051,27 @@ mod tests {
                 let weights = mla_quantized_weights("embed_q", packed_in, num_groups, with_biases);
                 let result =
                     QuantizedMultiLinear::from_weights(&weights, "embed_q", group_size, bits);
+                // A bias-free plane loads only at a block-float layout MLX has
+                // a kernel for, named by its words-per-group ratio; any other
+                // ratio is refused at load (issue #4110).
+                let mode = if with_biases {
+                    "affine"
+                } else {
+                    match packed_in / num_groups {
+                        2 => "nvfp4",
+                        4 => "mxfp4",
+                        8 => "mxfp8",
+                        _ => {
+                            assert!(
+                                result.is_err(),
+                                "bias-free {group_size} / {bits} names no block-float kernel"
+                            );
+                            continue;
+                        }
+                    }
+                };
                 // Issue #1806: a mode the running backend cannot run (nvfp4 on
                 // ROCm) is refused at load; that refusal is its own test.
-                let mode = infer_quantization_mode(with_biases, group_size, bits);
                 if validate_quantization_mode_runnable(mode, crate::hardware::gpu_backend_kind())
                     .is_err()
                 {

@@ -228,10 +228,12 @@ fn other_tables_keep_the_declared_layout() {
             (table.mode.as_str(), table.group_size, table.bits),
             ("mxfp4", 32, 4)
         );
-        let projection = QuantizedMultiLinear::from_weights(&weights, "t", 32, 4).expect("same");
-        assert_eq!(
-            (projection.mode, projection.group_size, projection.bits),
-            ("mxfp4", 32, 4)
-        );
     }
+    // The MLA projection refuses them at load instead: MLX throws "Scale type
+    // must be uint8" for a block-float plane inside quantized_matmul, an
+    // uncatchable abort at the first forward (issue #4110).
+    let err = QuantizedMultiLinear::from_weights(&weights, "t", 32, 4)
+        .err()
+        .expect("float scales on a bias-free MLA plane must be refused");
+    assert!(err.contains("t.scales") && err.contains("float32"), "{err}");
 }
