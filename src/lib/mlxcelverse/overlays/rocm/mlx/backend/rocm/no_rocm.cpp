@@ -87,6 +87,10 @@ HostShadowStats host_shadow_stats() {
   return HostShadowStats{};
 }
 
+HipblasltHandleStats hipblaslt_handle_stats() {
+  return HipblasltHandleStats{};
+}
+
 const void* host_read_ptr(const array& a) {
   return a.data<void>();
 }

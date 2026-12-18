@@ -3,6 +3,7 @@
 #include "mlx/backend/rocm/gemms/hipblaslt_gemm.h"
 #include "mlx/backend/rocm/device.h"
 #include "mlx/backend/rocm/kernel_utils.hpp"
+#include "mlx/backend/rocm/rocm.h"
 
 #include <hip/hip_runtime.h>
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -37,10 +38,10 @@ static inline int __builtin_clz(unsigned int x) {
 //     mutex and published through an atomic flag (ensure_handle); the handle
 //     is never mutated after that, which is what hipblaslt.h asks callers to
 //     synchronize;
-//   - one more handle per (device, stream) for the GEMMs themselves, created
-//     under g_sh_mutex (stream_handle) and destroyed with the stream's
-//     workspace, because Stream-K kernels need a flag region per stream and a
-//     handle has a fixed number of them;
+//   - more handles for the GEMMs themselves, each shared by up to 64
+//     streams, assigned under g_sh_mutex (stream_handle) and destroyed once
+//     every stream assigned to a full one is released, because a handle
+//     spends one Stream-K flag region per stream and has a fixed number;
 //   - one workspace buffer per (device, stream), handed out under g_ws_mutex
 //     (stream_workspace) and released with the stream's CommandEncoder, so two
 //     GEMMs that overlap on the GPU never share scratch memory;
@@ -138,42 +139,164 @@ hipblasLtHandle_t get_handle(int device_id) {
   return state.handle;
 }
 
-// Matmul handles, one per (device, stream). hipBLASLt hands each handle a
-// fixed number of Stream-K flag regions, one per distinct stream that runs a
-// Stream-K kernel on it, and never returns one when the stream goes away.
-// With the device's one handle shared by every stream, a process that keeps
-// creating streams (a test binary, a server whose workers come and go) runs
-// out after c_syncSkStreamSlots streams, and from then on every GEMM that
-// picks a Stream-K kernel on a new stream fails with
-// HIPBLAS_STATUS_INTERNAL_ERROR ("no Stream-K flag region left"). A handle of
-// its own per stream needs one region, and goes with the stream
-// (hipblaslt_release_stream_workspace). Heuristic results stay shared: the
-// solution library is per process, not per handle. Leaked like g_ws.
-static std::mutex g_sh_mutex;
-static auto* g_sh = new std::unordered_map<hipStream_t, hipblasLtHandle_t>[kMaxDevices];
+// Matmul handles, shared by up to kStreamsPerHandle streams each (lablup/
+// mlxcel#4117). Every hipblasLtMatmul claims one of its handle's Stream-K
+// flag regions for the stream it runs on, keyed by the hipStream_t value,
+// whether or not the chosen kernel is a Stream-K kernel, and never gives one
+// back: a handle serves c_syncSkStreamSlots distinct streams, and the first
+// GEMM on one more stream fails with HIPBLAS_STATUS_INTERNAL_ERROR ("no
+// Stream-K flag region left"). On gfx1151 with the installed hipBLASLt 1.4
+// that is 64 (each region 128 KiB of an 8 MiB block); a handle also holds a
+// 25 MiB buffer of its own, so one costs 34 MiB, which no create-time setting
+// or environment variable changes. The device's handle, shared by every
+// stream, ran out in long test binaries (#4089), and a handle per stream
+// held 34 MiB per stream for the life of the process. So streams take a seat
+// on the open handle until it has handed out kStreamsPerHandle seats, and
+// then a new handle opens. A seat is never reused, even when its stream is
+// gone, because the handle's region for that stream value stays spent; a
+// full handle is destroyed once its last stream is released
+// (hipblaslt_release_stream_workspace), and only the open handle can have
+// seats left. A handle is safe to share across threads: the region claim is
+// an atomic compare-exchange inside hipBLASLt, and nothing in this file
+// mutates a handle after its create. Workspaces stay per stream (g_ws).
+// Heuristic results stay shared: the solution library is per process, not
+// per handle. MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE overrides the seat count
+// for diagnostics; above 64 GEMMs fail once a handle passes 64 streams.
+// Leaked like g_ws.
+constexpr int kStreamsPerHandle = 64;
+// Measured Stream-K flag regions per handle.
+constexpr int kStreamFlagRegions = 64;
 
-// The stream's own handle, created on first use with `device_id` current.
-// Falls back to the device's handle if a create fails, so a GEMM never fails
-// for want of a second handle.
+int streams_per_handle() {
+  static const int seats = [] {
+    const char* e = std::getenv("MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE");
+    if (e == nullptr || *e == '\0') {
+      return kStreamsPerHandle;
+    }
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v < 1 || v > 4096) {
+      std::cerr << "Warning: ignoring MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE="
+                << e << " (expected an integer in 1..4096)." << std::endl;
+      return kStreamsPerHandle;
+    }
+    if (v > kStreamFlagRegions) {
+      std::cerr << "Warning: MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE=" << v
+                << " is above " << kStreamFlagRegions
+                << ", the number of Stream-K flag regions per hipBLASLt "
+                   "handle. GEMMs on streams past "
+                << kStreamFlagRegions
+                << " per handle will fail on hipBLASLt and fall back or throw."
+                << std::endl;
+    }
+    return static_cast<int>(v);
+  }();
+  return seats;
+}
+
+struct SharedHandle {
+  hipblasLtHandle_t handle{nullptr};
+  int seats_taken{0}; // streams ever assigned; never decreases
+  int live_streams{0}; // assigned streams not yet released
+};
+
+struct HandlePool {
+  std::unordered_map<hipStream_t, SharedHandle*> by_stream;
+  SharedHandle* open{nullptr}; // the only handle that can have seats left
+};
+
+static std::mutex g_sh_mutex;
+static auto* g_sh = new HandlePool[kMaxDevices];
+
+struct HandleCounters {
+  std::atomic<uint64_t> created{0};
+  std::atomic<uint64_t> destroyed{0};
+  std::atomic<uint64_t> streams_assigned{0};
+  std::atomic<uint64_t> create_failures{0};
+  // GEMMs whose hipblasLtMatmul still failed after the retry. The dense
+  // callers in matmul.cpp catch the throw and rerun on rocBLAS, so a run of
+  // exhausted flag regions shows up here and nowhere else.
+  std::atomic<uint64_t> matmul_failures{0};
+};
+static HandleCounters g_handle_counters;
+
+// The stream's handle: its seat if it has one, else a seat on the device's
+// open handle, opening a new handle (created with `device_id` current) when
+// there is none or it is full. Falls back to the device's handle if a create
+// fails, so a GEMM never fails for want of a second handle; the stream gets
+// no seat then and tries again on its next GEMM.
 hipblasLtHandle_t stream_handle(int device_id, hipStream_t stream) {
   hipblasLtHandle_t device_handle = get_handle(device_id);
   std::lock_guard<std::mutex> lock(g_sh_mutex);
-  auto& table = g_sh[device_id];
-  auto it = table.find(stream);
-  if (it != table.end()) {
-    return it->second;
+  auto& pool = g_sh[device_id];
+  auto it = pool.by_stream.find(stream);
+  if (it != pool.by_stream.end()) {
+    return it->second->handle;
   }
-  int prev_dev = 0;
-  (void)hipGetDevice(&prev_dev);
-  (void)hipSetDevice(device_id);
-  hipblasLtHandle_t handle = nullptr;
-  const hipblasStatus_t status = hipblasLtCreate(&handle);
-  (void)hipSetDevice(prev_dev);
-  if (status != HIPBLAS_STATUS_SUCCESS || handle == nullptr) {
-    return device_handle;
+  if (pool.open == nullptr || pool.open->seats_taken >= streams_per_handle()) {
+    int prev_dev = 0;
+    (void)hipGetDevice(&prev_dev);
+    (void)hipSetDevice(device_id);
+    hipblasLtHandle_t handle = nullptr;
+    const hipblasStatus_t status = hipblasLtCreate(&handle);
+    (void)hipSetDevice(prev_dev);
+    if (status != HIPBLAS_STATUS_SUCCESS || handle == nullptr) {
+      g_handle_counters.create_failures.fetch_add(1, std::memory_order_relaxed);
+      return device_handle;
+    }
+    g_handle_counters.created.fetch_add(1, std::memory_order_relaxed);
+    // A full handle with live streams stays reachable through by_stream and
+    // is destroyed when the last of them is released.
+    pool.open = new SharedHandle{handle, 0, 0};
   }
-  table.emplace(stream, handle);
-  return handle;
+  SharedHandle* shared = pool.open;
+  shared->seats_taken += 1;
+  shared->live_streams += 1;
+  pool.by_stream.emplace(stream, shared);
+  g_handle_counters.streams_assigned.fetch_add(1, std::memory_order_relaxed);
+  return shared->handle;
+}
+
+// Whether `stream` holds a seat on one of the shared matmul handles.
+bool stream_has_seat(hipStream_t stream) {
+  std::lock_guard<std::mutex> lock(g_sh_mutex);
+  for (int d = 0; d < kMaxDevices; ++d) {
+    if (g_sh[d].by_stream.count(stream) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Drops `stream`'s seat. Returns the handle to destroy, or null: only a full
+// handle whose last stream this was, since an open one still has seats to
+// hand out. The caller drains `stream` before dropping its seat, so a stream
+// counts as live until its GEMMs have finished, and the handle a release
+// returns has no work left on any of its streams, even when two streams of
+// one handle are released on two threads at once.
+hipblasLtHandle_t release_stream_seat(hipStream_t stream) {
+  std::lock_guard<std::mutex> lock(g_sh_mutex);
+  for (int d = 0; d < kMaxDevices; ++d) {
+    auto& pool = g_sh[d];
+    auto it = pool.by_stream.find(stream);
+    if (it == pool.by_stream.end()) {
+      continue;
+    }
+    SharedHandle* shared = it->second;
+    pool.by_stream.erase(it);
+    shared->live_streams -= 1;
+    if (shared->live_streams > 0 ||
+        shared->seats_taken < streams_per_handle()) {
+      return nullptr;
+    }
+    if (pool.open == shared) {
+      pool.open = nullptr;
+    }
+    hipblasLtHandle_t handle = shared->handle;
+    delete shared;
+    return handle;
+  }
+  return nullptr;
 }
 
 // Workspace buffers, one per (device, stream). hipblasLtMatmul only enqueues,
@@ -1144,6 +1267,7 @@ void hipblaslt_gemm_impl(
   }
 
   if (status != HIPBLAS_STATUS_SUCCESS) {
+    g_handle_counters.matmul_failures.fetch_add(1, std::memory_order_relaxed);
     throw std::runtime_error(
         "hipblasLtMatmul failed: " + std::to_string(static_cast<int>(status)) +
         " MNK=" + std::to_string(M) + "," + std::to_string(N) + "," +
@@ -1187,22 +1311,17 @@ bool is_hipblaslt_available() {
 }
 
 void hipblaslt_release_stream_workspace(hipStream_t stream) {
-  hipblasLtHandle_t handle = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(g_sh_mutex);
-    for (int d = 0; d < kMaxDevices; ++d) {
-      auto it = g_sh[d].find(stream);
-      if (it != g_sh[d].end()) {
-        handle = it->second;
-        g_sh[d].erase(it);
-        break;
-      }
-    }
-  }
-  if (handle != nullptr) {
-    // A GEMM queued on the stream may still use the handle's Stream-K flags.
+  if (stream_has_seat(stream)) {
+    // A GEMM queued on the stream may still use its handle's Stream-K flags.
+    // Drained before the seat is dropped, even when the handle stays: once
+    // the seat is gone, another thread releasing the handle's last stream
+    // destroys the handle without waiting for this one.
     (void)hipStreamSynchronize(stream);
+  }
+  hipblasLtHandle_t handle = release_stream_seat(stream);
+  if (handle != nullptr) {
     (void)hipblasLtDestroy(handle);
+    g_handle_counters.destroyed.fetch_add(1, std::memory_order_relaxed);
   }
   void* buffer = nullptr;
   {
@@ -1224,6 +1343,18 @@ void hipblaslt_release_stream_workspace(hipStream_t stream) {
   // nowhere to go, and hipFree would fail the same way.
   (void)hipStreamSynchronize(stream);
   (void)hipFree(buffer);
+}
+
+HipblasltHandleStats hipblaslt_handle_stats() {
+  HipblasltHandleStats stats{};
+  const auto& c = g_handle_counters;
+  stats.created = c.created.load(std::memory_order_relaxed);
+  stats.destroyed = c.destroyed.load(std::memory_order_relaxed);
+  stats.streams_assigned = c.streams_assigned.load(std::memory_order_relaxed);
+  stats.create_failures = c.create_failures.load(std::memory_order_relaxed);
+  stats.matmul_failures = c.matmul_failures.load(std::memory_order_relaxed);
+  stats.streams_per_handle = static_cast<uint64_t>(streams_per_handle());
+  return stats;
 }
 
 void hipblaslt_gemm_ptrs(
@@ -1795,6 +1926,7 @@ void hipblaslt_gemm_fp8_raw(
       ws,
       stream);
   if (fst != HIPBLAS_STATUS_SUCCESS) {
+    g_handle_counters.matmul_failures.fetch_add(1, std::memory_order_relaxed);
     throw std::runtime_error(
         "fp8 GEMM: hipblasLtMatmul failed (status " + std::to_string((int)fst) +
         ")");
