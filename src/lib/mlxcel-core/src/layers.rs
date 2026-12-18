@@ -3386,22 +3386,7 @@ pub fn validate_quantized_packing(
     // `group_size` in both of its fallbacks (`32 % bits != 0`, and
     // `in_features % num_groups != 0`), so `groups * group_size` can hit the
     // config width while the packed weight describes something else entirely.
-    // Mirror MLX's own predicate from `validate_quantized_input` in i64 so the
-    // multiply cannot wrap on a large plane. `layout.bits` is guaranteed
-    // non-zero because `reconcile_quantization_layout` bounds it above.
-    let packed_in = w_shape[w_shape.len() - 1];
-    let packed_width = i64::from(packed_in) * 32 / i64::from(layout.bits);
-    let claimed = i64::from(s_shape[s_shape.len() - 1]) * i64::from(layout.group_size);
-    if packed_width != claimed {
-        return Err(format!(
-            "unexpected {label}.weight shape {w_shape:?}: a packed width of {packed_in} at \
-             {}-bit describes an input width of {packed_width}, but {label}.scales {s_shape:?} at \
-             group_size {} describes {claimed}. MLX compares exactly these two in \
-             validate_quantized_input and throws on a mismatch, and that throw crosses the cxx \
-             bridge as an uncatchable abort at the first forward pass rather than a load error.",
-            layout.bits, layout.group_size
-        ));
-    }
+    check_packed_width_against_scales(label, w_shape, s_shape, layout.group_size, layout.bits)?;
 
     if let Some(bias_shape) = shapes.biases
         && bias_shape != s_shape
@@ -3416,46 +3401,49 @@ pub fn validate_quantized_packing(
     Ok(())
 }
 
-/// Refuse a `QuantizedMultiLinear` plane whose packed weight width and scales
-/// width disagree at the `group_size` / `bits` it is about to be stored with.
+/// Refuse a quantized plane whose packed weight width and scales width
+/// disagree at the `group_size` / `bits` it is about to be used with.
 ///
-/// A bias-free plane whose shapes name no block-float layout keeps the
-/// declared pair, which nothing else on that path checks against the shapes.
 /// MLX compares `weight.shape(-1) * 32 / bits` with
 /// `scales.shape(-1) * group_size` in `validate_quantized_input` and throws on
 /// a mismatch inside `quantized_matmul`, which crosses the cxx bridge as an
-/// uncatchable abort at the first MLA forward (issue #4110). This is the same
-/// predicate as the weight-side check in [`validate_quantized_packing`],
-/// computed in i64 so the multiply cannot wrap. An affine plane whose width was
-/// solved from the shapes, and a block-float plane whose layout was inferred
-/// from them, satisfy it by construction, so it only refuses a pair that MLX
-/// would refuse too.
+/// uncatchable abort at the first forward rather than a load error. This is
+/// the same predicate with the same integer division, computed in i64 so the
+/// multiply cannot wrap, so it refuses exactly the pairs MLX would refuse
+/// (including a 3/5/6-bit affine width, where `32 % bits != 0` but MLX packs
+/// whole groups, so `packed * 32` is an exact multiple of `bits`).
 ///
-/// Used by: [`QuantizedMultiLinear::from_weights`]
-fn check_multi_linear_packed_width(
-    prefix: &str,
+/// `label` is the weight prefix, so the message names keys the reader can
+/// find in the checkpoint.
+///
+/// Used by: [`validate_quantized_packing`] (the weight-side half of its check)
+///          and [`QuantizedMultiLinear::from_weights`], whose bias-free plane
+///          keeps the declared pair when its shapes name no block-float layout
+///          and nothing else on that path checks it (issue #4110)
+fn check_packed_width_against_scales(
+    label: &str,
     w_shape: &[i32],
     s_shape: &[i32],
     group_size: i32,
     bits: i32,
 ) -> Result<(), String> {
-    // `check_scales_leading_axes` has already required both to be at least
-    // 2-D, and `validate_quantization_params` bounds `bits` above zero.
+    // Every caller has already run `check_scales_leading_axes`, which requires
+    // both to be at least 2-D, and bounded `bits` above zero.
     let (Some(&packed_in), Some(&groups)) = (w_shape.last(), s_shape.last()) else {
         return Err(format!(
-            "{prefix}: quantized weight and scales must not be scalars"
+            "{label}: quantized weight and scales must not be scalars"
         ));
     };
     let packed_width = i64::from(packed_in) * 32 / i64::from(bits.max(1));
     let claimed = i64::from(groups) * i64::from(group_size);
     if packed_width != claimed {
         return Err(format!(
-            "unexpected {prefix}.weight shape {w_shape:?}: a packed width of {packed_in} at \
-             {bits}-bit describes an input width of {packed_width}, but {prefix}.scales \
+            "unexpected {label}.weight shape {w_shape:?}: a packed width of {packed_in} at \
+             {bits}-bit describes an input width of {packed_width}, but {label}.scales \
              {s_shape:?} at group_size {group_size} describes {claimed}. MLX compares exactly \
-             these two in validate_quantized_input and throws inside quantized_matmul, which \
-             crosses the cxx bridge as an uncatchable abort at the first MLA forward rather than \
-             a load error."
+             these two in validate_quantized_input and throws on a mismatch, and that throw \
+             crosses the cxx bridge as an uncatchable abort at the first forward pass rather \
+             than a load error."
         ));
     }
     Ok(())
@@ -5445,7 +5433,7 @@ impl QuantizedMultiLinear {
             let mode = infer_quantization_mode(biases.is_some(), group_size, bits);
             (mode, group_size, bits)
         });
-        check_multi_linear_packed_width(prefix, &w_shape, &s_shape, group_size, bits)?;
+        check_packed_width_against_scales(prefix, &w_shape, &s_shape, group_size, bits)?;
         // Consistent by construction with the lines above, which key the mode
         // on the same `biases.is_some()` this re-checks, so it cannot fire
         // while they stand. It is here because it is the assertion that
