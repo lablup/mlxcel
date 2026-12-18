@@ -190,8 +190,9 @@ pub fn template_rejection_message(err: &anyhow::Error) -> Option<&str> {
 /// from `mlxcel generate` and from `/v1/chat/completions`.
 ///
 /// Used by: `server::chat_request` (`build_chat_messages_with_thinking` and
-/// `build_raw_json_messages_with_thinking`) and `commands::generate`
-/// (`CliPromptMedia::flattened_text`).
+/// `build_raw_json_messages_with_thinking`), `commands::generate`
+/// (`CliPromptMedia::flattened_text`) and `server::deepseek_v32_chat`
+/// (content-part lists).
 pub fn flatten_template_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(text) => text.clone(),
@@ -337,6 +338,11 @@ pub struct ChatTemplateProcessor {
     /// does not already render DSML itself; see
     /// `state::attach_native_chat_renderer_for_model`.
     deepseek_v4: Option<Arc<super::deepseek_v4_chat::DeepSeekV4Renderer>>,
+    /// The code-defined renderer `tokenizer_config.json` names through
+    /// `chat_template_type` (DeepSeek-V3.2, issue #4123). When `Some`, every
+    /// render goes through it and `self.template` is only its identity
+    /// marker. See [`super::chat_template_type`].
+    native_template: Option<super::chat_template_type::NativeChatTemplate>,
     /// The template came from `--chat-template` / `--chat-template-file`
     /// rather than from the checkpoint. A native renderer that stands in for a
     /// checkpoint's template (DeepSeek-V4) is not attached over an operator's
@@ -537,6 +543,26 @@ impl ChatTemplateProcessor {
             .or(config_template)
             .or(jinja_template)
             .or(json_template);
+
+        // `chat_template_type` (issue #4123): a code-defined renderer named by
+        // the tokenizer config replaces the checkpoint's template, with
+        // mlx-lm's precedence. No mlxcel family declares a default type.
+        if let Some(native) =
+            super::chat_template_type::resolve(config.as_ref(), None, template.is_some())
+        {
+            let mut processor = Self::with_template(native.template_source().to_string());
+            processor.native_template = Some(native);
+            processor.bos_token = config
+                .as_ref()
+                .and_then(|c| extract_token(c, "bos_token"))
+                .unwrap_or_default();
+            processor.eos_token = config
+                .as_ref()
+                .and_then(|c| extract_token(c, "eos_token"))
+                .unwrap_or_default();
+            processor.attach_reasoning_effort_steering_from(model_path);
+            return Ok(Some(processor));
+        }
         // Nemotron-Parse (issue #1369): the Hub checkpoint ships a
         // `chat_template.jinja` that prints `message['content']` raw. For the
         // image request this family requires, content is a typed list, so the
@@ -638,6 +664,7 @@ impl ChatTemplateProcessor {
             kimi_k3_family_unrenderable: false,
             qwen4_segments_unavailable: false,
             deepseek_v4: None,
+            native_template: None,
             template_is_override: false,
             keeps_typed_media_content: family == Some(crate::models::ModelType::Lfm3Omni),
             reasoning_effort_steering: None,
@@ -677,6 +704,7 @@ impl ChatTemplateProcessor {
             kimi_k3_family_unrenderable: false,
             qwen4_segments_unavailable: false,
             deepseek_v4: None,
+            native_template: None,
             template_is_override: false,
             keeps_typed_media_content: false,
             reasoning_effort_steering: None,
@@ -866,6 +894,11 @@ impl ChatTemplateProcessor {
         self.deepseek_v4.as_ref()
     }
 
+    /// The code-defined renderer selected by `chat_template_type`, if any.
+    pub fn native_template(&self) -> Option<super::chat_template_type::NativeChatTemplate> {
+        self.native_template
+    }
+
     /// Set whether to add a generation prompt at the end
     pub fn set_add_generation_prompt(&mut self, add: bool) {
         self.add_generation_prompt = add;
@@ -987,10 +1020,26 @@ impl ChatTemplateProcessor {
     /// template identity is enough to select ATEM without relying on route-
     /// local parser ordering. The native DeepSeek-V4 encoder teaches the
     /// model DSML, so an attached encoder selects `deepseek_v4` (#3205), the
-    /// analogue of mlx-vlm's processor-declared `tool_parser_type`.
+    /// analogue of mlx-vlm's processor-declared `tool_parser_type`. The
+    /// native `deepseek_v32` template teaches DSML too and selects the same
+    /// parser (#4123).
     pub fn default_tool_call_format(&self) -> Option<ToolCallFormat> {
-        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
-        tool_calls::infer_default_tool_call_format(None, model_type, Some(&self.template))
+        tool_calls::infer_default_tool_call_format(
+            None,
+            self.native_dsml_model_type(),
+            Some(&self.template),
+        )
+    }
+
+    /// The model type whose native renderer teaches DSML tool calls, if one
+    /// renders this processor's prompts.
+    fn native_dsml_model_type(&self) -> Option<&'static str> {
+        if self.deepseek_v4.is_some() {
+            return Some("deepseek_v4");
+        }
+        match self.native_template? {
+            super::chat_template_type::NativeChatTemplate::DeepSeekV32 => Some("deepseek_v32"),
+        }
     }
 
     /// Resolve a tool-call format while preserving an explicit operator choice.
@@ -998,8 +1047,12 @@ impl ChatTemplateProcessor {
         &self,
         explicit: Option<ToolCallFormat>,
     ) -> Option<ToolCallFormat> {
-        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
-        tool_calls::resolve_tool_call_format(explicit, None, model_type, Some(&self.template))
+        tool_calls::resolve_tool_call_format(
+            explicit,
+            None,
+            self.native_dsml_model_type(),
+            Some(&self.template),
+        )
     }
 
     /// The tool-call format a forced `tool_choice` (`"required"` or a named
@@ -1015,7 +1068,7 @@ impl ChatTemplateProcessor {
     pub fn forced_tool_call_format(&self) -> Option<ToolCallFormat> {
         // DSML has no JSON wire shape to force, and the template the marker
         // scan read is not the one this request renders with (#3205).
-        if self.deepseek_v4.is_some() {
+        if self.deepseek_v4.is_some() || self.native_dsml_model_type().is_some() {
             return None;
         }
         self.forced_tool_call_format
@@ -1178,7 +1231,10 @@ impl ChatTemplateProcessor {
         // results natively, so there is no template text to probe. The native
         // DeepSeek-V4 encoder does the same in DSML (#3205); its checkpoint
         // template is the one that never reads `tools`.
-        self.kimi_k3.is_some() || self.deepseek_v4.is_some() || self.template_mentions_tools()
+        self.kimi_k3.is_some()
+            || self.deepseek_v4.is_some()
+            || self.native_template.is_some()
+            || self.template_mentions_tools()
     }
 
     /// Conservative string-based heuristic for whether the Jinja template
@@ -1200,7 +1256,7 @@ impl ChatTemplateProcessor {
     ///
     /// Falls back to the string-heuristic if template rendering fails.
     pub fn supports_tools(&mut self) -> bool {
-        if self.kimi_k3.is_some() || self.deepseek_v4.is_some() {
+        if self.kimi_k3.is_some() || self.deepseek_v4.is_some() || self.native_template.is_some() {
             return true;
         }
         if let Some(cached) = self.supports_tools_cached {
@@ -1316,6 +1372,9 @@ impl ChatTemplateProcessor {
         if self.deepseek_v4.is_some() {
             return matches!(name, "thinking" | "enable_thinking" | "reasoning_effort");
         }
+        if let Some(native) = self.native_template {
+            return native.reads_kwarg(name);
+        }
         self.template.contains(name)
     }
 
@@ -1393,6 +1452,15 @@ impl ChatTemplateProcessor {
     ) -> Result<String> {
         if let Some(renderer) = &self.deepseek_vl2 {
             return Ok(renderer.turns(messages, add_generation_prompt)?.concat());
+        }
+        if let Some(native) = self.native_template {
+            return native.render(
+                messages,
+                tools,
+                kwargs,
+                self.default_enable_thinking,
+                add_generation_prompt,
+            );
         }
         if let Some(messages) = messages.as_array() {
             let folds =
@@ -1521,6 +1589,15 @@ impl ChatTemplateProcessor {
             return Ok(renderer
                 .turns(&serde_json::to_value(messages)?, add_generation_prompt)?
                 .concat());
+        }
+        if let Some(native) = self.native_template {
+            return native.render(
+                &serde_json::to_value(messages)?,
+                tools,
+                kwargs,
+                self.default_enable_thinking,
+                add_generation_prompt,
+            );
         }
         // Same `tools` rule as `apply_raw_inner`: the key is absent when the
         // request carries no tools, and an explicit empty list counts as no
@@ -2721,6 +2798,7 @@ impl std::fmt::Debug for ChatTemplateProcessor {
             .field("compiled_template", &self.compiled_template.get().is_some())
             .field("kimi_k3", &self.kimi_k3.is_some())
             .field("deepseek_v4", &self.deepseek_v4.is_some())
+            .field("native_template", &self.native_template)
             .field("template_is_override", &self.template_is_override)
             .finish_non_exhaustive()
     }

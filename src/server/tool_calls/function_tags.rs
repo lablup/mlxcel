@@ -60,12 +60,13 @@ pub(super) const LATER_FAMILY_OPENERS: [&str; 2] = ["<|tool_call_start|>", "<|py
 /// A `<tool_call>` or `<minimax:tool_call>` block ends only at its own close
 /// on both paths (#3973). MiniMax M3's namespaced close ends where its
 /// embedded `</tool_call>` does, so it is not listed.
-pub(super) const TOOL_CALL_EXIT_MARKERS: [&str; 9] = [
+pub(super) const TOOL_CALL_EXIT_MARKERS: [&str; 10] = [
     "</tool_call>",
     "</minimax:tool_call>",
     "<tool_call|>",
     "</longcat_tool_call>",
     "</｜DSML｜tool_calls>",
+    "</｜DSML｜function_calls>",
     "<|close|>tools<|sep|>",
     "<|tool_calls_section_end|>",
     "<end_function_call>",

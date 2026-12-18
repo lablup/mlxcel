@@ -32,12 +32,16 @@
 //! Fragments already sent for a discarded invoke cannot be retracted. Its
 //! index is reserved, and later valid invokes are emitted by the final parse.
 //!
+//! A DeepSeek-V3.2 `<｜DSML｜function_calls>` block (#4123) is read the same
+//! way; [`DsmlState::close`] is the close of the spelling that opened the
+//! block, and only that close ends it, as in `try_deepseek_v4`.
+//!
 //! Used by: tool_calls::incremental
 
 use std::collections::HashSet;
 
 use super::super::deepseek_v4::{
-    DSML_BLOCK_CLOSE, DSML_INVOKE_CLOSE, DSML_INVOKE_OPEN, DSML_MAX_ARGUMENT_BYTES, DSML_MAX_CALLS,
+    DSML_INVOKE_CLOSE, DSML_INVOKE_OPEN, DSML_MAX_ARGUMENT_BYTES, DSML_MAX_CALLS,
     DSML_MAX_PARAM_NAME_BYTES, DSML_MAX_PARAMS_PER_CALL, DSML_PARAM_CLOSE, DSML_PARAM_OPEN, Header,
     decode_value, match_header,
 };
@@ -72,9 +76,12 @@ enum Phase {
     DuplicateValue,
 }
 
-/// One `<｜DSML｜tool_calls>` block being read.
-#[derive(Debug, Default)]
+/// One DSML block (`<｜DSML｜tool_calls>` or `<｜DSML｜function_calls>`)
+/// being read.
+#[derive(Debug)]
 pub(super) struct DsmlState {
+    /// The close of the block spelling that opened this block.
+    pub(super) close: &'static str,
     phase: Phase,
     ctx: CallCtx,
     keys: HashSet<String>,
@@ -83,13 +90,29 @@ pub(super) struct DsmlState {
     arg_bytes: usize,
 }
 
+impl DsmlState {
+    /// A block opened by the spelling whose close is `close`.
+    pub(super) fn new(close: &'static str) -> Self {
+        Self {
+            close,
+            phase: Phase::default(),
+            ctx: CallCtx::default(),
+            keys: HashSet::new(),
+            params_seen: 0,
+            params_emitted: 0,
+            arg_bytes: 0,
+        }
+    }
+}
+
 pub(super) fn step_dsml(
     st: &mut IncrementalToolCallStreamer,
     mut state: Box<DsmlState>,
     s: &str,
 ) -> (Mode, Progress) {
+    let close = state.close;
     match std::mem::take(&mut state.phase) {
-        Phase::Block => match scan(s, &[DSML_INVOKE_OPEN, DSML_BLOCK_CLOSE]) {
+        Phase::Block => match scan(s, &[DSML_INVOKE_OPEN, close]) {
             Scan::Found(at, marker) if marker == DSML_INVOKE_OPEN => {
                 state.phase = Phase::InvokeHeader;
                 (Mode::Dsml(state), Progress::Consumed(at + marker.len()))
@@ -130,7 +153,7 @@ pub(super) fn step_dsml(
                 }
             }
         }
-        Phase::Body => match scan(s, &[DSML_PARAM_OPEN, DSML_INVOKE_CLOSE, DSML_BLOCK_CLOSE]) {
+        Phase::Body => match scan(s, &[DSML_PARAM_OPEN, DSML_INVOKE_CLOSE, close]) {
             Scan::Found(at, marker) if marker == DSML_PARAM_OPEN => {
                 state.phase = Phase::ParamHeader;
                 (Mode::Dsml(state), Progress::Consumed(at + marker.len()))
@@ -207,7 +230,7 @@ fn step_value(
     s: &str,
 ) -> (Mode, Progress) {
     let (text_end, found, keep_from) =
-        match scan(s, &[DSML_PARAM_CLOSE, DSML_INVOKE_CLOSE, DSML_BLOCK_CLOSE]) {
+        match scan(s, &[DSML_PARAM_CLOSE, DSML_INVOKE_CLOSE, state.close]) {
             Scan::Found(at, marker) => (at, Some((marker, at + marker.len())), None),
             Scan::Partial(at) => (at, None, Some(at)),
             Scan::None => (s.len(), None, None),

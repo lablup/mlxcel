@@ -2010,3 +2010,32 @@ fn pipeline_decode_stops_at_max_tokens_without_an_extra_step() {
             .is_empty()
     );
 }
+
+/// `mlxcel generate` on a checkpoint whose `tokenizer_config.json` names
+/// `chat_template_type: deepseek_v32` and ships no template (#4123): the CLI
+/// prompt is the native DeepSeek-V3.2 render, not the raw text.
+#[test]
+fn cli_prompt_renders_through_the_configured_chat_template_type() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"add_bos_token": false, "chat_template_type": "deepseek_v32"}"#,
+    )
+    .expect("write tokenizer_config.json");
+    let mut processor = ChatTemplateProcessor::from_model_path(dir.path())
+        .expect("loads")
+        .expect("the configured type is a template");
+    let prompt = resolve_cli_prompt("Hello", false, Some(&processor), &media(0, 0, 0)).unwrap();
+    assert_eq!(
+        prompt,
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>Hello<\u{ff5c}Assistant\u{ff5c}></think>"
+    );
+    // A think-marker tokenizer turns the thinking default on
+    // (`chat_front::apply_thinking_default`), as mlx-lm's `has_thinking` does.
+    processor.set_default_enable_thinking(true);
+    let prompt = resolve_cli_prompt("Hello", false, Some(&processor), &media(0, 0, 0)).unwrap();
+    assert!(
+        prompt.ends_with("<\u{ff5c}Assistant\u{ff5c}><think>"),
+        "{prompt:?}"
+    );
+}
