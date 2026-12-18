@@ -407,11 +407,11 @@ fn the_fused_qkv_row_check_reads_the_unpacked_axis_of_a_quantized_tensor() {
     let rows = (config.num_attention_heads + 2 * config.num_key_value_heads) as i32 * head_dim;
 
     let mut weights = attention_weights(&config, "attn");
-    insert(
-        &mut weights,
-        "attn.qkv.weight",
-        deterministic((rows * 8) as usize, 0.3),
-        &[rows, 8],
+    // uint32, as MLX packs it: the plane loader refuses any other packed
+    // dtype (issue #4119).
+    weights.insert(
+        "attn.qkv.weight".to_string(),
+        mlxcel_core::zeros(&[rows, 8], mlxcel_core::dtype::UINT32),
     );
     insert(
         &mut weights,

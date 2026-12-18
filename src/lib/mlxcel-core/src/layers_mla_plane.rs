@@ -122,23 +122,6 @@ pub fn check_dense_mla_plane(prefix: &str, weight: &MlxArray) -> Result<(), Stri
     Ok(())
 }
 
-/// Refuse a packed quantized MLA plane whose weight is not `uint32`.
-///
-/// MLX's `validate_quantized_input` refuses it inside `quantized_matmul`, at
-/// the first forward, where the throw is an uncatchable abort (issue #4110).
-///
-/// Used by: [`QuantizedMultiLinear::from_weights`] and `mla::absorb`'s
-///          quantized `kv_b_proj` fold (issue #4115)
-pub(crate) fn check_packed_mla_weight_dtype(weight_name: &str, dt: i32) -> Result<(), String> {
-    if dt != dtype::UINT32 {
-        return Err(format!(
-            "unexpected {weight_name} dtype {}: a packed quantized MLA projection must be uint32",
-            dtype::name(dt)
-        ));
-    }
-    Ok(())
-}
-
 /// The config dims a DeepSeek-style MLA `embed_q` / `unembed_out` pair is
 /// checked against.
 ///

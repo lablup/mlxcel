@@ -432,14 +432,7 @@ impl QuantizedEmbedding {
         // `uint32`, and it runs at the first lookup or tied-head matmul, where
         // the throw crosses the cxx bridge as an uncatchable abort. Refuse it
         // here as a load error instead (issue #4107).
-        let w_dtype = ffi::array_dtype(&weight);
-        if w_dtype != crate::dtype::UINT32 {
-            return Err(format!(
-                "unexpected {weight_name} dtype {}: a packed quantized embedding table must be \
-                 uint32",
-                crate::dtype::name(w_dtype)
-            ));
-        }
+        check_packed_weight_dtype(&weight_name, ffi::array_dtype(&weight))?;
         let layout = reconcile_quantization_layout_logged(
             &w_shape, &s_shape, group_size, bits, mode, prefix,
         )?;
@@ -454,6 +447,11 @@ impl QuantizedEmbedding {
             .map_err(|e| format!("{e} (prefix: {prefix})"))?;
         validate_one_bit_layout(layout.bits, layout.group_size, mode, biases.is_some())
             .map_err(|e| format!("{e} (prefix: {prefix})"))?;
+        // A bias-free table is block-float, and `dequantize` throws "Scale
+        // type must be uint8" for its scales in any other dtype (issue #4119).
+        if biases.is_none() {
+            check_block_float_scales_dtype(&weight_name, &scales_name, ffi::array_dtype(&scales))?;
+        }
 
         Ok(Self {
             weight,
@@ -3005,8 +3003,9 @@ pub fn infer_quantization_mode(has_biases: bool, group_size: i32, bits: i32) -> 
 /// model's single declared `group_size` / `bits`.
 ///
 /// `None` is not a fallback instruction: each caller decides. `UnifiedLinear`
-/// falls back to the declared pair, while [`QuantizedMultiLinear::from_weights`]
-/// refuses the plane as a load error (issue #4110).
+/// falls back to the declared pair, whose loader then refuses non-`uint8`
+/// scales (issue #4119), while [`QuantizedMultiLinear::from_weights`] refuses
+/// the plane as a load error (issue #4110).
 fn infer_plane_block_float_layout(
     weight: &MlxArray,
     scales: &MlxArray,
@@ -3330,13 +3329,11 @@ pub fn check_scales_leading_axes(
 /// stacked expert tensor: only the last axis carries the packing, and the
 /// leading axes are required to agree between weight and scales.
 ///
-/// Not covered: `validate_quantized_input` also rejects a `weight` whose dtype
-/// is not `uint32`. That is not checked here, because many of this check's
-/// in-tree test fixtures still build packed weights as f32. The quantized
-/// embedding loader ([`QuantizedEmbedding::from_weights_with_mode`]) does
-/// refuse a non-`uint32` table (issue #4107), as does
-/// [`QuantizedMultiLinear::from_weights`] (issue #4110), and the fixtures that
-/// reach them build `uint32` planes.
+/// Not covered here: `validate_quantized_input` also rejects a `weight` whose
+/// dtype is not `uint32`. The plane loaders check that themselves, through
+/// `check_packed_weight_dtype`: [`UnifiedLinear::from_weights_with_mode`]
+/// (issue #4119), [`QuantizedEmbedding::from_weights_with_mode`] (issue
+/// #4107) and [`QuantizedMultiLinear::from_weights`] (issue #4110).
 ///
 /// `label` names the tensor in the rejection message; callers pass the weight
 /// prefix so the message points at a key the reader can find in the
@@ -3606,6 +3603,11 @@ impl UnifiedLinear {
             // in qmv (issue #3457).
             let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
             check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
+            // `validate_quantized_input` refuses a packed plane that is not
+            // `uint32` at the first forward, where the throw is an uncatchable
+            // abort. Refuse it here as a load error instead (issue #4119), as
+            // the embedding and MLA plane loaders do.
+            check_packed_weight_dtype(&weight_name, ffi::array_dtype(&weight))?;
             let layout = reconcile_quantization_layout_logged(
                 &w_shape, &s_shape, group_size, bits, mode, prefix,
             )?;
@@ -3622,6 +3624,17 @@ impl UnifiedLinear {
                 .map_err(|e| format!("{e} (prefix: {prefix})"))?;
             validate_one_bit_layout(effective_bits, effective_group_size, mode, biases.is_some())
                 .map_err(|e| format!("{e} (prefix: {prefix})"))?;
+            // A bias-free plane is block-float, and `validate_mode_with_type`
+            // throws "Scale type must be uint8" at the first forward for its
+            // scales in any other dtype (issue #4119). After the mode checks,
+            // so a 1-bit or mislabelled plane keeps its more specific error.
+            if biases.is_none() {
+                check_block_float_scales_dtype(
+                    &weight_name,
+                    &scales_name,
+                    ffi::array_dtype(&scales),
+                )?;
+            }
 
             // Optional native-NVFP4 global-scale sidecar (`weight_scale_2`).
             // Emitted by the direct ModelOpt transcode (issue #693); absent for
@@ -4650,6 +4663,23 @@ impl FusedQKVLinear {
                 .all(|p| weights.contains_key(&format!("{p}.biases")));
             validate_one_bit_layout(effective_bits, group_size, mode, qkv_has_biases)
                 .map_err(|e| format!("{e} (prefix: {q_prefix})"))?;
+            // The fused plane reaches `quantized_matmul` like any other, so it
+            // takes the plane loader's dtype checks (issue #4119).
+            for (p, w, sc) in [
+                (&q_prefix, q_w, q_s),
+                (&k_prefix, k_w, k_s),
+                (&v_prefix, v_w, v_s),
+            ] {
+                let weight_name = format!("{p}.weight");
+                check_packed_weight_dtype(&weight_name, ffi::array_dtype(w))?;
+                if !qkv_has_biases {
+                    check_block_float_scales_dtype(
+                        &weight_name,
+                        &format!("{p}.scales"),
+                        ffi::array_dtype(sc),
+                    )?;
+                }
+            }
 
             // Concatenate along axis 0 (output dimension)
             let qkv_weight = {
@@ -5391,7 +5421,7 @@ impl QuantizedMultiLinear {
         // forward, where the throw crosses the cxx bridge as an uncatchable
         // abort. Refuse it here as a load error instead (issue #4110), as
         // `QuantizedEmbedding::from_weights_with_mode` does (issue #4107).
-        check_packed_mla_weight_dtype(&weight_name, ffi::array_dtype(&weight))?;
+        check_packed_weight_dtype(&weight_name, ffi::array_dtype(&weight))?;
 
         // A per-path override (mlx-lm's `class_predicate` quantization, e.g.
         // the OptiQ Xing4.0 export with its MLA projections at 8 bits under a
@@ -5436,16 +5466,7 @@ impl QuantizedMultiLinear {
                 bits,
             )
         } else {
-            let s_dtype = ffi::array_dtype(&scales);
-            if s_dtype != crate::dtype::UINT8 {
-                return Err(format!(
-                    "unexpected {scales_name} dtype {}: {weight_name} ships no .biases plane, \
-                     so it is block-float, whose scales MLX requires to be uint8; it throws \
-                     \"Scale type must be uint8\" inside quantized_matmul, an uncatchable abort \
-                     at the first forward rather than a load error",
-                    crate::dtype::name(s_dtype)
-                ));
-            }
+            check_block_float_scales_dtype(&weight_name, &scales_name, ffi::array_dtype(&scales))?;
             infer_plane_block_float_layout(&weight, &scales).ok_or_else(|| {
                 format!(
                     "{weight_name} {w_shape:?} and {scales_name} {s_shape:?} describe no \
@@ -5892,8 +5913,10 @@ impl Attention {
 
 #[path = "layers_mla_plane.rs"]
 mod mla_plane;
-pub(crate) use mla_plane::check_packed_mla_weight_dtype;
+#[path = "layers_plane_dtype.rs"]
+mod plane_dtype;
 pub use mla_plane::{MlaPlaneDims, check_dense_mla_plane, check_mla_plane_dims};
+pub(crate) use plane_dtype::{check_block_float_scales_dtype, check_packed_weight_dtype};
 
 // MultiLinear Layer (for MLA attention: embed_q, unembed_out).
 /// MultiLinear layer for per-head linear projections.
@@ -8858,8 +8881,16 @@ mod tests {
         assert!(err.contains("biases"), "unhelpful error: {err}");
 
         let mut block_float = crate::weights::WeightMap::new();
-        block_float.insert("gate_proj.weight".to_string(), plane(8));
-        block_float.insert("gate_proj.scales".to_string(), plane(1));
+        // uint32 weight and uint8 scales, as MLX packs mxfp4: the loader
+        // refuses any other dtype for either (issue #4119).
+        block_float.insert(
+            "gate_proj.weight".to_string(),
+            ffi::zeros(&[4, 8], crate::dtype::UINT32),
+        );
+        block_float.insert(
+            "gate_proj.scales".to_string(),
+            ffi::zeros(&[4, 1], crate::dtype::UINT8),
+        );
         UnifiedLinear::from_weights_with_mode(&block_float, "gate_proj", 32, 4, "mxfp4")
             .expect("an honest mxfp4 projection must still load");
         let err = UnifiedLinear::from_weights_with_mode(&block_float, "gate_proj", 64, 4, "affine")
@@ -12180,3 +12211,7 @@ mod fused_qkv_rows_tests;
 #[cfg(test)]
 #[path = "layers_block_float_layout_tests.rs"]
 mod block_float_layout_tests;
+
+#[cfg(test)]
+#[path = "layers_plane_dtype_tests.rs"]
+mod plane_dtype_tests;
