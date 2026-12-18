@@ -2101,8 +2101,11 @@ pub fn stack_arrays(arrays: &[UniquePtr<MlxArray>], axis: i32) -> UniquePtr<MlxA
 /// Controlled via the `MLXCEL_PIPELINE_GRANULARITY` environment variable:
 /// - `layer`   — call `async_eval` after every transformer layer
 /// - `block:N` — call `async_eval` every N layers (e.g. `block:4`)
-/// - `off`     — no intermediate eval (default; preserves MLX graph fusion)
-#[derive(Debug, Clone, Copy)]
+/// - `prefill` — call `async_eval` after layers 1, 2, 4, 8, ... of a prefill
+///   of at least [`PREFILL_HEAD_START_TOKENS`] tokens (default on CUDA)
+/// - `off`     — no intermediate eval (default elsewhere; preserves MLX graph
+///   fusion)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PipelineMode {
     /// No intermediate eval — current MLX default behavior.
     Off,
@@ -2110,35 +2113,63 @@ enum PipelineMode {
     PerLayer,
     /// Evaluate every N layers.
     PerBlock(usize),
+    /// Evaluate a large prefill's hidden state after layers 1, 2, 4, 8, ...
+    PrefillHeadStart,
 }
 
-fn get_pipeline_mode() -> PipelineMode {
-    match std::env::var("MLXCEL_PIPELINE_GRANULARITY")
-        .as_deref()
-        .unwrap_or("off")
-    {
-        "layer" => PipelineMode::PerLayer,
-        s if s.starts_with("block:") => {
+/// Prefill tokens (rows times positions) from which `prefill` mode starts the
+/// GPU on the first layers while the host builds the rest of the forward.
+pub const PREFILL_HEAD_START_TOKENS: i64 = 256;
+
+fn parse_pipeline_mode(value: Option<&str>, cuda: bool) -> PipelineMode {
+    match value {
+        Some("layer") => PipelineMode::PerLayer,
+        Some(s) if s.starts_with("block:") => {
             let n = s[6..].parse::<usize>().unwrap_or(4);
             PipelineMode::PerBlock(n.max(1))
         }
-        _ => PipelineMode::Off,
+        Some("prefill") => PipelineMode::PrefillHeadStart,
+        Some(_) => PipelineMode::Off,
+        // On CUDA the host builds a 60-layer, 16k-token prefill forward in
+        // 6 to 10 ms before any of it reaches the GPU, which sits idle
+        // meanwhile (Gemma 4 sm_100 report, Step 118). Metal keeps the
+        // previous default until measured there.
+        None if cuda => PipelineMode::PrefillHeadStart,
+        None => PipelineMode::Off,
     }
+}
+
+fn get_pipeline_mode() -> PipelineMode {
+    parse_pipeline_mode(
+        std::env::var("MLXCEL_PIPELINE_GRANULARITY").ok().as_deref(),
+        crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+    )
+}
+
+/// Whether `prefill` mode hints after `layer_idx` for a hidden state of
+/// `shape` (`[B, L, D]`): a multi-token pass of enough tokens, at the layer
+/// boundaries 1, 2, 4, 8, ... so the first launch reaches the GPU after one
+/// layer and later ones keep it fed without splitting the graph often.
+fn prefill_head_start_hints(shape: &[i32], layer_idx: usize) -> bool {
+    shape.len() >= 2
+        && shape[1] > 1
+        && i64::from(shape[0]) * i64::from(shape[1]) >= PREFILL_HEAD_START_TOKENS
+        && (layer_idx + 1).is_power_of_two()
 }
 
 /// Insert an `async_eval` pipeline hint at a transformer layer boundary.
 ///
 /// Calling this after each layer's `forward()` allows MLX's lazy evaluation
-/// engine to begin executing the current layer's compute graph while the next
-/// layer's weights are prefetched into L2 cache, hiding memory latency.
-///
-/// On M5 (Neural Accelerator + GPU shader cores), this can improve throughput
-/// by overlapping NA compute for layer N with weight loads for layer N+1.
+/// engine to begin executing the current layer's compute graph while the
+/// host builds the next layers' graph (and, on M5, while the next layer's
+/// weights are prefetched into L2 cache).
 ///
 /// Activation is controlled by `MLXCEL_PIPELINE_GRANULARITY`:
 /// - `layer`   — hint after every layer
 /// - `block:N` — hint every N layers
-/// - `off`     — no hints (default; preserves MLX graph fusion)
+/// - `prefill` — hint after layers 1, 2, 4, 8, ... of a large prefill
+///   (default on CUDA)
+/// - `off`     — no hints (default elsewhere; preserves MLX graph fusion)
 ///
 /// # Arguments
 /// * `hidden` - The hidden state tensor output from the current layer.
@@ -2168,8 +2199,19 @@ pub fn pipeline_hint(hidden: &MlxArray, layer_idx: usize, total_layers: usize) {
                 ffi::async_eval(hidden);
             }
         }
+        PipelineMode::PrefillHeadStart => {
+            if (layer_idx + 1).is_power_of_two()
+                && prefill_head_start_hints(&ffi::array_shape(hidden), layer_idx)
+            {
+                ffi::async_eval(hidden);
+            }
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "utils_pipeline_hint_tests.rs"]
+mod pipeline_hint_tests;
 
 #[cfg(test)]
 #[path = "utils_embedding_mask_tests.rs"]

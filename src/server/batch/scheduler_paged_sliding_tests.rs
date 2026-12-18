@@ -995,3 +995,56 @@ fn swa_full_warns_once_for_model_without_sliding_layers_and_stays_silent_for_gem
         "Gemma 3 has scheduler-owned sliding layers and must not warn"
     );
 }
+
+/// Batched retired-block eviction takes the same blocks, in the same order,
+/// as one call per block, unanchored ones first, and stops once enough bytes
+/// are freed. The batch exists because the per-block call filtered the set's
+/// whole retained list each time (65 ms for a 4096-token Gemma 4 donation).
+#[test]
+fn batched_retired_eviction_matches_one_block_at_a_time() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prompt = token_seq(0, 96);
+    let donate = || {
+        let store = paged_store(4 << 20);
+        let mut sched = make_scheduler(
+            LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+            Some(Arc::clone(&store)),
+            64,
+        );
+        let _ = run_request(&mut sched, prompt.clone(), 2, Some(cache_ctx()));
+        let ctx = cache_ctx();
+        let key = BatchScheduler::compose_prompt_cache_key(
+            &ctx,
+            &prompt,
+            sched.rope_regime_for(prompt.len()),
+        );
+        let (entry, _) = store
+            .lookup_longest_prefix(&key, &prompt)
+            .expect("entry present");
+        (sched, entry)
+    };
+
+    let (_one_sched, one) = donate();
+    let mut singles = Vec::new();
+    for unanchored_only in [true, false] {
+        while let Some(block) = one.evict_one_retired_block(unanchored_only) {
+            singles.push(block);
+        }
+    }
+    assert!(
+        singles.len() > 2,
+        "96-token prompt past window=32 must retire several sliding blocks"
+    );
+
+    let (_batch_sched, batch) = donate();
+    // A budget of two blocks' bytes stops after exactly two blocks.
+    let two_blocks = singles[0].1 + singles[1].1;
+    let first = batch.evict_retired_blocks(true, two_blocks);
+    assert_eq!(first, singles[..2].to_vec());
+    let mut batched = first;
+    for unanchored_only in [true, false] {
+        batched.extend(batch.evict_retired_blocks(unanchored_only, usize::MAX));
+    }
+    assert_eq!(batched, singles);
+    assert!(batch.evict_retired_blocks(false, usize::MAX).is_empty());
+}

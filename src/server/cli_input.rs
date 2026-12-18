@@ -1577,13 +1577,15 @@ pub fn resolve_max_num_batched_tokens(
     Ok(Some(budget))
 }
 
-/// Prefill-queue bound when `--max-queue-depth` is not given: 32, or the slot
-/// count when that is larger. A closed-loop client at concurrency `--parallel`
-/// resubmits a whole wave at once, and with a bound below the slot count the
-/// overflow was refused with 503 while slots stood free (`--parallel 64` at
-/// c=64 lost 222 of 256 requests).
+/// Prefill-queue bound when `--max-queue-depth` is not given: 1024, or the
+/// slot count when that is larger. SGLang and llama-server let requests beyond
+/// the slots wait for one instead of refusing them, and a queued request holds
+/// little more than its prompt. A bound near the slot count refused the
+/// overflow with 503 while the server was working through it: at 16 slots
+/// (`--gpu-memory-utilization 0.5`) and c=64, a bound of 32 refused 216 of 256
+/// requests.
 pub fn default_max_queue_depth(slots: usize) -> usize {
-    32usize.max(slots)
+    1024usize.max(slots)
 }
 
 /// Resolve b10621's `--parallel` value domain (#1472), without the model.
@@ -1635,14 +1637,30 @@ pub fn auto_parallel_slots(discrete_cuda: bool, fits: impl Fn(usize) -> bool) ->
         .unwrap_or(4)
 }
 
+/// Whether an estimate of `total_bytes` fits `device_bytes` at
+/// `utilization`, the share of the device `--gpu-memory-utilization` gives the
+/// server. An unknown device size (0) fits nothing.
+#[must_use]
+pub fn auto_slots_fit(total_bytes: u64, device_bytes: u64, utilization: f64) -> bool {
+    device_bytes > 0 && (total_bytes as f64) <= device_bytes as f64 * utilization.clamp(0.0, 1.0)
+}
+
 /// [`resolve_n_parallel`], with auto (`-1`) resolved for `model_dir` on this
 /// device by [`auto_parallel_slots`]: `n` slots fit when the startup memory
-/// estimate at the default 8192-token context per slot does, and the weights
-/// were read from the checkpoint (an analytical guess never raises the
-/// count). A modelless server (empty path) keeps 4.
+/// estimate at the default 8192-token context per slot fits the device's
+/// memory at `--gpu-memory-utilization` (`utilization`, `None` for the
+/// default), and the weights were read from the checkpoint (an analytical
+/// guess never raises the count). A modelless server (empty path) keeps 4.
+///
+/// The estimate is held against the device, not the estimate's own
+/// `available_bytes`: on Linux that is the host's available RAM, which on a
+/// B200 host is larger than the GPU, so every candidate fitted and
+/// `--gpu-memory-utilization 0.5` with no other flags picked 64 slots that the
+/// startup plan then refused (65 GiB of slabs against a 40 GiB budget).
 pub fn resolve_n_parallel_for_model(
     raw: i64,
     model_dir: &std::path::Path,
+    utilization: Option<f64>,
 ) -> Result<usize, String> {
     let slots = resolve_n_parallel(raw)?;
     if raw != -1 || model_dir.as_os_str().is_empty() {
@@ -1653,6 +1671,9 @@ pub fn resolve_n_parallel_for_model(
         && !crate::server::memory_plan::is_unified_memory_cuda_device(
             mlxcel_core::gpu_compute_capability(0),
         );
+    let device_bytes = mlxcel_core::memory::device_total_memory();
+    let utilization =
+        utilization.unwrap_or(crate::server::memory_plan::DEFAULT_GPU_MEMORY_UTILIZATION);
     let slots = auto_parallel_slots(discrete_cuda, |n| {
         use crate::memory_estimate as est;
         let estimate = est::estimate_total_memory(
@@ -1662,7 +1683,9 @@ pub fn resolve_n_parallel_for_model(
             est::QuantHint::Default,
             mlxcel_core::cache::KVCacheMode::default(),
         );
-        estimate.fits && estimate.weights_source == est::WeightsSource::ExactSafetensors
+        estimate.weights_source == est::WeightsSource::ExactSafetensors
+            && estimate.host_shadow_fits
+            && auto_slots_fit(estimate.total_bytes, device_bytes, utilization)
     });
     if slots != 4 {
         tracing::info!(

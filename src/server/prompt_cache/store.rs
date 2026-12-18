@@ -447,13 +447,21 @@ impl Inner {
         }
     }
 
-    /// Evict a single retired sliding block from the oldest (LRU) stored paged
-    /// entry that holds one, returning the bytes freed (issue #3256).
+    /// Evict retired sliding blocks from the stored paged entries, oldest
+    /// (LRU) entry first and each entry's oldest block first, until the store
+    /// holds at most `budget` bytes or nothing eligible is left; returns the
+    /// bytes freed (issue #3256).
     ///
     /// When `unanchored_only` is `true`, only retired blocks outside every
     /// anchor window are eligible so anchor hit points stay intact under
     /// budget pressure.
-    fn evict_one_retired_block(&mut self, unanchored_only: bool) -> usize {
+    ///
+    /// The entries are ordered once per call and each entry sheds its blocks
+    /// in one batch. Evicting a block does not touch `last_used`, so this
+    /// frees the same blocks, in the same order, as one call per block did;
+    /// that version cost a 4096-token Gemma 4 donation 65 to 230 ms (each
+    /// block filtered the set's whole retained list) while the GPU waited.
+    fn evict_retired_blocks(&mut self, unanchored_only: bool, budget: usize) -> usize {
         let mut order: Vec<(Instant, [u8; 32], PromptCacheKeyDigest)> = self
             .entries
             .iter()
@@ -461,19 +469,33 @@ impl Inner {
             .collect();
         order.sort_by_key(|(last_used, bytes, _)| (*last_used, *bytes));
 
+        let mut total_freed = 0;
         for (_, _, digest) in order {
+            if self.total_bytes <= budget {
+                break;
+            }
             let Some(slot) = self.entries.get_mut(&digest) else {
                 continue;
             };
-            if let Some((block_id, freed)) = slot.entry.evict_one_retired_block(unanchored_only) {
+            let want = self.total_bytes - budget;
+            // Every evicted block's pins go to the release queue, accounted
+            // or not.
+            let mut freed_nothing = false;
+            for (block_id, freed) in slot.entry.evict_retired_blocks(unanchored_only, want) {
                 let actual_freed = freed.min(slot.resident_bytes);
                 slot.resident_bytes = slot.resident_bytes.saturating_sub(actual_freed);
                 self.total_bytes = self.total_bytes.saturating_sub(actual_freed);
                 self.pending_paged_block_releases.push(block_id);
-                return actual_freed;
+                total_freed += actual_freed;
+                freed_nothing |= actual_freed == 0;
+            }
+            if freed_nothing {
+                // A block that frees nothing ends the pass, as it ended the
+                // one-block call: the caller moves to its next tier.
+                break;
             }
         }
-        0
+        total_freed
     }
 
     fn evict_oldest_snapshot(&mut self) -> Option<SnapshotEviction> {
@@ -586,7 +608,7 @@ impl Inner {
         while self.total_bytes > self.config.capacity_bytes {
             // Tier 1: shed unanchored retired sliding blocks first (oldest
             // entry first) so every entry's anchors stay intact.
-            let retired_freed = self.evict_one_retired_block(true);
+            let retired_freed = self.evict_retired_blocks(true, self.config.capacity_bytes);
             if retired_freed > 0 {
                 freed += retired_freed;
                 continue;
@@ -605,7 +627,7 @@ impl Inner {
             // Tier 3: only a single entry remains and still exceeds budget —
             // shed anchored retired blocks (tail-window blocks stay protected)
             // before falling back to evicting the last entry.
-            let anchored_freed = self.evict_one_retired_block(false);
+            let anchored_freed = self.evict_retired_blocks(false, self.config.capacity_bytes);
             if anchored_freed > 0 {
                 freed += anchored_freed;
                 continue;
@@ -935,19 +957,20 @@ impl PromptCacheStore {
         }
         let mut entry = entry;
         let mut entry_bytes = entry_bytes;
-        while entry_bytes > guard.config.capacity_bytes {
-            let evicted = entry
-                .evict_one_retired_block(true)
-                .or_else(|| entry.evict_one_retired_block(false));
-            if let Some((block_id, freed)) = evicted {
+        // Unanchored retired blocks first, then anchored ones: the order the
+        // one-block-at-a-time loop took, one batch per kind.
+        'shed: for unanchored_only in [true, false] {
+            if entry_bytes <= guard.config.capacity_bytes {
+                break;
+            }
+            let want = entry_bytes - guard.config.capacity_bytes;
+            for (block_id, freed) in entry.evict_retired_blocks(unanchored_only, want) {
                 guard.pending_paged_block_releases.push(block_id);
                 entry_bytes = entry_bytes.saturating_sub(freed);
                 entry.size_bytes = entry_bytes;
                 if freed == 0 {
-                    break;
+                    break 'shed;
                 }
-            } else {
-                break;
             }
         }
         if entry_bytes > guard.config.capacity_bytes {

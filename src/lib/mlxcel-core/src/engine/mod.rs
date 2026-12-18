@@ -545,6 +545,36 @@ impl<M: LanguageModel> Engine<M> {
         outcome
     }
 
+    /// [`Engine::complete_prefill`] for a prefill cohort's rows at once:
+    /// `logits` is `[B, 1, vocab]`, row `i` the last-position logits of
+    /// `rows[i]`. Rows that share fused sampling parameters take one fused
+    /// `[B, vocab] -> [B]` draw and one readback, as a decode step does
+    /// ([`sample_and_finish`]); otherwise each row runs the per-row chain.
+    /// The fused draw spends one RNG key for the whole cohort, so a caller
+    /// keeps seeded rows (#347) on [`Engine::complete_prefill`].
+    pub fn complete_prefill_rows<H: StepRowHooks>(
+        &mut self,
+        logits: &MlxArray,
+        rows: &mut [StepRow<'_, H>],
+    ) -> Vec<RowOutcome> {
+        let outcomes = rows::sample_and_finish(logits, rows);
+        self.schedule_pool_writes();
+        outcomes
+    }
+
+    /// Queue a prefill forward's `logits` and then the paged pool's slab
+    /// writes, without waiting. The host encodes the writes while the GPU
+    /// still runs the forward, so the caller's wait on the logits ends with
+    /// them already queued; scheduled after the first-token draw, their
+    /// encoding (4 to 8 ms for a 31-row Gemma 4 31B cohort on a B200) ran
+    /// with the GPU idle. The writes queue behind the logits, so the wait on
+    /// the logits does not include them.
+    pub fn queue_prefill_and_pool_writes(&self, logits: &MlxArray) -> Result<(), String> {
+        crate::try_async_eval(logits).map_err(|e| e.to_string())?;
+        self.schedule_pool_writes();
+        Ok(())
+    }
+
     /// Queue the paged pool's pending slab writes (a prefill's KV) for
     /// evaluation, so the next decode step does not evaluate them and can
     /// replay a decode graph (`PagedBlockPool::schedule_slab_writes`).
