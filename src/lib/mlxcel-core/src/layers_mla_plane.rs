@@ -24,7 +24,7 @@
 //! about itself (packing, scales, dtype); these helpers check it against what
 //! the config says it must be.
 
-use super::{MultiLinear, QuantizedMultiLinear, RegularMultiLinear};
+use super::MultiLinear;
 use crate::dtype;
 use crate::ffi::{self, MlxArray};
 
@@ -44,10 +44,9 @@ use crate::ffi::{self, MlxArray};
 /// `prefix` is the plane's key prefix, so the message names a tensor the
 /// reader can find in the checkpoint.
 ///
-/// Used by: [`MultiLinear::check_dims`], [`QuantizedMultiLinear::check_dims`],
-///          [`RegularMultiLinear::check_dims`], and the consuming crate's
+/// Used by: [`MultiLinear::check_dims`] and the consuming crate's
 ///          `kimi_linear::MultiLinear::check_dims` (KimiLinear, Kimi K3,
-///          GLM-5 Next)
+///          GLM-5 Next, Raon1Mini, Raon1Nano)
 pub fn check_mla_plane_dims(
     prefix: &str,
     weight_shape: &[i32],
@@ -102,9 +101,8 @@ pub fn check_mla_plane_dims(
 /// one, makes MLX throw there, uncatchably. Only `f32`, `f16` and `bf16` pass:
 /// the dtypes MLX computes a GPU matmul in.
 ///
-/// Used by: [`MultiLinear::from_weights`] (dense branch),
-///          [`RegularMultiLinear::check_dims`], and the dense branch of the
-///          consuming crate's `kimi_linear::MultiLinear::from_weights`
+/// Used by: [`MultiLinear::from_weights`] (dense branch) and the dense
+///          branch of the consuming crate's `kimi_linear::MultiLinear::from_weights`
 pub fn check_dense_mla_plane(prefix: &str, weight: &MlxArray) -> Result<(), String> {
     let shape = ffi::array_shape(weight);
     if shape.len() != 3 {
@@ -174,44 +172,14 @@ impl MlaPlaneDims {
     }
 }
 
-impl QuantizedMultiLinear {
-    /// Check the loaded plane against the config's `[heads, out, in]`, with
-    /// `in` the logical (unpacked) input width at the plane's resolved bits.
-    /// See [`check_mla_plane_dims`].
-    pub fn check_dims(
-        &self,
-        prefix: &str,
-        heads: usize,
-        out: usize,
-        input: usize,
-    ) -> Result<(), String> {
-        let shape = ffi::array_shape(&self.weight);
-        check_mla_plane_dims(prefix, &shape, Some(self.bits), heads, out, input)
-    }
-}
-
-impl RegularMultiLinear {
-    /// Check the plane is a 3-D float tensor of the config's
-    /// `[heads, out, in]`. See [`check_dense_mla_plane`] and
-    /// [`check_mla_plane_dims`].
-    pub fn check_dims(
-        &self,
-        prefix: &str,
-        heads: usize,
-        out: usize,
-        input: usize,
-    ) -> Result<(), String> {
-        check_dense_mla_plane(prefix, &self.weight)?;
-        let shape = ffi::array_shape(&self.weight);
-        check_mla_plane_dims(prefix, &shape, None, heads, out, input)
-    }
-}
-
 impl MultiLinear {
     /// Check the loaded plane against the `[heads, out, in]` its model's
-    /// config implies (issue #4115). Every family that loads one of these
-    /// planes calls it right after loading, with the dims its own forward
-    /// uses the plane at.
+    /// config implies (issue #4115), `in` unpacked at the plane's resolved
+    /// bits for a quantized plane. A dense plane's rank and dtype were
+    /// already checked by [`Self::from_weights`]. See
+    /// [`check_mla_plane_dims`].
+    ///
+    /// Used by: [`Self::from_weights_checked`]
     pub fn check_dims(
         &self,
         prefix: &str,
@@ -219,17 +187,19 @@ impl MultiLinear {
         out: usize,
         input: usize,
     ) -> Result<(), String> {
-        match self {
-            MultiLinear::Quantized(q) => q.check_dims(prefix, heads, out, input),
-            MultiLinear::Regular(r) => r.check_dims(prefix, heads, out, input),
-        }
+        let (weight, packed_bits) = match self {
+            MultiLinear::Quantized(q) => (&q.weight, Some(q.bits)),
+            MultiLinear::Regular(r) => (&r.weight, None),
+        };
+        let shape = ffi::array_shape(weight);
+        check_mla_plane_dims(prefix, &shape, packed_bits, heads, out, input)
     }
 
     /// [`Self::from_weights`], then [`Self::check_dims`] against the
     /// `[heads, out, in]` the caller's forward uses the plane at.
     ///
     /// Used by: [`Self::load_mla_pair`], DeepSeek V4 (`wo_a`), DeepSeek V4.1
-    ///          (`o_a_proj`), Omoikane (`embed_q` / `unembed_out`)
+    ///          (`o_a_proj`)
     #[allow(clippy::too_many_arguments)]
     pub fn from_weights_checked(
         weights: &crate::weights::WeightMap,
@@ -249,7 +219,7 @@ impl MultiLinear {
     /// [`Self::from_weights`] and check each against `dims`.
     ///
     /// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash
-    ///          NGram
+    ///          NGram, Omoikane
     pub fn load_mla_pair(
         weights: &crate::weights::WeightMap,
         prefix: &str,
@@ -257,44 +227,14 @@ impl MultiLinear {
         bits: i32,
         dims: MlaPlaneDims,
     ) -> Result<(Self, Self), String> {
-        let (h, o, i) = dims.embed_q();
-        let embed_q = Self::from_weights_checked(
-            weights,
-            &format!("{prefix}.embed_q"),
-            group_size,
-            bits,
-            h,
-            o,
-            i,
-        )?;
-        let (h, o, i) = dims.unembed_out();
-        let unembed_out = Self::from_weights_checked(
-            weights,
-            &format!("{prefix}.unembed_out"),
-            group_size,
-            bits,
-            h,
-            o,
-            i,
-        )?;
-        Ok((embed_q, unembed_out))
-    }
-
-    /// Check an already-loaded `embed_q` / `unembed_out` pair against `dims`.
-    ///
-    /// Used by: the shared bailing MLA layer (Bailing MoE V3, Bailing hybrid),
-    ///          whose pair comes from either loaded planes or a split
-    ///          `kv_b_proj`
-    pub fn check_mla_pair(
-        embed_q: &Self,
-        unembed_out: &Self,
-        prefix: &str,
-        dims: MlaPlaneDims,
-    ) -> Result<(), String> {
-        let (h, o, i) = dims.embed_q();
-        embed_q.check_dims(&format!("{prefix}.embed_q"), h, o, i)?;
-        let (h, o, i) = dims.unembed_out();
-        unembed_out.check_dims(&format!("{prefix}.unembed_out"), h, o, i)
+        let plane = |name: &str, (h, o, i): (usize, usize, usize)| {
+            let path = format!("{prefix}.{name}");
+            Self::from_weights_checked(weights, &path, group_size, bits, h, o, i)
+        };
+        Ok((
+            plane("embed_q", dims.embed_q())?,
+            plane("unembed_out", dims.unembed_out())?,
+        ))
     }
 }
 

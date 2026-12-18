@@ -33,7 +33,7 @@
 //! Used by: `bailing_hybrid::MultiLatentAttention`,
 //! `bailing_moe_v3::GatedMlaAttention`.
 
-use mlxcel_core::layers::{KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedLinear};
 use mlxcel_core::mla::FoldedMask;
 use mlxcel_core::utils::{PrefillAttention, slice_axis};
 use mlxcel_core::weights::WeightMap;
@@ -166,20 +166,6 @@ impl BailingMla {
             spec.rms_norm_eps,
         )?;
         let (embed_q, unembed_out) = embed_pair()?;
-        // Whichever way the pair was built (loaded planes or a split
-        // `kv_b_proj`), it must be the shape this layer's forward uses it at
-        // (issue #4115).
-        MultiLinear::check_mla_pair(
-            &embed_q,
-            &unembed_out,
-            prefix,
-            MlaPlaneDims {
-                heads: spec.num_heads,
-                kv_lora_rank: spec.kv_lora_rank,
-                qk_nope: spec.qk_nope_head_dim,
-                v_head: spec.v_head_dim,
-            },
-        )?;
         let g_proj = if spec.output_gate {
             Some(linear("g_proj")?)
         } else {

@@ -317,7 +317,8 @@ impl MultiLinear {
     /// Load `{prefix}.embed_q` and `{prefix}.unembed_out` and check each
     /// against `dims`, as the core `MultiLinear::load_mla_pair` does.
     ///
-    /// Used by: KimiLinear, Kimi K3, GLM-5 Next
+    /// Used by: KimiLinear, Kimi K3 and Raon1Mini / Raon1Nano (through
+    /// `KimiK3MLAAttention::from_spec`), GLM-5 Next
     pub(crate) fn load_mla_pair(
         weights: &WeightMap,
         prefix: &str,

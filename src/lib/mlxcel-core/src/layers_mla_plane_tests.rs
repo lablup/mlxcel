@@ -174,17 +174,20 @@ fn dense_integer_plane_is_refused_at_load() {
 }
 
 #[test]
-fn hand_built_dense_pair_is_checked_too() {
-    // Bailing hybrid and Omoikane build a `Regular` pair from a split
-    // `kv_b_proj` without `from_weights`; `check_mla_pair` still sees it.
-    let good = |shape: &[i32]| {
+fn check_dims_reads_a_hand_built_dense_plane() {
+    // A `Regular` plane built in-tree rather than by `from_weights` is checked
+    // by `check_dims` alone.
+    let plane = |shape: &[i32]| {
         MultiLinear::Regular(crate::layers::RegularMultiLinear {
             weight: dense(shape),
         })
     };
-    MultiLinear::check_mla_pair(&good(&[2, 64, 32]), &good(&[2, 16, 64]), "attn", DIMS)
-        .expect("an honest split must pass");
-    let err = MultiLinear::check_mla_pair(&good(&[2, 64, 32]), &good(&[2, 64, 16]), "attn", DIMS)
+    let (h, o, i) = DIMS.unembed_out();
+    plane(&[2, 16, 64])
+        .check_dims("attn.unembed_out", h, o, i)
+        .expect("an honest plane must pass");
+    let err = plane(&[2, 64, 16])
+        .check_dims("attn.unembed_out", h, o, i)
         .expect_err("a transposed unembed_out must be refused");
     assert!(err.contains("attn.unembed_out.weight"), "{err}");
 }

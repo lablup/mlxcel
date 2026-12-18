@@ -236,3 +236,25 @@ fn mtp_layer_is_dropped_and_wrong_state_kinds_are_refused() {
     };
     assert!(err.contains("wrong state type"), "{err}");
 }
+
+#[test]
+fn malformed_kv_b_proj_is_refused_before_the_split() {
+    // Issue #4115: `checked_linear` reads only the first and last axes, so a
+    // 3-D or integer `kv_b_proj` reached the split and threw inside MLX.
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let key = "model.layers.1.self_attn.kv_b_proj.weight";
+    for (shape, dt) in [
+        (&[16, 2, 8][..], mlxcel_core::dtype::FLOAT32),
+        (&[16, 8][..], mlxcel_core::dtype::INT32),
+    ] {
+        let mut weights = tiny_weights();
+        weights.insert(key.into(), mlxcel_core::zeros(shape, dt));
+        let Err(err) = OmoikaneModel::build(weights, &tiny_args()) else {
+            panic!(
+                "{shape:?} {} kv_b_proj must be refused",
+                mlxcel_core::dtype::name(dt)
+            );
+        };
+        assert!(err.contains("kv_b_proj"), "{err}");
+    }
+}
