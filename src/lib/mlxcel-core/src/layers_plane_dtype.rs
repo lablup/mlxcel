@@ -30,9 +30,13 @@ use crate::dtype;
 ///
 /// Used by: [`super::UnifiedLinear::from_weights_with_mode`],
 ///          [`super::QuantizedEmbedding::from_weights_with_mode`],
+///          [`super::FusedQKVLinear`]'s quantized path,
 ///          [`super::QuantizedMultiLinear::from_weights`], `mla::absorb`'s
-///          quantized `kv_b_proj` fold (issue #4115) and the MoE expert-plane
-///          loaders in the model crate (`switch_layers::check_expert_plane_dtypes`)
+///          quantized `kv_b_proj` fold (issue #4115), `mla::kv_b_split`, the
+///          MoE expert-plane loaders in the model crate
+///          (`switch_layers::check_expert_plane_dtypes`), the DeepSeek v4.1
+///          engram table, and the DeepSeek v3 / v3.2, Bailing hybrid, Kimi
+///          Linear, LongCat ngram and Youtu VL `kv_b_proj` sanitize sites
 pub fn check_packed_weight_dtype(weight_name: &str, dt: i32) -> Result<(), String> {
     if dt != dtype::UINT32 {
         return Err(format!(
@@ -52,9 +56,11 @@ pub fn check_packed_weight_dtype(weight_name: &str, dt: i32) -> Result<(), Strin
 ///
 /// Used by: [`super::UnifiedLinear::from_weights_with_mode`],
 ///          [`super::QuantizedEmbedding::from_weights_with_mode`],
-///          [`super::QuantizedMultiLinear::from_weights`] and the MoE
+///          [`super::FusedQKVLinear`]'s quantized path,
+///          [`super::QuantizedMultiLinear::from_weights`], the MoE
 ///          expert-plane loaders in the model crate
-///          (`switch_layers::check_expert_plane_dtypes`)
+///          (`switch_layers::check_expert_plane_dtypes`) and the DeepSeek v4.1
+///          engram table
 pub fn check_block_float_scales_dtype(
     weight_name: &str,
     scales_name: &str,
