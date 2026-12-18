@@ -27,7 +27,9 @@ use crate::models::switch_layers::{
     EXPERT_PLANE_LEAVES, refuse_mismatched_expert_parts, stack_expert_leaf,
 };
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -710,13 +712,17 @@ impl DeepSeekV3Attention {
             UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
 
         // Load embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
-        let embed_q =
-            MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
-        let unembed_out = MultiLinear::from_weights(
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
             weights,
-            &format!("{}.unembed_out", prefix),
+            prefix,
             group_size,
             bits,
+            MlaPlaneDims {
+                heads: args.num_attention_heads,
+                kv_lora_rank: args.kv_lora_rank,
+                qk_nope: args.qk_nope_head_dim,
+                v_head: args.v_head_dim,
+            },
         )?;
 
         let kv_a_norm_weight =

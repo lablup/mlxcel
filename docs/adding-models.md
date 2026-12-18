@@ -396,6 +396,7 @@ A family that keeps its own per-head projection type (KimiLinear's private
 `MultiLinear`, shared by Kimi K3 and GLM-5 Next) loads its quantized branch
 through `QuantizedMultiLinear::from_weights` and moves the fields over, rather
 than repeating these checks (issue #4113).
+A per-head MLA plane (`embed_q`, `unembed_out`) is also checked against the config dims: load it through `MultiLinear::load_mla_pair`, or call `MultiLinear::check_dims` on a plane you built yourself, so a checkpoint whose head count or widths disagree with the config is a load error instead of an MLX abort at the first forward (issue #4115).
 
 What you must do yourself:
 

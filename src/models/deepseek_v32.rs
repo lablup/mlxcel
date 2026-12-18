@@ -80,7 +80,9 @@ use crate::models::rope_utils::RopeScalingSpec;
 use crate::models::switch_layers::validate_expert_quantization_params;
 use indexer::Indexer;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::mla::LatentWindow;
 use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{silu, slice_axis, stack_arrays};
@@ -1538,13 +1540,17 @@ fn load_mla_attention_with_rope(
     };
 
     // Load embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
-    let embed_q =
-        MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
-    let unembed_out = MultiLinear::from_weights(
+    let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
         weights,
-        &format!("{}.unembed_out", prefix),
+        prefix,
         group_size,
         bits,
+        MlaPlaneDims {
+            heads: args.num_attention_heads,
+            kv_lora_rank: args.kv_lora_rank,
+            qk_nope: args.qk_nope_head_dim,
+            v_head: args.v_head_dim,
+        },
     )?;
 
     Ok(MLAAttention {

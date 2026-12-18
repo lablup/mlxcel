@@ -54,7 +54,10 @@
 use cxx::UniquePtr;
 
 use crate::ffi::{self, MlxArray};
-use crate::layers::{QuantizedMultiLinear, QuantizedWeight, UnifiedLinear};
+use crate::layers::{
+    QuantizedMultiLinear, QuantizedWeight, UnifiedLinear, check_packed_mla_weight_dtype,
+    check_packed_width_against_scales,
+};
 use crate::mla::MlaGeometry;
 
 /// The two fold operands, in whichever form `kv_b_proj` arrived in.
@@ -192,19 +195,44 @@ impl MlaAbsorbedProjections {
         let nope = geometry.qk_nope_head_dim as i32;
         let w_shape = ffi::array_shape(&weight.weight);
         let s_shape = ffi::array_shape(&weight.scales);
-        if w_shape.len() != 2 || s_shape.len() != 2 || w_shape[0] != heads * rows_per_head {
+        let b_shape = weight.biases.as_ref().map(|b| ffi::array_shape(b));
+        if w_shape.len() != 2
+            || s_shape.len() != 2
+            || i64::from(w_shape[0]) != i64::from(heads) * i64::from(rows_per_head)
+            || s_shape[0] != w_shape[0]
+            || b_shape.as_ref().is_some_and(|b| *b != s_shape)
+        {
             return Err(format!(
-                "mla: quantized kv_b_proj shape {w_shape:?} disagrees with geometry \
-                 [{heads}*{rows_per_head}, ..]"
+                "mla: quantized kv_b_proj shape {w_shape:?} (scales {s_shape:?}, biases \
+                 {b_shape:?}) disagrees with geometry [{heads}*{rows_per_head}, ..]"
             ));
         }
-        if s_shape[1] * weight.group_size != geometry.kv_lora_rank as i32 {
+        if i64::from(s_shape[1]) * i64::from(weight.group_size) != geometry.kv_lora_rank as i64 {
             return Err(format!(
                 "mla: quantized kv_b_proj scales {s_shape:?} at group size {} do not cover \
                  kv_lora_rank {}",
                 weight.group_size, geometry.kv_lora_rank
             ));
         }
+
+        // `QuantizedMultiLinear::new` checks only the declared pair. The two
+        // per-head slices built below go to `quantized_matmul` on every
+        // absorbed step, so they get the dtype and packed-width checks
+        // `QuantizedMultiLinear::from_weights` applies to a loaded plane:
+        // either mismatch is an MLX throw at the first decode, which crosses
+        // the cxx bridge as an uncatchable abort (issue #4115). Slicing keeps
+        // the last axis, so checking the source planes checks both slices.
+        check_packed_mla_weight_dtype(
+            "mla: quantized kv_b_proj.weight",
+            ffi::array_dtype(&weight.weight),
+        )?;
+        check_packed_width_against_scales(
+            "mla: quantized kv_b_proj",
+            &w_shape,
+            &s_shape,
+            weight.group_size,
+            weight.bits,
+        )?;
 
         // [H*(nope+v), cols] -> [H, nope+v, cols], then the two row blocks,
         // made contiguous once here so no decode step copies a strided operand.
