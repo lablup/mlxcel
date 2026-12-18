@@ -121,9 +121,22 @@ pub fn apply_chat_template(
     } else {
         messages.iter().collect()
     };
+    // The reference recomputes the last user index and rescans back to the
+    // owning assistant for every message; both are computed once here so a
+    // long history renders in time linear in its length.
+    let last_user = find_last_user_index(&kept);
     let mut prompt = String::from(BOS_TOKEN);
+    let mut last_non_tool: Option<usize> = None;
     for index in 0..kept.len() {
-        prompt.push_str(&render_message(index, &kept, thinking, tools)?);
+        let at = Position {
+            index,
+            last_user,
+            last_non_tool,
+        };
+        prompt.push_str(&render_message(at, &kept, thinking, tools)?);
+        if role(kept[index]) != "tool" {
+            last_non_tool = Some(index);
+        }
     }
     if !add_generation_prompt && messages.last().is_some_and(|m| role(m) == "user") {
         let generation = format!("{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}");
@@ -266,15 +279,29 @@ fn render_tool_calls(calls: &[Value]) -> Result<String> {
     ))
 }
 
+/// Where a message sits in the rendered list, precomputed by the caller.
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    index: usize,
+    /// `find_last_user_index` over the whole list.
+    last_user: Option<usize>,
+    /// The last message before `index` whose role is not `tool`.
+    last_non_tool: Option<usize>,
+}
+
 /// `render_message(index, messages, thinking_mode, tools)`.
 fn render_message(
-    index: usize,
+    at: Position,
     messages: &[&Value],
     thinking: bool,
     tools: Option<&[Value]>,
 ) -> Result<String> {
+    let Position {
+        index,
+        last_user,
+        last_non_tool,
+    } = at;
     let message = messages[index];
-    let last_user = find_last_user_index(messages);
     let is_last_user = last_user == Some(index);
     let close_or_open = |open: bool| {
         if open {
@@ -309,8 +336,7 @@ fn render_message(
             prompt.push_str(close_or_open(is_last_user && thinking));
         }
         "tool" => {
-            let Some(assistant_index) = messages[..index].iter().rposition(|m| role(m) != "tool")
-            else {
+            let Some(assistant_index) = last_non_tool else {
                 bail!("DeepSeek-V3.2 chat template: tool message {index} follows no assistant");
             };
             let assistant = messages[assistant_index];

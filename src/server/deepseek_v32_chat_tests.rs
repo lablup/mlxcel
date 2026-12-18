@@ -203,3 +203,39 @@ fn malformed_conversations_are_errors_not_panics() {
     assert!(apply_chat_template(&bare, None, None, true).is_err());
     assert!(apply_chat_template(&bare, None, Some(false), true).is_ok());
 }
+
+/// A long history renders in time linear in its length. The reference
+/// recomputes the last user index for every message and rescans back to the
+/// owning assistant for every tool result; on a request whose last user turn
+/// comes first, or one long tool run, that is quadratic in the message count
+/// (minutes of CPU for a request body of a few megabytes).
+#[test]
+fn long_histories_render_in_linear_time() {
+    const N: usize = 100_000;
+    let started = std::time::Instant::now();
+
+    let mut systems = vec![json!({"role": "user", "content": "q"})];
+    systems.extend((0..N).map(|_| json!({"role": "system", "content": ""})));
+    for thinking in [true, false] {
+        let prompt = apply_chat_template(&systems, None, Some(thinking), true).expect("renders");
+        assert!(prompt.starts_with("<｜begin▁of▁sentence｜><｜User｜>q"));
+    }
+
+    let calls: Vec<Value> = (0..N)
+        .map(|_| json!({"type": "function", "function": {"name": "f", "arguments": "{}"}}))
+        .collect();
+    let mut tool_run = vec![
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": calls}),
+    ];
+    tool_run.extend((0..N).map(|_| json!({"role": "tool", "content": "x"})));
+    let prompt = apply_chat_template(&tool_run, None, Some(true), true).expect("renders");
+    assert_eq!(prompt.matches("<result>x</result>").count(), N);
+    assert!(prompt.ends_with("\n</function_results>\n\n<think>"));
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "rendering took {elapsed:?}"
+    );
+}
