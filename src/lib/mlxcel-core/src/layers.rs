@@ -3003,6 +3003,10 @@ pub fn infer_quantization_mode(has_biases: bool, group_size: i32, bits: i32) -> 
 /// `SwitchLinear` applies to expert planes, lifted so a dense projection in a
 /// mixed-precision export keeps its own algorithm instead of being read at the
 /// model's single declared `group_size` / `bits`.
+///
+/// `None` is not a fallback instruction: each caller decides. `UnifiedLinear`
+/// falls back to the declared pair, while [`QuantizedMultiLinear::from_weights`]
+/// refuses the plane as a load error (issue #4110).
 fn infer_plane_block_float_layout(
     weight: &MlxArray,
     scales: &MlxArray,
@@ -9327,8 +9331,8 @@ mod tests {
         assert_eq!(plane(32, 16, crate::dtype::UINT8), Some(("nvfp4", 16, 4)));
         assert_eq!(plane(32, 8, crate::dtype::UINT8), Some(("mxfp4", 32, 4)));
         assert_eq!(plane(64, 8, crate::dtype::UINT8), Some(("mxfp8", 32, 8)));
-        // Affine scales are floating point, and a ratio no runnable mode has is
-        // left to the declared pair.
+        // Affine scales are floating point, and a ratio no runnable mode has
+        // names no layout (the caller decides what that means).
         assert_eq!(plane(64, 8, crate::dtype::FLOAT16), None);
         assert_eq!(plane(64, 4, crate::dtype::UINT8), None);
     }
