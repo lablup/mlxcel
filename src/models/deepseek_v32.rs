@@ -1354,6 +1354,12 @@ impl DeepSeekV32Model {
                         args.kv_lora_rank as i32,
                         &format!("{prefix}.kv_b_proj"),
                     )?;
+                // dequantize throws on a non-uint32 packed plane, an uncatchable
+                // abort; refuse it as a load error instead (issue #4119).
+                mlxcel_core::layers::check_packed_weight_dtype(
+                    &format!("{prefix}.kv_b_proj.weight"),
+                    mlxcel_core::array_dtype(&w),
+                )?;
                 unsafe {
                     mlxcel_core::dequantize(
                         &w,
@@ -1763,10 +1769,14 @@ fn load_stacked_switch_linear(
         }
         Ok(array)
     };
+    let scales = plane("scales")?;
+    let biases = plane("biases")?;
+    // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+    crate::models::switch_layers::check_expert_plane_dtypes(&stacked, &weight, &scales, true)?;
     Ok(Some(SwitchLinear::Quantized {
         weight,
-        scales: plane("scales")?,
-        biases: plane("biases")?,
+        scales,
+        biases,
         group_size,
         bits,
     }))
@@ -1820,6 +1830,14 @@ fn load_switch_linear(
         let weight = mlxcel_core::utils::stack_arrays(&expert_weights, 0);
         let scales = mlxcel_core::utils::stack_arrays(&expert_scales, 0);
         let biases = mlxcel_core::utils::stack_arrays(&expert_biases, 0);
+        // Checked on the stacked plane that is stored: stacking promotes, so a
+        // float expert shows up here (issue #4119).
+        crate::models::switch_layers::check_expert_plane_dtypes(
+            &format!("{prefix}.{weight_name}"),
+            &weight,
+            &scales,
+            true,
+        )?;
         Ok(SwitchLinear::Quantized {
             weight,
             scales,

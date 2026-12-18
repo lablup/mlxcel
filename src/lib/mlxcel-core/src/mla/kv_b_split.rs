@@ -134,6 +134,12 @@ pub fn decompose_kv_b_proj(
             kv_lora_rank,
             &format!("{attn_prefix}.kv_b_proj"),
         )?;
+        // dequantize throws on a non-uint32 packed plane, an uncatchable
+        // abort; refuse it as a load error instead (issue #4119).
+        crate::layers::check_packed_weight_dtype(
+            &format!("{attn_prefix}.kv_b_proj.weight"),
+            ffi::array_dtype(&w),
+        )?;
 
         // SAFETY: `w`, `s` and `b` are live UniquePtr-owned arrays taken out
         // of the weight map above and are not dropped until this call
@@ -284,5 +290,29 @@ mod tests {
         let err = decompose_kv_b_proj(&mut weights, "a", geometry(), "layer 0").unwrap_err();
         assert!(err.contains("scales but no biases"), "{err}");
         assert!(err.contains("a.kv_b_proj.biases"), "{err}");
+    }
+
+    /// `dequantize` throws on a non-uint32 packed plane, an uncatchable abort
+    /// at load; the split refuses it as a load error naming the tensor (issue
+    /// #4119).
+    #[test]
+    fn rejects_a_float_packed_kv_b_proj() {
+        let rows = HEADS * (NOPE + V);
+        let mut weights = WeightMap::new();
+        weights.insert(
+            "a.kv_b_proj.weight".to_string(),
+            ffi::zeros(&[rows, 2], crate::dtype::FLOAT32),
+        );
+        for leaf in ["scales", "biases"] {
+            weights.insert(
+                format!("a.kv_b_proj.{leaf}"),
+                ffi::zeros(&[rows, 1], crate::dtype::FLOAT32),
+            );
+        }
+        let err = decompose_kv_b_proj(&mut weights, "a", geometry(), "layer 0").unwrap_err();
+        assert!(
+            err.contains("a.kv_b_proj.weight") && err.contains("uint32"),
+            "{err}"
+        );
     }
 }

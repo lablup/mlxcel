@@ -1496,6 +1496,10 @@ impl SwitchLinear {
                 .get(&format!("{}.biases", prefix))
                 .map(|w| mlxcel_core::copy(w))
                 .ok_or_else(|| format!("Missing biases: {}", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             Ok(Self::Quantized {
                 weight,
                 scales,

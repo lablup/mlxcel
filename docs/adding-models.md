@@ -418,6 +418,10 @@ with a positive control so a guard cannot pass by rejecting everything quantized
 `switch_layers::HOSTILE_QUANT_PARAMS` are the shared test fixtures; see any
 `src/models/*_tests.rs` guard test for the shape.
 
+## Packed Plane Dtypes
+
+A packed quantized weight plane must be `uint32`, and the scales of a bias-free (block-float: mxfp4, nvfp4, mxfp8) plane must be `uint8`. MLX aborts the process at the first forward when either is wrong, so a mistyped checkpoint has to be refused at load. `UnifiedLinear`, `QuantizedEmbedding`, `FusedQKVLinear`, `QuantizedMultiLinear` and `SwitchLinear` already check this. A family-local expert or linear loader that builds its own quantized planes must call `check_packed_weight_dtype` and `check_block_float_scales_dtype` (from `mlxcel_core::layers`), or `switch_layers::check_expert_plane_dtypes` for stacked expert planes, and add a hostile-dtype test next to its positive control.
+
 ## Where Regressions Usually Happen
 
 - `src/models/mod.rs`

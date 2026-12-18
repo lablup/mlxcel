@@ -787,6 +787,12 @@ fn split_kv_b_proj(
             args.kv_lora_rank as i32,
             &format!("{attention}.kv_b_proj"),
         )?;
+        // dequantize throws on a non-uint32 packed plane, an uncatchable
+        // abort; refuse it as a load error instead (issue #4119).
+        mlxcel_core::layers::check_packed_weight_dtype(
+            &format!("{attention}.kv_b_proj.weight"),
+            mlxcel_core::array_dtype(weight),
+        )?;
         // SAFETY: `scales` and `biases` outlive the call.
         unsafe {
             mlxcel_core::dequantize(
