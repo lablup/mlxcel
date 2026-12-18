@@ -246,13 +246,24 @@ hipblasLtHandle_t stream_handle(int device_id, hipStream_t stream) {
   return shared->handle;
 }
 
-// Drops `stream`'s seat, setting `had_seat`. Returns the handle to destroy,
-// or null: only a full handle whose last stream this was, since an open one
-// still has seats to hand out. The caller drains `stream` whenever it had a
-// seat, so every stream of a handle has drained by the time its last one is
-// released, and destroys the returned handle after that.
-hipblasLtHandle_t release_stream_seat(hipStream_t stream, bool& had_seat) {
-  had_seat = false;
+// Whether `stream` holds a seat on one of the shared matmul handles.
+bool stream_has_seat(hipStream_t stream) {
+  std::lock_guard<std::mutex> lock(g_sh_mutex);
+  for (int d = 0; d < kMaxDevices; ++d) {
+    if (g_sh[d].by_stream.count(stream) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Drops `stream`'s seat. Returns the handle to destroy, or null: only a full
+// handle whose last stream this was, since an open one still has seats to
+// hand out. The caller drains `stream` before dropping its seat, so a stream
+// counts as live until its GEMMs have finished, and the handle a release
+// returns has no work left on any of its streams, even when two streams of
+// one handle are released on two threads at once.
+hipblasLtHandle_t release_stream_seat(hipStream_t stream) {
   std::lock_guard<std::mutex> lock(g_sh_mutex);
   for (int d = 0; d < kMaxDevices; ++d) {
     auto& pool = g_sh[d];
@@ -262,7 +273,6 @@ hipblasLtHandle_t release_stream_seat(hipStream_t stream, bool& had_seat) {
     }
     SharedHandle* shared = it->second;
     pool.by_stream.erase(it);
-    had_seat = true;
     shared->live_streams -= 1;
     if (shared->live_streams > 0 ||
         shared->seats_taken < streams_per_handle()) {
@@ -1290,14 +1300,14 @@ bool is_hipblaslt_available() {
 }
 
 void hipblaslt_release_stream_workspace(hipStream_t stream) {
-  bool had_seat = false;
-  hipblasLtHandle_t handle = release_stream_seat(stream, had_seat);
-  if (had_seat) {
+  if (stream_has_seat(stream)) {
     // A GEMM queued on the stream may still use its handle's Stream-K flags.
-    // Drained even when the handle stays, so that when its last stream goes
-    // every one of its streams has finished with it.
+    // Drained before the seat is dropped, even when the handle stays: once
+    // the seat is gone, another thread releasing the handle's last stream
+    // destroys the handle without waiting for this one.
     (void)hipStreamSynchronize(stream);
   }
+  hipblasLtHandle_t handle = release_stream_seat(stream);
   if (handle != nullptr) {
     (void)hipblasLtDestroy(handle);
     g_handle_counters.destroyed.fetch_add(1, std::memory_order_relaxed);
