@@ -33,6 +33,8 @@
 //! - A `null` or missing `content` renders as empty text (Python's
 //!   `str.format` would print `None`), and a content-part list renders its
 //!   text parts joined, as every other mlxcel template path flattens it.
+//! - An assistant's reasoning is read from `reasoning_content`, else from
+//!   `reasoning` (the field mlxcel's request types also accept).
 //! - Tool-call `arguments` may arrive as a JSON object (the server normalizes
 //!   them); it is serialized back to the JSON text the reference parses.
 //! - In thinking mode the reference's `drop_thinking_messages` removes
@@ -215,7 +217,16 @@ fn render_preamble(message: &Value, tools: Option<&[Value]>) -> Result<String> {
         out.push_str("\n\n");
         out.push_str(&render_tools(tools)?);
     }
-    if let Some(format) = message.get("response_format").filter(|f| !f.is_null()) {
+    // Python truthiness, as the reference's `if response_format:`.
+    let truthy = |value: &&Value| match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    };
+    if let Some(format) = message.get("response_format").filter(truthy) {
         out.push_str("\n\n");
         out.push_str(&render_response_format(format)?);
     }

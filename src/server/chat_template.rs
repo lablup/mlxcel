@@ -190,8 +190,9 @@ pub fn template_rejection_message(err: &anyhow::Error) -> Option<&str> {
 /// from `mlxcel generate` and from `/v1/chat/completions`.
 ///
 /// Used by: `server::chat_request` (`build_chat_messages_with_thinking` and
-/// `build_raw_json_messages_with_thinking`) and `commands::generate`
-/// (`CliPromptMedia::flattened_text`).
+/// `build_raw_json_messages_with_thinking`), `commands::generate`
+/// (`CliPromptMedia::flattened_text`) and `server::deepseek_v32_chat`
+/// (content-part lists).
 pub fn flatten_template_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(text) => text.clone(),
