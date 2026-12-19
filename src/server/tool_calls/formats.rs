@@ -20,6 +20,8 @@
 //!
 //! Used by: tool_calls::parser
 
+use std::sync::LazyLock;
+
 use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
@@ -2702,6 +2704,13 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
     items
 }
 
+/// The `key=value` segment grammar of [`pythonic_arguments`], compiled once:
+/// a reply's Pythonic lists have no call cap, and compiling it per call cost
+/// about 200 us each, seconds for a 1 MiB reply of calls (#4141 review).
+static PYTHONIC_ARG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#).ok()
+});
+
 /// Build the JSON `arguments` object from a pythonic call's raw argument
 /// text (between the call's matched parentheses). The raw string is first
 /// split on top-level commas with [`split_pythonic_commas`] so quoted strings
@@ -2713,9 +2722,7 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
 /// is coerced via [`coerce_pythonic_value`]. Returns `"{}"` for empty args
 /// (e.g. `ping()`).
 fn pythonic_arguments(args_raw: &str) -> String {
-    let Ok(args_re) =
-        Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#)
-    else {
+    let Some(args_re) = PYTHONIC_ARG.as_ref() else {
         return "{}".to_string();
     };
 
@@ -3613,6 +3620,36 @@ const LONGCAT_TAGS: KvGrammarTags = KvGrammarTags {
     defer_hermes_json: false,
 };
 
+/// `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair
+/// stops at its own close tag. The tags are literal constants with no regex
+/// metacharacters, so no escaping is required.
+fn kv_pair_pattern(tags: &KvGrammarTags) -> String {
+    format!(
+        "(?s){}(.*?){}\\s*{}(.*?){}",
+        tags.key_open, tags.key_close, tags.value_open, tags.value_close
+    )
+}
+
+/// The key/value pair grammar of a tag set, compiled once per tag set rather
+/// than once per call.
+fn kv_pair_regex(tags: &KvGrammarTags) -> &'static Option<Regex> {
+    static GLM47: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&GLM47_TAGS)).ok());
+    static LONGCAT: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&LONGCAT_TAGS)).ok());
+    let re = match tags.format {
+        ToolCallFormat::Longcat => &LONGCAT,
+        _ => &GLM47,
+    };
+    debug_assert!(
+        re.as_ref()
+            .is_none_or(|re| re.as_str() == kv_pair_pattern(tags)),
+        "no compiled pair grammar for {:?}",
+        tags.format
+    );
+    re
+}
+
 /// Defensive caps bounding parallel-call and per-call parameter memory under
 /// adversarial model output, mirroring the other XML-style parsers.
 const KV_GRAMMAR_MAX_CALLS: usize = 1024;
@@ -3733,14 +3770,7 @@ fn parse_kv_primary(
     }
     let fn_schema = minimax_m3_function_schema(tools, name);
 
-    // `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair stops
-    // at its own close tag. The tags are literal constants with no regex
-    // metacharacters, so no escaping is required.
-    let pattern = format!(
-        "(?s){}(.*?){}\\s*{}(.*?){}",
-        tags.key_open, tags.key_close, tags.value_open, tags.value_close
-    );
-    let re = Regex::new(&pattern).ok()?;
+    let re = kv_pair_regex(tags).as_ref()?;
 
     let mut map = serde_json::Map::new();
     for caps in re.captures_iter(body) {

@@ -349,6 +349,43 @@ fn a_reply_mixing_harmony_frames_with_other_families_parses_in_linear_time() {
     }
 }
 
+/// Pythonic call lists have no call cap, so every call's `key=value`
+/// grammar must not be compiled again (#4141 review): 1 MiB of calls took
+/// about 5 s when it was. The GLM-4.7 and LongCat pair grammars, compiled
+/// per call too, are bounded by their call cap but share the fix.
+#[test]
+fn many_pythonic_and_kv_grammar_calls_parse_in_linear_time() {
+    const BYTES: usize = 2 << 20;
+    let tools = tools();
+    let units = [
+        "<|tool_call_start|>[get_time(a=1), get_time(b='x')]<|tool_call_end|>",
+        "[get_time(a=1), ",
+        "<tool_call>get_time<arg_key>a</arg_key><arg_value>1</arg_value></tool_call>",
+        concat!(
+            "<longcat_tool_call>get_time<longcat_arg_key>a</longcat_arg_key>",
+            "<longcat_arg_value>1</longcat_arg_value></longcat_tool_call>"
+        ),
+    ];
+    for unit in units {
+        let raw = repeated(unit, BYTES);
+        let config = ReplyFilterConfig::new(Some(&tools), false);
+        let (parsed, _) = timed(unit, raw.len(), || parse_tool_reply(&raw, &config));
+        // An unclosed bare list in prose is not a call attempt.
+        let undelimited = !unit.contains('<');
+        assert_eq!(parsed.tool_calls.is_empty(), undelimited, "{unit:?}");
+        timed(unit, raw.len(), || parse_tool_calls_only(&raw, &config));
+        timed(unit, raw.len(), || {
+            parse_tool_reply(&raw, &ReplyFilterConfig::new(None, false))
+        });
+    }
+    let calls = repeated(units[0], BYTES);
+    let parsed = timed("try_pythonic", calls.len(), || {
+        super::formats::try_pythonic(&calls)
+    })
+    .expect("pythonic");
+    assert_eq!(parsed.tool_calls[1].arguments, r#"{"b":"x"}"#);
+}
+
 /// Inside the dispatcher no format parser builds the `content` that the
 /// stream filter's replaces. Everything else a parser returns is the same
 /// with and without that content, for every family's markup.
