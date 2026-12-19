@@ -51,7 +51,11 @@ use crate::execution::memory_estimate::format_bytes;
 /// of experts, giving a rough total parameter count including inactive experts.
 pub fn estimate_model_params_billions(model_path: &Path) -> Option<f64> {
     let config_path = model_path.join("config.json");
-    let config_str = std::fs::read_to_string(&config_path).ok()?;
+    let config_str = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
     let config: serde_json::Value = serde_json::from_str(&config_str).ok()?;
 
     estimate_params_from_config(&config)
@@ -145,7 +149,10 @@ const BFLOAT16_DTYPE_STRINGS: &[&str] = &["bfloat16", "bf16", "torch.bfloat16"];
 /// running to avoid a fallback to the GPU shader pipeline.
 pub fn model_uses_bfloat16(model_path: &Path) -> bool {
     let config_path = model_path.join("config.json");
-    let Ok(config_str) = std::fs::read_to_string(&config_path) else {
+    let Ok(config_str) = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    ) else {
         return false;
     };
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str) else {
