@@ -226,7 +226,13 @@ fn the_walk_records_the_bare_call_spans_the_span_replay_reports() {
             for primed in [false, true] {
                 let config = ReplyFilterConfig::new(Some(&tools), primed);
                 let walk = ReplyWalk::new(&raw, &config, true);
-                let expected = bare_call_spans(&raw, &tools, primed);
+                // Spans nothing reads (no bare opener next to a thinking
+                // marker) are not kept.
+                let expected = if needs_bare_call_spans(&raw, Some(&tools), false) {
+                    bare_call_spans(&raw, &tools, primed)
+                } else {
+                    Vec::new()
+                };
                 assert_eq!(
                     walk.bare_spans(),
                     Some(&expected[..]),

@@ -292,11 +292,21 @@ impl ReplyWalk {
         }
         count_walk();
         let provenance = replay_provenance();
-        let records_spans = filter.is_some()
+        let spans_usable = filter.is_some()
             && config.tools.is_some()
             && provenance.is_none()
             && !config.answer_wrapper
             && !config.content_started;
+        // A reply without both a bare opener and a thinking marker has no
+        // block the parse or the lone-close check reads, so its spans are
+        // not kept: recording them would hold one range per bare block the
+        // separate replays never built.
+        let records_spans = spans_usable
+            && super::parser::needs_bare_call_spans(
+                text,
+                config.tools,
+                crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
+            );
         if let Some(filter) = filter.as_mut() {
             if records_spans {
                 filter.record_bare_spans();
@@ -335,7 +345,11 @@ impl ReplyWalk {
         if let Some(filter) = filter.as_mut() {
             absorb(filter.flush(), &mut content, &mut reasoning);
             stripped_lone_close = filter.stripped_lone_close();
-            bare_spans = records_spans.then(|| filter.take_bare_spans(text.len()));
+            bare_spans = if records_spans {
+                Some(filter.take_bare_spans(text.len()))
+            } else {
+                spans_usable.then(Vec::new)
+            };
         }
         Self {
             reply: FilteredReply {
