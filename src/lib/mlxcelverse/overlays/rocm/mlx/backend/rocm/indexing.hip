@@ -719,10 +719,16 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   uint32_t num_blocks = rocm::copy_grid_blocks(total, block_size);
 
   // Fast path: axis-0 full-row gather of a row-contiguous source with a single
-  // contiguous (flattened) index -> coalesced per-row copy (gather_rows_kernel).
+  // row-contiguous (flattened) index -> coalesced per-row copy
+  // (gather_rows_kernel). The kernel reads idx[row] for every output row, so
+  // the index must store one element per logical element in row-major order.
+  // `contiguous` is not enough: it also holds for a broadcast view (data_size
+  // < size, so idx[row] runs past the buffer) and a column-major view (rows
+  // come back in storage order). lablup/mlxcel#4118; the general kernel
+  // follows the strides.
   bool fast_rows = (nidx == 1) && (axes_.size() == 1) && (axes_[0] == 0) &&
       src.ndim() >= 2 && src.flags().row_contiguous &&
-      idx_arrays[0]->flags().contiguous &&
+      idx_arrays[0]->flags().row_contiguous &&
       ((int)slice_sizes_.size() == (int)src.ndim()) && (slice_sizes_[0] == 1);
   if (fast_rows) {
     for (int d = 1; d < (int)src.ndim(); ++d) {
