@@ -29,15 +29,27 @@ const KDA_LAYERS: u64 = 34;
 /// bf16 `kv_lora_rank` latent plus the `index_head_dim / index_kpool` pooled
 /// key, which is stored in float32 whatever the activation dtype is (#3895).
 const SPARSE_BYTES_PER_TOKEN: u64 = 512 * 2 + 128 / 4 * 4;
-/// Per KDA layer: f32 `[64, 128, 128]` state plus a bf16 `[3, 3 * 64 * 128]`
+/// Bytes per element of a bf16-activation KDA `[64, 128, 128]` state: the
+/// Metal kernel stores it in the dtype of `q` (2), every other backend keeps
+/// it in float32 (4) (issue #3953).
+const KDA_STATE_BYTES_BF16: u64 = if cfg!(target_os = "macos") { 2 } else { 4 };
+/// Per KDA layer: the `[64, 128, 128]` state plus a bf16 `[3, 3 * 64 * 128]`
 /// conv window; per indexer layer: at most 3 pending bf16 key and gate rows.
-const FIXED_STATE_BYTES: u64 =
-    KDA_LAYERS * (64 * 128 * 128 * 4 + 3 * 3 * 64 * 128 * 2) + SPARSE_LAYERS * 3 * 2 * 128 * 2;
+const FIXED_STATE_BYTES: u64 = KDA_LAYERS
+    * (64 * 128 * 128 * KDA_STATE_BYTES_BF16 + 3 * 3 * 64 * 128 * 2)
+    + SPARSE_LAYERS * 3 * 2 * 128 * 2;
 
 #[test]
 fn glm5_3_flash_sizes_only_its_sparse_layers_per_token() {
     let cfg = glm5_3_flash_config();
-    assert_eq!(FIXED_STATE_BYTES, 147_636_736);
+    assert_eq!(
+        FIXED_STATE_BYTES,
+        if cfg!(target_os = "macos") {
+            76_333_568
+        } else {
+            147_636_736
+        }
+    );
     for ctx in [2048u64, 16384] {
         let e = estimate_kv_arch_from_config(&cfg, ctx, KVCacheMode::Fp16, 1).expect("estimate");
         assert_eq!(e.kind, KvArchKind::Hybrid);
@@ -83,7 +95,8 @@ fn glm5_next_shared_layers_keep_the_latent_alone() {
     cfg["text_config"]["indexer_types"][7] = json!("shared");
     let e = estimate_kv_arch_from_config(&cfg, 2048, KVCacheMode::Fp16, 1).expect("estimate");
     let full = SPARSE_LAYERS - 1;
-    let fixed = KDA_LAYERS * (64 * 128 * 128 * 4 + 3 * 3 * 64 * 128 * 2) + full * 3 * 2 * 128 * 2;
+    let fixed = KDA_LAYERS * (64 * 128 * 128 * KDA_STATE_BYTES_BF16 + 3 * 3 * 64 * 128 * 2)
+        + full * 3 * 2 * 128 * 2;
     assert_eq!(
         e.total_bytes,
         (full * SPARSE_BYTES_PER_TOKEN + 512 * 2) * 2048 + fixed
@@ -91,7 +104,7 @@ fn glm5_next_shared_layers_keep_the_latent_alone() {
 }
 
 /// The same stack in float32: every activation-dtype row doubles, the pooled
-/// keys and the KDA state do not.
+/// keys do not, and the KDA state is already four bytes on every backend.
 const F32_SPARSE_BYTES_PER_TOKEN: u64 = (512 + 128 / 4) * 4;
 const F32_FIXED_STATE_BYTES: u64 =
     KDA_LAYERS * (64 * 128 * 128 * 4 + 3 * 3 * 64 * 128 * 4) + SPARSE_LAYERS * 3 * 2 * 128 * 4;
@@ -135,6 +148,16 @@ fn total(dir: &Path, ctx: u64) -> u64 {
         .total_bytes
 }
 
+/// The header-derived dtype cache is one process-global entry, so a test that
+/// expects consecutive lookups to share it must not race another test that
+/// looks up a different directory. Tests touching the global cache take this
+/// lock for their whole body.
+fn cache_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const BF16_TOTAL_2048: u64 = SPARSE_LAYERS * SPARSE_BYTES_PER_TOKEN * 2048 + FIXED_STATE_BYTES;
 const F32_TOTAL_2048: u64 =
     SPARSE_LAYERS * F32_SPARSE_BYTES_PER_TOKEN * 2048 + F32_FIXED_STATE_BYTES;
@@ -143,6 +166,7 @@ const F32_TOTAL_2048: u64 =
 /// two bytes per activation element.
 #[test]
 fn glm5_next_reads_the_dtype_from_the_weights_when_the_config_is_silent() {
+    let _serial = cache_lock();
     for norm in [
         NORM,
         "language_model.model.norm.weight",
@@ -205,6 +229,7 @@ fn glm5_next_reads_the_dtype_from_the_weights_when_the_config_is_silent() {
 
 #[test]
 fn glm5_next_keeps_the_two_byte_size_without_a_readable_header() {
+    let _serial = cache_lock();
     let no_weights = model_dir(&silent_config());
     assert_eq!(total(no_weights.path(), 2048), BF16_TOTAL_2048);
 
@@ -231,15 +256,292 @@ fn glm5_next_keeps_the_two_byte_size_without_a_readable_header() {
     assert_eq!(total(escape.path(), 2048), BF16_TOTAL_2048);
 }
 
+/// Issue #3953: the headers decide the activation dtype, and the declared
+/// dtype is only used when they give no answer.
 #[test]
-fn glm5_next_declared_dtype_wins_over_the_weights() {
+fn glm5_next_header_dtype_wins_over_the_declared_dtype() {
+    let _serial = cache_lock();
     let declared = model_dir(&glm5_3_flash_config());
     write_header(declared.path(), "model.safetensors", &[(NORM, "F32")]);
-    assert_eq!(total(declared.path(), 2048), BF16_TOTAL_2048);
+    assert_eq!(total(declared.path(), 2048), F32_TOTAL_2048);
 
     let mut cfg = silent_config();
     cfg["text_config"]["torch_dtype"] = json!("float32");
     let declared = model_dir(&cfg);
     write_header(declared.path(), "model.safetensors", &[(NORM, "BF16")]);
-    assert_eq!(total(declared.path(), 2048), F32_TOTAL_2048);
+    assert_eq!(total(declared.path(), 2048), BF16_TOTAL_2048);
+}
+
+const SCALES: &str = "model.language_model.layers.3.self_attn.kv_a_proj_with_mqa.scales";
+const FUSED_SCALES: &str = "language_model.model.layers.3.self_attn.qkv_a_proj.scales";
+
+/// Issue #3953: MLX promotes a half-precision norm with float16 quantization
+/// scales to float32, so the activation rows are float32 even when the config
+/// declares bfloat16. Every path-based entry point must size the same.
+#[test]
+fn glm5_next_promotes_norm_and_scales_to_the_runtime_dtype() {
+    let _serial = cache_lock();
+    for cfgs in [
+        glm5_3_flash_config(), // dtype: bfloat16 declared
+        silent_config(),
+    ] {
+        for scales in [SCALES, FUSED_SCALES] {
+            let dir = model_dir(&cfgs);
+            write_header(
+                dir.path(),
+                "model.safetensors",
+                &[(NORM, "BF16"), (scales, "F16")],
+            );
+            assert_eq!(total(dir.path(), 2048), F32_TOTAL_2048, "{scales}");
+            let advisor = crate::execution::quant_advisor::estimate_kv_cache_bytes_from_path(
+                dir.path(),
+                2048,
+                KVCacheMode::Fp16,
+            );
+            assert_eq!(advisor, Some(F32_TOTAL_2048), "advisor {scales}");
+            let snapshot =
+                crate::server::prompt_cache::snapshot_sizing::recommend_model_snapshot_capacity(
+                    dir.path(),
+                    2048,
+                    0,
+                    1,
+                    KVCacheMode::Fp16,
+                );
+            let entry = snapshot.expect("a hybrid is snapshot-sized").entry_bytes as u64;
+            assert_eq!(entry, F32_TOTAL_2048, "snapshot {scales}");
+        }
+    }
+
+    // Equal half-precision tags, and a norm with no scales, keep two bytes.
+    for (norm, scales) in [("BF16", Some("BF16")), ("F16", Some("F16")), ("BF16", None)] {
+        let dir = model_dir(&silent_config());
+        let mut tensors: Vec<(&str, &str)> = vec![(NORM, norm)];
+        if let Some(scales) = scales {
+            tensors.push((SCALES, scales));
+        }
+        write_header(dir.path(), "model.safetensors", &tensors);
+        assert_eq!(
+            total(dir.path(), 2048),
+            BF16_TOTAL_2048,
+            "norm {norm} scales {scales:?}"
+        );
+    }
+}
+
+/// Issue #3953: the declared dtype is parsed strictly, including on the
+/// wrapper. `auto` and unknown values are skipped, and `torch.` is stripped.
+#[test]
+fn glm5_next_declared_dtype_is_parsed_strictly_on_text_and_wrapper() {
+    let _serial = cache_lock();
+    // Wrapper float32 with a silent text section.
+    let mut cfg = silent_config();
+    cfg["dtype"] = json!("float32");
+    let dir = model_dir(&cfg);
+    assert_eq!(total(dir.path(), 2048), F32_TOTAL_2048, "wrapper dtype");
+
+    // Text `torch.float32`.
+    let mut cfg = silent_config();
+    cfg["text_config"]["torch_dtype"] = json!("torch.float32");
+    let dir = model_dir(&cfg);
+    assert_eq!(total(dir.path(), 2048), F32_TOTAL_2048, "text torch_dtype");
+
+    // Text `auto` with a wrapper float32.
+    let mut cfg = silent_config();
+    cfg["text_config"]["dtype"] = json!("auto");
+    cfg["dtype"] = json!("float32");
+    let dir = model_dir(&cfg);
+    assert_eq!(
+        total(dir.path(), 2048),
+        F32_TOTAL_2048,
+        "auto skipped, wrapper used"
+    );
+
+    // `auto` alone keeps two bytes.
+    let mut cfg = silent_config();
+    cfg["text_config"]["dtype"] = json!("auto");
+    let dir = model_dir(&cfg);
+    assert_eq!(total(dir.path(), 2048), BF16_TOTAL_2048, "auto alone");
+}
+
+/// Issue #3953: an all-BF16 checkpoint charges the KDA state at two bytes on
+/// macOS, float32 elsewhere, and an F32 checkpoint charges four bytes.
+#[test]
+fn glm5_next_charges_the_kda_state_at_its_stored_dtype() {
+    let mut bf16 = silent_config();
+    bf16["text_config"]["dtype"] = json!("bfloat16");
+    let e = estimate_kv_arch_from_config(&bf16, 2048, KVCacheMode::Fp16, 1).expect("estimate");
+    assert_eq!(e.total_bytes, BF16_TOTAL_2048);
+
+    let mut f32_cfg = silent_config();
+    f32_cfg["text_config"]["dtype"] = json!("float32");
+    let e = estimate_kv_arch_from_config(&f32_cfg, 2048, KVCacheMode::Fp16, 1).expect("estimate");
+    assert_eq!(e.total_bytes, F32_TOTAL_2048);
+    // The F32 state is four bytes on every backend; the bf16 one is two on
+    // macOS (Metal kernel) and four elsewhere. The conv window and pending
+    // rows also widen, since they follow the activation dtype.
+    let state_diff = KDA_LAYERS * 64 * 128 * 128 * (4 - KDA_STATE_BYTES_BF16);
+    let conv_diff = KDA_LAYERS * 3 * 3 * 64 * 128 * 2;
+    let pending_diff = SPARSE_LAYERS * 3 * 2 * 128 * 2;
+    assert_eq!(
+        F32_FIXED_STATE_BYTES - FIXED_STATE_BYTES,
+        state_diff + conv_diff + pending_diff
+    );
+}
+
+/// Issue #3953: the one-entry cache reads an unchanged directory once, and
+/// reads again when a shard is rewritten or the directory changes.
+#[test]
+fn glm5_next_dtype_cache_reads_once_per_unchanged_directory() {
+    use std::cell::Cell;
+
+    let cache = super::glm5_next_arch::ActivationDtypeCache::default();
+    let dir = model_dir(&silent_config());
+    write_header(dir.path(), "model.safetensors", &[(NORM, "BF16")]);
+
+    let reads = Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        Ok(Some("float32"))
+    };
+    for _ in 0..7 {
+        assert_eq!(cache.get(dir.path(), read), Ok(Some("float32")));
+    }
+    assert_eq!(reads.get(), 1, "seven lookups read once");
+
+    // A rewritten shard (different length) is read again.
+    write_header(
+        dir.path(),
+        "model.safetensors",
+        &[(NORM, "BF16"), (SCALES, "F16")],
+    );
+    assert_eq!(cache.get(dir.path(), read), Ok(Some("float32")));
+    assert_eq!(reads.get(), 2, "a rewritten shard reads again");
+
+    // A different directory is read again.
+    let other = model_dir(&silent_config());
+    write_header(other.path(), "model.safetensors", &[(NORM, "BF16")]);
+    assert_eq!(cache.get(other.path(), read), Ok(Some("float32")));
+    assert_eq!(reads.get(), 3, "a different directory reads again");
+
+    // A failed lookup is cached too.
+    let third = model_dir(&silent_config());
+    write_header(third.path(), "model.safetensors", &[(NORM, "BF16")]);
+    let failing = Cell::new(0);
+    let fail = || {
+        failing.set(failing.get() + 1);
+        Err("unreadable".to_string())
+    };
+    for _ in 0..3 {
+        assert!(cache.get(third.path(), fail).is_err());
+    }
+    assert_eq!(failing.get(), 1, "a failed lookup is cached");
+}
+
+/// Issue #3953: `estimate_kv_arch`, `estimate_kv_cache_bytes_from_path` and
+/// the snapshot sizing all reach the dtype through the shared cache, so a
+/// same-length, same-mtime rewrite of the header is answered from it.
+#[test]
+fn glm5_next_path_estimators_go_through_the_dtype_cache() {
+    let _serial = cache_lock();
+    let dir = model_dir(&silent_config());
+    let shard = dir.path().join("model.safetensors");
+    let write_padded = |dtype: &str, pad: usize| {
+        let mut header = json!({
+            "model.language_model.norm.weight": {
+                "dtype": dtype,
+                "shape": [8],
+                "data_offsets": [0, 0]
+            }
+        })
+        .to_string();
+        // Pad inside the trailing brace so both variants have the same length.
+        header.pop();
+        let header = format!("{header}{}}}", " ".repeat(pad));
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        std::fs::write(&shard, bytes).expect("write header");
+    };
+
+    // The BF16 JSON is one byte longer than the F32 one: pad F32 by one to
+    // make the two headers the same length.
+    write_padded("F32", 1);
+    let modified = std::fs::metadata(&shard).expect("meta").modified().ok();
+    assert_eq!(total(dir.path(), 2048), F32_TOTAL_2048, "first read");
+
+    // Rewrite at the same length and restore mtime: the key is unchanged.
+    write_padded("BF16", 0);
+    if let Some(modified) = modified {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard)
+            .expect("open");
+        file.set_modified(modified).expect("restore mtime");
+    }
+    assert_eq!(total(dir.path(), 2048), F32_TOTAL_2048, "cached answer");
+    assert_eq!(
+        crate::execution::quant_advisor::estimate_kv_cache_bytes_from_path(
+            dir.path(),
+            2048,
+            KVCacheMode::Fp16,
+        ),
+        Some(F32_TOTAL_2048),
+        "advisor shares the cache"
+    );
+    let snapshot = crate::server::prompt_cache::snapshot_sizing::recommend_model_snapshot_capacity(
+        dir.path(),
+        2048,
+        0,
+        1,
+        KVCacheMode::Fp16,
+    );
+    assert_eq!(
+        snapshot.expect("a hybrid is snapshot-sized").entry_bytes as u64,
+        F32_TOTAL_2048,
+        "snapshot sizing shares the cache"
+    );
+
+    // A different length busts the cache and reads the new header.
+    write_padded("BF16", 4);
+    if let Some(modified) = modified {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard)
+            .expect("open");
+        file.set_modified(modified).expect("restore mtime");
+    }
+    assert_eq!(total(dir.path(), 2048), BF16_TOTAL_2048, "rewritten shard");
+}
+
+/// Issue #3953: every prefix `rename_prefix` accepts names the same
+/// `kv_a_proj_with_mqa` scales tensor; the fused `qkv_a_proj` that the
+/// sanitizer splits is matched too, and no other tensor is.
+#[test]
+fn glm5_next_scales_predicate_covers_every_accepted_prefix() {
+    for key in [
+        "model.layers.3.self_attn.kv_a_proj_with_mqa.scales",
+        "model.language_model.layers.3.self_attn.kv_a_proj_with_mqa.scales",
+        "language_model.model.layers.3.self_attn.kv_a_proj_with_mqa.scales",
+        "model.layers.3.self_attn.qkv_a_proj.scales",
+        "model.language_model.layers.3.self_attn.qkv_a_proj.scales",
+        "language_model.model.layers.3.self_attn.qkv_a_proj.scales",
+    ] {
+        assert!(
+            crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key),
+            "{key}"
+        );
+    }
+    for key in [
+        "model.layers.3.self_attn.kv_a_proj_with_mqa.weight",
+        "model.layers.3.self_attn.kv_a_proj_with_mqa.biases",
+        "model.layers.3.self_attn.qkv_proj.scales",
+        "model.layers.x.self_attn.kv_a_proj_with_mqa.scales",
+        "visual.blocks.3.self_attn.kv_a_proj_with_mqa.scales",
+        "model.layers.3.mlp.scales",
+        "model.norm.weight",
+    ] {
+        assert!(
+            !crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key),
+            "{key}"
+        );
+    }
 }

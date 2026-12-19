@@ -260,3 +260,57 @@ fn pooled_keys_are_stored_in_float32() {
     assert_eq!(to_f32(pooled), rounded, "pools keep their bf16 values");
     assert!(rounded.iter().any(|v| *v != 0.0), "pools were written");
 }
+
+/// Issue #3953: the standard Metal gated-delta kernel stores the recurrent
+/// state in the dtype of `q`, so a bf16-activation checkpoint leaves every KDA
+/// layer's `ssm` slot bf16 after prefill and decode. The conv window follows
+/// the activation dtype too. The ops fallback (CUDA, CPU) keeps the state in
+/// float32, so this pins only what the Metal kernel does.
+#[test]
+fn kda_state_stays_in_the_activation_dtype_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
+    if !mlxcel_core::gated_delta_kernel_available() {
+        // Without the Metal kernel the ops fallback stores the state in
+        // float32 by design; there is nothing to pin here.
+        return;
+    }
+    let model = load_bf16_model();
+    let (prompt, decode) = prompt_tokens();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("prefill"),
+    );
+    let ids = mlxcel_core::from_slice_i32(&[decode[0]], &[1, 1]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("decode"),
+    );
+    let mut kda_layers = 0;
+    for (layer, mixer) in state.iter().zip(model.mixers.iter()) {
+        if !matches!(mixer, super::Glm5NextMixer::Linear) {
+            continue;
+        }
+        kda_layers += 1;
+        let rec = layer.as_recurrent().expect("recurrent");
+        assert_eq!(
+            rec.get(super::LINEAR_SLOTS[1])
+                .map(mlxcel_core::array_dtype),
+            Some(dtype::BFLOAT16),
+            "ssm dtype"
+        );
+        assert_eq!(
+            rec.get(super::LINEAR_SLOTS[0])
+                .map(mlxcel_core::array_dtype),
+            Some(dtype::BFLOAT16),
+            "conv dtype"
+        );
+    }
+    assert_eq!(kda_layers, 2, "the fixture has two KDA layers");
+}
