@@ -21,7 +21,6 @@
 use anyhow::Result;
 use mlxcel_core::drafter::dflash::is_dflash_drafter_config;
 use serde_json::Value;
-use std::io::Read;
 use std::path::Path;
 
 use super::ModelType;
@@ -278,8 +277,10 @@ fn iquest_loop_coder_model_type(config: &Value) -> Result<ModelType> {
 
 fn gemma4_has_vision_weights(model_path: &Path) -> bool {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index_str) = std::fs::read_to_string(&index_path)
-        && let Ok(index) = serde_json::from_str::<Value>(&index_str)
+    if let Ok(index_str) = mlxcel_core::weights::read_regular_file_bounded(
+        &index_path,
+        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
+    ) && let Ok(index) = serde_json::from_str::<Value>(&index_str)
         && let Some(weight_map) = index.get("weight_map").and_then(Value::as_object)
     {
         // MLX-community checkpoints expose the vision front-end unprefixed
@@ -300,23 +301,25 @@ fn gemma4_has_vision_weights(model_path: &Path) -> bool {
 }
 
 fn inkling_dir_is_mtp_only(model_path: &Path) -> bool {
-    let (mut has_mtp, mut has_target) =
-        std::fs::read_to_string(model_path.join("model.safetensors.index.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|index| index.get("weight_map").and_then(Value::as_object).cloned())
-            .map_or((false, false), |weight_map| {
-                let has_mtp = weight_map.keys().any(|key| {
-                    key.starts_with("model.mtp.layers.") || key.starts_with("mtp.layers.")
-                });
-                let has_target = weight_map.keys().any(|key| {
-                    key == "model.llm.embed.weight"
-                        || key == "model.embed_tokens.weight"
-                        || key.starts_with("model.llm.layers.")
-                        || key.starts_with("model.layers.")
-                });
-                (has_mtp, has_target)
-            });
+    let (mut has_mtp, mut has_target) = mlxcel_core::weights::read_regular_file_bounded(
+        &model_path.join("model.safetensors.index.json"),
+        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    .and_then(|index| index.get("weight_map").and_then(Value::as_object).cloned())
+    .map_or((false, false), |weight_map| {
+        let has_mtp = weight_map
+            .keys()
+            .any(|key| key.starts_with("model.mtp.layers.") || key.starts_with("mtp.layers."));
+        let has_target = weight_map.keys().any(|key| {
+            key == "model.llm.embed.weight"
+                || key == "model.embed_tokens.weight"
+                || key.starts_with("model.llm.layers.")
+                || key.starts_with("model.layers.")
+        });
+        (has_mtp, has_target)
+    });
     if !has_mtp {
         has_mtp = mlxcel_core::weights::dir_has_tensor_name(model_path, |key| {
             key.starts_with("model.mtp.layers.") || key.starts_with("mtp.layers.")
@@ -335,42 +338,15 @@ fn inkling_dir_is_mtp_only(model_path: &Path) -> bool {
     has_mtp && !has_target
 }
 
-const MAX_SAFETENSORS_HEADER_BYTES: u64 = 128 * 1024 * 1024;
-
 /// `true` when one safetensors shard's header names a tensor under `prefix`.
 fn safetensors_header_has_key_prefix(path: &Path, prefix: &str) -> bool {
     safetensors_header_has_any_key_prefix(path, &[prefix])
 }
 
+/// Delegates to the bounded reader in `mlxcel_core::weights`, so the two
+/// copies cannot drift and a FIFO or an oversized header is refused there.
 fn safetensors_header_has_any_key_prefix(path: &Path, prefixes: &[&str]) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut length = [0_u8; 8];
-    if file.read_exact(&mut length).is_err() {
-        return false;
-    }
-    let length = u64::from_le_bytes(length);
-    if length == 0 || length > MAX_SAFETENSORS_HEADER_BYTES {
-        return false;
-    }
-    let Ok(length) = usize::try_from(length) else {
-        return false;
-    };
-    let mut header = vec![0_u8; length];
-    if file.read_exact(&mut header).is_err() {
-        return false;
-    }
-    serde_json::from_slice::<Value>(&header)
-        .ok()
-        .and_then(|value| {
-            value.as_object().map(|entries| {
-                entries
-                    .keys()
-                    .any(|key| prefixes.iter().any(|p| key.starts_with(p)))
-            })
-        })
-        .unwrap_or(false)
+    mlxcel_core::weights::safetensors_header_has_any_key_prefix(path, prefixes)
 }
 
 /// `true` when the checkpoint stores a tensor under `prefix`, read from the
@@ -379,8 +355,10 @@ fn safetensors_header_has_any_key_prefix(path: &Path, prefixes: &[&str]) -> bool
 /// Used by: Inkling (`model.visual.`), Kimi K3 (`vision_tower.`).
 pub(crate) fn checkpoint_has_weight_prefix(model_path: &Path, prefix: &str) -> bool {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index) = std::fs::read_to_string(index_path)
-        && let Ok(index) = serde_json::from_str::<Value>(&index)
+    if let Ok(index) = mlxcel_core::weights::read_regular_file_bounded(
+        &index_path,
+        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
+    ) && let Ok(index) = serde_json::from_str::<Value>(&index)
         && let Some(weights) = index.get("weight_map").and_then(Value::as_object)
     {
         return weights.keys().any(|key| key.starts_with(prefix));
@@ -400,8 +378,10 @@ pub(crate) fn checkpoint_has_weight_prefix(model_path: &Path, prefix: &str) -> b
 /// to scan, so callers can keep their config-derived answer.
 pub(crate) fn checkpoint_weight_prefix_scan(model_path: &Path, prefixes: &[&str]) -> Option<bool> {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index) = std::fs::read_to_string(index_path)
-        && let Ok(index) = serde_json::from_str::<Value>(&index)
+    if let Ok(index) = mlxcel_core::weights::read_regular_file_bounded(
+        &index_path,
+        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
+    ) && let Ok(index) = serde_json::from_str::<Value>(&index)
         && let Some(weights) = index.get("weight_map").and_then(Value::as_object)
     {
         return Some(
@@ -1546,7 +1526,11 @@ pub fn get_model_type(model_path: &Path) -> Result<ModelType> {
     {
         return Err(redirect);
     }
-    let config_str = std::fs::read_to_string(config_path)?;
+    let config_str = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .map_err(anyhow::Error::msg)?;
     let config_str = sanitize_config_json(&config_str);
     let v: serde_json::Value = serde_json::from_str(&config_str)?;
     detect_model_type_with_probes(model_path, &v, &FullFilesystemDetectionProbes)
