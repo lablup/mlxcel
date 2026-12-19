@@ -59,6 +59,14 @@ fn format_name_round_trips() {
         "minicpm5".parse::<ToolCallFormat>(),
         Ok(ToolCallFormat::MiniCPM5)
     );
+    assert_eq!(
+        "minicpm_5".parse::<ToolCallFormat>(),
+        Ok(ToolCallFormat::MiniCPM5)
+    );
+    assert_eq!(
+        "minicpm-5".parse::<ToolCallFormat>(),
+        Ok(ToolCallFormat::MiniCPM5)
+    );
 }
 
 #[test]
@@ -114,6 +122,73 @@ fn parses_multiple_calls_and_cdata_values() {
     assert_eq!(parsed.tool_calls[1].name, "ping");
     assert_eq!(args(&parsed.tool_calls[1]), json!({}));
     assert!(!parsed.content.contains("<function"));
+}
+
+#[test]
+fn issue_two_call_message_with_cdata_json_payload() {
+    let text = concat!(
+        "<function name=\"write_file\"><param name=\"path\">/tmp/a.txt</param>",
+        "<param name=\"payload\"><![CDATA[{\"note\": \"a & b\"}]]></param></function>",
+        "<function name=\"read_file\"><param name=\"path\">/tmp/a.txt</param></function>"
+    );
+    let parsed = parse_tool_calls(text, None);
+    assert_eq!(parsed.format, Some(ToolCallFormat::MiniCPM5));
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].name, "write_file");
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"path": "/tmp/a.txt", "payload": {"note": "a & b"}})
+    );
+    assert_eq!(parsed.tool_calls[1].name, "read_file");
+    assert_eq!(args(&parsed.tool_calls[1]), json!({"path": "/tmp/a.txt"}));
+
+    // A stream feed of the same text emits neither MiniCPM5 tag in content.
+    let mut filter = StreamFilter::new().with_bare_function_calls(Some(&[]));
+    let mut content = String::new();
+    for ch in text.chars() {
+        let out = filter.feed(&ch.to_string());
+        content.push_str(out.content.as_deref().unwrap_or(""));
+    }
+    let out = filter.flush();
+    content.push_str(out.content.as_deref().unwrap_or(""));
+    assert!(!content.contains("<function"), "{content:?}");
+    assert!(!content.contains("</function>"), "{content:?}");
+}
+
+#[test]
+fn decodes_xml_entities_and_keeps_cdata_literal() {
+    let text = concat!(
+        "<function name=\"get_weather\"><param name=\"city\">a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &#65; &#x42;</param></function>",
+        "<function name=\"ping\"></function>"
+    );
+    let parsed = parse_tool_calls(text, None);
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"city": "a & b <c> \"d\" 'e' A B"})
+    );
+
+    let cdata = "<function name=\"get_weather\"><param name=\"city\"><![CDATA[a &amp; b]]></param></function>";
+    let parsed = parse_tool_calls(cdata, None);
+    assert_eq!(args(&parsed.tool_calls[0]), json!({"city": "a &amp; b"}));
+}
+
+#[test]
+fn python_literal_and_string_typing_follow_upstream() {
+    let tools = vec![tool(
+        "get_weather",
+        json!({
+            "city": {"type": "string"},
+            "days": {"type": "integer"},
+            "payload": {"type": "object"},
+            "choice": {"type": ["string", "null"]}
+        }),
+    )];
+    let text = "<function name=\"get_weather\"><param name=\"city\"> null </param><param name=\"choice\">null</param><param name=\"payload\">{'a': 1}</param></function>";
+    let parsed = parse_tool_calls(text, Some(&tools));
+    assert_eq!(
+        args(&parsed.tool_calls[0]),
+        json!({"city": " null ", "choice": "null", "payload": {"a": 1}})
+    );
 }
 
 #[test]
