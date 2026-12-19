@@ -182,15 +182,24 @@ fn a_calls_only_parse_walks_once_and_keeps_the_calls() {
     );
     for raw in replies {
         for primed in [false, true] {
-            for specific in [None, Some("get_weather")] {
-                let config =
-                    ReplyFilterConfig::new(Some(&tools), primed).with_specific_function(specific);
+            for (specific, answer_wrapper, content_started) in [
+                (None, false, false),
+                (Some("get_weather"), false, false),
+                (None, true, false),
+                (None, false, true),
+            ] {
+                // A route's whole filter configuration: the calls-only walk
+                // records the bare call blocks under the span replay's.
+                let config = ReplyFilterConfig::new(Some(&tools), primed)
+                    .with_specific_function(specific)
+                    .with_answer_wrapper(answer_wrapper)
+                    .with_content_started(content_started);
                 let ((calls_only, origins), walks) =
                     walks_during(|| parse_tool_calls_only(&raw, &config));
                 assert_eq!(walks, 1, "{raw:?} primed={primed}");
                 assert_eq!(calls_only.content, "", "{raw:?} primed={primed}");
                 let (whole, whole_origins) =
-                    super::parser::parse_tool_calls_for_stream_with(&raw, &config);
+                    super::parser::parse_tool_reply_with_origins(&raw, &config);
                 let label = format!("{raw:?} primed={primed}");
                 assert_eq!(calls_only.format, whole.format, "{label}");
                 assert_eq!(calls_only.tool_calls, whole.tool_calls, "{label}");

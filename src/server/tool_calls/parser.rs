@@ -502,8 +502,11 @@ pub(crate) fn parse_tool_calls_only(
     (parsed, origins)
 }
 
-/// [`parse_tool_calls_only`] with the reply's content, for the tests that
-/// compare the end-of-stream parse with the non-streamed one.
+/// The end-of-stream parse the streaming routes run
+/// ([`parse_tool_calls_only`]) with the content their stream filter sent
+/// ([`final_reply`]), for the tests that compare the end of a stream with
+/// the non-streamed parse. The calls come from the production calls-only
+/// path, so those tests exercise it (#4085).
 #[cfg(test)]
 pub(crate) fn parse_tool_calls_for_stream(
     raw_output: &str,
@@ -521,6 +524,18 @@ pub(crate) fn parse_tool_calls_for_stream(
 /// (`content_started`, `answer_wrapper`; #4084).
 #[cfg(test)]
 pub(crate) fn parse_tool_calls_for_stream_with(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let (mut parsed, origins) = parse_tool_calls_only(raw_output, config);
+    parsed.content = final_reply(raw_output, config).content;
+    (parsed, origins)
+}
+
+/// [`parse_tool_reply`]'s parse with the Inkling frame origins of its calls,
+/// for the tests that compare it with [`parse_tool_calls_only`].
+#[cfg(test)]
+pub(crate) fn parse_tool_reply_with_origins(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Vec<usize>) {
