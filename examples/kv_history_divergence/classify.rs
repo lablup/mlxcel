@@ -41,8 +41,9 @@ use anyhow::Result;
 use crate::format::Format;
 
 /// Largest `ulp_span` a rounding-equivalent run may show in any layer: the
-/// power of two between the largest span of the calibration runs (115 on
-/// GB10) and the smallest span of the row-shift control (466). At the channel
+/// smallest power of two at least twice the largest span of the calibration
+/// runs (115 on GB10), checked to stay below the smallest span of the
+/// row-shift control (466). At the channel
 /// scale one bf16 step is 1/128 to 1/256 of the channel's magnitude, so 256
 /// steps is a delta of one to two times that magnitude: this rejects a row
 /// written with another position's values, not a small error. Finer

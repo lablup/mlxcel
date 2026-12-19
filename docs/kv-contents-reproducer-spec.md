@@ -336,18 +336,18 @@ The calibration runs are all runs with `W < 16`, at 64 and 448 history tokens an
 | `ulp_span`, any layer | 115.0 (`W = 4`, cuDNN routing) | 466 to 479 |
 | `ulp_span`, layer 0 | 4.0 (from `W = 8`; 0 below) | up to 475 |
 
-`ULP_BOUND = 256` is the power of two between 115 and 466. `ORIGIN_ULP_BOUND = 8` is twice the layer 0 maximum. Both were fixed after the calibration runs and applied unchanged to the `W >= 16` runs, which are outside the calibration set, so no classified run defined its own pass.
+Both bounds follow one rule: the smallest power of two at least twice the largest span of the calibration runs, checked to stay below the smallest span of the row-shift control. Twice 115 is 230, so `ULP_BOUND = 256`, 1.8 times below the shift control's 466; twice 4.0 is 8, so `ORIGIN_ULP_BOUND = 8`. The bounds depend only on the `W < 16` runs and the shift control, not on the `W >= 16` runs they classify. (An earlier draft used 128, under the same 2x headroom only for 4-bit rounding noise; no verdict changes between 128 and 256, since the largest classified span is 111 and the largest calibration span 115.)
 
 The bf16 grid limits what `ULP_BOUND` can do. One step is 1/128 to 1/256 of the channel's magnitude, so a span cannot exceed about 512 and 256 steps is a delta of one to two times the channel's magnitude: the bound rejects a row written with another position's values (the shift control, with layer 0 left alone, is rejected on this rule alone) but not a small error in a deep layer. Small write-path errors are what the layer 0 bound and the position rules are for. A run on fp16 KV would need its own calibration.
 
 ### Result
 
-Every run with `W >= 16` is **rounding-equivalent**: 24.6 to 111 steps at most (the 111 is `W = 33`, the first width past the 32-row cuDNN gate), at most 4.0 steps in layer 0, no growth (tau 0.07 to 0.21, ratio 1.08 to 1.35), no hole, no clipped element, and no differing context element. The corruption half of the reopening trigger in `docs/temperature-0-block-history-flip.md` is therefore not tripped on GB10. `W = 4` through `W = 9` are rounding-equivalent as well, and `W = 1` to `W = 3` are byte-identical.
+Every reproducible run with `W >= 16` is **rounding-equivalent** (the two default-environment runs past 256 positions are `unreliable`, below): 24.6 to 111 steps at most (the 111 is `W = 33`, the first width past the 32-row cuDNN gate), at most 4.0 steps in layer 0, no growth (tau 0.07 to 0.21, ratio 1.08 to 1.35), no hole, no clipped element, and no differing context element. The corruption half of the reopening trigger in `docs/temperature-0-block-history-flip.md` is therefore not tripped on GB10. `W = 4` through `W = 9` are rounding-equivalent as well, and `W = 1` to `W = 3` are byte-identical.
 
 Two CUDA-specific observations change how the harness has to be run:
 
 - Past 256 cache positions the plain arm's one-row SDPA moves to cuDNN, which is not reproducible run to run on GB10, and the 448-token runs fail the negative control at the default environment. Their repeat control is `corrupted` on the growth rule alone (identical first quarter, differences past position 256). Runs past 256 positions need `MLXCEL_SDPA_DETERMINISTIC=1`.
-- The plain-versus-block flips do happen on GB10 (`W = 4`, 8 and 16 at position 48; `W = 8` also at 168 and 280 over 448 tokens), always where the top-two margin was one or two bf16 logit steps (0.125 or 0.25) and the top-1 logit moved by one or two steps. The 2.0-against-35 swing of #2778 is still not reproduced.
+- The plain-versus-block flips do happen on GB10: `W = 4`, 8 and 16 at position 48 over 64 tokens, and over 448 tokens `W = 4` at 48, 272 and 284, `W = 8` at 48, 168 and 280, `W = 16` at 48. In these reproducible runs the top-two margin was 0.125 or 0.25 (one or two bf16 logit steps) and the top-1 logit moved by 0.125 to 0.375. The 2.0-against-35 swing of #2778 is still not reproduced.
 
 ### Which kernel switches with the width
 

@@ -51,7 +51,7 @@ No run had a clipped element, a row written in one arm only, or a differing elem
 | 16 | 28 | 24.625 (4.0) | 44.22 | 0.073 / 1.08 | 1 (pos 48, margin 0.125) | 1.22 at pos 48 | rounding-equivalent |
 | 32 | 14 | 24.625 (4.0) | 44.22 | 0.073 / 1.08 | 0 | 0.81 at pos 352 | rounding-equivalent |
 
-The classified runs, every `W >= 16`, are `rounding-equivalent`. `W = 16` and `W = 32` give the same KV statistics at both spans; their flips differ because they probe different positions. The classification line of every `W >= 16` run, verbatim (tab-separated):
+The reproducible classified runs, every `W >= 16`, are `rounding-equivalent`; the two default-environment 448-token runs are `unreliable` (see "The 256-key decode switch"). `W = 16` and `W = 32` give the same KV statistics at both spans; their flips differ because they probe different positions. The classification line of every `W >= 16` run, verbatim (tab-separated):
 
 ```text
 # 64 tokens, W = 16
@@ -72,17 +72,18 @@ The classified runs, every `W >= 16`, are `rounding-equivalent`. `W = 16` and `W
 
 ## Controls
 
-Each run also prints three `# control` lines.
+Each run also prints four `# control` lines.
 
-- `plain-vs-plain-repeat`: the plain arm against its own repeat. `equal` in every run above.
+- `plain-vs-plain-repeat`: the plain arm against its own repeat. `equal` in every run above except the two default-environment runs in "The 256-key decode switch".
+- `plain-vs-block-row`: the main comparison at the row scale; the `row span` column above.
 - `plain-vs-block-shifted`: the block arm with every history row written one position late. `corrupted` in every run, span 466 to 479, layer 0 span 464 to 475.
 - `plain-vs-block-shifted-layers1+`: the same shift in layers 1 to 27 only, so the layer 0 rule cannot fire. `corrupted` in every run on `ULP_BOUND` alone, span 466 to 479.
 
 ## Calibration of `ULP_BOUND` and `ORIGIN_ULP_BOUND`
 
-The calibration runs are every run above with `W < 16`, at both spans and both SDPA routings. Their origins are identified (next section): an SDPA kernel change from 4 query rows and a quantized-matmul kernel change from 8 rows, both reductions accumulated in f32 in a different order. Their largest span is 115.0 (`W = 4` with the cuDNN routing), and the row-shift control's smallest is 466. `ULP_BOUND = 256` is the power of two between them, 2.2 times above the first and 1.8 times below the second. Layer 0 is computed from the token embeddings alone, so it isolates the write path's own arithmetic: 0 below 8 rows and at most 4.0 steps from 8 rows. `ORIGIN_ULP_BOUND = 8` is twice that.
+The calibration runs are every run above with `W < 16`, at both spans and both SDPA routings. Their origins are identified (next section): an SDPA kernel change from 4 query rows and a quantized-matmul kernel change from 8 rows, both reductions accumulated in f32 in a different order. Their largest span is 115.0 (`W = 4` with the cuDNN routing), and the row-shift control's smallest is 466. `ULP_BOUND = 256` is the smallest power of two at least twice the first (230), and it stays 1.8 times below the second. Layer 0 is computed from the token embeddings alone, so it isolates the write path's own arithmetic: 0 below 8 rows and at most 4.0 steps from 8 rows. `ORIGIN_ULP_BOUND = 8` is twice that, by the same rule.
 
-The bounds were set after these runs and then applied unchanged to the `W >= 16` runs, which are not in the calibration set. The span is measured at the channel scale (the largest magnitude of that head and head_dim index over every position) because Qwen3's K carries outlier channels up to 494: at the row scale one step of a row holding such a channel is 2.0 for all 128 of its elements, so the row scale under-reports every other channel of that row.
+The bounds depend only on the `W < 16` runs and the shift control, not on the `W >= 16` runs they classify; an earlier draft used `ULP_BOUND = 128`, and no verdict in this record changes between 128 and 256 (largest classified span 111, largest calibration span 115). The span is measured at the channel scale (the largest magnitude of that head and head_dim index over every position) because Qwen3's K carries outlier channels up to 494: at the row scale one step of a row holding such a channel is 2.0 for all 128 of its elements, so the row scale under-reports every other channel of that row.
 
 ## Kernels that switch with the block width on CUDA
 
