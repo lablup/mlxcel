@@ -71,11 +71,30 @@
 //!
 //! Output is TSV on stdout, prefixed with `#` metadata lines. Diagnostics go
 //! to stderr.
+//!
+//! # Classification (issue #4121)
+//!
+//! After the scan, the longest history's KV (which holds every position the
+//! shorter ones hold) goes through the per-element comparator in
+//! `kv_history_divergence/classify.rs`, which prints one `# layer` line per
+//! layer and one `# classification` line for the run: `equal`,
+//! `rounding-equivalent` or `corrupted`, with the rule that decided it, the
+//! backend, and `ULP_BOUND`. The rules and the bound's calibration are in
+//! `docs/kv-contents-reproducer-spec.md`.
 
 use anyhow::{Context, Result};
 use mlxcel::LanguageModel;
 use mlxcel::distributed::kv_cache_serde::serialize::extract_kv_cache_entry;
-use mlxcel_core::{array_shape, array_to_raw_bytes, astype, dtype, eval, from_slice_i32};
+use mlxcel_core::{array_shape, array_to_raw_bytes, astype, eval, from_slice_i32};
+use sha2::{Digest, Sha256};
+
+#[path = "kv_history_divergence/classify.rs"]
+mod classify;
+#[path = "kv_history_divergence/format.rs"]
+mod format;
+#[path = "kv_history_divergence/verdict.rs"]
+mod verdict;
+use format::Format;
 
 /// One layer's extracted K and V: bytes, shape, and MLX dtype code.
 type LayerKv = ((Vec<u8>, Vec<i32>), (Vec<u8>, Vec<i32>), i32);
@@ -149,19 +168,6 @@ fn snapshot(caches: &[mlxcel_core::cache::KVCache]) -> Result<Snapshot> {
     Ok(Snapshot { layers })
 }
 
-/// Name and element width of the KV dtypes this harness can decode. Any
-/// other code is an error: reading an unknown layout as bytes would turn a
-/// format mismatch into a fake divergence.
-fn kv_layout(code: i32) -> Result<(&'static str, usize)> {
-    match code {
-        dtype::FLOAT16 => Ok(("float16", 2)),
-        dtype::BFLOAT16 => Ok(("bfloat16", 2)),
-        dtype::FLOAT32 => Ok(("float32", 4)),
-        dtype::INT8 => Ok(("int8", 1)),
-        other => anyhow::bail!("unsupported KV dtype code {other}"),
-    }
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -205,8 +211,23 @@ fn main() -> Result<()> {
         context + max_n + 1
     );
 
+    let corpus_sha256 = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     println!("# model\t{model_dir}");
     println!("# device\t{}", runtime.device);
+    println!(
+        "# corpus\t{corpus}\tsha256\t{corpus_sha256}\ttokens\t{}",
+        ids.len()
+    );
+    // The environment that selects kernels is part of the result.
+    let mut env: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("MLXCEL_") || k.starts_with("MLX_"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    env.sort();
+    println!("# env\t{}", env.join(" "));
     println!("# width\t{width}\tcontext\t{context}\tmax_n\t{max_n}");
     println!(
         "# columns\tpos\tkv_bytes\tkv_diff_bytes\tkv_max_abs\tkv_max_rel\t\
@@ -226,6 +247,7 @@ fn main() -> Result<()> {
     let mut margin_consumed_count = 0usize;
     let mut positions = 0usize;
     let mut seen_dtype: Option<i32> = None;
+    let mut last: Option<(Snapshot, Snapshot, Snapshot)> = None;
 
     for n in (width..=max_n).step_by(width as usize) {
         let (snap_inc, log_inc) = probe(&model, &ids, context, 1, n)?;
@@ -233,7 +255,7 @@ fn main() -> Result<()> {
 
         // Negative control: re-running the same arm must reproduce itself, or
         // the comparison below is measuring harness noise.
-        let (_, log_inc2) = probe(&model, &ids, context, 1, n)?;
+        let (snap_inc2, log_inc2) = probe(&model, &ids, context, 1, n)?;
         if log_inc != log_inc2 {
             control_ok = false;
         }
@@ -283,13 +305,13 @@ fn main() -> Result<()> {
                     "layer {li}: KV dtype {dt} differs from earlier layers ({prev})"
                 ),
             }
-            let elem = kv_layout(dt)?;
+            let elem = Format::from_code(dt)?;
             {
                 let ((ka, _), (va, _), (kb, _), (vb, _)) = (ka, va, kb, vb);
                 kv_bytes += ka.len() + va.len();
                 kv_diff += count_diff(ka, kb) + count_diff(va, vb);
                 for (x, y) in [(ka, kb), (va, vb)] {
-                    let (d, p, rms, pert, tot) = max_abs_elem(x, y, elem);
+                    let (d, p, rms, pert, tot) = format::tensor_delta(x, y, elem);
                     kv_abs = kv_abs.max(d);
                     kv_peak = kv_peak.max(p);
                     kv_sumsq += (rms as f64) * (rms as f64) * tot as f64;
@@ -372,13 +394,14 @@ fn main() -> Result<()> {
              {max_abs:.6}\t{d_top1:.6}\t{m_inc:.6}\t{m_blk:.6}\t{margin_gone}\t\
              {ai}\t{ab}\t{flip}"
         );
+        last = Some((snap_inc, snap_blk, snap_inc2));
     }
 
     println!("# arm_repeats_identical\t{control_ok}");
     match seen_dtype {
         Some(code) => {
-            let (name, n) = kv_layout(code)?;
-            println!("# kv_dtype\t{name}\telem_bytes\t{n}");
+            let f = Format::from_code(code)?;
+            println!("# kv_dtype\t{}\telem_bytes\t{}", f.name(), f.elem_bytes());
         }
         None => println!("# kv_dtype\tnone"),
     }
@@ -404,104 +427,31 @@ fn main() -> Result<()> {
             "divergence measured"
         }
     );
+    let class = match (last, seen_dtype) {
+        (Some((plain, block, repeat)), Some(code)) => verdict::finish(&verdict::Run {
+            plain: &plain.layers,
+            block: &block.layers,
+            repeat: &repeat.layers,
+            format: Format::from_code(code)?,
+            context: context as usize,
+            width,
+            backend: &runtime.device.to_string(),
+            reproducible: control_ok,
+        })?,
+        _ => None,
+    };
     if !control_ok {
         anyhow::bail!("negative control failed: the same arm did not reproduce itself");
+    }
+    // The spec's comparator exits non-zero on corruption only.
+    if class == Some(classify::Class::Corrupted) {
+        anyhow::bail!("classification: corrupted");
     }
     Ok(())
 }
 
 fn count_diff(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
-}
-
-/// Largest absolute difference between two element runs, in float space for
-/// float dtypes and in integer steps for int8, together with the peak
-/// magnitude seen in either arm.
-///
-/// The peak is what makes the delta interpretable: an absolute error is only
-/// meaningful against the scale of the values it perturbs, and that scale is a
-/// property of the model's activations, not of the harness.
-///
-/// A raw bit-pattern delta is not a magnitude for a float format: fp16 stores
-/// exponent and mantissa together, so one increment of the exponent field looks
-/// like a huge integer jump while representing a tiny value change. Decode
-/// first so this column means what it says.
-fn max_abs_elem(
-    a: &[u8],
-    b: &[u8],
-    (name, _): (&'static str, usize),
-) -> (f32, f32, f32, usize, usize) {
-    let mut worst = 0f32;
-    let mut peak = 0f32;
-    let mut sumsq = 0f64;
-    let mut perturbed = 0usize;
-    let mut total = 0usize;
-    let mut take = |x: f32, y: f32| {
-        peak = peak.max(x.abs()).max(y.abs());
-        let d = (x - y).abs();
-        total += 1;
-        if d.is_finite() {
-            if d > 0.0 {
-                perturbed += 1;
-            }
-            sumsq += (d as f64) * (d as f64);
-            if d > worst {
-                worst = d;
-            }
-        }
-    };
-    match name {
-        "float16" | "bfloat16" => {
-            let decode = |c: &[u8]| {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
-                if name == "bfloat16" {
-                    f32::from_bits(u32::from(bits) << 16)
-                } else {
-                    half_to_f32(bits)
-                }
-            };
-            for (ca, cb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
-                take(decode(ca), decode(cb));
-            }
-        }
-        "float32" => {
-            for (ca, cb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-                take(
-                    f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]]),
-                    f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]),
-                );
-            }
-        }
-        _ => {
-            // int8: signed integer steps, so -1 versus 0 is one step, not 255.
-            for (&xa, &xb) in a.iter().zip(b.iter()) {
-                take(f32::from(xa as i8), f32::from(xb as i8));
-            }
-        }
-    }
-    let rms = if total > 0 {
-        (sumsq / total as f64).sqrt() as f32
-    } else {
-        0.0
-    };
-    (worst, peak, rms, perturbed, total)
-}
-
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-    let exp = ((bits >> 10) & 0x1f) as i32;
-    let man = (bits & 0x3ff) as f32;
-    match exp {
-        0 => sign * man * 2f32.powi(-24),
-        0x1f => {
-            if man == 0.0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
-    }
 }
 
 fn argmax(v: &[f32]) -> usize {
