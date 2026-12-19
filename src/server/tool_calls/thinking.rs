@@ -416,14 +416,21 @@ pub(super) fn cuts_at_lone_close(text: &str, tools: Option<&[Tool]>) -> bool {
         false,
         crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
     );
-    let bare = BareSpans::new(&spans);
+    cuts_at_lone_close_in(text, &spans)
+}
+
+/// [`cuts_at_lone_close`] with the bare call blocks already known: `spans`
+/// are what [`bare_call_spans`] gives `text` unprimed, which the walk that
+/// produced the reply's content has recorded (`reply_content::ReplyWalk`).
+pub(super) fn cuts_at_lone_close_in(text: &str, spans: &[std::ops::Range<usize>]) -> bool {
+    let bare = BareSpans::new(spans);
     lone_close_ends_block(text, false, bare) && primed_block_end(text, false, bare) > 0
 }
 
 /// The next `needle` of `text` at or after `pos`, searched again only once
 /// the scan has moved past the cached one (`cache`, `Some(None)` when there
 /// is none left), so each needle is read forward once.
-fn next_at(
+pub(super) fn next_at(
     text: &str,
     needle: &str,
     pos: usize,

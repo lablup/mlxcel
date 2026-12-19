@@ -364,10 +364,9 @@ impl<'a> AnthropicToolStream<'a> {
         let output = shaping.text.as_ref();
         let complete_prefix = tool_calls::inkling_output_at_limit(output, finish_reason);
         let _scope = shaping.parse_scope();
-        let (mut parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+        let (mut parsed, origins) = tool_calls::parse_tool_calls_only(
             complete_prefix.unwrap_or(output),
-            Some(self.tools),
-            self.primed,
+            &tool_calls::ReplyFilterConfig::new(Some(self.tools), self.primed),
         );
         shaping.unmask_parsed(&mut parsed);
         let origins: Vec<_> = origins

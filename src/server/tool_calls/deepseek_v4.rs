@@ -57,7 +57,7 @@
 
 use serde_json::{Map, Value};
 
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult, content_is_read};
 
 pub(super) const DSML_BLOCK_OPEN: &str = "<｜DSML｜tool_calls>";
 pub(super) const DSML_BLOCK_CLOSE: &str = "</｜DSML｜tool_calls>";
@@ -92,12 +92,18 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
     let (first, _) = find_block_open(capped_prefix(text, DSML_MAX_INPUT_BYTES))?;
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    let mut content = String::with_capacity(text.len().min(4096));
-    content.push_str(&text[..first]);
+    let keep_content = content_is_read();
+    let mut content = String::new();
+    if keep_content {
+        content.reserve(text.len().min(4096));
+        content.push_str(&text[..first]);
+    }
 
     let mut remaining = &text[first..];
     while let Some((start, (open, close))) = find_block_open(remaining) {
-        content.push_str(&remaining[..start]);
+        if keep_content {
+            content.push_str(&remaining[..start]);
+        }
         let body_start = start + open.len();
         let (body, next) = match remaining[body_start..].find(close) {
             Some(end) => (
@@ -115,7 +121,9 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
         }
         remaining = &remaining[next..];
     }
-    content.push_str(remaining);
+    if keep_content {
+        content.push_str(remaining);
+    }
 
     if calls.is_empty() && errors.is_empty() {
         return None;

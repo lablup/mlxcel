@@ -897,7 +897,6 @@ pub(crate) fn drive_response_run(
         .flatten();
     let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
-    let mut masked_parsed = None;
     let reply_config =
         tool_calls::ReplyFilterConfig::new(tools_for_parser.as_deref(), primed_open_thinking)
             .with_answer_wrapper(answer_wrapper)
@@ -912,11 +911,10 @@ pub(crate) fn drive_response_run(
     let (mut parsed_tools, origins) = if parse_tools {
         let (mut parsed, origins) = {
             let _scope = shaping.parse_scope();
-            tool_calls::parse_tool_calls_for_stream_with(parse_text, &reply_config)
+            // The stream filter has sent the content; only a failed
+            // response replays it, below (#4085).
+            tool_calls::parse_tool_calls_only(parse_text, &reply_config)
         };
-        // The failed-status split below reads the masked parse with the
-        // masked text; everything else gets the unmasked one.
-        masked_parsed = shaping.mask.is_some().then(|| parsed.clone());
         shaping.unmask_parsed(&mut parsed);
         let origins = origins
             .into_iter()
@@ -1060,12 +1058,7 @@ pub(crate) fn drive_response_run(
     // The text is the stream filter's for the route's configuration, the
     // prefill's started content included (#4084).
     let message_text = if status == ResponseStatus::Failed {
-        failed_message_text(
-            &shaping,
-            parse_text,
-            masked_parsed.as_ref().or(parsed_tools.as_ref()),
-            &reply_config,
-        )
+        failed_message_text(&shaping, parse_text, None, &reply_config)
     } else {
         message_text
     };
@@ -1302,13 +1295,11 @@ pub(crate) fn failed_message_text(
     config: &tool_calls::ReplyFilterConfig<'_>,
 ) -> String {
     let _scope = shaping.parse_scope();
-    let mut text = super::responses::split_reply_reasoning_with(
-        parse_text,
-        parsed,
-        config,
-        super::responses::ReasoningSources::ReplayFirst,
-    )
-    .0;
+    // A parse made with its content already holds this replay.
+    let mut text = match parsed {
+        Some(parsed) => parsed.content.clone(),
+        None => tool_calls::final_reply(parse_text, config).content,
+    };
     shaping.unmask_in_place(&mut text);
     text
 }

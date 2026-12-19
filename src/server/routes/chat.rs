@@ -2229,7 +2229,7 @@ async fn stream_chat_completion(
                 None => {
                     let (mut parsed, origins) = {
                         let _scope = shaping.parse_scope();
-                        tool_calls::parse_tool_calls_for_stream_with(
+                        tool_calls::parse_tool_calls_only(
                             complete_prefix.unwrap_or(&shaping.text),
                             &tool_calls::ReplyFilterConfig::new(tools_ref, primed_open_thinking)
                                 .with_specific_function(

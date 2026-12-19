@@ -37,13 +37,14 @@ const REPLAY_CHUNK_BYTES: usize = 128;
 /// call blocks: from the opener through the block's end, or through the end
 /// of the reply for a block that never closes.
 pub(crate) fn bare_call_spans(raw: &str, tools: &[Tool], primed: bool) -> Vec<Range<usize>> {
+    super::super::reply_content::count_walk();
     let filter = if primed {
         StreamFilter::new_primed_open_thinking()
     } else {
         StreamFilter::new()
     };
     let mut filter = filter.with_bare_function_calls(Some(tools));
-    filter.bare_spans = Some(Vec::new());
+    filter.record_bare_spans();
     let mut start = 0;
     while start < raw.len() {
         let mut end = (start + REPLAY_CHUNK_BYTES).min(raw.len());
@@ -54,16 +55,30 @@ pub(crate) fn bare_call_spans(raw: &str, tools: &[Tool], primed: bool) -> Vec<Ra
         start = end;
     }
     filter.flush();
-    let mut spans = filter.bare_spans.take().unwrap_or_default();
-    if let Some(last) = spans.last_mut()
-        && last.end == usize::MAX
-    {
-        last.end = raw.len();
-    }
-    spans
+    filter.take_bare_spans(raw.len())
 }
 
 impl StreamFilter {
+    /// Record the bare call blocks the filter enters from here on
+    /// ([`Self::take_bare_spans`]). Recording changes nothing the filter
+    /// emits.
+    pub(crate) fn record_bare_spans(&mut self) {
+        self.bare_spans = Some(Vec::new());
+    }
+
+    /// The bare call blocks entered since [`Self::record_bare_spans`], as
+    /// byte ranges of the `fed_len` bytes fed: a block still open after the
+    /// flush runs through the end of the reply.
+    pub(crate) fn take_bare_spans(&mut self, fed_len: usize) -> Vec<Range<usize>> {
+        let mut spans = self.bare_spans.take().unwrap_or_default();
+        if let Some(last) = spans.last_mut()
+            && last.end == usize::MAX
+        {
+            last.end = fed_len;
+        }
+        spans
+    }
+
     /// Record a transition into or out of a bare call block, when spans are
     /// recorded. The `delim_len` bytes of the delimiter that made it have
     /// just been drained.

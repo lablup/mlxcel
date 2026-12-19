@@ -338,7 +338,7 @@ impl InProcessServer {
                             .as_ref()
                             .and_then(|choice| choice.specific_function()),
                     );
-            let mut parsed = tool_calls::parse_tool_reply(&shaping.text, &config).0;
+            let mut parsed = tool_calls::parse_tool_calls_only(&shaping.text, &config).0;
             shaping.unmask_parsed(&mut parsed);
             if parsed.has_tool_calls() {
                 let specific = request
