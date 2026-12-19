@@ -73,6 +73,29 @@ pub(crate) fn is_final_norm_key(key: &str) -> bool {
     rename_prefix(key) == "model.norm.weight"
 }
 
+/// Whether raw checkpoint tensor `key` is a text-stack sparse attention's
+/// `kv_a_proj_with_mqa` quantization scales, either unfused or fused into the
+/// `qkv_a_proj` that [`sanitize_weights`] splits (issue #3953).
+///
+/// The scales dtype and the norm's dtype are the two tags the activation width
+/// is promoted from, so the predicate covers every prefix [`rename_prefix`]
+/// accepts.
+pub(crate) fn is_kv_a_proj_scales_key(key: &str) -> bool {
+    let renamed = rename_prefix(key);
+    let Some(rest) = renamed.strip_prefix("model.layers.") else {
+        return false;
+    };
+    let Some((index, rest)) = rest.split_once('.') else {
+        return false;
+    };
+    !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && matches!(
+            rest,
+            "self_attn.kv_a_proj_with_mqa.scales" | "self_attn.qkv_a_proj.scales"
+        )
+}
+
 fn layer_index(key: &str) -> Option<usize> {
     key.strip_prefix("model.layers.")?
         .split('.')
