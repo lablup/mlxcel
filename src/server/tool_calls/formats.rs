@@ -20,6 +20,8 @@
 //!
 //! Used by: tool_calls::parser
 
+use std::sync::LazyLock;
+
 use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
@@ -27,7 +29,10 @@ pub(super) use super::json_calls::is_argument_object;
 use super::json_calls::{
     ArgsKey, CallObject, cut_off_call, list_parts, value_arguments_text, value_end,
 };
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::thinking::next_at;
+use super::types::{
+    ParsedToolCall, ToolCallFormat, ToolCallParseResult, content_is_read, parser_content,
+};
 use super::wrapper_tags;
 use crate::server::types::request::Tool;
 
@@ -57,6 +62,9 @@ pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Hermes,
         parse_hermes_json,
         |content, gap| {
+            if !content_is_read() {
+                return;
+            }
             // Before the first call the stream strips a stray
             // `</minimax:tool_call>` as an exit marker (#4019); after it the
             // tag is text the reply's family keeps.
@@ -114,7 +122,11 @@ fn tagged_calls(
         close,
         format,
         parse,
-        |content, gap| content.push_str(gap),
+        |content, gap| {
+            if content_is_read() {
+                content.push_str(gap);
+            }
+        },
     ))
 }
 
@@ -257,7 +269,10 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
         Some(pos) => {
             let call = &text[pos + PYTHON_TAG.len()..];
             let call = call.find(EOM).map_or(call, |end| &call[..end]);
-            (text[..pos].trim().to_string(), call.trim())
+            (
+                parser_content(|| text[..pos].trim().to_string()),
+                call.trim(),
+            )
         }
         None => (String::new(), text.trim()),
     };
@@ -743,7 +758,7 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
             }
         } else if name.is_some() {
             body.push(line);
-        } else {
+        } else if content_is_read() {
             result.content.push_str(line);
             result.content.push('\n');
         }
@@ -789,7 +804,7 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
         {
             claimed = true;
             record_object_call(&mut result, name, args);
-        } else {
+        } else if content_is_read() {
             result.content.push_str(line);
             result.content.push('\n');
         }
@@ -831,6 +846,9 @@ pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Granite,
         parse_hermes_json,
         |content, gap| {
+            if !content_is_read() {
+                return;
+            }
             // Every gap is a slice of `text`; its offset places the tags.
             let from = gap.as_ptr() as usize - base;
             prose.push(content, text, from..from + gap.len());
@@ -856,6 +874,9 @@ pub fn try_gemma4(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Gemma4,
         parse_gemma4_block,
     )?;
+    if !content_is_read() {
+        return Some(result);
+    }
     result.content = result
         .content
         .replace("<turn|>", "")
@@ -1189,7 +1210,8 @@ const MINICPM5_MAX_PARAMS_PER_CALL: usize = 1024;
 /// that hold calls are removed from `content`, leaving the prose around them.
 pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
     let first = text.find(MINICPM5_FN_OPEN)?;
-    let mut content = String::with_capacity(first);
+    let keep_content = content_is_read();
+    let mut content = String::with_capacity(if keep_content { first } else { 0 });
     let mut calls = Vec::new();
     let mut errors = Vec::new();
     let mut cursor = 0usize;
@@ -1199,7 +1221,9 @@ pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseR
             break;
         }
         let start = cursor + rel;
-        content.push_str(&text[cursor..start]);
+        if keep_content {
+            content.push_str(&text[cursor..start]);
+        }
         let after_tag = start + MINICPM5_FN_OPEN.len();
         let Some(gt_rel) = text[after_tag..].find('>') else {
             errors.push("unterminated function tag".to_string());
@@ -1229,7 +1253,9 @@ pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseR
             id: None,
         });
     }
-    content.push_str(&text[cursor..]);
+    if keep_content {
+        content.push_str(&text[cursor..]);
+    }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::MiniCPM5),
@@ -1322,7 +1348,7 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let first = text.find(invoke_open)?;
     // Every call region is dropped, as the stream filter suppresses it, and
     // the prose around the regions stays (#3973).
-    let content = wrapper_tags::minimax_content(text);
+    let content = parser_content(|| wrapper_tags::minimax_content(text));
 
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -1838,6 +1864,14 @@ enum GapEnd {
 fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
     const WRAP_OPEN: &str = "<tool_call>";
     const WRAP_CLOSE: &str = "</tool_call>";
+    // The scan decides where the gap ends either way; only the copies are
+    // skipped when nothing reads the content.
+    let keeps_content = content_is_read();
+    let keep = |content: &mut String, prose: &str| {
+        if keeps_content {
+            content.push_str(prose);
+        }
+    };
     let mut emit = 0;
     let mut at = 0;
     while let Some(rel) = gap[at..].find('<') {
@@ -1851,11 +1885,11 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             None
         };
         if let Some(stray) = stray {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             at = pos + stray.len();
             emit = at;
         } else if tail.starts_with(WRAP_OPEN) {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             let body = pos + WRAP_OPEN.len();
             let Some(close) = gap[body..].find(WRAP_CLOSE) else {
                 return GapEnd::Wrapped;
@@ -1866,7 +1900,7 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             .iter()
             .find(|open| tail.starts_with(*open))
         {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             let body = pos + open.len();
             let Some(end) = later_family_region_end(&gap[body..]) else {
                 return GapEnd::Hidden(pos);
@@ -1877,7 +1911,7 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             at = pos + 1;
         }
     }
-    content.push_str(&gap[emit..]);
+    keep(content, &gap[emit..]);
     GapEnd::Open
 }
 
@@ -2068,30 +2102,38 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
     let mut content = String::new();
     let mut reasoning = String::new();
 
-    let mut rest = text;
-    while let Some(ch_pos) = rest.find(CHANNEL) {
+    // Every marker is searched forward from the scan position and its next
+    // occurrence kept until the scan passes it (`thinking::next_at`), so a
+    // marker the reply never writes is looked for once, not once per message
+    // (#4085): the parse is linear in the reply however many messages it has.
+    let mut next_channel = None;
+    let mut next_message = None;
+    let mut next_terminator = [None; HARMONY_BODY_TERMINATORS.len()];
+    let mut pos = 0;
+    while let Some(ch_pos) = next_at(text, CHANNEL, pos, &mut next_channel) {
         // Header = everything between `<|channel|>` and the message marker:
         // the channel name plus any `to=` recipient and `<|constrain|>` hint.
-        let after_channel = &rest[ch_pos + CHANNEL.len()..];
+        let header_at = ch_pos + CHANNEL.len();
         // A recipient may also sit in the role header in front of the channel.
-        let role = harmony_role_suffix(&rest[..ch_pos]).unwrap_or("");
-        let Some(msg_off) = after_channel.find(MESSAGE) else {
-            if harmony_route(role, after_channel) == HarmonyRoute::ToolCall {
+        let role = harmony_role_suffix(&text[pos..ch_pos]).unwrap_or("");
+        let Some(msg_at) = next_at(text, MESSAGE, header_at, &mut next_message) else {
+            if harmony_route(role, &text[header_at..]) == HarmonyRoute::ToolCall {
                 errors.push("unterminated Harmony tool header".into());
             }
             break;
         };
         saw_message = true;
-        let header = &after_channel[..msg_off];
-        let body_region = &after_channel[msg_off + MESSAGE.len()..];
+        let header = &text[header_at..msg_at];
+        let body_at = msg_at + MESSAGE.len();
 
         // Body runs until the earliest terminator (or end of text).
         let body_end = HARMONY_BODY_TERMINATORS
             .iter()
-            .filter_map(|marker| body_region.find(marker))
+            .zip(next_terminator.iter_mut())
+            .filter_map(|(marker, next)| next_at(text, marker, body_at, next))
             .min()
-            .unwrap_or(body_region.len());
-        let body = &body_region[..body_end];
+            .unwrap_or(text.len());
+        let body = &text[body_at..body_end];
 
         route_harmony_segment(
             role,
@@ -2103,10 +2145,10 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
             &mut reasoning,
         );
 
-        // Advance past this body; `body_region` starts inside `rest`, and the
-        // header consumed at least the `<|channel|>` marker, so `rest` strictly
-        // shrinks every iteration (no infinite loop).
-        rest = &body_region[body_end..];
+        // Advance past this body: the header consumed at least the
+        // `<|channel|>` marker, so the scan position strictly grows every
+        // iteration (no infinite loop).
+        pos = body_end;
     }
 
     if !saw_message && errors.is_empty() {
@@ -2219,8 +2261,8 @@ fn route_harmony_segment(
             return;
         }
         HarmonyRoute::Reasoning => reasoning,
-        HarmonyRoute::Content => content,
-        HarmonyRoute::Drop => return,
+        HarmonyRoute::Content if content_is_read() => content,
+        HarmonyRoute::Content | HarmonyRoute::Drop => return,
     };
     let body = body.trim();
     if body.is_empty() {
@@ -2272,7 +2314,7 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
     let (prefix, tail) = text.split_once(SECTION_BEGIN)?;
     let section = tail.split_once(SECTION_END);
     let (body, suffix) = section.unwrap_or((tail, ""));
-    let content = format!("{prefix}{suffix}").trim().to_string();
+    let content = parser_content(|| format!("{prefix}{suffix}").trim().to_string());
 
     // Name/argument marker: `functions.NAME:INDEX<|tool_call_argument_begin|>`.
     // Group 1 (unused downstream) is the full id `functions.NAME:INDEX`;
@@ -2459,7 +2501,8 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
 
     const CLOSE: &str = "<|tool_call_end|>";
     if let Some((prefix, mut tail)) = text.split_once(PYTHONIC_OPEN) {
-        let mut result = ToolCallParseResult::none(prefix.to_string());
+        let keep_content = content_is_read();
+        let mut result = ToolCallParseResult::none(parser_content(|| prefix.to_string()));
         result.format = Some(ToolCallFormat::Pythonic);
         loop {
             let Some((body, rest)) = tail.split_once(CLOSE) else {
@@ -2475,12 +2518,16 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
                 }
                 None => result.errors.push("expected a Pythonic call list".into()),
             }
-            if let Some((prose, next)) = rest.split_once(PYTHONIC_OPEN) {
+            let (prose, next) = match rest.split_once(PYTHONIC_OPEN) {
+                Some((prose, next)) => (prose, Some(next)),
+                None => (rest, None),
+            };
+            if keep_content {
                 result.content.push_str(prose);
-                tail = next;
-            } else {
-                result.content.push_str(rest);
-                break;
+            }
+            match next {
+                Some(next) => tail = next,
+                None => break,
             }
         }
         result.content = result.content.trim().to_string();
@@ -2657,6 +2704,13 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
     items
 }
 
+/// The `key=value` segment grammar of [`pythonic_arguments`], compiled once:
+/// a reply's Pythonic lists have no call cap, and compiling it per call cost
+/// about 200 us each, seconds for a 1 MiB reply of calls (#4141 review).
+static PYTHONIC_ARG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#).ok()
+});
+
 /// Build the JSON `arguments` object from a pythonic call's raw argument
 /// text (between the call's matched parentheses). The raw string is first
 /// split on top-level commas with [`split_pythonic_commas`] so quoted strings
@@ -2668,9 +2722,7 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
 /// is coerced via [`coerce_pythonic_value`]. Returns `"{}"` for empty args
 /// (e.g. `ping()`).
 fn pythonic_arguments(args_raw: &str) -> String {
-    let Ok(args_re) =
-        Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#)
-    else {
+    let Some(args_re) = PYTHONIC_ARG.as_ref() else {
         return "{}".to_string();
     };
 
@@ -2844,7 +2896,7 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let first_marker = block_pos.map_or(invoke_pos, |b| b.min(invoke_pos));
 
     // Any prose before the first namespaced marker is user-visible content.
-    let content = text[..first_marker].trim().to_string();
+    let content = parser_content(|| text[..first_marker].trim().to_string());
 
     // mlx-vlm: `schema_context = bool(tools) or isinstance(schema, dict)`. A
     // function's schema can only be found in a non-empty tool list, so the
@@ -3568,6 +3620,36 @@ const LONGCAT_TAGS: KvGrammarTags = KvGrammarTags {
     defer_hermes_json: false,
 };
 
+/// `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair
+/// stops at its own close tag. The tags are literal constants with no regex
+/// metacharacters, so no escaping is required.
+fn kv_pair_pattern(tags: &KvGrammarTags) -> String {
+    format!(
+        "(?s){}(.*?){}\\s*{}(.*?){}",
+        tags.key_open, tags.key_close, tags.value_open, tags.value_close
+    )
+}
+
+/// The key/value pair grammar of a tag set, compiled once per tag set rather
+/// than once per call.
+fn kv_pair_regex(tags: &KvGrammarTags) -> &'static Option<Regex> {
+    static GLM47: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&GLM47_TAGS)).ok());
+    static LONGCAT: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&LONGCAT_TAGS)).ok());
+    let re = match tags.format {
+        ToolCallFormat::Longcat => &LONGCAT,
+        _ => &GLM47,
+    };
+    debug_assert!(
+        re.as_ref()
+            .is_none_or(|re| re.as_str() == kv_pair_pattern(tags)),
+        "no compiled pair grammar for {:?}",
+        tags.format
+    );
+    re
+}
+
 /// Defensive caps bounding parallel-call and per-call parameter memory under
 /// adversarial model output, mirroring the other XML-style parsers.
 const KV_GRAMMAR_MAX_CALLS: usize = 1024;
@@ -3607,12 +3689,15 @@ fn try_kv_grammar(
     tools: Option<&[Tool]>,
     tags: &KvGrammarTags,
 ) -> Option<ToolCallParseResult> {
+    let keep_content = content_is_read();
     let mut remaining = text;
     let mut content = String::new();
     let mut calls = Vec::new();
     let mut errors = Vec::new();
     while let Some((before, after)) = remaining.split_once(tags.block_open) {
-        content.push_str(before);
+        if keep_content {
+            content.push_str(before);
+        }
         let closed = after.split_once(tags.block_close);
         let (body, rest) = closed.unwrap_or((after, ""));
         let body = body.trim();
@@ -3642,7 +3727,7 @@ fn try_kv_grammar(
     if calls.is_empty() && errors.is_empty() {
         return None;
     }
-    if calls.len() + errors.len() < KV_GRAMMAR_MAX_CALLS {
+    if keep_content && calls.len() + errors.len() < KV_GRAMMAR_MAX_CALLS {
         content.push_str(remaining);
     }
     Some(ToolCallParseResult {
@@ -3685,14 +3770,7 @@ fn parse_kv_primary(
     }
     let fn_schema = minimax_m3_function_schema(tools, name);
 
-    // `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair stops
-    // at its own close tag. The tags are literal constants with no regex
-    // metacharacters, so no escaping is required.
-    let pattern = format!(
-        "(?s){}(.*?){}\\s*{}(.*?){}",
-        tags.key_open, tags.key_close, tags.value_open, tags.value_close
-    );
-    let re = Regex::new(&pattern).ok()?;
+    let re = kv_pair_regex(tags).as_ref()?;
 
     let mut map = serde_json::Map::new();
     for caps in re.captures_iter(body) {
@@ -4119,7 +4197,7 @@ pub fn try_kimi_k3(text: &str) -> Option<ToolCallParseResult> {
         format: Some(ToolCallFormat::KimiK3),
         tool_calls: calls,
         errors,
-        content: strip_kimi_k3_markers(content).trim().to_string(),
+        content: parser_content(|| strip_kimi_k3_markers(content).trim().to_string()),
         reasoning_content: reasoning.map(str::to_string),
     })
 }

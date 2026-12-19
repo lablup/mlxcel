@@ -566,11 +566,14 @@ async fn non_stream_create_response(
                 .and_then(|choice| choice.specific_function()),
         );
         let _scope = shaping.parse_scope();
-        let parsed_tools =
-            parse_tools.then(|| tool_calls::parse_tool_reply(parse_text, &reply_config).0);
+        // The parse walks the reply once and returns the filter's reasoning
+        // with its content (#4085).
+        let (parsed_tools, replayed) = parse_tools
+            .then(|| tool_calls::parse_tool_reply(parse_text, &reply_config))
+            .unzip();
         let (visible_text, reasoning_text) = split_reply_reasoning_with(
             parse_text,
-            parsed_tools.as_ref(),
+            parsed_tools.as_ref().zip(replayed),
             &reply_config,
             ReasoningSources::ReplayFirst,
         );
@@ -961,15 +964,22 @@ pub(crate) fn split_reply_reasoning(
     sources: ReasoningSources,
 ) -> (String, Option<String>) {
     let config = tool_calls::ReplyFilterConfig::new(tools, primed_open_thinking);
-    split_reply_reasoning_with(raw, parsed, &config, sources)
+    // The filter reasoning `parse_tool_reply` returns with a parse.
+    let replayed = parsed.map(|_| tool_calls::filtered_reply(raw, &config).reasoning);
+    split_reply_reasoning_with(raw, parsed.zip(replayed), &config, sources)
 }
 
 /// [`split_reply_reasoning`] with the route's whole stream filter
 /// configuration (`config.answer_wrapper` included). `parsed`, when given,
-/// must come from `tool_calls::parse_tool_reply` with the same `config`.
+/// is what `tool_calls::parse_tool_reply` returned for `raw` with the same
+/// `config`: the parse and the stream filter's reasoning. Both come from the
+/// parse's one walk of the reply, so nothing is replayed here (#4085).
 pub(crate) fn split_reply_reasoning_with(
     raw: &str,
-    parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
+    parsed: Option<(
+        &crate::server::tool_calls::types::ToolCallParseResult,
+        Option<String>,
+    )>,
     config: &tool_calls::ReplyFilterConfig<'_>,
     sources: ReasoningSources,
 ) -> (String, Option<String>) {
@@ -977,14 +987,11 @@ pub(crate) fn split_reply_reasoning_with(
     // Visible text and replayed reasoning are the stream filter's
     // (`tool_calls::final_reply`, #4082). The parser's `content` is that
     // same replay; without a parse one replay gives both channels.
-    let (visible, replayed) = match parsed {
-        Some(p) => (
-            p.content.clone(),
-            tool_calls::filtered_reply(raw, config).reasoning,
-        ),
+    let (parsed, visible, replayed) = match parsed {
+        Some((p, replayed)) => (Some(p), p.content.clone(), replayed),
         None => {
             let reply = tool_calls::final_reply(raw, config);
-            (reply.content, reply.reasoning)
+            (None, reply.content, reply.reasoning)
         }
     };
     let holds_calls = tools.is_some() && parsed.is_some_and(|p| !p.tool_calls.is_empty());
