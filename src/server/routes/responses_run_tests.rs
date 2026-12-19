@@ -416,12 +416,7 @@ fn failed_message_text_keeps_the_prefill_continuation_whitespace() {
         assert_eq!(streamed, if content_started { " world" } else { "world" });
         let (parsed, _) = parse_tool_calls_for_stream_with(raw, &config);
         assert_eq!(parsed.content, streamed);
-        for parsed in [Some(&parsed), None] {
-            assert_eq!(
-                super::failed_message_text(&shaping, raw, parsed, &config),
-                streamed
-            );
-        }
+        assert_eq!(super::failed_message_text(&shaping, raw, &config), streamed);
     }
 }
 

@@ -2474,6 +2474,10 @@ fn is_ident_byte(b: u8) -> bool {
 /// Opens a delimited Pythonic call list.
 pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
 
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// the rest): bounds the calls one reply returns under adversarial output.
+pub(super) const PYTHONIC_MAX_CALLS: usize = 1024;
+
 /// Try parsing the pythonic bracketed-call tool-call format:
 /// `<|tool_call_start|>[func(arg=value, ...)]<|tool_call_end|>`
 ///
@@ -2481,7 +2485,11 @@ pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
 /// bare call list. Parse each marked region separately so a malformed one
 /// does not hide a later valid call. For bare output keep the first match.
 ///
-/// Every `name(...)` in the bracketed list becomes one call. Nested calls,
+/// Every `name(...)` in the bracketed list becomes one call, up to
+/// [`PYTHONIC_MAX_CALLS`] calls and errors per reply. Past the cap the rest
+/// of the frame's list is dropped and no later frame is read; the prose up to
+/// the next opener is kept and the text from it on is dropped, as the stream
+/// filter suppresses everything from the first opener on. Nested calls,
 /// `[...]` lists and JSON-syntax `{...}` dicts inside a value are matched with
 /// quote-aware bracket tracking (see [`scan_pythonic_calls`]); a Python-only
 /// dict literal (`{'k': True}`) is kept as a raw string.
@@ -2509,10 +2517,15 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
                 result.errors.push("unterminated Pythonic tool call".into());
                 break;
             };
+            // The loop only runs below the cap, so there is room here.
+            let room = PYTHONIC_MAX_CALLS - result.tool_calls.len() - result.errors.len();
             match scan_pythonic_calls(body) {
-                Some((calls, truncated)) => {
+                Some((mut calls, truncated)) => {
+                    // A list cut at the cap drops its unterminated tail too.
+                    let fits = calls.len() < room;
+                    calls.truncate(room);
                     result.tool_calls.extend(calls);
-                    if truncated {
+                    if truncated && fits {
                         result.errors.push("unterminated Pythonic call list".into());
                     }
                 }
@@ -2525,22 +2538,26 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
             if keep_content {
                 result.content.push_str(prose);
             }
+            let full = result.tool_calls.len() + result.errors.len() >= PYTHONIC_MAX_CALLS;
             match next {
-                Some(next) => tail = next,
-                None => break,
+                Some(next) if !full => tail = next,
+                _ => break,
             }
         }
         result.content = result.content.trim().to_string();
         return Some(result);
     }
 
-    let (calls, truncated) = scan_pythonic_calls(text)?;
+    let (mut calls, truncated) = scan_pythonic_calls(text)?;
+    // A list cut at the cap drops its unterminated tail too.
+    let fits = calls.len() < PYTHONIC_MAX_CALLS;
+    calls.truncate(PYTHONIC_MAX_CALLS);
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Pythonic),
         tool_calls: calls,
         content: String::new(),
         reasoning_content: None,
-        errors: if truncated {
+        errors: if truncated && fits {
             vec!["unterminated Pythonic tool call".to_string()]
         } else {
             Vec::new()
@@ -5770,6 +5787,33 @@ mod tests {
         assert_eq!(result.content, "beforeafter");
         assert_eq!(result.errors.len(), 1);
         assert!(result.tool_calls.is_empty());
+    }
+
+    /// #4144: a reply returns at most `PYTHONIC_MAX_CALLS` calls, whether
+    /// they come in one frame, across frames, or in a bare list. Past the cap
+    /// no later frame is read and the text from the next opener on is
+    /// dropped, as the stream filter suppresses it.
+    #[test]
+    fn pythonic_calls_are_capped_per_reply() {
+        let over = PYTHONIC_MAX_CALLS + 6;
+        let list = format!("[{}]", vec!["f(x=1)"; over].join(", "));
+        let one_frame = format!("Intro <|tool_call_start|>{list}<|tool_call_end|> tail");
+        let frames = format!(
+            "Intro{}tail",
+            "<|tool_call_start|>[f(x=1)]<|tool_call_end|>|".repeat(over)
+        );
+        for (raw, content) in [
+            (one_frame, "Intro  tail".to_string()),
+            (frames, format!("Intro{}", "|".repeat(PYTHONIC_MAX_CALLS))),
+            (list.clone(), String::new()),
+            // A bare list the reply ends inside.
+            (list[..list.len() - 1].to_string(), String::new()),
+        ] {
+            let result = try_pythonic(&raw).expect("pythonic");
+            assert_eq!(result.tool_calls.len(), PYTHONIC_MAX_CALLS, "{raw:.60}");
+            assert!(result.errors.is_empty(), "{raw:.60}: {:?}", result.errors);
+            assert_eq!(result.content, content, "{raw:.60}");
+        }
     }
 
     #[test]

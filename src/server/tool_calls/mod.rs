@@ -52,11 +52,11 @@ pub use parser::{
 };
 #[cfg(test)]
 pub(crate) use parser::{parse_tool_calls_for_stream, parse_tool_calls_for_stream_with};
-pub(crate) use parser::{parse_tool_calls_only, parse_tool_reply};
+pub(crate) use parser::{parse_tool_calls_only, parse_tool_reply, parse_tool_reply_with_spans};
 #[cfg(test)]
 pub(crate) use reply_content::filtered_reply;
 pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, final_reply};
-pub(crate) use thinking::lone_think_close;
+pub(crate) use thinking::lone_think_close_with_spans;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 
 use super::types::request::{ChatCompletionRequest, Tool, ToolChoice};
