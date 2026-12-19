@@ -17,7 +17,9 @@
 use std::time::{Duration, Instant};
 
 use super::formats::try_harmony;
-use super::parser::{needs_bare_call_spans, parse_tool_calls_only, parse_tool_reply};
+use super::parser::{
+    needs_bare_call_spans, parse_tool_calls_only, parse_tool_reply, parse_tool_reply_with_spans,
+};
 use super::reply_content::{ReplyFilterConfig, ReplyWalk, final_reply, walks_during};
 use super::stream_filter::bare_call_spans;
 use crate::server::routes::responses::{ReasoningSources, split_reply_reasoning_with};
@@ -73,10 +75,10 @@ fn replies() -> Vec<String> {
 /// a request that parses tool calls: the parse, then the split into visible
 /// text and reasoning.
 fn non_stream_tool_request(raw: &str, config: &ReplyFilterConfig<'_>) -> (String, Option<String>) {
-    let (parsed, replayed) = parse_tool_reply(raw, config);
+    let (parsed, replayed, spans) = parse_tool_reply_with_spans(raw, config);
     split_reply_reasoning_with(
         raw,
-        Some((&parsed, replayed)),
+        Some((&parsed, replayed, spans.as_deref())),
         config,
         ReasoningSources::ReplayFirst,
     )
@@ -129,7 +131,7 @@ fn the_parse_returns_the_filter_reasoning() {
     }
 }
 
-/// The lone-close exception is the one reply read twice: its content is
+/// The lone-close exception is the only reply read twice: its content is
 /// the replay of the reply as a primed one (`final_reply`).
 #[test]
 fn only_the_lone_close_exception_walks_a_reply_twice() {
@@ -145,16 +147,16 @@ fn only_the_lone_close_exception_walks_a_reply_twice() {
 
 /// A reply with no call and no reasoning from the filter or the parser
 /// falls back to the text before a lone close in the raw reply
-/// (`responses::extract_reasoning_from_raw`). That fallback asks the filter
-/// for its bare call blocks when the reply has a bare opener next to a
-/// thinking marker, which is the one other second walk.
+/// (`responses::extract_reasoning_from_raw`). That fallback reads the bare
+/// call blocks the parse's walk recorded when the reply has a bare opener
+/// next to a thinking marker, so it does not walk the reply again (#4144).
 #[test]
-fn the_raw_reasoning_fallback_may_ask_for_the_bare_call_blocks() {
+fn the_raw_reasoning_fallback_reads_the_walks_bare_call_blocks() {
     let tools = tools();
     let config = ReplyFilterConfig::new(Some(&tools), false);
     let raw = "<function=nope><think>x</think></function>text";
     let ((_, reasoning), walks) = walks_during(|| non_stream_tool_request(raw, &config));
-    assert_eq!((reasoning, walks), (None, 2));
+    assert_eq!((reasoning, walks), (None, 1));
 }
 
 /// A request without tools walks its reply once too, with no call streamer.
@@ -355,9 +357,9 @@ fn a_reply_mixing_harmony_frames_with_other_families_parses_in_linear_time() {
     }
 }
 
-/// Pythonic call lists have no call cap, so every call's `key=value`
-/// grammar must not be compiled again (#4141 review): 1 MiB of calls took
-/// about 5 s when it was. The GLM-4.7 and LongCat pair grammars, compiled
+/// Every Pythonic call's `key=value` grammar must not be compiled again
+/// (#4141 review): 1 MiB of calls took about 5 s when it was, before the
+/// call cap (#4144) bounded the calls a reply returns. The GLM-4.7 and LongCat pair grammars, compiled
 /// per call too, are bounded by their call cap but share the fix.
 #[test]
 fn many_pythonic_and_kv_grammar_calls_parse_in_linear_time() {

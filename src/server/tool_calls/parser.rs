@@ -483,8 +483,27 @@ pub(crate) fn parse_tool_reply(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Option<String>) {
-    let (result, reasoning, _) = parse_with_origins(raw_output, config, true);
+    let (result, reasoning, _) = parse_tool_reply_with_spans(raw_output, config);
     (result, reasoning)
+}
+
+/// [`parse_tool_reply`] with the bare call blocks its walk recorded: the
+/// ranges `stream_filter::bare_call_spans` returns for the reply, unprimed or
+/// primed as `config` is, or `None` when the walk recorded none (a reply
+/// without both a bare opener and a thinking marker, provenance, an
+/// `<answer>` wrapper, started content). The routes hand them to the raw
+/// reasoning fallback (`tool_calls::lone_think_close_with_spans`), so it
+/// does not replay the reply for them (#4144).
+pub(crate) fn parse_tool_reply_with_spans(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (
+    ToolCallParseResult,
+    Option<String>,
+    Option<Vec<std::ops::Range<usize>>>,
+) {
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.reasoning, parse.walk_spans)
 }
 
 /// The calls of a reply whose content the caller does not read: the end of
@@ -498,8 +517,8 @@ pub(crate) fn parse_tool_calls_only(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Vec<usize>) {
-    let (parsed, _, origins) = parse_with_origins(raw_output, config, false);
-    (parsed, origins)
+    let parse = parse_with_origins(raw_output, config, false);
+    (parse.result, parse.origins)
 }
 
 /// The end-of-stream parse the streaming routes run
@@ -539,8 +558,8 @@ pub(crate) fn parse_tool_reply_with_origins(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Vec<usize>) {
-    let (parsed, _, origins) = parse_with_origins(raw_output, config, true);
-    (parsed, origins)
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.origins)
 }
 
 /// Split Qwen4's masked output into visible spans before scanning for Inkling
@@ -582,7 +601,7 @@ fn parse_with_origins(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
     with_content: bool,
-) -> (ToolCallParseResult, Option<String>, Vec<usize>) {
+) -> ReplyParse {
     let qwen4_tool_calls = crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance();
     let needs_spans = needs_bare_call_spans(raw_output, config.tools, qwen4_tool_calls);
     let walk = if with_content {
@@ -626,11 +645,32 @@ fn parse_with_origins(
     }
     if !with_content {
         result.content.clear();
-        return (result, None, origins);
+        return ReplyParse {
+            result,
+            reasoning: None,
+            origins,
+            walk_spans: None,
+        };
     }
+    let walk_spans = walk.bare_spans().map(<[_]>::to_vec);
     let reply = walk.into_final(raw_output, config);
     result.content = reply.content;
-    (result, reply.reasoning, origins)
+    ReplyParse {
+        result,
+        reasoning: reply.reasoning,
+        origins,
+        walk_spans,
+    }
+}
+
+/// What [`parse_with_origins`] returns: the parse, the filter's reasoning
+/// (with content only), the Inkling frame origins of the calls, and the
+/// bare call blocks the walk recorded (with content only).
+struct ReplyParse {
+    result: ToolCallParseResult,
+    reasoning: Option<String>,
+    origins: Vec<usize>,
+    walk_spans: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// Give a call the reply ends inside the whitespace the reply ends with

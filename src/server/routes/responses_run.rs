@@ -1058,7 +1058,7 @@ pub(crate) fn drive_response_run(
     // The text is the stream filter's for the route's configuration, the
     // prefill's started content included (#4084).
     let message_text = if status == ResponseStatus::Failed {
-        failed_message_text(&shaping, parse_text, None, &reply_config)
+        failed_message_text(&shaping, parse_text, &reply_config)
     } else {
         message_text
     };
@@ -1284,22 +1284,17 @@ impl ResponseEventSink for SseResponseSink {
     }
 }
 
-/// The message text of a failed streamed response: the parser's content for
-/// `parse_text` (the masked reply when `shaping` masked one), read with the
-/// stream filter configuration the route streamed with, so a prefill
-/// continuation keeps its leading whitespace as the deltas did (#4084).
+/// The message text of a failed streamed response: the stream filter's
+/// replay of `parse_text` (the masked reply when `shaping` masked one), read
+/// with the configuration the route streamed with, so a prefill continuation
+/// keeps its leading whitespace as the deltas did (#4084).
 pub(crate) fn failed_message_text(
     shaping: &crate::server::qwen4_output_markers::ShapingText<'_>,
     parse_text: &str,
-    parsed: Option<&tool_calls::types::ToolCallParseResult>,
     config: &tool_calls::ReplyFilterConfig<'_>,
 ) -> String {
     let _scope = shaping.parse_scope();
-    // A parse made with its content already holds this replay.
-    let mut text = match parsed {
-        Some(parsed) => parsed.content.clone(),
-        None => tool_calls::final_reply(parse_text, config).content,
-    };
+    let mut text = tool_calls::final_reply(parse_text, config).content;
     shaping.unmask_in_place(&mut text);
     text
 }
