@@ -601,3 +601,38 @@ dense_contract!(
     starcoder2_native_batched_decode_contract,
     tiny_starcoder2_model
 );
+
+#[test]
+fn cohere_linear_rope_scaling_reaches_every_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = config(json!({
+        "model_type": "cohere",
+        "hidden_size": HIDDEN,
+        "num_hidden_layers": 1,
+        "intermediate_size": INTERMEDIATE,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "rope_theta": 10000.0,
+        "rope_scaling": {"type": "linear", "factor": 4.0},
+        "vocab_size": VOCAB,
+        "layer_norm_eps": 1e-5,
+        "logit_scale": 0.0625
+    }));
+    let mut w = SyntheticWeights::new();
+    w.embedding("model.embed_tokens.weight");
+    w.norm("model.norm.weight", HIDDEN);
+    w.linear("lm_head.weight", VOCAB, HIDDEN);
+    let p = "model.layers.0";
+    w.separate_attention(&format!("{p}.self_attn"));
+    w.gated_mlp(&format!("{p}.mlp"));
+    w.norm(format!("{p}.input_layernorm.weight"), HIDDEN);
+    w.norm(format!("{p}.post_attention_layernorm.weight"), HIDDEN);
+    let model = crate::models::cohere::CohereModel::from_weights(&w.weights, &args)
+        .expect("tiny Cohere builds");
+    match &model.layers[0].self_attn.rope {
+        crate::models::rope_utils::RopeScalingKind::Linear { scale } => {
+            assert!((*scale - 0.25).abs() < 1e-6)
+        }
+        _ => panic!("cohere layer did not hold the linear rope scaling"),
+    }
+}

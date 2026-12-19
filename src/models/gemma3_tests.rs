@@ -1415,3 +1415,18 @@ fn a_gemma3_mlp_preserves_each_projection_global_scale() {
     }
     assert!(failed.is_empty(), "MLP global-scale mismatches: {failed:?}");
 }
+
+#[test]
+fn embedding_scale_matches_the_upstream_bf16_grid_values() {
+    use super::embedding_scale;
+    assert_eq!(embedding_scale(2560), 50.5);
+    assert_eq!(embedding_scale(3840), 62.0);
+    assert_eq!(embedding_scale(5376), 73.5);
+    // The value sits on the bf16 grid, so a BFLOAT16 round trip keeps its bits.
+    for hidden in [2560usize, 3840, 5376] {
+        let scale = embedding_scale(hidden);
+        let bits = scale.to_bits();
+        assert_eq!(bits & 0xffff, 0, "embedding_scale({hidden}) is not bf16");
+        assert_eq!(bits & 0xffff, 0);
+    }
+}

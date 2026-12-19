@@ -66,7 +66,7 @@ pub struct InputEmbeddings {
 /// Port of Gemma3 Model.prepare_inputs_for_multimodal()
 ///
 /// # Arguments
-/// * `hidden_size` - Text model hidden size (for scaling vision features)
+/// * `embedding_scale` - The divisor the decoder multiplies embeddings by
 /// * `pad_token_id` - Padding token ID
 /// * `image_token_index` - Token ID for image placeholder tokens
 /// * `mask` - Which prefill attention mask to build ([`MultimodalMask`])
@@ -85,7 +85,7 @@ pub struct InputEmbeddings {
 /// Used by: Gemma3 VLM, PaliGemma
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_inputs_for_multimodal(
-    hidden_size: usize,
+    embedding_scale: f32,
     pad_token_id: i32,
     image_token_index: i32,
     mask: MultimodalMask,
@@ -101,13 +101,11 @@ pub fn prepare_inputs_for_multimodal(
     let batch_size = ids_shape[0];
     let sequence_length = ids_shape[1];
 
-    // Scale image features by 1/sqrt(hidden_size), matching Python mlx-vlm behavior.
-    // Python: scaled_image_features = image_features / (config.hidden_size ** 0.5)
-    // The language model's forward then multiplies ALL embeddings by sqrt(hidden_size),
-    // so image features end up at approximately their original scale.
+    // Scale image features by the divisor the decoder multiplies by, matching
+    // upstream `image_features / embedding_scale(...)` so the two factors invert
+    // each other exactly on a bf16-grid constant.
     // Used by: Gemma3 VLM, PaliGemma VLM
-    let scale = 1.0 / (hidden_size as f32).sqrt();
-    let scaled_image_features = mlxcel_core::multiply_scalar(image_features, scale);
+    let scaled_image_features = mlxcel_core::divide_scalar(image_features, embedding_scale);
 
     // Create zero embedding buffer
     let mut final_embedding = mlxcel_core::zeros(

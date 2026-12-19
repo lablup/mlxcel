@@ -64,6 +64,27 @@ pub struct Glm4vVisionConfig {
     /// Quantization bits (inherited from the top-level config).
     #[serde(default)]
     pub quant_bits: i32,
+    /// `vision_config.rope_parameters`, which carries the vision rotary base a
+    /// GLM-OCR checkpoint may declare.
+    #[serde(default)]
+    pub rope_parameters: Option<Glm4vVisionRopeParameters>,
+}
+
+/// The vision `rope_parameters` block. Only `rope_theta` is read: GLM-OCR's
+/// vision tower is 2D axial RoPE at a single base.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Glm4vVisionRopeParameters {
+    #[serde(default)]
+    pub rope_theta: Option<f32>,
+}
+
+impl Glm4vVisionConfig {
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_parameters
+            .as_ref()
+            .and_then(|p| p.rope_theta)
+            .unwrap_or(10000.0)
+    }
 }
 
 fn default_out_hidden_size() -> usize {
