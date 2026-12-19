@@ -515,3 +515,70 @@ fn deepseek_native_batched_decode_contract() {
     assert!(matches!(&model.layers[1].feed_forward, FeedForward::MoE(_)));
     assert_contract(&model);
 }
+
+#[test]
+fn mixtral_linear_rope_scaling_reaches_every_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use super::mixtral::{MixtralModel, ModelArgs};
+    use crate::models::rope_utils::RopeScalingKind;
+
+    let args: ModelArgs = serde_json::from_value(serde_json::json!({
+        "model_type": "mixtral",
+        "vocab_size": 16,
+        "hidden_size": 8,
+        "intermediate_size": 12,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "num_experts_per_tok": 2,
+        "num_local_experts": 3,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "rope_scaling": {"type": "linear", "factor": 4.0},
+        "tie_word_embeddings": false
+    }))
+    .unwrap();
+    let mut weights = WeightMap::new();
+    insert(&mut weights, "model.embed_tokens.weight", &[16, 8], 1);
+    insert_attention(&mut weights, "model.layers.0.self_attn", 8, 4, false);
+    weights.insert("model.layers.0.input_layernorm.weight".into(), ones(&[8]));
+    weights.insert(
+        "model.layers.0.post_attention_layernorm.weight".into(),
+        ones(&[8]),
+    );
+    insert(
+        &mut weights,
+        "model.layers.0.block_sparse_moe.gate.weight",
+        &[3, 8],
+        2,
+    );
+    for expert in 0..3 {
+        let prefix = format!("model.layers.0.block_sparse_moe.experts.{expert}");
+        insert(
+            &mut weights,
+            format!("{prefix}.w1.weight"),
+            &[12, 8],
+            10 + expert,
+        );
+        insert(
+            &mut weights,
+            format!("{prefix}.w3.weight"),
+            &[12, 8],
+            20 + expert,
+        );
+        insert(
+            &mut weights,
+            format!("{prefix}.w2.weight"),
+            &[8, 12],
+            30 + expert,
+        );
+    }
+    weights.insert("model.norm.weight".into(), ones(&[8]));
+    insert(&mut weights, "lm_head.weight", &[16, 8], 3);
+
+    let model = MixtralModel::from_weights(&weights, &args).unwrap();
+    match &model.layers[0].self_attn.rope {
+        RopeScalingKind::Linear { scale } => assert!((*scale - 0.25).abs() < 1e-6),
+        _ => panic!("mixtral layer did not hold the linear rope scaling"),
+    }
+}

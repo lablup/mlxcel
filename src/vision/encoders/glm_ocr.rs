@@ -566,7 +566,7 @@ impl GlmOcrVisionEncoder {
             PatchEmbed::from_weights(weights, config, &format!("{}.patch_embed", prefix))?;
 
         let head_dim = config.hidden_size / config.num_heads;
-        let rotary_pos_emb = VisionRotaryEmbedding::new(head_dim / 2);
+        let rotary_pos_emb = VisionRotaryEmbedding::with_theta(head_dim / 2, config.rope_theta());
 
         let mut blocks = Vec::with_capacity(config.depth);
         for i in 0..config.depth {

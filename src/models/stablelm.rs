@@ -39,6 +39,10 @@ pub struct ModelArgs {
     pub num_key_value_heads: usize,
     pub intermediate_size: usize,
     pub rope_theta: f32,
+    #[serde(default)]
+    pub rope_scaling: Option<crate::models::rope_utils::RopeScalingSpec>,
+    #[serde(default = "default_max_position_embeddings")]
+    pub max_position_embeddings: usize,
     pub use_qkv_bias: bool,
     pub partial_rotary_factor: f32, // Fraction of head_dim to apply RoPE to
     pub layer_norm_eps: f32,
@@ -58,6 +62,10 @@ pub struct ModelArgs {
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 
+fn default_max_position_embeddings() -> usize {
+    4096
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Quantization {
     pub group_size: i32,
@@ -71,6 +79,16 @@ impl ModelArgs {
 
     pub fn rope_dims(&self) -> usize {
         (self.head_dim() as f32 * self.partial_rotary_factor) as usize
+    }
+
+    pub fn rope_scaling_kind(&self) -> crate::models::rope_utils::RopeScalingKind {
+        crate::models::rope_utils::RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.rope_dims(),
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
     }
 
     pub fn group_size(&self) -> i32 {
@@ -131,9 +149,94 @@ pub struct Attention {
     pub scale: f32,
     pub rope_dims: i32, // Partial RoPE dimensions
     pub rope_base: f32,
+    pub rope: crate::models::rope_utils::RopeScalingKind,
 }
 
 impl Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(q, self.rope_dims, false, scale, offset, freqs),
+                mlxcel_core::fast_rope_with_freqs(k, self.rope_dims, false, scale, offset, freqs),
+            ),
+            None => (
+                mlxcel_core::fast_rope(q, self.rope_dims, false, self.rope_base, scale, offset),
+                mlxcel_core::fast_rope(k, self.rope_dims, false, self.rope_base, scale, offset),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.rope_dims,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.rope_dims,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn forward(
         &self,
         x: &MlxArray,
@@ -173,14 +276,10 @@ impl Attention {
         // Split each tensor into RoPE part and pass-through part
         let q_rope = mlxcel_core::slice_last_dim(&q, 0, self.rope_dims);
         let q_pass = mlxcel_core::slice_last_dim(&q, self.rope_dims, self.head_dim);
-        let q_rope =
-            mlxcel_core::fast_rope(&q_rope, self.rope_dims, false, self.rope_base, 1.0, offset);
-        q = mlxcel_core::concatenate(&q_rope, &q_pass, -1);
-
         let k_rope = mlxcel_core::slice_last_dim(&k, 0, self.rope_dims);
         let k_pass = mlxcel_core::slice_last_dim(&k, self.rope_dims, self.head_dim);
-        let k_rope =
-            mlxcel_core::fast_rope(&k_rope, self.rope_dims, false, self.rope_base, 1.0, offset);
+        let (q_rope, k_rope) = self.apply_rope(&q_rope, &k_rope, offset);
+        q = mlxcel_core::concatenate(&q_rope, &q_pass, -1);
         k = mlxcel_core::concatenate(&k_rope, &k_pass, -1);
 
         // Update KV cache and get sliced views
@@ -274,7 +373,8 @@ impl Attention {
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims,
-            rope_base: args.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope: args.rope_scaling_kind().duplicate(),
         })
     }
 }
@@ -307,10 +407,7 @@ impl SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(q, self.rope_dims, false, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.rope_dims, false, self.rope_base, 1.0, offsets),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
     fn custom_row_attend(&self) -> bool {
         true

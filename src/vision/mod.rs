@@ -340,7 +340,7 @@ impl VisionModule {
         // strategy selection stays explicit instead of being inferred.
         Ok(match self.merge_strategy {
             MergeStrategy::Gemma3 => merge::prepare_inputs_for_multimodal(
-                self.hidden_size,
+                crate::models::gemma3::embedding_scale(self.hidden_size),
                 self.pad_token_id,
                 self.image_token_id,
                 merge::MultimodalMask::Gemma3ImageBlocks,
@@ -350,7 +350,7 @@ impl VisionModule {
                 attention_mask,
             ),
             MergeStrategy::PaliGemma => merge::prepare_inputs_for_multimodal(
-                self.hidden_size,
+                (self.hidden_size as f32).sqrt(),
                 self.pad_token_id,
                 self.image_token_id,
                 merge::MultimodalMask::PrefixLm,

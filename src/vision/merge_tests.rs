@@ -86,7 +86,7 @@ fn prepare_inputs_for_multimodal_builds_additive_mask_and_preserves_dtype() {
     let attention_mask = mlxcel_core::from_slice_i32(&[1, 1, 0], &[1, 3]);
 
     let merged = prepare_inputs_for_multimodal(
-        4,
+        2.0,
         0,
         99,
         MultimodalMask::PrefixLm,
@@ -145,7 +145,7 @@ fn paligemma_mask_stays_prefix_bidirectional() {
     let attention_mask = mlxcel_core::from_slice_i32(&[1, 1, 1], &[1, 3]);
 
     let merged = prepare_inputs_for_multimodal(
-        4,
+        2.0,
         0,
         99,
         MultimodalMask::PrefixLm,
@@ -229,7 +229,7 @@ fn gemma3_merged_mask(ids: &[i32], attention_mask: &[i32]) -> Vec<Vec<Vec<bool>>
     let input_ids = mlxcel_core::from_slice_i32(ids, &[1, seq]);
     let attention_mask = mlxcel_core::from_slice_i32(attention_mask, &[1, seq]);
     let merged = prepare_inputs_for_multimodal(
-        4,
+        2.0,
         0,
         IMG,
         MultimodalMask::Gemma3ImageBlocks,
@@ -447,4 +447,34 @@ fn video_then_audio_scatter_fills_each_run_without_clobbering_the_other() {
         &[1, 10, 2],
     );
     assert_arrays_equal(&merged, &expected);
+}
+
+#[test]
+fn gemma3_merge_scale_inverts_the_decoder_multiply() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use crate::models::gemma3::embedding_scale;
+    let hidden = 2560usize;
+    let image_features = mlxcel_core::from_slice_f32(&[1.0], &[1, 1, 1]);
+    let inputs_embeds = mlxcel_core::from_slice_f32(&[0.0], &[1, 1, 1]);
+    let input_ids = mlxcel_core::from_slice_i32(&[99], &[1, 1]);
+    let attention_mask = mlxcel_core::from_slice_i32(&[1], &[1, 1]);
+    let scale = embedding_scale(hidden);
+    let merged = prepare_inputs_for_multimodal(
+        scale,
+        0,
+        99,
+        MultimodalMask::Gemma3ImageBlocks,
+        &image_features,
+        &inputs_embeds,
+        &input_ids,
+        &attention_mask,
+    );
+    let values = mlxcel_core::astype(&merged.inputs_embeds, mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&values);
+    let merged_value = mlxcel_core::utils::array_to_vec_f32(&values)[0];
+    let back = merged_value * scale;
+    assert!(
+        (back - 1.0).abs() < 1e-6,
+        "merged {merged_value} * scale {scale} = {back}, expected 1.0"
+    );
 }

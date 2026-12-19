@@ -1097,6 +1097,22 @@ fn sliding_prefill_plans_native<C: SlidingLayerCache>(
 ///
 /// Used by: `Gemma3Model::forward_with_caches_and_embeddings`,
 /// `Gemma3StageModel::execute_hidden`, `Gemma3Backbone::forward_embeds`.
+/// The Gemma 3 embedding scale, `sqrt(hidden_size)` rounded to bfloat16
+/// (nearest, ties to even).
+///
+/// Upstream computes `hidden_size ** 0.5` once in bfloat16 and uses it on both
+/// sides: the decoder multiplies every embedding by it and the image merge
+/// divides by it (`mlx_vlm/models/gemma3/language.py`). Rounding it once to a
+/// bf16-grid constant keeps the division an exact inverse of the multiply; a
+/// separately rounded reciprocal does not invert it (f16 at hidden 2560:
+/// 0.99974, bf16: 0.99866), and f32 runs would not round at all.
+pub(crate) fn embedding_scale(hidden_size: usize) -> f32 {
+    let x = (hidden_size as f32).sqrt();
+    let bits = x.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+    f32::from_bits(rounded)
+}
+
 pub(crate) fn text_prefill_sliding_mask<C: SlidingLayerCache>(
     sliding_attn: &Attention,
     h: &MlxArray,
@@ -1187,7 +1203,7 @@ impl Gemma3Model {
     /// Used by: VisionModule for merging vision and text embeddings
     pub fn get_embed_tokens(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
         let h = self.embed_tokens.forward(input_ids);
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         mlxcel_core::multiply_scalar(&h, scale)
     }
 
@@ -1251,7 +1267,7 @@ impl Gemma3Model {
             self.embed_tokens.forward(input_ids)
         };
         // Gemma scaling: h *= sqrt(hidden_size)
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         h = mlxcel_core::multiply_scalar(&h, scale);
 
         let n = self.layers.len();
@@ -1383,7 +1399,7 @@ impl Gemma3Model {
         batch_caches: &mut [R],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         h = mlxcel_core::multiply_scalar(&h, scale);
 
         let n = self.layers.len();
@@ -1570,7 +1586,7 @@ impl Gemma3StageModel {
                 "stage does not host embeddings; hidden-state input required".to_string()
             })?
             .forward(input_ids);
-        hidden = mlxcel_core::multiply_scalar(&hidden, (self.hidden_size as f32).sqrt());
+        hidden = mlxcel_core::multiply_scalar(&hidden, embedding_scale(self.hidden_size));
         self.execute_hidden(hidden, caches, last_pos)
     }
 
