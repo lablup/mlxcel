@@ -145,7 +145,9 @@ const EN_MIN_MATCH: usize = 38;
 /// decode differs from its own teacher-forced prefill (max |logit diff| about
 /// 0.27 per step, KL about 1e-3), and `MLXCEL_SDPA_DETERMINISTIC=1` and
 /// `MLX_ENABLE_TF32=0` give the same logits. The ja decode matches 64/64 on
-/// CUDA, but steps 53 and 62 are exact ties, so it keeps the shared 59.
+/// CUDA, but the shared 59 is deliberately not raised: step 53 is an exact
+/// tie in mlx-lm and in mlxcel's incremental decode, so the reference id wins
+/// only by the lowest-index argmax rule.
 const EN_MIN_MATCH_CUDA: usize = 15;
 
 /// Steps 16..64 are not covered by the low CUDA en floor, so on CUDA an
