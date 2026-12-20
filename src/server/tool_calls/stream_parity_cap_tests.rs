@@ -237,3 +237,47 @@ fn list_calls_past_the_cap_agree_on_both_paths() {
     assert!(content.ends_with("tail"));
     assert_eq!(sent, GRANITE_NATIVE_MAX_CALLS);
 }
+
+/// The reasoning blocks past the cap go with the rest of the reply on both
+/// paths: the stream filter suppresses them at the opener past the cap, and
+/// the final reasoning is read from what it kept.
+#[test]
+fn reasoning_past_the_cap_is_dropped_on_both_paths() {
+    let call = r#"<function=g>{"tz": "<think>x</think>UTC"}</function>"#;
+    let raw = format!(
+        "A {}",
+        format!("{call}<think>r</think>").repeat(TAGGED_MAX_CALLS + 6)
+    );
+    let tools = [tool("g")];
+    let expected = non_streamed(&raw, Some(&tools));
+    assert_eq!(expected.1, "r".repeat(TAGGED_MAX_CALLS));
+    let chars: Vec<String> = raw.chars().map(String::from).collect();
+    let per_char: Vec<&str> = chars.iter().map(String::as_str).collect();
+    for pieces in [vec![raw.as_str()], per_char] {
+        assert_eq!(streamed(&pieces, Some(&tools)), expected);
+    }
+}
+
+/// Qwen3-Coder and MiniMax M2 replies wrapped in `<tool_call>` are capped by
+/// their own call counts, not by the tagged-block count, so the prose after
+/// their cap keeps the shape it has without a wrapper.
+#[test]
+fn wrapped_families_with_their_own_cap_keep_their_prose() {
+    let over = TAGGED_MAX_CALLS + 6;
+    let qwen = "<tool_call>\n<function=g>\n</function>\n</tool_call>\nmid\n";
+    let (content, sent) = assert_capped(&framed(qwen, "", over), TAGGED_MAX_CALLS);
+    assert_eq!(content.matches("mid").count(), TAGGED_MAX_CALLS);
+    assert_eq!(sent, TAGGED_MAX_CALLS);
+
+    let invoke = "<invoke name=\"g\">\n</invoke>\n";
+    for wrapper in ["<tool_call>", "<minimax:tool_call>"] {
+        let close = wrapper.replacen('<', "</", 1);
+        let block = format!("{wrapper}\n{invoke}{close}\nmid\n");
+        for lead in ["", invoke] {
+            let raw = format!("Intro.\n{lead}{}tail", block.repeat(over));
+            let (content, _) = assert_capped(&raw, TAGGED_MAX_CALLS);
+            assert_eq!(content.matches("mid").count(), over, "{wrapper} {lead:?}");
+            assert!(content.ends_with("tail"), "{wrapper} {lead:?}");
+        }
+    }
+}

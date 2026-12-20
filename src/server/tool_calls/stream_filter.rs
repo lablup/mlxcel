@@ -1585,6 +1585,7 @@ impl StreamFilter {
                         && tagged
                         && before == FilterState::Content
                         && self.state != FilterState::Content
+                        && self.counts_tagged_blocks()
                     {
                         self.tagged_blocks += 1;
                     }

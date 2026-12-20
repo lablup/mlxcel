@@ -128,7 +128,7 @@ impl StreamFilter {
         found: (usize, usize, DelimiterAction),
     ) -> (usize, usize, DelimiterAction) {
         let (pos, len, action) = found;
-        if self.bare_function_calls
+        if self.counts_tagged_blocks()
             && self.tagged_blocks >= TAGGED_MAX_CALLS
             && self.state == FilterState::Content
             && self.reasoning_tool.is_none()
@@ -137,6 +137,20 @@ impl StreamFilter {
             return (pos, len, DelimiterAction::EnterBareCapped);
         }
         found
+    }
+
+    /// Whether the tagged-block cap applies to this reply: only on a request
+    /// that parses tool calls, and not in a reply Qwen3-Coder, MiniMax M2 or
+    /// MiniCPM5 owns. Those parsers do not read `<tool_call>` blocks through
+    /// `formats::tagged_calls_bounded` and cap their own calls, so a
+    /// `<tool_call>` there is not counted and the prose after their cap stays
+    /// as before (#4147).
+    pub(super) fn counts_tagged_blocks(&self) -> bool {
+        self.bare_function_calls
+            && !matches!(
+                self.bare_family,
+                Some(BareFamily::Qwen3Coder | BareFamily::MinimaxM2 | BareFamily::MiniCPM5)
+            )
     }
 
     /// Whether wrapper markup can act at the current position.
