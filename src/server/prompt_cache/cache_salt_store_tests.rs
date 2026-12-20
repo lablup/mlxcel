@@ -160,14 +160,15 @@ fn snapshot_lookup_hits_only_under_the_same_salt() {
         let entry = ModelSnapshotEntry::new_for_test(tokens.clone(), "fam", 1)
             .with_origin(SnapshotOrigin::Boundary);
         store
-            .insert_snapshot(&key("donor", seed("org-a"), &tokens), entry)
+            .insert_snapshot(&key("s", seed("org-a"), &tokens), entry)
             .expect("snapshot insert");
-        // The next turn extends the stored prefix.
+        // The next turn of the same session extends the stored prefix, so
+        // only the salt separates the probes.
         let mut next = tokens.clone();
         next.extend(9000..9008);
         let probe = |salt: Option<CacheSaltSeed>| {
             store
-                .lookup_snapshot_prefix(&key("caller", salt, &next), &next)
+                .lookup_snapshot_prefix(&key("s", salt, &next), &next)
                 .is_some()
         };
         assert!(probe(seed("org-a")), "apc={apc}");
