@@ -158,30 +158,38 @@ impl KVCache {
 
     /// The live window `[0, live_len)` dequantized to `out_dtype`.
     ///
+    /// The whole step-grown buffer is dequantized and the result is sliced to
+    /// the live window. Slicing the packed rows first would hand MLX a strided
+    /// view that the flattening reshape has to copy; the buffer itself is
+    /// contiguous, and the at most `step - 1` spare slots it adds are cheaper
+    /// than that copy. The spare and logically trimmed slots dequantize to
+    /// values no reader sees.
+    ///
     /// Used by: [`KVCache::update_and_fetch`] when `mode == KVCacheMode::Q4`.
     pub(super) fn q4_window(
         &self,
         live_len: i32,
         out_dtype: i32,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let window = |arr: &Option<UniquePtr<MlxArray>>, name: &str| -> UniquePtr<MlxArray> {
-            let arr = arr
-                .as_ref()
-                .unwrap_or_else(|| panic!("Q4 cache has no {name} after an append"));
-            let s = ffi::array_shape(arr);
-            ffi::slice(arr, &[0, 0, 0, 0], &[s[0], s[1], live_len, s[3]])
+        let window = |rows: &Option<UniquePtr<MlxArray>>,
+                      side: &Option<UniquePtr<MlxArray>>,
+                      name: &str|
+         -> UniquePtr<MlxArray> {
+            let (Some(rows), Some(side)) = (rows.as_ref(), side.as_ref()) else {
+                panic!("Q4 cache has no {name} after an append");
+            };
+            let dense = dequantize_q4_rows(rows, side, out_dtype);
+            let s = ffi::array_shape(&dense);
+            if s[2] == live_len {
+                dense
+            } else {
+                ffi::slice(&dense, &[0, 0, 0, 0], &[s[0], s[1], live_len, s[3]])
+            }
         };
-        let keys = dequantize_q4_rows(
-            &window(&self.keys, "keys"),
-            &window(&self.key_scales, "key_scales"),
-            out_dtype,
-        );
-        let values = dequantize_q4_rows(
-            &window(&self.values, "values"),
-            &window(&self.val_scales, "val_scales"),
-            out_dtype,
-        );
-        (keys, values)
+        (
+            window(&self.keys, &self.key_scales, "keys"),
+            window(&self.values, &self.val_scales, "values"),
+        )
     }
 
     /// Write `[keys, values, key_scales, val_scales]` rows at buffer slot
