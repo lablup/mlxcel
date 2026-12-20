@@ -15,6 +15,14 @@
 /// The one token [`ModelProvider::media_expanding_for_route_tests`] generates.
 pub(crate) const MEDIA_EXPANDING_TOKEN: &str = "ok";
 
+/// One request the media-expanding route-test provider received (issue #3904).
+pub(crate) struct RouteRequestLog {
+    pub(crate) prompt: String,
+    pub(crate) count_only: bool,
+    /// The window of the expanded-prompt check the request carried.
+    pub(crate) check_context: Option<usize>,
+}
+
 impl ModelProvider {
     /// Build a model-free provider that records the options dispatched by HTTP
     /// route tests and immediately returns an empty successful generation.
@@ -98,13 +106,14 @@ impl ModelProvider {
         )
     }
 
-    /// [`Self::media_expanding_for_route_tests`], also sending the prompt of
-    /// every count-only request to `count_prompts_tx`, so a route test can
-    /// tell which prompts it counted on the worker (issue #3904).
+    /// [`Self::media_expanding_for_route_tests`], also logging every request
+    /// to `count_prompts_tx`, so a route test can tell which prompts it
+    /// counted on the worker and which generations carried the expanded
+    /// check (issue #3904).
     pub(crate) fn media_expanding_for_route_tests_with_count_prompts(
         options_tx: mpsc::Sender<ServerGenerateOptions>,
         tokens_per_media: usize,
-        count_prompts_tx: mpsc::Sender<String>,
+        count_prompts_tx: mpsc::Sender<RouteRequestLog>,
     ) -> Self {
         Self::recording_for_route_tests_inner(
             options_tx,
@@ -124,7 +133,7 @@ impl ModelProvider {
         speculative: Option<SpeculativeStats>,
         memory_rejection: Option<crate::execution::request_memory::RequestMemoryRejection>,
         tokens_per_media: usize,
-        count_prompts_tx: Option<mpsc::Sender<String>>,
+        count_prompts_tx: Option<mpsc::Sender<RouteRequestLog>>,
     ) -> Self {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         let loaded = Arc::new(AtomicBool::new(true));
@@ -147,10 +156,16 @@ impl ModelProvider {
                         ..
                     } => {
                         drop(queue_reservation);
-                        if options.count_prompt_only
-                            && let Some(count_prompts_tx) = &count_prompts_tx
-                        {
-                            let _ = count_prompts_tx.send(prompt.clone());
+                        if let Some(count_prompts_tx) = &count_prompts_tx {
+                            let check_context = options
+                                .admission_notification
+                                .as_ref()
+                                .and_then(|notification| notification.expanded_context());
+                            let _ = count_prompts_tx.send(RouteRequestLog {
+                                prompt: prompt.clone(),
+                                count_only: options.count_prompt_only,
+                                check_context,
+                            });
                         }
                         let prompt_tokens = if tokens_per_media == 0 {
                             0

@@ -619,10 +619,18 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
             fitting
         } else {
             let (chat, mut prepared) = self.render_summary(head).await?;
-            // A media prompt's length is known only on the worker, whose
-            // admission guard refuses an oversized one with its own figures.
-            // Counting it here would cost a second worker round trip.
-            if !prepared.carries_media() {
+            // A media prompt's length is known only after the worker expands
+            // its media, so counting it here costs a second worker round trip.
+            // When the scheduler runs the expanded-prompt check, that check
+            // (installed on each attempt by `generate_prepared_summary`) is the
+            // guard: it refuses an over-window prompt after expansion. Without
+            // it (dedicated workers) the prompt is counted like a text one.
+            if prepared.carries_media() && self.state.model_provider.can_check_expanded_prompt() {
+                let context = self.state.effective_context_size();
+                prepared.expanded_prompt_check = Some(
+                    crate::server::model_provider::ExpandedPromptCheck::new(context, context),
+                );
+            } else {
                 let fit = self.summary_fit(&mut prepared).await?;
                 if !fit.fits() {
                     return Err(fit.overflow_error());
@@ -780,6 +788,12 @@ pub(super) async fn generate_prepared_summary(
     let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(&chat.params, &state.config, live, false);
     options.image_soft_tokens = prepared.image_soft_tokens;
+    // A media prompt is bounded by the check after media expansion; a no-op
+    // for callers that counted the prompt instead.
+    crate::server::model_provider::AdmissionNotification::install_expanded_check(
+        &mut options,
+        prepared.expanded_prompt_check.take(),
+    );
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     options.pre_rendered_prompt_tokens = prepared.prompt_token_ids.take();

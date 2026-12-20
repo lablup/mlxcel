@@ -320,10 +320,10 @@ async fn png_origin() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
 /// Run one compaction over a two-image history against a provider that
 /// counts media on the "worker"; return the image fetches it made and the
 /// prompt of every count-only request it sent.
-async fn compact_two_image_history() -> (usize, Vec<String>) {
+async fn compact_two_image_history() -> (usize, Vec<String>, (usize, Vec<Option<usize>>)) {
     let _private = crate::server::media_net::allow_private_media_urls_in_tests();
     let (url, hits, server) = png_origin().await;
-    let (options_tx, _options_rx) = mpsc::channel();
+    let (options_tx, options_rx) = mpsc::channel();
     let (count_tx, count_rx) = mpsc::channel();
     // Counts media on the "worker" (image soft tokens included) and answers
     // every generation with one token, which serves as the summary.
@@ -343,6 +343,7 @@ async fn compact_two_image_history() -> (usize, Vec<String>) {
         image: true,
         ..ModelMediaSupport::default()
     });
+    let window = state.effective_context_size();
     let app = create_app(state);
     let input = json!([
         {"type": "message", "role": "user", "content": [
@@ -375,18 +376,31 @@ async fn compact_two_image_history() -> (usize, Vec<String>) {
         String::from_utf8_lossy(&bytes)
     );
     server.abort();
-    (hits.load(Ordering::SeqCst), count_rx.try_iter().collect())
+    let log: Vec<_> = count_rx.try_iter().collect();
+    // The summary generation is the last generating request.
+    let checks = log
+        .iter()
+        .filter(|request| !request.count_only)
+        .map(|request| request.check_context)
+        .collect();
+    let counted = log
+        .into_iter()
+        .filter(|request| request.count_only)
+        .map(|request| request.prompt)
+        .collect();
+    drop(options_rx);
+    (hits.load(Ordering::SeqCst), counted, (window, checks))
 }
 
 #[tokio::test]
 async fn a_compaction_reads_each_image_url_once() {
-    let (hits, _) = compact_two_image_history().await;
+    let (hits, _, _) = compact_two_image_history().await;
     assert_eq!(hits, 1, "one fetch for the whole compaction");
 }
 
 #[tokio::test]
 async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
-    let (_, counted) = compact_two_image_history().await;
+    let (_, counted, _) = compact_two_image_history().await;
     assert!(
         !counted.is_empty(),
         "the history itself is counted on the worker"
@@ -396,6 +410,16 @@ async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
             .iter()
             .all(|prompt| !prompt.contains(SUMMARY_INSTRUCTION)),
         "the summary prompt was counted on the worker: {counted:?}"
+    );
+}
+
+#[tokio::test]
+async fn media_compaction_summary_carries_the_expanded_prompt_check() {
+    let (_, _, (window, checks)) = compact_two_image_history().await;
+    assert_eq!(
+        checks.last().copied().flatten(),
+        Some(window),
+        "the summary generation must carry the expanded check: {checks:?}"
     );
 }
 
