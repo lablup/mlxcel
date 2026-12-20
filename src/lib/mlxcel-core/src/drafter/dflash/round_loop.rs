@@ -439,6 +439,10 @@ pub struct DFlashGenerator {
     /// History before the first bonus (the prompt when the sampler reads
     /// history), for the sampled verify rows (issue #3436).
     token_history: Vec<i32>,
+    /// The prompt's token count, which places the sampled verify rows at
+    /// their absolute positions for a keyed draw (#4135). `None` until the
+    /// caller sets it; the rows then keep the unkeyed draw.
+    prompt_len: Option<usize>,
     /// Prompt rows before the first hidden's first row, which the target did
     /// not capture (issue #3436); handed to [`Drafter::skip_context`] after
     /// the drafter resets.
@@ -470,8 +474,16 @@ impl DFlashGenerator {
             generated_tokens: Vec::new(),
             accept_lens: Vec::new(),
             token_history: Vec::new(),
+            prompt_len: None,
             first_context_start: 0,
         }
+    }
+
+    /// The prompt's token count: the first bonus sits at this position and
+    /// the round loop's tokens follow it, so a seeded row's sampled verify
+    /// rows key their noise as plain decode would (#4135).
+    pub fn set_prompt_len(&mut self, prompt_len: usize) {
+        self.prompt_len = Some(prompt_len);
     }
 
     /// The history plain decode starts from (the prompt when the sampler
@@ -1038,11 +1050,16 @@ impl DFlashGenerator {
                 } else {
                     Vec::new()
                 };
+                // Row 0 follows the first bonus and every emitted token.
+                let base_position = self
+                    .prompt_len
+                    .map(|len| len + 1 + self.generated_tokens.len());
                 let (tokens, adjusted) = super::sampled_verify::sample_verify_rows(
                     verify_logits,
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    base_position,
                 );
                 (tokens, Some(adjusted))
             } else {

@@ -20,6 +20,8 @@
 //!
 //! Used by: tool_calls::parser
 
+use std::sync::LazyLock;
+
 use fancy_regex::Regex;
 
 use super::function_tags::{LATER_FAMILY_OPENERS, later_family_region_end};
@@ -27,7 +29,10 @@ pub(super) use super::json_calls::is_argument_object;
 use super::json_calls::{
     ArgsKey, CallObject, cut_off_call, list_parts, value_arguments_text, value_end,
 };
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::thinking::next_at;
+use super::types::{
+    ParsedToolCall, ToolCallFormat, ToolCallParseResult, content_is_read, parser_content,
+};
 use super::wrapper_tags;
 use crate::server::types::request::Tool;
 
@@ -49,7 +54,7 @@ pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
     let mut first_gap = true;
-    let mut result = tagged_calls_at(
+    let result = tagged_calls_at(
         text,
         start,
         "<tool_call>",
@@ -57,6 +62,9 @@ pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Hermes,
         parse_hermes_json,
         |content, gap| {
+            if !content_is_read() {
+                return;
+            }
             // Before the first call the stream strips a stray
             // `</minimax:tool_call>` as an exit marker (#4019); after it the
             // tag is text the reply's family keeps.
@@ -66,35 +74,25 @@ pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
                 content.push_str(gap);
             }
         },
+        unterminated_hermes_call,
     );
-    push_unterminated_call(&mut result, text, start);
     Some(result)
 }
 
-/// Keep the call of a `<tool_call>` block the reply ends inside, which the
+/// The call of a `<tool_call>` block the reply ends inside, which the
 /// streamer has started (#4019): a JSON object that closed (the streamer
 /// then waits for `</tool_call>`), or a cut-off one with a name and object
-/// arguments ([`cut_off_call`]). `start` is the first block's opener, as in
-/// [`tagged_calls_at`].
-fn push_unterminated_call(result: &mut ToolCallParseResult, text: &str, start: usize) {
-    const OPEN: &str = "<tool_call>";
-    const CLOSE: &str = "</tool_call>";
-    let mut tail = &text[start + OPEN.len()..];
-    while let Some((_, after)) = tail.split_once(CLOSE) {
-        let Some((_, next)) = after.split_once(OPEN) else {
-            return;
-        };
-        tail = next;
-    }
+/// arguments ([`cut_off_call`]). `tail` is the text after the block's
+/// opener, which holds no `</tool_call>`.
+fn unterminated_hermes_call(tail: &str) -> Option<ParsedToolCall> {
     let body = tail.trim_start();
     if !body.starts_with('{') {
-        return;
+        return None;
     }
-    let call = match value_end(body.as_bytes()) {
+    match value_end(body.as_bytes()) {
         Some(end) => parse_hermes_json(&body[..end]),
         None => cut_off_call(body, ArgsKey::Arguments),
-    };
-    result.tool_calls.extend(call);
+    }
 }
 
 /// Scan explicitly delimited regions without discarding the surrounding prose.
@@ -114,7 +112,12 @@ fn tagged_calls(
         close,
         format,
         parse,
-        |content, gap| content.push_str(gap),
+        |content, gap| {
+            if content_is_read() {
+                content.push_str(gap);
+            }
+        },
+        |_| None,
     ))
 }
 
@@ -122,6 +125,9 @@ fn tagged_calls(
 /// prose, even when it holds an earlier `open`. Each prose gap (before,
 /// between and after the call regions) goes through `push_prose` in order,
 /// so a format can filter it without matching across a removed region.
+/// `cut_off` gets the body of a region the text ends inside and returns the
+/// call it still makes, if any.
+#[allow(clippy::too_many_arguments)]
 fn tagged_calls_at(
     text: &str,
     start: usize,
@@ -130,10 +136,39 @@ fn tagged_calls_at(
     format: ToolCallFormat,
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
     push_prose: impl FnMut(&mut String, &str),
+    cut_off: impl Fn(&str) -> Option<ParsedToolCall>,
 ) -> ToolCallParseResult {
-    tagged_calls_bounded(text, start, open, close, format, parse, push_prose, |_| {
-        None
-    })
+    tagged_calls_bounded(
+        text,
+        start,
+        open,
+        close,
+        format,
+        parse,
+        push_prose,
+        |_| None,
+        cut_off,
+    )
+}
+
+/// Defensive cap on the calls plus errors one reply's tagged regions yield,
+/// mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and its siblings):
+/// it bounds the result, and the streamed `tool_calls` deltas, of a reply
+/// packed with call frames (#4147). Shared by every family
+/// [`tagged_calls_bounded`] scans: Hermes, Functionary v3.1, the Granite
+/// `<tool_call>` form, Gemma 4 and function-calling Gemma.
+pub(super) const TAGGED_MAX_CALLS: usize = 1024;
+
+/// Drop what a region added past [`TAGGED_MAX_CALLS`]: the errors it added
+/// first (`errors_before` is the count from before the region), then calls.
+fn truncate_tagged(result: &mut ToolCallParseResult, errors_before: usize) {
+    let total = result.tool_calls.len() + result.errors.len();
+    let surplus = total.saturating_sub(TAGGED_MAX_CALLS);
+    let errors = surplus.min(result.errors.len() - errors_before);
+    result.errors.truncate(result.errors.len() - errors);
+    result
+        .tool_calls
+        .truncate(result.tool_calls.len() - (surplus - errors));
 }
 
 /// [`tagged_calls_at`] where a region can end before its `close`: `bound`
@@ -142,6 +177,11 @@ fn tagged_calls_at(
 /// `close` is missing or comes after that point is unterminated, and the
 /// text from that point on is the next prose gap, so `push_prose` drops the
 /// marker that ended it.
+///
+/// At most [`TAGGED_MAX_CALLS`] calls plus errors are returned. The region
+/// whose opener comes once the cap is reached is not read: the prose up to
+/// that opener is content, and the text from the opener on is dropped, which
+/// is where the stream filter stops emitting too.
 #[allow(clippy::too_many_arguments)]
 fn tagged_calls_bounded(
     text: &str,
@@ -152,6 +192,7 @@ fn tagged_calls_bounded(
     parse: impl Fn(&str) -> Option<ParsedToolCall>,
     mut push_prose: impl FnMut(&mut String, &str),
     mut bound: impl FnMut(&str) -> Option<usize>,
+    cut_off: impl Fn(&str) -> Option<ParsedToolCall>,
 ) -> ToolCallParseResult {
     let prefix = &text[..start];
     let mut tail = &text[start + open.len()..];
@@ -159,6 +200,10 @@ fn tagged_calls_bounded(
     push_prose(&mut result.content, prefix);
     result.format = Some(format);
     loop {
+        if result.tool_calls.len() + result.errors.len() >= TAGGED_MAX_CALLS {
+            break;
+        }
+        let errors_before = result.errors.len();
         // The close is searched only up to the bound, so regions the bound
         // ends keep the scan linear even when no close follows at all.
         let cut = bound(tail);
@@ -176,11 +221,16 @@ fn tagged_calls_bounded(
                 result
                     .errors
                     .push(format!("unterminated tool call: missing {close}"));
+                // The streamer has started this region's call, so the call
+                // is kept ahead of the region's error.
+                result.tool_calls.extend(cut_off(tail));
+                truncate_tagged(&mut result, errors_before);
                 break;
             }
         };
         if let Some(body) = body {
             record_tagged_call(&mut result, body, open, close, &parse);
+            truncate_tagged(&mut result, errors_before);
         }
         if let Some((prose, next)) = after.split_once(open) {
             push_prose(&mut result.content, prose);
@@ -245,11 +295,26 @@ pub(super) fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     })
 }
 
+/// Defensive cap on the elements read from one Llama 3 call list, mirroring
+/// the other families' (`QWEN3_CODER_MAX_CALLS` and its siblings): each
+/// element is one call or one error, and the incremental streamer stops at
+/// the same element (#4147).
+pub(super) const LLAMA3_MAX_CALLS: usize = 1024;
+
+/// Keep at most `max` calls plus errors in `result` by dropping errors from
+/// the end. The callers read at most `max` elements, so the calls fit.
+pub(super) fn cap_errors(result: &mut ToolCallParseResult, max: usize) {
+    result
+        .errors
+        .truncate(max.saturating_sub(result.tool_calls.len()));
+}
+
 /// Try parsing Llama 3.x format:
 /// `{"name": "fn", "parameters": {...}}`
 /// Optionally preceded by `<|python_tag|>`, which may follow visible text and
 /// may be closed by `<|eom_id|>` (#2470). Text before the tag is the content;
-/// the turn ends at `<|eom_id|>`, so nothing after it is read.
+/// the turn ends at `<|eom_id|>`, so nothing after it is read. A list yields
+/// at most [`LLAMA3_MAX_CALLS`] calls plus errors, from its first elements.
 pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
     const PYTHON_TAG: &str = "<|python_tag|>";
     const EOM: &str = "<|eom_id|>";
@@ -257,7 +322,10 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
         Some(pos) => {
             let call = &text[pos + PYTHON_TAG.len()..];
             let call = call.find(EOM).map_or(call, |end| &call[..end]);
-            (text[..pos].trim().to_string(), call.trim())
+            (
+                parser_content(|| text[..pos].trim().to_string()),
+                call.trim(),
+            )
         }
         None => (String::new(), text.trim()),
     };
@@ -283,10 +351,12 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
                 .push(format!("invalid Llama tool call: {err}"));
             // The elements before the malformed one were streamed.
             if value.starts_with('[') {
-                for raw in list_parts(value).complete {
+                let complete = list_parts(value).complete;
+                for raw in complete.into_iter().take(LLAMA3_MAX_CALLS) {
                     push_llama3_element(&mut result, raw);
                 }
             }
+            cap_errors(&mut result, LLAMA3_MAX_CALLS);
             return Some(result);
         }
         Err(_) => return None,
@@ -303,7 +373,7 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
     {
         return None;
     }
-    for (i, item) in items.iter().enumerate() {
+    for (i, item) in items.iter().enumerate().take(LLAMA3_MAX_CALLS) {
         if let Some(call) = parse_llama3_value(item, raw.as_ref().map(|r| r[i])) {
             result.tool_calls.push(call);
         } else {
@@ -345,7 +415,9 @@ fn llama3_cut_off(
     } else {
         (Vec::new(), Some(cleaned))
     };
-    for raw in complete {
+    // The cut-off element counts toward the cap like a complete one.
+    let cut = cut.filter(|_| complete.len() < LLAMA3_MAX_CALLS);
+    for raw in complete.into_iter().take(LLAMA3_MAX_CALLS) {
         push_llama3_element(&mut result, raw);
     }
     result
@@ -355,6 +427,7 @@ fn llama3_cut_off(
         return None;
     }
     result.errors.push("truncated Llama tool call".into());
+    cap_errors(&mut result, LLAMA3_MAX_CALLS);
     Some(result)
 }
 
@@ -402,6 +475,9 @@ pub(super) fn is_valid_model_call_id(id: &str) -> bool {
 
 /// Try parsing Mistral Nemo format:
 /// `[TOOL_CALLS] [{"name": "fn", "arguments": {...}}]`
+///
+/// At most [`MISTRAL_MAX_CALLS`] elements of the list are read, as in the
+/// bracket form, so it yields at most that many calls plus errors (#4147).
 pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
     let trimmed = text.trim();
     let json_part = trimmed.strip_prefix(TOOL_CALLS_MARKER)?.trim();
@@ -442,9 +518,12 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         let parts = list_parts(list);
         (parts.complete, parts.cut)
     };
-    let elements = raw.len();
+    // The cut-off element counts toward the cap like a complete one.
+    let cut = cut.filter(|_| raw.len() < MISTRAL_MAX_CALLS);
+    let elements = raw.len().min(MISTRAL_MAX_CALLS);
     let mut calls: Vec<ParsedToolCall> = raw
         .iter()
+        .take(MISTRAL_MAX_CALLS)
         .filter_map(|raw| {
             let v: serde_json::Value = serde_json::from_str(raw).ok()?;
             let call = CallObject::new(&v, Some(raw));
@@ -473,6 +552,7 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         ]);
     }
     calls.extend(cut.and_then(|raw| cut_off_call(raw, ArgsKey::Arguments)));
+    errors.truncate(MISTRAL_MAX_CALLS.saturating_sub(calls.len()));
 
     // Ids must be unique within the result: a repeated id falls back to a
     // minted one (the first occurrence keeps it).
@@ -693,6 +773,7 @@ pub(super) fn functionary_v31_from(text: &str, start: usize) -> Option<ToolCallP
             }
             next_wrap_close.flatten().map(|at| at - pos)
         },
+        |_| None,
     ))
 }
 
@@ -715,6 +796,9 @@ fn object_call(name: &str, arguments: &str) -> Option<ParsedToolCall> {
 /// Only matches `>>>` at the start of a line (position 0 or after `\n`).
 /// This prevents false positives when `>>>` appears mid-line (e.g. in shell
 /// output or blockquotes).
+///
+/// At most [`FUNCTIONARY_V32_MAX_CALLS`] calls plus errors are returned; the
+/// blocks past the cap are still call text, so the content does not change.
 pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
     let mut result = ToolCallParseResult::none(String::new());
     result.format = Some(ToolCallFormat::FunctionaryV32);
@@ -734,7 +818,12 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
                     .is_some_and(|line| line.trim_start().starts_with('{')))
         {
             if let Some(name) = name.take() {
-                record_object_call(&mut result, name, &body.join("\n"));
+                record_object_call(
+                    &mut result,
+                    name,
+                    &body.join("\n"),
+                    FUNCTIONARY_V32_MAX_CALLS,
+                );
                 body.clear();
             }
             if header.trim() != "all" {
@@ -742,20 +831,39 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
                 name = Some(header.trim());
             }
         } else if name.is_some() {
-            body.push(line);
-        } else {
+            // A block past the cap is dropped, so its body is not kept.
+            if result.tool_calls.len() + result.errors.len() < FUNCTIONARY_V32_MAX_CALLS {
+                body.push(line);
+            }
+        } else if content_is_read() {
             result.content.push_str(line);
             result.content.push('\n');
         }
     }
     if let Some(name) = name {
-        record_object_call(&mut result, name, &body.join("\n"));
+        record_object_call(
+            &mut result,
+            name,
+            &body.join("\n"),
+            FUNCTIONARY_V32_MAX_CALLS,
+        );
     }
     result.content = result.content.trim().to_string();
     claimed.then_some(result)
 }
 
-fn record_object_call(result: &mut ToolCallParseResult, name: &str, args: &str) {
+/// Defensive caps mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the calls plus errors of one Functionary v3.2 or Command
+/// R reply (#4147).
+pub(super) const FUNCTIONARY_V32_MAX_CALLS: usize = 1024;
+pub(super) const COMMAND_R_MAX_CALLS: usize = 1024;
+
+/// Record one `name` and `args` block as a call or an error, unless `result`
+/// already holds `max` of them.
+fn record_object_call(result: &mut ToolCallParseResult, name: &str, args: &str, max: usize) {
+    if result.tool_calls.len() + result.errors.len() >= max {
+        return;
+    }
     if let Some(call) = object_call(name, args) {
         result.tool_calls.push(call);
     } else {
@@ -768,7 +876,10 @@ fn record_object_call(result: &mut ToolCallParseResult, name: &str, args: &str) 
 /// Try parsing Command R7B format:
 /// `Action: function_name\nAction Input: {"key": "val"}`
 ///
-/// Multiple calls may appear sequentially, each starting with `Action:`.
+/// Multiple calls may appear sequentially, each starting with `Action:`. At
+/// most [`COMMAND_R_MAX_CALLS`] calls plus errors are returned; the lines of
+/// the calls past the cap are still call text, so the content does not
+/// change.
 pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
     if !text.contains("Action:") || !text.contains("Action Input:") {
         return None;
@@ -781,20 +892,22 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
         if let Some(name) = line.trim().strip_prefix("Action:")
             && (name.trim().is_empty() || plausible_fn_name(name.trim()))
         {
-            if pending.replace(name.trim()).is_some() {
+            if pending.replace(name.trim()).is_some()
+                && result.tool_calls.len() + result.errors.len() < COMMAND_R_MAX_CALLS
+            {
                 result.errors.push("missing Action Input".into());
             }
         } else if let Some(args) = line.trim().strip_prefix("Action Input:")
             && let Some(name) = pending.take()
         {
             claimed = true;
-            record_object_call(&mut result, name, args);
-        } else {
+            record_object_call(&mut result, name, args, COMMAND_R_MAX_CALLS);
+        } else if content_is_read() {
             result.content.push_str(line);
             result.content.push('\n');
         }
     }
-    if pending.is_some() {
+    if pending.is_some() && result.tool_calls.len() + result.errors.len() < COMMAND_R_MAX_CALLS {
         result.errors.push("missing Action Input".into());
     }
     result.content = result.content.trim().to_string();
@@ -823,7 +936,7 @@ pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
     }
     let base = text.as_ptr() as usize;
     let mut prose = wrapper_tags::GraniteProse::default();
-    let mut result = tagged_calls_at(
+    Some(tagged_calls_at(
         text,
         start,
         "<tool_call>",
@@ -831,14 +944,15 @@ pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Granite,
         parse_hermes_json,
         |content, gap| {
+            if !content_is_read() {
+                return;
+            }
             // Every gap is a slice of `text`; its offset places the tags.
             let from = gap.as_ptr() as usize - base;
             prose.push(content, text, from..from + gap.len());
         },
-    );
-    push_unterminated_call(&mut result, text, start);
-    result.format = Some(ToolCallFormat::Granite);
-    Some(result)
+        unterminated_hermes_call,
+    ))
 }
 
 /// Try parsing Gemma 4 format:
@@ -856,6 +970,9 @@ pub fn try_gemma4(text: &str) -> Option<ToolCallParseResult> {
         ToolCallFormat::Gemma4,
         parse_gemma4_block,
     )?;
+    if !content_is_read() {
+        return Some(result);
+    }
     result.content = result
         .content
         .replace("<turn|>", "")
@@ -1191,7 +1308,8 @@ const MINICPM5_MAX_PARAMS_PER_CALL: usize = 1024;
 /// `content`, leaving the prose around them.
 pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
     let first = text.find(MINICPM5_FN_OPEN)?;
-    let mut content = String::with_capacity(first);
+    let keep_content = content_is_read();
+    let mut content = String::with_capacity(if keep_content { first } else { 0 });
     let mut calls = Vec::new();
     let mut errors = Vec::new();
     let mut cursor = 0usize;
@@ -1201,7 +1319,9 @@ pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseR
             break;
         }
         let start = cursor + rel;
-        content.push_str(&text[cursor..start]);
+        if keep_content {
+            content.push_str(&text[cursor..start]);
+        }
         let after_tag = start + MINICPM5_FN_OPEN.len();
         let Some(gt_rel) = text[after_tag..].find('>') else {
             errors.push("unterminated function tag".to_string());
@@ -1231,7 +1351,9 @@ pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseR
             id: None,
         });
     }
-    content.push_str(&text[cursor..]);
+    if keep_content {
+        content.push_str(&text[cursor..]);
+    }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::MiniCPM5),
@@ -1440,7 +1562,7 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let first = text.find(invoke_open)?;
     // Every call region is dropped, as the stream filter suppresses it, and
     // the prose around the regions stays (#3973).
-    let content = wrapper_tags::minimax_content(text);
+    let content = parser_content(|| wrapper_tags::minimax_content(text));
 
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -2027,6 +2149,14 @@ enum GapEnd {
 fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
     const WRAP_OPEN: &str = "<tool_call>";
     const WRAP_CLOSE: &str = "</tool_call>";
+    // The scan decides where the gap ends either way; only the copies are
+    // skipped when nothing reads the content.
+    let keeps_content = content_is_read();
+    let keep = |content: &mut String, prose: &str| {
+        if keeps_content {
+            content.push_str(prose);
+        }
+    };
     let mut emit = 0;
     let mut at = 0;
     while let Some(rel) = gap[at..].find('<') {
@@ -2040,11 +2170,11 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             None
         };
         if let Some(stray) = stray {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             at = pos + stray.len();
             emit = at;
         } else if tail.starts_with(WRAP_OPEN) {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             let body = pos + WRAP_OPEN.len();
             let Some(close) = gap[body..].find(WRAP_CLOSE) else {
                 return GapEnd::Wrapped;
@@ -2055,7 +2185,7 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             .iter()
             .find(|open| tail.starts_with(*open))
         {
-            content.push_str(&gap[emit..pos]);
+            keep(content, &gap[emit..pos]);
             let body = pos + open.len();
             let Some(end) = later_family_region_end(&gap[body..]) else {
                 return GapEnd::Hidden(pos);
@@ -2066,7 +2196,7 @@ fn push_qwen_prose(content: &mut String, gap: &str, first: bool) -> GapEnd {
             at = pos + 1;
         }
     }
-    content.push_str(&gap[emit..]);
+    keep(content, &gap[emit..]);
     GapEnd::Open
 }
 
@@ -2166,10 +2296,16 @@ fn extract_qwen_parameters(body: &str, fn_schema: Option<&serde_json::Value>) ->
     serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the entries read from one bare JSON call list, each of
+/// which is one call or one error (#4147).
+pub(super) const GENERIC_JSON_MAX_CALLS: usize = 1024;
+
 /// Try parsing generic JSON format:
 /// `{"name": "fn", "arguments": {...}}` or `{"name": "fn", "parameters": {...}}`
 ///
-/// Also handles arrays: `[{"name": ..., "arguments": ...}, ...]`
+/// Also handles arrays: `[{"name": ..., "arguments": ...}, ...]`, of which
+/// the first [`GENERIC_JSON_MAX_CALLS`] entries are read.
 pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
     let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let entries = value
@@ -2194,7 +2330,7 @@ pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
     };
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate().take(GENERIC_JSON_MAX_CALLS) {
         match parse_llama3_value(entry, raw.as_ref().map(|r| r[i])) {
             Some(call) => calls.push(call),
             None => errors.push("expected a tool name and an arguments object".to_string()),
@@ -2223,6 +2359,10 @@ const HARMONY_BODY_TERMINATORS: &[&str] = &[
     "<|channel|>",
 ];
 
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the calls plus errors of one Harmony reply (#4147).
+pub(super) const HARMONY_MAX_CALLS: usize = 1024;
+
 /// Try parsing the Harmony (GPT-OSS) channel format.
 ///
 /// Harmony interleaves reasoning, tool calls, and the visible answer as a
@@ -2248,6 +2388,11 @@ const HARMONY_BODY_TERMINATORS: &[&str] = &[
 /// also owns the reasoning/content split, the dispatcher runs it up front and
 /// returns its result whether or not a tool call is present, so channel markup
 /// never leaks into `content`.
+///
+/// At most [`HARMONY_MAX_CALLS`] calls plus errors are returned. A tool-call
+/// message past the cap is dropped like a message on an unknown channel,
+/// which the stream filter suppresses either way; the `analysis` and `final`
+/// messages after it are still routed.
 pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
     const CHANNEL: &str = "<|channel|>";
     const MESSAGE: &str = "<|message|>";
@@ -2261,45 +2406,59 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
     let mut content = String::new();
     let mut reasoning = String::new();
 
-    let mut rest = text;
-    while let Some(ch_pos) = rest.find(CHANNEL) {
+    // Every marker is searched forward from the scan position and its next
+    // occurrence kept until the scan passes it (`thinking::next_at`), so a
+    // marker the reply never writes is looked for once, not once per message
+    // (#4085): the parse is linear in the reply however many messages it has.
+    let mut next_channel = None;
+    let mut next_message = None;
+    let mut next_terminator = [None; HARMONY_BODY_TERMINATORS.len()];
+    let mut pos = 0;
+    while let Some(ch_pos) = next_at(text, CHANNEL, pos, &mut next_channel) {
         // Header = everything between `<|channel|>` and the message marker:
         // the channel name plus any `to=` recipient and `<|constrain|>` hint.
-        let after_channel = &rest[ch_pos + CHANNEL.len()..];
+        let header_at = ch_pos + CHANNEL.len();
         // A recipient may also sit in the role header in front of the channel.
-        let role = harmony_role_suffix(&rest[..ch_pos]).unwrap_or("");
-        let Some(msg_off) = after_channel.find(MESSAGE) else {
-            if harmony_route(role, after_channel) == HarmonyRoute::ToolCall {
+        let role = harmony_role_suffix(&text[pos..ch_pos]).unwrap_or("");
+        let Some(msg_at) = next_at(text, MESSAGE, header_at, &mut next_message) else {
+            if harmony_route(role, &text[header_at..]) == HarmonyRoute::ToolCall
+                && calls.len() + errors.len() < HARMONY_MAX_CALLS
+            {
                 errors.push("unterminated Harmony tool header".into());
             }
             break;
         };
         saw_message = true;
-        let header = &after_channel[..msg_off];
-        let body_region = &after_channel[msg_off + MESSAGE.len()..];
+        let header = &text[header_at..msg_at];
+        let body_at = msg_at + MESSAGE.len();
 
         // Body runs until the earliest terminator (or end of text).
         let body_end = HARMONY_BODY_TERMINATORS
             .iter()
-            .filter_map(|marker| body_region.find(marker))
+            .zip(next_terminator.iter_mut())
+            .filter_map(|(marker, next)| next_at(text, marker, body_at, next))
             .min()
-            .unwrap_or(body_region.len());
-        let body = &body_region[..body_end];
+            .unwrap_or(text.len());
+        let body = &text[body_at..body_end];
 
-        route_harmony_segment(
-            role,
-            header,
-            body,
-            &mut calls,
-            &mut errors,
-            &mut content,
-            &mut reasoning,
-        );
+        let capped = calls.len() + errors.len() >= HARMONY_MAX_CALLS
+            && harmony_route(role, header) == HarmonyRoute::ToolCall;
+        if !capped {
+            route_harmony_segment(
+                role,
+                header,
+                body,
+                &mut calls,
+                &mut errors,
+                &mut content,
+                &mut reasoning,
+            );
+        }
 
-        // Advance past this body; `body_region` starts inside `rest`, and the
-        // header consumed at least the `<|channel|>` marker, so `rest` strictly
-        // shrinks every iteration (no infinite loop).
-        rest = &body_region[body_end..];
+        // Advance past this body: the header consumed at least the
+        // `<|channel|>` marker, so the scan position strictly grows every
+        // iteration (no infinite loop).
+        pos = body_end;
     }
 
     if !saw_message && errors.is_empty() {
@@ -2412,8 +2571,8 @@ fn route_harmony_segment(
             return;
         }
         HarmonyRoute::Reasoning => reasoning,
-        HarmonyRoute::Content => content,
-        HarmonyRoute::Drop => return,
+        HarmonyRoute::Content if content_is_read() => content,
+        HarmonyRoute::Content | HarmonyRoute::Drop => return,
     };
     let body = body.trim();
     if body.is_empty() {
@@ -2456,6 +2615,9 @@ fn harmony_recipient(header: &str) -> Option<&str> {
 /// segment is kept. The model-provided id and index are discarded, matching
 /// every other parser in this module — `ParsedToolCall` has no `id` field, so
 /// the caller regenerates a fresh id via `generate_tool_call_id`.
+///
+/// At most [`KIMI_K2_MAX_CALLS`] calls plus errors are returned. The content
+/// is the text around the section either way, as on the stream.
 pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
     const SECTION_BEGIN: &str = "<|tool_calls_section_begin|>";
     const SECTION_END: &str = "<|tool_calls_section_end|>";
@@ -2465,7 +2627,7 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
     let (prefix, tail) = text.split_once(SECTION_BEGIN)?;
     let section = tail.split_once(SECTION_END);
     let (body, suffix) = section.unwrap_or((tail, ""));
-    let content = format!("{prefix}{suffix}").trim().to_string();
+    let content = parser_content(|| format!("{prefix}{suffix}").trim().to_string());
 
     // Name/argument marker: `functions.NAME:INDEX<|tool_call_argument_begin|>`.
     // Group 1 (unused downstream) is the full id `functions.NAME:INDEX`;
@@ -2488,7 +2650,7 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
         }
     };
     if body.contains(CALL_BEGIN) {
-        for segment in body.split(CALL_BEGIN).skip(1) {
+        for segment in body.split(CALL_BEGIN).skip(1).take(KIMI_K2_MAX_CALLS) {
             if let Some((call, _)) = segment.split_once(CALL_END) {
                 parse_call(call, &mut calls, &mut errors);
             } else {
@@ -2511,6 +2673,11 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
         reasoning_content: None,
     })
 }
+
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the call segments read from one Kimi K2 section, each of
+/// which is one call or one error (#4147).
+pub(super) const KIMI_K2_MAX_CALLS: usize = 1024;
 
 /// Parse one Kimi K2 call body: `functions.NAME:INDEX<|tool_call_argument_begin|>{...}`.
 ///
@@ -2625,6 +2792,10 @@ fn is_ident_byte(b: u8) -> bool {
 /// Opens a delimited Pythonic call list.
 pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
 
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// the rest): bounds the calls one reply returns under adversarial output.
+pub(super) const PYTHONIC_MAX_CALLS: usize = 1024;
+
 /// Try parsing the pythonic bracketed-call tool-call format:
 /// `<|tool_call_start|>[func(arg=value, ...)]<|tool_call_end|>`
 ///
@@ -2632,7 +2803,11 @@ pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
 /// bare call list. Parse each marked region separately so a malformed one
 /// does not hide a later valid call. For bare output keep the first match.
 ///
-/// Every `name(...)` in the bracketed list becomes one call. Nested calls,
+/// Every `name(...)` in the bracketed list becomes one call, up to
+/// [`PYTHONIC_MAX_CALLS`] calls and errors per reply. Past the cap the rest
+/// of the frame's list is dropped and no later frame is read; the prose up to
+/// the next opener is kept and the text from it on is dropped, as the stream
+/// filter suppresses everything from the first opener on. Nested calls,
 /// `[...]` lists and JSON-syntax `{...}` dicts inside a value are matched with
 /// quote-aware bracket tracking (see [`scan_pythonic_calls`]); a Python-only
 /// dict literal (`{'k': True}`) is kept as a raw string.
@@ -2652,41 +2827,55 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
 
     const CLOSE: &str = "<|tool_call_end|>";
     if let Some((prefix, mut tail)) = text.split_once(PYTHONIC_OPEN) {
-        let mut result = ToolCallParseResult::none(prefix.to_string());
+        let keep_content = content_is_read();
+        let mut result = ToolCallParseResult::none(parser_content(|| prefix.to_string()));
         result.format = Some(ToolCallFormat::Pythonic);
         loop {
             let Some((body, rest)) = tail.split_once(CLOSE) else {
                 result.errors.push("unterminated Pythonic tool call".into());
                 break;
             };
+            // The loop only runs below the cap, so there is room here.
+            let room = PYTHONIC_MAX_CALLS - result.tool_calls.len() - result.errors.len();
             match scan_pythonic_calls(body) {
-                Some((calls, truncated)) => {
+                Some((mut calls, truncated)) => {
+                    // A list cut at the cap drops its unterminated tail too.
+                    let fits = calls.len() < room;
+                    calls.truncate(room);
                     result.tool_calls.extend(calls);
-                    if truncated {
+                    if truncated && fits {
                         result.errors.push("unterminated Pythonic call list".into());
                     }
                 }
                 None => result.errors.push("expected a Pythonic call list".into()),
             }
-            if let Some((prose, next)) = rest.split_once(PYTHONIC_OPEN) {
+            let (prose, next) = match rest.split_once(PYTHONIC_OPEN) {
+                Some((prose, next)) => (prose, Some(next)),
+                None => (rest, None),
+            };
+            if keep_content {
                 result.content.push_str(prose);
-                tail = next;
-            } else {
-                result.content.push_str(rest);
-                break;
+            }
+            let full = result.tool_calls.len() + result.errors.len() >= PYTHONIC_MAX_CALLS;
+            match next {
+                Some(next) if !full => tail = next,
+                _ => break,
             }
         }
         result.content = result.content.trim().to_string();
         return Some(result);
     }
 
-    let (calls, truncated) = scan_pythonic_calls(text)?;
+    let (mut calls, truncated) = scan_pythonic_calls(text)?;
+    // A list cut at the cap drops its unterminated tail too.
+    let fits = calls.len() < PYTHONIC_MAX_CALLS;
+    calls.truncate(PYTHONIC_MAX_CALLS);
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Pythonic),
         tool_calls: calls,
         content: String::new(),
         reasoning_content: None,
-        errors: if truncated {
+        errors: if truncated && fits {
             vec!["unterminated Pythonic tool call".to_string()]
         } else {
             Vec::new()
@@ -2850,6 +3039,13 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
     items
 }
 
+/// The `key=value` segment grammar of [`pythonic_arguments`], compiled once:
+/// a reply's Pythonic lists have no call cap, and compiling it per call cost
+/// about 200 us each, seconds for a 1 MiB reply of calls (#4141 review).
+static PYTHONIC_ARG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#).ok()
+});
+
 /// Build the JSON `arguments` object from a pythonic call's raw argument
 /// text (between the call's matched parentheses). The raw string is first
 /// split on top-level commas with [`split_pythonic_commas`] so quoted strings
@@ -2861,9 +3057,7 @@ fn split_pythonic_commas(raw: &str) -> Vec<&str> {
 /// is coerced via [`coerce_pythonic_value`]. Returns `"{}"` for empty args
 /// (e.g. `ping()`).
 fn pythonic_arguments(args_raw: &str) -> String {
-    let Ok(args_re) =
-        Regex::new(r#"^(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(.*))$"#)
-    else {
+    let Some(args_re) = PYTHONIC_ARG.as_ref() else {
         return "{}".to_string();
     };
 
@@ -3037,7 +3231,7 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let first_marker = block_pos.map_or(invoke_pos, |b| b.min(invoke_pos));
 
     // Any prose before the first namespaced marker is user-visible content.
-    let content = text[..first_marker].trim().to_string();
+    let content = parser_content(|| text[..first_marker].trim().to_string());
 
     // mlx-vlm: `schema_context = bool(tools) or isinstance(schema, dict)`. A
     // function's schema can only be found in a non-empty tool list, so the
@@ -3761,6 +3955,36 @@ const LONGCAT_TAGS: KvGrammarTags = KvGrammarTags {
     defer_hermes_json: false,
 };
 
+/// `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair
+/// stops at its own close tag. The tags are literal constants with no regex
+/// metacharacters, so no escaping is required.
+fn kv_pair_pattern(tags: &KvGrammarTags) -> String {
+    format!(
+        "(?s){}(.*?){}\\s*{}(.*?){}",
+        tags.key_open, tags.key_close, tags.value_open, tags.value_close
+    )
+}
+
+/// The key/value pair grammar of a tag set, compiled once per tag set rather
+/// than once per call.
+fn kv_pair_regex(tags: &KvGrammarTags) -> &'static Option<Regex> {
+    static GLM47: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&GLM47_TAGS)).ok());
+    static LONGCAT: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&kv_pair_pattern(&LONGCAT_TAGS)).ok());
+    let re = match tags.format {
+        ToolCallFormat::Longcat => &LONGCAT,
+        _ => &GLM47,
+    };
+    debug_assert!(
+        re.as_ref()
+            .is_none_or(|re| re.as_str() == kv_pair_pattern(tags)),
+        "no compiled pair grammar for {:?}",
+        tags.format
+    );
+    re
+}
+
 /// Defensive caps bounding parallel-call and per-call parameter memory under
 /// adversarial model output, mirroring the other XML-style parsers.
 const KV_GRAMMAR_MAX_CALLS: usize = 1024;
@@ -3800,12 +4024,15 @@ fn try_kv_grammar(
     tools: Option<&[Tool]>,
     tags: &KvGrammarTags,
 ) -> Option<ToolCallParseResult> {
+    let keep_content = content_is_read();
     let mut remaining = text;
     let mut content = String::new();
     let mut calls = Vec::new();
     let mut errors = Vec::new();
     while let Some((before, after)) = remaining.split_once(tags.block_open) {
-        content.push_str(before);
+        if keep_content {
+            content.push_str(before);
+        }
         let closed = after.split_once(tags.block_close);
         let (body, rest) = closed.unwrap_or((after, ""));
         let body = body.trim();
@@ -3835,7 +4062,7 @@ fn try_kv_grammar(
     if calls.is_empty() && errors.is_empty() {
         return None;
     }
-    if calls.len() + errors.len() < KV_GRAMMAR_MAX_CALLS {
+    if keep_content && calls.len() + errors.len() < KV_GRAMMAR_MAX_CALLS {
         content.push_str(remaining);
     }
     Some(ToolCallParseResult {
@@ -3878,14 +4105,7 @@ fn parse_kv_primary(
     }
     let fn_schema = minimax_m3_function_schema(tools, name);
 
-    // `(?s)` so a value may span newlines; `.*?` is non-greedy so each pair stops
-    // at its own close tag. The tags are literal constants with no regex
-    // metacharacters, so no escaping is required.
-    let pattern = format!(
-        "(?s){}(.*?){}\\s*{}(.*?){}",
-        tags.key_open, tags.key_close, tags.value_open, tags.value_close
-    );
-    let re = Regex::new(&pattern).ok()?;
+    let re = kv_pair_regex(tags).as_ref()?;
 
     let mut map = serde_json::Map::new();
     for caps in re.captures_iter(body) {
@@ -4327,7 +4547,7 @@ pub fn try_kimi_k3(text: &str) -> Option<ToolCallParseResult> {
         format: Some(ToolCallFormat::KimiK3),
         tool_calls: calls,
         errors,
-        content: strip_kimi_k3_markers(content).trim().to_string(),
+        content: parser_content(|| strip_kimi_k3_markers(content).trim().to_string()),
         reasoning_content: reasoning.map(str::to_string),
     })
 }
@@ -5900,6 +6120,33 @@ mod tests {
         assert_eq!(result.content, "beforeafter");
         assert_eq!(result.errors.len(), 1);
         assert!(result.tool_calls.is_empty());
+    }
+
+    /// #4144: a reply returns at most `PYTHONIC_MAX_CALLS` calls, whether
+    /// they come in one frame, across frames, or in a bare list. Past the cap
+    /// no later frame is read and the text from the next opener on is
+    /// dropped, as the stream filter suppresses it.
+    #[test]
+    fn pythonic_calls_are_capped_per_reply() {
+        let over = PYTHONIC_MAX_CALLS + 6;
+        let list = format!("[{}]", vec!["f(x=1)"; over].join(", "));
+        let one_frame = format!("Intro <|tool_call_start|>{list}<|tool_call_end|> tail");
+        let frames = format!(
+            "Intro{}tail",
+            "<|tool_call_start|>[f(x=1)]<|tool_call_end|>|".repeat(over)
+        );
+        for (raw, content) in [
+            (one_frame, "Intro  tail".to_string()),
+            (frames, format!("Intro{}", "|".repeat(PYTHONIC_MAX_CALLS))),
+            (list.clone(), String::new()),
+            // A bare list the reply ends inside.
+            (list[..list.len() - 1].to_string(), String::new()),
+        ] {
+            let result = try_pythonic(&raw).expect("pythonic");
+            assert_eq!(result.tool_calls.len(), PYTHONIC_MAX_CALLS, "{raw:.60}");
+            assert!(result.errors.is_empty(), "{raw:.60}: {:?}", result.errors);
+            assert_eq!(result.content, content, "{raw:.60}");
+        }
     }
 
     #[test]

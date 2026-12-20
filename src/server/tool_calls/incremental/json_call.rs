@@ -37,6 +37,8 @@
 //!
 //! Used by: tool_calls::incremental
 
+use super::super::formats::{LLAMA3_MAX_CALLS, MISTRAL_MAX_CALLS};
+use super::super::granite_native::GRANITE_NATIVE_MAX_CALLS;
 use super::super::json_calls::CallObject;
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
 use super::{
@@ -593,8 +595,26 @@ impl ListState {
     }
 }
 
+/// Count a list element against its family's cap. The final parse reads
+/// that many elements of a reply's lists and no more (`formats::try_llama3`,
+/// `granite_native::try_granite_native`, `formats::try_mistral_nemo`), so
+/// streaming ends at the element past the cap (#4147).
+fn admit_element(st: &mut IncrementalToolCallStreamer, family: JsonFamily) -> bool {
+    let max = match family {
+        JsonFamily::Llama3 => LLAMA3_MAX_CALLS,
+        JsonFamily::Granite => GRANITE_NATIVE_MAX_CALLS,
+        JsonFamily::MistralList => MISTRAL_MAX_CALLS,
+        JsonFamily::Hermes | JsonFamily::Inkling => return true,
+    };
+    if st.list_elements >= max {
+        return false;
+    }
+    st.list_elements += 1;
+    true
+}
+
 pub(super) fn step_list(
-    _st: &mut IncrementalToolCallStreamer,
+    st: &mut IncrementalToolCallStreamer,
     mut list: ListState,
     s: &str,
 ) -> (Mode, Progress) {
@@ -602,6 +622,12 @@ pub(super) fn step_list(
     let Some(&b) = s.as_bytes().get(lead) else {
         return (Mode::List(list), Progress::Consumed(lead));
     };
+    if b == b'{'
+        && matches!(list.phase, ListPhase::Lead | ListPhase::Element)
+        && !admit_element(st, list.family)
+    {
+        return (Mode::Done, Progress::Consumed(s.len()));
+    }
     match (list.phase, b) {
         (ListPhase::Lead, b'{') => {
             let container = if list.reopen {

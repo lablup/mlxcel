@@ -56,7 +56,7 @@ use mlxcel_core::generation_policy::{
     initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
 };
 use mlxcel_core::lang_analyzer::LangBiasConfig;
-use mlxcel_core::sampling::{TokenBiasMap, sample_token_optimized};
+use mlxcel_core::sampling::{TokenBiasMap, sample_token_optimized_at};
 use mlxcel_core::sampling_token_bias::compose_token_bias;
 
 use mlxcel::cli::speculative_args::resolve_draft_block_size_for_target;
@@ -678,6 +678,8 @@ fn generate_pipeline_text(
     let mut token_history =
         initial_token_history(prompt_tokens, sampling_config.needs_token_history());
     let decode_start = Instant::now();
+    // The absolute position of the next draw, which keys a seeded row (#4135).
+    let mut position = prompt_tokens.len();
 
     let generated_tokens = collect_tokens_until_eos(max_tokens, &eos_token_ids, |previous| {
         if let Some(previous) = previous {
@@ -699,7 +701,8 @@ fn generate_pipeline_text(
             .as_ref()
             .ok_or_else(|| anyhow!("Pipeline worker loop returned no logits"))?;
         let (token_arr, _processed_logits) =
-            sample_token_optimized(logits, sampling_config, &token_history);
+            sample_token_optimized_at(logits, sampling_config, &token_history, position);
+        position += 1;
         mlxcel_core::eval(&token_arr);
         Ok(mlxcel_core::item_i32(&token_arr))
     })?;

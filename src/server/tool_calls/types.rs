@@ -16,6 +16,7 @@
 //!
 //! Used by: tool_calls::parser, tool_calls::formats, routes/chat
 
+use std::cell::Cell;
 use std::str::FromStr;
 
 /// A parsed tool call extracted from model output.
@@ -271,5 +272,55 @@ impl ToolCallParseResult {
             content,
             reasoning_content: None,
         }
+    }
+}
+
+thread_local! {
+    /// The running parse replaces the format parsers' `content`
+    /// ([`UnreadContent`]).
+    static CONTENT_UNREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks a parse that never reads a format parser's
+/// [`ToolCallParseResult::content`], and restores the previous mark on drop.
+///
+/// The dispatcher (`parser::parse_reply`) replaces that content with the
+/// stream filter's, or returns none at all, so inside it the parsers leave
+/// the field empty instead of building text that is thrown away (#4085).
+/// Their calls, diagnostics, format and `reasoning_content` are the same
+/// either way; called directly, a parser still returns its own content.
+pub(super) struct UnreadContent {
+    previous: bool,
+    // The guard must restore the mark on the thread where it was installed.
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl UnreadContent {
+    pub(super) fn enter() -> Self {
+        Self {
+            previous: CONTENT_UNREAD.replace(true),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for UnreadContent {
+    fn drop(&mut self) {
+        CONTENT_UNREAD.set(self.previous);
+    }
+}
+
+/// Whether the caller of a format parser reads its `content`
+/// ([`UnreadContent`]).
+pub(super) fn content_is_read() -> bool {
+    !CONTENT_UNREAD.get()
+}
+
+/// A format parser's `content`: `build()` when it is read, empty otherwise.
+pub(super) fn parser_content(build: impl FnOnce() -> String) -> String {
+    if content_is_read() {
+        build()
+    } else {
+        String::new()
     }
 }

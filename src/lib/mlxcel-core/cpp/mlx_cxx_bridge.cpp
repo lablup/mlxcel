@@ -8224,6 +8224,29 @@ std::unique_ptr<MlxArray> random_bits(rust::Slice<const int32_t> shape, int32_t 
     return std::make_unique<MlxArray>(mlx::core::random::bits(to_shape(shape), width, opt_key));
 }
 
+// Raw 32-bit random words with one key per row (issue #4135): `keys` is
+// `[rows, 2]` uint32 and the result is `[rows, cols]` uint32, row r drawn
+// from key r alone with the column as its counter, so a row's words do not
+// depend on how many other rows share the call. `random::bits` accepts one
+// key only, but the RandomBits primitive splits its output evenly over every
+// key it is handed (the layout its own vmap builds), on every backend.
+std::unique_ptr<MlxArray> random_bits_row_keys(const MlxArray& keys, int32_t cols) {
+    const auto& k = keys.inner;
+    if (k.dtype() != mlx::core::uint32 || k.ndim() != 2 || k.shape(1) != 2) {
+        throw std::invalid_argument("[random_bits_row_keys] expected uint32 keys of shape [rows, 2]");
+    }
+    if (cols <= 0) {
+        throw std::invalid_argument("[random_bits_row_keys] cols must be positive");
+    }
+    mlx::core::Shape shape{k.shape(0), cols};
+    auto stream = mlx::core::default_stream(mlx::core::default_device());
+    return std::make_unique<MlxArray>(mlx::core::array(
+        shape,
+        mlx::core::uint32,
+        std::make_shared<mlx::core::RandomBits>(stream, shape, 4),
+        {k}));
+}
+
 std::unique_ptr<MlxArray> random_laplace(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key) {
     std::optional<mlx::core::array> opt_key = key ? std::make_optional(key->inner) : std::nullopt;
     return std::make_unique<MlxArray>(mlx::core::random::laplace(to_shape(shape), to_dtype(dtype), opt_key));

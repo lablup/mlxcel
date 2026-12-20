@@ -1019,6 +1019,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
     video_dir_allowlist: &[PathBuf],
 ) -> Result<PreparedChatRequest> {
+    // A nested `extra_body.cache_salt` is untyped, so it is validated here,
+    // where every chat-shaped route turns a preparation error into a 400. It
+    // runs whether or not the prompt cache is on, so a malformed salt is
+    // refused the same way on every server (issue #4106).
+    request.resolve_cache_salt()?;
     // Refuse rather than fall back to the generic template when the loaded
     // tokenizer's vocabulary family is Kimi K3 but no native renderer could be
     // attached (#1743 security review). The fallback below would render user

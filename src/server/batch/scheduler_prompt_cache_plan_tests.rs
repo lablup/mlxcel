@@ -472,6 +472,7 @@ fn turn_ctx(history: Option<&[i32]>) -> PromptCacheRequestContext {
         root_prefix_tokens: None,
         snapshot_lineage: Default::default(),
         model_reasoning_effort: None,
+        cache_salt_seed: None,
     }
 }
 

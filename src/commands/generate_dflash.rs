@@ -44,7 +44,7 @@ use mlxcel_core::drafter::dflash::{DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
-use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized};
+use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized_at};
 
 /// Whether the offline DFlash path serves `model`.
 pub(super) fn offline_dflash_target_supported(model: &LoadedModel) -> bool {
@@ -732,7 +732,7 @@ where
         &[logits_shape[0], last_pos + 1, logits_shape[2]],
     );
     let (first_bonus_arr, _adjusted) =
-        sample_token_optimized(&last_logits, &sampling, &token_history);
+        sample_token_optimized_at(&last_logits, &sampling, &token_history, prompt_tokens.len());
     mlxcel_core::eval(&first_bonus_arr);
     let first_bonus = mlxcel_core::item_i32(&first_bonus_arr);
     // The whole prompt's captured hidden states seed the drafter context;
@@ -757,6 +757,7 @@ where
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
     );
     generator.set_token_history(token_history);
+    generator.set_prompt_len(prompt_tokens.len());
     generator.set_first_context_start(first_context_start);
     let output = generator
         .run(

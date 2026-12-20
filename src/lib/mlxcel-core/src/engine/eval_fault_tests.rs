@@ -300,7 +300,9 @@ fn sampler_reads_report_eval_errors_and_failed_draws_restore_feedback() {
                     .unwrap();
                 let mut sampler = RowSampler::new(&sampling);
                 // Establish noninitial feedback to ensure restoration retains it.
-                let initial = sampler.draw_and_accept(&logits, &sampling, &[3]).unwrap();
+                let initial = sampler
+                    .draw_and_accept(&logits, &sampling, &[3], 1)
+                    .unwrap();
                 crate::try_eval(&initial.token).unwrap();
                 let before = sampler.feedback_snapshot();
                 let (mut history, mut generated) = (vec![3], vec![3]);
@@ -311,6 +313,7 @@ fn sampler_reads_report_eval_errors_and_failed_draws_restore_feedback() {
                     sampling: &sampling,
                     token_history: &mut history,
                     generated: &mut generated,
+                    prompt_len: 0,
                     eos: &[7],
                     max_tokens: 8,
                     logprobs: &logprobs,
