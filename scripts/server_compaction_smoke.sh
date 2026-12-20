@@ -23,6 +23,11 @@
 # Whether the reply recalls the planted fact is printed but not required: a
 # 1B model often loses it in the handoff.
 #
+# Response text is printed with repr, and each response body is capped at 16 MiB.
+# `--timeout` bounds each socket operation, so `--deadline` (default 12 times
+# `--timeout`, in seconds) bounds the whole run against a server that dribbles
+# bytes.
+#
 # Usage:
 #   ./scripts/server_compaction_smoke.sh --port 8099
 #   ./scripts/server_compaction_smoke.sh --base-url http://127.0.0.1:8099 --ctx-size 2048
@@ -34,6 +39,7 @@ host=127.0.0.1
 ctx_size=0
 max_tokens=64
 timeout=600
+deadline=0
 chat_overflow_type=exceed_context_size_error
 messages_overflow_type=invalid_request_error
 
@@ -45,23 +51,27 @@ while [ $# -gt 0 ]; do
     --ctx-size) ctx_size=$2; shift 2 ;;
     --max-tokens) max_tokens=$2; shift 2 ;;
     --timeout) timeout=$2; shift 2 ;;
+    --deadline) deadline=$2; shift 2 ;;
     --chat-overflow-type) chat_overflow_type=$2; shift 2 ;;
     --messages-overflow-type) messages_overflow_type=$2; shift 2 ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$base" ] || base="http://${host}:${port}"
 
-python3 - "$base" "$ctx_size" "$max_tokens" "$timeout" "$chat_overflow_type" "$messages_overflow_type" <<'PY'
+python3 - "$base" "$ctx_size" "$max_tokens" "$timeout" "$deadline" "$chat_overflow_type" "$messages_overflow_type" <<'PY'
 import json
+import signal
 import sys
 import urllib.error
 import urllib.request
 
-base, ctx_size, max_tokens, timeout, chat_overflow_type, messages_overflow_type = sys.argv[1:]
+base, ctx_size, max_tokens, timeout, deadline, chat_overflow_type, messages_overflow_type = sys.argv[1:]
 OVERFLOW_MESSAGE = "exceeds the available context size"
 ctx_size, max_tokens, timeout = int(ctx_size), int(max_tokens), int(timeout)
+deadline = int(deadline) or 12 * timeout
+MAX_BODY = 16 * 1024 * 1024
 FACT = "The vault code is 4817."
 QUESTION = "What is the vault code I mentioned at the very start? Answer in one short sentence."
 
@@ -69,6 +79,21 @@ QUESTION = "What is the vault code I mentioned at the very start? Answer in one 
 def fail(message):
     print(f"FAIL: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def on_deadline(signum, frame):
+    fail(f"the run did not finish within {deadline}s (--deadline)")
+
+
+signal.signal(signal.SIGALRM, on_deadline)
+signal.alarm(max(1, deadline))
+
+
+def read_capped(source):
+    data = source.read(MAX_BODY + 1)
+    if len(data) > MAX_BODY:
+        fail(f"a response body exceeded {MAX_BODY} bytes")
+    return data.decode("utf-8", "replace")
 
 
 def call(method, path, body=None):
@@ -79,17 +104,17 @@ def call(method, path, body=None):
         request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read().decode("utf-8", "replace")
+            return response.status, read_capped(response)
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode("utf-8", "replace")
+        return err.code, read_capped(err)
     except (urllib.error.URLError, OSError) as err:
-        fail(f"{method} {path} failed: {err}")
+        fail(f"{method} {path} failed: {err!r}")
 
 
 status, text = call("GET", "/health")
 if status != 200:
     fail(f"GET /health returned {status}")
-print(f"health              200 {text.strip()[:60]}")
+print(f"health              200 {text.strip()[:60]!r}")
 
 status, text = call("GET", "/v1/models")
 if status != 200:
@@ -98,7 +123,7 @@ try:
     model = json.loads(text)["data"][0]["id"]
 except (ValueError, KeyError, IndexError):
     fail("GET /v1/models returned no model id")
-print(f"models              200 {model}")
+print(f"models              200 {model!r}")
 
 if ctx_size <= 0:
     status, text = call("GET", "/props")
@@ -167,7 +192,7 @@ def check_chat(stream):
     label = "chat stream" if stream else "chat"
     status, text = call("POST", "/v1/chat/completions", body("/v1/chat/completions", stream, False))
     if status != 200:
-        fail(f"{label} returned {status}: {text[:300]}")
+        fail(f"{label} returned {status}: {text[:300]!r}")
     content, reasoning, done = "", "", not stream
     if stream:
         for _, payload in sse_events(text):
@@ -195,7 +220,7 @@ def check_messages(stream):
     label = "messages stream" if stream else "messages"
     status, text = call("POST", "/v1/messages", body("/v1/messages", stream, False))
     if status != 200:
-        fail(f"{label} returned {status}: {text[:300]}")
+        fail(f"{label} returned {status}: {text[:300]!r}")
     reply = ""
     if stream:
         events = list(sse_events(text))
@@ -225,13 +250,13 @@ def check_disabled(route, stream):
     except (ValueError, KeyError, TypeError):
         error = {}
     kind = error.get("type")
-    print(f"{label + ' off':<19} {status} type={kind} message={str(error.get('message'))[:80]!r}")
+    print(f"{label + ' off':<19} {status} type={kind!r} message={str(error.get('message'))[:80]!r}")
     if status != 400:
-        fail(f"{label} with compaction disabled returned {status}, expected 400: {text[:300]}")
+        fail(f"{label} with compaction disabled returned {status}, expected 400: {text[:300]!r}")
     if kind != overflow_type:
         fail(f"{label} with compaction disabled returned error type {kind!r}, expected {overflow_type!r}")
     if OVERFLOW_MESSAGE not in str(error.get("message")):
-        fail(f"{label} with compaction disabled did not fail prompt admission: {text[:300]}")
+        fail(f"{label} with compaction disabled did not fail prompt admission: {text[:300]!r}")
 
 
 try:
