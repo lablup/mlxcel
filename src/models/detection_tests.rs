@@ -3327,3 +3327,64 @@ fn minicpm5_moe_model_type_is_detected() {
         ModelType::MiniCPM5Moe
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_has_weight_prefix_does_not_open_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("model.safetensors");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path for the whole call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    // On another thread, so a regression fails instead of hanging.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        tx.send(super::detection::checkpoint_has_weight_prefix(
+            &path,
+            "model.visual.",
+        ))
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(
+        !result.expect("blocked on the FIFO"),
+        "a FIFO must read as no such prefix"
+    );
+}
+
+#[test]
+fn get_model_type_refuses_a_config_padded_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = json!({
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+    })
+    .to_string();
+    let limit = mlxcel_core::weights::MAX_CONFIG_JSON_BYTES as usize;
+    text.push_str(&" ".repeat(limit + 1 - text.len()));
+    fs::write(dir.path().join("config.json"), text).unwrap();
+    assert!(
+        super::detection::get_model_type(dir.path()).is_err(),
+        "a config past the limit must be refused"
+    );
+}
+
+#[test]
+fn a_safetensors_header_padded_to_the_limit_is_refused_by_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("model.safetensors");
+    let limit = mlxcel_core::weights::MAX_SAFETENSORS_HEADER_BYTES as usize;
+    let mut body = br#"{"model.visual.weight":{"dtype":"F32","shape":[1]}}"#.to_vec();
+    body.resize(limit, b' ');
+    let mut bytes = (body.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&body);
+    fs::write(&file, bytes).unwrap();
+    assert!(
+        !super::detection::checkpoint_has_weight_prefix(dir.path(), "model.visual."),
+        "a header at the limit must read as no such prefix"
+    );
+}
