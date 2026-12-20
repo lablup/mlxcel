@@ -18,7 +18,8 @@
 //! Each new row of K and of V is quantized on append with the MLX affine codec
 //! (`mx.quantize`, 4 bits, groups of [`Q4_KV_GROUP_SIZE`]) and the live window
 //! is dequantized on fetch, so the attention kernels read the activation dtype
-//! exactly as under `Fp16`. This is the layout `muse-inference` stores Muse
+//! exactly as under `Fp16`. Decode steps and short verify blocks skip the
+//! fetch and attend over the packed rows in place (`cache/q4_attention.rs`). This is the layout `muse-inference` stores Muse
 //! Glimmer's global layers in on Metal (`q4_gs32_zpf16`): one FP16 scale and
 //! one FP16 zero point (MLX's `bias`) per group of 32 coordinates.
 //!

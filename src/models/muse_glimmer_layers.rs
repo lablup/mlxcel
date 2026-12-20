@@ -149,10 +149,35 @@ impl MuseGlimmerAttention {
             ),
         };
 
+        let attn_out = match cache.in_place_kv(l).filter(|_| mask.is_none()) {
+            Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
+            None => self.fetch_and_attend(&q, k, v, cache, mask),
+        };
+
+        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
+        let gate = self.gate_proj.forward(x);
+        let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
+        let gate = mlxcel_core::sigmoid(&gate);
+        let attn_out = mlxcel_core::multiply(&attn_out, &gate);
+        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
+        self.o_proj.forward(&attn_out)
+    }
+
+    /// Append to the cache, fetch its window and run the fused SDPA: causal
+    /// (windowed on a sliding layer) without a mask, the masked kernel with
+    /// one.
+    fn fetch_and_attend<C: MuseLayerCache>(
+        &self,
+        q: &MlxArray,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
-        let attn_out = if mask.is_none() {
+        if mask.is_none() {
             mlxcel_core::causal_attention(
-                &q,
+                q,
                 &cache_k,
                 &cache_v,
                 self.scale,
@@ -166,7 +191,7 @@ impl MuseGlimmerAttention {
             // mask borrowed for the duration of this call.
             unsafe {
                 mlxcel_core::layers::attention_from_ptr(
-                    &q,
+                    q,
                     &cache_k,
                     &cache_v,
                     self.scale,
@@ -175,15 +200,7 @@ impl MuseGlimmerAttention {
                     self.sliding_window,
                 )
             }
-        };
-
-        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
-        let gate = self.gate_proj.forward(x);
-        let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
-        let gate = mlxcel_core::sigmoid(&gate);
-        let attn_out = mlxcel_core::multiply(&attn_out, &gate);
-        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
-        self.o_proj.forward(&attn_out)
+        }
     }
 
     fn from_weights(

@@ -29,6 +29,13 @@ pub(crate) trait MuseLayerCache {
         k: UniquePtr<MlxArray>,
         v: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+
+    /// The full-attention cache behind this layer when it attends over its
+    /// own packed rows in place: a Q4 global layer on a decode step or short
+    /// verify block (issue #4134). `None` keeps the fetch-then-SDPA route.
+    fn in_place_kv(&mut self, _q_len: i32) -> Option<&mut KVCache> {
+        None
+    }
 }
 
 impl MuseLayerCache for MuseCache {
@@ -42,6 +49,13 @@ impl MuseLayerCache for MuseCache {
         v: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         MuseCache::update_and_fetch(self, k, v)
+    }
+
+    fn in_place_kv(&mut self, q_len: i32) -> Option<&mut KVCache> {
+        match self {
+            Self::Standard(cache) if cache.q4_attention_available(q_len) => Some(cache),
+            _ => None,
+        }
     }
 }
 
@@ -63,6 +77,13 @@ impl MuseLayerCache for LayerState {
                  layer_state_kinds()",
                 other.storage_name()
             ),
+        }
+    }
+
+    fn in_place_kv(&mut self, q_len: i32) -> Option<&mut KVCache> {
+        match self {
+            LayerState::Kv(cache) if cache.q4_attention_available(q_len) => Some(cache),
+            _ => None,
         }
     }
 }

@@ -138,6 +138,11 @@ mod prefill_rewind;
 #[cfg(test)]
 #[path = "cache/prefill_rewind_tests.rs"]
 mod prefill_rewind_tests;
+mod q4_attention;
+#[cfg(test)]
+#[path = "cache/q4_attention_tests.rs"]
+mod q4_attention_tests;
+pub use q4_attention::Q4_ATTENTION_MAX_QUERY;
 mod q4_kv;
 pub use q4_kv::{Q4_KV_BITS, Q4_KV_GROUP_SIZE, q4_supports_head_dim};
 #[cfg(test)]
@@ -357,9 +362,10 @@ pub enum KVCacheMode {
     /// point per group, for both K and V (issue #4134).
     ///
     /// The layout `muse-inference` calls `q4_gs32_zpf16`: about 31% of the
-    /// FP16 bytes at head dim 128. Rows are quantized on append and the live
-    /// window is dequantized on fetch, so attention reads the activation
-    /// dtype. Only the full-attention layers of the families that opt in
+    /// FP16 bytes at head dim 128. Rows are quantized on append; a decode
+    /// step or short verify block attends over them in place
+    /// (`cache/q4_attention.rs`), and a prefill chunk dequantizes the live
+    /// window on fetch in the activation dtype. Only the full-attention layers of the families that opt in
     /// store it (Muse Glimmer's global layers); the model-level resolver
     /// substitutes FP16 on every other family. See `cache/q4_kv.rs`.
     Q4,
