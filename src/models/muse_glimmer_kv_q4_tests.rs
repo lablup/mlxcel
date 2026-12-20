@@ -293,6 +293,40 @@ fn q4_storage_reproduces_the_glimmer_1_5_round_trip() {
     assert!(max_abs_diff(&got_k, &want_k) < 1e-5);
 }
 
+/// Two equal-length rows prefilled alone stack into one batched cache with
+/// their Q4 global layer (sidecars included), and each row of a batched
+/// verify block reads what its own B = 1 caches read.
+#[test]
+fn q4_rows_stack_for_a_batched_dflash_window() {
+    let _guard = mlx_test_guard();
+    let wrapper = q4_wrapper();
+    let prompts: Vec<Vec<i32>> = (0..2)
+        .map(|r| (0..24).map(|i| (i * 3 + r * 5 + 1) % VOCAB).collect())
+        .collect();
+    let blocks: [&[i32]; 2] = [&[4, 5, 6, 7], &[1, 0, 3, 2]];
+
+    let (mut caches, _) = wrapper
+        .prefill_rows_for_batched_burst(&prompts, &[], 4)
+        .expect("Q4 rows stack");
+    assert_eq!(standard_mode(&caches[1]), Some(KVCacheMode::Q4));
+    let flat: Vec<i32> = blocks.iter().flat_map(|b| b.iter().copied()).collect();
+    let batched = wrapper.verify_forward(&mlxcel_core::from_slice_i32(&flat, &[2, 4]), &mut caches);
+
+    for (r, prompt) in prompts.iter().enumerate() {
+        let mut solo = wrapper.make_speculative_caches();
+        wrapper.enable_speculative_buffers(&mut solo, speculative_buffer_size(4));
+        let _ = wrapper.verify_forward(&ids(prompt), &mut solo);
+        let single = wrapper.verify_forward(&ids(blocks[r]), &mut solo);
+        let row = mlxcel_core::slice(
+            &batched.logits,
+            &[r as i32, 0, 0],
+            &[r as i32 + 1, 4, VOCAB],
+        );
+        let diff = max_abs_diff(&row, &single.logits);
+        assert!(diff < 1e-4, "row {r} diverges from its own burst by {diff}");
+    }
+}
+
 /// The same round trip on BF16 rows, the dtype Glimmer 1.5's projections
 /// return: a prefill fetch reads back exactly the reference's BF16 values.
 /// Dequantizing with BF16 affine parameters moved 37% of them by one ulp.

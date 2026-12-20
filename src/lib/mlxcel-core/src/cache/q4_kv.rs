@@ -368,6 +368,68 @@ impl KVCache {
     }
 }
 
+impl KVCache {
+    /// Stack caches of one history along the batch axis: the rows of
+    /// `caches[i]` become batch row `i` of the returned cache, which keeps
+    /// the first cache's other state. FP16 and [`KVCacheMode::Q4`] caches
+    /// only; a Q4 cache stacks its scale sidecars with its packed rows.
+    ///
+    /// Every cache must hold the same mode, offset and live window in
+    /// buffers of one shape, which equal-length rows prefilled the same way
+    /// do. The stacked arrays are new, so no row's in-place write marker can
+    /// match them.
+    ///
+    /// Used by: Muse Glimmer's batched DFlash prefill
+    /// (`muse_glimmer_batched_speculative::stack_row_caches`).
+    pub fn stack_batch_rows(mut caches: Vec<KVCache>) -> Result<KVCache, String> {
+        let Some(head) = caches.first() else {
+            return Err("no caches to stack".to_string());
+        };
+        let (mode, offset, live_start) = (head.mode, head.offset, head.live_start);
+        if !matches!(mode, KVCacheMode::Fp16 | KVCacheMode::Q4) {
+            return Err(format!("{mode:?} storage cannot be stacked"));
+        }
+        for cache in &caches {
+            if cache.mode != mode {
+                return Err("rows mix KV storage modes".to_string());
+            }
+            if cache.paged_backing.is_some() {
+                return Err("pool-backed rows cannot be stacked".to_string());
+            }
+            if cache.offset != offset || cache.live_start != live_start {
+                return Err("rows hold different live windows".to_string());
+            }
+        }
+        let stack = |pick: fn(&KVCache) -> Option<&MlxArray>| -> Result<_, String> {
+            let parts: Option<Vec<&MlxArray>> = caches.iter().map(pick).collect();
+            let parts = parts.ok_or("a row cache holds no keys or values")?;
+            let shape = ffi::array_shape(parts[0]);
+            if parts.iter().any(|a| ffi::array_shape(a) != shape) {
+                return Err("row caches differ in shape".to_string());
+            }
+            Ok(crate::concatenate_many(&parts, 0))
+        };
+        let keys = stack(|c| c.keys.as_deref())?;
+        let values = stack(|c| c.values.as_deref())?;
+        let sidecars = if mode == KVCacheMode::Q4 {
+            Some((
+                stack(|c| c.key_scales.as_deref())?,
+                stack(|c| c.val_scales.as_deref())?,
+            ))
+        } else {
+            None
+        };
+        let mut first = caches.swap_remove(0);
+        first.keys = Some(keys);
+        first.values = Some(values);
+        if let Some((key_scales, val_scales)) = sidecars {
+            first.key_scales = Some(key_scales);
+            first.val_scales = Some(val_scales);
+        }
+        Ok(first)
+    }
+}
+
 impl KVCacheMode {
     /// Whether this mode stores affine 4-bit rows ([`KVCacheMode::Q4`]).
     #[must_use]
