@@ -39,8 +39,7 @@ Columns as in the GB10 record: `span` is the comparator's `ulp_span` at the chan
 | 24 | 16054 / 22598 | 29.5 (4.0) | 21.0 | -0.070 / 0.91 | 0 | rounding-equivalent |
 | 32 | 21296 / 30354 | 69.125 (4.0) | 104.0 | 0.100 / 1.13 | 0 | rounding-equivalent |
 | 33 (`MAX_N = 66`) | 22027 / 31504 | 48.125 (4.0) | 96.0 | -0.100 / 0.95 | 0 | rounding-equivalent |
-| 2, `MLXCEL_QMV_WIDE=0` | 0 / 0 | 0 (0) | 0 | 0 / 1 | 0 | equal |
-| 8, `MLXCEL_QMV_WIDE=0` | 0 / 0 | 0 (0) | 0 | 0 / 1 | 0 | equal |
+| 2, 3, 4, 5, 7, 8, `MLXCEL_QMV_WIDE=0` | 0 / 0 | 0 (0) | 0 | 0 / 1 | 0 | equal |
 | 9, `MLXCEL_QMV_WIDE=0` | 0 / 0 | 87.844 (0) | 124.25 | 0.164 / 1.44 | 1 (pos 9) | rounding-equivalent |
 | 16, `MLXCEL_QMV_WIDE=0` | 0 / 0 | 87.844 (0) | 124.25 | 0.184 / 1.45 | 1 (pos 48) | rounding-equivalent |
 | 32, `MLXCEL_QMV_WIDE=0` | 21296 / 30354 | 69.125 (4.0) | 104.0 | 0.100 / 1.13 | 0 | rounding-equivalent |
