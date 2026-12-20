@@ -39,7 +39,10 @@
 //!   requirement (the Muse assistant only), and batched windows since issue
 //!   #4132: each row prefilled alone and the caches stacked, one uniform trim
 //!   per round, verified at the drafter's depth behind a per-row batched
-//!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1).
+//!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1). Since
+//!   issue #4133 it also admits the `DFlash2DraftModel` drafters
+//!   ([`DFlashTargetModel::also_admits_drafter_family`]), which run B = 1
+//!   only (`Drafter::drafts_batched`).
 //!
 //! The `impl` is not the whole cost, and the count is worth stating plainly
 //! before a fifth family is added. Each family also touches three match
@@ -350,6 +353,16 @@ pub(crate) trait DFlashTargetModel:
         None
     }
 
+    /// A second family the target admits beside
+    /// [`Self::required_drafter_family`]: Muse Glimmer takes its assistant
+    /// and, since issue #4133, the `DFlash2DraftModel` drafters, which report
+    /// themselves as [`DFlashDrafterFamily::MixedHiddenDFlash2`] (one hidden
+    /// row per tap layer); their own width checks refuse the `qwen4_exp` one.
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        let _ = family;
+        false
+    }
+
     /// Why `drafter` cannot drive this target, from what the target itself
     /// knows (its depth and vocabulary), or `None` when it has no objection.
     ///
@@ -577,6 +590,9 @@ impl DFlashTargetModel for MuseGlimmerTextWrapper {
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MuseAssistant)
+    }
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        family == DFlashDrafterFamily::MixedHiddenDFlash2
     }
     fn supports_batched() -> bool {
         crate::models::muse_glimmer::batched_dflash_enabled()
@@ -829,6 +845,9 @@ impl DFlashTargetModel for crate::vision::MuseGlimmerVlmModel {
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MuseAssistant)
     }
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        family == DFlashDrafterFamily::MixedHiddenDFlash2
+    }
     fn supports_batched() -> bool {
         <MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched()
     }
@@ -873,8 +892,17 @@ pub(crate) fn batched_exact_width_for(
             .find(|&width| m.batched_exactness_allows(batch, width))
             .map(|width| width as u32)
         }
-        _ => (super::speculative_burst::dflash_target_exactness_allows(model, requested as usize)
-            == Some(true))
+        crate::LoadedModel::MuseGlimmer(m) => {
+            <MuseGlimmerTextWrapper as DFlashTargetModel>::batched_verify_widths(requested as usize)
+                .into_iter()
+                .find(|&width| m.batched_exactness_allows(batch, width))
+                .map(|width| width as u32)
+        }
+        _ => (super::speculative_burst::dflash_target_exactness_allows(
+            model,
+            requested as usize,
+            false,
+        ) == Some(true))
         .then_some(requested),
     }
 }
@@ -897,6 +925,7 @@ pub(crate) fn batched_window_would_engage(
 ) -> bool {
     head.prefill_start_offset == 0
         && super::speculative_burst::dflash_target_supports_batched(model) == Some(true)
+        && slot_drafts_batched(drafter_slot)
         && batched_exact_width_for(model, 2, block_size).is_some()
         && !(drafter_slot.drafter_ref().is_some_and(|d| d.greedy_only())
             && !mlxcel_core::drafter::dflash::drafter::sampler_is_greedy(&head.sampling))
@@ -904,6 +933,17 @@ pub(crate) fn batched_window_would_engage(
             .drafter_ref()
             .is_some_and(|d| d.supports_sampled_verify())
             && !mlxcel_core::drafter::dflash::sampled_verify::sampled_verify_serves(&head.sampling))
+}
+
+/// Whether the slot's drafter serves a B > 1 window: the resident drafter's
+/// [`Drafter::drafts_batched`], or, before the first load, whether the path
+/// is a DFlash2 drafter (B = 1, issue #4133), so a Muse Glimmer head with one
+/// runs its B = 1 burst rather than a window that would decline to classic.
+fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
+    match drafter_slot.drafter_ref() {
+        Some(drafter) => drafter.drafts_batched(),
+        None => !drafter_slot.is_dflash2_drafter(),
+    }
 }
 
 /// The most new tokens a batched window may generate under the scheduler's
@@ -954,6 +994,19 @@ fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> 
     mlxcel_core::concatenate_many(&refs, -1)
 }
 
+/// [`required_family_pairing_error`] for target `T` and `drafter`, with the
+/// target's second admitted family
+/// ([`DFlashTargetModel::also_admits_drafter_family`]) let through.
+///
+/// Used by: [`run_dflash_on_target`], [`run_dflash_batched_on_target`].
+fn target_family_pairing_error<T: DFlashTargetModel>(drafter: &dyn Drafter) -> Option<String> {
+    let family = DFlashDrafterFamily::of(drafter);
+    if T::also_admits_drafter_family(family) {
+        return None;
+    }
+    required_family_pairing_error(T::required_drafter_family(), family)
+}
+
 /// Whether a target that admits one drafter family got it, as the
 /// operator-facing reason to decline.
 ///
@@ -980,7 +1033,8 @@ fn required_family_pairing_error(
         DFlashDrafterFamily::DeepseekV41DSpark => "the DSpark drafter bundled with DeepSeek-V4.1",
         DFlashDrafterFamily::RaonDFlash2 => "the Raon-1 mini DFlash2 drafter",
         DFlashDrafterFamily::MixedHiddenDFlash2 => {
-            "a mixed-hidden DFlash2 drafter (one trained on a qwen4_exp target)"
+            "a DFlash2 drafter that reads one hidden row per tap layer (a qwen4_exp or Muse \
+             Glimmer one)"
         }
     };
     Some(match required {
@@ -997,12 +1051,14 @@ fn required_family_pairing_error(
         ),
         DFlashDrafterFamily::MuseAssistant => format!(
             "the target is a Muse Glimmer checkpoint and the drafter passed to --model-draft is \
-             {got}, not the Muse Glimmer assistant. A Muse Glimmer target can only be paired \
-             with meta-models/Muse-Glimmer-30B-assistant (model_type muse_glimmer_assistant): \
+             {got}, not the Muse Glimmer assistant or a Muse Glimmer DFlash2 drafter. A Muse \
+             Glimmer target can only be paired with meta-models/Muse-Glimmer-30B-assistant \
+             (model_type muse_glimmer_assistant) or a DFlash2DraftModel drafter trained on it \
+             (z-lab/Muse-Glimmer-30B-DFlash2, meta-models/Muse-Glimmer-1.5-30B-INT4-assistant): \
              another drafter's fc projection reads the residual streams it was trained on, at \
              a width this target does not produce, and its mask token id indexes a different \
-             vocabulary. Point --model-draft at the Muse Glimmer assistant, or drop it to \
-             serve this model with classic decode."
+             vocabulary. Point --model-draft at one of those, or drop it to serve this model \
+             with classic decode."
         ),
         DFlashDrafterFamily::Laguna => format!(
             "the target is a Laguna checkpoint and the drafter passed to --model-draft is \
@@ -1177,10 +1233,7 @@ where
     // cannot run. Past this point the mismatch is an MLX shape throw inside
     // the drafter forward, and an MLX C++ exception crossing the cxx bridge
     // aborts the process rather than failing the request.
-    if let Some(reason) = required_family_pairing_error(
-        T::required_drafter_family(),
-        DFlashDrafterFamily::of(owned_drafter.as_ref()),
-    ) {
+    if let Some(reason) = target_family_pairing_error::<T>(owned_drafter.as_ref()) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
             "DFlash drafter incompatible with target: {reason}"
@@ -1436,10 +1489,7 @@ where
         )));
     }
     // Family half of the same gate, as on the B = 1 arm.
-    if let Some(reason) = required_family_pairing_error(
-        T::required_drafter_family(),
-        DFlashDrafterFamily::of(owned_drafter.as_ref()),
-    ) {
+    if let Some(reason) = target_family_pairing_error::<T>(owned_drafter.as_ref()) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
             "DFlash drafter incompatible with target: {reason}"
@@ -1742,10 +1792,76 @@ mod tests {
         assert!(reason.contains("plain DFlash drafter"), "{reason}");
         let reason = required_family_pairing_error(Some(RaonDFlash2), MixedHiddenDFlash2)
             .expect("a Raon target with the qwen4_exp drafter must decline");
-        assert!(reason.contains("mixed-hidden DFlash2 drafter"), "{reason}");
+        assert!(reason.contains("one hidden row per tap layer"), "{reason}");
         assert!(
             required_family_pairing_error(Some(MixedHiddenDFlash2), MixedHiddenDFlash2).is_none()
         );
+    }
+
+    /// Issue #4133: both Muse Glimmer targets admit their assistant and the
+    /// DFlash2 drafters (which report the one-row-per-tap family), and still
+    /// decline every other family by name. A Raon target does not take the
+    /// second family.
+    #[test]
+    fn muse_glimmer_targets_admit_the_dflash2_drafters_too() {
+        use DFlashDrafterFamily::{DSpark, Dflash, MixedHiddenDFlash2, MuseAssistant, RaonDFlash2};
+        fn admitted<T: DFlashTargetModel>(family: DFlashDrafterFamily) -> bool {
+            T::also_admits_drafter_family(family)
+                || required_family_pairing_error(T::required_drafter_family(), family).is_none()
+        }
+        for family in [MuseAssistant, MixedHiddenDFlash2] {
+            assert!(admitted::<crate::models::MuseGlimmerTextWrapper>(family));
+            assert!(admitted::<crate::vision::MuseGlimmerVlmModel>(family));
+        }
+        for family in [Dflash, DSpark, RaonDFlash2] {
+            assert!(!admitted::<crate::models::MuseGlimmerTextWrapper>(family));
+            assert!(!admitted::<crate::vision::MuseGlimmerVlmModel>(family));
+        }
+        assert!(!admitted::<crate::models::Raon1MiniModel>(
+            MixedHiddenDFlash2
+        ));
+        let reason = required_family_pairing_error(Some(MuseAssistant), DSpark)
+            .expect("a Muse target with a DSpark drafter must decline");
+        assert!(reason.contains("DFlash2"), "{reason}");
+    }
+
+    /// Issue #4133: before the first drafter load, a slot whose path is a
+    /// DFlash2 drafter does not draft a B > 1 window (so
+    /// [`batched_window_would_engage`] declines and the head runs its B = 1
+    /// burst), while a slot with any other path, or none, still does.
+    #[test]
+    fn an_unloaded_dflash2_drafter_slot_does_not_draft_batched() {
+        fn dispatch(path: &std::path::Path) -> crate::server::SpeculativeDispatch {
+            crate::server::SpeculativeDispatch::DFlash {
+                draft_model_path: path.to_path_buf(),
+                block_size: 8,
+                block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+                user_requested_explicit_kind: true,
+            }
+        }
+        let dflash2 = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dflash2.path().join("config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"]}"#,
+        )
+        .expect("config");
+        let plain = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            plain.path().join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        )
+        .expect("config");
+
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(dflash2.path()));
+        assert!(slot.drafter_ref().is_none());
+        assert!(!slot_drafts_batched(&slot));
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(plain.path()));
+        assert!(slot_drafts_batched(&slot));
+        // A path with no readable config is not a DFlash2 drafter either.
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(std::path::Path::new(
+            "/nonexistent-dflash-drafter",
+        )));
+        assert!(slot_drafts_batched(&slot));
     }
 
     /// Issue #3262: a DeepSeek-V4.1 target requires its own bundled DSpark

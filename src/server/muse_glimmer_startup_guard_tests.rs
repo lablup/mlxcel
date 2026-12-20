@@ -259,10 +259,11 @@ fn muse_glimmer_startup_rejects_xla_backend_selection() {
 }
 
 /// A flat, text-only Muse Glimmer directory (no `vision_config`, #2384) loads
-/// as `ModelType::MuseGlimmer`, which has no DFlash target arm, so even the
-/// assistant drafter is refused at startup instead of being silently ignored.
+/// as `ModelType::MuseGlimmer`, which has a DFlash target arm since issue
+/// #4133, so its drafters are admitted like the VLM's; an unrelated drafter
+/// is still refused.
 #[test]
-fn text_only_muse_glimmer_refuses_a_drafter() {
+fn text_only_muse_glimmer_accepts_its_drafters() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let model_dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -280,18 +281,23 @@ fn text_only_muse_glimmer_refuses_a_drafter() {
     }
     let drafter = drafter_dir("muse_glimmer_assistant");
     startup.draft_model_path = Some(drafter.path().to_path_buf());
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+        panic!("text-only Muse Glimmer must accept its assistant drafter: {err}");
+    }
+    let other = drafter_dir("gemma4_assistant");
+    startup.draft_model_path = Some(other.path().to_path_buf());
     let err = match validate_muse_glimmer_unsupported_startup(&startup) {
-        Ok(()) => panic!("text-only Muse Glimmer must refuse a drafter"),
+        Ok(()) => panic!("text-only Muse Glimmer must refuse an unrelated drafter"),
         Err(err) => err.to_string(),
     };
-    assert!(err.contains("text-only Muse Glimmer"), "{err}");
+    assert!(err.contains("DFlash2DraftModel"), "{err}");
 }
 
-/// The Glimmer 1.5 assistant is a DFlash2 drafter (`DFlash2DraftModel`,
-/// model_type `qwen3`): refused by name on both Muse paths rather than
-/// treated as the DFlash assistant (#4129, #4133).
+/// The Glimmer DFlash2 drafters (`DFlash2DraftModel`, model_type `qwen3`:
+/// z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5 assistants) are admitted
+/// on both Muse paths (issue #4133), and only on the DFlash round loop.
 #[test]
-fn muse_glimmer_refuses_a_dflash2_drafter() {
+fn muse_glimmer_accepts_a_dflash2_drafter() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let drafter = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -317,19 +323,23 @@ fn muse_glimmer_refuses_a_dflash2_drafter() {
     for model_dir in [vlm.path(), text.path()] {
         let mut startup = startup_for(model_dir);
         startup.draft_model_path = Some(drafter.path().to_path_buf());
+        if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+            panic!("Muse Glimmer must accept a DFlash2 drafter: {err}");
+        }
+        startup.draft_kind = Some("mtp".to_string());
         let err = match validate_muse_glimmer_unsupported_startup(&startup) {
-            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter"),
+            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter under --draft-kind mtp"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("DFlash2"), "{err}");
+        assert!(err.contains("DFlash round loop only"), "{err}");
     }
 }
 
-/// The Glimmer 1.5 VLM (#4130) detects like 1.0 but refuses every drafter,
-/// including the 1.0 assistant the generic arm would accept, and the draft
-/// knobs on their own.
+/// The Glimmer 1.5 VLM (#4130) takes its DFlash2 assistant (issue #4133) but
+/// refuses the 1.0 assistant, which was trained against the 1.0 target, and
+/// draft knobs without a drafter.
 #[test]
-fn muse_glimmer_1_5_vlm_refuses_every_drafter() {
+fn muse_glimmer_1_5_vlm_takes_only_its_dflash2_drafter() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let model = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -352,15 +362,31 @@ fn muse_glimmer_1_5_vlm_refuses_every_drafter() {
         Ok(()) => panic!("Glimmer 1.5 must refuse the 1.0 assistant"),
         Err(err) => err.to_string(),
     };
-    assert!(err.contains("Muse Glimmer 1.5"), "{err}");
+    assert!(err.contains("Muse Glimmer 1.0"), "{err}");
+
+    let dflash2 = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp drafter dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        dflash2.path().join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}"#,
+    ) {
+        panic!("failed to write drafter config: {err}");
+    }
+    let mut paired = startup_for(model.path());
+    paired.draft_model_path = Some(dflash2.path().to_path_buf());
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&paired) {
+        panic!("Glimmer 1.5 must accept its DFlash2 assistant: {err}");
+    }
 
     let mut knobs_only = startup_for(model.path());
     knobs_only.draft_block_size = Some(4);
     let err = match validate_muse_glimmer_unsupported_startup(&knobs_only) {
-        Ok(()) => panic!("Glimmer 1.5 must refuse draft knobs"),
+        Ok(()) => panic!("Glimmer 1.5 must refuse draft knobs without a drafter"),
         Err(err) => err.to_string(),
     };
-    assert!(err.contains("Muse Glimmer 1.5"), "{err}");
+    assert!(err.contains("only together with"), "{err}");
 
     // 1.0 still accepts its assistant.
     let v10 = muse_model_dir();

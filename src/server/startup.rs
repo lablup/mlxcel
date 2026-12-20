@@ -1608,66 +1608,45 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
         startup.adapter_path.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter/--lora"
     );
-    // The Glimmer 1.5 assistant is a DFlash2 drafter (`DFlash2DraftModel`),
-    // not the DFlash assistant the round loop below drives (issue #4133).
-    if let Some(draft_model_path) = &startup.draft_model_path {
+    // The 1.0 v1 assistant was trained against the 1.0 target; a Glimmer 1.5
+    // target (#4130) drafts with its own DFlash2 assistant (issue #4133).
+    if let Some(draft_model_path) = &startup.draft_model_path
+        && crate::loading::muse_glimmer_fractional_q4::is_glimmer_15_dir(&startup.model_path)
+    {
         anyhow::ensure!(
-            !mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
-                draft_model_path
-            ),
-            "Muse Glimmer does not support DFlash2 drafters yet (architectures \
-             DFlash2DraftModel, such as meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} \
-             is one. Remove --draft-model/--model-draft to serve this model with classic \
-             decode",
+            !mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path),
+            "the Muse Glimmer assistant ({}) was trained against Muse Glimmer 1.0; a Muse \
+             Glimmer 1.5 target drafts with a DFlash2 drafter such as \
+             meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
             draft_model_path.display()
         );
     }
-    // The DFlash round loop below is wired for the VLM wrapper only; the
-    // text-only Muse Glimmer model (a flat config or no vision tower, #2384)
-    // has no speculative target arm, so refuse a drafter rather than accept
-    // it and silently decode without it.
-    if matches!(
-        crate::models::get_model_type(&startup.model_path),
-        Ok(crate::models::ModelType::MuseGlimmer)
-    ) {
-        anyhow::ensure!(
-            startup.draft_model_path.is_none()
-                && startup.draft_kind.is_none()
-                && startup.draft_block_size.is_none(),
-            "text-only Muse Glimmer does not support speculative decoding yet; remove \
-             --draft-model/--model-draft, --draft-kind and --draft-block-size"
-        );
-    }
-    // The Glimmer 1.5 VLM (#4130) keeps the text-only path's refusal: its
-    // own assistant is the DFlash2 drafter refused above (#4133), and the 1.0
-    // assistant was trained against the 1.0 target.
-    if crate::loading::muse_glimmer_fractional_q4::is_glimmer_15_dir(&startup.model_path) {
-        anyhow::ensure!(
-            startup.draft_model_path.is_none()
-                && startup.draft_kind.is_none()
-                && startup.draft_block_size.is_none(),
-            "Muse Glimmer 1.5 does not support speculative decoding yet; remove \
-             --draft-model/--model-draft, --draft-kind and --draft-block-size"
-        );
-    }
     // Speculative decoding on Muse Glimmer is the DFlash round loop with the
-    // Muse Glimmer assistant drafter only (issue #1343): no MTP drafter
-    // exists for the family, and any other DFlash-family drafter reads
-    // residual streams of a width this target does not produce.
+    // Muse Glimmer assistant drafter (issue #1343) or a `DFlash2DraftModel`
+    // drafter (issue #4133: z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5
+    // assistants), on the VLM wrapper and the text-only model alike. No MTP
+    // drafter exists for the family, and any other DFlash-family drafter
+    // reads residual streams of a width this target does not produce.
     match &startup.draft_model_path {
         None => anyhow::ensure!(
             startup.draft_kind.is_none() && startup.draft_block_size.is_none(),
-            "Muse Glimmer VLM takes --draft-kind and --draft-block-size only together with \
+            "Muse Glimmer takes --draft-kind and --draft-block-size only together with \
              --draft-model/--model-draft pointing at the Muse Glimmer assistant drafter \
-             (model_type muse_glimmer_assistant); remove them or add the drafter"
+             (model_type muse_glimmer_assistant) or a Muse Glimmer DFlash2 drafter \
+             (architectures DFlash2DraftModel); remove them or add the drafter"
         ),
         Some(draft_model_path) => {
             anyhow::ensure!(
-                mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path),
-                "Muse Glimmer VLM supports speculative decoding only with the Muse Glimmer \
+                mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path)
+                    || mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
+                        draft_model_path
+                    ),
+                "Muse Glimmer supports speculative decoding only with the Muse Glimmer \
                  assistant drafter (model_type muse_glimmer_assistant, for example \
-                 meta-models/Muse-Glimmer-30B-assistant); {} does not declare it. Point \
-                 --draft-model/--model-draft at that drafter or remove it",
+                 meta-models/Muse-Glimmer-30B-assistant) or a DFlash2 drafter (architectures \
+                 DFlash2DraftModel, for example z-lab/Muse-Glimmer-30B-DFlash2 or \
+                 meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} declares neither. Point \
+                 --draft-model/--model-draft at one of those or remove it",
                 draft_model_path.display()
             );
             anyhow::ensure!(
@@ -1675,9 +1654,8 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
                     .draft_kind
                     .as_deref()
                     .is_none_or(|kind| kind.eq_ignore_ascii_case("dflash")),
-                "Muse Glimmer VLM runs its assistant drafter on the DFlash round loop only; \
-                 --draft-kind {:?} is not a Muse Glimmer pairing, pass --draft-kind dflash \
-                 or leave it unset",
+                "Muse Glimmer runs its drafters on the DFlash round loop only; --draft-kind \
+                 {:?} is not a Muse Glimmer pairing, pass --draft-kind dflash or leave it unset",
                 startup.draft_kind.as_deref().unwrap_or_default()
             );
         }

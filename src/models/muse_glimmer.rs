@@ -585,6 +585,12 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         Some(self.model.lm_head.inner().clone_shared())
     }
 
+    /// The `DFlash2DraftModel` drafters read each tap layer's residual output
+    /// and run their whole trained block (issue #4133).
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        true
+    }
+
     fn reset_runtime_state(&self) {
         self.reset_fallback();
     }

@@ -205,6 +205,10 @@ impl LanguageModel for MuseGlimmerVlmModel {
         LanguageModel::lm_head_module(&self.text)
     }
 
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        LanguageModel::feeds_dflash2_layer_outputs(&self.text)
+    }
+
     fn reset_runtime_state(&self) {
         LanguageModel::reset_runtime_state(&self.text);
     }

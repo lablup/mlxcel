@@ -870,7 +870,12 @@ fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
     assert_muse_generate_rejects(
         |args| args.model.draft_model = Some(PathBuf::from("draft")),
         KVCacheMode::Fp16,
-        "speculative decoding or DFlash",
+        "DFlash2 drafter",
+    );
+    assert_muse_generate_rejects(
+        |args| args.speculative.draft_block_size = Some(4),
+        KVCacheMode::Fp16,
+        "only together with",
     );
     assert_muse_generate_rejects(
         |args| args.generation.video.push(PathBuf::from("clip.mp4")),
@@ -882,6 +887,32 @@ fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
         |args| args.pipeline_parallel.pp_layers = Some("0-24,25-49".to_string()),
         KVCacheMode::Fp16,
         "pipeline-parallel",
+    );
+}
+
+/// A DFlash2 drafter is the offline Muse Glimmer pairing (issue #4133), on
+/// the DFlash round loop only.
+#[test]
+fn muse_glimmer_cli_generate_accepts_a_dflash2_drafter() {
+    let drafter = temp_model_dir("muse-glimmer-dflash2-drafter");
+    fs::write(
+        drafter.join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}"#,
+    )
+    .unwrap();
+    let mut args = muse_generate_args();
+    args.model.draft_model = Some(drafter.clone());
+    args.speculative.draft_block_size = Some(4);
+    if let Err(err) = validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        panic!("a DFlash2 drafter must be accepted on Muse Glimmer: {err}");
+    }
+    assert_muse_generate_rejects(
+        |args| {
+            args.model.draft_model = Some(drafter.clone());
+            args.speculative.draft_kind = Some("mtp".to_string());
+        },
+        KVCacheMode::Fp16,
+        "DFlash round loop only",
     );
 }
 

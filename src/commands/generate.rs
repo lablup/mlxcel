@@ -803,13 +803,37 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
         args.model.adapter.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter"
     );
-    ensure!(
-        args.model.draft_model.is_none()
-            && args.speculative.draft_kind.is_none()
-            && args.speculative.draft_block_size.is_none(),
-        "Muse Glimmer VLM does not support speculative decoding or DFlash; remove \
-         --draft-model, --draft-kind, and --draft-block-size"
-    );
+    // Offline drafting on Muse Glimmer is a DFlash2 drafter on the DFlash
+    // round loop (issue #4133); the Muse Glimmer assistant runs through
+    // mlxcel-server only.
+    match &args.model.draft_model {
+        None => ensure!(
+            args.speculative.draft_kind.is_none() && args.speculative.draft_block_size.is_none(),
+            "Muse Glimmer takes --draft-kind and --draft-block-size only together with \
+             --draft-model pointing at a Muse Glimmer DFlash2 drafter (architectures \
+             DFlash2DraftModel); remove them or add the drafter"
+        ),
+        Some(draft_model) => {
+            ensure!(
+                mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
+                    draft_model
+                ),
+                "`mlxcel generate` drafts Muse Glimmer only with a DFlash2 drafter \
+                 (architectures DFlash2DraftModel, for example z-lab/Muse-Glimmer-30B-DFlash2 \
+                 or meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} is not one. The Muse \
+                 Glimmer assistant runs through mlxcel-server",
+                draft_model.display()
+            );
+            ensure!(
+                args.speculative
+                    .draft_kind
+                    .as_deref()
+                    .is_none_or(|kind| kind.eq_ignore_ascii_case("dflash")),
+                "Muse Glimmer runs its DFlash2 drafter on the DFlash round loop only; pass \
+                 --draft-kind dflash or leave it unset"
+            );
+        }
+    }
     // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
     ensure!(
         args.generation.video.is_empty()
