@@ -1073,7 +1073,7 @@ mod tests {
             service_tier: None,
             context_management: None,
             sampling: SamplingParams::default(),
-            extra: serde_json::Map::new(),
+            extra: Default::default(),
         }
     }
 

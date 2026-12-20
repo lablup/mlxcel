@@ -384,6 +384,16 @@ pub struct ServerGenerateOptions {
     /// on the supported ladder. Ignored by every non-Gemma-4 model.
     pub image_soft_tokens: Option<usize>,
 
+    /// Seed of the request's `cache_salt` (issue #4155), `None` when unsalted.
+    ///
+    /// Carried apart from [`Self::prompt_cache_ctx`] on purpose: that context
+    /// is withheld when the prompt cache is off or the request sets
+    /// `cache_prompt: false`, but the vision feature cache is still consulted
+    /// then, and a salted request must not share it. The scheduler folds the
+    /// seed into every vision feature cache key. `Debug` of the seed prints
+    /// nothing derived from the salt.
+    pub cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
+
     /// Server-wide `--video-num-frames` (issue #2399), copied from
     /// [`ServerConfig::video_num_frames`].
     ///

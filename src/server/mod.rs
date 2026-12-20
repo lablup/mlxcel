@@ -209,6 +209,9 @@ pub use startup_notice::{StartupNotice, StartupNoticeLevel};
 pub use state::{AppState, BatchMetrics, Metrics, ModelMediaSupport};
 
 #[cfg(test)]
+mod cache_salt_debug_tests;
+
+#[cfg(test)]
 mod cache_salt_request_tests;
 
 #[cfg(test)]
@@ -235,6 +238,8 @@ mod llmjp_chat_template_tests;
 #[cfg(test)]
 mod max_tokens_route_tests;
 
+#[cfg(test)]
+mod muse_glimmer_15_template_tests;
 #[cfg(test)]
 mod muse_glimmer_template_tests;
 

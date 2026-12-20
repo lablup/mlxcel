@@ -911,7 +911,7 @@ speculative-eligible requests reach the burst under the default
 head the burst would serve skips the classic batched prefill (with classic
 rows active, queued rows keep the batched prefill so a run-to-completion burst
 per tick cannot hold their decode off), so equal-length queued DFlash requests
-run as one batched DFlash window on a target that runs batched, and a head the
+run as one batched DFlash window on a target that runs batched (Qwen 3.5, and Muse Glimmer since issue #4132, whose head takes the burst path whenever a window would engage even if its B = 1 burst would not), and a head the
 burst would only decline keeps the batched prefill. That window is not bitwise
 identical to the same requests served one at a time on Qwen 3.5: the leading
 dimension of the verify block changes which quantized-projection and SDPA

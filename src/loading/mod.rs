@@ -45,6 +45,7 @@ use mlxcel_core::weights::WeightMap;
 
 pub(crate) mod config_backed;
 mod materialize;
+pub(crate) mod muse_glimmer_fractional_q4;
 pub(crate) mod nonstandard;
 pub(crate) mod special;
 mod vlm;

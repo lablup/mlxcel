@@ -406,6 +406,18 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         SpeculativeTarget::rollback_partial(&self.text, caches, verify_out, accepted, block_size);
     }
 
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        SpeculativeTarget::rollback_partial_batched(
+            &self.text, caches, verify_out, accepted, block_size,
+        );
+    }
+
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
         SpeculativeTarget::concat_hidden_for_drafter(&self.text, verify_out)
     }

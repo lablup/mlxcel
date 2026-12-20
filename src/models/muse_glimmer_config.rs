@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use serde::Deserialize;
+
+use super::muse_glimmer_numerics::MuseNumerics;
 use serde_json::Value;
 
 pub const DEFAULT_IMAGE_TOKEN_ID: i32 = 200_092;
@@ -70,6 +72,14 @@ pub struct MuseGlimmerTextConfig {
     pub rope_parameters: Option<MuseRopeParameters>,
     #[serde(default)]
     pub quantization: Option<MuseQuantization>,
+    /// Keep the residual stream in FP32 (`residual_fp32: true`, as the
+    /// reference's `params.json` spells it). Glimmer 1.5 only.
+    #[serde(default)]
+    pub residual_fp32: bool,
+    /// The runtime numerics. 1.0 unless the loader read a Glimmer 1.5
+    /// `qat_quantization_spec.json` (issue #4129).
+    #[serde(skip)]
+    pub numerics: MuseNumerics,
 }
 
 /// The text decoder's `rope_parameters` block.
@@ -302,6 +312,21 @@ impl MuseGlimmerTextConfig {
             }
         }
         self.validated_sliding_window()?;
+        if self.residual_fp32 && !self.numerics.is_glimmer_1_5() {
+            return Err(
+                "Muse Glimmer residual_fp32 applies to the Glimmer 1.5 numerics only".to_string(),
+            );
+        }
+        if let Some(group) = self.numerics.kv_fq4_group_size
+            && (group <= 0 || group % 2 != 0 || !self.head_dim.is_multiple_of(group as usize))
+        {
+            // The K round trip splits each group across the rotary halves.
+            return Err(format!(
+                "Muse Glimmer K/V fake-quant group size {group} must be an even divisor of \
+                 head_dim {}",
+                self.head_dim
+            ));
+        }
         Ok(())
     }
 

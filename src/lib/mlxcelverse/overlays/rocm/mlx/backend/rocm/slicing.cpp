@@ -48,6 +48,16 @@ array compute_dynamic_offset(
     const Strides& strides,
     const std::vector<int>& axes,
     const Stream& s) {
+  // mlxcelverse (lablup/mlxcel#4157): the kernel reads indices[i] as flat
+  // storage, so a broadcast start index (data_size < size) or a transposed
+  // one would read past the buffer or in storage order. Mirror upstream
+  // CUDA: copy a non-row-contiguous index to a contiguous temporary first.
+  if (!indices.flags().row_contiguous) {
+    array copy = contiguous_copy_gpu(indices, s);
+    rocm::get_command_encoder(s).add_temporary(copy);
+    return compute_dynamic_offset(copy, strides, axes, s);
+  }
+
   Dtype dtype = indices.dtype();
   int nidx = axes.size();
 

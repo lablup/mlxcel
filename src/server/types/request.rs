@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::server::prompt_cache::{CacheSalt, CacheSaltError};
+use crate::server::prompt_cache::{CacheSalt, CacheSaltError, RedactCacheSalt};
 use crate::vision::processors::gemma4::{SUPPORTED_IMAGE_SOFT_TOKENS, validate_image_soft_tokens};
 
 /// Chat message role
@@ -1002,7 +1002,7 @@ pub struct ChatCompletionRequest {
     /// keys we currently recognize are read back out; unknown keys are
     /// silently ignored to match llama.cpp's lenient behavior.
     #[serde(default)]
-    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    pub extra_body: Option<RedactCacheSalt<serde_json::Map<String, serde_json::Value>>>,
 
     /// OpenAI-compatible prompt-cache key hint.
     ///
@@ -1186,7 +1186,7 @@ pub struct CompletionRequest {
     /// untyped so a non-object value stays ignored, as it was before this
     /// field existed.
     #[serde(default)]
-    pub extra_body: Option<serde_json::Value>,
+    pub extra_body: Option<RedactCacheSalt<serde_json::Value>>,
     /// OpenAI-compatible structured-output spec; see the
     /// matching field on [`ChatCompletionRequest`] for shape details.
     #[serde(default)]
@@ -1203,9 +1203,7 @@ impl CompletionRequest {
     pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
         crate::server::prompt_cache::cache_salt::resolve(
             self.cache_salt.as_ref(),
-            self.extra_body
-                .as_ref()
-                .and_then(serde_json::Value::as_object),
+            self.extra_body.as_ref().and_then(|body| body.as_object()),
         )
     }
 }
@@ -1218,10 +1216,10 @@ impl ChatCompletionRequest {
     pub fn merged_extra_body(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
         match (&self.extra_body, self.extra_body_fields.is_empty()) {
             (None, true) => None,
-            (Some(extra), true) => Some(extra.clone()),
+            (Some(extra), true) => Some(extra.0.clone()),
             (None, false) => Some(self.extra_body_fields.clone()),
             (Some(extra), false) => {
-                let mut merged = extra.clone();
+                let mut merged = extra.0.clone();
                 for (key, value) in &self.extra_body_fields {
                     merged.insert(key.clone(), value.clone());
                 }
@@ -1299,7 +1297,7 @@ impl ChatCompletionRequest {
     pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
         crate::server::prompt_cache::cache_salt::resolve(
             self.cache_salt.as_ref(),
-            self.extra_body.as_ref(),
+            self.extra_body.as_deref(),
         )
     }
 
@@ -1656,7 +1654,7 @@ pub struct NativeCompletionRequest {
     /// A nested `extra_body` object, read only for `extra_body.cache_salt`
     /// (vLLM-style callers). Untyped so a non-object value stays ignored.
     #[serde(default)]
-    pub extra_body: Option<serde_json::Value>,
+    pub extra_body: Option<RedactCacheSalt<serde_json::Value>>,
     /// Number of leading prompt tokens retained across a context shift
     /// (#1472). `-1` retains the whole initial prompt; absent falls back to
     /// the server's `--keep`. Read only when `--context-shift` is enabled.
@@ -1912,9 +1910,7 @@ impl NativeCompletionRequest {
     pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
         crate::server::prompt_cache::cache_salt::resolve(
             self.cache_salt.get()?,
-            self.extra_body
-                .as_ref()
-                .and_then(serde_json::Value::as_object),
+            self.extra_body.as_ref().and_then(|body| body.as_object()),
         )
     }
 

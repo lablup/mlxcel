@@ -1608,6 +1608,20 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
         startup.adapter_path.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter/--lora"
     );
+    // The Glimmer 1.5 assistant is a DFlash2 drafter (`DFlash2DraftModel`),
+    // not the DFlash assistant the round loop below drives (issue #4133).
+    if let Some(draft_model_path) = &startup.draft_model_path {
+        anyhow::ensure!(
+            !mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
+                draft_model_path
+            ),
+            "Muse Glimmer does not support DFlash2 drafters yet (architectures \
+             DFlash2DraftModel, such as meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} \
+             is one. Remove --draft-model/--model-draft to serve this model with classic \
+             decode",
+            draft_model_path.display()
+        );
+    }
     // The DFlash round loop below is wired for the VLM wrapper only; the
     // text-only Muse Glimmer model (a flat config or no vision tower, #2384)
     // has no speculative target arm, so refuse a drafter rather than accept
@@ -2502,6 +2516,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
             grammar: None,
             // Warmup is text-only; no image budget to override.
             image_soft_tokens: None,
+            cache_salt_seed: None,
             // Warmup carries no media, so the frame knobs never apply.
             video_num_frames: None,
             video_min_frames: None,

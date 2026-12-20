@@ -1301,9 +1301,11 @@ const MINICPM5_MAX_PARAMS_PER_CALL: usize = 1024;
 ///
 /// The chat template wraps parameter values containing `<`, `&` or a newline
 /// in `<![CDATA[...]]>`; the wrapper is stripped and the inner text kept
-/// verbatim. Values are typed against the request's tool schema through the
-/// same [`coerce_xml_param`] the other XML grammars use. Regions of the reply
-/// that hold calls are removed from `content`, leaving the prose around them.
+/// verbatim while XML entities outside CDATA decode (as ElementTree does
+/// upstream). Values are typed through [`minicpm5_parse_value`]: a declared
+/// `string` keeps the text, otherwise a JSON parse, then a Python-literal
+/// retry, then the text. Regions of the reply that hold calls are removed from
+/// `content`, leaving the prose around them.
 pub fn try_minicpm5(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
     let first = text.find(MINICPM5_FN_OPEN)?;
     let keep_content = content_is_read();
@@ -1394,18 +1396,10 @@ fn extract_minicpm5_parameters(body: &str, fn_schema: Option<&serde_json::Value>
         if param_name.is_empty() {
             continue;
         }
-        let trimmed = raw_value.trim();
-        let value = trimmed
-            .strip_prefix("<![CDATA[")
-            .and_then(|inner| inner.strip_suffix("]]>"));
-        let value = match value {
-            // CDATA content is the literal value the template wrapped, kept
-            // verbatim; an unwrapped value is trimmed like the other XML
-            // grammars.
-            Some(inner) => inner.to_string(),
-            None => trimmed.to_string(),
-        };
-        let json_value = coerce_xml_param(&value, kv_param_schema(fn_schema, &param_name));
+        // ElementTree decodes entities and CDATA and never strips text spaces;
+        // the upstream parser passes `param.text` through unchanged.
+        let value = minicpm5_value_text(raw_value);
+        let json_value = minicpm5_parse_value(&value, kv_param_schema(fn_schema, &param_name));
         pairs.push((param_name, json_value));
     }
 
@@ -1414,6 +1408,128 @@ fn extract_minicpm5_parameters(body: &str, fn_schema: Option<&serde_json::Value>
         map.insert(k, v);
     }
     serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// MiniCPM5 value typing, mirroring upstream `minicpm5._parse_value`: a declared
+/// `string` (or a list type that contains `string`) keeps the text; any other
+/// type is decoded with a JSON parse, then a Python-literal loosened parse, and
+/// finally kept as the text the model wrote.
+// Used by: extract_minicpm5_parameters
+fn minicpm5_parse_value(raw: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+    if let Some(schema) = schema {
+        let keeps_string = match schema.get("type") {
+            Some(serde_json::Value::String(t)) => t == "string",
+            Some(serde_json::Value::Array(items)) => {
+                items.iter().any(|v| v.as_str() == Some("string"))
+            }
+            _ => false,
+        };
+        if keeps_string {
+            return serde_json::Value::String(raw.to_string());
+        }
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        return value;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&kimi_k2_loosen_literal(raw)) {
+        return value;
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+/// Decode XML entities in a MiniCPM5 value and unwrap `<![CDATA[...]]>` with its
+/// content kept literal. Mirrors what ElementTree gives upstream: character
+/// references outside CDATA decode, CDATA content does not; text is not trimmed.
+// Used by: extract_minicpm5_parameters
+fn minicpm5_value_text(raw: &str) -> String {
+    const CDATA_OPEN: &str = "<![CDATA[";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        match rest.find(CDATA_OPEN) {
+            Some(idx) => {
+                out.push_str(&decode_xml_entities(&rest[..idx]));
+                let after = &rest[idx + CDATA_OPEN.len()..];
+                match after.find("]]>") {
+                    Some(end) => {
+                        out.push_str(&after[..end]);
+                        rest = &after[end + 3..];
+                    }
+                    None => {
+                        out.push_str(after);
+                        break;
+                    }
+                }
+            }
+            None => {
+                out.push_str(&decode_xml_entities(rest));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Decode the XML character entities an XML parser accepts (`&amp;`, `&lt;`,
+/// `&gt;`, `&quot;`, `&apos;`, `&#N;`, `&#xN;`). An unrecognized or unterminated
+/// reference stays literal. The scan looks only a bounded window past `&` so a
+/// run of bare ampersands stays linear.
+// Used by: minicpm5_value_text
+fn decode_xml_entities(text: &str) -> String {
+    const MAX_ENTITY_LEN: usize = 16;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        // The window ends on a char boundary (at most MAX_ENTITY_LEN bytes past
+        // `&`), so a multibyte value is never split.
+        let mut window_end = 0usize;
+        for (i, ch) in after.char_indices() {
+            if i > MAX_ENTITY_LEN {
+                break;
+            }
+            window_end = i + ch.len_utf8();
+            if ch == ';' {
+                break;
+            }
+        }
+        let window = &after[..window_end];
+        let decoded = window
+            .find(';')
+            .filter(|&end| end <= MAX_ENTITY_LEN)
+            .and_then(|end| xml_entity(&window[..end]).map(|ch| (ch, end)));
+        if let Some((ch, end)) = decoded {
+            out.push(ch);
+            rest = &after[end + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xml_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            let value = match digits
+                .strip_prefix('x')
+                .or_else(|| digits.strip_prefix('X'))
+            {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits.parse::<u32>().ok()?,
+            };
+            char::from_u32(value)
+        }
+    }
 }
 
 /// Maximum number of `<invoke>` blocks the MiniMax M2 parser will accept from a
@@ -1434,7 +1550,9 @@ const MINIMAX_M2_MAX_PARAMS_PER_CALL: usize = 1024;
 /// by: a `string`-typed parameter keeps its raw text (`02134` stays `"02134"`),
 /// an `integer`-typed one accepts a zero-fraction float literal, and a value
 /// that fits neither its declared type nor a JSON literal stays a string, so a
-/// call is never dropped. Without a schema the loose literal rules apply.
+/// call is never dropped. A parameter with no schema entry keeps the text the
+/// model wrote, except the bare `null` (upstream gives it the type
+/// `["string"]`).
 ///
 /// Mirrors the upstream Python rewrite in mlx-lm PR #1171 (commit 6d11468).
 pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
@@ -1613,7 +1731,11 @@ fn extract_minimax_parameters(body: &str, fn_schema: Option<&serde_json::Value>)
         let raw_value = raw_value.trim();
 
         if !param_name.is_empty() {
-            let json_value = coerce_xml_param(raw_value, kv_param_schema(fn_schema, &param_name));
+            let json_value = coerce_xml_param(
+                raw_value,
+                kv_param_schema(fn_schema, &param_name),
+                UntypedPolicy::KeepText,
+            );
             pairs.push((param_name, json_value));
         }
 
@@ -1629,6 +1751,19 @@ fn extract_minimax_parameters(body: &str, fn_schema: Option<&serde_json::Value>)
         map.insert(k, v);
     }
     serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// What [`coerce_xml_param`] does with a value whose parameter has no usable
+/// declared `type` (absent from `properties`, or a schema with no `type`).
+/// Mirrors the upstream mlx-vlm XML parsers each grammar is ported from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UntypedPolicy {
+    /// Keep the text the model wrote, except the bare `null` (MiniMax M2:
+    /// upstream gives an undeclared parameter the type `["string"]`).
+    KeepText,
+    /// Keep text, except that an untyped JSON object or array literal decodes
+    /// (Qwen3-Coder: upstream keeps scalars as text and decodes containers).
+    KeepTextExceptContainers,
 }
 
 /// Convert a raw XML parameter value to JSON using its declared schema.
@@ -1648,6 +1783,13 @@ fn extract_minimax_parameters(body: &str, fn_schema: Option<&serde_json::Value>)
 ///    `true` and `false`. The declaration is the basis the old schema-free
 ///    guess never had. Without it those words stay the strings the model wrote.
 ///
+/// A parameter with no usable declared `type` follows `policy`: MiniMax M2 and
+/// Qwen3-Coder keep the text the model wrote (Qwen3-Coder still decodes a
+/// JSON object or array literal), each matching its upstream parser. A
+/// declared `object`/`array` under Qwen3-Coder also accepts the Python dict
+/// literal the chat template renders, and keeps the raw text when neither
+/// parse succeeds, so a call is never dropped for being unparseable.
+///
 /// Everything else goes through the shared MiniMax M3 leaf coercion, so a
 /// `string`-typed parameter keeps its raw text and a numeric one is typed by
 /// its declaration. A value that fits neither its declared type nor a JSON
@@ -1656,8 +1798,12 @@ fn extract_minimax_parameters(body: &str, fn_schema: Option<&serde_json::Value>)
 /// The schema-free guesses this replaced are gone: `yes`/`on`, `no`/`off` and
 /// `none`/`nil` are now the strings the model wrote unless a `boolean`
 /// declaration says otherwise.
-// Used by: try_minimax_m2, try_qwen3_coder
-pub(super) fn coerce_xml_param(raw: &str, schema: Option<&serde_json::Value>) -> serde_json::Value {
+// Used by: try_minimax_m2, try_qwen3_coder, tool_calls::incremental
+pub(super) fn coerce_xml_param(
+    raw: &str,
+    schema: Option<&serde_json::Value>,
+    policy: UntypedPolicy,
+) -> serde_json::Value {
     let unmasked = crate::server::qwen4_output_markers::unmask_xml_param(raw);
     let raw = unmasked.as_ref();
     let declared = schema.and_then(minimax_m3_schema_type);
@@ -1671,7 +1817,47 @@ pub(super) fn coerce_xml_param(raw: &str, schema: Option<&serde_json::Value>) ->
     {
         return serde_json::Value::Bool(b);
     }
+    if declared.is_none() && !schema_names_allowed_values(schema) {
+        return match policy {
+            UntypedPolicy::KeepText => serde_json::Value::String(raw.to_string()),
+            UntypedPolicy::KeepTextExceptContainers if schema.is_some() => {
+                match serde_json::from_str(raw) {
+                    Ok(value @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                        value
+                    }
+                    _ => serde_json::Value::String(raw.to_string()),
+                }
+            }
+            UntypedPolicy::KeepTextExceptContainers => serde_json::Value::String(raw.to_string()),
+        };
+    }
+    if policy == UntypedPolicy::KeepTextExceptContainers
+        && matches!(declared, Some(M3Type::Object | M3Type::Array))
+    {
+        let value = minimax_m3_coerce_leaf(raw, schema);
+        if value.as_str() == Some(raw)
+            && let Some(schema) = schema
+            && let Some(parsed) = minimax_m3_typed_coerce(&kimi_k2_loosen_literal(raw), schema)
+        {
+            return parsed;
+        }
+        return value;
+    }
     minimax_m3_coerce_leaf(raw, schema)
+}
+
+/// Whether the schema constrains the value to listed members (`enum`, or an
+/// `anyOf`/`oneOf` alternative): those are explicit declarations the shared
+/// leaf coercion matches before any untyped-policy rule runs.
+// Used by: coerce_xml_param
+fn schema_names_allowed_values(schema: Option<&serde_json::Value>) -> bool {
+    let Some(schema) = schema else {
+        return false;
+    };
+    schema.get("enum").is_some_and(serde_json::Value::is_array)
+        || ["anyOf", "oneOf"]
+            .iter()
+            .any(|key| schema.get(*key).is_some_and(serde_json::Value::is_array))
 }
 
 /// Whether [`coerce_xml_param`] returns `raw` unchanged as a JSON string for
@@ -1762,7 +1948,10 @@ pub(super) const QWEN3_CODER_MAX_PARAMS_PER_CALL: usize = 1024;
 ///
 /// `tools` supplies the per-function JSON schema each parameter value is typed
 /// by, exactly as in [`try_minimax_m2`]: a `string`-typed parameter keeps its
-/// raw text rather than being guessed into a number or a boolean.
+/// raw text rather than being guessed into a number or a boolean. A parameter
+/// absent from `properties` keeps its text (only the bare `null` is null); an
+/// entry without a `type` additionally decodes a JSON object or array, and a
+/// declared `object`/`array` also accepts a Python dict literal.
 pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
     qwen3_coder_from(text, text.find("<function=")?, tools)
 }
@@ -2087,7 +2276,11 @@ fn extract_qwen_parameters(body: &str, fn_schema: Option<&serde_json::Value>) ->
         let raw_value = raw_value.trim();
 
         if !param_name.is_empty() {
-            let json_value = coerce_xml_param(raw_value, kv_param_schema(fn_schema, &param_name));
+            let json_value = coerce_xml_param(
+                raw_value,
+                kv_param_schema(fn_schema, &param_name),
+                UntypedPolicy::KeepTextExceptContainers,
+            );
             pairs.push((param_name, json_value));
         }
 
@@ -3906,7 +4099,7 @@ fn parse_kv_primary(
     tools: Option<&[Tool]>,
     tags: &KvGrammarTags,
 ) -> Option<ParsedToolCall> {
-    let name = body[..key_pos].trim();
+    let name = kv_call_name(body[..key_pos].trim());
     if name.is_empty() {
         return None;
     }
@@ -4088,6 +4281,21 @@ fn kv_call_from_shell(body: &str, tools: Option<&[Tool]>) -> Option<ParsedToolCa
         arguments,
         id: None,
     })
+}
+
+/// The name a key/value call block declares: everything before the first
+/// `<arg_key>`, with Laguna's `<function_name>...</function_name>` wrapper
+/// peeled off when present (poolside/Laguna templates render the name inside
+/// that tag).
+// Used by: parse_kv_primary
+fn kv_call_name(raw: &str) -> &str {
+    if let Some(inner) = raw
+        .strip_prefix("<function_name>")
+        .and_then(|rest| rest.strip_suffix("</function_name>"))
+    {
+        return inner.trim();
+    }
+    raw
 }
 
 /// Whether `name` is a plausible bare function identifier (letters, digits, `_`,
@@ -5254,16 +5462,16 @@ mod tests {
 
     #[test]
     fn minimax_m2_numeric_params() {
-        // From upstream test_parsers: multiply with numeric a and b
+        // Upstream gives a parameter with no schema entry the type `["string"]`,
+        // so numeric-looking text stays text unless the tool declares it.
         let text = "<invoke name=\"multiply\">\n<parameter name=\"a\">12234585</parameter>\n<parameter name=\"b\">48838483920</parameter>\n</invoke>";
         let result = try_minimax_m2(text, None).unwrap();
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].name, "multiply");
         let args: serde_json::Value =
             serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
-        // Numeric values must be coerced to numbers, not kept as strings
-        assert_eq!(args["a"], 12234585i64);
-        assert_eq!(args["b"], 48838483920i64);
+        assert_eq!(args["a"], "12234585");
+        assert_eq!(args["b"], "48838483920");
     }
 
     #[test]
@@ -5272,7 +5480,7 @@ mod tests {
         let result = try_minimax_m2(text, None).unwrap();
         let args: serde_json::Value =
             serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
-        assert_eq!(args["active"], true);
+        assert_eq!(args["active"], "true");
     }
 
     #[test]
@@ -5286,13 +5494,13 @@ mod tests {
 
     #[test]
     fn minimax_m2_json_object_param() {
+        // An undeclared M2 parameter is `["string"]` upstream, so a JSON-shaped
+        // object stays the text the model wrote.
         let text = "<invoke name=\"fn\">\n<parameter name=\"config\">{\"key\": \"val\", \"n\": 1}</parameter>\n</invoke>";
         let result = try_minimax_m2(text, None).unwrap();
         let args: serde_json::Value =
             serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
-        let config = &args["config"];
-        assert_eq!(config["key"], "val");
-        assert_eq!(config["n"], 1);
+        assert_eq!(args["config"], "{\"key\": \"val\", \"n\": 1}");
     }
 
     #[test]
@@ -6535,13 +6743,13 @@ mod tests {
 
     #[test]
     fn minimax_m3_schemaless_rule_does_not_reach_the_other_xml_grammars() {
-        // #1575 keeps the loose rules for an undeclared value in the grammars
-        // that share the fallback; only the MiniMax M3 path changed.
+        // #4086 gives the untyped value of Qwen3-Coder and MiniMax M2 the text
+        // the model wrote; GLM-4.7 and LongCat keep the loose rules.
         let tools = vec![m3_tool("other", zip_and_count_schema())];
         let qwen = try_qwen3_coder(&qwen_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
-        assert_eq!(xml_args(&qwen, 0)["zip"], 2134);
+        assert_eq!(xml_args(&qwen, 0)["zip"], "02134");
         let m2 = try_minimax_m2(&m2_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
-        assert_eq!(xml_args(&m2, 0)["zip"], 2134);
+        assert_eq!(xml_args(&m2, 0)["zip"], "02134");
         let glm = try_glm47(&glm_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
         assert_eq!(kv_args(&glm, 0)["zip"], 2134);
         let longcat = try_longcat(&longcat_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
@@ -7446,17 +7654,15 @@ mod tests {
     }
 
     #[test]
-    fn qwen3_coder_without_schema_uses_loose_rules() {
-        // A tool registered without `parameters` keeps the schema-free
-        // behaviour: numbers and booleans are guessed, `null` is null, and a
-        // word that is neither stays the string the model wrote.
+    fn qwen3_coder_without_schema_keeps_text() {
+        // A parameter absent from the action's `properties` (or with no tools
+        // at all) keeps the raw text the model wrote, except the bare `null`.
         let output = qwen_block(
             "f",
             &[
                 ("n", "5"),
                 ("flag", "true"),
                 ("val", "null"),
-                ("word", "yes"),
                 ("list", "[1, 2]"),
                 ("text", "plain words"),
             ],
@@ -7464,13 +7670,63 @@ mod tests {
         let tools = vec![schemaless_tool("f")];
         for tools in [None, Some(tools.as_slice())] {
             let args = xml_args(&try_qwen3_coder(&output, tools).unwrap(), 0);
-            assert_eq!(args["n"], 5);
-            assert_eq!(args["flag"], true);
+            assert_eq!(args["n"], "5");
+            assert_eq!(args["flag"], "true");
             assert_eq!(args["val"], serde_json::Value::Null);
-            assert_eq!(args["word"], "yes", "`yes` has no schema basis for true");
-            assert_eq!(args["list"], serde_json::json!([1, 2]));
+            assert_eq!(
+                args["list"], "[1, 2]",
+                "an absent parameter keeps even a JSON-looking literal as text"
+            );
             assert_eq!(args["text"], "plain words");
         }
+    }
+
+    #[test]
+    fn qwen3_coder_untyped_entries_parse_containers_and_declared_object_loosens_python() {
+        // A present `properties` entry with no `type` decodes JSON objects and
+        // arrays and keeps scalars as text. A declared `object` also accepts
+        // the Python dict literal the chat template renders.
+        let tools = vec![m3_tool(
+            "f",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "payload": {},
+                    "count": {},
+                    "cfg": {"type": "object"}
+                }
+            }),
+        )];
+        let output = qwen_block(
+            "f",
+            &[
+                ("payload", r#"{"a": 1}"#),
+                ("count", "3"),
+                ("cfg", "{'a': 1}"),
+            ],
+        );
+        let args = xml_args(&try_qwen3_coder(&output, Some(&tools)).unwrap(), 0);
+        assert_eq!(args["payload"], serde_json::json!({"a": 1}));
+        assert_eq!(args["count"], "3");
+        assert_eq!(args["cfg"], serde_json::json!({"a": 1}));
+    }
+
+    #[test]
+    fn qwen3_coder_unparseable_declared_object_keeps_the_call_and_raw_text() {
+        // Upstream raises and drops the call when a declared object literal
+        // does not parse; mlxcel keeps the call with the raw text.
+        let tools = vec![m3_tool(
+            "f",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"cfg": {"type": "object"}}
+            }),
+        )];
+        let output = qwen_block("f", &[("cfg", "{not an object}")]);
+        let result = try_qwen3_coder(&output, Some(&tools)).unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(xml_args(&result, 0)["cfg"], "{not an object}");
+        assert!(result.errors.is_empty());
     }
 
     #[test]
@@ -7646,9 +7902,9 @@ mod tests {
     }
 
     #[test]
-    fn minimax_m2_without_schema_uses_loose_rules() {
-        // The mirror of the Qwen3-Coder case, including the words that used to
-        // be guessed into booleans and null.
+    fn minimax_m2_without_schema_keeps_text() {
+        // An undeclared parameter takes upstream's `["string"]` type: the text
+        // the model wrote, except the bare `null`.
         let output = m2_block(
             "f",
             &[
@@ -7660,11 +7916,17 @@ mod tests {
             ],
         );
         let args = xml_args(&try_minimax_m2(&output, None).unwrap(), 0);
-        assert_eq!(args["n"], 5);
-        assert_eq!(args["flag"], true);
+        assert_eq!(args["n"], "5");
+        assert_eq!(args["flag"], "true");
         assert_eq!(args["val"], serde_json::Value::Null);
         assert_eq!(args["word"], "yes");
         assert_eq!(args["nil_word"], "none", "only `null` is null");
+
+        // A declared type keeps the coercion it had.
+        let tools = vec![m3_tool("f", zip_and_count_schema())];
+        let declared = m2_block("f", &[("n", "5")]);
+        let args = xml_args(&try_minimax_m2(&declared, Some(&tools)).unwrap(), 0);
+        assert_eq!(args["n"], 5);
     }
 
     #[test]
@@ -7737,8 +7999,8 @@ mod tests {
         let tools = vec![m3_tool("other", zip_and_count_schema())];
         let args = xml_args(&try_qwen3_coder(&output, Some(&tools)).unwrap(), 0);
         assert_eq!(
-            args["zip"], 2134,
-            "no schema for `f`, so the loose rules run"
+            args["zip"], "02134",
+            "no schema for `f`, so the text the model wrote is kept"
         );
     }
 
@@ -8182,7 +8444,7 @@ mod tests {
             "<function=f>\n<parameter=>x</parameter>\n<parameter=ok>1</parameter>\n</function>";
         let r = try_qwen3_coder(text, None).unwrap();
         let args: serde_json::Value = serde_json::from_str(&r.tool_calls[0].arguments).unwrap();
-        assert_eq!(args["ok"], 1);
+        assert_eq!(args["ok"], "1");
     }
 
     #[test]
