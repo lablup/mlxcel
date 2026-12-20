@@ -332,7 +332,9 @@ pub fn responses_request_to_chat_with_mcp(
         tool_choice,
         parallel_tool_calls: request.parallel_tool_calls,
         chat_template_kwargs: None,
-        extra_body: None,
+        // Only a nested `extra_body.cache_salt` is carried, so the chat
+        // request resolves and validates it under the Chat rule (#4106).
+        extra_body: crate::server::prompt_cache::cache_salt::nested_extra_body(&request.extra),
         prompt_cache_key: request.prompt_cache_key.clone(),
         cache_prompt: None,
         // The tenant salt (#4106) must survive translation, or the request

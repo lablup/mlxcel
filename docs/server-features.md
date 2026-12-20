@@ -169,10 +169,13 @@ off for everyone, and matches vLLM's request field of the same name:
 The salt partitions every reuse channel: dense and paged KV prefixes, model
 state snapshots, state checkpoints, next-turn warm-ups, the external prefix
 tier (`--external-prefix-dir`), and the stored reasoning that is echoed into
-later turns. `cache_salt` is read at the request root; on
-`/v1/chat/completions` a nested `extra_body.cache_salt` is accepted too. An
-empty string or `null` means no salt. A non-string value or a salt longer than
-256 bytes is refused with a 400, and the error does not quote the value. The
+later turns. `cache_salt` is read at the request root and, on all four
+endpoints, from a nested `extra_body.cache_salt` (the shape some vLLM callers
+send). The two spellings follow one rule everywhere: a non-empty root salt
+wins and the nested value is then not read; a root `""` or `null` counts as
+absent, so a nested salt applies. An empty string or `null` means no salt. A
+non-string value or a salt longer than 256 bytes, at either level, is refused
+with a 400, and the error does not quote the value. The
 salt is never logged, traced (including `MLXCEL_APC_TRACE`), exported as a
 metric label, or echoed in a response. `--no-prompt-cache` and
 `cache_prompt: false` still disable reuse whatever the salt says.
@@ -180,6 +183,15 @@ metric label, or echoed in a response. `--no-prompt-cache` and
 The salt partitions the cache; it is not an access-control token. Use a value
 that callers cannot choose for each other, such as one a router derives from
 the authenticated organization, team, or key.
+
+Routes that take no salt, such as the llama.cpp-style `/completion`, serve
+from the unsalted pool. That pool never reaches a salted prefix, so they cannot
+probe a salted tenant, but their own callers share it; a router that needs
+every caller isolated should send traffic only to the four salted endpoints.
+The salt does not hide aggregate activity: `/v1/cache/stats` and `/metrics`
+report engine-wide hit, entry, and byte counters, so expose them only to
+operators. The vision feature cache, which keeps post-projection image
+embeddings, is not partitioned by salt.
 
 ### External prefix tier
 

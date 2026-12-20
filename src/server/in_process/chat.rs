@@ -409,6 +409,10 @@ impl InProcessServer {
             anyhow::bail!(reason);
         }
         let live = state.live();
+        // Same resolution as the HTTP route (#4106): a nested
+        // `extra_body.cache_salt` counts, and a malformed one is an error
+        // rather than an unsalted request.
+        let cache_salt = request.resolve_cache_salt()?;
         let options = completion_options(
             &request,
             &state.config,
@@ -416,7 +420,7 @@ impl InProcessServer {
             crate::server::routes::chat::build_raw_prompt_cache_context(
                 state,
                 None,
-                request.cache_salt.as_ref(),
+                cache_salt.as_ref(),
             ),
         );
         let mut text = TurnText {

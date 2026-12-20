@@ -129,6 +129,11 @@ where
 /// The typed field is already validated; the nested value is untyped and is
 /// validated here, so a malformed salt is refused in either place instead of
 /// being dropped, which would put the caller in the shared, unsalted pool.
+///
+/// Precedence is the same on every endpoint: a non-empty root salt wins and
+/// the nested value is then not read at all. A root `""` or `null` counts as
+/// absent, so the nested value applies. This mirrors how the other
+/// `extra_body` aliases (`prompt_cache_key`, `cache_prompt`) resolve.
 pub fn resolve(
     typed: Option<&CacheSalt>,
     extra_body: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -140,6 +145,28 @@ pub fn resolve(
         Some(value) => CacheSalt::parse_json(value),
         None => Ok(None),
     }
+}
+
+/// Carry a nested `extra_body.cache_salt` out of a route's unrecognized-field
+/// capture (the flattened `extra` map of the Responses and Anthropic request
+/// types) into the `extra_body` of the chat request a translator builds.
+///
+/// The raw value is forwarded unvalidated on purpose: the chat request's
+/// [`resolve`] then applies the same root-wins precedence and the same
+/// validation (and request preparation the same 400) on every endpoint, so a
+/// nested salt is neither dropped nor read under a different rule. `None`
+/// when there is no nested `extra_body` object or it holds no `cache_salt`.
+pub fn nested_extra_body(
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let value = extra
+        .get("extra_body")?
+        .as_object()?
+        .get("cache_salt")?
+        .clone();
+    let mut carried = serde_json::Map::new();
+    carried.insert("cache_salt".to_string(), value);
+    Some(carried)
 }
 
 /// The 32-byte cache-identity seed derived from a [`CacheSalt`].

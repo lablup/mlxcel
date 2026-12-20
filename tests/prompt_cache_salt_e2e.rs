@@ -373,3 +373,133 @@ async fn no_prompt_cache_disables_reuse_regardless_of_salt() {
     }
     let _ = std::fs::remove_file(&server.log);
 }
+
+/// A nested `extra_body.cache_salt` is the same salt as the root field on every
+/// endpoint, not only Chat: a nested salt that was silently ignored would put
+/// that tenant in the shared unsalted pool. One precedence rule applies
+/// everywhere: a non-empty root salt wins over a nested one.
+#[tokio::test]
+#[ignore = "requires local model weights (qwen3-0.6b-4bit) and the mlxcel-server binary"]
+async fn nested_cache_salt_matches_root_on_every_endpoint() {
+    let client = mlxcel::http_tls::client_builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("client");
+    let Some(server) = start(&client, &["--prompt-cache-enabled=true"], "nested").await else {
+        return;
+    };
+    // Each endpoint gets its own pair of salts and its own question, so no
+    // endpoint can hit what another stored.
+    let cases: [(&str, &str, &str, fn(&str) -> Value); 4] = [
+        (
+            "/v1/chat/completions",
+            "nested-chat-4106-secret",
+            "other-chat-4106-secret",
+            |q| {
+                json!({"model": ALIAS, "max_tokens": 4, "temperature": 0.0,
+                   "messages": [{"role": "system", "content": system_prompt()},
+                                {"role": "user", "content": q}]})
+            },
+        ),
+        (
+            "/v1/completions",
+            "nested-cmpl-4106-secret",
+            "other-cmpl-4106-secret",
+            |q| {
+                json!({"model": ALIAS, "max_tokens": 2, "temperature": 0.0,
+                   "prompt": format!("{}{q}", system_prompt())})
+            },
+        ),
+        (
+            "/v1/responses",
+            "nested-resp-4106-secret",
+            "other-resp-4106-secret",
+            |q| {
+                json!({"model": ALIAS, "max_output_tokens": 4, "temperature": 0.0,
+                   "instructions": system_prompt(), "input": q})
+            },
+        ),
+        (
+            "/v1/messages",
+            "nested-msgs-4106-secret",
+            "other-msgs-4106-secret",
+            |q| {
+                json!({"model": ALIAS, "max_tokens": 4, "temperature": 0.0,
+                   "system": system_prompt(),
+                   "messages": [{"role": "user", "content": q}]})
+            },
+        ),
+    ];
+    for (path, salt, other, build) in cases {
+        let question = format!("Name one prime number for {path}.");
+        let hits = |body: Value| {
+            let client = &client;
+            let server = &server;
+            async move {
+                let before = stats_hits(client, server).await;
+                let (status, value) = post(client, server, path, &body).await;
+                assert_eq!(status, 200, "{path} failed: {value}");
+                stats_hits(client, server).await - before
+            }
+        };
+        let nested = |nested_salt: Value, root: Option<&str>| {
+            let mut body = build(&question);
+            body["extra_body"] = json!({ "cache_salt": nested_salt });
+            if let Some(root) = root {
+                body["cache_salt"] = json!(root);
+            }
+            body
+        };
+        // An unsalted copy of the prompt is stored first, so the nested
+        // request below would hit it if its salt were dropped. Its own hit
+        // count is not asserted: the chat-shaped endpoints share a system
+        // prompt, so it may reuse an earlier endpoint's unsalted prefix.
+        hits(build(&question)).await;
+        assert_eq!(
+            hits(nested(json!(salt), None)).await,
+            0,
+            "{path}: a nested salt must not reuse the unsalted prefix"
+        );
+        assert_eq!(
+            hits(with_salt(build(&question), Some(json!(salt)))).await,
+            1,
+            "{path}: the root spelling must hit what the nested spelling stored"
+        );
+        assert_eq!(
+            hits(nested(json!(other), Some(salt))).await,
+            1,
+            "{path}: a non-empty root salt wins over the nested one"
+        );
+        assert_eq!(
+            hits(nested(json!(other), None)).await,
+            0,
+            "{path}: another nested salt must miss"
+        );
+        let (status, value) = post(&client, &server, path, &nested(json!(7), None)).await;
+        assert_eq!(
+            status, 400,
+            "{path}: a malformed nested salt must be refused: {value}"
+        );
+        let (status, value) = post(
+            &client,
+            &server,
+            path,
+            &nested(json!("y".repeat(257)), None),
+        )
+        .await;
+        assert_eq!(
+            status, 400,
+            "{path}: an over-long nested salt must be refused"
+        );
+        assert!(
+            !value.to_string().contains("yyyy"),
+            "{path} echoed the salt"
+        );
+    }
+    let log = std::fs::read_to_string(&server.log).unwrap_or_default();
+    assert!(
+        !log.contains("4106-secret"),
+        "a nested salt leaked into the server log"
+    );
+    let _ = std::fs::remove_file(&server.log);
+}

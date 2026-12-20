@@ -1181,6 +1181,12 @@ pub struct CompletionRequest {
         deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
     )]
     pub cache_salt: Option<CacheSalt>,
+    /// A nested `extra_body` object some vLLM-style callers send. Read only
+    /// for `extra_body.cache_salt` (see [`Self::resolve_cache_salt`]); kept
+    /// untyped so a non-object value stays ignored, as it was before this
+    /// field existed.
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
     /// OpenAI-compatible structured-output spec; see the
     /// matching field on [`ChatCompletionRequest`] for shape details.
     #[serde(default)]
@@ -1188,6 +1194,20 @@ pub struct CompletionRequest {
     /// Sampling parameters (flattened)
     #[serde(flatten)]
     pub params: SamplingParams,
+}
+
+impl CompletionRequest {
+    /// Resolve the request's `cache_salt` (issue #4106) under the same rule as
+    /// [`ChatCompletionRequest::resolve_cache_salt`]: the typed root field,
+    /// else a nested `extra_body.cache_salt`, which is validated here.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.as_ref(),
+            self.extra_body
+                .as_ref()
+                .and_then(serde_json::Value::as_object),
+        )
+    }
 }
 
 impl ChatCompletionRequest {

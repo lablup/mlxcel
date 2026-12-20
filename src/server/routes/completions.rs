@@ -172,10 +172,20 @@ pub async fn completions(
     headers: HeaderMap,
     request: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
-    let request = match super::parse_json_request(request) {
+    let mut request = match super::parse_json_request(request) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    // Resolve a nested `extra_body.cache_salt` once, under the Chat rule
+    // (#4106), and keep only the resolved value: everything below reads
+    // `request.cache_salt`. A malformed nested salt is a 400, never dropped
+    // into the shared unsalted pool. The message does not quote the value.
+    match request.resolve_cache_salt() {
+        Ok(salt) => request.cache_salt = salt,
+        Err(err) => {
+            return ErrorResponse::new(err.to_string(), "invalid_request_error").into_response();
+        }
+    }
     let prompt = match request.prompt.single_prompt() {
         Ok(prompt) => prompt.to_owned(),
         Err(message) => {
