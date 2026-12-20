@@ -507,6 +507,14 @@ std::unique_ptr<MlxArray> slice_update_dynamic(const MlxArray& src,
                                                const MlxArray& start,
                                                rust::Slice<const int32_t> axes);
 
+// Dynamic-start slice: the slice_size block of a at the offsets in the int
+// array start, along axes (the DynamicSlice primitive). Offsets are clamped to
+// where the block fits. Test-only entry point.
+std::unique_ptr<MlxArray> slice_dynamic(const MlxArray& a,
+                                        const MlxArray& start,
+                                        rust::Slice<const int32_t> axes,
+                                        rust::Slice<const int32_t> slice_size);
+
 // Argmax along axis
 std::unique_ptr<MlxArray> argmax(const MlxArray& a, int32_t axis, bool keepdims);
 

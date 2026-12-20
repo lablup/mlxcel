@@ -112,12 +112,19 @@ __global__ void gather_general_kernel(
       }
 
       int32_t axis = axes[i];
-      IdxT idx_val = indices[i][idx_loc];
+      int64_t idx_val = static_cast<int64_t>(indices[i][idx_loc]);
 
       // Handle negative indices
       if (idx_val < 0) {
         idx_val += src_shape[axis];
       }
+      // mlxcelverse (lablup/mlxcel#4157): clamp the slice start so the whole
+      // slice stays inside the source (XLA gather "clip"). MLX leaves an
+      // out-of-range index undefined; unclamped it read arbitrary device
+      // memory. The op layer guarantees slice_sizes[axis] <= src_shape[axis]
+      // whenever the output is non-empty, so the upper bound is >= 0.
+      idx_val = min(max(idx_val, int64_t(0)),
+                    int64_t(src_shape[axis] - slice_sizes[axis]));
 
       src_loc += idx_val * src_strides[axis];
     }
@@ -147,6 +154,10 @@ __global__ void gather_rows_kernel(
   if (r < 0) {
     r += src_dim0;
   }
+  // mlxcelverse (lablup/mlxcel#4157): clamp to a valid row (see
+  // gather_general_kernel). src_dim0 >= 1 here: an empty source never has a
+  // non-empty full-row gather.
+  r = min(max(r, int64_t(0)), int64_t(src_dim0) - 1);
   const T* srow = src + r * static_cast<int64_t>(row_size);
   T* orow = out + row * static_cast<int64_t>(row_size);
   for (uint32_t e = threadIdx.x; e < row_size; e += blockDim.x) {
@@ -191,10 +202,14 @@ __global__ void gather_axis_kernel(
     }
 
     // Get index value and handle negative indices
-    IdxT idx_val = idx[idx_loc];
+    int64_t idx_val = static_cast<int64_t>(idx[idx_loc]);
     if (idx_val < 0) {
       idx_val += axis_size;
     }
+    // mlxcelverse (lablup/mlxcel#4157): clamp to [0, axis_size - 1] (see
+    // gather_general_kernel). GatherAxis::eval_gpu never launches this kernel
+    // for a zero-length source axis.
+    idx_val = min(max(idx_val, int64_t(0)), int64_t(axis_size) - 1);
 
     // Compute source location
     int64_t src_loc = idx_val * src_stride_axis;
@@ -250,9 +265,14 @@ __global__ void scatter_axis_kernel(
     }
 
     // Get index value and handle negative indices
-    IdxT idx_val = idx[idx_loc];
+    int64_t idx_val = static_cast<int64_t>(idx[idx_loc]);
     if (idx_val < 0) {
       idx_val += axis_size;
+    }
+    // mlxcelverse (lablup/mlxcel#4157): drop the write for an out-of-range
+    // index (XLA scatter "drop"). Clamping would overwrite a valid row.
+    if (idx_val < 0 || idx_val >= axis_size) {
+      continue;
     }
 
     // Compute update location
@@ -322,6 +342,7 @@ __global__ void scatter_general_kernel(
     }
   
     // Add index contributions
+    bool in_bounds = true;
     for (int i = 0; i < NIDX; ++i) {
       // Compute index location
       int64_t idx_loc = 0;
@@ -332,14 +353,24 @@ __global__ void scatter_general_kernel(
       }
       
       int32_t axis = axes[i];
-      IdxT idx_val = indices[i][idx_loc];
+      int64_t idx_val = static_cast<int64_t>(indices[i][idx_loc]);
       
       // Handle negative indices
       if (idx_val < 0) {
         idx_val += out_shape[axis];
       }
+      // mlxcelverse (lablup/mlxcel#4157): the update slice covers
+      // [idx_val, idx_val + slice_extent) along this axis; drop the write when
+      // that range leaves the output (XLA scatter "drop").
+      int32_t slice_extent =
+          (idx_ndim + axis < upd_ndim) ? upd_shape[idx_ndim + axis] : 1;
+      in_bounds = in_bounds && idx_val >= 0 &&
+          idx_val <= int64_t(out_shape[axis]) - slice_extent;
       
       out_loc += idx_val * out_strides[axis];
+    }
+    if (!in_bounds) {
+      continue;
     }
   
     // Compute update location
@@ -1057,6 +1088,16 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   array idx = index_dtype_needs_widening(inputs[1].dtype())
       ? widen_index_to_int32(inputs[1], encoder, s)
       : inputs[1];
+
+  // mlxcelverse (lablup/mlxcel#4157): take_along_axis does not reject a
+  // non-empty take from a zero-length axis, and no index can be clamped into
+  // an empty axis, so the output is zero-filled instead of read from nowhere.
+  if (out.size() != 0 && src.shape(axis_) == 0) {
+    array zero(0, out.dtype());
+    encoder.add_temporary(zero);
+    fill_gpu(zero, out, s);
+    return;
+  }
 
   out.set_data(mlx::core::rocm::malloc_async(out.nbytes(), encoder));
   if (out.size() == 0) {
