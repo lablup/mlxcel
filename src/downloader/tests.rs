@@ -422,7 +422,7 @@ fn anonymous_probe_clears_saved_hf_cache_token() {
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).expect("read request");
         *captured_for_thread.lock().expect("captured") =
@@ -494,7 +494,7 @@ fn anonymous_fd_download_sends_no_ambient_credentials_on_metadata_head_or_get() 
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
         for _ in 0..4 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -631,7 +631,7 @@ fn anonymous_fd_download_maps_metadata_status_without_publishing() {
         let addr = listener.local_addr().expect("addr");
         let endpoint = format!("http://{addr}");
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf).expect("read request");
             write!(
@@ -717,7 +717,7 @@ fn anonymous_fd_download_rejects_disconnect_truncation_before_publish() {
     };
     let server = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -885,7 +885,7 @@ fn fd_stream_enospc_writer_cleans_partial_without_publishing() {
     let addr = listener.local_addr().expect("addr");
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 1024];
         let _ = stream.read(&mut buf).expect("read request");
         let body = b"data";
@@ -951,7 +951,7 @@ fn anonymous_fd_download_rejects_metadata_without_weight_files_before_transfer()
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).expect("read request");
         captured_for_thread
@@ -1013,7 +1013,7 @@ fn anonymous_fd_download_rejects_same_size_checksum_mismatch_before_publish() {
     };
     let server = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
