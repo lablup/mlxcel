@@ -1992,15 +1992,17 @@ mod tests {
     }
 
     #[test]
-    fn qwen3_coder_single_call_multiple_params_with_type_coercion() {
+    fn qwen3_coder_single_call_multiple_params_keep_untyped_text() {
+        // A tool registered without `parameters` leaves `limit` and `fuzzy` as
+        // the text the model wrote (upstream Qwen3-Coder keeps untyped text).
         let output = "<tool_call><function=search><parameter=query>rust async</parameter><parameter=limit>5</parameter><parameter=fuzzy>true</parameter></function></tool_call>";
         let tools = vec![make_tool("search")];
         let result = parse_tool_calls(output, Some(&tools));
         assert!(result.has_tool_calls());
         let args = arg_obj(&result.tool_calls[0]);
         assert_eq!(args["query"], "rust async");
-        assert_eq!(args["limit"], 5); // coerced to integer
-        assert_eq!(args["fuzzy"], true); // coerced to boolean
+        assert_eq!(args["limit"], "5");
+        assert_eq!(args["fuzzy"], "true");
     }
 
     #[test]
@@ -2269,6 +2271,27 @@ mod tests {
                 parameters: Some(schema),
             },
         }
+    }
+
+    #[test]
+    fn parse_laguna_resolves_to_glm47_and_reads_the_function_name_tag() {
+        use std::str::FromStr;
+
+        assert_eq!(
+            ToolCallFormat::from_str("laguna"),
+            Ok(ToolCallFormat::Glm47)
+        );
+        assert_eq!(ToolCallFormat::Glm47.as_str(), "glm47");
+
+        let body = "<tool_call><function_name>set_config</function_name>\
+                    <arg_key>note</arg_key><arg_value>plain</arg_value></tool_call>";
+        let result = parse_tool_calls(body, None);
+        assert_eq!(result.format, Some(ToolCallFormat::Glm47));
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "set_config");
+        let args: serde_json::Value =
+            serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["note"], "plain");
     }
 
     #[test]

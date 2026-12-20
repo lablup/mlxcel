@@ -216,9 +216,11 @@ impl FromStr for ToolCallFormat {
             "kimi_k2" | "kimi-k2" => Ok(Self::KimiK2),
             "kimi_k3" | "kimi-k3" => Ok(Self::KimiK3),
             "pythonic" => Ok(Self::Pythonic),
-            "glm47" | "glm4.7" | "glm-4.7" => Ok(Self::Glm47),
+            "glm47" | "glm4.7" | "glm-4.7" | "laguna" => Ok(Self::Glm47),
             "longcat" => Ok(Self::Longcat),
-            "minicpm5" | "minicpm5_moe" | "minicpm5-moe" => Ok(Self::MiniCPM5),
+            "minicpm5" | "minicpm5_moe" | "minicpm5-moe" | "minicpm_5" | "minicpm-5" => {
+                Ok(Self::MiniCPM5)
+            }
             "deepseek_v4" | "deepseek-v4" | "dsml" => Ok(Self::DeepSeekV4),
             _ => Err(()),
         }
