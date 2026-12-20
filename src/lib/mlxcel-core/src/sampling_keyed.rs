@@ -178,9 +178,9 @@ pub(crate) fn single_key(draw: KeyedDraw) -> UniquePtr<MlxArray> {
 /// keeps its argmax; such a block consumes nothing from the global key
 /// sequence either way.
 ///
-/// Used by: the MTP verify forwards (`Gemma4MtpTargetAdapter::verify_tokens`
-/// and `verify_tokens_per_row` in the root crate, which every
-/// `*_mtp_target` verify calls)
+/// Used by: the MTP verify forwards in the root crate
+/// (`Gemma4MtpTargetAdapter::verify_tokens`, which every `*_mtp_target`
+/// linear verify calls, and the batched Gemma 4 MTP verify)
 #[must_use]
 pub fn keyed_block_tokens(
     logits: &MlxArray,

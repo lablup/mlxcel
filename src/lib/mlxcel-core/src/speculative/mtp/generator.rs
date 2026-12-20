@@ -1043,10 +1043,10 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // verify forward is shape-identical to a classic decode step, so
         // its wall-clock is the measured classic step time the policy's
         // measured-cost estimator divides by. A probe emits exactly one
-        // greedy token (the walk over an empty draft returns the target
-        // argmax), so temperature-0 output stays byte-identical to
-        // classic decode. Probes are recorded separately from the
-        // speculative aggregates below.
+        // target token (the walk over an empty draft returns the target's
+        // argmax, or its keyed draw for a keyed request, #4154), the token
+        // classic decode picks from the same logits. Probes are recorded
+        // separately from the speculative aggregates below.
         let is_probe = state.probes_remaining > 0;
         // [#3425] The classic-decode fallback picks this round's width; at
         // width 1 it runs classic steps instead of a round. Before a drafted
@@ -1089,6 +1089,11 @@ impl<T: MtpTarget> MtpGenerator<T> {
                 tracing::info!(
                     block_size = self.block_size,
                     "MTP is drafting trees this session (MLXCEL_MTP_TREE)"
+                );
+            } else if draws_keyed(sampling) {
+                tracing::info!(
+                    "MLXCEL_MTP_TREE is set but this request takes the keyed draw (#4154), \
+                     which the tree verify does not carry; staying on the chain path"
                 );
             } else {
                 tracing::warn!(
