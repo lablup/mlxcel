@@ -178,28 +178,40 @@ fn owned_copy_releases_the_parent_slab() {
         last
     };
 
-    let base = mlxcel_core::memory::active_memory();
-    let view = make_last();
-    let pinned = mlxcel_core::memory::active_memory().saturating_sub(base);
-    assert!(
-        pinned >= slab_bytes,
-        "a slice pins its parent ({pinned} bytes held)"
-    );
-    let copy = owned_copy(&view);
-    assert_eq!(mlxcel_core::array_shape(&copy), vec![1, 1, vocab]);
-    assert_eq!(
-        mlxcel_core::array_dtype(&copy),
-        mlxcel_core::array_dtype(&view)
-    );
-    assert_eq!(
-        mlxcel_core::array_to_raw_bytes(&copy),
-        mlxcel_core::array_to_raw_bytes(&view)
-    );
-    drop(view);
-    let held = mlxcel_core::memory::active_memory().saturating_sub(base);
-    assert!(
-        held < slab_bytes / 4,
-        "the owned row must not keep the {slab_bytes}-byte slab ({held} bytes held)"
+    // Process-wide active memory also moves with MLX tests that do not take
+    // the guard and run in parallel, so one reading can be off by whatever
+    // they allocate or free meanwhile. Each attempt measures the two claims
+    // over the shortest windows that contain them (building the slice, and
+    // dropping the view while the copy lives); the property is
+    // deterministic, so it holds when any attempt reads both claims cleanly,
+    // while the bit-for-bit copy check runs on every attempt.
+    let mut readings = Vec::new();
+    for _ in 0..8 {
+        let base = mlxcel_core::memory::active_memory();
+        let view = make_last();
+        let pinned = mlxcel_core::memory::active_memory().saturating_sub(base);
+        let copy = owned_copy(&view);
+        mlxcel_core::eval(&copy);
+        assert_eq!(mlxcel_core::array_shape(&copy), vec![1, 1, vocab]);
+        assert_eq!(
+            mlxcel_core::array_dtype(&copy),
+            mlxcel_core::array_dtype(&view)
+        );
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&copy),
+            mlxcel_core::array_to_raw_bytes(&view)
+        );
+        let before_drop = mlxcel_core::memory::active_memory();
+        drop(view);
+        let released = before_drop.saturating_sub(mlxcel_core::memory::active_memory());
+        drop(copy);
+        if pinned >= slab_bytes && released >= slab_bytes * 3 / 4 {
+            return;
+        }
+        readings.push((pinned, released));
+    }
+    panic!(
+        "a slice must pin its {slab_bytes}-byte parent and dropping it must free the parent while the owned row lives; (pinned, freed) bytes per attempt: {readings:?}"
     );
 }
 

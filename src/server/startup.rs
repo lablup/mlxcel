@@ -1402,7 +1402,9 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // used by CLI prompt expansion (#1166). The list itself lives next to
     // `get_model_type` so the CLI's `--video` handling reads the same one
     // (issue #1322).
-    let video_native = crate::models::model_type_has_native_video(model_type);
+    // Muse Glimmer 1.5 declares a video processor and takes video natively
+    // (issue #4131); 1.0 shares the model type and declares none.
+    let video_native = crate::models::model_has_native_video(model_type, model_path);
     if video_native {
         tracing::info!(
             "model_type={:?}: enabling native video_url content block support",
@@ -1431,11 +1433,9 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // new VLM gains the fallback the day it lands, and gated on
     // `!video_native` so a family that grows a real temporal path silently
     // stops using the substitute rather than doing both.
-    // Muse Glimmer is the one exclusion: the CLI refuses `--video` for it by
-    // name (`validate_muse_glimmer_cli_unsupported_options`), and admitting
-    // the clip on the HTTP boundary alone would leave the two fronts
-    // disagreeing about the same checkpoint. Lift both guards together when
-    // the family is qualified for multi-image prompts.
+    // Muse Glimmer is the one exclusion: 1.5 takes video natively (above), and
+    // the CLI refuses `--video` on 1.0 (`validate_muse_glimmer_cli_unsupported_options`),
+    // so the HTTP boundary refuses it there too rather than sending frames.
     let video_frames_fallback = multimodal
         && !video_native
         && !matches!(

@@ -4096,6 +4096,26 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
+    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // two-plane patch kernel, mixed with images in prompt order.
+    if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
+        if video_knobs != video::VideoFrameKnobs::default()
+            || videos.iter().any(|resolved| resolved.fps.is_some())
+        {
+            tracing::warn!(
+                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
+                 frames); per-video fps and the frame-count options are ignored"
+            );
+        }
+        return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
+            glimmer,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+        );
+    }
+
     // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
     // group's source timestamp, sharing the image placeholder id.
     if let LoadedModel::Glm5NextVLM(glm) = model {

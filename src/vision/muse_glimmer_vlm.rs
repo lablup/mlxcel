@@ -33,12 +33,16 @@ use crate::models::{MuseGlimmerConfig, MuseGlimmerTextWrapper};
 use super::encoders::muse_glimmer::MuseGlimmerVisionTower;
 use super::encoders::muse_glimmer_fusion::MuseGlimmerVisionFusion;
 use super::processors::muse_glimmer::MuseGlimmerImageProcessor;
+use super::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
 
 pub struct MuseGlimmerVlmModel {
     pub text: MuseGlimmerTextWrapper,
     pub vision_tower: MuseGlimmerVisionTower,
     pub vision_fusion: MuseGlimmerVisionFusion,
     pub image_processor: MuseGlimmerImageProcessor,
+    /// The 1.5 video processor; `None` for checkpoints without one (1.0),
+    /// which refuse video (issue #4131).
+    pub video_processor: Option<MuseGlimmerVideoProcessor>,
     image_token_id: i32,
     video_token_id: i32,
     pad_token_id: i32,
@@ -70,6 +74,7 @@ impl MuseGlimmerVlmModel {
             vision_tower,
             vision_fusion,
             image_processor,
+            video_processor: None,
             image_token_id: config.image_token_id.unwrap_or(DEFAULT_IMAGE_TOKEN_ID),
             video_token_id: config.video_token_id.unwrap_or(DEFAULT_VIDEO_TOKEN_ID),
             pad_token_id: DEFAULT_PAD_TOKEN_ID,
@@ -112,9 +117,15 @@ impl MuseGlimmerVlmModel {
         self.pad_token_id
     }
 
+    /// Attach the checkpoint's video processor (issue #4131).
+    pub fn with_video_processor(mut self, video: Option<MuseGlimmerVideoProcessor>) -> Self {
+        self.video_processor = video;
+        self
+    }
+
     pub fn reject_video_inputs(&self) -> Result<(), String> {
         Err(format!(
-            "Muse Glimmer VLM does not support video inputs yet; token id {} is reserved only for fail-closed prompt validation",
+            "this Muse Glimmer checkpoint declares no video processor; video token id {} is reserved for Glimmer 1.5 video",
             self.video_token_id
         ))
     }

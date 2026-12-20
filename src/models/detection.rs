@@ -714,6 +714,19 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
     )
 }
 
+/// [`model_type_has_native_video`] for one checkpoint: Muse Glimmer shares a
+/// model type between 1.0 and 1.5, and only a checkpoint that declares the
+/// 1.5 video processor takes video natively (issue #4131). The server's media
+/// detection and both CLI video decisions read this.
+#[must_use]
+pub fn model_has_native_video(model_type: ModelType, model_path: &Path) -> bool {
+    model_type_has_native_video(model_type)
+        || (model_type == ModelType::MuseGlimmerVLM
+            && crate::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
+                model_path,
+            ))
+}
+
 /// `true` when the family loads as a vision-language model, so image content
 /// can reach a vision tower.
 ///

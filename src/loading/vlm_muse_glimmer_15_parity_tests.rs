@@ -263,3 +263,120 @@ fn glimmer_15_vision_encoder_matches_the_reference_on_non_square_images() {
         );
     }
 }
+
+fn read_fixture(path: &str) -> Fixture {
+    serde_json::from_str(
+        &std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap(),
+    )
+    .unwrap()
+}
+
+fn to_f32(array: &mlxcel_core::MlxArray) -> Vec<f32> {
+    let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&array);
+    mlxcel_core::array_to_raw_bytes(&array)
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Multi-image prompts (issue #4131): both fixture images encoded in one tower
+/// call match the reference image by image, so images do not attend across
+/// each other.
+#[test]
+#[ignore = "loads models/muse-glimmer-1.5-30b-int4; run with --ignored"]
+fn glimmer_15_multi_image_batch_matches_each_image_alone() {
+    let _guard = mlx_test_guard();
+    let Some(dir) = model_dir() else {
+        return;
+    };
+    let fixture = read_fixture(FIXTURE);
+    let (config, weights, processor) = load_vision(&dir);
+    let images: Vec<_> = fixture
+        .cases
+        .iter()
+        .map(|case| glimmer15_image(case.height, case.width))
+        .collect();
+    let tower =
+        MuseGlimmerVisionTower::from_packed_weights(&weights, &config.vision_config).unwrap();
+    let fusion = MuseGlimmerVisionFusion::from_weights(&weights, &config).unwrap();
+    let (pixels, grids) = processor.preprocess_with_grid(&images);
+    let features = fusion
+        .forward(&tower.forward(&pixels, &grids).unwrap(), &grids)
+        .unwrap();
+    let values = to_f32(&features);
+    let mut offset = 0;
+    for case in &fixture.cases {
+        let len = case.row_projections.len() * case.hidden;
+        let got = agreement(case, &values[offset..offset + len]);
+        eprintln!(
+            "batched {}x{}: worst projection error {:.2e}",
+            case.height, case.width, got.worst_projection
+        );
+        assert!(got.worst_projection < PROJECTION_TOLERANCE);
+        assert!(got.worst_cosine > 0.99999);
+        offset += len;
+    }
+    assert_eq!(offset, values.len());
+}
+
+const VIDEO_FIXTURE: &str = "tests/fixtures/muse_glimmer_1_5/video_pair_reference.json";
+
+/// The second synthetic frame: the image pattern shifted right by `shift`.
+fn shifted_frame(height: u32, width: u32, shift: u32) -> DynamicImage {
+    let image = RgbImage::from_fn(width, height, |x, y| {
+        let xs = x + shift;
+        let r = xs * 255 / (width - 1 + shift);
+        let g = y * 255 / (height - 1);
+        let b = ((xs / 28 + y / 20) % 3) * 90 + (xs * y) % 37;
+        image::Rgb([r as u8, g as u8, b as u8])
+    });
+    DynamicImage::ImageRgb8(image)
+}
+
+/// One video pair (issue #4131) against the reference's
+/// `precompute_video_inputs` + encoder (FP32, `enable_video`): both frames in
+/// the two temporal slots, 2x2 pooling, then the image fusion.
+#[test]
+#[ignore = "loads models/muse-glimmer-1.5-30b-int4; run with --ignored"]
+fn glimmer_15_video_pair_matches_the_reference() {
+    use crate::vision::muse_glimmer_vlm_video::pool_2x2_mean;
+    use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+
+    let _guard = mlx_test_guard();
+    let Some(dir) = model_dir() else {
+        return;
+    };
+    let fixture = read_fixture(VIDEO_FIXTURE);
+    let case = &fixture.cases[0];
+    let (config, weights, processor) = load_vision(&dir);
+    let video = MuseGlimmerVideoProcessor::from_model_dir(&dir, &processor)
+        .unwrap()
+        .unwrap();
+    let (h, w) = (case.height, case.width);
+    assert_eq!(video.frame_size(h, w), (h, w));
+    let values = video.pair_pixel_values(
+        &processor,
+        &shifted_frame(h, w, 0),
+        &shifted_frame(h, w, 7),
+        h,
+        w,
+    );
+    let (gh, gw) = ((h / 14) as i32, (w / 14) as i32);
+    let pixels = mlxcel_core::from_slice_f32(&values, &[gh * gw, 2 * 3 * 14 * 14]);
+    let tower =
+        MuseGlimmerVisionTower::from_packed_weights(&weights, &config.vision_config).unwrap();
+    let fusion = MuseGlimmerVisionFusion::from_weights(&weights, &config).unwrap();
+    let pooled = pool_2x2_mean(&tower.forward(&pixels, &[(1, gh, gw)]).unwrap(), gh, gw).unwrap();
+    let features = fusion.forward(&pooled, &[(1, gh / 2, gw / 2)]).unwrap();
+    let values = to_f32(&features);
+    assert_eq!(values.len(), case.row_projections.len() * case.hidden);
+    assert_eq!(case.row_projections.len(), video.pair_tokens(h, w));
+    let got = agreement(case, &values);
+    eprintln!(
+        "video pair {w}x{h}: worst projection error {:.2e}, worst sampled cosine {:.8}",
+        got.worst_projection, got.worst_cosine
+    );
+    assert!(got.worst_projection < PROJECTION_TOLERANCE);
+    assert!(got.worst_cosine > 0.99999);
+}
