@@ -40,6 +40,7 @@ pub use super::muse_glimmer_config::{
     MuseGlimmerTextConfig, MuseGlimmerVisionConfig,
 };
 pub(crate) use super::muse_glimmer_layers::{MuseGlimmerDecoderLayer, MuseRmsNorm};
+use super::muse_glimmer_numerics::{MuseLinear, MuseNumerics};
 
 /// DFlash speculative-decoding target hooks (issue #1343): the verify
 /// forward with residual-stream capture, the trim rollback over the mixed
@@ -55,7 +56,7 @@ pub struct MuseGlimmerTextModel {
     embed_norm: MuseRmsNorm,
     layers: Vec<MuseGlimmerDecoderLayer>,
     norm: MuseRmsNorm,
-    lm_head: UnifiedLinear,
+    lm_head: MuseLinear,
     sliding_cache_window: i32,
     hidden_size: usize,
     vocab_size: usize,
@@ -63,6 +64,7 @@ pub struct MuseGlimmerTextModel {
     suppressed_token_ids: Vec<i32>,
     output_multiplier: f32,
     final_logit_softcapping: Option<f32>,
+    numerics: MuseNumerics,
 }
 
 impl MuseGlimmerTextModel {
@@ -89,7 +91,7 @@ impl MuseGlimmerTextModel {
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let mut h = match input_embeddings {
-            Some(embeds) => mlxcel_core::copy(embeds),
+            Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
             None => self.embed_input_ids(input_ids),
         };
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -164,7 +166,10 @@ impl MuseGlimmerTextModel {
             config.group_size(),
             config.bits(),
         )?;
-        let embed_norm = MuseRmsNorm::no_weight(config.rms_norm_eps);
+        // 1.5 rounds the FP32 embedding lookup once, to the residual dtype.
+        let numerics = config.numerics;
+        let embed_norm =
+            MuseRmsNorm::no_weight_rounded(config.rms_norm_eps, numerics.post_norm_dtype());
         let sliding_cache_window = config.validated_sliding_window()?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -177,15 +182,18 @@ impl MuseGlimmerTextModel {
                 sliding_cache_window,
             )?);
         }
-        let norm = MuseRmsNorm::standard(
+        let norm = MuseRmsNorm::with_numerics(
             get_weight_copy(weights, &format!("{model_prefix}.norm.weight"))?,
             config.rms_norm_eps,
+            false,
+            numerics.pre_norm_dtype(),
         );
-        let lm_head = UnifiedLinear::from_weights(
+        let lm_head = MuseLinear::lm_head_from_weights(
             weights,
             lm_head_prefix,
             config.group_size(),
             config.bits(),
+            numerics,
         )?;
 
         Ok(Self {
@@ -201,6 +209,7 @@ impl MuseGlimmerTextModel {
             suppressed_token_ids,
             output_multiplier: config.output_multiplier,
             final_logit_softcapping: config.final_logit_softcapping,
+            numerics,
         })
     }
 
@@ -210,13 +219,24 @@ impl MuseGlimmerTextModel {
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
         let mut config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+        let numerics = crate::loading::muse_glimmer_fractional_q4::prepare_glimmer_15_config(
+            model_dir,
+            &mut config_value,
+        )
+        .map_err(|err| err.to_string())?;
         inherit_muse_text_quantization(&mut config_value)?;
-        let config: MuseGlimmerConfig = serde_json::from_value(config_value)
+        let mut config: MuseGlimmerConfig = serde_json::from_value(config_value)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let weights = crate::loading::normalize_muse_glimmer_weights(
+        let mut weights = crate::loading::normalize_muse_glimmer_weights(
             crate::models::load_text_weights(model_dir, None)?,
         )
         .map_err(|err| err.to_string())?;
+        if let Some(numerics) = numerics {
+            config.text_config.numerics = numerics;
+            weights =
+                crate::loading::muse_glimmer_fractional_q4::convert_fractional_q4_weights(weights)
+                    .map_err(|err| err.to_string())?;
+        }
         crate::loading::ensure_supported_muse_weight_map(&weights, &config)
             .map_err(|err| err.to_string())?;
         let eos_token_ids = crate::loading::read_eos_token_ids(model_dir);
@@ -522,7 +542,7 @@ impl LanguageModel for MuseGlimmerTextWrapper {
     /// `final_logit_softcapping` behind it; those stay on the target's own
     /// verify logits.
     fn lm_head_module(&self) -> Option<UnifiedLinear> {
-        Some(self.model.lm_head.clone_shared())
+        Some(self.model.lm_head.inner().clone_shared())
     }
 
     fn reset_runtime_state(&self) {

@@ -332,6 +332,7 @@ pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
 pub(crate) mod muse_glimmer_layers;
+pub mod muse_glimmer_numerics;
 pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;

@@ -39,6 +39,9 @@ use crate::vision::muse_glimmer_vlm::MuseGlimmerVlmModel;
 use crate::vision::processors::muse_glimmer::MuseGlimmerImageProcessor;
 
 use super::{load_vlm_weights_common_filtered, read_sanitized_vlm_config};
+use crate::loading::muse_glimmer_fractional_q4::{
+    convert_fractional_q4_weights, prepare_glimmer_15_config,
+};
 
 pub(crate) const MUSE_GLIMMER_LANGUAGE_ROOT: &str = "model.language_model";
 pub(crate) const MUSE_GLIMMER_LM_HEAD_ROOT: &str = "lm_head";
@@ -71,6 +74,11 @@ pub(crate) fn load_muse_glimmer_text(model_path: &Path) -> Result<MuseGlimmerTex
         None,
         keep_muse_glimmer_text_weight,
     )?)?;
+    let weights = if config.text_config.numerics.is_glimmer_1_5() {
+        convert_fractional_q4_weights(weights)?
+    } else {
+        weights
+    };
     ensure_supported_muse_weight_map(&weights, &config)?;
     let text_model = build_muse_glimmer_text_from_weights(
         &weights,
@@ -95,6 +103,12 @@ fn keep_muse_glimmer_text_weight(key: &str) -> bool {
 #[allow(dead_code)]
 pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimmerVlmModel> {
     let config = parse_muse_glimmer_config(model_path)?;
+    if config.text_config.numerics.is_glimmer_1_5() {
+        return Err(anyhow::anyhow!(
+            "Muse Glimmer 1.5 loads as a text-only model: its vision encoder (packed \
+             INT4/INT8 tower, ij position grid) is not supported yet (issue #4130)"
+        ));
+    }
     ensure_supported_muse_vlm_config(&config)?;
     if model_path.join("model.safetensors.index.json").exists() {
         let _ = read_muse_weight_inventory_from_index(model_path)?;
@@ -117,9 +131,14 @@ pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimm
 
 pub(crate) fn parse_muse_glimmer_config(model_path: &Path) -> Result<MuseGlimmerConfig> {
     let (_config_str, mut full_config) = read_sanitized_vlm_config(model_path)?;
+    let numerics = prepare_glimmer_15_config(model_path, &mut full_config)?;
     inherit_muse_text_quantization(&mut full_config).map_err(anyhow::Error::msg)?;
-    serde_json::from_value(full_config)
-        .map_err(|e| anyhow::anyhow!("Failed to parse Muse Glimmer config.json: {}", e))
+    let mut config: MuseGlimmerConfig = serde_json::from_value(full_config)
+        .map_err(|e| anyhow::anyhow!("Failed to parse Muse Glimmer config.json: {}", e))?;
+    if let Some(numerics) = numerics {
+        config.text_config.numerics = numerics;
+    }
+    Ok(config)
 }
 
 pub(crate) fn build_muse_glimmer_vlm_from_weights(

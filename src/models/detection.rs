@@ -1119,6 +1119,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "minimax" | "minimax_m2" => Ok(ModelType::MiniMax),
         "minimax_m3" => Ok(ModelType::MiniMaxM3),
         "minimax_m3_vl" => Ok(ModelType::MiniMaxM3VL),
+        // The Glimmer 1.5 packed INT4 release loads text-only until its
+        // vision encoder lands (#4129, #4130).
+        "muse_glimmer" if crate::loading::muse_glimmer_fractional_q4::declares_fractional_q4(v) => {
+            Ok(ModelType::MuseGlimmer)
+        }
         // A flat text-only config (mlx-lm, no `vision_config`) or a checkpoint
         // without vision tower weights is the text model (#2384).
         "muse_glimmer" => detect_text_or_vlm_by_weights(

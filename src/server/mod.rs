@@ -236,6 +236,8 @@ mod llmjp_chat_template_tests;
 mod max_tokens_route_tests;
 
 #[cfg(test)]
+mod muse_glimmer_15_template_tests;
+#[cfg(test)]
 mod muse_glimmer_template_tests;
 
 #[cfg(test)]
