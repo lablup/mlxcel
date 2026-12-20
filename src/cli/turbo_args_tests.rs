@@ -574,3 +574,56 @@ fn fp8_cache_type_pair_resolves_and_mixed_pairs_are_rejected() {
     );
     assert_eq!(KVCacheMode::Fp8E4m3.dense_storage_mode(), KVCacheMode::Fp16);
 }
+
+/// `q4` (alias `q4_gs32`) selects the 4-bit group-32 store on both sides
+/// together; a mixed pair or a single side names the rule (issue #4134).
+#[test]
+fn q4_cache_type_pair_resolves_and_mixed_pairs_are_rejected() {
+    for (k, v) in [("q4", "q4"), ("q4_gs32", "q4"), ("Q4", "q4_gs32")] {
+        assert_eq!(
+            resolve_kv_cache_mode(Some(k), Some(v), None).unwrap(),
+            KVCacheMode::Q4,
+            "{k}/{v}"
+        );
+    }
+    assert_eq!(
+        resolve_kv_cache_mode(None, None, Some("q4")).unwrap(),
+        KVCacheMode::Q4
+    );
+    for (k, v) in [
+        (Some("q4"), Some("f16")),
+        (Some("f16"), Some("q4")),
+        (Some("q4"), None),
+        (Some("int8"), Some("q4")),
+    ] {
+        let err = resolve_kv_cache_mode(k, v, None).unwrap_err();
+        assert!(
+            err.contains("--cache-type-k") && err.contains("--cache-type-v"),
+            "{k:?}/{v:?}: {err}"
+        );
+    }
+    assert_eq!(
+        KVCacheMode::Q4.to_string().parse::<KVCacheMode>().unwrap(),
+        KVCacheMode::Q4
+    );
+}
+
+/// `q4` is kept on a Muse Glimmer directory and falls back to fp16 with a
+/// warning on every other family, including one whose config has no readable
+/// family (issue #4134).
+#[test]
+fn q4_resolves_per_family_from_the_model_directory() {
+    let dir = model_dir_with_type("muse_glimmer");
+    assert_eq!(
+        resolve_effective_kv_cache_mode(KVCacheMode::Q4, dir.path()),
+        (KVCacheMode::Q4, None)
+    );
+    let dir = model_dir_with_type("llama");
+    let (mode, warning) = resolve_effective_kv_cache_mode(KVCacheMode::Q4, dir.path());
+    assert_eq!(mode, KVCacheMode::Fp16);
+    assert!(warning.is_some_and(|w| w.contains("q4")));
+    let empty = tempfile::tempdir().expect("tempdir");
+    let (mode, warning) = resolve_effective_kv_cache_mode(KVCacheMode::Q4, empty.path());
+    assert_eq!(mode, KVCacheMode::Fp16);
+    assert!(warning.is_some());
+}
