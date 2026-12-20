@@ -433,6 +433,7 @@ fn every_enum_variant_configs() -> Vec<ServerConfig> {
         KVCacheMode::Turbo4,
         KVCacheMode::Turbo4Delegated,
         KVCacheMode::Fp8E4m3,
+        KVCacheMode::Q4,
     });
     let serving_modes = every_variant!(ServingMode {
         ServingMode::Hybrid,

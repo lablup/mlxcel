@@ -239,8 +239,11 @@ Implemented VLM variants include:
   wired. Speculative decoding runs on `mlxcel-server` with the published
   DFlash assistant drafter (`meta-models/Muse-Glimmer-30B-assistant`,
   `model_type: muse_glimmer_assistant`) on text-only requests at B = 1; see the
-  speculative decoding table below. Unsupported paths are video, quantized
-  vision-tower weights, Turbo/INT8 KV quantization, any other drafter
+  speculative decoding table below. `--kv-cache-mode q4` stores the global
+  layers' K/V as affine 4-bit with groups of 32 and keeps the sliding layers
+  FP16, as `muse-inference` does on Metal (see `docs/turbo-kv-cache.md`, "Q4
+  global layers on Muse Glimmer"); FP16 stays the default. Unsupported paths
+  are video, quantized vision-tower weights, Turbo/INT8 KV quantization, any other drafter
   (MTP or a non-Muse DFlash-family drafter), LoRA/adapters, TP, PP,
   XLA/IREE/OpenXLA, and distributed/disaggregated serving. Quantization
   support is checkpoint-format specific; the pinned mlx-community affine-Q4

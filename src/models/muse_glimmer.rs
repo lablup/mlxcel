@@ -39,6 +39,7 @@ pub use super::muse_glimmer_config::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_PAD_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, MuseGlimmerConfig,
     MuseGlimmerTextConfig, MuseGlimmerVisionConfig,
 };
+use super::muse_glimmer_kv_modes::MuseKvModes;
 pub(crate) use super::muse_glimmer_layers::{MuseGlimmerDecoderLayer, MuseRmsNorm};
 
 /// DFlash speculative-decoding target hooks (issue #1343): the verify
@@ -63,6 +64,9 @@ pub struct MuseGlimmerTextModel {
     suppressed_token_ids: Vec<i32>,
     output_multiplier: f32,
     final_logit_softcapping: Option<f32>,
+    /// Injected per-layer KV modes: Q4 global layers under
+    /// `--kv-cache-mode q4` (issue #4134).
+    kv_modes: MuseKvModes,
 }
 
 impl MuseGlimmerTextModel {
@@ -133,14 +137,21 @@ impl MuseGlimmerTextModel {
     pub fn make_muse_caches(&self) -> Vec<MuseCache> {
         self.layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(idx, layer)| {
                 if layer.use_sliding {
                     MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window))
                 } else {
-                    MuseCache::Standard(KVCache::new())
+                    MuseCache::Standard(KVCache::new_with_mode(self.layer_kv_mode(idx)))
                 }
             })
             .collect()
+    }
+
+    /// The KV mode layer `layer_idx` stores under the injected table.
+    pub(crate) fn layer_kv_mode(&self, layer_idx: usize) -> KVCacheMode {
+        self.kv_modes
+            .layer_mode(layer_idx, self.layers[layer_idx].use_sliding)
     }
 
     pub fn from_weights(
@@ -201,6 +212,7 @@ impl MuseGlimmerTextModel {
             suppressed_token_ids,
             output_multiplier: config.output_multiplier,
             final_logit_softcapping: config.final_logit_softcapping,
+            kv_modes: MuseKvModes::new(config.head_dim as i32),
         })
     }
 
@@ -297,7 +309,8 @@ impl MuseGlimmerTextWrapper {
     fn build_layer_state(model: &MuseGlimmerTextModel) -> Vec<LayerState> {
         Self::layer_kinds_for(model)
             .into_iter()
-            .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+            .enumerate()
+            .map(|(idx, kind)| LayerState::new(&kind, model.layer_kv_mode(idx)))
             .collect()
     }
 
@@ -490,12 +503,25 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         result.ok_or_else(|| "Muse Glimmer forward: empty batch".to_string())
     }
 
-    /// No mode table: report the real storage so the server does not fall back to the configured
-    /// table (issue #2790). Every layer keeps an FP16 `KVCache` or `RotatingKVCache`.
+    /// Global layers store Q4 under an injected `q4` table and FP16 otherwise;
+    /// sliding layers always keep an FP16 ring (issue #4134).
+    fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
+        self.model.kv_modes.set(modes);
+        self.reset_fallback();
+    }
+
+    fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
+        self.model.kv_modes.injected()
+    }
+
+    /// The real storage of every layer, so the server neither falls back to
+    /// the configured table (issue #2790) nor counts a sliding layer as Q4.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
-        crate::models::model_owned::table_less_storage_modes(self.model.layers.len(), |_| {
-            LayerStateKind::Full
-        })
+        Some(
+            (0..self.model.layers.len())
+                .map(|idx| Some(self.model.layer_kv_mode(idx)))
+                .collect(),
+        )
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {

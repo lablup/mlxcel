@@ -26,6 +26,7 @@ Implementation entry points:
 | `turbo4-delegated` | `KVCacheMode::Turbo4Delegated` | Hot/cold split on the V side with packed cold storage. Validate speed on target hardware. |
 | `fp16+turbo3` / `turbo3-asym` / `turbo3` | `KVCacheMode::Turbo3Asym` | FP16 K, 3-bit TurboQuant V. More aggressive than Turbo4 V. |
 | `fp8` / `fp8_e4m3` | `KVCacheMode::Fp8E4m3` | FP8 E4M3 K and V in the server's paged KV pool, CUDA sm_89+ only (see [FP8 paged KV pool](#fp8-paged-kv-pool)). |
+| `q4` / `q4_gs32` | `KVCacheMode::Q4` | MLX affine 4-bit K and V, groups of 32, FP16 scale and zero point per group. Muse Glimmer global layers only (see [Q4 global layers on Muse Glimmer](#q4-global-layers-on-muse-glimmer)). |
 
 Symmetric Turbo3 is not exposed.
 
@@ -221,7 +222,13 @@ Some families do not use the homogeneous `&mut [KVCache]` slice handed to `forwa
 
 Attention KV caches owned by Gemma 3, AFMoE, Gemma 4 text/VLM/Unified, Qwen 3.5 text/MoE/VLM, Qwen3-Next, Bailing MoE Linear, LFM2/LFM2-VL, LFM3, and the regular-attention arms of Llama 4 use the injected mode for their layer index and fall back to FP16 only when no table is available. Recurrent, convolutional, and gated-delta state is not a KV tensor and remains unchanged. For families that donate full model-state snapshots, a snapshot carries the quantized state of an attention layer in `int8`, `fp16+turbo4` and `turbo4`, so prompt-cache prefix reuse works under those modes (#3250). A sliding-window layer is judged by what its ring stores, not by the configured mode: it holds plain rows under every mode except `fp16+turbo4` on a window that is a multiple of 32, where its packed V is stored too. `turbo4-delegated` and `fp16+turbo3` on a full-attention layer are still not stored. For those the server warns once at startup that prefix reuse is disabled for the model, naming the mode, and each skipped donation is counted as `kv_mode_not_snapshotable` in `GET /v1/cache/stats` and `mlxcel_prompt_cache_reject_total`. An empty quantized layer, such as a KV-shared layer that never populates its own cache, is skipped without an error. The mode is still applied to live attention layers and reported as the effective mode.
 
-Llama 4 `ChunkedKVCache` layers remain FP16. They do not yet have quantized sidecar storage, and the wrapper warns once when a non-FP16 table would otherwise apply to those chunked layers. Muse Glimmer still rejects non-FP16 modes at startup rather than silently running a partial mode.
+Llama 4 `ChunkedKVCache` layers remain FP16. They do not yet have quantized sidecar storage, and the wrapper warns once when a non-FP16 table would otherwise apply to those chunked layers. Muse Glimmer accepts `fp16` and `q4` and rejects every other quantized mode at startup rather than silently running a partial mode.
+
+### Q4 global layers on Muse Glimmer
+
+`--kv-cache-mode q4` (or `--cache-type-k q4 --cache-type-v q4`) stores the K and V of Muse Glimmer's global (full-attention) layers in the layout `muse-inference` uses by default on Metal, `q4_gs32_zpf16`: MLX affine 4 bits, groups of 32 coordinates, one FP16 scale and one FP16 zero point per group (issue #4134). At head dim 128 that is 80 bytes per token per head for each of K and V against 256 for FP16, 31%. The sliding layers keep their FP16 2048-token rings, so the saving grows with context: on Glimmer 1.0 (13 global layers, 2 KV heads) the global KV is 13 KiB per token at FP16 and 4.1 KiB at Q4.
+
+Rows are quantized as they are appended and the live window is dequantized for attention, so the attention kernels and the sampled logits path are unchanged. The mode is per layer: the resolved table reaches every cache builder of the family (the server's scheduler-owned state, the CLI state and the DFlash verify caches), and a global layer stores Q4 when its entry is `q4`. Prompt-cache snapshots carry the Q4 rows and their scale sidecars (mode tag 7) and restore only into a Q4 layer; the DFlash rollback trims a Q4 layer logically, like FP16. Every other family resolves `q4` to FP16 with a warning, because nothing has measured it there.
 
 ## WHT head-dimension constraint
 

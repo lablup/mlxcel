@@ -72,6 +72,10 @@ pub struct TurboKvCacheArgs {
     ///                      tail + packed turbo cold body. Targets >= 97% of
     ///                      FP16 decode speed at 4K and >= 95% at 16K on
     ///                      M5 Max.
+    ///   q4                 MLX affine 4-bit K and V, groups of 32, fp16 scale
+    ///                      and zero point (alias: q4_gs32). Pass it on both
+    ///                      sides. Muse Glimmer global layers only; sliding
+    ///                      layers stay fp16 and other families use fp16.
     ///
     /// When only one of --cache-type-k / --cache-type-v is specified, the
     /// other side defaults to fp16. Takes precedence over --kv-cache-mode
@@ -105,7 +109,13 @@ pub struct TurboKvCacheArgs {
     ///
     /// Sets both K and V to the same mode. Accepted values: fp16 (default),
     /// int8, fp16+turbo4 (alias turbo4-asym), fp16+turbo3 (alias
-    /// turbo3-asym / turbo3), turbo4 (alias turbo4-sym), turbo4-delegated.
+    /// turbo3-asym / turbo3), turbo4 (alias turbo4-sym), turbo4-delegated,
+    /// q4 (alias q4_gs32).
+    ///
+    /// q4 stores K and V as MLX affine 4 bits with groups of 32 and an fp16
+    /// scale and zero point per group, about 31% of the fp16 bytes. Only Muse
+    /// Glimmer takes it, on its global (full-attention) layers; its sliding
+    /// layers stay fp16. Other families fall back to fp16 with a warning.
     ///
     /// When --cache-type-k or --cache-type-v are also supplied, the split
     /// flags win and this flag is ignored (with a warning).
@@ -380,7 +390,7 @@ fn cache_type_error(option: &str, value: &str) -> String {
 /// Not all combinations are supported. Returns an error with a human-readable
 /// message when the pair is unsupported.
 fn map_kv_modes_to_cache_mode(k: KVCacheMode, v: KVCacheMode) -> Result<KVCacheMode, String> {
-    use KVCacheMode::{Fp8E4m3, Fp16, Int8, Turbo3Asym, Turbo4, Turbo4Asym, Turbo4Delegated};
+    use KVCacheMode::{Fp8E4m3, Fp16, Int8, Q4, Turbo3Asym, Turbo4, Turbo4Asym, Turbo4Delegated};
     match (k, v) {
         (Fp16, Fp16) => Ok(Fp16),
         (Fp8E4m3, Fp8E4m3) => Ok(Fp8E4m3),
@@ -391,6 +401,8 @@ fn map_kv_modes_to_cache_mode(k: KVCacheMode, v: KVCacheMode) -> Result<KVCacheM
              (got {other} on the other side)"
         )),
         (Int8, Int8) => Ok(Int8),
+        // Affine 4-bit K and V (issue #4134): both sides or neither.
+        (Q4, Q4) => Ok(Q4),
         // Asymmetric: FP16 K + Turbo4 V → Turbo4Asym (covers turbo4-asym input on V side)
         (Fp16, Turbo4Asym) | (Fp16, Turbo4) => Ok(Turbo4Asym),
         // Symmetric: Turbo4 K + Turbo4 V → Turbo4 (allowlist-gated inside mlxcel-core)
@@ -410,6 +422,7 @@ fn map_kv_modes_to_cache_mode(k: KVCacheMode, v: KVCacheMode) -> Result<KVCacheM
              supported pairs:\n  \
              fp16   / fp16              -> fp16 (default)\n  \
              int8   / int8              -> int8\n  \
+             q4     / q4                -> q4 (Muse Glimmer global layers)\n  \
              fp16   / turbo4            -> fp16+turbo4 (Turbo4Asym)\n  \
              fp16   / turbo4-asym       -> fp16+turbo4 (Turbo4Asym)\n  \
              turbo4 / turbo4            -> turbo4 (symmetric, allowlist-gated)\n  \
@@ -515,11 +528,20 @@ pub fn resolve_effective_kv_cache_mode(
     requested: KVCacheMode,
     model_path: &Path,
 ) -> (KVCacheMode, Option<String>) {
+    // Q4 is opt-in per family (issue #4134): a model whose family cannot be
+    // read is refused by the same rule an unknown family is.
+    let unknown_family = || {
+        if requested == KVCacheMode::Q4 {
+            resolve_kv_cache_mode_for_model(requested, "")
+        } else {
+            (requested, None)
+        }
+    };
     let Some(config) = read_config(model_path) else {
-        return (requested, None);
+        return unknown_family();
     };
     let Some(model_type) = kv_rules_model_type(&config) else {
-        return (requested, None);
+        return unknown_family();
     };
     let (effective, warning) = resolve_kv_cache_mode_for_model(requested, &model_type);
     if let Some(reason) = dsa_key_slot_refusal(&config, &model_type, effective) {

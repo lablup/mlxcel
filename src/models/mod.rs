@@ -331,6 +331,7 @@ pub(crate) mod mtp_verify_subop_survey;
 pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
+pub(crate) mod muse_glimmer_kv_modes;
 pub(crate) mod muse_glimmer_layers;
 pub mod nanbeige;
 pub mod nanochat;

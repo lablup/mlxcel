@@ -1656,12 +1656,16 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
             );
         }
     }
+    // `q4` stores the global layers as affine 4-bit and keeps the sliding
+    // layers FP16 (issue #4134); the other quantized modes are not wired.
     anyhow::ensure!(
-        startup.kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
-            && !startup.batch_kv_quant.is_enabled(),
+        matches!(
+            startup.kv_cache_mode,
+            mlxcel_core::cache::KVCacheMode::Fp16 | mlxcel_core::cache::KVCacheMode::Q4
+        ) && !startup.batch_kv_quant.is_enabled(),
         "Muse Glimmer VLM does not support INT8/Turbo KV cache modes or batch KV \
-         quantization because it owns mixed sliding/full caches; use fp16 KV cache \
-         mode and leave --kv-bits 0"
+         quantization because it owns mixed sliding/full caches; use --kv-cache-mode \
+         fp16 or q4 and leave --kv-bits 0"
     );
     anyhow::ensure!(
         startup.tp_size == 1,
