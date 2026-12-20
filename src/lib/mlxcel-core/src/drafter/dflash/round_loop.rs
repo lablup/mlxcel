@@ -1274,7 +1274,10 @@ impl DFlashGenerator {
 /// This argmax is raw: it applies no token bias. The round loop's verify
 /// step applies the request's bias before calling it (issue #350; Muse
 /// Glimmer suppresses its multimodal placeholder ids and runs this loop,
-/// issue #4132), so a suppressed id cannot win a verify position.
+/// issue #4132), so a suppressed id cannot win a verify position. The
+/// classic steps in `classic_steps.rs` still call it raw; they run only for a
+/// target that declares every verify width exact, which no target with a
+/// suppressed-id set does today.
 pub(super) fn argmax_logits_to_array(logits: &MlxArray, seq_len: i32) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     debug_assert!(shape.len() == 3, "expected [1, seq_len, vocab] logits");

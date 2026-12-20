@@ -321,7 +321,7 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    fn probe_long_context(&self) -> Option<usize> {
+    pub(super) fn probe_long_context(&self) -> Option<usize> {
         self.make_muse_caches()
             .iter()
             .any(|cache| matches!(cache, MuseCache::Rotating(_)))

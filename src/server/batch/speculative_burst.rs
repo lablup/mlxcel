@@ -3220,7 +3220,7 @@ where
 /// ([`DFlashTargetModel::supports_batched`]): LFM2 DSpark (issue #1339) is
 /// B = 1 only, so its windows decline here and their rows are served
 /// classically. Muse Glimmer runs batched (issue #4132) at its own width
-/// ([`DFlashTargetModel::batched_verify_width`]) behind its per-row batched
+/// ([`DFlashTargetModel::batched_verify_widths`]) behind its per-row batched
 /// probe ([`DFlashTargetModel::batched_exactness_allows`]).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,

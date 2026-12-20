@@ -209,7 +209,10 @@ fn owned_copy_releases_the_parent_slab() {
 fn batched_probe_runs_on_the_synthetic_model() {
     let _guard = mlx_test_guard();
     let model = spec_model(WINDOW);
-    let verdict = model.probe_batched_block_chain_exactness_at(2, 4, &[8, 6]);
+    // The gate's draw plan, the past-window draw included, as the B = 1 probe.
+    let lengths = draws::prompt_lengths(8, 2, model.probe_long_context());
+    assert_eq!(lengths.last(), Some(&draws::past_window(WINDOW)));
+    let verdict = model.probe_batched_block_chain_exactness_at(2, 4, &lengths);
     assert!(
         !matches!(verdict, BlockChainExactness::NotRun(_)),
         "{verdict:?}"

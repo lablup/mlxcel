@@ -325,7 +325,14 @@ impl MuseGlimmerTextModel {
             return true;
         }
         mtp_exactness_gate(self.batched_probe_key(batch, block_size), || {
-            let lengths = vec![BATCHED_PROBE_PROMPT_LEN; BATCHED_PROBE_DRAWS];
+            // The same draw plan as the B = 1 probe, the past-window draw
+            // included: the attention step, where the widths differ, reads
+            // the stacked rotating caches differently once they wrap.
+            let lengths = draws::prompt_lengths(
+                BATCHED_PROBE_PROMPT_LEN,
+                BATCHED_PROBE_DRAWS,
+                self.probe_long_context(),
+            );
             self.probe_batched_block_chain_exactness_at(batch, block_size, &lengths)
         })
     }
