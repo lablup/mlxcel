@@ -1978,13 +1978,16 @@ pub(crate) fn dflash_target_exactness_allows(
     draft_model_path: Option<&std::path::Path>,
 ) -> Option<bool> {
     let bs = block_size;
-    let requested_width_only = draft_model_path
-        .is_some_and(mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir);
+    // Read only on a Muse target, so no other family pays the config read.
+    let requested_width_only = || {
+        draft_model_path
+            .is_some_and(mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir)
+    };
     Some(match model {
-        LoadedModel::MuseGlimmerVLM(m) if requested_width_only => {
+        LoadedModel::MuseGlimmerVLM(m) if requested_width_only() => {
             m.text.dflash_exactness_allows(bs)
         }
-        LoadedModel::MuseGlimmer(m) if requested_width_only => m.dflash_exactness_allows(bs),
+        LoadedModel::MuseGlimmer(m) if requested_width_only() => m.dflash_exactness_allows(bs),
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m.exactness_allows(bs),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => m.exactness_allows(bs),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => m.exactness_allows(bs),
