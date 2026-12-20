@@ -611,5 +611,20 @@ fn a_keyed_step_replays_with_each_steps_own_keys() {
             "mixed={mixed}: the keyed row repeats across positions: {replayed:?}"
         );
     }
+    // An all-keyed step stages no key but still advances the host key
+    // stream, so the unkeyed rows of later steps draw what they would on main.
+    let next_word_after = |keyed: bool| {
+        ffi::random_seed(3650);
+        let mut graphs = DecodeGraphs::new(DecodeGraphMode::Structure, None);
+        for s in 0..8 {
+            if keyed {
+                keyed_step(&mut graphs, &buffers, &params, &draws(s, false)).expect("keyed step");
+            } else {
+                sampled_step(&mut graphs, &buffers, &params).expect("sampled step");
+            }
+        }
+        ffi::next_sample_key()
+    };
+    assert_eq!(next_word_after(true), next_word_after(false));
     assert_eq!(buffers.stats().unevaluated, 0);
 }
