@@ -266,11 +266,21 @@ pub fn smart_resize(height: u32, width: u32, factor: u32, max_tokens: usize) -> 
             best = Some(((h, w), cost));
         }
     }
+    // No candidate fits only when the scaled grid is under one cell tall or
+    // wide (an aspect above the cap), where the reference's `min` of an empty
+    // list raises. Keep the cap there instead: one cell on the short side and
+    // at most `max_tokens` cells on the long side, so an extreme strip cannot
+    // grow the vision sequence past the cap.
     let (grid_h, grid_w) = best.map(|(grid, _)| grid).unwrap_or_else(|| {
-        (
-            ideal_h.round_ties_even().max(1.0) as i64,
-            ideal_w.round_ties_even().max(1.0) as i64,
-        )
+        let cap = i64::try_from(max_tokens.max(1)).unwrap_or(i64::MAX);
+        let clamp = |ideal: f64| (ideal.round_ties_even().max(1.0) as i64).min(cap);
+        if ideal_h <= ideal_w {
+            let h = clamp(ideal_h);
+            (h, clamp(ideal_w).min(cap / h).max(1))
+        } else {
+            let w = clamp(ideal_w);
+            (clamp(ideal_h).min(cap / w).max(1), w)
+        }
     });
     let factor = i64::from(factor.max(1));
     (

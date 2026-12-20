@@ -88,6 +88,42 @@ fn smart_resize_matches_the_reference_grid_rule_and_tie_order() {
     }
 }
 
+/// A strip whose aspect is above the cap leaves no floor/ceil candidate (the
+/// reference's `min` raises). The grid must still hold the token cap, and no
+/// image size may overflow the shape math.
+#[test]
+fn smart_resize_holds_the_cap_for_extreme_sizes_and_aspects() {
+    let cases = [
+        (0, 0),
+        (1, 1),
+        (0, u32::MAX),
+        (u32::MAX, 0),
+        (1, u32::MAX),
+        (u32::MAX, 1),
+        (u32::MAX, u32::MAX),
+        (40, 200_000),
+        (200_000, 40),
+        (4, 1_000_000),
+    ];
+    for max_tokens in [1usize, 16, 4096] {
+        for factor in [1u32, 28] {
+            for (height, width) in cases {
+                let (h, w) = smart_resize(height, width, factor, max_tokens);
+                assert!(h >= factor && w >= factor, "{height}x{width}: {h}x{w}");
+                assert_eq!((h % factor, w % factor), (0, 0), "{height}x{width}");
+                let cells = u64::from(h / factor) * u64::from(w / factor);
+                assert!(
+                    cells <= max_tokens as u64,
+                    "{height}x{width} cap {max_tokens} factor {factor}: {h}x{w} is {cells} cells"
+                );
+            }
+        }
+    }
+    // The long side keeps the cap and the short side one cell.
+    assert_eq!(smart_resize(40, 200_000, 28, 4096), (28, 4096 * 28));
+    assert_eq!(smart_resize(200_000, 40, 28, 4096), (4096 * 28, 28));
+}
+
 #[test]
 fn grid_and_placeholder_counts_match_merge_size() {
     let p = processor();
