@@ -72,7 +72,7 @@ impl KVCacheMode {
     /// `val_scales` that every trim and slice must move with the rows.
     #[must_use]
     pub const fn uses_scale_sidecars(self) -> bool {
-        matches!(self, Self::Int8)
+        matches!(self, Self::Int8 | Self::Q4)
     }
 }
 

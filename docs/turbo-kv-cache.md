@@ -26,6 +26,7 @@ Implementation entry points:
 | `turbo4-delegated` | `KVCacheMode::Turbo4Delegated` | Hot/cold split on the V side with packed cold storage. Validate speed on target hardware. |
 | `fp16+turbo3` / `turbo3-asym` / `turbo3` | `KVCacheMode::Turbo3Asym` | FP16 K, 3-bit TurboQuant V. More aggressive than Turbo4 V. |
 | `fp8` / `fp8_e4m3` | `KVCacheMode::Fp8E4m3` | FP8 E4M3 K and V in the server's paged KV pool, CUDA sm_89+ only (see [FP8 paged KV pool](#fp8-paged-kv-pool)). |
+| `q4` / `q4_gs32` | `KVCacheMode::Q4` | 4-bit K and V, groups of 32, FP16 scale and FP16 zero point per group (`q4_gs32_zpf16`). Muse Glimmer global layers only; Glimmer 1.5 stores them this way by default (see [Q4 global layers on Muse Glimmer](#q4-global-layers-on-muse-glimmer)). |
 
 Symmetric Turbo3 is not exposed.
 
@@ -221,7 +222,30 @@ Some families do not use the homogeneous `&mut [KVCache]` slice handed to `forwa
 
 Attention KV caches owned by Gemma 3, AFMoE, Gemma 4 text/VLM/Unified, Qwen 3.5 text/MoE/VLM, Qwen3-Next, Bailing MoE Linear, LFM2/LFM2-VL, LFM3, and the regular-attention arms of Llama 4 use the injected mode for their layer index and fall back to FP16 only when no table is available. Recurrent, convolutional, and gated-delta state is not a KV tensor and remains unchanged. For families that donate full model-state snapshots, a snapshot carries the quantized state of an attention layer in `int8`, `fp16+turbo4` and `turbo4`, so prompt-cache prefix reuse works under those modes (#3250). A sliding-window layer is judged by what its ring stores, not by the configured mode: it holds plain rows under every mode except `fp16+turbo4` on a window that is a multiple of 32, where its packed V is stored too. `turbo4-delegated` and `fp16+turbo3` on a full-attention layer are still not stored. For those the server warns once at startup that prefix reuse is disabled for the model, naming the mode, and each skipped donation is counted as `kv_mode_not_snapshotable` in `GET /v1/cache/stats` and `mlxcel_prompt_cache_reject_total`. An empty quantized layer, such as a KV-shared layer that never populates its own cache, is skipped without an error. The mode is still applied to live attention layers and reported as the effective mode.
 
-Llama 4 `ChunkedKVCache` layers remain FP16. They do not yet have quantized sidecar storage, and the wrapper warns once when a non-FP16 table would otherwise apply to those chunked layers. Muse Glimmer still rejects non-FP16 modes at startup rather than silently running a partial mode.
+Llama 4 `ChunkedKVCache` layers remain FP16. They do not yet have quantized sidecar storage, and the wrapper warns once when a non-FP16 table would otherwise apply to those chunked layers. Muse Glimmer accepts `fp16` and `q4` and rejects every other quantized mode at startup rather than silently running a partial mode.
+
+### Q4 global layers on Muse Glimmer
+
+`--kv-cache-mode q4` (or `--cache-type-k q4 --cache-type-v q4`) stores the K and V of Muse Glimmer's global (full-attention) layers in the layout `muse-inference` uses by default on Metal, `q4_gs32_zpf16` (issue #4134). Per group of 32 coordinates, `scale = fp16(max((max - min) / 15, 2^-24))`, the zero point is `fp16(min / scale)`, a code is `clamp(rtne(x / scale - zero), 0, 15)` and it reads back as `(code + zero) * scale`. That is Glimmer 1.5's trained `kv_fake_quant` round trip, so on 1.5 the global layers store Q4 under every `--kv-cache-mode` and the cache performs the round trip the decoder would otherwise run as a separate step; K is stored in the reference's interleaved grouping, with Q permuted the same way so Q.K is unchanged. On 1.0 Q4 is opt-in and FP16 stays the default. At head dim 128 that is 80 bytes per token per head for each of K and V against 256 for FP16, 31%. The sliding layers keep their FP16 2048-token rings, so the saving grows with context: on Glimmer 1.0 (13 global layers, 2 KV heads) the global KV is 13 KiB per token at FP16 and 4.1 KiB at Q4.
+
+Rows are quantized as they are appended. A decode step or a verify block of up to 16 rows attends over the packed rows in place (`quantized_matmul` for the scores and for the value sum, one row per product so a verify block and the same tokens decoded one at a time agree bit for bit, which keeps the DFlash exactness probe meaningful); a prefill chunk dequantizes the window and runs the fused SDPA, and finishes each global layer's attention before the next layer is built so only one dequantized window is in flight. Dequantizing the window on every decode step was measured first and dropped: MLX keeps the dense windows of every global layer of two pipelined steps in flight, 3.3 GB at 128k tokens against the 1.2 GB the 4-bit rows save. The mode is per layer: the resolved table reaches every cache builder of the family (the server's scheduler-owned state, the CLI state and the DFlash verify caches), and a global layer stores Q4 when its entry is `q4`. Prompt-cache snapshots carry the Q4 rows and their scale sidecars (mode tag 7) and restore only into a Q4 layer; the DFlash rollback trims a Q4 layer logically, like FP16. Every other family resolves `q4` to FP16 with a warning, because nothing has measured it there.
+
+Measured on an M3 Ultra (512 GB) with `mlxcel-bench-decode --prompt-tokens N -n 64 --ignore-eos` (issue #4134). Resident global KV is computed from the layout; peak is MLX's high-water mark over prefill and decode, so it includes per-step transients.
+
+| Model, context | KV storage | Resident global KV | Prefill tok/s | Decode tok/s | MLX peak |
+|---|---|---|---|---|---|
+| Glimmer 1.0 4-bit, 32k | fp16 | 0.44 GB | 416.0 | 33.74 | 17.02 GB |
+| Glimmer 1.0 4-bit, 32k | `q4` | 0.14 GB | 416.0 | 32.91 | 16.76 GB |
+| Glimmer 1.0 4-bit, 128k | fp16 | 1.70 GB | 347.6 | 29.68 | 18.43 GB |
+| Glimmer 1.0 4-bit, 128k | `q4` | 0.53 GB | 347.8 | 26.46 | 18.90 GB |
+| Glimmer 1.5 INT4, 32k | fp16 + separate round trip (before) | 0.44 GB | 339.1 | 24.36 | 17.98 GB |
+| Glimmer 1.5 INT4, 32k | `q4` (default) | 0.14 GB | 338.0 | 23.69 | 17.70 GB |
+| Glimmer 1.5 INT4, 128k | fp16 + separate round trip (before) | 1.70 GB | 292.1 | 21.70 | 19.27 GB |
+| Glimmer 1.5 INT4, 128k | `q4` (default) | 0.53 GB | 292.2 | 18.42 | 18.47 GB |
+
+The resident saving is 69%. The peak saving is smaller, and on 1.0 at 128k the peak is 0.47 GB higher than FP16: the in-place decode keeps an f32 score matrix per global layer per step, and MLX holds those of two pipelined steps. A 16-row verify block at very long context builds a 16 times larger score matrix (about 2 GB per layer at 1M tokens on 1.5). Decode is 2% slower at 32k and 11% (1.0) to 15% (1.5) slower at 128k, partly because every step rebuilds f32 scales and biases for the whole buffer; a fused Q4 SDPA kernel would remove both costs.
+
+Greedy agreement, 200 tokens with reasoning shown over 11 prompts (8 short, two of about 14k tokens, one of about 29k): Glimmer 1.0 `q4` against fp16 matched none to the end (first divergence after 16 to 58 words, mean shared prefix 26%), with coherent text on both sides. Glimmer 1.5 `q4` against the build before this change matched the 29k-token prompt exactly and diverged on the others after 12 to 140 words (mean shared prefix 31%), at near ties such as "Show the steps" against "Show steps". Prefill on 1.5 reproduces the separate round trip bit for bit; decode attends over the f32 dequantized rows where the old path rounded K/V to the activation dtype first, which is the remaining difference. FP16 stays the default on 1.0.
 
 ## WHT head-dimension constraint
 

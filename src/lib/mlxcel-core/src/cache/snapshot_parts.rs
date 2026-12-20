@@ -77,7 +77,11 @@ pub const ROTATING_SIDECAR_FIELDS: [&str; 3] = ["v_packed", "v_norms", "v_rescal
 pub const fn kv_mode_is_snapshotable(mode: KVCacheMode) -> bool {
     matches!(
         mode,
-        KVCacheMode::Fp16 | KVCacheMode::Int8 | KVCacheMode::Turbo4Asym | KVCacheMode::Turbo4
+        KVCacheMode::Fp16
+            | KVCacheMode::Int8
+            | KVCacheMode::Turbo4Asym
+            | KVCacheMode::Turbo4
+            | KVCacheMode::Q4
     )
 }
 
@@ -160,6 +164,16 @@ const PER_TOKEN: Expect = Expect {
     last: Some(1),
     packed: false,
 };
+const Q4_ROWS: Expect = Expect {
+    dtype: Some(dtype::UINT32),
+    last: None,
+    packed: false,
+};
+const Q4_SIDECAR: Expect = Expect {
+    dtype: Some(dtype::FLOAT16),
+    last: None,
+    packed: false,
+};
 const PACKED: Expect = Expect {
     dtype: Some(dtype::UINT8),
     last: None,
@@ -217,6 +231,36 @@ fn packed_width_is_valid(width: i32) -> bool {
     width > 0 && width <= i32::MAX / 2 && u32::try_from(width * 2).is_ok_and(u32::is_power_of_two)
 }
 
+/// Check that each Q4 packed buffer describes a head dim that is a multiple
+/// of the group size and that its sidecar holds one scale and one bias per
+/// group. The packed and sidecar buffers are otherwise unconstrained in width,
+/// so a restore would dequantize a mismatched pair into garbage.
+fn validate_q4_widths(
+    pairs: &[(&str, Option<&MlxArray>, &str, Option<&MlxArray>)],
+) -> Result<(), String> {
+    for (rows_name, rows, side_name, side) in pairs {
+        let (Some(rows), Some(side)) = (rows, side) else {
+            continue;
+        };
+        let width = ffi::array_shape(rows)[3];
+        let head_dim = width.checked_mul(8).unwrap_or(0);
+        if !super::q4_supports_head_dim(head_dim) {
+            return Err(format!(
+                "{rows_name} has a packed width of {width}, which is not a Q4 head dim (a multiple of {} coordinates)",
+                super::Q4_KV_GROUP_SIZE
+            ));
+        }
+        let want = super::q4_kv::q4_sidecar_width(width);
+        let got = ffi::array_shape(side)[3];
+        if got != want {
+            return Err(format!(
+                "{side_name} has a last axis of {got}, a Q4 row of packed width {width} needs {want}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl KVCacheSnapshotParts<'_> {
     /// Whether no buffer is present at all, which is a cache that stored
     /// nothing (a fresh one, a KV-shared layer, or one rewound to zero).
@@ -268,7 +312,12 @@ impl KVCacheSnapshotParts<'_> {
                 self.live_start, self.offset
             ));
         }
-        if self.live_start != 0 && !matches!(mode, KVCacheMode::Fp16 | KVCacheMode::Int8) {
+        if self.live_start != 0
+            && !matches!(
+                mode,
+                KVCacheMode::Fp16 | KVCacheMode::Int8 | KVCacheMode::Q4
+            )
+        {
             return Err(format!(
                 "a {mode:?} cache cannot have a trimmed front (live_start {})",
                 self.live_start
@@ -308,6 +357,17 @@ impl KVCacheSnapshotParts<'_> {
                 Some(INT8_ROWS),
                 Some(PER_TOKEN),
                 Some(PER_TOKEN),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            KVCacheMode::Q4 => [
+                Some(Q4_ROWS),
+                Some(Q4_ROWS),
+                Some(Q4_SIDECAR),
+                Some(Q4_SIDECAR),
                 None,
                 None,
                 None,
@@ -372,6 +432,12 @@ impl KVCacheSnapshotParts<'_> {
             } else {
                 lead = Some((name, shape));
             }
+        }
+        if mode == KVCacheMode::Q4 {
+            validate_q4_widths(&[
+                ("keys", self.keys, "key_scales", self.key_scales),
+                ("values", self.values, "val_scales", self.val_scales),
+            ])?;
         }
         if mode == KVCacheMode::Turbo4
             && let (Some(k_packed), Some(v_packed)) = (self.k_packed, self.v_packed)
