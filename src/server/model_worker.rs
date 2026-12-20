@@ -4096,6 +4096,18 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
+    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // two-plane patch kernel, mixed with images in prompt order.
+    if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
+        return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
+            glimmer,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+        );
+    }
+
     // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
     // group's source timestamp, sharing the image placeholder id.
     if let LoadedModel::Glm5NextVLM(glm) = model {

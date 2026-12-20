@@ -751,3 +751,120 @@ fn flattened_optiq_text_keys_normalize_below_the_language_root() {
     );
     assert_eq!(classify_muse_weight_key("model.mm_projector.weight"), None);
 }
+
+/// Glimmer 1.5 video (issue #4131): each `<|video|>` marker expands to
+/// `<|vid_start|>`, per pair the timestamp tokens (with a frame separator
+/// before all but the first) and one slot per pair token, then `<|vid_end|>`;
+/// images keep their blocks and features scatter in prompt order.
+#[test]
+fn muse_glimmer_video_markers_expand_to_timestamped_pair_blocks() {
+    use crate::multimodal::muse_glimmer_video_runtime::{
+        MuseGlimmerDecodedVideo, VIDEO_END_TOKEN_ID, VIDEO_FRAME_SEPARATOR_TOKEN_ID,
+        VIDEO_START_TOKEN_ID, prepare_muse_glimmer_media_embeddings,
+    };
+    use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_vlm_model(vec![7, 8]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("processor_config.json"),
+        r#"{"video_processor": {"patch_size": 1, "merge_size": 2, "temporal_patch_size": 2,
+            "video_compression_ratio": 4}}"#,
+    )
+    .unwrap();
+    let video = MuseGlimmerVideoProcessor::from_model_dir(dir.path(), &model.image_processor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(video.cell, 4);
+    let model = model.with_video_processor(Some(video));
+    let frame = || {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(4, 4, |x, y| {
+            Rgb([(x * 40) as u8, (y * 40) as u8, 90])
+        }))
+    };
+    let clip = MuseGlimmerDecodedVideo {
+        pairs: vec![
+            (frame(), frame(), "Time: 0.0s".to_string()),
+            (frame(), frame(), "Time: 1.1s".to_string()),
+        ],
+        height: 4,
+        width: 4,
+    };
+    let mut prompt = vec![
+        1,
+        MUSE_GLIMMER_VIDEO_TOKEN_ID,
+        2,
+        DEFAULT_IMAGE_PLACEHOLDER_TOKEN_ID,
+        3,
+    ];
+    let mut labels = Vec::new();
+    let (embeddings, stats) = prepare_muse_glimmer_media_embeddings(
+        &model,
+        &mut prompt,
+        &[tiny_image()],
+        std::slice::from_ref(&clip),
+        |text| {
+            labels.push(text.to_string());
+            Ok(vec![5, 6])
+        },
+    )
+    .unwrap();
+    assert_eq!(labels, ["Time: 0.0s", "Time: 1.1s"]);
+    let v = MUSE_GLIMMER_VIDEO_TOKEN_ID;
+    assert_eq!(
+        prompt,
+        vec![
+            1,
+            VIDEO_START_TOKEN_ID,
+            5,
+            6,
+            v,
+            VIDEO_FRAME_SEPARATOR_TOKEN_ID,
+            5,
+            6,
+            v,
+            VIDEO_END_TOKEN_ID,
+            2,
+            DEFAULT_IMAGE_START_TOKEN_ID,
+            MUSE_GLIMMER_IMAGE_TOKEN_ID,
+            DEFAULT_IMAGE_END_TOKEN_ID,
+            3,
+        ]
+    );
+    assert_eq!(
+        (stats.video_pairs, stats.video_tokens, stats.image_tokens),
+        (2, 2, 1)
+    );
+    assert_eq!(
+        mlxcel_core::array_shape(&embeddings.inputs_embeds),
+        vec![1, prompt.len() as i32, 8]
+    );
+
+    // A marker count that does not match the clips is refused, and so is a
+    // checkpoint without a video processor.
+    let mut wrong = vec![1, 2];
+    let err = match prepare_muse_glimmer_media_embeddings(
+        &model,
+        &mut wrong,
+        &[],
+        std::slice::from_ref(&clip),
+        |_| Ok(Vec::new()),
+    ) {
+        Ok(_) => panic!("a prompt without a video marker must be refused"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("0 video marker"), "{err}");
+    let plain = tiny_vlm_model(vec![7, 8]);
+    let mut prompt = vec![MUSE_GLIMMER_VIDEO_TOKEN_ID];
+    assert!(
+        prepare_muse_glimmer_media_embeddings(
+            &plain,
+            &mut prompt,
+            &[],
+            std::slice::from_ref(&clip),
+            |_| Ok(Vec::new()),
+        )
+        .is_err()
+    );
+}

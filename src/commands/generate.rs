@@ -805,9 +805,14 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
         "Muse Glimmer VLM does not support speculative decoding or DFlash; remove \
          --draft-model, --draft-kind, and --draft-block-size"
     );
+    // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
     ensure!(
-        args.generation.video.is_empty(),
-        "Muse Glimmer VLM does not support video input yet; use --image for static images"
+        args.generation.video.is_empty()
+            || mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
+                &args.model.model
+            ),
+        "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
+         video); use --image for static images"
     );
     ensure!(
         kv_cache_mode == KVCacheMode::Fp16,
@@ -1218,6 +1223,14 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen4ExpVLM
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
+        // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
+        Ok(mlxcel::models::ModelType::MuseGlimmerVLM)
+            if mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
+                model_path,
+            ) =>
+        {
+            num_videos
+        }
         _ => 0,
     }
 }
