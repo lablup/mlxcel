@@ -103,6 +103,35 @@ pub(super) async fn count_prepared(
     Ok(prepared.prompt_token_ids.as_ref().unwrap().len())
 }
 
+/// A counted summary prompt, the output budget it reserves, and the window
+/// both must fit. Shared by the Chat and Responses compaction backends so
+/// their overflow errors report the same figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SummaryFit {
+    pub(super) prompt_tokens: usize,
+    pub(super) max_tokens: usize,
+    pub(super) context: usize,
+}
+
+impl SummaryFit {
+    pub(super) fn fits(&self) -> bool {
+        self.prompt_tokens.saturating_add(self.max_tokens) <= self.context
+    }
+
+    /// The refusal for a summary prompt that does not fit, with its figures.
+    pub(super) fn overflow_error(&self) -> CompactionError {
+        let Self {
+            prompt_tokens,
+            max_tokens,
+            context,
+        } = self;
+        CompactionError::ContextLengthExceeded(format!(
+            "the summary request needs {prompt_tokens} prompt tokens plus {max_tokens} output \
+             tokens, above the {context}-token context window; original context preserved"
+        ))
+    }
+}
+
 /// Prepare once and keep the exact prompt selected by compaction for dispatch.
 pub(super) async fn prepare_chat_compaction(
     state: &AppState,
@@ -442,14 +471,8 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
             // `compact_history` checks the fit of every head it summarizes,
             // so this only runs if that order ever changes.
             None => match self.prepare_summary(head).await? {
-                (prepared, true) => prepared,
-                (_, false) => {
-                    return Err(CompactionError::ContextLengthExceeded(
-                        "the summary prompt and output budget exceed the active context \
-                         window; original context preserved"
-                            .to_string(),
-                    ));
-                }
+                (prepared, fit) if fit.fits() => prepared,
+                (_, fit) => return Err(fit.overflow_error()),
             },
         };
         summarize_with_retry(summary, (retry > summary).then_some(retry), |budget| {
@@ -461,7 +484,8 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
     }
 
     async fn summary_fits(&self, head: &[ChatGroup]) -> Result<bool, CompactionError> {
-        let (prepared, fits) = self.prepare_summary(head).await?;
+        let (prepared, fit) = self.prepare_summary(head).await?;
+        let fits = fit.fits();
         // The binary search selects its last successful probe.
         if fits {
             *self.fitting_summary.lock().unwrap() = Some(prepared);
@@ -471,12 +495,12 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
 }
 
 impl ChatCompactionBackend<'_> {
-    /// Render and count the summary request for `head`, and whether it plus
-    /// the largest summary budget fits the window.
+    /// Render and count the summary request for `head`, with its fit against
+    /// the window under the largest summary budget.
     async fn prepare_summary(
         &self,
         head: &[ChatGroup],
-    ) -> Result<(PreparedChatRequest, bool), CompactionError> {
+    ) -> Result<(PreparedChatRequest, SummaryFit), CompactionError> {
         let request = self.summary_request(head);
         // Use server-selected kwargs and no reasoning-echo or KV cache scope.
         let mut prepared = prepare_chat_request_with_cache_and_video_allowlist(
@@ -493,10 +517,14 @@ impl ChatCompactionBackend<'_> {
         .map_err(|err| CompactionError::InvalidRequest(err.to_string()))?;
         let count = count_prepared(self.state, self.live, &mut prepared).await?;
         let budget = auto_retry_tokens(self.context, auto_summary_tokens(self.context));
-        let budget =
+        let max_tokens =
             resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
-        let fits = count.saturating_add(budget) <= self.context;
-        Ok((prepared, fits))
+        let fit = SummaryFit {
+            prompt_tokens: count,
+            max_tokens,
+            context: self.context,
+        };
+        Ok((prepared, fit))
     }
 }
 

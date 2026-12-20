@@ -317,16 +317,19 @@ async fn png_origin() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
     (format!("http://{addr}/cat.png"), hits, server)
 }
 
-#[tokio::test]
-async fn a_compaction_reads_each_image_url_once() {
+/// Run one compaction over a two-image history against a provider that
+/// counts media on the "worker"; return the image fetches it made and the
+/// prompt of every count-only request it sent.
+async fn compact_two_image_history() -> (usize, Vec<String>) {
     let _private = crate::server::media_net::allow_private_media_urls_in_tests();
     let (url, hits, server) = png_origin().await;
     let (options_tx, _options_rx) = mpsc::channel();
+    let (count_tx, count_rx) = mpsc::channel();
     // Counts media on the "worker" (image soft tokens included) and answers
     // every generation with one token, which serves as the summary.
-    let provider = Arc::new(ModelProvider::media_expanding_for_route_tests(
-        options_tx, 50,
-    ));
+    let provider = Arc::new(
+        ModelProvider::media_expanding_for_route_tests_with_count_prompts(options_tx, 50, count_tx),
+    );
     let batch_metrics = provider.batch_metrics().clone();
     let state = AppState::new(
         provider,
@@ -371,12 +374,29 @@ async fn a_compaction_reads_each_image_url_once() {
         "{}",
         String::from_utf8_lossy(&bytes)
     );
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "one fetch for the whole compaction"
-    );
     server.abort();
+    (hits.load(Ordering::SeqCst), count_rx.try_iter().collect())
+}
+
+#[tokio::test]
+async fn a_compaction_reads_each_image_url_once() {
+    let (hits, _) = compact_two_image_history().await;
+    assert_eq!(hits, 1, "one fetch for the whole compaction");
+}
+
+#[tokio::test]
+async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
+    let (_, counted) = compact_two_image_history().await;
+    assert!(
+        !counted.is_empty(),
+        "the history itself is counted on the worker"
+    );
+    assert!(
+        counted
+            .iter()
+            .all(|prompt| !prompt.contains(SUMMARY_INSTRUCTION)),
+        "the summary prompt went straight to generation: {counted:?}"
+    );
 }
 
 #[tokio::test]
@@ -460,6 +480,50 @@ async fn history_over_one_window_fails_without_generating() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(error_code(&body), Some("context_length_exceeded"), "{body}");
+    assert!(h.prompts.try_recv().is_err(), "no summary generation ran");
+}
+
+/// The `(prompt, output, window)` figures of a summary-overflow message.
+fn summary_overflow_figures(message: &str) -> (usize, usize, usize) {
+    let pattern = fancy_regex::Regex::new(
+        r"needs (\d+) prompt tokens plus (\d+) output tokens, above the (\d+)-token context window",
+    )
+    .expect("pattern compiles");
+    let captures = pattern
+        .captures(message)
+        .expect("pattern runs")
+        .unwrap_or_else(|| panic!("no summary-overflow figures in {message:?}"));
+    let figure = |index: usize| {
+        captures
+            .get(index)
+            .expect("figure captured")
+            .as_str()
+            .parse::<usize>()
+            .expect("figure parses")
+    };
+    (figure(1), figure(2), figure(3))
+}
+
+#[tokio::test]
+async fn summary_overflow_error_reports_prompt_output_and_window_tokens() {
+    // The history (about 1000 tokens) passes the one-window check, but its
+    // summary prompt plus the 1500-token budget does not fit 2048.
+    let window = 2048;
+    let budget = 1500;
+    let h = harness(ServerConfig {
+        context_size: window,
+        ..ServerConfig::default()
+    });
+    let mut body = compact_body(history());
+    body["max_output_tokens"] = json!(budget);
+    let (status, body) = h.post("/v1/responses/compact", &body, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), Some("context_length_exceeded"), "{body}");
+    let message = body["error"]["message"].as_str().expect("error message");
+    let (prompt, output, context) = summary_overflow_figures(message);
+    assert_eq!(output, budget, "{message}");
+    assert_eq!(context, window, "{message}");
+    assert!(prompt + output > context && prompt < context, "{message}");
     assert!(h.prompts.try_recv().is_err(), "no summary generation ran");
 }
 
