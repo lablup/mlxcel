@@ -115,7 +115,7 @@ pub(crate) fn prepare_glimmer_15_config(
     )))
 }
 
-fn check_packed_quantization(config: &Value) -> Result<()> {
+pub(crate) fn check_packed_quantization(config: &Value) -> Result<()> {
     let quant = ["quantization_config", "quantization"]
         .iter()
         .filter_map(|key| config.get(key))

@@ -1072,19 +1072,40 @@ pub fn peek_inkling2_dspark_configured_block_size(model_path: &Path) -> Option<u
 /// The default verify width of a DFlash2 drafter at `model_path`: for the
 /// Raon-1 mini one (issue #3436) [`raon_dflash2::DEFAULT_VERIFY_WIDTH`], for
 /// a mixed-hidden one (issue #3771)
-/// [`raon_dflash2::MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH`]. Both are measured
-/// widths, not the checkpoint's trained `block_size` (8), which verifies more
-/// rows than it accepts. A DFlash2 config that does not parse keeps the
+/// [`raon_dflash2::MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH`], for a non-causal
+/// Muse Glimmer one (issue #4133)
+/// [`raon_dflash2::LAYER_OUTPUT_DEFAULT_VERIFY_WIDTH`], read with any
+/// quantization block set aside. All are measured widths, not the
+/// checkpoint's trained `block_size`, which verifies more rows than it
+/// accepts. A DFlash2 config that does not parse keeps the
 /// Raon width (the load reports why it fails); `None` for any other
 /// directory.
 ///
 /// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_raon_dflash2_default_block_size(model_path: &Path) -> Option<usize> {
-    match raon_dflash2::RaonDFlash2Config::from_dir(model_path) {
-        Some(config) => Some(config.default_verify_width()),
-        None => raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(model_path)
-            .then_some(raon_dflash2::DEFAULT_VERIFY_WIDTH),
+    if let Some(config) = raon_dflash2::RaonDFlash2Config::from_dir(model_path) {
+        return Some(config.default_verify_width());
     }
+    // The width does not depend on how the weights are stored: a packed
+    // `fractional_q4` drafter (the Glimmer 1.5 INT4 assistant, converted by
+    // the binary crate's loader, issue #4133) reads its width with the
+    // quantization block set aside.
+    let mut json: serde_json::Value = std::fs::read(model_path.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    if !raon_dflash2::RaonDFlash2Config::is_raon_dflash2_config(&json) {
+        return None;
+    }
+    if let Some(root) = json.as_object_mut() {
+        root.remove("quantization");
+        root.remove("quantization_config");
+    }
+    Some(
+        raon_dflash2::RaonDFlash2Config::from_json(&json)
+            .map_or(raon_dflash2::DEFAULT_VERIFY_WIDTH, |c| {
+                c.default_verify_width()
+            }),
+    )
 }
 
 /// Read the default verify width of an LFM2 DSpark drafter at `model_path`
@@ -1906,14 +1927,27 @@ pub trait Drafter {
         false
     }
 
-    /// Whether this drafter is a DFlash2 drafter whose `fc` reads each tap
-    /// layer's output collapsed by the target's hyper-connection mixer, one
-    /// `hidden_size` row per layer (the SpecForge Qwen4-35B-A3B drafter,
-    /// issue #3771). Same role as [`Self::is_raon_dflash2`]: the target gate
-    /// pairs it with a `qwen4_exp` target only, and a Raon-1 mini target
-    /// never admits it.
+    /// Whether this drafter is a DFlash2 drafter whose `fc` reads one
+    /// `hidden_size` row per tap layer: the layer's output collapsed by the
+    /// target's hyper-connection mixer (the SpecForge Qwen4-35B-A3B drafter,
+    /// issue #3771), or the residual output of a single-stream target that
+    /// declares `LanguageModel::feeds_dflash2_layer_outputs` (the Muse
+    /// Glimmer DFlash2 drafters, issue #4133). Same role as
+    /// [`Self::is_raon_dflash2`]: the target gate pairs it with a `qwen4_exp`
+    /// or Muse Glimmer target only, the drafter's own width checks tell those
+    /// two apart, and a Raon-1 mini target never admits it.
     fn is_mixed_hidden_dflash2(&self) -> bool {
         false
+    }
+
+    /// Whether [`Self::draft_block_batched`] serves a B > 1 window. `true`
+    /// keeps every drafter that predates the hook on the batched burst its
+    /// target allows; a B = 1 drafter (the DFlash2 one, issue #4133) says
+    /// `false`, so a target that runs batched windows for another drafter
+    /// (Muse Glimmer's assistant, issue #4132) keeps this one on its B = 1
+    /// burst instead of failing the window at the first draft.
+    fn drafts_batched(&self) -> bool {
+        true
     }
 
     /// Produce a draft block of proposal tokens.

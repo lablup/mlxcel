@@ -111,8 +111,8 @@ impl RaonDFlash2Drafter {
             });
         }
         hidden.ok_or_else(|| DrafterError::DraftFailed {
-            reason: "Raon DFlash2 drafter requires the target's captured mHC streams; got \
-                     hidden = None"
+            reason: "Raon DFlash2 drafter requires the target's captured tap-layer features; \
+                     got hidden = None"
                 .to_string(),
         })
     }
@@ -142,6 +142,7 @@ impl Drafter for RaonDFlash2Drafter {
             })?;
         self.model.embed_tokens = Some(embed);
         self.model.lm_head = target.lm_head_module();
+        self.model.full_block = target.feeds_dflash2_layer_outputs();
         Ok(())
     }
 
@@ -160,15 +161,18 @@ impl Drafter for RaonDFlash2Drafter {
         let vocab = ffi::array_shape(embed.weight())[0] as usize;
         let row = embed.forward(&ffi::from_slice_i32(&[0], &[1, 1]));
         let hidden = ffi::array_shape(&row).last().copied().unwrap_or(0) as usize;
-        self.model
-            .config
-            .validate_target(
+        let config = &self.model.config;
+        if target.feeds_dflash2_layer_outputs() {
+            config.validate_layer_output_target(target.num_layers(), hidden, vocab)
+        } else {
+            config.validate_target(
                 target.num_layers(),
                 target.residual_stream_count(),
                 hidden,
                 vocab,
             )
-            .map_err(DrafterError::Config)
+        }
+        .map_err(DrafterError::Config)
     }
 
     fn reset(&mut self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
@@ -206,6 +210,11 @@ impl Drafter for RaonDFlash2Drafter {
 
     fn is_mixed_hidden_dflash2(&self) -> bool {
         self.model.config.layout == DFlash2FeatureLayout::MixedHidden
+    }
+
+    /// The draft is one sequence's block over one context window.
+    fn drafts_batched(&self) -> bool {
+        false
     }
 
     /// The context window (`swa_window_size`): older prompt rows never

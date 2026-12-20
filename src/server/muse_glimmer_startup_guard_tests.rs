@@ -245,10 +245,11 @@ fn muse_glimmer_startup_rejects_xla_backend_selection() {
 }
 
 /// A flat, text-only Muse Glimmer directory (no `vision_config`, #2384) loads
-/// as `ModelType::MuseGlimmer`, which has no DFlash target arm, so even the
-/// assistant drafter is refused at startup instead of being silently ignored.
+/// as `ModelType::MuseGlimmer`, which has a DFlash target arm since issue
+/// #4133 (the 1.5 INT4 release loads text-only), so its drafters are admitted
+/// like the VLM's; an unrelated drafter is still refused.
 #[test]
-fn text_only_muse_glimmer_refuses_a_drafter() {
+fn text_only_muse_glimmer_accepts_its_drafters() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let model_dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -266,18 +267,23 @@ fn text_only_muse_glimmer_refuses_a_drafter() {
     }
     let drafter = drafter_dir("muse_glimmer_assistant");
     startup.draft_model_path = Some(drafter.path().to_path_buf());
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+        panic!("text-only Muse Glimmer must accept its assistant drafter: {err}");
+    }
+    let other = drafter_dir("gemma4_assistant");
+    startup.draft_model_path = Some(other.path().to_path_buf());
     let err = match validate_muse_glimmer_unsupported_startup(&startup) {
-        Ok(()) => panic!("text-only Muse Glimmer must refuse a drafter"),
+        Ok(()) => panic!("text-only Muse Glimmer must refuse an unrelated drafter"),
         Err(err) => err.to_string(),
     };
-    assert!(err.contains("text-only Muse Glimmer"), "{err}");
+    assert!(err.contains("DFlash2DraftModel"), "{err}");
 }
 
-/// The Glimmer 1.5 assistant is a DFlash2 drafter (`DFlash2DraftModel`,
-/// model_type `qwen3`): refused by name on both Muse paths rather than
-/// treated as the DFlash assistant (#4129, #4133).
+/// The Glimmer DFlash2 drafters (`DFlash2DraftModel`, model_type `qwen3`:
+/// z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5 assistants) are admitted
+/// on both Muse paths (issue #4133), and only on the DFlash round loop.
 #[test]
-fn muse_glimmer_refuses_a_dflash2_drafter() {
+fn muse_glimmer_accepts_a_dflash2_drafter() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let drafter = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -303,10 +309,14 @@ fn muse_glimmer_refuses_a_dflash2_drafter() {
     for model_dir in [vlm.path(), text.path()] {
         let mut startup = startup_for(model_dir);
         startup.draft_model_path = Some(drafter.path().to_path_buf());
+        if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+            panic!("Muse Glimmer must accept a DFlash2 drafter: {err}");
+        }
+        startup.draft_kind = Some("mtp".to_string());
         let err = match validate_muse_glimmer_unsupported_startup(&startup) {
-            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter"),
+            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter under --draft-kind mtp"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("DFlash2"), "{err}");
+        assert!(err.contains("DFlash round loop only"), "{err}");
     }
 }

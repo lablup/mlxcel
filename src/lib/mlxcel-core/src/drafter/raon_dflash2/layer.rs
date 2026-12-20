@@ -64,8 +64,10 @@ impl DFlash2Layer {
                 .ok_or_else(|| format!("Raon DFlash2: missing weight {key}"))?;
             Ok(RMSNorm::new(ffi::copy(w), config.rms_norm_eps))
         };
-        let linear =
-            |leaf: &str| UnifiedLinear::from_weights(weights, &format!("{prefix}.{leaf}"), 64, 4);
+        let (group, bits) = config.linear_quant();
+        let linear = |leaf: &str| {
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.{leaf}"), group, bits)
+        };
         let conv = |leaf: &str| {
             GroupedConv::from_weights(
                 weights,
@@ -73,6 +75,7 @@ impl DFlash2Layer {
                 config.conv_taps,
                 config.conv_group_size,
                 config.hidden_size,
+                (group, bits),
             )
         };
         Ok(Self {

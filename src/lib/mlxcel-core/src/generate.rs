@@ -604,6 +604,19 @@ pub trait LanguageModel {
         None
     }
 
+    /// Whether this single-stream target feeds a DFlash2 drafter of the
+    /// one-row-per-tap layout each tap layer's residual output, and expects
+    /// the drafter to run its whole trained block every round (Muse Glimmer
+    /// with its `DFlash2DraftModel` drafters, issue #4133, as muse-inference
+    /// runs them). `false` keeps that layout to `qwen4_exp` targets, whose
+    /// mixer collapses the streams first, so a plain target of the same
+    /// widths cannot admit a drafter trained on another family.
+    ///
+    /// Used by: the Raon DFlash2 drafter's `validate_target_compat` and `bind`.
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        false
+    }
+
     /// Hand out a shared-buffer handle to this model's output projection
     /// when the projection is untied from the input embedding table.
     ///

@@ -109,7 +109,10 @@
 //!   with a speculative buffer before the prefill and the burst is gated on
 //!   the exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
 //!   Equal-length concurrent requests share a batched window (issue #4132,
-//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`).
+//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
+//!   #4133 the text-only [`crate::LoadedModel::MuseGlimmer`] (the 1.5 INT4
+//!   release) runs the same burst, and both also take a `DFlash2DraftModel`
+//!   drafter (the Raon DFlash2 module, B = 1, whole trained block per round).
 //!
 //! B > 1 batched bursts are deferred to a peer follow-up — they require
 //! the batched `MtpTarget` / `SpeculativeTarget` methods on the adapter
@@ -1962,14 +1965,26 @@ where
 /// ([`DFlashTargetModel::exactness_allows`], memoized per process), or `None`
 /// when no DFlash-family drafter can drive `model`.
 ///
-/// Used by: the B = 1 and batched DFlash bursts (before any drafter IO) and
-/// [`dflash_burst_would_engage`].
+/// `draft_model_path` is the configured drafter: a Muse Glimmer target probes
+/// only `block_size` for a DFlash2 drafter, which verifies at that width every
+/// round, and every width its assistant's adaptive loop can settle on
+/// otherwise (issue #4133).
+///
+/// Used by: the B = 1 and batched DFlash bursts (before any drafter IO),
+/// [`dflash_burst_would_engage`] and the scheduler's policy snapshot.
 pub(crate) fn dflash_target_exactness_allows(
     model: &LoadedModel,
     block_size: usize,
+    draft_model_path: Option<&std::path::Path>,
 ) -> Option<bool> {
     let bs = block_size;
+    let requested_width_only = draft_model_path
+        .is_some_and(mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir);
     Some(match model {
+        LoadedModel::MuseGlimmerVLM(m) if requested_width_only => {
+            m.text.dflash_exactness_allows(bs)
+        }
+        LoadedModel::MuseGlimmer(m) if requested_width_only => m.dflash_exactness_allows(bs),
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m.exactness_allows(bs),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => m.exactness_allows(bs),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => m.exactness_allows(bs),
@@ -1977,6 +1992,7 @@ pub(crate) fn dflash_target_exactness_allows(
         LoadedModel::Qwen3(m) => m.exactness_allows(bs),
         LoadedModel::Llama(m) => m.exactness_allows(bs),
         LoadedModel::MuseGlimmerVLM(m) => m.exactness_allows(bs),
+        LoadedModel::MuseGlimmer(m) => m.exactness_allows(bs),
         LoadedModel::Laguna(m) => m.exactness_allows(bs),
         LoadedModel::Inkling2VLM(m) => m.exactness_allows(bs),
         LoadedModel::DeepSeekV41(m) => m.exactness_allows(bs),
@@ -2017,6 +2033,9 @@ pub(crate) fn dflash_target_supports_batched(model: &LoadedModel) -> Option<bool
         LoadedModel::MuseGlimmerVLM(_) => {
             <crate::vision::MuseGlimmerVlmModel as DFlashTargetModel>::supports_batched()
         }
+        LoadedModel::MuseGlimmer(_) => {
+            <crate::models::MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched()
+        }
         LoadedModel::Laguna(_) => {
             <crate::models::LagunaWrapper as DFlashTargetModel>::supports_batched()
         }
@@ -2056,7 +2075,11 @@ pub(crate) fn dflash_burst_would_engage(
     seq: &SequenceInfo,
 ) -> bool {
     seq.prefill_start_offset == 0
-        && dflash_target_exactness_allows(model, block_size as usize) == Some(true)
+        && dflash_target_exactness_allows(
+            model,
+            block_size as usize,
+            drafter_slot.draft_model_path.as_deref(),
+        ) == Some(true)
         && !(drafter_slot.drafter_ref().is_some_and(|d| d.greedy_only())
             && !sampler_is_greedy(&seq.sampling))
         && !(drafter_slot
@@ -2135,7 +2158,11 @@ fn run_dflash_burst(
 
     // HOIST: validate the model variant and its exactness gate BEFORE loading
     // the drafter. See the function-level docstring above.
-    let Some(exact) = dflash_target_exactness_allows(ctx.model, block_size as usize) else {
+    let Some(exact) = dflash_target_exactness_allows(
+        ctx.model,
+        block_size as usize,
+        ctx.drafter_slot.draft_model_path.as_deref(),
+    ) else {
         tracing::warn!(
             "DFlash speculative dispatch declined: target is {:?}, expected Qwen 3.5 \
              text or VLM-wrapped text-only (DFlash drafter), LFM2 / LFM2.5 text or \
@@ -2279,6 +2306,7 @@ fn run_dflash_burst(
         LoadedModel::Qwen3(m) => drive!(m),
         LoadedModel::Llama(m) => drive!(m),
         LoadedModel::MuseGlimmerVLM(m) => drive!(m),
+        LoadedModel::MuseGlimmer(m) => drive!(m),
         LoadedModel::Laguna(m) => drive!(m),
         LoadedModel::Inkling2VLM(m) => drive!(m),
         LoadedModel::DeepSeekV41(m) => drive!(m),
@@ -3297,6 +3325,17 @@ fn run_dflash_burst_batched(
         .drafter_slot
         .take()
         .ok_or_else(|| BurstOutcome::Error("drafter slot empty after ensure_loaded".to_string()))?;
+    // A B = 1 drafter on a target that batches another one (a DFlash2 drafter
+    // on Muse Glimmer, issue #4133). The scheduler's window gate reads the
+    // same flag once the drafter is resident, so this is the first window.
+    if !owned_drafter.drafts_batched() {
+        ctx.drafter_slot.restore_unused(owned_drafter);
+        tracing::info!(
+            "DFlash batched speculative dispatch declined: the drafter drafts one sequence at a \
+             time"
+        );
+        return Err(BurstOutcome::DeclineToClassic);
+    }
 
     let sampling = seqs[0].sampling.clone();
     // Near the context bound the round loop narrows its blocks to what still
@@ -3327,6 +3366,7 @@ fn run_dflash_burst_batched(
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => drive!(m),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => drive!(m),
         LoadedModel::MuseGlimmerVLM(m) => drive!(m),
+        LoadedModel::MuseGlimmer(m) => drive!(m),
         _ => {
             // Defensive: unreachable per the variant gate above. Restore
             // the drafter to the slot since we took it without using it.
@@ -3456,6 +3496,7 @@ pub fn model_variant_label(model: &LoadedModel) -> &'static str {
         LoadedModel::NemotronH(_) => "NemotronH",
         LoadedModel::NemotronHNanoOmniVLM(_) => "NemotronHNanoOmniVLM",
         LoadedModel::MuseGlimmerVLM(_) => "MuseGlimmerVLM",
+        LoadedModel::MuseGlimmer(_) => "MuseGlimmer",
         LoadedModel::Raon1Mini(_) => "Raon1Mini",
         _ => "other",
     }

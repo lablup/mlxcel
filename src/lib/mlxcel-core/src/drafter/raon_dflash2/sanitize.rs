@@ -14,9 +14,11 @@
 
 //! Weight inventory of the DFlash2 drafter.
 //!
-//! The bf16 checkpoint needs no renaming. Sanitize refuses the vendor NVFP4
-//! copy (`Raon-1-mini-mlx/dflash2/model.safetensors`, keys `w.*` / `q.*`)
-//! by name and checks the shape of every tensor the forward reads, so a
+//! The bf16 checkpoint needs no renaming; an MLX affine one (issue #4133)
+//! stores each linear as `weight` / `scales` / `biases` planes, checked
+//! against the dense shape. Sanitize refuses the vendor NVFP4 copy
+//! (`Raon-1-mini-mlx/dflash2/model.safetensors`, keys `w.*` / `q.*`) by
+//! name and checks the shape of every tensor the forward reads, so a
 //! malformed checkpoint fails here instead of as an MLX shape throw.
 
 use crate::ffi;
@@ -77,6 +79,75 @@ pub fn expected_shapes(config: &RaonDFlash2Config) -> Vec<(String, Vec<i32>)> {
     out
 }
 
+/// Whether `key` (a `.weight` of [`expected_shapes`]) is a linear the forward
+/// runs through `UnifiedLinear`, which a quantized checkpoint may store as
+/// affine planes. The norms, the base kernels and the selector codebooks are
+/// read dense.
+fn is_linear_weight(key: &str) -> bool {
+    key.ends_with("_proj.weight") || key == "fc.weight" || key.ends_with("_projection.weight")
+}
+
+/// Check one tensor against its dense `shape`: as stored for a dense tensor,
+/// or as affine planes (`weight` packed to `in * bits / 32` u32 columns,
+/// `scales` and `biases` one column per group) for a quantized linear.
+fn check_tensor(
+    weights: &WeightMap,
+    key: &str,
+    shape: &[i32],
+    config: &RaonDFlash2Config,
+) -> Result<(), String> {
+    let w = weights
+        .get(key)
+        .ok_or_else(|| format!("Raon DFlash2: missing weight {key}"))?;
+    let got = ffi::array_shape(w);
+    let prefix = key.strip_suffix(".weight").unwrap_or(key);
+    let scales_key = format!("{prefix}.scales");
+    let Some(scales) = weights.get(&scales_key) else {
+        if got != shape {
+            return Err(format!(
+                "Raon DFlash2: {key} has shape {got:?}, expected {shape:?}"
+            ));
+        }
+        return Ok(());
+    };
+    if !is_linear_weight(key) {
+        return Err(format!(
+            "Raon DFlash2: {key} is stored quantized ({scales_key}), but the forward reads it \
+             dense"
+        ));
+    }
+    let q = config.weight_quant.ok_or_else(|| {
+        format!(
+            "Raon DFlash2: {key} is stored quantized ({scales_key}), but config.json declares \
+             no quantization"
+        )
+    })?;
+    let (out, inp) = (shape[0], shape[1]);
+    let packed = inp.checked_mul(q.bits).map(|n| n / 32);
+    let groups = inp / q.group_size;
+    let fits = inp % q.group_size == 0 && (inp * q.bits) % 32 == 0;
+    let want_w = [out, packed.unwrap_or(-1)];
+    let want_s = [out, groups];
+    let got_s = ffi::array_shape(scales);
+    let got_b = weights
+        .get(&format!("{prefix}.biases"))
+        .map(|b| ffi::array_shape(b));
+    if !fits
+        || got != want_w
+        || got_s != want_s
+        || got_b.as_deref().is_some_and(|b| b != want_s)
+        || got_b.is_none()
+    {
+        return Err(format!(
+            "Raon DFlash2: quantized {prefix} (dense {shape:?}, {} bits, group {}) has weight \
+             {got:?}, scales {got_s:?} and biases {got_b:?}; expected weight {want_w:?} and \
+             scales and biases {want_s:?}",
+            q.bits, q.group_size
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse the vendor NVFP4 format and check every tensor's shape.
 ///
 /// # Errors
@@ -94,15 +165,7 @@ pub fn sanitize_weights(weights: &mut WeightMap, config: &RaonDFlash2Config) -> 
         );
     }
     for (key, shape) in expected_shapes(config) {
-        let w = weights
-            .get(&key)
-            .ok_or_else(|| format!("Raon DFlash2: missing weight {key}"))?;
-        let got = ffi::array_shape(w);
-        if got != shape {
-            return Err(format!(
-                "Raon DFlash2: {key} has shape {got:?}, expected {shape:?}"
-            ));
-        }
+        check_tensor(weights, &key, &shape, config)?;
     }
     Ok(())
 }

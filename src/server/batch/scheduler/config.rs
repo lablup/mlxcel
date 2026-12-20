@@ -887,6 +887,7 @@ impl BatchScheduler {
             let exact = crate::server::batch::speculative_burst::dflash_target_exactness_allows(
                 self.engine.model(),
                 *block_size as usize,
+                Some(draft_model_path.as_path()),
             );
             exactness_veto = Some(if exact == Some(false) {
                 MtpPolicySnapshot::exactness_declined(

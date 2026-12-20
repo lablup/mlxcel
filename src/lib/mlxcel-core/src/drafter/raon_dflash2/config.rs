@@ -38,6 +38,13 @@ pub const DEFAULT_VERIFY_WIDTH: usize = 3;
 /// measurement behind it.
 pub const MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH: usize = 3;
 
+/// Verify width of a non-causal one-row-per-tap drafter (the Muse Glimmer
+/// DFlash2 ones, issue #4133) when `--draft-block-size` is not given: the
+/// fastest of 2, 3, 4, 6, 8, 10, 12 and 16 on the prompts of the issue's
+/// measurement (M3 Ultra, Glimmer 1.0 and 1.5 4-bit targets), see
+/// `docs/supported-models.md`.
+pub const LAYER_OUTPUT_DEFAULT_VERIFY_WIDTH: usize = 8;
+
 /// Largest draft block (bonus plus proposals) the drafter serves. The vendor
 /// runtime drafts 5 or 7 tokens (blocks of 6 or 8); the target's
 /// row-invariant verify covers up to 16 rows.
@@ -46,6 +53,15 @@ pub const MAX_BLOCK_SIZE: usize = 16;
 /// Upper bound on any single width read from the config.
 const MAX_WIDTH: usize = 1 << 20;
 
+/// Affine weight quantization of an MLX-converted drafter (`quantization`
+/// in `config.json`), or of a `fractional_q4` one after the binary crate's
+/// loader converted it (issue #4133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DFlash2WeightQuant {
+    pub group_size: i32,
+    pub bits: i32,
+}
+
 /// What `fc` reads at each tap layer of the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DFlash2FeatureLayout {
@@ -53,9 +69,11 @@ pub enum DFlash2FeatureLayout {
     /// `target_streams_per_layer * hidden_size` features (Raon-1 mini, issue
     /// #3436).
     PreMixerStreams,
-    /// The layer's output collapsed by the target's hyper-connection mixer,
-    /// `hidden_size` features (the SpecForge Qwen4-35B-A3B drafter, issue
-    /// #3771).
+    /// One `hidden_size` row per tap layer: the layer's output collapsed by
+    /// the target's hyper-connection mixer (the SpecForge Qwen4-35B-A3B
+    /// drafter, issue #3771), or the plain residual output of the layer on a
+    /// single-stream target that declares it feeds DFlash2 drafters that way
+    /// (Muse Glimmer, issue #4133; `LanguageModel::feeds_dflash2_layer_outputs`).
     MixedHidden,
 }
 
@@ -96,6 +114,16 @@ pub struct RaonDFlash2Config {
     pub causal: bool,
     /// Target depth the drafter was trained against, when the config says.
     pub num_target_layers: Option<usize>,
+    /// `dflash_config.output_multiplier`: scales the head logits before the
+    /// soft cap (1.0 when absent). The Muse Glimmer 1.0 drafter repeats its
+    /// target's `0.196...` (issue #4133).
+    pub output_multiplier: f32,
+    /// `dflash_config.final_logit_softcapping`: `cap * tanh(logits / cap)`
+    /// after the multiplier, when set.
+    pub final_logit_softcapping: Option<f32>,
+    /// Affine weight quantization of the linears, `None` for a dense
+    /// checkpoint.
+    pub weight_quant: Option<DFlash2WeightQuant>,
 }
 
 impl RaonDFlash2Config {
@@ -131,6 +159,9 @@ impl RaonDFlash2Config {
     pub fn default_verify_width(&self) -> usize {
         match self.layout {
             DFlash2FeatureLayout::PreMixerStreams => DEFAULT_VERIFY_WIDTH,
+            // The Glimmer drafters are the only non-causal ones of this
+            // layout; the SpecForge export drafts causally.
+            DFlash2FeatureLayout::MixedHidden if !self.causal => LAYER_OUTPUT_DEFAULT_VERIFY_WIDTH,
             DFlash2FeatureLayout::MixedHidden => MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH,
         }
         .min(self.block_size)
@@ -257,7 +288,39 @@ impl RaonDFlash2Config {
                 self.window
             ));
         }
+        self.validate_logit_scaling()?;
         self.validate_target_layer_ids()
+    }
+
+    /// The logit knobs and the weight quantization: a non-finite or
+    /// non-positive multiplier or cap would turn every score into NaN or
+    /// flip the ranking, and an unsupported affine width throws inside MLX.
+    fn validate_logit_scaling(&self) -> Result<(), String> {
+        if !(self.output_multiplier.is_finite() && self.output_multiplier > 0.0) {
+            return Err(format!(
+                "DFlash2 config.json: dflash_config.output_multiplier {} must be a positive \
+                 finite number",
+                self.output_multiplier
+            ));
+        }
+        if let Some(cap) = self.final_logit_softcapping
+            && !(cap.is_finite() && cap > 0.0)
+        {
+            return Err(format!(
+                "DFlash2 config.json: dflash_config.final_logit_softcapping {cap} must be a \
+                 positive finite number"
+            ));
+        }
+        if let Some(q) = self.weight_quant
+            && (![2, 3, 4, 5, 6, 8].contains(&q.bits) || ![32, 64, 128].contains(&q.group_size))
+        {
+            return Err(format!(
+                "DFlash2 config.json: affine quantization bits {} / group_size {} is not one \
+                 MLX runs (bits 2, 3, 4, 5, 6 or 8; group_size 32, 64 or 128)",
+                q.bits, q.group_size
+            ));
+        }
+        Ok(())
     }
 
     /// `target_layer_ids` must be distinct, ascending, and account for
@@ -357,6 +420,66 @@ impl RaonDFlash2Config {
             ));
         }
         Ok(())
+    }
+
+    /// [`Self::validate_target`] for a single-stream target that feeds each
+    /// tap layer's residual output (Muse Glimmer, issue #4133): the mixed
+    /// layout only, every tap below the target's depth, and the hidden width
+    /// and vocabulary equal to the target's.
+    ///
+    /// # Errors
+    /// Returns a message naming the mismatch.
+    pub fn validate_layer_output_target(
+        &self,
+        target_layers: usize,
+        target_hidden: usize,
+        target_vocab: usize,
+    ) -> Result<(), String> {
+        if self.layout != DFlash2FeatureLayout::MixedHidden {
+            return Err(format!(
+                "DFlash2 drafter reads target_streams_per_layer = {} pre-mixer residual \
+                 streams per tap layer, but this target feeds one hidden row per tap layer",
+                self.target_streams_per_layer
+            ));
+        }
+        if let Some(&last) = self.target_layer_ids.last()
+            && last >= target_layers
+        {
+            return Err(format!(
+                "DFlash2 drafter target_layer_ids {:?} names layer {last}, but the \
+                 target has {target_layers} decoder layers",
+                self.target_layer_ids
+            ));
+        }
+        if let Some(depth) = self.num_target_layers
+            && depth != target_layers
+        {
+            return Err(format!(
+                "DFlash2 drafter was trained on a {depth}-layer target (num_target_layers), \
+                 but the target has {target_layers} decoder layers"
+            ));
+        }
+        if target_hidden != self.hidden_size {
+            return Err(format!(
+                "DFlash2 drafter hidden_size {} differs from the target's {target_hidden}",
+                self.hidden_size
+            ));
+        }
+        if target_vocab != self.vocab_size {
+            return Err(format!(
+                "DFlash2 drafter vocab_size {} differs from the target's {target_vocab}",
+                self.vocab_size
+            ));
+        }
+        Ok(())
+    }
+
+    /// `(group_size, bits)` the linears load with: the declared affine
+    /// quantization, or MLX's 4-bit default, which a dense checkpoint never
+    /// reads.
+    pub fn linear_quant(&self) -> (i32, i32) {
+        self.weight_quant
+            .map_or((64, 4), |q| (q.group_size, q.bits))
     }
 
     /// Convolution groups per row (`hidden_size / conv_group_size`).

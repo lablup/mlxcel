@@ -52,6 +52,12 @@ pub struct RaonDFlash2DraftModel {
     norm: RMSNorm,
     selector: CandidateSelector,
     compute_dtype: i32,
+    /// Run the whole trained block every round and keep the first `n - 1`
+    /// proposals, as muse-inference drafts for Muse Glimmer (issue #4133);
+    /// set by `bind` from `LanguageModel::feeds_dflash2_layer_outputs`.
+    /// Otherwise the block is `n` rows, as the Raon-1 mini vendor runtime and
+    /// sglang run it.
+    pub full_block: bool,
 }
 
 /// Per-generation drafter state: one context window per layer and the
@@ -79,18 +85,24 @@ impl RaonDFlash2DraftModel {
             .get("norm.weight")
             .map(|w| ffi::array_dtype(w))
             .ok_or("Raon DFlash2: missing weight norm.weight")?;
+        let (group, bits) = config.linear_quant();
         let layers = (0..config.num_hidden_layers)
             .map(|i| DFlash2Layer::from_weights(weights, &format!("layers.{i}"), &config))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            fc: UnifiedLinear::from_weights(weights, "fc", 64, 4)?,
+            fc: UnifiedLinear::from_weights(weights, "fc", group, bits)?,
             hidden_norm: norm("hidden_norm.weight")?,
             norm: norm("norm.weight")?,
-            selector: CandidateSelector::from_weights(weights, config.selector_top_k)?,
+            selector: CandidateSelector::from_weights(
+                weights,
+                config.selector_top_k,
+                (group, bits),
+            )?,
             layers,
             embed_tokens: None,
             lm_head: None,
             compute_dtype,
+            full_block: false,
             config,
         })
     }
@@ -170,7 +182,11 @@ impl RaonDFlash2DraftModel {
     }
 
     /// Hidden rows `[n - 1, hidden]` of the block `[bonus, mask x (n - 1)]`
-    /// at positions `ctx_pos..ctx_pos + n` (the bonus row dropped).
+    /// at positions `ctx_pos..ctx_pos + n` (the bonus row dropped). With
+    /// [`Self::full_block`] the block runs at the trained width and the rows
+    /// past `n` are dropped too: the attention is non-causal and the
+    /// convolution reads its neighbour, so a shorter block would change every
+    /// row's hidden.
     pub fn block_hidden(
         &self,
         bonus: &MlxArray,
@@ -181,17 +197,25 @@ impl RaonDFlash2DraftModel {
             .embed_tokens
             .as_ref()
             .expect("Raon DFlash2 drafter is not bound to a target embedding table");
-        let masks = ffi::from_slice_i32(&vec![self.config.mask_token_id; n - 1], &[n as i32 - 1]);
+        let rows = if self.full_block {
+            self.config.block_size.max(n)
+        } else {
+            n
+        };
+        let masks = ffi::from_slice_i32(
+            &vec![self.config.mask_token_id; rows - 1],
+            &[rows as i32 - 1],
+        );
         let ids = crate::ops::concatenate(
             &ffi::astype(&ffi::reshape(bonus, &[1]), dtype::INT32),
             &masks,
             0,
         );
-        let x = self.cast(embed.forward(&ffi::reshape(&ids, &[1, n as i32])));
-        let mut x = ffi::reshape(&x, &[n as i32, self.config.hidden_size as i32]);
+        let x = self.cast(embed.forward(&ffi::reshape(&ids, &[1, rows as i32])));
+        let mut x = ffi::reshape(&x, &[rows as i32, self.config.hidden_size as i32]);
         let mut residual: Option<UniquePtr<MlxArray>> = None;
         for (layer, w) in self.layers.iter().zip(&state.windows) {
-            let (h, r) = layer.forward(&x, residual.as_deref(), state.ctx_pos, n as i32, w);
+            let (h, r) = layer.forward(&x, residual.as_deref(), state.ctx_pos, rows as i32, w);
             x = h;
             residual = Some(r);
         }
@@ -203,14 +227,21 @@ impl RaonDFlash2DraftModel {
         ffi::slice(&h, &[1, 0], &[n as i32, self.config.hidden_size as i32])
     }
 
-    /// Float32 logits of hidden rows `h` through the target head.
+    /// Float32 logits of hidden rows `h` through the target head, scaled by
+    /// `output_multiplier` and soft-capped when the config says (the Muse
+    /// Glimmer 1.0 drafter, issue #4133), in the target's own order.
     pub fn logits(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
         let logits = match (&self.lm_head, &self.embed_tokens) {
             (Some(head), _) => head.forward(h),
             (None, Some(embed)) => embed.as_linear(h),
             (None, None) => panic!("Raon DFlash2 drafter is not bound to a target head"),
         };
-        ffi::astype(&logits, dtype::FLOAT32)
+        let logits = ffi::astype(&logits, dtype::FLOAT32);
+        scale_logits(
+            logits,
+            self.config.output_multiplier,
+            self.config.final_logit_softcapping,
+        )
     }
 
     /// Selector scores and candidates of the block after `bonus`.
@@ -225,5 +256,27 @@ impl RaonDFlash2DraftModel {
     pub fn propose(&self, bonus: &MlxArray, n: usize, state: &DFlash2State) -> UniquePtr<MlxArray> {
         let chain = chain_device(&self.selection(bonus, n, state));
         ffi::reshape(&chain, &[1, n as i32 - 1])
+    }
+}
+
+/// `cap * tanh(logits * multiplier / cap)`, or `logits * multiplier` without
+/// a cap; the identity at the defaults, so a drafter without either knob runs
+/// no extra op.
+pub(crate) fn scale_logits(
+    logits: UniquePtr<MlxArray>,
+    multiplier: f32,
+    cap: Option<f32>,
+) -> UniquePtr<MlxArray> {
+    let scaled = if multiplier == 1.0 {
+        logits
+    } else {
+        crate::ops::multiply_scalar(&logits, multiplier)
+    };
+    match cap {
+        Some(cap) => crate::ops::multiply_scalar(
+            &ffi::tanh(&crate::ops::multiply_scalar(&scaled, 1.0 / cap)),
+            cap,
+        ),
+        None => scaled,
     }
 }

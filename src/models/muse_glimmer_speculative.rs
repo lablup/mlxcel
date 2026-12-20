@@ -409,6 +409,13 @@ impl MuseGlimmerTextWrapper {
     pub fn dflash_exactness_allows_every_width(&self, block_size: usize) -> bool {
         self.model.dflash_exactness_allows_every_width(block_size)
     }
+
+    /// The probe at `block_size` alone, for a drafter that verifies at the
+    /// requested width every round (a DFlash2 drafter, issue #4133), where
+    /// the assistant's 4-row warm-up width is never run.
+    pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
+        self.model.dflash_exactness_allows(block_size)
+    }
 }
 
 /// DFlash target adapter for the Muse Glimmer text decoder. The VLM wrapper
