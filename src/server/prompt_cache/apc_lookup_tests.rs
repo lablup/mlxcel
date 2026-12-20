@@ -15,7 +15,7 @@
 //! Unit tests for the APC lookup-time helpers.
 
 use super::apc_consistent_prefix_len;
-use crate::server::prompt_cache::block_hash::{ApcHashAlgo, BlockHashChain};
+use crate::server::prompt_cache::block_hash::{ApcBlockHash, ApcHashAlgo, BlockHashChain};
 use crate::server::prompt_cache::key::MultimodalDigest;
 
 const BLOCK: usize = 16;
@@ -41,6 +41,7 @@ fn aligned_matching_chains_return_the_block_floored_len() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         tokens.len(),
     );
     assert_eq!(consistent, tokens.len());
@@ -65,6 +66,7 @@ fn non_aligned_matched_len_floors_to_covered_blocks() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         tokens.len(),
     );
     assert_eq!(consistent, 64);
@@ -86,6 +88,7 @@ fn divergent_extra_hash_truncates_at_first_block() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &request_extra,
+        ApcBlockHash::ZERO,
         tokens.len(),
     );
     assert_eq!(consistent, 0);
@@ -106,6 +109,7 @@ fn divergence_at_block_two_truncates_to_block_boundary() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         request.len(),
     );
     assert_eq!(consistent, 32);
@@ -124,6 +128,7 @@ fn matched_len_below_block_size_returns_zero() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         8,
     );
     assert_eq!(consistent, 0);
@@ -142,6 +147,7 @@ fn matched_len_floors_to_block_boundary() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         33,
     );
     assert_eq!(consistent, 32);
@@ -157,6 +163,7 @@ fn empty_candidate_chain_returns_zero() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         tokens.len(),
     );
     assert_eq!(consistent, 0);
@@ -168,7 +175,15 @@ fn block_size_zero_returns_zero_safely() {
     // helper must not panic and must report zero matched tokens.
     let tokens: Vec<i32> = (0..16).collect();
     let extra = empty_extra();
-    let consistent = apc_consistent_prefix_len(&tokens, &[], 0, ApcHashAlgo::Sha256, &extra, 16);
+    let consistent = apc_consistent_prefix_len(
+        &tokens,
+        &[],
+        0,
+        ApcHashAlgo::Sha256,
+        &extra,
+        ApcBlockHash::ZERO,
+        16,
+    );
     assert_eq!(consistent, 0);
 }
 
@@ -188,6 +203,7 @@ fn empty_request_tokens_returns_zero() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         0,
     );
     assert_eq!(consistent, 0);
@@ -207,6 +223,7 @@ fn matched_len_zero_with_nonempty_candidate_returns_zero() {
         BLOCK,
         ApcHashAlgo::Sha256,
         &extra,
+        ApcBlockHash::ZERO,
         0,
     );
     assert_eq!(consistent, 0);

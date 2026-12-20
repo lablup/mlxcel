@@ -135,6 +135,10 @@ pub(crate) fn build_prompt_cache_request_context(
     if request.resolve_cache_prompt() == Some(false) {
         return None;
     }
+    // Request preparation refuses a malformed salt with a 400 before this
+    // runs; should one still reach here, decline the cache rather than drop
+    // the salt and share the unsalted pool (issue #4106).
+    let cache_salt_seed = request.resolve_cache_salt().ok()?.map(|salt| salt.seed());
     let template_signature = chat_template_signature(state, live, request);
     let session_key =
         resolve_session_key(request.resolve_prompt_cache_key(), request.resolve_user()).to_string();
@@ -161,6 +165,7 @@ pub(crate) fn build_prompt_cache_request_context(
         root_prefix_tokens: None,
         snapshot_lineage: Default::default(),
         model_reasoning_effort: chat_model_reasoning_effort(state, live, request),
+        cache_salt_seed,
     })
 }
 
@@ -248,10 +253,12 @@ pub(crate) const RAW_PROMPT_TEMPLATE_SIG: &str = "mlxcel:prompt-cache:raw-prompt
 /// `cache_prompt` is the b10621 per-request field, `None` when the route or
 /// the request did not express one. Raw-prompt routes carry no session key,
 /// no multimodal payload and no history render, so the remaining key
-/// dimensions are the model id and [`RAW_PROMPT_TEMPLATE_SIG`].
+/// dimensions are the model id, [`RAW_PROMPT_TEMPLATE_SIG`] and the request's
+/// `cache_salt` (issue #4106), `None` when the route takes no salt.
 pub(crate) fn build_raw_prompt_cache_context(
     state: &AppState,
     cache_prompt: Option<bool>,
+    cache_salt: Option<&crate::server::prompt_cache::CacheSalt>,
 ) -> Option<PromptCacheRequestContext> {
     state.prompt_cache.as_ref()?;
     if cache_prompt == Some(false) {
@@ -271,6 +278,7 @@ pub(crate) fn build_raw_prompt_cache_context(
         // Raw prompts run at the model's default effort, under their own
         // sentinel bucket.
         model_reasoning_effort: None,
+        cache_salt_seed: cache_salt.map(crate::server::prompt_cache::CacheSalt::seed),
     })
 }
 
@@ -3900,6 +3908,7 @@ mod tests {
             extra_body: None,
             prompt_cache_key: None,
             cache_prompt: None,
+            cache_salt: None,
             user: None,
             reasoning_effort: None,
             extra_body_fields: serde_json::Map::new(),

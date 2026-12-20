@@ -2270,3 +2270,6 @@ mod closing;
 
 #[path = "stream_parity_fuzz_tests.rs"]
 mod fuzz;
+
+#[path = "stream_parity_cap_tests.rs"]
+mod caps;

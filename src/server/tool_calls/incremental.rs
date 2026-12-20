@@ -58,6 +58,7 @@ use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
 use super::deepseek_v4::{DSML_BLOCKS, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::formats::TAGGED_MAX_CALLS;
 use super::granite_native::{BlockEnd, ENCLOSING_BLOCKS, PRECEDING_OPENERS, TOOL_CALL_LIST};
 use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
@@ -273,6 +274,16 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// `<tool_call>` blocks read outside a Qwen3-Coder reply (Hermes and the
+    /// Granite `<response>` form), against `TAGGED_MAX_CALLS` (#4147).
+    tagged_blocks: usize,
+    /// Elements read from call lists (Llama 3, Granite `<|tool_call|>`,
+    /// Mistral), against the list's family cap (#4147).
+    list_elements: usize,
+    /// Framed Inkling invoke headers read, against `INKLING_MAX_CALLS`. The
+    /// final parse counts one entry per framed message, so the streamer stops
+    /// at the same frame (#4147).
+    inkling_frames: usize,
     /// Families that can no longer add a call, because a call the final
     /// dispatcher prefers to theirs came first, even one that is invalid or
     /// names an unknown tool: a first `<tool_call>` body that is not
@@ -330,6 +341,9 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            tagged_blocks: 0,
+            list_elements: 0,
+            inkling_frames: 0,
             locked_out: Vec::new(),
             granite_owner: false,
             opener_seen: false,
@@ -553,7 +567,11 @@ impl IncrementalToolCallStreamer {
                 )
             }
             Mode::InklingHeader => match inkling::header(s) {
+                inkling::Header::Invoke(_) if self.inkling_frames >= inkling::INKLING_MAX_CALLS => {
+                    (Mode::Done, Progress::Consumed(0))
+                }
                 inkling::Header::Invoke(len) => {
+                    self.inkling_frames += 1;
                     self.inkling_body_start = self.consumed_bytes + len;
                     (Mode::InklingBody, Progress::Consumed(len))
                 }
@@ -795,6 +813,11 @@ impl IncrementalToolCallStreamer {
                     Prefix::Full => {
                         self.at_start = false;
                         self.opener_seen = true;
+                        let next = if marker == TOOL_CALL_OPEN && !self.admit_tagged_block() {
+                            Mode::Done
+                        } else {
+                            next
+                        };
                         return (next, Progress::Consumed(i + marker.len()));
                     }
                     Prefix::Partial => partial = true,
@@ -874,6 +897,23 @@ impl IncrementalToolCallStreamer {
             Prefix::Partial => (Mode::HermesBody, consumed_or_more(lead)),
             _ => (skip, Progress::Consumed(lead)),
         }
+    }
+
+    /// Count a `<tool_call>` block against `TAGGED_MAX_CALLS`. The final
+    /// parse reads no block whose opener comes once it holds that many calls
+    /// plus errors (`formats::tagged_calls_bounded`), one per well-formed
+    /// block, so the block past the cap is not read here either and
+    /// streaming ends (#4147). A Qwen3-Coder reply is capped by its own
+    /// count of `<function=` openers.
+    fn admit_tagged_block(&mut self) -> bool {
+        if self.family == Some(Family::Qwen3Coder) {
+            return true;
+        }
+        if self.tagged_blocks >= TAGGED_MAX_CALLS {
+            return false;
+        }
+        self.tagged_blocks += 1;
+        true
     }
 
     /// Keep `families` from adding calls from here on.

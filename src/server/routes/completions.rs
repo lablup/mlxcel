@@ -172,10 +172,20 @@ pub async fn completions(
     headers: HeaderMap,
     request: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
-    let request = match super::parse_json_request(request) {
+    let mut request = match super::parse_json_request(request) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
+    // Resolve a nested `extra_body.cache_salt` once, under the Chat rule
+    // (#4106), and keep only the resolved value: everything below reads
+    // `request.cache_salt`. A malformed nested salt is a 400, never dropped
+    // into the shared unsalted pool. The message does not quote the value.
+    match request.resolve_cache_salt() {
+        Ok(salt) => request.cache_salt = salt,
+        Err(err) => {
+            return ErrorResponse::new(err.to_string(), "invalid_request_error").into_response();
+        }
+    }
     let prompt = match request.prompt.single_prompt() {
         Ok(prompt) => prompt.to_owned(),
         Err(message) => {
@@ -322,7 +332,8 @@ async fn non_stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx =
+        build_raw_prompt_cache_context(&state, None, request.cache_salt.as_ref());
 
     // In the legacy format, `logprobs` is a number (top-k); 0 means return only
     // the selected token's log-prob, None means don't return logprobs at all.
@@ -432,7 +443,8 @@ async fn stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx =
+        build_raw_prompt_cache_context(&state, None, request.cache_salt.as_ref());
 
     // #1473: this route now consults the prompt cache, so the streaming usage
     // chunk reports what it supplied, exactly as the chat stream does.

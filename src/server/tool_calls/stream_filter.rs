@@ -333,7 +333,8 @@ enum DelimiterAction {
     EnterBareFunctionary,
     /// The `</function>` that ends a bare block.
     ExitBareFunction,
-    /// A bare opener past `QWEN3_CODER_MAX_CALLS`: suppress the rest.
+    /// A bare opener past `QWEN3_CODER_MAX_CALLS`, or a tagged call block
+    /// past `TAGGED_MAX_CALLS` (#4147): suppress the rest.
     EnterBareCapped,
     /// A Granite `<response>` that wraps a JSON `<tool_call>` (#3973):
     /// strip it, and the next `</response>` in content.
@@ -897,8 +898,12 @@ pub struct StreamFilter {
     /// A bare block just ended at `</function>`: whitespace and a
     /// `</tool_call>` right after it still belong to it.
     bare_close_pending: bool,
-    /// Past the bare-call cap: everything left is suppressed.
+    /// Past the bare-call cap or the tagged-block cap: everything left is
+    /// suppressed.
     bare_capped: bool,
+    /// Tagged call blocks entered from content, against `TAGGED_MAX_CALLS`
+    /// (#4147); see `wrappers::opens_tagged_block`.
+    tagged_blocks: usize,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
     /// The body read so far (a partial invoke marker at most) of a DSML
@@ -1095,6 +1100,7 @@ impl StreamFilter {
             bare_calls: 0,
             bare_close_pending: false,
             bare_capped: false,
+            tagged_blocks: 0,
             bare_family: None,
             dsml_scan: None,
             wrapper_peek: false,
@@ -1561,6 +1567,7 @@ impl StreamFilter {
                         canonical_thinking_pair(&self.buffer[..delim_len]);
                     let marker = bare::classify_marker(&self.buffer[..delim_len], action);
                     let close = wrappers::block_close(&self.buffer[..delim_len], action);
+                    let tagged = wrappers::opens_tagged_block(&self.buffer[..delim_len], action);
                     let granite = &self.buffer[..delim_len] == granite::TOOL_CALL_LIST;
                     self.buffer.drain(..delim_len);
                     let before = self.state;
@@ -1573,6 +1580,14 @@ impl StreamFilter {
                     }
                     if applied {
                         self.record_bare_span(before, action, delim_len);
+                    }
+                    if applied
+                        && tagged
+                        && before == FilterState::Content
+                        && self.state != FilterState::Content
+                        && self.counts_tagged_blocks()
+                    {
+                        self.tagged_blocks += 1;
                     }
                     if before == FilterState::Content
                         && matches!(
@@ -2199,7 +2214,7 @@ impl StreamFilter {
             return None;
         }
 
-        earliest
+        earliest.map(|found| self.cap_tagged_block(found))
     }
 
     /// Find the first Harmony channel header, including the
