@@ -318,10 +318,12 @@ impl MuseGlimmerTextConfig {
             );
         }
         if let Some(group) = self.numerics.kv_fq4_group_size
-            && (group <= 0 || !self.head_dim.is_multiple_of(group as usize))
+            && (group <= 0 || group % 2 != 0 || !self.head_dim.is_multiple_of(group as usize))
         {
+            // The K round trip splits each group across the rotary halves.
             return Err(format!(
-                "Muse Glimmer K/V fake-quant group size {group} must divide head_dim {}",
+                "Muse Glimmer K/V fake-quant group size {group} must be an even divisor of \
+                 head_dim {}",
                 self.head_dim
             ));
         }

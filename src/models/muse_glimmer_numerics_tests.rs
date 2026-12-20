@@ -236,6 +236,10 @@ fn fp32_norm_gain_holds_the_bf16_sum() {
     assert_eq!(to_vec_f32(&centered), want);
     let want_plain: Vec<f32> = w.iter().map(|&v| bf16(v)).collect();
     assert_eq!(to_vec_f32(&plain), want_plain);
+
+    // A malformed 0-d weight yields a gain instead of panicking at load.
+    let scalar = mlxcel_core::astype(&mlxcel_core::from_slice_f32(&[0.5], &[]), BFLOAT16);
+    assert_eq!(to_vec_f32(&fp32_norm_gain(&scalar, true)), vec![1.5]);
 }
 
 #[test]
@@ -332,4 +336,8 @@ fn config_validation_scopes_residual_fp32_and_the_kv_group_to_1_5() {
     config.numerics = MuseNumerics::glimmer_1_5(4, true);
     let err = config.validate().unwrap_err();
     assert!(err.contains("head_dim"), "{err}");
+    // An odd group divides head_dim 2 but cannot split across rotary halves.
+    config.numerics = MuseNumerics::glimmer_1_5(1, true);
+    let err = config.validate().unwrap_err();
+    assert!(err.contains("even divisor"), "{err}");
 }

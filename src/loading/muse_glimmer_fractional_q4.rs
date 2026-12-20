@@ -207,10 +207,16 @@ fn check_qat_spec(spec: &Value, text: &Value) -> Result<i32> {
     if kv.get("format").and_then(Value::as_str) != Some(FRACTIONAL_Q4)
         || kv.get("bits").and_then(Value::as_i64) != Some(4)
         || group_size <= 0
+        || group_size % 2 != 0
         || head_dim <= 0
         || head_dim % group_size != 0
     {
-        bail!("Unsupported Muse Glimmer QAT K/V quantization: {kv}");
+        // The K round trip gathers each group from both rotary halves, so the
+        // group must be even; an odd one would panic at the first forward.
+        bail!(
+            "Unsupported Muse Glimmer QAT K/V quantization {kv}: group_size must be a positive \
+             even divisor of head_dim {head_dim}"
+        );
     }
     let global = global_layers(text)?;
     for (key, value) in [
@@ -307,6 +313,7 @@ fn convert_module(
     let k = i64::from(half_k) * 2;
     let groups = k / i64::from(PACKED_GROUP_SIZE);
     if rows <= 0
+        || k <= 0
         || k % i64::from(PACKED_GROUP_SIZE) != 0
         || scale_shape != [rows, groups as i32]
         || mlxcel_core::array_shape(offset) != scale_shape

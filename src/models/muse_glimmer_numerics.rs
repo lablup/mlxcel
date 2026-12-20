@@ -264,8 +264,9 @@ pub fn swiglu_fp32(gate: &MlxArray, up: &MlxArray) -> UniquePtr<MlxArray> {
 pub fn fp32_norm_gain(weight: &MlxArray, centered: bool) -> UniquePtr<MlxArray> {
     let w = mlxcel_core::astype(weight, BFLOAT16);
     let gain = if centered {
-        let ones = mlxcel_core::ones(&[mlxcel_core::array_shape(&w)[0]], BFLOAT16);
-        mlxcel_core::add(&ones, &w)
+        // `ones_like` rather than indexing the shape: a malformed 0-d norm
+        // weight must not panic at load.
+        mlxcel_core::add(&mlxcel_core::ones_like(&w), &w)
     } else {
         w
     };

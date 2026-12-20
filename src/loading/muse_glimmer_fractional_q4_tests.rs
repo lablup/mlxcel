@@ -133,6 +133,13 @@ fn a_missing_or_unsupported_qat_spec_is_refused() {
     let dir = write_spec(&bad_group);
     assert!(prepare_glimmer_15_config(dir.path(), &mut config_15()).is_err());
 
+    // An odd group divides head_dim but cannot split across the rotary halves.
+    let mut odd_group = spec_15();
+    odd_group["kv_cache"]["group_size"] = json!(1);
+    let dir = write_spec(&odd_group);
+    let err = prepare_glimmer_15_config(dir.path(), &mut config_15()).unwrap_err();
+    assert!(err.to_string().contains("even divisor"), "{err}");
+
     let mut static_acts = spec_15();
     static_acts["activations"]["granularity"] = json!("static");
     let dir = write_spec(&static_acts);
@@ -240,6 +247,24 @@ fn a_packed_module_without_its_scale_is_refused() {
     );
     let err = convert_fractional_q4_weights(weights).err().unwrap();
     assert!(err.to_string().contains("weight_scale"), "{err}");
+
+    // Zero-width codes are refused at load, not left for the matmul.
+    let mut empty = WeightMap::new();
+    empty.insert(
+        "lm_head.weight_packed".to_string(),
+        mlxcel_core::from_bytes(&[], &[2, 0], UINT8),
+    );
+    empty.insert(
+        "lm_head.weight_scale".to_string(),
+        mlxcel_core::from_bytes(&[], &[2, 0], FLOAT16),
+    );
+    empty.insert(
+        "lm_head.weight_offset".to_string(),
+        mlxcel_core::from_bytes(&[], &[2, 0], FLOAT16),
+    );
+    let err = convert_fractional_q4_weights(empty).err().unwrap();
+    assert!(err.to_string().contains("need scale and offset"), "{err}");
+
     let err = convert_fractional_q4_weights(WeightMap::new())
         .err()
         .unwrap();
