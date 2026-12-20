@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::server::prompt_cache::{CacheSalt, CacheSaltError};
 use crate::vision::processors::gemma4::{SUPPORTED_IMAGE_SOFT_TOKENS, validate_image_soft_tokens};
 
 /// Chat message role
@@ -1038,6 +1039,19 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub cache_prompt: Option<bool>,
 
+    /// vLLM-compatible `cache_salt` (issue #4106): requests reuse each
+    /// other's cached prompt prefix only when they carry the same salt, and an
+    /// unsalted request never reuses a salted prefix. `""` and `null` mean no
+    /// salt; a non-string or a salt over
+    /// [`crate::server::prompt_cache::MAX_CACHE_SALT_BYTES`] bytes is a 400.
+    /// Also read from a nested `extra_body.cache_salt`; see
+    /// [`Self::resolve_cache_salt`]. `Debug` redacts the value.
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<CacheSalt>,
+
     /// OpenAI-standard stable end-user identifier.
     ///
     /// Used as a session-bucket fallback for the prompt-prefix cache when
@@ -1160,6 +1174,13 @@ pub struct CompletionRequest {
     /// Number of top log-probability alternatives to return (legacy format: 0–5)
     #[serde(default)]
     pub logprobs: Option<u8>,
+    /// Prompt-cache tenant salt; same contract as
+    /// [`ChatCompletionRequest::cache_salt`] (issue #4106).
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<CacheSalt>,
     /// OpenAI-compatible structured-output spec; see the
     /// matching field on [`ChatCompletionRequest`] for shape details.
     #[serde(default)]
@@ -1248,6 +1269,18 @@ impl ChatCompletionRequest {
             return Some(s);
         }
         None
+    }
+
+    /// Resolve the request's `cache_salt` (issue #4106): the typed root field,
+    /// else a nested `extra_body.cache_salt`. The root field is validated at
+    /// deserialization; a nested non-string or over-long value is an error
+    /// here rather than being ignored, because ignoring it would put the
+    /// caller in the shared unsalted pool. `Ok(None)` means unsalted.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.as_ref(),
+            self.extra_body.as_ref(),
+        )
     }
 
     /// Resolve the request-level b10621 `cache_prompt` switch.

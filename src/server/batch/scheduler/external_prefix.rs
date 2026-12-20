@@ -172,7 +172,8 @@ impl ExternalPrefixRuntime {
     /// across processes. The display model id and the session key are left
     /// out of the prompt key on purpose: the identity's content revisions and
     /// the namespace are what scope sharing, so two replicas that name the
-    /// model differently still agree.
+    /// model differently still agree. The `cache_salt` seed is kept in: it is
+    /// derived from the salt alone, so replicas agree on it too.
     pub(super) fn chain(
         &self,
         ctx: &PromptCacheRequestContext,
@@ -183,9 +184,19 @@ impl ExternalPrefixRuntime {
         anyhow::ensure!(covered <= tokens.len(), "chain past the prompt");
         let tokens = &tokens[..covered];
         let mm = MultimodalDigest::empty();
-        let apc =
-            BlockHashChain::compute_with_mm(tokens, self.block_tokens(), ApcHashAlgo::Sha256, &mm);
-        let key = PromptCacheKey::new_full("", None, ctx.template_sig.as_str(), None, mm, tokens);
+        // The request's `cache_salt` seed scopes both the prompt key and the
+        // APC chain (issue #4106), so a shard published under one salt has a
+        // different name from the same prefix under another salt or none.
+        // Unsalted names are unchanged.
+        let key = PromptCacheKey::new_full("", None, ctx.template_sig.as_str(), None, mm, tokens)
+            .with_cache_salt_seed(ctx.cache_salt_seed);
+        let apc = BlockHashChain::compute_with_mm_seeded(
+            tokens,
+            self.block_tokens(),
+            ApcHashAlgo::Sha256,
+            &mm,
+            key.apc_seed(),
+        );
         chunk_chain(self.identity.as_identity(), self.layout, key, &apc, chunks)
     }
 }

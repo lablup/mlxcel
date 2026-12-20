@@ -207,6 +207,7 @@ fn two_turn_snapshot_hits_for_all_families(aligned: bool) {
             root_prefix_tokens: None,
             snapshot_lineage: Default::default(),
             model_reasoning_effort: None,
+            cache_salt_seed: None,
         };
         let turn1 = token_seq(8, spec.vocab, idx);
         let out1 = drive_one_request(&mut sched, turn1.clone(), 2, Some(ctx.clone()));

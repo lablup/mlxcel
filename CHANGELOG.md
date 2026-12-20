@@ -49,6 +49,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - Added speculative decoding with the MTP heads bundled in Mellum and Nemotron-H checkpoints (#3868, #3869).
 - Added automatic history compaction for overflowing Chat Completions and Anthropic Messages requests, with `context_management: []` to disable it per request (#3875).
 - Added support for the Codex `compaction_trigger` input on the Responses API (#3833).
+- Added a per-request `cache_salt` field on Chat Completions, Completions, Responses, and Anthropic Messages that partitions prompt-prefix reuse between tenants of one engine, compatible with vLLM's field of the same name (#4106). Requests reuse cached prefixes only under the same salt, unsalted traffic is unchanged, and the salt is never logged. See [Tenant isolation with `cache_salt`](docs/server-features.md#tenant-isolation-with-cache_salt).
 - Added an optional disk-backed prompt-prefix cache that survives local eviction and server restarts, enabled with `--external-prefix-dir` (#3870).
 - Added supported and rejected reasoning-effort values to `/props` (#3888).
 

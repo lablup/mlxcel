@@ -413,7 +413,11 @@ impl InProcessServer {
             &request,
             &state.config,
             &live,
-            crate::server::routes::chat::build_raw_prompt_cache_context(state, None),
+            crate::server::routes::chat::build_raw_prompt_cache_context(
+                state,
+                None,
+                request.cache_salt.as_ref(),
+            ),
         );
         let mut text = TurnText {
             raw: String::new(),

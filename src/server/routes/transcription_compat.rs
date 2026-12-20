@@ -479,6 +479,7 @@ pub(crate) fn build_asr_chat_request(
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: Map::new(),

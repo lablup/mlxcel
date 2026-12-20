@@ -1283,7 +1283,7 @@ fn build_native_options(
     // per-request field opts one request out of both halves by withholding the
     // context, which is the same mechanism the chat routes use.
     options.prompt_cache_ctx =
-        super::chat::build_raw_prompt_cache_context(state, request.cache_prompt);
+        super::chat::build_raw_prompt_cache_context(state, request.cache_prompt, None);
     options
 }
 

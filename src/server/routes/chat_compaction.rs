@@ -405,6 +405,7 @@ impl ChatCompactionBackend<'_> {
             extra_body: None,
             prompt_cache_key: None,
             cache_prompt: Some(false),
+            cache_salt: self.template.cache_salt.clone(),
             user: None,
             reasoning_effort: Some("none".to_string()),
             extra_body_fields: Default::default(),

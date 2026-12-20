@@ -322,7 +322,8 @@ async fn non_stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx =
+        build_raw_prompt_cache_context(&state, None, request.cache_salt.as_ref());
 
     // In the legacy format, `logprobs` is a number (top-k); 0 means return only
     // the selected token's log-prob, None means don't return logprobs at all.
@@ -432,7 +433,8 @@ async fn stream_completion(
     // to reach the chat-shaped routes only, so a long shared prefix sent here
     // was re-prefilled on every request whatever the flag said. This route has
     // no per-request `cache_prompt` field, so the server-wide switch governs.
-    options.prompt_cache_ctx = build_raw_prompt_cache_context(&state, None);
+    options.prompt_cache_ctx =
+        build_raw_prompt_cache_context(&state, None, request.cache_salt.as_ref());
 
     // #1473: this route now consults the prompt cache, so the streaming usage
     // chunk reports what it supplied, exactly as the chat stream does.

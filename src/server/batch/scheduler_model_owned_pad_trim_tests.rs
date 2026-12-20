@@ -411,6 +411,7 @@ fn padded_prefill_keeps_snapshot_reuse() {
         root_prefix_tokens: None,
         snapshot_lineage: Default::default(),
         model_reasoning_effort: None,
+        cache_salt_seed: None,
     };
     let enqueue = |sched: &mut BatchScheduler, prompt: Vec<i32>| {
         let mut opts = options(1);
