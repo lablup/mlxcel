@@ -1825,6 +1825,45 @@ mod tests {
         assert!(reason.contains("DFlash2"), "{reason}");
     }
 
+    /// Issue #4133: before the first drafter load, a slot whose path is a
+    /// DFlash2 drafter does not draft a B > 1 window (so
+    /// [`batched_window_would_engage`] declines and the head runs its B = 1
+    /// burst), while a slot with any other path, or none, still does.
+    #[test]
+    fn an_unloaded_dflash2_drafter_slot_does_not_draft_batched() {
+        fn dispatch(path: &std::path::Path) -> crate::server::SpeculativeDispatch {
+            crate::server::SpeculativeDispatch::DFlash {
+                draft_model_path: path.to_path_buf(),
+                block_size: 8,
+                block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+                user_requested_explicit_kind: true,
+            }
+        }
+        let dflash2 = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dflash2.path().join("config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"]}"#,
+        )
+        .expect("config");
+        let plain = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            plain.path().join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        )
+        .expect("config");
+
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(dflash2.path()));
+        assert!(slot.drafter_ref().is_none());
+        assert!(!slot_drafts_batched(&slot));
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(plain.path()));
+        assert!(slot_drafts_batched(&slot));
+        // A path with no readable config is not a DFlash2 drafter either.
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(std::path::Path::new(
+            "/nonexistent-dflash-drafter",
+        )));
+        assert!(slot_drafts_batched(&slot));
+    }
+
     /// Issue #3262: a DeepSeek-V4.1 target requires its own bundled DSpark
     /// drafter and declines an LFM2 DSpark drafter (both are DSpark-family
     /// drafters, but their `main_proj` reads different residual streams), with
