@@ -230,6 +230,23 @@ Llama 4 `ChunkedKVCache` layers remain FP16. They do not yet have quantized side
 
 Rows are quantized as they are appended. A decode step or a verify block of up to 16 rows attends over the packed rows in place (`quantized_matmul` for the scores and for the value sum, one row per product so a verify block and the same tokens decoded one at a time agree bit for bit, which keeps the DFlash exactness probe meaningful); a prefill chunk dequantizes the window and runs the fused SDPA, and finishes each global layer's attention before the next layer is built so only one dequantized window is in flight. Dequantizing the window on every decode step was measured first and dropped: MLX keeps the dense windows of every global layer of two pipelined steps in flight, 3.3 GB at 128k tokens against the 1.2 GB the 4-bit rows save. The mode is per layer: the resolved table reaches every cache builder of the family (the server's scheduler-owned state, the CLI state and the DFlash verify caches), and a global layer stores Q4 when its entry is `q4`. Prompt-cache snapshots carry the Q4 rows and their scale sidecars (mode tag 7) and restore only into a Q4 layer; the DFlash rollback trims a Q4 layer logically, like FP16. Every other family resolves `q4` to FP16 with a warning, because nothing has measured it there.
 
+Measured on an M3 Ultra (512 GB) with `mlxcel-bench-decode --prompt-tokens N -n 64 --ignore-eos` (issue #4134). Resident global KV is computed from the layout; peak is MLX's high-water mark over prefill and decode, so it includes per-step transients.
+
+| Model, context | KV storage | Resident global KV | Prefill tok/s | Decode tok/s | MLX peak |
+|---|---|---|---|---|---|
+| Glimmer 1.0 4-bit, 32k | fp16 | 0.44 GB | 416.0 | 33.74 | 17.02 GB |
+| Glimmer 1.0 4-bit, 32k | `q4` | 0.14 GB | 416.0 | 32.91 | 16.76 GB |
+| Glimmer 1.0 4-bit, 128k | fp16 | 1.70 GB | 347.6 | 29.68 | 18.43 GB |
+| Glimmer 1.0 4-bit, 128k | `q4` | 0.53 GB | 347.8 | 26.46 | 18.90 GB |
+| Glimmer 1.5 INT4, 32k | fp16 + separate round trip (before) | 0.44 GB | 339.1 | 24.36 | 17.98 GB |
+| Glimmer 1.5 INT4, 32k | `q4` (default) | 0.14 GB | 338.0 | 23.69 | 17.70 GB |
+| Glimmer 1.5 INT4, 128k | fp16 + separate round trip (before) | 1.70 GB | 292.1 | 21.70 | 19.27 GB |
+| Glimmer 1.5 INT4, 128k | `q4` (default) | 0.53 GB | 292.2 | 18.42 | 18.47 GB |
+
+The resident saving is 69%. The peak saving is smaller, and on 1.0 at 128k the peak is 0.47 GB higher than FP16: the in-place decode keeps an f32 score matrix per global layer per step, and MLX holds those of two pipelined steps. A 16-row verify block at very long context builds a 16 times larger score matrix (about 2 GB per layer at 1M tokens on 1.5). Decode is 2% slower at 32k and 11% (1.0) to 15% (1.5) slower at 128k, partly because every step rebuilds f32 scales and biases for the whole buffer; a fused Q4 SDPA kernel would remove both costs.
+
+Greedy agreement, 200 tokens with reasoning shown over 11 prompts (8 short, two of about 14k tokens, one of about 29k): Glimmer 1.0 `q4` against fp16 matched none to the end (first divergence after 16 to 58 words, mean shared prefix 26%), with coherent text on both sides. Glimmer 1.5 `q4` against the build before this change matched the 29k-token prompt exactly and diverged on the others after 12 to 140 words (mean shared prefix 31%), at near ties such as "Show the steps" against "Show steps". Prefill on 1.5 reproduces the separate round trip bit for bit; decode attends over the f32 dequantized rows where the old path rounded K/V to the activation dtype first, which is the remaining difference. FP16 stays the default on 1.0.
+
 ## WHT head-dimension constraint
 
 TurboQuant uses a Walsh-Hadamard transform. The implementation expects a
