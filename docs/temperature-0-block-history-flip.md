@@ -14,7 +14,7 @@ Release notes must not claim that temperature 0 speculative output matches plain
 decode. Plain decode is unaffected. The analysis is scoped: it describes the flips
 reproduced below and does not explain the issue's original Qwen3 position 197 swing
 (plain prefers its token by 2.0, most block histories prefer the other by about 35),
-which may still be a real KV history difference (see "Limits"). On GB10 CUDA the KV history half is now classified (#4121): on Qwen3-0.6B-4bit the block-built histories are rounding-equivalent to the plain one in every reproducible run at widths from 16 up, so the reopening trigger is not tripped there; Metal was not rerun (see the last bullet of "Limits").
+which may still be a real KV history difference (see "Limits"). On GB10 CUDA the KV history half is now classified (#4121): on Qwen3-0.6B-4bit the block-built histories are rounding-equivalent to the plain one in every reproducible run at widths from 16 up, so the reopening trigger is not tripped there; the same holds on an M3 Ultra (Metal, #4143), and the M1 Pro itself was not rerun (see the last two bullets of "Limits").
 
 ## Cause of the reproduced flips
 
