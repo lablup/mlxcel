@@ -91,7 +91,6 @@ pub fn parse_shard_index_with_total_size<P: AsRef<Path>>(dir: P) -> ShardIndexRe
     parse_shard_index_inner(dir)
 }
 
-/// Internal implementation shared by [`parse_shard_index`] and
 /// Largest `model.safetensors.index.json` mlxcel will read. The GLM-5.3-Flash
 /// index is 11.5 MB with 113,446 entries (#3954).
 pub const MAX_SHARD_INDEX_BYTES: u64 = 100_000_000;
@@ -132,6 +131,7 @@ pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<String, Stri
     String::from_utf8(bytes).map_err(|e| format!("{} is not UTF-8: {e}", path.display()))
 }
 
+/// Internal implementation shared by [`parse_shard_index`] and
 /// [`parse_shard_index_with_total_size`].
 fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
     let index_path = dir.as_ref().join("model.safetensors.index.json");
@@ -139,8 +139,8 @@ fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
         return Ok(None);
     }
 
-    let content = read_regular_file_bounded(&index_path, MAX_SHARD_INDEX_BYTES)
-        .map_err(|e| format!("Failed to read {}: {e}", index_path.display()))?;
+    // The helper's error already names the file and the limit.
+    let content = read_regular_file_bounded(&index_path, MAX_SHARD_INDEX_BYTES)?;
 
     let (shards, total_size) = extract_shards_and_total_size(&content)
         .map_err(|e| format!("Failed to parse {}: {e}", index_path.display()))?;
@@ -153,31 +153,153 @@ fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
 #[derive(Debug, Default, serde::Deserialize)]
 struct ShardIndexFile {
     #[serde(default)]
-    metadata: Option<ShardIndexMetadata>,
+    metadata: ShardIndexMetadata,
     #[serde(default)]
     weight_map: Option<std::collections::HashMap<String, String>>,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
+/// `metadata.total_size` when it is a `u64`, else `None`, as the
+/// `serde_json::Value` reader returned. Any other `metadata` value (a string,
+/// an array, `null`) is skipped with [`serde::de::IgnoredAny`] rather than
+/// built as a JSON tree, so a hostile value cannot amplify memory (#3954).
+#[derive(Debug, Default)]
 struct ShardIndexMetadata {
-    #[serde(default, deserialize_with = "lenient_u64")]
     total_size: Option<u64>,
 }
 
-/// Accept any JSON value: only a `u64` becomes `Some`, else `None` (#3954).
-fn lenient_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    use serde::Deserialize as _;
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_u64())
+impl<'de> serde::Deserialize<'de> for ShardIndexMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetadataVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MetadataVisitor {
+            type Value = ShardIndexMetadata;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut total_size = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "total_size" {
+                        total_size = map.next_value::<LenientU64>()?.0;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ShardIndexMetadata { total_size })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_seq(seq)?;
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+        }
+
+        deserializer.deserialize_any(MetadataVisitor)
+    }
+}
+
+/// Any JSON value: only a `u64` becomes `Some`. Arrays and objects are
+/// skipped with [`serde::de::IgnoredAny`], never materialized (#3954).
+struct LenientU64(Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for LenientU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U64Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for U64Visitor {
+            type Value = LenientU64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientU64(Some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientU64(u64::try_from(v).ok()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_seq(seq)?;
+                Ok(LenientU64(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_map(map)?;
+                Ok(LenientU64(None))
+            }
+        }
+
+        deserializer.deserialize_any(U64Visitor)
+    }
 }
 
 /// Read `model.safetensors.index.json` with the bounded helper and return its
 /// typed `weight_map` (#3954).
-fn read_index_weight_map(
+///
+/// Parses straight into tensor name to shard file name, so a wrong-shaped
+/// value fails without being built as a JSON tree. Used by the loaders here
+/// and by model detection's index probes.
+pub fn read_index_weight_map(
     index_path: &Path,
 ) -> Result<std::collections::HashMap<String, String>, String> {
-    let raw = read_regular_file_bounded(index_path, MAX_SHARD_INDEX_BYTES)
-        .map_err(|e| format!("Failed to read {}: {e}", index_path.display()))?;
+    let raw = read_regular_file_bounded(index_path, MAX_SHARD_INDEX_BYTES)?;
     let parsed: ShardIndexFile = serde_json::from_str(&raw)
         .map_err(|e| format!("Failed to parse {}: {e}", index_path.display()))?;
     parsed
@@ -191,7 +313,7 @@ fn extract_shards_and_total_size(json: &str) -> Result<(Vec<String>, Option<u64>
     let parsed: ShardIndexFile =
         serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {e}"))?;
 
-    let total_size = parsed.metadata.and_then(|m| m.total_size);
+    let total_size = parsed.metadata.total_size;
     let weight_map = parsed
         .weight_map
         .ok_or_else(|| "Missing \"weight_map\" key or not an object".to_string())?;
@@ -919,21 +1041,11 @@ pub fn optiq_vision_sidecar_path(
 /// [`optiq_vision_sidecar_path`] to those bytes (`src/server/webui/catalog_files.rs`),
 /// so all of them accept exactly the entry the VLM loader merges (#2445, #2451).
 pub fn declared_optiq_vision_sidecar(dir: &Path) -> Option<std::path::PathBuf> {
-    use std::io::Read;
-
     // The read is bounded because model directories are not always trusted;
-    // real configs are well under 1 MiB. Callers that must also bound the
-    // number of JSON values (the WebUI catalog) do not call this function.
-    const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
-    let mut text = String::new();
-    std::fs::File::open(dir.join("config.json"))
-        .ok()?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
-        return None;
-    }
+    // real configs are well under 1 MiB, and a FIFO named `config.json` is
+    // refused before it can block. Callers that must also bound the number of
+    // JSON values (the WebUI catalog) do not call this function.
+    let text = read_regular_file_bounded(&dir.join("config.json"), MAX_CONFIG_JSON_BYTES).ok()?;
     // Python's `json` writes `Infinity` / `NaN`, which serde rejects; replace
     // them the way the model loader's `sanitize_config_json` does, so such a
     // config still declares its sidecar here.
@@ -1972,7 +2084,7 @@ mod header_bound_tests {
 
     #[cfg(unix)]
     #[test]
-    fn checkpoint_has_weight_prefix_does_not_open_a_fifo() {
+    fn safetensors_header_has_any_key_prefix_does_not_open_a_fifo() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("model.safetensors");
@@ -1981,10 +2093,11 @@ mod header_bound_tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         // On another thread, so a regression fails instead of hanging.
         let (tx, rx) = std::sync::mpsc::channel();
-        let path = dir.path().to_path_buf();
+        // Pass the FIFO itself: a directory is refused before any open.
+        let path = fifo.clone();
         std::thread::spawn(move || tx.send(safetensors_header_has_any_key_prefix(&path, &["a."])));
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
-        assert_eq!(result.expect("blocked on the FIFO"), false);
+        assert!(!result.expect("blocked on the FIFO"));
     }
 }
 
@@ -2023,6 +2136,60 @@ mod index_bound_tests {
         assert_eq!(shards, vec!["s.safetensors".to_string()]);
         assert_eq!(total_size, None);
     }
+
+    #[test]
+    fn index_metadata_of_any_shape_keeps_the_shards() {
+        // Each `metadata` the `serde_json::Value` reader accepted still
+        // parses, and only a `u64` `total_size` is kept (#3954).
+        for (metadata, expected) in [
+            (r#"{"total_size":42,"format":"pt"}"#, Some(42)),
+            (r#"{"total_size":-1}"#, None),
+            (r#"{"total_size":"42"}"#, None),
+            (r#"{"total_size":[0,0,0]}"#, None),
+            (r#"{"total_size":{"a":[0]}}"#, None),
+            (r#"{"total_size":null}"#, None),
+            (r#"{}"#, None),
+            (r#"null"#, None),
+            (r#""pt""#, None),
+            (r#"[0,0,0]"#, None),
+            (r#"7"#, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("model.safetensors.index.json"),
+                format!(r#"{{"metadata":{metadata},"weight_map":{{"a":"s.safetensors"}}}}"#),
+            )
+            .unwrap();
+            let (shards, total_size) = parse_shard_index_with_total_size(dir.path())
+                .unwrap_or_else(|e| panic!("{metadata}: {e}"))
+                .unwrap();
+            assert_eq!(shards, vec!["s.safetensors".to_string()], "{metadata}");
+            assert_eq!(total_size, expected, "{metadata}");
+        }
+    }
+
+    #[test]
+    fn an_index_weight_map_value_that_is_not_a_string_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("model.safetensors.index.json");
+        std::fs::write(&index, r#"{"weight_map":{"a":[0,0,0]}}"#).unwrap();
+        assert!(read_index_weight_map(&index).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_that_is_a_fifo_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("model.safetensors.index.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_index_weight_map(&fifo).is_err()));
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(refused.expect("blocked on the FIFO"));
+    }
 }
 
 #[cfg(test)]
@@ -2057,17 +2224,23 @@ mod header_memory_probe {
         let started = std::time::Instant::now();
         let result = dir_tensor_dtype(dir.path(), |_| true);
         println!(
-            "len={len} elapsed_ms={} result_is_err={} peak_rss_kb={}",
+            "len={len} elapsed_ms={} result_is_err={} peak_rss_mib={}",
             started.elapsed().as_millis(),
             result.is_err(),
-            peak_rss_kb()
+            peak_rss_mib()
         );
     }
 
-    fn peak_rss_kb() -> i64 {
+    /// Peak RSS of this process in MiB. `ru_maxrss` is in KiB on Linux and in
+    /// bytes on macOS. It includes the header this test builds in memory.
+    fn peak_rss_mib() -> i64 {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: `usage` is a valid out pointer for RUSAGE_SELF.
         assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
-        usage.ru_maxrss / 1024
+        if cfg!(target_os = "macos") {
+            usage.ru_maxrss / (1024 * 1024)
+        } else {
+            usage.ru_maxrss / 1024
+        }
     }
 }

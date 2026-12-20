@@ -277,12 +277,7 @@ fn iquest_loop_coder_model_type(config: &Value) -> Result<ModelType> {
 
 fn gemma4_has_vision_weights(model_path: &Path) -> bool {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index_str) = mlxcel_core::weights::read_regular_file_bounded(
-        &index_path,
-        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
-    ) && let Ok(index) = serde_json::from_str::<Value>(&index_str)
-        && let Some(weight_map) = index.get("weight_map").and_then(Value::as_object)
-    {
+    if let Ok(weight_map) = mlxcel_core::weights::read_index_weight_map(&index_path) {
         // MLX-community checkpoints expose the vision front-end unprefixed
         // (`vision_tower.` / `embed_vision.`); ModelOpt NVFP4 exports nest it
         // under a leading `model.` (`model.vision_tower.` /
@@ -301,13 +296,10 @@ fn gemma4_has_vision_weights(model_path: &Path) -> bool {
 }
 
 fn inkling_dir_is_mtp_only(model_path: &Path) -> bool {
-    let (mut has_mtp, mut has_target) = mlxcel_core::weights::read_regular_file_bounded(
+    let (mut has_mtp, mut has_target) = mlxcel_core::weights::read_index_weight_map(
         &model_path.join("model.safetensors.index.json"),
-        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
     )
     .ok()
-    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    .and_then(|index| index.get("weight_map").and_then(Value::as_object).cloned())
     .map_or((false, false), |weight_map| {
         let has_mtp = weight_map
             .keys()
@@ -355,12 +347,7 @@ fn safetensors_header_has_any_key_prefix(path: &Path, prefixes: &[&str]) -> bool
 /// Used by: Inkling (`model.visual.`), Kimi K3 (`vision_tower.`).
 pub(crate) fn checkpoint_has_weight_prefix(model_path: &Path, prefix: &str) -> bool {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index) = mlxcel_core::weights::read_regular_file_bounded(
-        &index_path,
-        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
-    ) && let Ok(index) = serde_json::from_str::<Value>(&index)
-        && let Some(weights) = index.get("weight_map").and_then(Value::as_object)
-    {
+    if let Ok(weights) = mlxcel_core::weights::read_index_weight_map(&index_path) {
         return weights.keys().any(|key| key.starts_with(prefix));
     }
 
@@ -378,12 +365,7 @@ pub(crate) fn checkpoint_has_weight_prefix(model_path: &Path, prefix: &str) -> b
 /// to scan, so callers can keep their config-derived answer.
 pub(crate) fn checkpoint_weight_prefix_scan(model_path: &Path, prefixes: &[&str]) -> Option<bool> {
     let index_path = model_path.join("model.safetensors.index.json");
-    if let Ok(index) = mlxcel_core::weights::read_regular_file_bounded(
-        &index_path,
-        mlxcel_core::weights::MAX_SHARD_INDEX_BYTES,
-    ) && let Ok(index) = serde_json::from_str::<Value>(&index)
-        && let Some(weights) = index.get("weight_map").and_then(Value::as_object)
-    {
+    if let Ok(weights) = mlxcel_core::weights::read_index_weight_map(&index_path) {
         return Some(
             weights
                 .keys()

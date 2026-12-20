@@ -3347,9 +3347,8 @@ fn checkpoint_has_weight_prefix_does_not_open_a_fifo() {
         ))
     });
     let result = rx.recv_timeout(std::time::Duration::from_secs(10));
-    assert_eq!(
-        result.expect("blocked on the FIFO"),
-        false,
+    assert!(
+        !result.expect("blocked on the FIFO"),
         "a FIFO must read as no such prefix"
     );
 }
