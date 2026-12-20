@@ -314,7 +314,10 @@ fn try_harmony_reads_repeated_channel_headers_in_linear_time() {
         MIB / 4,
     );
     let parsed = timed("calls", calls.len(), || try_harmony(&calls)).expect("harmony");
-    assert!(parsed.tool_calls.len() > 3_000 && parsed.errors.is_empty());
+    assert!(
+        parsed.tool_calls.len() == crate::server::tool_calls::formats::HARMONY_MAX_CALLS
+            && parsed.errors.is_empty()
+    );
 
     // No message marker after the first frame: the scan stops at the first
     // header that has none.
