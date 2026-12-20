@@ -15,7 +15,7 @@
 """Measure the M1/M2 few-row dense GEMV route against upstream dispatch.
 
 Issue #3774. The Metal matmul overlay (#2587) runs a dense product of up to
-`MLXCEL_DENSE_GEMV_ROWS` rows (default 6) as a batched GEMV on Apple GPU
+`MLXCEL_DENSE_GEMV_ROWS` rows (default 2) as a batched GEMV on Apple GPU
 generations 13 and 14. That cap was measured before ml-explore/mlx#4961 gave
 few-row steel GEMM a 32x32 tile, and the branch runs first, so this decides
 whether the cap still earns its keep.
@@ -64,6 +64,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ENV_VAR = "MLXCEL_DENSE_GEMV_ROWS"
+DEFAULT_CAP = 2
 DEFAULT_ARMS = "default 0 0 default"
 DEFAULT_MODELS = ("models/llama-3.2-1b-instruct-bf16", "models/qwen3-4b-4bit")
 LADDER_ARGS = ("--concurrency", "1,2,4", "--prompt-tokens", "512", "--max-tokens", "128")
@@ -194,7 +195,7 @@ def summarize(out: Path) -> str:
             ladder.setdefault((model, row.concurrency), {}).setdefault(arm, []).append(row.aggregate_tok_s)
 
     arms = _arm_order(a for cells in list(probe.values()) + list(ladder.values()) for a in cells)
-    label = {a: ("unset (6)" if a == "default" else a) for a in arms}
+    label = {a: (f"unset ({DEFAULT_CAP})" if a == "default" else a) for a in arms}
     lines = []
     if probe:
         lines += [

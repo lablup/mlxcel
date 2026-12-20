@@ -97,7 +97,7 @@ class SummaryTests(unittest.TestCase):
             (out / "boot2-arm-0-m-bf16-ladder1.txt").write_text(LADDER.replace("264.2", "166.5"))
             (out / "boot2-arm-0-m-bf16-ladder2.txt").write_text("HARNESS-FAILED rc=1\n")
             text = bench.summarize(out)
-        self.assertIn("| dtype | shape | B | unset (6) | 0 |", text)
+        self.assertIn(f"| dtype | shape | B | unset ({bench.DEFAULT_CAP}) | 0 |", text)
         self.assertIn("| f16 | qkv | 7 | 0.170 | 0.120 |", text)
         self.assertIn("| m-bf16 | 2 | 262.1 (n=2) | 166.5 (n=1) |", text)
         self.assertIn("bf16 lm_head B=2", text)

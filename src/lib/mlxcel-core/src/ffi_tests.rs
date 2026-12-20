@@ -4959,7 +4959,7 @@ fn qmv_matches_qmm_across_bits_and_group_sizes() {
 /// Metal few-row dense products keep each row's single-row result.
 ///
 /// On GPU generations 13 and 14 the matmul overlay runs up to
-/// `kDenseGemvDefaultRows` rows through the GEMV kernel as a batch. The grid
+/// `kDenseGemvDefaultRows` (2) rows through the GEMV kernel as a batch. The grid
 /// depth, the row stride and the fixed matrix stride all have to be right for
 /// a row to land where it belongs, so every row is compared with the same row
 /// computed alone: contiguous activations, a strided slice of a wider
@@ -4990,7 +4990,7 @@ fn metal_few_row_dense_matmul_matches_single_rows() {
                         crate::hardware::get_hardware().silicon_gen,
                         crate::hardware::AppleSiliconGen::M1 | crate::hardware::AppleSiliconGen::M2
                     );
-                    if narrow_gpu && rows <= 6 {
+                    if narrow_gpu && rows <= 2 {
                         let equal = array_equal(&together, &alone, false);
                         eval(&equal);
                         assert!(item_bool(&equal), "rows={rows} n={n} k={k}");
