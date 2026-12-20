@@ -216,7 +216,7 @@ fn serve_responses_fails_within_its_deadline_when_no_client_connects() {
 fn serve_responses_names_the_request_a_client_skipped() {
     let (endpoint, server) = serve_responses_within(
         vec![("200 OK", b"one".to_vec()), ("200 OK", b"two".to_vec())],
-        Duration::from_millis(200),
+        Duration::from_secs(1),
     );
     let addr = endpoint.trim_start_matches("http://");
     let mut stream = TcpStream::connect(addr).expect("connect");

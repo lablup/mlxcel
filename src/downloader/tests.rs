@@ -675,6 +675,9 @@ fn anonymous_fd_download_offline_rejects_before_metadata_request() {
 
     let root = tempfile::tempdir().expect("download root");
     let root_dir = std::fs::File::open(root.path()).expect("open root fd");
+    // The offline flag is process-global: hold env_lock for the whole window so
+    // env-locked tests that run canned servers never observe it.
+    let env_guard = env_lock();
     set_offline_mode(true);
     let result = download_repo_to_existing_dir_fd(
         "owner/model",
@@ -684,6 +687,7 @@ fn anonymous_fd_download_offline_rejects_before_metadata_request() {
         DownloadHooks::default(),
     );
     set_offline_mode(false);
+    drop(env_guard);
 
     let err = result.expect_err("offline mode must fail before metadata");
     assert!(err.to_string().contains("offline mode is on"), "{err:#}");
