@@ -280,6 +280,10 @@ pub struct IncrementalToolCallStreamer {
     /// Elements read from call lists (Llama 3, Granite `<|tool_call|>`,
     /// Mistral), against the list's family cap (#4147).
     list_elements: usize,
+    /// Framed Inkling invoke headers read, against `INKLING_MAX_CALLS`. The
+    /// final parse counts one entry per framed message, so the streamer stops
+    /// at the same frame (#4147).
+    inkling_frames: usize,
     /// Families that can no longer add a call, because a call the final
     /// dispatcher prefers to theirs came first, even one that is invalid or
     /// names an unknown tool: a first `<tool_call>` body that is not
@@ -339,6 +343,7 @@ impl IncrementalToolCallStreamer {
             qwen_calls: 0,
             tagged_blocks: 0,
             list_elements: 0,
+            inkling_frames: 0,
             locked_out: Vec::new(),
             granite_owner: false,
             opener_seen: false,
@@ -562,7 +567,11 @@ impl IncrementalToolCallStreamer {
                 )
             }
             Mode::InklingHeader => match inkling::header(s) {
+                inkling::Header::Invoke(_) if self.inkling_frames >= inkling::INKLING_MAX_CALLS => {
+                    (Mode::Done, Progress::Consumed(0))
+                }
                 inkling::Header::Invoke(len) => {
+                    self.inkling_frames += 1;
                     self.inkling_body_start = self.consumed_bytes + len;
                     (Mode::InklingBody, Progress::Consumed(len))
                 }

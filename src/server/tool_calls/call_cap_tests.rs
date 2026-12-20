@@ -27,6 +27,7 @@ use super::formats::{
     try_granite, try_harmony, try_hermes, try_kimi_k2, try_llama3, try_mistral_nemo,
 };
 use super::granite_native::{GRANITE_NATIVE_MAX_CALLS, try_granite_native};
+use super::inkling::INKLING_MAX_CALLS;
 use super::parse_tool_calls;
 use super::types::ToolCallParseResult;
 use crate::server::types::request::{FunctionDefinition, Tool};
@@ -395,5 +396,51 @@ fn the_dispatcher_returns_capped_calls_for_every_family() {
     ] {
         let parsed = parse_tool_calls(&raw, Some(&tools));
         assert_eq!(parsed.tool_calls.len(), TAGGED_MAX_CALLS, "{name}");
+    }
+}
+
+const INKLING_G: &str =
+    r#"<|message_model|>g<|content_invoke_tool_json|>{"name":"g"}<|end_message|>"#;
+const INKLING_BAD: &str = "<|message_model|>g<|content_invoke_tool_json|>{not json<|end_message|>";
+
+/// Inkling frames past the cap add neither a call nor an error.
+#[test]
+fn inkling_frames_are_capped() {
+    let raw = INKLING_G.repeat(INKLING_MAX_CALLS + 6);
+    let result = parse_tool_calls(&raw, Some(&tools()));
+    assert_eq!(result.tool_calls.len(), INKLING_MAX_CALLS);
+    assert!(result.errors.is_empty(), "{:?}", result.errors.first());
+}
+
+/// Valid and invalid frames share the cap.
+#[test]
+fn inkling_calls_and_errors_share_the_cap() {
+    let raw = format!("{INKLING_G}{INKLING_BAD}").repeat(INKLING_MAX_CALLS / 2 + 3);
+    let result = parse_tool_calls(&raw, Some(&tools()));
+    assert_eq!(entries(&result), INKLING_MAX_CALLS);
+    assert_eq!(result.tool_calls.len(), INKLING_MAX_CALLS / 2);
+}
+
+/// The streamer stops at the same frame as the final parse, so no streamed
+/// call is an orphan of the parse.
+#[test]
+fn inkling_streamer_stops_at_the_cap() {
+    use super::incremental::IncrementalToolCallStreamer;
+    use super::parser::parse_tool_calls_only;
+    use super::reply_content::ReplyFilterConfig;
+    let tools = tools();
+    let raw = INKLING_G.repeat(INKLING_MAX_CALLS + 6);
+    let (parsed, origins) =
+        parse_tool_calls_only(&raw, &ReplyFilterConfig::new(Some(&tools), false));
+    assert_eq!(parsed.tool_calls.len(), INKLING_MAX_CALLS);
+    let per_char: Vec<String> = raw.chars().map(String::from).collect();
+    for pieces in [vec![raw.clone()], per_char] {
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        for piece in &pieces {
+            streamer.feed(piece);
+        }
+        assert_eq!(streamer.calls().len(), INKLING_MAX_CALLS);
+        let plan = streamer.plan_quiet(&parsed.tool_calls, &origins);
+        assert!(plan.orphans.is_empty(), "{} orphans", plan.orphans.len());
     }
 }
