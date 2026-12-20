@@ -20,8 +20,8 @@ use super::{
     expand_gemma4_video_tokens, expand_inkling_audio_prompt,
     expand_nemotron_h_nano_omni_audio_tokens_for_server, format_molmo_v1_prompt_for_processor,
     insert_inkling_video_prompt, prepared_embedding_refs, qwen_media_order_from_prompt,
-    qwen_request_cache_key, qwen_video_group_prefixes, shift_molmo_v1_image_input_idx_for_bos,
-    should_prepare_vlm_embeddings, split_jina_vlm_prompt,
+    qwen_request_cache_key, qwen_video_group_prefixes, resolve_per_image_keys,
+    shift_molmo_v1_image_input_idx_for_bos, should_prepare_vlm_embeddings, split_jina_vlm_prompt,
 };
 use crate::vlm_prompt::{ImageTokenBlockInfo, apply_image_token_blocks};
 
@@ -1124,5 +1124,36 @@ fn qwen_vl_cache_key_covers_grid_layout() {
     assert_ne!(
         hash_with_grid_layout(&pixels, &[(1, 2, 4)]),
         hash_with_grid_layout(&pixels, &[(1, 4, 2)])
+    );
+}
+
+/// Per-image keys (Gemma 4, LFM2-VL) are partitioned by the request's
+/// `cache_salt` seed whether they came from the caller or from the pixel-hash
+/// fallback (issue #4155); unsalted keys pass through unchanged.
+#[test]
+fn per_image_keys_are_partitioned_by_the_cache_salt_seed() {
+    use crate::server::prompt_cache::CacheSalt;
+    use crate::vision::feature_cache::CacheKey;
+
+    let seed = |salt: &str| Some(CacheSalt::parse(salt).unwrap().unwrap().seed());
+    let explicit = [Some(CacheKey::from_hash([1u8; 32])), None];
+    let fallback = |idx: usize| (idx == 1).then_some([2u8; 32]);
+
+    let unsalted = resolve_per_image_keys(Some(&explicit), 2, None, fallback);
+    assert_eq!(unsalted[0], Some(CacheKey::from_hash([1u8; 32])));
+    assert_eq!(unsalted[1], Some(CacheKey::from_hash([2u8; 32])));
+
+    let a = resolve_per_image_keys(Some(&explicit), 2, seed("org-a"), fallback);
+    let b = resolve_per_image_keys(Some(&explicit), 2, seed("org-b"), fallback);
+    for idx in 0..2 {
+        assert_ne!(
+            a[idx], unsalted[idx],
+            "explicit and fallback keys are salted"
+        );
+        assert_ne!(a[idx], b[idx]);
+    }
+    assert_eq!(
+        a,
+        resolve_per_image_keys(Some(&explicit), 2, seed("org-a"), fallback)
     );
 }

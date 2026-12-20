@@ -1361,7 +1361,7 @@ pub(crate) async fn stream_asr_completion(
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
     options.prompt_cache_ctx = prompt_cache_ctx;
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3's XTML format, #1338) produced the

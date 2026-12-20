@@ -192,7 +192,7 @@ pub fn resolve(
 /// when there is no nested `extra_body` object or it holds no `cache_salt`.
 pub fn nested_extra_body(
     extra: &serde_json::Map<String, serde_json::Value>,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
+) -> Option<RedactCacheSalt<serde_json::Map<String, serde_json::Value>>> {
     let value = extra
         .get("extra_body")?
         .as_object()?
@@ -200,7 +200,69 @@ pub fn nested_extra_body(
         .clone();
     let mut carried = serde_json::Map::new();
     carried.insert("cache_salt".to_string(), value);
-    Some(carried)
+    Some(RedactCacheSalt(carried))
+}
+
+/// A raw JSON passthrough (`extra_body`, flattened `extra`) whose `Debug`
+/// hides any `cache_salt` it carries (issue #4155).
+///
+/// The request types keep a nested `extra_body.cache_salt` as an untyped JSON
+/// value so each endpoint can resolve and validate it under one rule
+/// ([`resolve`]). Printing such a struct with `{:?}` would put the raw salt in
+/// a log, and salts are often low-entropy tenant names. The wrapper changes
+/// nothing else: it derefs to the inner value, and serializes and deserializes
+/// as the inner value, so every read and the wire format are unchanged.
+#[derive(Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct RedactCacheSalt<T>(pub T);
+
+impl<T> std::ops::Deref for RedactCacheSalt<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for RedactCacheSalt<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> From<T> for RedactCacheSalt<T> {
+    fn from(inner: T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<T: serde::Serialize> fmt::Debug for RedactCacheSalt<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match serde_json::to_value(&self.0) {
+            Ok(mut value) => {
+                redact_cache_salt(&mut value);
+                fmt::Debug::fmt(&value, f)
+            }
+            Err(_) => f.write_str("<unprintable>"),
+        }
+    }
+}
+
+/// Replace the value of every `cache_salt` key, at any depth, with a marker.
+fn redact_cache_salt(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "cache_salt" {
+                    *inner = serde_json::Value::String("<redacted>".to_owned());
+                } else {
+                    redact_cache_salt(inner);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_cache_salt),
+        _ => {}
+    }
 }
 
 /// The 32-byte cache-identity seed derived from a [`CacheSalt`].

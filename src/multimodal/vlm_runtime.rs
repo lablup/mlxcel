@@ -48,6 +48,7 @@ use crate::qwen_vl::{
     insert_qwen_vl_media_tokens, insert_qwen_vl_media_tokens_timestamped,
     insert_qwen3_omni_image_tokens,
 };
+use crate::server::prompt_cache::CacheSaltSeed;
 use crate::smolvlm_prompt::{insert_idefics2_image_tokens, insert_smolvlm_image_tokens};
 use crate::vision::InklingVlModel;
 use crate::vision::KimiVLModel;
@@ -1100,6 +1101,7 @@ pub fn compute_qwen_vl_media_embeddings(
     video_second_per_grid: Option<&[f32]>,
     image_cache_keys: Option<&[Option<CacheKey>]>,
     caches: Option<&ModelVisionCaches>,
+    cache_salt_seed: Option<CacheSaltSeed>,
 ) -> Result<(InputEmbeddings, InsertedQwenVlmTokens)> {
     if let Some(model_path) = qwen.text_only_source() {
         return Err(crate::multimodal::qwen_vl::text_only_media_error(
@@ -1174,6 +1176,7 @@ pub fn compute_qwen_vl_media_embeddings(
     let qwen_cache_key = if active_caches.is_some() {
         qwen_request_cache_key(image_cache_keys, images.len(), &grid_thw)
             .or_else(|| Some(qwen_pixel_cache_key(&pixel_values, &grid_thw)))
+            .map(|key| key.salted(cache_salt_seed))
     } else {
         None
     };
@@ -1217,9 +1220,14 @@ pub fn compute_qwen_vl_media_embeddings(
 ///
 /// This is used by Gemma 4 VLM which runs the vision tower once per image and
 /// therefore benefits from per-image cache lookup.
+///
+/// Every key, explicit or fallback, is partitioned by the request's
+/// `cache_salt` seed (issue #4155), so a salted request never reads or writes
+/// an entry another salt (or no salt) can reach.
 fn resolve_per_image_keys<F>(
     explicit: Option<&[Option<CacheKey>]>,
     count: usize,
+    cache_salt_seed: Option<CacheSaltSeed>,
     mut fallback: F,
 ) -> Vec<Option<CacheKey>>
 where
@@ -1227,11 +1235,13 @@ where
 {
     (0..count)
         .map(|idx| {
-            if let Some(key) = explicit.and_then(|slice| slice.get(idx).cloned()).flatten() {
-                Some(key)
-            } else {
-                fallback(idx).map(CacheKey::from_hash)
-            }
+            let key =
+                if let Some(key) = explicit.and_then(|slice| slice.get(idx).cloned()).flatten() {
+                    Some(key)
+                } else {
+                    fallback(idx).map(CacheKey::from_hash)
+                };
+            key.map(|key| key.salted(cache_salt_seed))
         })
         .collect()
 }
@@ -1251,6 +1261,7 @@ where
         prompt_tokens,
         prompt,
         images,
+        None,
         None,
         None,
         None,
@@ -1284,6 +1295,7 @@ where
         None,
         None,
         image_soft_tokens,
+        None,
         encode,
     )
 }
@@ -1343,6 +1355,7 @@ pub fn prepare_vlm_embeddings_with_cache<E>(
     image_cache_keys: Option<&[Option<CacheKey>]>,
     caches: Option<&ModelVisionCaches>,
     image_soft_tokens: Option<usize>,
+    cache_salt_seed: Option<CacheSaltSeed>,
     mut encode: E,
 ) -> Result<Option<PreparedVlmEmbeddings>>
 where
@@ -1443,6 +1456,7 @@ where
                 None,
                 image_cache_keys,
                 active_caches,
+                cache_salt_seed,
             )?;
             let preparation = Some(VlmPreparationSummary::QwenVlm {
                 image_blocks: stats.image_blocks,
@@ -1751,6 +1765,7 @@ where
                 Some(resolve_per_image_keys(
                     image_cache_keys,
                     processed_images.len(),
+                    cache_salt_seed,
                     |i| {
                         processed_images[i]
                             .pixel_values
@@ -2437,6 +2452,7 @@ where
                     &prompt_ids_array(&ids),
                     &pages,
                     active_caches.map(|c| &c.deepstack),
+                    cache_salt_seed,
                 )
                 .map_err(anyhow::Error::msg)?;
             *prompt_tokens = ids;
@@ -2568,6 +2584,7 @@ where
                 Some(resolve_per_image_keys(
                     image_cache_keys,
                     layouts.len(),
+                    cache_salt_seed,
                     |idx| {
                         let (start, count) = patch_ranges[idx];
                         if count <= 0 {

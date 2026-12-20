@@ -563,10 +563,8 @@ fn extra_body_reasoning_object_effort_resolves() {
     );
 
     let mut nested = request(user_hi());
-    nested.extra_body = Some(Map::from_iter([(
-        "reasoning".to_string(),
-        json!({"effort": "low"}),
-    )]));
+    nested.extra_body =
+        Some(Map::from_iter([("reasoning".to_string(), json!({"effort": "low"}))]).into());
     assert_eq!(
         render_with_effective_kwargs(&processor, &nested)
             .expect("nested reasoning object must render"),
@@ -582,7 +580,7 @@ fn extra_body_reasoning_bool_false_disables() {
     for nested in [false, true] {
         let mut req = request(user_hi());
         if nested {
-            req.extra_body = Some(Map::from_iter([("reasoning".to_string(), json!(false))]));
+            req.extra_body = Some(Map::from_iter([("reasoning".to_string(), json!(false))]).into());
         } else {
             req.extra_body_fields
                 .insert("reasoning".to_string(), json!(false));
@@ -733,7 +731,7 @@ async fn extra_body_spellings_of_reasoning_effort_resolve() {
     let mut nested = request(user_hi());
     let mut body = Map::new();
     body.insert("reasoning_effort".to_string(), json!("low"));
-    nested.extra_body = Some(body);
+    nested.extra_body = Some(body.into());
     assert_eq!(
         prompt_for(&processor, &nested).await.expect("must render"),
         expected,
