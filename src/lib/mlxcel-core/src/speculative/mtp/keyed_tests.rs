@@ -14,41 +14,37 @@
 
 //! Keyed MTP decoding (#4154): a seeded, unfiltered request draws its first
 //! bonus and every verify position at its absolute position, so with fixed
-//! logits its tokens equal plain keyed decode for every draft count, at B = 1
-//! and inside a batched window. Every other sampler keeps the argmax verify.
+//! logits its tokens equal plain keyed decode for every draft count. Every
+//! other sampler keeps the argmax verify. `keyed_batched_tests.rs` covers the
+//! batched window with these fixtures.
 //!
 //! The toy target's next-token logits depend only on the current token, so
 //! every path sees the same logits for the same prefix. Its verify and seed
 //! draws go through the same helpers the real targets call
-//! ([`keyed_block_tokens`], [`sample_token_optimized_at`],
-//! [`sample_seed_rows_keyed`]), and it asserts the position the round loop
-//! hands it.
+//! ([`keyed_block_tokens`], [`sample_token_optimized_at`]), and it asserts the
+//! position the round loop hands it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use super::generator::MtpGenerator;
-use super::round_loop_batched::MtpBatchedGenerator;
-use super::target::{
-    MtpBatchedVerifyForwardOutput, MtpBatchedVerifyOutput, MtpTarget, MtpVerifyOutput,
-    VerifyCaptured, VerifyForwardOutput,
-};
+use super::target::{MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput};
 use crate::drafter::dflash::materialize_argmax_i32_vec;
 use crate::drafter::{Drafter, DrafterError, DrafterKind, SharedKv};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::sampling::sample_token_optimized_at;
-use crate::sampling::{LogprobsConfig, TokenLogprobData, sample_seed_rows_keyed};
+use crate::sampling::{LogprobsConfig, TokenLogprobData};
 use crate::sampling_keyed::keyed_block_tokens;
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
-const VOCAB: i32 = 16;
-const PROMPT: [i32; 3] = [3, 9, 4];
-const TOKENS: usize = 24;
+pub(super) const VOCAB: i32 = 16;
+pub(super) const PROMPT: [i32; 3] = [3, 9, 4];
+pub(super) const TOKENS: usize = 24;
 
-fn keyed_sampler() -> SamplingConfig {
+pub(super) fn keyed_sampler() -> SamplingConfig {
     SamplingConfig {
         seed: Some(7),
         top_k: 0,
@@ -66,7 +62,7 @@ fn toy_row(token: i32) -> Vec<f32> {
 }
 
 /// `[rows.len(), width, VOCAB]` logits, row `r` position `k` after `rows[r][k]`.
-fn toy_logits(rows: &[&[i32]]) -> UniquePtr<MlxArray> {
+pub(super) fn toy_logits(rows: &[&[i32]]) -> UniquePtr<MlxArray> {
     let width = rows.first().map_or(0, |r| r.len());
     let data: Vec<f32> = rows
         .iter()
@@ -75,7 +71,7 @@ fn toy_logits(rows: &[&[i32]]) -> UniquePtr<MlxArray> {
     ffi::from_slice_f32(&data, &[rows.len() as i32, width as i32, VOCAB])
 }
 
-fn argmax_rows(logits: &MlxArray, rows: usize, width: usize) -> Vec<Vec<i32>> {
+pub(super) fn argmax_rows(logits: &MlxArray, rows: usize, width: usize) -> Vec<Vec<i32>> {
     let argmax = ffi::argmax_last_axis(logits);
     ffi::eval(&argmax);
     let flat = materialize_argmax_i32_vec(&argmax, rows * width);
@@ -83,7 +79,7 @@ fn argmax_rows(logits: &MlxArray, rows: usize, width: usize) -> Vec<Vec<i32>> {
 }
 
 /// The greedy continuation of `token`: the toy model's argmax chain.
-fn argmax_chain(token: i32, len: usize) -> Vec<i32> {
+pub(super) fn argmax_chain(token: i32, len: usize) -> Vec<i32> {
     let mut out = Vec::with_capacity(len);
     let mut t = token;
     for _ in 0..len {
@@ -97,7 +93,7 @@ fn argmax_chain(token: i32, len: usize) -> Vec<i32> {
 }
 
 /// Plain keyed decode: one keyed draw per position, after the same prefix.
-fn classic_keyed(prompt: &[i32], sampler: &SamplingConfig, len: usize) -> Vec<i32> {
+pub(super) fn classic_keyed(prompt: &[i32], sampler: &SamplingConfig, len: usize) -> Vec<i32> {
     let mut ctx = prompt.to_vec();
     for _ in 0..len {
         let last = *ctx.last().expect("a non-empty prompt");
@@ -109,7 +105,7 @@ fn classic_keyed(prompt: &[i32], sampler: &SamplingConfig, len: usize) -> Vec<i3
     ctx.split_off(prompt.len())
 }
 
-fn dummy() -> UniquePtr<MlxArray> {
+pub(super) fn dummy() -> UniquePtr<MlxArray> {
     ffi::from_slice_f32(&[0.0; 4], &[1, 1, 4])
 }
 
@@ -203,7 +199,7 @@ impl MtpTarget for ToyTarget {
 
 /// How the toy drafter proposes.
 #[derive(Clone, Copy)]
-enum Proposals {
+pub(super) enum Proposals {
     /// The toy model's argmax chain, what an MTP head drafts.
     Greedy,
     /// The plain keyed continuation, wrong at every third position.
@@ -212,10 +208,10 @@ enum Proposals {
 
 /// A toy drafter. `reference` is the prompt followed by the plain keyed
 /// continuation, indexed by absolute position (for a batched window, row 0's).
-struct ToyDrafter {
-    proposals: Proposals,
-    cache: Rc<RefCell<Vec<i32>>>,
-    reference: Vec<i32>,
+pub(super) struct ToyDrafter {
+    pub(super) proposals: Proposals,
+    pub(super) cache: Rc<RefCell<Vec<i32>>>,
+    pub(super) reference: Vec<i32>,
 }
 
 impl ToyDrafter {
@@ -226,7 +222,7 @@ impl ToyDrafter {
                 .map(|j| {
                     let position = cache_len + 1 + j;
                     let token = self.reference.get(position).copied().unwrap_or(0);
-                    if position % 3 == 0 {
+                    if position.is_multiple_of(3) {
                         (token + 1) % VOCAB
                     } else {
                         token
@@ -285,7 +281,13 @@ impl Drafter for ToyDrafter {
     }
 }
 
-fn run_b1(sampler: &SamplingConfig, block: usize, proposals: Proposals, probes: usize) -> Vec<i32> {
+/// Run one B = 1 MTP request; returns its tokens and the accepted draft count.
+fn run_b1_counted(
+    sampler: &SamplingConfig,
+    block: usize,
+    proposals: Proposals,
+    probes: usize,
+) -> (Vec<i32>, usize) {
     let cache = Rc::new(RefCell::new(Vec::new()));
     let mut reference = PROMPT.to_vec();
     reference.extend(classic_keyed(&PROMPT, &keyed_sampler(), TOKENS + block));
@@ -308,7 +310,19 @@ fn run_b1(sampler: &SamplingConfig, block: usize, proposals: Proposals, probes: 
         &AtomicBool::new(false),
         &LogprobsConfig::default(),
     );
-    tokens
+    let accepted = generator
+        .last_acceptance()
+        .map_or(0, |summary| summary.accepted_draft_tokens);
+    (tokens, accepted)
+}
+
+pub(super) fn run_b1(
+    sampler: &SamplingConfig,
+    block: usize,
+    proposals: Proposals,
+    probes: usize,
+) -> Vec<i32> {
+    run_b1_counted(sampler, block, proposals, probes).0
 }
 
 #[test]
@@ -323,11 +337,13 @@ fn a_keyed_mtp_request_emits_plain_keyed_decode_for_every_draft_count() {
     for block in 2..=5 {
         for proposals in [Proposals::Greedy, Proposals::Oracle] {
             for probes in [0, 2] {
-                assert_eq!(
-                    run_b1(&sampler, block, proposals, probes),
-                    expected,
-                    "block {block}, probes {probes}"
-                );
+                let (tokens, accepted) = run_b1_counted(&sampler, block, proposals, probes);
+                assert_eq!(tokens, expected, "block {block}, probes {probes}");
+                // The oracle's right drafts are accepted, so the walk accepted
+                // keyed draws rather than emitting one token per round.
+                if matches!(proposals, Proposals::Oracle) {
+                    assert!(accepted > 0, "block {block}: no oracle draft accepted");
+                }
             }
         }
     }
@@ -350,173 +366,5 @@ fn an_unkeyed_mtp_request_keeps_the_argmax_verify() {
             assert_eq!(tokens.len(), TOKENS);
             assert_eq!(tokens[1..], argmax_chain(tokens[0], TOKENS - 1)[..]);
         }
-    }
-}
-
-/// A batched toy target: row `r`'s forwarded tokens are `caches[r]`.
-struct ToyBatchedTarget {
-    caches: RefCell<Vec<Vec<i32>>>,
-    block_starts: RefCell<Vec<usize>>,
-}
-
-impl ToyBatchedTarget {
-    fn output(&self) -> MtpBatchedVerifyOutput {
-        let lens: Vec<usize> = self.caches.borrow().iter().map(Vec::len).collect();
-        MtpBatchedVerifyOutput {
-            next_hidden: dummy(),
-            next_shared_kv: (0..4).map(|_| dummy()).collect(),
-            kv_offset_per_row: lens.clone(),
-            bonus_position_per_row: lens.clone(),
-            kv_valid_len_per_row: lens.clone(),
-            left_padding_per_row: vec![0; lens.len()],
-        }
-    }
-}
-
-impl MtpTarget for ToyBatchedTarget {
-    fn prefill_and_seed(
-        &self,
-        _prompt_tokens: &[i32],
-        _sampler: &SamplingConfig,
-        _token_history: &[i32],
-        _logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
-        panic!("the batched toy target is driven through the batched surface");
-    }
-
-    fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
-        dummy()
-    }
-
-    fn verify_forward(
-        &self,
-        _verify_input: &[i32],
-        _sampler: &SamplingConfig,
-        _logprobs_config: &LogprobsConfig,
-        _draw_position: usize,
-    ) -> VerifyForwardOutput {
-        panic!("the batched toy target is driven through the batched surface");
-    }
-
-    fn verify_finalize(
-        &self,
-        _accepted: usize,
-        _block_size: usize,
-        _captured: VerifyCaptured,
-    ) -> MtpVerifyOutput {
-        panic!("the batched toy target is driven through the batched surface");
-    }
-
-    fn num_layers(&self) -> usize {
-        1
-    }
-
-    fn eos_token_ids(&self) -> Vec<i32> {
-        Vec::new()
-    }
-
-    fn prefill_and_seed_batched(
-        &self,
-        prompt_tokens_per_row: &[Vec<i32>],
-        sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
-        *self.caches.borrow_mut() = prompt_tokens_per_row.to_vec();
-        let lasts: Vec<[i32; 1]> = prompt_tokens_per_row
-            .iter()
-            .map(|p| [*p.last().expect("a non-empty prompt")])
-            .collect();
-        let rows: Vec<&[i32]> = lasts.iter().map(|l| &l[..]).collect();
-        let logits = toy_logits(&rows);
-        let bonuses = sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
-        Ok((bonuses, self.output()))
-    }
-
-    fn verify_forward_batched(
-        &self,
-        verify_input_per_row: &[Vec<i32>],
-        sampler: &SamplingConfig,
-        draw_positions: &[usize],
-    ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
-        let mut caches = self.caches.borrow_mut();
-        *self.block_starts.borrow_mut() = caches.iter().map(Vec::len).collect();
-        for (cache, input) in caches.iter_mut().zip(verify_input_per_row) {
-            cache.extend_from_slice(input);
-        }
-        let rows: Vec<&[i32]> = verify_input_per_row.iter().map(Vec::as_slice).collect();
-        let width = rows.first().map_or(0, |r| r.len());
-        let logits = toy_logits(&rows);
-        let target_tokens_per_row = keyed_block_tokens(&logits, sampler, draw_positions)
-            .unwrap_or_else(|| argmax_rows(&logits, rows.len(), width));
-        Ok(MtpBatchedVerifyForwardOutput {
-            target_tokens_per_row,
-            captured: VerifyCaptured {
-                tensors: Vec::new(),
-                scalars: Vec::new(),
-            },
-        })
-    }
-
-    fn verify_finalize_batched(
-        &self,
-        accepted_per_row: &[usize],
-        _block_size: usize,
-        _captured: VerifyCaptured,
-    ) -> Result<MtpBatchedVerifyOutput, DrafterError> {
-        {
-            let starts = self.block_starts.borrow();
-            let mut caches = self.caches.borrow_mut();
-            for (r, cache) in caches.iter_mut().enumerate() {
-                cache.truncate(starts[r] + accepted_per_row[r] + 1);
-            }
-        }
-        Ok(self.output())
-    }
-}
-
-fn run_batched(prompts: &[Vec<i32>], sampler: &SamplingConfig, block: usize) -> Vec<Vec<i32>> {
-    let target = ToyBatchedTarget {
-        caches: RefCell::new(Vec::new()),
-        block_starts: RefCell::new(Vec::new()),
-    };
-    let drafter = ToyDrafter {
-        proposals: Proposals::Greedy,
-        cache: Rc::new(RefCell::new(Vec::new())),
-        reference: Vec::new(),
-    };
-    let mut generator = MtpBatchedGenerator::new(target, Box::new(drafter), block);
-    generator
-        .run_batched(prompts, sampler, TOKENS)
-        .expect("the toy batched window runs")
-        .tokens
-}
-
-#[test]
-fn a_keyed_row_emits_the_same_tokens_alone_and_in_a_batched_window() {
-    let sampler = keyed_sampler();
-    let prompts = vec![PROMPT.to_vec(), vec![5, 1], vec![8, 2, 11, 6, 0]];
-    for block in 2..=5 {
-        let window = run_batched(&prompts, &sampler, block);
-        for (r, prompt) in prompts.iter().enumerate() {
-            let expected = classic_keyed(prompt, &sampler, TOKENS);
-            assert_eq!(window[r], expected, "row {r} in the window, block {block}");
-            let alone = run_batched(std::slice::from_ref(prompt), &sampler, block);
-            assert_eq!(alone[0], expected, "row {r} alone, block {block}");
-            if r == 0 {
-                assert_eq!(run_b1(&sampler, block, Proposals::Greedy, 0), expected);
-            }
-        }
-    }
-}
-
-#[test]
-fn an_unkeyed_batched_window_keeps_the_argmax_verify() {
-    let filtered = SamplingConfig {
-        top_p: 0.9,
-        ..keyed_sampler()
-    };
-    let prompts = vec![PROMPT.to_vec(), vec![5, 1]];
-    for row in run_batched(&prompts, &filtered, 3) {
-        assert_eq!(row.len(), TOKENS);
-        assert_eq!(row[1..], argmax_chain(row[0], TOKENS - 1)[..]);
     }
 }

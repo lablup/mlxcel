@@ -228,6 +228,7 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
 #[test]
 fn a_keyed_verify_emits_the_same_tokens_for_every_block_width() {
     use mlxcel_core::cache::SequenceId;
+    use mlxcel_core::generate::LanguageModel;
 
     let _runtime = crate::initialize_runtime();
     let sampler = SamplingConfig {
