@@ -123,6 +123,40 @@ where
     CacheSalt::parse_json(&value).map_err(D::Error::custom)
 }
 
+/// A root `cache_salt` whose validation outcome is kept instead of failing
+/// deserialization.
+///
+/// The native `/completion` and `/infill` routes use axum's `Json` extractor
+/// directly, which answers a deserialization failure with a 422. Holding the
+/// outcome lets the route refuse a malformed salt with the same non-echoing
+/// 400 the other endpoints return. `Debug` prints no part of a valid salt
+/// ([`CacheSalt`] redacts itself), and absent means `Ok(None)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredCacheSalt(Result<Option<CacheSalt>, CacheSaltError>);
+
+impl Default for DeferredCacheSalt {
+    fn default() -> Self {
+        Self(Ok(None))
+    }
+}
+
+impl DeferredCacheSalt {
+    /// The validated root salt, or why it was refused.
+    pub fn get(&self) -> Result<Option<&CacheSalt>, CacheSaltError> {
+        self.0.as_ref().map(Option::as_ref).map_err(|err| *err)
+    }
+}
+
+/// Deserialize a [`DeferredCacheSalt`]: never fails on a malformed salt.
+pub fn deserialize_deferred<'de, D>(deserializer: D) -> Result<DeferredCacheSalt, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(DeferredCacheSalt(CacheSalt::parse_json(&value)))
+}
+
 /// Resolve a request's salt from its typed root field and, failing that, a
 /// nested `extra_body.cache_salt` (the shape some vLLM callers send).
 ///

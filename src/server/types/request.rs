@@ -1643,6 +1643,20 @@ pub struct NativeCompletionRequest {
     /// server-wide disable, which is the same rule the chat-shaped routes
     /// apply.
     pub cache_prompt: Option<bool>,
+    /// Prompt-cache tenant salt; same contract as
+    /// [`ChatCompletionRequest::cache_salt`] (issue #4106). Validation is
+    /// deferred to the route so a malformed value is the same 400 as on the
+    /// other endpoints rather than the `Json` extractor's 422; see
+    /// [`Self::resolve_cache_salt`].
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_deferred"
+    )]
+    pub cache_salt: crate::server::prompt_cache::cache_salt::DeferredCacheSalt,
+    /// A nested `extra_body` object, read only for `extra_body.cache_salt`
+    /// (vLLM-style callers). Untyped so a non-object value stays ignored.
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
     /// Number of leading prompt tokens retained across a context shift
     /// (#1472). `-1` retains the whole initial prompt; absent falls back to
     /// the server's `--keep`. Read only when `--context-shift` is enabled.
@@ -1892,6 +1906,18 @@ const N_PREDICT_MIN: i64 = -1;
 const N_PREDICT_MAX: i64 = i32::MAX as i64;
 
 impl NativeCompletionRequest {
+    /// Resolve the request's `cache_salt` (issue #4106) under the rule every
+    /// endpoint uses: the root field, else a nested `extra_body.cache_salt`;
+    /// a malformed value at either level is an error.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.get()?,
+            self.extra_body
+                .as_ref()
+                .and_then(serde_json::Value::as_object),
+        )
+    }
+
     /// Resolve `n_predict` into the token budget the generation options take
     /// (#1441).
     ///

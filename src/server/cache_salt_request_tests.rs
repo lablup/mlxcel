@@ -273,3 +273,35 @@ fn translators_carry_only_the_nested_salt() {
             .is_none()
     );
 }
+
+#[test]
+fn native_completion_nested_salt_follows_the_shared_rule() {
+    use super::types::request::NativeCompletionRequest;
+    let parse = |extra: Value| {
+        serde_json::from_value::<NativeCompletionRequest>(with_fields(
+            json!({"prompt": "hi"}),
+            extra,
+        ))
+    };
+    assert_endpoint_rule("native completion", |extra| {
+        parse(extra).unwrap().resolve_cache_salt()
+    });
+    assert_eq!(parse(json!({})).unwrap().resolve_cache_salt(), Ok(None));
+    assert_eq!(
+        parse(json!({"cache_salt": null}))
+            .unwrap()
+            .resolve_cache_salt(),
+        Ok(None)
+    );
+    // A malformed root salt still parses, so the route answers its own 400
+    // instead of the `Json` extractor's 422, and Debug does not print it.
+    let root_bad = parse(json!({"cache_salt": 42})).expect("deferred, not a parse error");
+    assert_eq!(
+        root_bad.resolve_cache_salt(),
+        Err(CacheSaltError::NotAString)
+    );
+    let long = parse(json!({"cache_salt": "s".repeat(MAX_CACHE_SALT_BYTES + 1)})).unwrap();
+    assert_eq!(long.resolve_cache_salt(), Err(CacheSaltError::TooLong));
+    let valid = parse(json!({"cache_salt": "tenant-secret-4106"})).unwrap();
+    assert!(!format!("{valid:?}").contains("tenant-secret-4106"));
+}

@@ -313,6 +313,13 @@ async fn cache_salt_partitions_prefix_reuse() {
         ("/v1/completions", raw(Some(SALT_A))),
         ("/v1/responses", responses),
         ("/v1/messages", messages),
+        (
+            "/completion",
+            with_salt(
+                json!({"prompt": "Name one prime number.", "n_predict": 2}),
+                Some(json!(SALT_A)),
+            ),
+        ),
     ];
     for (path, body) in &endpoints {
         let (status, value) = post(&client, &server, path, body).await;
@@ -375,7 +382,7 @@ async fn no_prompt_cache_disables_reuse_regardless_of_salt() {
 }
 
 /// A nested `extra_body.cache_salt` is the same salt as the root field on every
-/// endpoint, not only Chat: a nested salt that was silently ignored would put
+/// endpoint (native `/completion` included), not only Chat: a nested salt that was silently ignored would put
 /// that tenant in the shared unsalted pool. One precedence rule applies
 /// everywhere: a non-empty root salt wins over a nested one.
 #[tokio::test]
@@ -390,7 +397,7 @@ async fn nested_cache_salt_matches_root_on_every_endpoint() {
     };
     // Each endpoint gets its own pair of salts and its own question, so no
     // endpoint can hit what another stored.
-    let cases: [(&str, &str, &str, fn(&str) -> Value); 4] = [
+    let cases: [(&str, &str, &str, fn(&str) -> Value); 5] = [
         (
             "/v1/chat/completions",
             "nested-chat-4106-secret",
@@ -427,6 +434,15 @@ async fn nested_cache_salt_matches_root_on_every_endpoint() {
                 json!({"model": ALIAS, "max_tokens": 4, "temperature": 0.0,
                    "system": system_prompt(),
                    "messages": [{"role": "user", "content": q}]})
+            },
+        ),
+        (
+            "/completion",
+            "nested-native-4106-secret",
+            "other-native-4106-secret",
+            |q| {
+                json!({"n_predict": 2, "temperature": 0.0,
+                       "prompt": format!("{}{q}", system_prompt())})
             },
         ),
     ];
