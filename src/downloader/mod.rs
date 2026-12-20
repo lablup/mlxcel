@@ -2020,3 +2020,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "test_server.rs"]
+mod test_server;

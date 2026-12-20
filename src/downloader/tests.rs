@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime};
 // concurrently — undefined behavior under Rust 2024's unsafe env contract.
 use crate::test_support::env_lock::env_lock;
 
+use super::test_server::{ClientEnvGuard, REQUEST_DEADLINE, accept_within, serve_responses};
+
 fn args(repo_id: &str) -> DownloadArgs {
     DownloadArgs {
         repo_id: repo_id.to_string(),
@@ -797,7 +799,7 @@ fn fd_stream_timeout_keeps_partial_private_and_unpublished() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
     let addr = listener.local_addr().expect("addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 1024];
         let _ = stream.read(&mut buf).expect("read request");
         write!(
@@ -1475,34 +1477,6 @@ fn repo_info_url_encodes_the_revision_as_one_segment() {
     );
 }
 
-/// Serve `responses` (status line, body) one per connection on loopback.
-/// Joining the thread returns the request heads it saw.
-fn serve_responses(
-    responses: Vec<(&'static str, Vec<u8>)>,
-) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
-    let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let mut requests = Vec::new();
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).expect("read request");
-            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .expect("write head");
-            stream.write_all(&body).expect("write body");
-        }
-        requests
-    });
-    (endpoint, server)
-}
-
 /// The manifest request sends the resolved token, never the one saved under
 /// `HF_HOME`, refuses a plaintext endpoint for it, and words HTTP failures.
 #[test]
@@ -1567,6 +1541,8 @@ fn manifest_request_token_and_status_handling() {
 /// A file is fetched once into the HF layout and then served from it.
 #[test]
 fn fetch_into_hub_cache_writes_the_hf_layout_and_reuses_it() {
+    // The client reads env when it is built (issue #4156).
+    let _env_guard = ClientEnvGuard::acquire();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let info =
         format!(r#"{{"sha":"{commit}","siblings":[{{"rfilename":"tokenizer.json","size":4}}]}}"#);
@@ -1604,6 +1580,9 @@ fn fetch_into_hub_cache_writes_the_hf_layout_and_reuses_it() {
 /// that is not a hash never becomes a path.
 #[test]
 fn fetch_into_hub_cache_rejects_unverified_answers() {
+    // Without this, another test's broken MLXCEL_EXTRA_CA_CERTS made the client
+    // fail before its first request, and the join below waited forever (#4156).
+    let _env_guard = ClientEnvGuard::acquire();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let info = |sha: &str, size: u64| {
         format!(
@@ -1630,8 +1609,10 @@ fn fetch_into_hub_cache_rejects_unverified_answers() {
         let hub = tempfile::tempdir().expect("hub");
         let err = fetch_into_hub_cache(&endpoint, hub.path(), "owner/model", "tokenizer.json")
             .expect_err(expected);
-        server.join().expect("server thread");
+        // Check the error first: a client that failed for another reason
+        // reports that reason instead of the server's missed request.
         assert!(err.to_string().contains(expected), "{err}");
+        server.join().expect("server thread");
         assert_eq!(std::fs::read_dir(hub.path()).unwrap().count(), 0);
     }
 }
