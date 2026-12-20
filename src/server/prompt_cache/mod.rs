@@ -39,6 +39,7 @@
 
 mod apc_lookup;
 pub mod block_hash;
+pub mod cache_salt;
 pub mod ctx_checkpoints;
 pub mod decoded_tail;
 pub mod entry;
@@ -57,6 +58,8 @@ mod types;
 #[cfg(test)]
 mod apc_integration_tests;
 #[cfg(test)]
+mod cache_salt_store_tests;
+#[cfg(test)]
 mod prefix_matcher_tests;
 #[cfg(test)]
 mod snapshot_divergence_tests;
@@ -67,6 +70,7 @@ pub use apc_lookup::ApcStoreStats;
 pub use block_hash::{
     ApcBlockHash, ApcHashAlgo, BlockHashChain, DEFAULT_APC_BLOCK_SIZE, ParseApcHashError,
 };
+pub use cache_salt::{CacheSalt, CacheSaltError, CacheSaltSeed, MAX_CACHE_SALT_BYTES};
 pub use ctx_checkpoints::{
     CHECKPOINT_MIN_STEP_FLOOR, CtxCheckpointEnv, CtxCheckpointFlags, CtxCheckpointNotice,
     CtxCheckpointPolicy, resolve_ctx_checkpoint_policy,

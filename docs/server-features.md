@@ -152,6 +152,45 @@ See [`CONTINUOUS_BATCHING.md`](CONTINUOUS_BATCHING.md) for scheduler and
 disaggregated-serving details and [`turbo-kv-cache.md`](turbo-kv-cache.md) for
 KV-cache modes.
 
+### Tenant isolation with `cache_salt`
+
+The prompt-prefix cache is shared by every request an engine serves, so a
+caller could time the first token of a guessed prompt and learn whether
+another caller recently sent the same prefix. An optional `cache_salt` string
+on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, the
+Anthropic `/v1/messages` route, and the llama.cpp-style `/completion` and
+`/infill` routes closes that channel without turning the cache
+off for everyone, and matches vLLM's request field of the same name:
+
+- Requests with the same salt reuse each other's cached prefixes.
+- Requests with different salts share nothing, not even the first block.
+- A request without a salt behaves as before: it shares with other unsalted
+  requests and never reuses a prefix stored under a salt.
+
+The salt partitions every reuse channel: dense and paged KV prefixes, model
+state snapshots, state checkpoints, next-turn warm-ups, the external prefix
+tier (`--external-prefix-dir`), and the stored reasoning that is echoed into
+later turns. `cache_salt` is read at the request root and, on every one of
+these endpoints, from a nested `extra_body.cache_salt` (the shape some vLLM callers
+send). The two spellings follow one rule everywhere: a non-empty root salt
+wins and the nested value is then not read; a root `""` or `null` counts as
+absent, so a nested salt applies. An empty string or `null` means no salt. A
+non-string value or a salt longer than 256 bytes, at either level, is refused
+with a 400, and the error does not quote the value. The
+salt is never logged, traced (including `MLXCEL_APC_TRACE`), exported as a
+metric label, or echoed in a response. `--no-prompt-cache` and
+`cache_prompt: false` still disable reuse whatever the salt says.
+
+The salt partitions the cache; it is not an access-control token. Use a value
+that callers cannot choose for each other, such as one a router derives from
+the authenticated organization, team, or key.
+
+A request that sends no salt is served from the unsalted pool, which never
+reaches a salted prefix, so it cannot probe a salted tenant. The salt does not hide aggregate activity: `/v1/cache/stats` and `/metrics`
+report engine-wide hit, entry, and byte counters, so expose them only to
+operators. The vision feature cache, which keeps post-projection image
+embeddings, is not partitioned by salt.
+
 ### External prefix tier
 
 `--external-prefix-dir DIR` (off by default) adds a second tier behind the
