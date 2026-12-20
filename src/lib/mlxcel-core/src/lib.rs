@@ -636,8 +636,9 @@ mod ffi {
         /// `DynamicSlice` primitive). Each offset is clamped to where the
         /// block fits, since the GPU reads at it unchecked; an in-range
         /// `start` reaches the primitive in its own layout. An axis out of
-        /// range, a `start` length other than `axes.len()`, or a `slice_size`
-        /// length other than `a`'s rank is an `Err`. Test-only entry point:
+        /// range, a `start` length other than `axes.len()`, a negative
+        /// `slice_size` extent, or a `slice_size` length other than `a`'s
+        /// rank is an `Err`. Test-only entry point:
         /// no model path uses it; `dynamic_slice_start_layout_tests.rs`
         /// drives `DynamicSlice::eval_gpu` through it.
         fn slice_dynamic(
@@ -1439,6 +1440,23 @@ mod ffi {
         fn cumprod(a: &MlxArray, axis: i32, reverse: bool, inclusive: bool) -> UniquePtr<MlxArray>;
 
         // Scatter operations
+        /// Assigning scatter with one index array per entry of `axes` (MLX's
+        /// `scatter(a, indices, updates, axes)`, the general `Scatter`
+        /// primitive). The op layer's shape, axis and dtype checks surface as
+        /// an `Err`. Test-only entry point: no model path uses it;
+        /// `index_bounds_tests.rs` drives `Scatter::eval_gpu` with five to
+        /// eight index arrays through it.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
+        unsafe fn scatter_indices(
+            a: &MlxArray,
+            indices: &[*const MlxArray],
+            updates: &MlxArray,
+            axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Scatter updates into array at indices
         fn scatter(
             a: &MlxArray,

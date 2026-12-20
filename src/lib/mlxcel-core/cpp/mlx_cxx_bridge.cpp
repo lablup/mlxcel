@@ -1606,6 +1606,14 @@ std::unique_ptr<MlxArray> slice_dynamic(const MlxArray& a,
         throw std::invalid_argument(
             "slice_dynamic: slice_size must hold one extent per dimension");
     }
+    for (int32_t extent : slice_size) {
+        // MLX checks only the upper bound; a negative extent would make the
+        // clamp below allow offsets past the end of the axis.
+        if (extent < 0) {
+            throw std::invalid_argument(
+                "slice_dynamic: slice_size extents must not be negative");
+        }
+    }
     std::vector<int> axes_vec =
         normalize_dynamic_axes("slice_dynamic", ndim, start.inner, axes);
     std::vector<int32_t> upper;
@@ -3889,6 +3897,20 @@ std::unique_ptr<MlxArray> cumprod(const MlxArray& a, int32_t axis, bool reverse,
 }
 
 // Scatter operations
+std::unique_ptr<MlxArray> scatter_indices(const MlxArray& a,
+                                          rust::Slice<const MlxArray* const> indices,
+                                          const MlxArray& updates,
+                                          rust::Slice<const int32_t> axes) {
+    std::vector<array> idx_vec;
+    idx_vec.reserve(indices.size());
+    for (const auto* idx : indices) {
+        idx_vec.push_back(idx->inner);
+    }
+    std::vector<int> axes_vec(axes.begin(), axes.end());
+    return std::make_unique<MlxArray>(
+        mlx::core::scatter(a.inner, idx_vec, updates.inner, std::move(axes_vec)));
+}
+
 std::unique_ptr<MlxArray> scatter(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis) {
     // MLX scatter uses different signature - simplified version
     std::vector<array> idx_vec = {indices.inner};

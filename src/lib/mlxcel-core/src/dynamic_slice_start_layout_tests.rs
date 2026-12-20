@@ -126,3 +126,12 @@ fn a_wide_offset_is_clamped_in_64_bits() {
     assert_eq!(sliced(&start), block(6, 1));
     assert_eq!(updated(&start), with_block(6, 1));
 }
+
+/// MLX's dynamic `slice` checks only the upper bound of each extent, and a
+/// negative one would let the binding's clamp admit offsets past the axis,
+/// so the binding rejects it.
+#[test]
+fn a_negative_slice_extent_is_an_error() {
+    let start = ffi::from_slice_i32(&[0, 0], &[2]);
+    assert!(ffi::slice_dynamic(&table(), &start, &[0, 1], &[-2, -2]).is_err());
+}

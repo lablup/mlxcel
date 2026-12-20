@@ -1123,6 +1123,12 @@ std::unique_ptr<MlxArray> cummin(const MlxArray& a, int32_t axis, bool reverse, 
 std::unique_ptr<MlxArray> cumprod(const MlxArray& a, int32_t axis, bool reverse, bool inclusive);
 
 // Scatter operations
+// Assigning scatter with one index array per entry of axes (MLX's
+// scatter(a, indices, updates, axes)). Test-only entry point.
+std::unique_ptr<MlxArray> scatter_indices(const MlxArray& a,
+                                          rust::Slice<const MlxArray* const> indices,
+                                          const MlxArray& updates,
+                                          rust::Slice<const int32_t> axes);
 std::unique_ptr<MlxArray> scatter(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_add(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_max(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);

@@ -84,7 +84,12 @@ __global__ void gather_general_kernel(
     hip_array<const IdxT*, 8> indices,
     hip_array<int32_t, 8 * MAX_NDIM> indices_shape,
     hip_array<int64_t, 8 * MAX_NDIM> indices_strides,
-    int32_t idx_ndim) {
+    int32_t idx_ndim,
+    int32_t num_idx) {
+  // mlxcelverse (lablup/mlxcel#4157): the NIDX = 8 instance serves five to
+  // eight index arrays and stops at num_idx; smaller instances use NIDX, so
+  // their loop bound stays a compile-time constant.
+  const int n_idx = NIDX < 8 ? NIDX : num_idx;
   // Grid capped by copy_grid_blocks (LOCAL_FIXES.md 46); the threads stride
   // the elements on a 64-bit counter.
   for (int64_t out_idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -103,6 +108,9 @@ __global__ void gather_general_kernel(
 
     // Add index contributions
     for (int i = 0; i < NIDX; ++i) {
+      if (i >= n_idx) {
+        break;
+      }
       // Compute index location
       int64_t idx_loc = 0;
       int64_t tmp_idx = idx_elem;
@@ -321,7 +329,11 @@ __global__ void scatter_general_kernel(
     hip_array<const IdxT*, 8> indices,
     hip_array<int32_t, 8 * MAX_NDIM> indices_shape,
     hip_array<int64_t, 8 * MAX_NDIM> indices_strides,
-    int32_t idx_ndim) {
+    int32_t idx_ndim,
+    int32_t num_idx) {
+  // mlxcelverse (lablup/mlxcel#4157): see gather_general_kernel; the NIDX = 8
+  // instance serves five to eight index arrays.
+  const int n_idx = NIDX < 8 ? NIDX : num_idx;
   // Grid capped by copy_grid_blocks (LOCAL_FIXES.md 46); the threads stride
   // the elements on a 64-bit counter.
   for (int64_t gid = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -344,6 +356,9 @@ __global__ void scatter_general_kernel(
     // Add index contributions
     bool in_bounds = true;
     for (int i = 0; i < NIDX; ++i) {
+      if (i >= n_idx) {
+        break;
+      }
       // Compute index location
       int64_t idx_loc = 0;
       int64_t tmp_idx = idx_elem;
@@ -684,6 +699,14 @@ __global__ void masked_scatter_assign_kernel(
 void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() > 0);
   const auto& src = inputs[0];
+  // mlxcelverse (lablup/mlxcel#4157): the kernel holds at most eight index
+  // pointers. MLX allows one index array per source axis, and CUDA JIT-builds
+  // any count, so reject more than eight here instead of launching.
+  if (inputs.size() - 1 > 8) {
+    throw std::invalid_argument(
+        "[Gather::eval_gpu] The ROCm backend supports at most 8 index arrays, got " +
+        std::to_string(inputs.size() - 1) + ".");
+  }
 
   auto& s = stream();
   auto& encoder = rocm::get_command_encoder(s);
@@ -781,6 +804,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto p_indices_shape = const_param<8 * MAX_NDIM>(h_indices_shape);
   auto p_indices_strides = const_param<8 * MAX_NDIM>(h_indices_strides);
   int32_t src_ndim_v = static_cast<int32_t>(src.ndim());
+  int32_t nidx_v = static_cast<int32_t>(nidx);
 
   {
     if (fast_rows) {
@@ -823,7 +847,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
     #define LAUNCH_GATHER(T, IdxT, NIDX) \
       do { \
         rocm::hip_array<const IdxT*, 8> idx_ptrs; \
-        for (int _i = 0; _i < (NIDX); ++_i) \
+        for (int _i = 0; _i < nidx; ++_i) \
           idx_ptrs[_i] = reinterpret_cast<const IdxT*>(h_indices[_i]); \
         encoder.add_kernel_node( \
             (&rocm::gather_general_kernel<T, IdxT, NIDX>), \
@@ -831,7 +855,8 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
             gpu_ptr<T>(src), gpu_ptr<T>(out), total, \
             p_src_shape, p_src_strides, src_ndim_v, \
             p_slice_sizes, slice_size, p_axes, \
-            idx_ptrs, p_indices_shape, p_indices_strides, idx_ndim); \
+            idx_ptrs, p_indices_shape, p_indices_strides, idx_ndim, \
+            nidx_v); \
       } while (0)
 
     #define DISPATCH_NIDX(T, IdxT) \
@@ -841,7 +866,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
         case 2: LAUNCH_GATHER(T, IdxT, 2); break; \
         case 3: LAUNCH_GATHER(T, IdxT, 3); break; \
         case 4: LAUNCH_GATHER(T, IdxT, 4); break; \
-        default: LAUNCH_GATHER(T, IdxT, 8); break; \
+        default: LAUNCH_GATHER(T, IdxT, 8); break; /* 5..8, checked above */ \
       }
 
     Dtype idx_dtype = nidx > 0 ? idx_arrays[0]->dtype() : int32;
@@ -911,6 +936,14 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   int nidx = axes_.size();
   int32_t idx_ndim = nidx > 0 ? inputs[1].ndim() : 0;
+  // mlxcelverse (lablup/mlxcel#4157): see Gather::eval_gpu. The dispatch
+  // sent five or more index arrays to the NIDX = 4 kernel, which dropped
+  // every axis past the fourth.
+  if (nidx > 8) {
+    throw std::invalid_argument(
+        "[Scatter::eval_gpu] The ROCm backend supports at most 8 index arrays, got " +
+        std::to_string(nidx) + ".");
+  }
 
   // mlxcelverse (lablup/mlxcel#1853): widen narrow index dtypes once, so the
   // two-way index-type dispatch below cannot read a one or two byte buffer as
@@ -984,6 +1017,7 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto p_indices_strides = const_param<8 * MAX_NDIM>(h_indices_strides);
   int32_t upd_ndim_v = static_cast<int32_t>(upd.ndim());
   int32_t out_ndim_v = static_cast<int32_t>(out.ndim());
+  int32_t nidx_v = static_cast<int32_t>(nidx);
 
   int reduce_type = reduce_type_; // Scatter::ReduceType: Max=0, Min=1, Sum=2, Prod=3, None=4
   // Map to kernel ReduceType: Assign=0, Sum=1, Prod=2, Max=3, Min=4
@@ -1001,7 +1035,7 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
     #define LAUNCH_SCATTER(T, IdxT, NIDX, RT) \
       do { \
         rocm::hip_array<const IdxT*, 8> idx_ptrs; \
-        for (int _i = 0; _i < (NIDX); ++_i) \
+        for (int _i = 0; _i < nidx; ++_i) \
           idx_ptrs[_i] = reinterpret_cast<const IdxT*>(h_indices[_i]); \
         encoder.add_kernel_node( \
             (&rocm::scatter_general_kernel<T, IdxT, NIDX, RT>), \
@@ -1010,7 +1044,7 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
             p_upd_shape, p_upd_strides, upd_ndim_v, upd_post_idx_size, \
             p_out_shape, p_out_strides, out_ndim_v, \
             p_axes, idx_ptrs, \
-            p_indices_shape, p_indices_strides, idx_ndim); \
+            p_indices_shape, p_indices_strides, idx_ndim, nidx_v); \
       } while (0)
 
     #define DISPATCH_REDUCE(T, IdxT, NIDX) \
@@ -1029,7 +1063,8 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
         case 1: DISPATCH_REDUCE(T, IdxT, 1); break; \
         case 2: DISPATCH_REDUCE(T, IdxT, 2); break; \
         case 3: DISPATCH_REDUCE(T, IdxT, 3); break; \
-        default: DISPATCH_REDUCE(T, IdxT, 4); break; \
+        case 4: DISPATCH_REDUCE(T, IdxT, 4); break; \
+        default: DISPATCH_REDUCE(T, IdxT, 8); break; /* 5..8, checked above */ \
       }
 
     Dtype idx_dtype = nidx > 0 ? idx_arrays[0]->dtype() : int32;

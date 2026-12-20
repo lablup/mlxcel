@@ -167,3 +167,105 @@ fn a_scatter_slice_that_runs_past_the_axis_is_dropped_whole() {
     want[at(1, 3)] = 4.0;
     assert_eq!(got, want);
 }
+
+/// Row-major value of each coordinate in a `[2; ndim]` source.
+fn linear(coords: &[i32]) -> f32 {
+    coords.iter().fold(0, |acc, &c| acc * 2 + c) as f32
+}
+
+/// Three coordinates in a `[2; ndim]` array, as one `[3]` index array per
+/// axis: all ones, alternating `1, 0, 1, ...`, and only the last axis set.
+/// Each has a one on an axis past the fourth, so a kernel that drops those
+/// axes addresses a different element.
+fn points(ndim: usize) -> Vec<Vec<i32>> {
+    let all: Vec<i32> = vec![1; ndim];
+    let alt: Vec<i32> = (0..ndim).map(|d| i32::from(d % 2 == 0)).collect();
+    let last: Vec<i32> = (0..ndim).map(|d| i32::from(d + 1 == ndim)).collect();
+    vec![all, alt, last]
+}
+
+fn index_arrays(points: &[Vec<i32>], ndim: usize) -> Vec<cxx::UniquePtr<ffi::MlxArray>> {
+    (0..ndim)
+        .map(|d| {
+            let ids: Vec<i32> = points.iter().map(|p| p[d]).collect();
+            ffi::from_slice_i32(&ids, &[ids.len() as i32])
+        })
+        .collect()
+}
+
+fn pointers(arrays: &[cxx::UniquePtr<ffi::MlxArray>]) -> Vec<*const ffi::MlxArray> {
+    arrays
+        .iter()
+        .map(|a| &**a as *const ffi::MlxArray)
+        .collect()
+}
+
+/// A gather with five to eight index arrays (one per axis of a `[2; n]`
+/// source) returns the addressed elements. The dispatch sent five to seven
+/// index arrays to the eight-index kernel and filled the missing index
+/// pointers from past the end of the host vector.
+#[test]
+fn a_gather_with_five_to_eight_index_arrays_reads_every_axis() {
+    for ndim in 5..=8usize {
+        let n = 1usize << ndim;
+        let data: Vec<f32> = (0..n).map(|v| v as f32).collect();
+        let src = ffi::from_slice_f32(&data, &vec![2; ndim]);
+        let pts = points(ndim);
+        let idx = index_arrays(&pts, ndim);
+        let axes: Vec<i32> = (0..ndim as i32).collect();
+        let sizes = vec![1; ndim];
+        // SAFETY: every pointer comes from `idx`, which outlives the call.
+        let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &sizes) };
+        let want: Vec<f32> = pts.iter().map(|p| linear(p)).collect();
+        assert_eq!(evaluated(&out), want, "{ndim} index arrays");
+    }
+}
+
+/// A scatter with five to eight index arrays writes each update at the
+/// element all of its indices address. The dispatch sent five or more index
+/// arrays to the four-index kernel, which dropped every axis past the fourth.
+#[test]
+fn a_scatter_with_five_to_eight_index_arrays_writes_every_axis() {
+    for ndim in 5..=8usize {
+        let n = 1usize << ndim;
+        let dst = ffi::from_slice_f32(&vec![0.0; n], &vec![2; ndim]);
+        let pts = points(ndim);
+        let idx = index_arrays(&pts, ndim);
+        let axes: Vec<i32> = (0..ndim as i32).collect();
+        let mut upd_shape = vec![pts.len() as i32];
+        upd_shape.extend(vec![1; ndim]);
+        let upd = ffi::from_slice_f32(&[1.0, 2.0, 3.0], &upd_shape);
+        // SAFETY: every pointer comes from `idx`, which outlives the call.
+        let out = unsafe { ffi::scatter_indices(&dst, &pointers(&idx), &upd, &axes) }
+            .expect("scatter_indices");
+        let mut want = vec![0.0; n];
+        for (p, v) in pts.iter().zip([1.0, 2.0, 3.0]) {
+            want[linear(p) as usize] = v;
+        }
+        assert_eq!(evaluated(&out), want, "{ndim} index arrays");
+    }
+}
+
+/// The kernels take at most eight index arrays; a nine-index gather or
+/// scatter is an error at evaluation instead of a launch.
+#[test]
+fn a_gather_or_scatter_with_nine_index_arrays_is_an_error() {
+    let ndim = 9usize;
+    let n = 1usize << ndim;
+    let data: Vec<f32> = (0..n).map(|v| v as f32).collect();
+    let src = ffi::from_slice_f32(&data, &vec![2; ndim]);
+    let pts = points(ndim);
+    let idx = index_arrays(&pts, ndim);
+    let axes: Vec<i32> = (0..ndim as i32).collect();
+    // SAFETY: every pointer comes from `idx`, which outlives the call.
+    let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &vec![1; ndim]) };
+    assert!(ffi::try_eval(&out).is_err(), "nine-index gather");
+
+    let mut upd_shape = vec![pts.len() as i32];
+    upd_shape.extend(vec![1; ndim]);
+    let upd = ffi::from_slice_f32(&[1.0, 2.0, 3.0], &upd_shape);
+    // SAFETY: every pointer comes from `idx`, which outlives the call.
+    let out = unsafe { ffi::scatter_indices(&src, &pointers(&idx), &upd, &axes) }
+        .expect("scatter_indices");
+    assert!(ffi::try_eval(&out).is_err(), "nine-index scatter");
+}
