@@ -15,17 +15,17 @@
 //! Muse Glimmer vision transformer layer primitives.
 
 use crate::models::muse_glimmer::MuseGlimmerVisionConfig;
-use mlxcel_core::layers::{LayerNorm, Linear};
+use mlxcel_core::layers::{LayerNorm, Linear, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::qwen2_vl::concat_many;
 
 pub(crate) struct MuseVisionAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    proj: Linear,
+    q_proj: UnifiedLinear,
+    k_proj: UnifiedLinear,
+    v_proj: UnifiedLinear,
+    proj: UnifiedLinear,
     num_heads: i32,
     head_dim: i32,
     scale: f32,
@@ -36,25 +36,22 @@ impl MuseVisionAttention {
         weights: &WeightMap,
         config: &MuseGlimmerVisionConfig,
         prefix: &str,
+        layout: VisionLinearLayout,
     ) -> Result<Self, String> {
         let head_dim = config.head_dim() as i32;
+        let linear = |name: &str| {
+            load_tower_linear(
+                weights,
+                &format!("{prefix}.attn.{name}"),
+                BiasMode::Required,
+                layout,
+            )
+        };
         Ok(Self {
-            q_proj: load_linear(
-                weights,
-                &format!("{prefix}.attn.q_proj"),
-                BiasMode::Required,
-            )?,
-            k_proj: load_linear(
-                weights,
-                &format!("{prefix}.attn.k_proj"),
-                BiasMode::Required,
-            )?,
-            v_proj: load_linear(
-                weights,
-                &format!("{prefix}.attn.v_proj"),
-                BiasMode::Required,
-            )?,
-            proj: load_linear(weights, &format!("{prefix}.attn.proj"), BiasMode::Required)?,
+            q_proj: linear("q_proj")?,
+            k_proj: linear("k_proj")?,
+            v_proj: linear("v_proj")?,
+            proj: linear("proj")?,
             num_heads: config.num_attention_heads as i32,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
@@ -128,15 +125,27 @@ impl MuseVisionAttention {
 }
 
 pub(crate) struct MuseVisionMlp {
-    fc1: Linear,
-    fc2: Linear,
+    fc1: UnifiedLinear,
+    fc2: UnifiedLinear,
 }
 
 impl MuseVisionMlp {
-    fn from_weights(weights: &WeightMap, prefix: &str) -> Result<Self, String> {
+    fn from_weights(
+        weights: &WeightMap,
+        prefix: &str,
+        layout: VisionLinearLayout,
+    ) -> Result<Self, String> {
+        let linear = |name: &str| {
+            load_tower_linear(
+                weights,
+                &format!("{prefix}.mlp.{name}"),
+                BiasMode::Required,
+                layout,
+            )
+        };
         Ok(Self {
-            fc1: load_linear(weights, &format!("{prefix}.mlp.fc1"), BiasMode::Required)?,
-            fc2: load_linear(weights, &format!("{prefix}.mlp.fc2"), BiasMode::Required)?,
+            fc1: linear("fc1")?,
+            fc2: linear("fc2")?,
         })
     }
 
@@ -161,13 +170,14 @@ impl MuseVisionLayer {
         config: &MuseGlimmerVisionConfig,
         layer_idx: usize,
         root: &str,
+        layout: VisionLinearLayout,
     ) -> Result<Self, String> {
         let prefix = format!("{root}.layers.{layer_idx}");
         Ok(Self {
             norm1: load_layer_norm(weights, &format!("{prefix}.norm1"), config.layer_norm_eps)?,
             norm2: load_layer_norm(weights, &format!("{prefix}.norm2"), config.layer_norm_eps)?,
-            attn: MuseVisionAttention::from_weights(weights, config, &prefix)?,
-            mlp: MuseVisionMlp::from_weights(weights, &prefix)?,
+            attn: MuseVisionAttention::from_weights(weights, config, &prefix, layout)?,
+            mlp: MuseVisionMlp::from_weights(weights, &prefix, layout)?,
             window_attention: config.is_window_layer(layer_idx),
         })
     }
@@ -223,6 +233,81 @@ pub(crate) fn load_linear(
 pub(crate) enum BiasMode {
     Required,
     Forbidden,
+}
+
+/// How the tower's attention and MLP linears are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionLinearLayout {
+    /// Dense BF16 weights (Glimmer 1.0); a quantization sidecar is refused.
+    Dense,
+    /// MLX affine planes in groups of [`PACKED_VISION_GROUP_SIZE`] at 4 or 8
+    /// bits, converted from the Glimmer 1.5 release (issue #4130).
+    PackedAffine,
+}
+
+/// The group size of the Glimmer 1.5 vision tower's INT4 affine and INT8
+/// symmetric weights (`packed_quant_config.json`, `vision_encoder`).
+pub const PACKED_VISION_GROUP_SIZE: i32 = 32;
+
+/// Load one tower linear under `layout`. A packed linear must be an affine
+/// plane in groups of [`PACKED_VISION_GROUP_SIZE`] at 4 or 8 bits, the only
+/// layouts the 1.5 conversion produces.
+pub(crate) fn load_tower_linear(
+    weights: &WeightMap,
+    prefix: &str,
+    bias_mode: BiasMode,
+    layout: VisionLinearLayout,
+) -> Result<UnifiedLinear, String> {
+    if layout == VisionLinearLayout::Dense {
+        return load_linear(weights, prefix, bias_mode).map(UnifiedLinear::Regular);
+    }
+    let get = |suffix: &str| {
+        weights
+            .get(&format!("{prefix}{suffix}"))
+            .ok_or_else(|| format!("Muse Glimmer packed vision linear {prefix} has no {suffix}"))
+    };
+    let weight_shape = mlxcel_core::array_shape(get(".weight")?);
+    let scales_shape = mlxcel_core::array_shape(get(".scales")?);
+    get(".biases")?;
+    let bits = match (weight_shape.as_slice(), scales_shape.as_slice()) {
+        ([rows, packed], [scale_rows, groups]) if rows == scale_rows && *groups > 0 => {
+            let in_features = i64::from(*groups) * i64::from(PACKED_VISION_GROUP_SIZE);
+            [4i64, 8]
+                .into_iter()
+                .find(|bits| i64::from(*packed) * 32 == in_features * bits)
+        }
+        _ => None,
+    }
+    .ok_or_else(|| {
+        format!(
+            "Muse Glimmer packed vision linear {prefix} must be a 4- or 8-bit affine plane in \
+             groups of {PACKED_VISION_GROUP_SIZE}; weight {weight_shape:?}, scales {scales_shape:?}"
+        )
+    })?;
+    let linear = UnifiedLinear::from_weights_with_mode(
+        weights,
+        prefix,
+        PACKED_VISION_GROUP_SIZE,
+        bits as i32,
+        "affine",
+    )?;
+    let has_bias = match &linear {
+        UnifiedLinear::Quantized { bias, .. } => bias.is_some(),
+        _ => {
+            return Err(format!(
+                "Muse Glimmer packed vision linear {prefix} did not load packed"
+            ));
+        }
+    };
+    match (bias_mode, has_bias) {
+        (BiasMode::Required, false) => {
+            Err(format!("Muse Glimmer linear requires bias: {prefix}.bias"))
+        }
+        (BiasMode::Forbidden, true) => Err(format!(
+            "Muse Glimmer linear must not have bias: {prefix}.bias"
+        )),
+        _ => Ok(linear),
+    }
 }
 
 fn ensure_dense_linear(weights: &WeightMap, prefix: &str) -> Result<(), String> {

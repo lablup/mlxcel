@@ -50,6 +50,44 @@ fn smart_resize_uses_28_pixel_grid_and_4096_visual_token_cap() {
     assert!((h as usize / 28) * (w as usize / 28) <= 4096);
 }
 
+/// The reference rule picks the floor/ceil grid closest to the image's aspect,
+/// below the cap too, and breaks exact ties in CPython set order. Expected
+/// values are the HF / mlx-vlm `smart_resize` (`list(set(product(...)))`,
+/// `min` by aspect error) run under CPython 3.14; the last twelve rows are
+/// tied cases, where the set order decides (issue #4130).
+#[test]
+fn smart_resize_matches_the_reference_grid_rule_and_tie_order() {
+    let p = processor();
+    for ((height, width), want) in [
+        ((300, 400), (308, 420)),
+        ((400, 300), (420, 308)),
+        ((1080, 1920), (1092, 1932)),
+        ((1920, 1080), (1932, 1092)),
+        ((9000, 1000), (5376, 588)),
+        ((1000, 9000), (588, 5376)),
+        ((5, 3000), (28, 3024)),
+        ((4000, 4000), (1792, 1792)),
+        ((448, 448), (448, 448)),
+        ((100, 100), (112, 112)),
+        ((720, 1280), (728, 1288)),
+        ((517, 913), (504, 896)),
+        ((35, 35), (28, 28)),
+        ((35, 42), (28, 28)),
+        ((42, 28), (28, 28)),
+        ((42, 35), (28, 28)),
+        ((42, 42), (28, 28)),
+        ((42, 49), (28, 28)),
+        ((42, 56), (28, 56)),
+        ((42, 112), (56, 112)),
+        ((42, 196), (28, 196)),
+        ((42, 224), (28, 224)),
+        ((42, 252), (56, 252)),
+        ((42, 364), (28, 364)),
+    ] {
+        assert_eq!(p.smart_resize(height, width), want, "{height}x{width}");
+    }
+}
+
 #[test]
 fn grid_and_placeholder_counts_match_merge_size() {
     let p = processor();

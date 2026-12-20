@@ -16,10 +16,26 @@
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
+/// Which meshgrid order samples the learned position table: Glimmer 1.0 uses
+/// the transposed `xy` order, Glimmer 1.5 the row-major `ij` order
+/// (`use_ij_pos_encoding`, issue #4130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionGridOrder {
+    Xy,
+    Ij,
+}
+
+impl PositionGridOrder {
+    pub fn from_ij_flag(ij: bool) -> Self {
+        if ij { Self::Ij } else { Self::Xy }
+    }
+}
+
 pub fn bilinear_indices_and_weights(
     grid_thw: &[(i32, i32, i32)],
     table_h: usize,
     table_w: usize,
+    order: PositionGridOrder,
 ) -> Result<(Vec<i32>, Vec<f32>), String> {
     if table_h == 0 || table_w == 0 {
         return Err("Muse Glimmer position table side must be non-zero".to_string());
@@ -33,11 +49,15 @@ pub fn bilinear_indices_and_weights(
                 (t, h, w)
             ));
         }
-        // The reference samples the table with `meshgrid(pos_h, pos_w,
+        // Glimmer 1.0 samples the table with `meshgrid(pos_h, pos_w,
         // indexing="xy")`, so height and width swap roles: the outer loop
-        // walks the grid width against the table height. Square grids are
-        // unaffected.
-        let (h, w) = (w, h);
+        // walks the grid width against the table height. Glimmer 1.5's `ij`
+        // grid walks the grid rows against the table rows. Square grids are
+        // the same either way.
+        let (h, w) = match order {
+            PositionGridOrder::Xy => (w, h),
+            PositionGridOrder::Ij => (h, w),
+        };
         for _ in 0..t {
             for y in 0..h {
                 let (y0, y1, yw0, yw1) = axis_bilinear(y, h, table_h);
@@ -72,6 +92,7 @@ pub fn interpolate_position_table(
     grid_thw: &[(i32, i32, i32)],
     table_h: usize,
     table_w: usize,
+    order: PositionGridOrder,
 ) -> Result<UniquePtr<MlxArray>, String> {
     let shape = mlxcel_core::array_shape(table);
     if shape.len() != 2 || shape[0] as usize != table_h * table_w {
@@ -80,7 +101,7 @@ pub fn interpolate_position_table(
             table_h * table_w
         ));
     }
-    let (indices, weights) = bilinear_indices_and_weights(grid_thw, table_h, table_w)?;
+    let (indices, weights) = bilinear_indices_and_weights(grid_thw, table_h, table_w, order)?;
     let tokens = (indices.len() / 4) as i32;
     let hidden = shape[1];
     let idx = mlxcel_core::from_slice_i32(&indices, &[tokens * 4]);
@@ -192,7 +213,8 @@ mod tests {
 
     #[test]
     fn bilinear_indices_match_32_by_32_corner_planes() {
-        let (indices, weights) = bilinear_indices_and_weights(&[(1, 16, 16)], 32, 32).unwrap();
+        let (indices, weights) =
+            bilinear_indices_and_weights(&[(1, 16, 16)], 32, 32, PositionGridOrder::Xy).unwrap();
         let n = 16 * 16;
 
         assert_eq!(indices.len(), 4 * n);
@@ -226,7 +248,8 @@ mod tests {
     /// expected arrays are the upstream numpy code's output for this grid.
     #[test]
     fn position_table_uses_xy_meshgrid_order() {
-        let (indices, weights) = bilinear_indices_and_weights(&[(1, 2, 4)], 4, 4).unwrap();
+        let (indices, weights) =
+            bilinear_indices_and_weights(&[(1, 2, 4)], 4, 4, PositionGridOrder::Xy).unwrap();
         assert_eq!(
             indices,
             [
@@ -240,11 +263,39 @@ mod tests {
         assert_planes(&weights, [&[0.5; 8], &[0.5; 8], &[0.0; 8], &[0.0; 8]]);
     }
 
+    /// Glimmer 1.5 samples the table with the row-major `ij` meshgrid, so a
+    /// `(t, h, w)` grid walks its `h` rows against the table height (issue
+    /// #4130). The expected arrays are `torch.nn.functional.grid_sample`
+    /// (bilinear, `align_corners=False`, zero padding) corner indices and
+    /// weights for the reference `interpolate_pos_emb(..., pos_emb_ij=True)`
+    /// on this grid; they differ from the `xy` arrays above.
+    #[test]
+    fn position_table_uses_ij_meshgrid_order_for_glimmer_15() {
+        let (indices, weights) =
+            bilinear_indices_and_weights(&[(1, 2, 4)], 4, 4, PositionGridOrder::Ij).unwrap();
+        assert_eq!(
+            indices,
+            [
+                [0, 1, 2, 3, 8, 9, 10, 11],
+                [1, 2, 3, 3, 9, 10, 11, 11],
+                [4, 5, 6, 7, 12, 13, 14, 15],
+                [5, 6, 7, 7, 13, 14, 15, 15],
+            ]
+            .concat()
+        );
+        assert_planes(&weights, [&[0.5; 8], &[0.0; 8], &[0.5; 8], &[0.0; 8]]);
+    }
+
     /// Square grids sample the same table entries in the same order either
     /// way; upstream numpy output for `(1, 3, 3)` on a 4x4 table.
     #[test]
     fn square_grid_position_table_is_unchanged() {
-        let (indices, weights) = bilinear_indices_and_weights(&[(1, 3, 3)], 4, 4).unwrap();
+        let (indices, weights) =
+            bilinear_indices_and_weights(&[(1, 3, 3)], 4, 4, PositionGridOrder::Xy).unwrap();
+        assert_eq!(
+            bilinear_indices_and_weights(&[(1, 3, 3)], 4, 4, PositionGridOrder::Ij).unwrap(),
+            (indices.clone(), weights.clone())
+        );
         assert_eq!(
             indices,
             [
@@ -274,7 +325,8 @@ mod tests {
         let mut table = vec![0.0f32; 32 * 32];
         table[0] = 1.0;
         let table = mlxcel_core::from_slice_f32(&table, &[32 * 32, 1]);
-        let out = interpolate_position_table(&table, &[(1, 64, 64)], 32, 32).unwrap();
+        let out = interpolate_position_table(&table, &[(1, 64, 64)], 32, 32, PositionGridOrder::Xy)
+            .unwrap();
         let values = to_vec_f32(&out);
 
         assert_eq!(mlxcel_core::array_shape(&out), vec![64 * 64, 1]);
@@ -288,7 +340,8 @@ mod tests {
             .flat_map(|y| (0..32).map(move |x| y as f32 * 100.0 + x as f32))
             .collect::<Vec<_>>();
         let table = mlxcel_core::from_slice_f32(&table, &[32 * 32, 1]);
-        let out = interpolate_position_table(&table, &[(1, 1, 1)], 32, 32).unwrap();
+        let out = interpolate_position_table(&table, &[(1, 1, 1)], 32, 32, PositionGridOrder::Xy)
+            .unwrap();
         let values = to_vec_f32(&out);
 
         assert_eq!(mlxcel_core::array_shape(&out), vec![1, 1]);
