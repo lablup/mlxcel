@@ -14,7 +14,7 @@
 
 //! ATEM tool-call parser used by Muse/Onyx chat templates.
 
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult, parser_content};
 
 const FUNCTION_CALLS_OPEN: &str = "<atem:function_calls>";
 const FUNCTION_CALLS_CLOSE: &str = "</atem:function_calls>";
@@ -81,7 +81,9 @@ pub fn try_atem(text: &str) -> Option<ToolCallParseResult> {
         format: Some(ToolCallFormat::Atem),
         tool_calls: calls,
         errors,
-        content: clean_atem_channel_text(&content),
+        // The reasoning channel is split out of the same text, so only the
+        // content's own cleanup can be skipped when nothing reads it.
+        content: parser_content(|| clean_atem_channel_text(&content)),
         reasoning_content,
     })
 }

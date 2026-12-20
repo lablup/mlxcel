@@ -599,18 +599,24 @@ fn non_stream_messages(
     .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
     .with_content_started(content_started);
     let scope = shaping.parse_scope();
-    let mut parsed_tools = if parse_tools {
-        let (mut parsed, _) = tool_calls::parse_tool_reply(output, &reply_config);
+    // The parse walks the reply once and returns the filter's reasoning
+    // with its content (#4085).
+    let (mut parsed_tools, replayed, spans) = if parse_tools {
+        let (mut parsed, replayed, spans) =
+            tool_calls::parse_tool_reply_with_spans(output, &reply_config);
         if translated.chat_request.parallel_tool_calls == Some(false) {
             parsed.tool_calls.truncate(1);
         }
-        Some(parsed)
+        (Some(parsed), Some(replayed), spans)
     } else {
-        None
+        (None, None, None)
     };
     let (mut visible_text, mut reasoning_text) = super::responses::split_reply_reasoning_with(
         output,
-        parsed_tools.as_ref(),
+        parsed_tools
+            .as_ref()
+            .zip(replayed)
+            .map(|(parsed, replayed)| (parsed, replayed, spans.as_deref())),
         &reply_config,
         if think_controls.is_some() {
             super::responses::ReasoningSources::ReplayFirst
@@ -1244,7 +1250,7 @@ pub(crate) fn split_visible_reasoning(
 /// The raw reasoning fallback with a close counted wherever it is.
 #[cfg(test)]
 fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
-    super::responses::extract_reasoning_from_raw(raw, true, None)
+    super::responses::extract_reasoning_from_raw(raw, true, None, None)
 }
 
 #[cfg(test)]

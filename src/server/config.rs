@@ -207,6 +207,13 @@ pub struct PromptCacheRequestContext {
     /// next-turn warm-up, which prefills under this context alone, steers its
     /// sequence at the same level. `None` for a model that does not steer.
     pub model_reasoning_effort: Option<String>,
+
+    /// Seed derived from the request's `cache_salt` (issue #4106), or `None`
+    /// for an unsalted request. Only the seed travels past the route layer;
+    /// the salt itself does not. Every key the scheduler composes from this
+    /// context carries it, so lookups, donations, snapshots, warm-ups and
+    /// the external prefix tier all stay inside the salt's partition.
+    pub cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
 }
 
 /// Bridge between server request params and `mlxcel-core` `SamplingConfig`.

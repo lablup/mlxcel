@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::server::prompt_cache::{CacheSalt, CacheSaltError};
 use crate::vision::processors::gemma4::{SUPPORTED_IMAGE_SOFT_TOKENS, validate_image_soft_tokens};
 
 /// Chat message role
@@ -1038,6 +1039,19 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub cache_prompt: Option<bool>,
 
+    /// vLLM-compatible `cache_salt` (issue #4106): requests reuse each
+    /// other's cached prompt prefix only when they carry the same salt, and an
+    /// unsalted request never reuses a salted prefix. `""` and `null` mean no
+    /// salt; a non-string or a salt over
+    /// [`crate::server::prompt_cache::MAX_CACHE_SALT_BYTES`] bytes is a 400.
+    /// Also read from a nested `extra_body.cache_salt`; see
+    /// [`Self::resolve_cache_salt`]. `Debug` redacts the value.
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<CacheSalt>,
+
     /// OpenAI-standard stable end-user identifier.
     ///
     /// Used as a session-bucket fallback for the prompt-prefix cache when
@@ -1160,6 +1174,19 @@ pub struct CompletionRequest {
     /// Number of top log-probability alternatives to return (legacy format: 0–5)
     #[serde(default)]
     pub logprobs: Option<u8>,
+    /// Prompt-cache tenant salt; same contract as
+    /// [`ChatCompletionRequest::cache_salt`] (issue #4106).
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<CacheSalt>,
+    /// A nested `extra_body` object some vLLM-style callers send. Read only
+    /// for `extra_body.cache_salt` (see [`Self::resolve_cache_salt`]); kept
+    /// untyped so a non-object value stays ignored, as it was before this
+    /// field existed.
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
     /// OpenAI-compatible structured-output spec; see the
     /// matching field on [`ChatCompletionRequest`] for shape details.
     #[serde(default)]
@@ -1167,6 +1194,20 @@ pub struct CompletionRequest {
     /// Sampling parameters (flattened)
     #[serde(flatten)]
     pub params: SamplingParams,
+}
+
+impl CompletionRequest {
+    /// Resolve the request's `cache_salt` (issue #4106) under the same rule as
+    /// [`ChatCompletionRequest::resolve_cache_salt`]: the typed root field,
+    /// else a nested `extra_body.cache_salt`, which is validated here.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.as_ref(),
+            self.extra_body
+                .as_ref()
+                .and_then(serde_json::Value::as_object),
+        )
+    }
 }
 
 impl ChatCompletionRequest {
@@ -1248,6 +1289,18 @@ impl ChatCompletionRequest {
             return Some(s);
         }
         None
+    }
+
+    /// Resolve the request's `cache_salt` (issue #4106): the typed root field,
+    /// else a nested `extra_body.cache_salt`. The root field is validated at
+    /// deserialization; a nested non-string or over-long value is an error
+    /// here rather than being ignored, because ignoring it would put the
+    /// caller in the shared unsalted pool. `Ok(None)` means unsalted.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.as_ref(),
+            self.extra_body.as_ref(),
+        )
     }
 
     /// Resolve the request-level b10621 `cache_prompt` switch.
@@ -1590,6 +1643,20 @@ pub struct NativeCompletionRequest {
     /// server-wide disable, which is the same rule the chat-shaped routes
     /// apply.
     pub cache_prompt: Option<bool>,
+    /// Prompt-cache tenant salt; same contract as
+    /// [`ChatCompletionRequest::cache_salt`] (issue #4106). Validation is
+    /// deferred to the route so a malformed value is the same 400 as on the
+    /// other endpoints rather than the `Json` extractor's 422; see
+    /// [`Self::resolve_cache_salt`].
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_deferred"
+    )]
+    pub cache_salt: crate::server::prompt_cache::cache_salt::DeferredCacheSalt,
+    /// A nested `extra_body` object, read only for `extra_body.cache_salt`
+    /// (vLLM-style callers). Untyped so a non-object value stays ignored.
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Value>,
     /// Number of leading prompt tokens retained across a context shift
     /// (#1472). `-1` retains the whole initial prompt; absent falls back to
     /// the server's `--keep`. Read only when `--context-shift` is enabled.
@@ -1839,6 +1906,18 @@ const N_PREDICT_MIN: i64 = -1;
 const N_PREDICT_MAX: i64 = i32::MAX as i64;
 
 impl NativeCompletionRequest {
+    /// Resolve the request's `cache_salt` (issue #4106) under the rule every
+    /// endpoint uses: the root field, else a nested `extra_body.cache_salt`;
+    /// a malformed value at either level is an error.
+    pub fn resolve_cache_salt(&self) -> Result<Option<CacheSalt>, CacheSaltError> {
+        crate::server::prompt_cache::cache_salt::resolve(
+            self.cache_salt.get()?,
+            self.extra_body
+                .as_ref()
+                .and_then(serde_json::Value::as_object),
+        )
+    }
+
     /// Resolve `n_predict` into the token budget the generation options take
     /// (#1441).
     ///

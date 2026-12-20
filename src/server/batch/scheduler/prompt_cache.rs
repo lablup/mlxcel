@@ -72,6 +72,7 @@ impl BatchScheduler {
             tokens,
         )
         .with_rope_regime(rope_regime)
+        .with_cache_salt_seed(ctx.cache_salt_seed)
     }
 
     /// Attempt to adopt a cached prefix for a freshly tokenized request,

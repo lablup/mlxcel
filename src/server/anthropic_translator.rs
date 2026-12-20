@@ -209,9 +209,14 @@ pub(crate) fn anthropic_request_to_chat_with_groups(
             _ => None,
         },
         chat_template_kwargs,
-        extra_body: None,
+        // Only a nested `extra_body.cache_salt` is carried, so the chat
+        // request resolves and validates it under the Chat rule (#4106).
+        extra_body: crate::server::prompt_cache::cache_salt::nested_extra_body(&request.extra),
         prompt_cache_key: None,
         cache_prompt: None,
+        // The tenant salt (#4106) must survive translation, or the request
+        // would land in the shared unsalted pool.
+        cache_salt: request.cache_salt.clone(),
         // Map the Anthropic `metadata.user_id` (stored untyped in `extra`) to
         // the chat request's `user` so per-user prompt-cache isolation works on
         // the Messages endpoint. Absent it, the session key falls back to the

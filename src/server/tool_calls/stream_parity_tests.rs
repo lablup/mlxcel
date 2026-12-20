@@ -1732,6 +1732,39 @@ fn wrapped_openers_count_toward_the_call_cap_on_both_paths() {
     }
 }
 
+/// Pythonic call lists are capped at `PYTHONIC_MAX_CALLS` on both paths
+/// (#4144), in one frame or across frames, and the text past the cap is
+/// what the stream filter emits: nothing from the first opener on. Fed
+/// whole and per character only.
+#[test]
+fn pythonic_calls_past_the_cap_agree_on_both_paths() {
+    use crate::server::tool_calls::formats::PYTHONIC_MAX_CALLS;
+    let tools = [tool("g")];
+    let over = PYTHONIC_MAX_CALLS + 6;
+    let frame = "<|tool_call_start|>[g()]<|tool_call_end|>";
+    let list = format!("[{}]", vec!["g()"; over].join(", "));
+    for raw in [
+        format!("Intro.\n<|tool_call_start|>{list}<|tool_call_end|>\nmiddle\n{frame}\ntail"),
+        format!("Intro.\n{}tail", format!("{frame}\nmiddle\n").repeat(over)),
+    ] {
+        let expected = non_streamed(&raw, Some(&tools));
+        let chars: Vec<String> = raw.chars().map(String::from).collect();
+        let per_char: Vec<&str> = chars.iter().map(String::as_str).collect();
+        for pieces in [vec![raw.as_str()], per_char] {
+            let got = streamed(&pieces, Some(&tools));
+            assert_eq!(
+                got.0,
+                expected.0,
+                "content differs ({} pieces)",
+                pieces.len()
+            );
+            assert_eq!(got.2, expected.2);
+        }
+        assert_eq!(expected.0, "Intro.", "{raw:.40}");
+        assert_eq!(expected.2.map(|c| c.len()), Some(PYTHONIC_MAX_CALLS));
+    }
+}
+
 /// With tools declared, Functionary v3.1 claims a reply only for a block
 /// that names a declared tool or reaches `</function>`: a mention of the
 /// tag is text on both paths, and the next opener decides.
@@ -2237,3 +2270,6 @@ mod closing;
 
 #[path = "stream_parity_fuzz_tests.rs"]
 mod fuzz;
+
+#[path = "stream_parity_cap_tests.rs"]
+mod caps;

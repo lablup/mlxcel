@@ -90,6 +90,9 @@ pub(crate) struct ReasoningEchoScope {
     pub(crate) model_id: String,
     pub(crate) template_sig: String,
     pub(crate) session_key: String,
+    /// The request's `cache_salt` seed (issue #4106), so a stored trace is
+    /// never echoed into a request under another salt or none.
+    pub(crate) cache_salt_seed: Option<super::prompt_cache::CacheSaltSeed>,
 }
 
 type EntryKey = [u8; 32];
@@ -343,6 +346,9 @@ pub(crate) fn chat_scope(
     {
         return None;
     }
+    // A malformed salt is refused by request preparation; never fall back to
+    // the unsalted scope for it.
+    let cache_salt_seed = request.resolve_cache_salt().ok()?.map(|salt| salt.seed());
     Some(ReasoningEchoScope {
         model_id: state.display_model_id().to_string(),
         template_sig: super::routes::chat::chat_template_signature(state, live, request),
@@ -351,6 +357,7 @@ pub(crate) fn chat_scope(
             request.resolve_user(),
         )
         .to_string(),
+        cache_salt_seed,
     })
 }
 
@@ -444,6 +451,11 @@ fn entry_key(scope: &ReasoningEchoScope, prefix: &[u8; 32], content: &str) -> En
     ] {
         hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field);
+    }
+    // Appended only when salted, so unsalted keys are unchanged.
+    if let Some(seed) = scope.cache_salt_seed {
+        hasher.update(b"cache-salt");
+        hasher.update(seed.as_bytes());
     }
     *hasher.finalize().as_bytes()
 }

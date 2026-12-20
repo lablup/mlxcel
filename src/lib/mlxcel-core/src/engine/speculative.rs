@@ -303,7 +303,8 @@ impl<M: LanguageModel> DirectEngine<M> {
             {
                 let input = ffi::from_slice_i32(&[current], &[1, 1]);
                 let guard = crate::DecodeCommandBufferBudget::enter();
-                match self.submit_lookahead(id, sampling, &input, params) {
+                let keyed = state.keyed_draws(0);
+                match self.submit_lookahead(id, sampling, &input, params, &keyed) {
                     Ok(tokens) => {
                         rounds.rounds += 1;
                         in_flight = Some(tokens);

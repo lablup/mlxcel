@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 The current `main` branch tracks v0.10.0-beta.2. This beta added GLM-5 Next and SenseNova-Loop-9B, disk-backed prompt caching, and history compaction for Chat Completions and Anthropic Messages.
 
+- **Seeded sampling no longer depends on the batch.** A request that sets `seed` and samples without a truncation filter (the server's default `top_k`, `top_p` and `min_p` count, so set them off) draws Gumbel noise keyed by (seed, token position, token id), so with identical logits its continuation is the same alone, inside a batch, across prefill chunkings and for any prompt-lookup or DFlash draft count. MTP speculative decoding is not keyed yet and keeps the previous draw, first token included. Seeded unfiltered output therefore differs from previous releases for the same seed. See [Seeded sampling does not depend on the batch](docs/CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch).
 - **AMD GPU (ROCm) support, official since 0.8.** `--features rocm` builds mlxcel on Linux and on Windows x86_64 against an MLX ROCm backend vendored into the source tree as the ROCm part of mlxcelverse, applied on the same pinned MLX commit as the Metal and CUDA builds. Affine, mxfp8, and mxfp4 checkpoints, including gpt-oss MoE experts, run on RDNA 3.5 (`gfx1151`); the fused kernels with a HIP port (BitLinear, the samplers, the SSM update step, the Mamba1 scan, the decode-MoE kernels, xIELU, the add3 LayerNorm, and the fused add-RMSNorm and RoPE + append, which are on by default on ROCm) run natively and the rest fall back to MLX graphs. See [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) and [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the validated configurations and the open gaps.
 - **Bundled WebUI.** `--webui` serves a browser interface from `mlxcel serve` or `mlxcel-server`: a model library with download, load, unload, and delete; local streaming chat; runtime activity; and scoped settings with next-load profiles. See the [WebUI guide](docs/webui/README.md).
 - **Verified `llama-server` compatibility.** A frozen b10621 manifest classifies all 376 pinned options, routes, and native request fields, with no deferred entries. Native completion, embedding, tokenization, template, infill, props, slots, metrics, resumable-stream, router, and LoRA surfaces are implemented or explicitly classified instead of being silently ignored.
@@ -37,6 +38,7 @@ The current `main` branch tracks v0.10.0-beta.2. This beta added GLM-5 Next and 
 - **LFM3 across modalities.** LFM3-VL takes image and video input, LFM3-Audio listens and speaks (`--output-audio` with `--speech-mode`), LFM3-Omni combines both, and LiquidAI's d1-2B and d1-Omni-2B answer typed questions through `mlxcel decide` and `POST /v1/decisions`.
 - **FLUX.3 Image Klein and image-to-3D.** `mlxcel generate-image` and the image routes run FLUX.3 Image Klein text-to-image, editing with up to 10 reference images and layout boxes, and `mlxcel predict -m speridlabs/idol` turns one object photo into a 3D Gaussian Splatting `gaussian.ply`.
 - **Redesigned WebUI.** The shell, Chat, Models, Activity and Settings screens share one layout grammar and token scale, with a collapsible sidebar, a status bar on the same runtime source as Activity, and searchable one-setting rows in Settings.
+- **Per-tenant prompt-cache isolation.** An optional `cache_salt` on Chat Completions, Completions, Responses, Anthropic Messages, and the native `/completion` and `/infill` routes, compatible with vLLM's field, partitions prompt-prefix reuse between tenants of one engine: requests reuse cached prefixes only under the same salt, unsalted traffic is unchanged, and the salt is never logged (#4106). See [Tenant isolation with `cache_salt`](docs/server-features.md#tenant-isolation-with-cache_salt).
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact b10621 boundary.
 
@@ -225,7 +227,7 @@ None
 
 ### Known Issues
 
-- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778).
+- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
 - DeepSeek V4.1 Flash 2-bit repeats an incorrect explanation on long greedy answers; the 4-bit checkpoint does not, and the cause is open (#3816).
 - An automatic pipeline split of GLM-5.2 can place a stage boundary on a `shared` IndexShare layer, which is refused at load (#3810).
 - On the OpenXLA backend, an mlx-lm Falcon-H1 conversion passes validation and has its already-folded muP multipliers applied again (#3806).
@@ -555,7 +557,7 @@ None
 
 ### Known Issues
 
-- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/temperature-0-block-history-flip.md).
+- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/temperature-0-block-history-flip.md). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
 - Concurrent Raon-1 mini requests do not batch DFlash2 drafting (#3469).
 - Inkling-Small MTP is slower than classic decode even with the fallback (#3425) and stays opt-in.
 - The DSA families (DeepSeek V3.2, GLM-5) have an int8 MLA latent slot that is not enabled, so `--kv-cache-mode int8` keeps their fp16 latent (#3175).
@@ -602,7 +604,7 @@ None
 
 ### Known Issues
 
-- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). The root cause is not known.
+- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). The root cause is not known. On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
 - Batched decode still has measured gaps on M1 Ultra: B=1 decode is 3 to 6% lower than before the batched decode work on a few checkpoints, and Mixtral stays below B=1 at B=8 with a warm prompt cache (#2817).
 
 ### Added

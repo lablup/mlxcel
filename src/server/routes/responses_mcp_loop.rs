@@ -393,11 +393,14 @@ impl ToolLoop<'_> {
                 );
                 let mut parsed = {
                     let _scope = shaping.parse_scope();
-                    tool_calls::parse_tool_calls_with_context(
+                    tool_calls::parse_tool_calls_only(
                         &shaping.text,
-                        chat.tools.as_deref(),
-                        round.primed_open_thinking,
+                        &tool_calls::ReplyFilterConfig::new(
+                            chat.tools.as_deref(),
+                            round.primed_open_thinking,
+                        ),
                     )
+                    .0
                 };
                 shaping.unmask_parsed(&mut parsed);
                 parsed.tool_calls

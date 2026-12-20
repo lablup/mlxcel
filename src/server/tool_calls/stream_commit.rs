@@ -24,7 +24,8 @@
 //! run a call a non-streaming client never sees.
 //!
 //! So the parse replays the reply through the streamer, exactly as the
-//! streaming routes feed it, and reconciles the dispatcher's calls with what
+//! streaming routes feed it (in the walk that replays the stream filter for
+//! the reply's content, `reply_content::ReplyWalk`, #4085), and reconciles the dispatcher's calls with what
 //! the replay sent (the routes' own `plan_final`). When they agree, which is
 //! every reply a model writes in one format, nothing changes. When the
 //! stream sent a call the dispatcher does not return, or complete arguments
@@ -63,33 +64,6 @@ use std::borrow::Cow;
 use super::incremental::{FinalPlan, IncrementalToolCallStreamer};
 use super::types::{ParsedToolCall, ToolCallParseResult};
 use crate::server::qwen4_output_markers::replay_provenance;
-use crate::server::types::request::Tool;
-
-/// Feed `raw_output` to a streamer the way the streaming routes do. Inside a
-/// Qwen4 parse scope `raw_output` is the masked reply: the replay feeds the
-/// unmasked one, literal outside the ranges a control token produced
-/// (`ThinkControls::feed_streamer`).
-fn replay(raw_output: &str, tools: &[Tool], primed: bool) -> IncrementalToolCallStreamer {
-    let mut streamer = IncrementalToolCallStreamer::new(tools, None, primed);
-    let Some(provenance) = replay_provenance() else {
-        streamer.feed(raw_output);
-        return streamer;
-    };
-    streamer.set_literal_tool_calls(provenance.tool_calls);
-    let raw = unmasked(raw_output, provenance.mark);
-    let mut pos = 0;
-    for range in provenance.controls.iter() {
-        let (start, end) = (range.start.max(pos), range.end.min(raw.len()));
-        if start >= end || !raw.is_char_boundary(start) || !raw.is_char_boundary(end) {
-            continue;
-        }
-        streamer.feed_literal(&raw[pos..start]);
-        streamer.feed(&raw[start..end]);
-        pos = end;
-    }
-    streamer.feed_literal(&raw[pos..]);
-    streamer
-}
 
 /// Whether `text` is one whole JSON value, as complete arguments are.
 fn is_complete_json(text: &str) -> bool {
@@ -104,21 +78,16 @@ fn unmasked(text: &str, mark: Option<char>) -> Cow<'_, str> {
 }
 
 /// Make `result`'s calls the ones a streaming client holds when the two
-/// disagree. `origins` are the Inkling frame origins of `result`'s calls;
-/// they are cleared with the calls they belonged to.
+/// disagree. `streamer` has been fed the whole reply the way the streaming
+/// routes feed it (`reply_content::ReplyWalk`, the walk that also gives the
+/// reply's content). `origins` are the Inkling frame origins of `result`'s
+/// calls; they are cleared with the calls they belonged to.
 pub(super) fn bind_streamed_calls(
-    raw_output: &str,
-    tools: Option<&[Tool]>,
-    primed: bool,
+    streamer: &IncrementalToolCallStreamer,
     specific_function: Option<&str>,
     result: &mut ToolCallParseResult,
     origins: &mut Vec<usize>,
 ) {
-    // Without tools no route streams calls.
-    let Some(tools) = tools else {
-        return;
-    };
-    let streamer = replay(raw_output, tools, primed);
     // Inkling frames are matched by origin, and Chat and Messages buffer
     // them until the final parse confirms each one.
     if streamer.calls().is_empty() || streamer.is_inkling() {

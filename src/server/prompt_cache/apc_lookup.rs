@@ -57,12 +57,17 @@ use super::block_hash::{ApcBlockHash, ApcHashAlgo, BlockHashChain, hash_block};
 ///
 /// `matched_len` smaller than `block_size` short-circuits to `0` because no
 /// full block can be verified without `block_size` tokens of agreement.
+///
+/// `seed` is the request's first-block parent ([`ApcBlockHash::ZERO`] when
+/// unsalted, the `cache_salt` seed otherwise, issue #4106), so a candidate
+/// chained under another seed disagrees from block 0.
 pub(super) fn apc_consistent_prefix_len(
     request_tokens: &[i32],
     candidate_hashes: &[ApcBlockHash],
     block_size: usize,
     algo: ApcHashAlgo,
     extra_hash: &[u8; 32],
+    seed: ApcBlockHash,
     matched_len: usize,
 ) -> usize {
     if block_size == 0 || matched_len < block_size {
@@ -79,8 +84,13 @@ pub(super) fn apc_consistent_prefix_len(
         return 0;
     }
     let cap_tokens = (coverable_blocks * block_size).min(request_tokens.len());
-    let request_chain =
-        BlockHashChain::compute(&request_tokens[..cap_tokens], block_size, algo, extra_hash);
+    let request_chain = BlockHashChain::compute_seeded(
+        &request_tokens[..cap_tokens],
+        block_size,
+        algo,
+        extra_hash,
+        seed,
+    );
 
     let upper = coverable_blocks.min(request_chain.hashes.len());
     let consistent_blocks = request_chain
@@ -116,6 +126,9 @@ pub(super) fn apc_consistent_prefix_len(
 /// - the candidate chain has exactly one hash per (full or partial) block of
 ///   the entry, so its last hash is the tail block's;
 /// - the recomputed tail hash equals that last hash.
+///
+/// An entry shorter than one block has no full block to inherit from, so its
+/// tail block's parent is `seed` itself, as it was when the chain was built.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apc_whole_entry_prefix_len(
     request_tokens: &[i32],
@@ -124,6 +137,7 @@ pub(super) fn apc_whole_entry_prefix_len(
     block_size: usize,
     algo: ApcHashAlgo,
     extra_hash: &[u8; 32],
+    seed: ApcBlockHash,
     trie_matched: usize,
     floored: usize,
 ) -> usize {
@@ -140,7 +154,7 @@ pub(super) fn apc_whole_entry_prefix_len(
     }
     let parent = match full_blocks.checked_sub(1) {
         Some(last_full) => candidate_hashes[last_full],
-        None => ApcBlockHash::ZERO,
+        None => seed,
     };
     let tail = hash_block(
         algo,
