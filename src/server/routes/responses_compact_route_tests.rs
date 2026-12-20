@@ -395,7 +395,7 @@ async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
         counted
             .iter()
             .all(|prompt| !prompt.contains(SUMMARY_INSTRUCTION)),
-        "the summary prompt went straight to generation: {counted:?}"
+        "the summary prompt was counted on the worker: {counted:?}"
     );
 }
 

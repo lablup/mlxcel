@@ -14,8 +14,11 @@
 #   2. `POST /v1/messages`, JSON and `"stream": true`: 200, and the stream
 #      carries a `message_stop` event.
 #   3. The same four requests with `"context_management": []` (compaction
-#      disabled): 400 from the route's normal prompt admission, with error
-#      type `exceed_context_size_error` (`--overflow-type` overrides it).
+#      disabled): 400 from the route's normal prompt admission, whose message
+#      reads "exceeds the available context size". The error type follows
+#      each route's envelope: `exceed_context_size_error` on Chat and
+#      Anthropic's `invalid_request_error` on Messages (confirmed on GB10;
+#      `--chat-overflow-type` and `--messages-overflow-type` override them).
 #
 # Whether the reply recalls the planted fact is printed but not required: a
 # 1B model often loses it in the handoff.
@@ -31,7 +34,8 @@ host=127.0.0.1
 ctx_size=0
 max_tokens=64
 timeout=600
-overflow_type=exceed_context_size_error
+chat_overflow_type=exceed_context_size_error
+messages_overflow_type=invalid_request_error
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,20 +45,22 @@ while [ $# -gt 0 ]; do
     --ctx-size) ctx_size=$2; shift 2 ;;
     --max-tokens) max_tokens=$2; shift 2 ;;
     --timeout) timeout=$2; shift 2 ;;
-    --overflow-type) overflow_type=$2; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    --chat-overflow-type) chat_overflow_type=$2; shift 2 ;;
+    --messages-overflow-type) messages_overflow_type=$2; shift 2 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$base" ] || base="http://${host}:${port}"
 
-python3 - "$base" "$ctx_size" "$max_tokens" "$timeout" "$overflow_type" <<'PY'
+python3 - "$base" "$ctx_size" "$max_tokens" "$timeout" "$chat_overflow_type" "$messages_overflow_type" <<'PY'
 import json
 import sys
 import urllib.error
 import urllib.request
 
-base, ctx_size, max_tokens, timeout, overflow_type = sys.argv[1:]
+base, ctx_size, max_tokens, timeout, chat_overflow_type, messages_overflow_type = sys.argv[1:]
+OVERFLOW_MESSAGE = "exceeds the available context size"
 ctx_size, max_tokens, timeout = int(ctx_size), int(max_tokens), int(timeout)
 FACT = "The vault code is 4817."
 QUESTION = "What is the vault code I mentioned at the very start? Answer in one short sentence."
@@ -83,7 +89,7 @@ def call(method, path, body=None):
 status, text = call("GET", "/health")
 if status != 200:
     fail(f"GET /health returned {status}")
-print(f"health            200 {text.strip()[:60]}")
+print(f"health              200 {text.strip()[:60]}")
 
 status, text = call("GET", "/v1/models")
 if status != 200:
@@ -92,7 +98,7 @@ try:
     model = json.loads(text)["data"][0]["id"]
 except (ValueError, KeyError, IndexError):
     fail("GET /v1/models returned no model id")
-print(f"models            200 {model}")
+print(f"models              200 {model}")
 
 if ctx_size <= 0:
     status, text = call("GET", "/props")
@@ -100,7 +106,7 @@ if ctx_size <= 0:
         ctx_size = int(json.loads(text)["default_generation_settings"]["n_ctx"])
     except (ValueError, KeyError, TypeError):
         fail(f"GET /props returned {status} with no n_ctx; pass --ctx-size")
-print(f"window            {ctx_size} tokens")
+print(f"window              {ctx_size} tokens")
 
 
 def count_tokens(content):
@@ -126,7 +132,7 @@ for index in range(pairs):
     history.append({"role": "user", "content": f"{lead}Note {index}: {turn_text}"})
     history.append({"role": "assistant", "content": f"Noted {index}. {turn_text}"})
 history.append({"role": "user", "content": QUESTION})
-print(f"history           {len(history)} messages, about {2 * pairs * per_turn} tokens")
+print(f"history             {len(history)} messages, about {2 * pairs * per_turn} tokens")
 
 
 def body(route, stream, disabled):
@@ -178,7 +184,7 @@ def check_chat(stream):
         reasoning = message.get("reasoning_content") or ""
     generated = content.strip() or reasoning.strip()
     channel = "content" if content.strip() else ("reasoning only" if reasoning.strip() else "none")
-    print(f"{label:<17} 200 done={done} channel={channel} fact={recall(content + reasoning)} text={(content or reasoning)[:60]!r}")
+    print(f"{label:<19} 200 done={done} channel={channel} fact={recall(content + reasoning)} text={(content or reasoning)[:60]!r}")
     if not generated:
         fail(f"{label} carried no generated text in either channel")
     if not done:
@@ -200,28 +206,32 @@ def check_messages(stream):
             except ValueError:
                 continue
             reply += delta.get("text") or delta.get("thinking") or ""
-        print(f"{label:<17} 200 events={len(events)} message_stop={'message_stop' in names} fact={recall(reply)} text={reply[:60]!r}")
+        print(f"{label:<19} 200 events={len(events)} message_stop={'message_stop' in names} fact={recall(reply)} text={reply[:60]!r}")
         if "message_stop" not in names:
             fail(f"{label} carried no message_stop event")
     else:
         message = json.loads(text)
         reply = "".join(block.get("text") or block.get("thinking") or "" for block in message.get("content", []))
-        print(f"{label:<17} 200 stop_reason={message.get('stop_reason')} fact={recall(reply)} text={reply[:60]!r}")
+        print(f"{label:<19} 200 stop_reason={message.get('stop_reason')} fact={recall(reply)} text={reply[:60]!r}")
 
 
 def check_disabled(route, stream):
-    label = ("chat" if route == "/v1/chat/completions" else "messages") + (" stream" if stream else "")
+    chat = route == "/v1/chat/completions"
+    label = ("chat" if chat else "messages") + (" stream" if stream else "")
+    overflow_type = chat_overflow_type if chat else messages_overflow_type
     status, text = call("POST", route, body(route, stream, True))
     try:
         error = json.loads(text)["error"]
     except (ValueError, KeyError, TypeError):
         error = {}
     kind = error.get("type")
-    print(f"{label + ' off':<17} {status} type={kind} message={str(error.get('message'))[:80]!r}")
+    print(f"{label + ' off':<19} {status} type={kind} message={str(error.get('message'))[:80]!r}")
     if status != 400:
         fail(f"{label} with compaction disabled returned {status}, expected 400: {text[:300]}")
     if kind != overflow_type:
         fail(f"{label} with compaction disabled returned error type {kind!r}, expected {overflow_type!r}")
+    if OVERFLOW_MESSAGE not in str(error.get("message")):
+        fail(f"{label} with compaction disabled did not fail prompt admission: {text[:300]}")
 
 
 for stream in (False, True):
