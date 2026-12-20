@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
-use mlxcel_core::cache::LayerState;
+use mlxcel_core::cache::{KVCacheMode, LayerState};
 #[cfg(test)]
 use mlxcel_core::generate::ModelStateSnapshot;
 use mlxcel_core::layers::{KVCache, RotatingKVCache};
@@ -29,6 +29,16 @@ pub(crate) trait MuseLayerCache {
         k: UniquePtr<MlxArray>,
         v: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+
+    /// The full-attention cache behind this layer when it attends over its
+    /// own packed rows in place: a Q4 global layer on a decode step or short
+    /// verify block (issue #4134). `None` keeps the fetch-then-SDPA route.
+    fn in_place_kv(&mut self, _q_len: i32) -> Option<&mut KVCache> {
+        None
+    }
+
+    /// Whether this layer stores Q4 rows (issue #4134).
+    fn stores_q4(&self) -> bool;
 }
 
 impl MuseLayerCache for MuseCache {
@@ -42,6 +52,17 @@ impl MuseLayerCache for MuseCache {
         v: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         MuseCache::update_and_fetch(self, k, v)
+    }
+
+    fn in_place_kv(&mut self, q_len: i32) -> Option<&mut KVCache> {
+        match self {
+            Self::Standard(cache) if cache.q4_attention_available(q_len) => Some(cache),
+            _ => None,
+        }
+    }
+
+    fn stores_q4(&self) -> bool {
+        matches!(self, Self::Standard(cache) if cache.mode == KVCacheMode::Q4)
     }
 }
 
@@ -64,6 +85,17 @@ impl MuseLayerCache for LayerState {
                 other.storage_name()
             ),
         }
+    }
+
+    fn in_place_kv(&mut self, q_len: i32) -> Option<&mut KVCache> {
+        match self {
+            LayerState::Kv(cache) if cache.q4_attention_available(q_len) => Some(cache),
+            _ => None,
+        }
+    }
+
+    fn stores_q4(&self) -> bool {
+        matches!(self, LayerState::Kv(cache) if cache.mode == KVCacheMode::Q4)
     }
 }
 

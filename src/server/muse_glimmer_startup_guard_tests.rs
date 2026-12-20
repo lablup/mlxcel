@@ -199,6 +199,20 @@ fn muse_glimmer_startup_rejects_quantized_kv_modes() {
     );
 }
 
+/// `q4` is the one quantized mode the family stores (issue #4134): global
+/// layers in affine 4-bit, sliding layers FP16.
+#[test]
+fn muse_glimmer_startup_accepts_q4_kv_mode() {
+    // Reads `MLXCEL_BACKEND`; see the baseline test above.
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model_dir = muse_model_dir();
+    let mut startup = startup_for(model_dir.path());
+    startup.kv_cache_mode = KVCacheMode::Q4;
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+        panic!("Muse Glimmer startup should accept --kv-cache-mode q4: {err}");
+    }
+}
+
 #[test]
 fn muse_glimmer_startup_rejects_parallel_and_distributed_modes() {
     assert_rejected(|startup| startup.tp_size = 2, "tensor-parallel");

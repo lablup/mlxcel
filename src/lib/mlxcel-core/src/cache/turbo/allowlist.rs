@@ -189,6 +189,12 @@ pub fn symmetric_turbo_warning_message(model_type: &str) -> String {
 ///    [`symmetric_turbo_warning_message`]. This is the fallback the CLI banner
 ///    has always described.
 ///
+/// 4. **Q4 families.** [`KVCacheMode::Q4`] on a family that is not in
+///    [`Q4_KV_FAMILIES`] resolves to [`KVCacheMode::Fp16`], carrying
+///    [`q4_kv_warning_message`]. Q4 is wired per layer by the families that
+///    opt in (Muse Glimmer's global layers, issue #4134); an empty or unknown
+///    `model_type` is refused too, because nothing has measured Q4 there.
+///
 /// Rule 1 runs first because it is a correctness bound, not a quality one: for
 /// a latent family the Turbo4Asym that rule 3 would pick still quantizes
 /// `k_pe`. An empty or unknown `model_type` matches no rule and passes through
@@ -316,12 +322,53 @@ pub fn resolve_kv_cache_mode_for_model_with(
             Some(symmetric_turbo_warning_message(model_type)),
         );
     }
+    if requested == KVCacheMode::Q4 && !is_q4_kv_allowed(model_type) {
+        return (KVCacheMode::Fp16, Some(q4_kv_warning_message(model_type)));
+    }
     (requested, None)
+}
+
+/// Families whose model code places [`KVCacheMode::Q4`] storage on chosen
+/// layers (issue #4134). Muse Glimmer stores its full-attention (global)
+/// layers in Q4 and keeps its sliding layers FP16, as `muse-inference` does
+/// on Metal.
+///
+/// Used by: [`resolve_kv_cache_mode_for_model_with`].
+pub const Q4_KV_FAMILIES: &[&str] = &["muse_glimmer"];
+
+/// Whether `model_type` places [`KVCacheMode::Q4`] storage on its layers.
+#[must_use]
+pub fn is_q4_kv_allowed(model_type: &str) -> bool {
+    Q4_KV_FAMILIES.contains(&model_type)
+}
+
+/// The operator-facing line for a `q4` request on a family that does not
+/// store it.
+#[must_use]
+pub fn q4_kv_warning_message(model_type: &str) -> String {
+    format!(
+        "warning: --kv-cache-mode q4 is only wired for Muse Glimmer's global layers \
+         (model_type=\"{model_type}\").\n\tUsing fp16 for this model's KV caches."
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q4_is_kept_on_muse_glimmer_and_refused_elsewhere() {
+        assert_eq!(
+            resolve_kv_cache_mode_for_model_with(KVCacheMode::Q4, "muse_glimmer", false),
+            (KVCacheMode::Q4, None)
+        );
+        for other in ["llama", "gemma3", "qwen3_5", ""] {
+            let (mode, warning) =
+                resolve_kv_cache_mode_for_model_with(KVCacheMode::Q4, other, false);
+            assert_eq!(mode, KVCacheMode::Fp16, "{other}");
+            assert!(warning.is_some_and(|w| w.contains("q4")), "{other}");
+        }
+    }
 
     #[test]
     fn allowlisted_family_passes() {

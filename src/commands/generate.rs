@@ -526,6 +526,11 @@ fn print_kv_cache_mode_banner(
             };
             println!("KV cache mode: int8 ({codec}){kv_cache_mode_suffix}");
         }
+        KVCacheMode::Q4 => {
+            println!(
+                "KV cache mode: q4 (4-bit K/V, group 32, global layers only){kv_cache_mode_suffix}"
+            );
+        }
         KVCacheMode::Turbo4Asym => {
             println!(
                 "KV cache mode: fp16+turbo4 (asymmetric Fp16-K + Turbo4-V, ~26% KV savings){kv_cache_mode_suffix}"
@@ -815,10 +820,12 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
         "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
          video); use --image for static images"
     );
+    // `q4` stores the global layers as 4-bit and keeps the sliding
+    // layers FP16 (issue #4134); the other quantized modes are not wired.
     ensure!(
-        kv_cache_mode == KVCacheMode::Fp16,
+        matches!(kv_cache_mode, KVCacheMode::Fp16 | KVCacheMode::Q4),
         "Muse Glimmer VLM does not support INT8/Turbo KV cache modes because it owns \
-         mixed sliding/full caches; use fp16 KV cache mode"
+         mixed sliding/full caches; use --kv-cache-mode fp16 or q4"
     );
     ensure!(
         !cli_pipeline_requested(args),
@@ -3816,6 +3823,14 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         )
         .map_err(|err| anyhow!("--reasoning-effort: {err}"))?;
         if print_banner && !banner_before_load {
+            // A per-layer family (Muse Glimmer, issue #4134) reports Q4 only
+            // on the layers that store it once it holds the table the engine
+            // injects at the first sequence; hand it the same uniform table
+            // now so the banner counts those layers.
+            if kv_cache_mode == KVCacheMode::Q4 {
+                let n_layers = LanguageModel::num_layers(&model);
+                LanguageModel::set_kv_cache_layer_modes(&model, vec![KVCacheMode::Q4; n_layers]);
+            }
             let storage_modes = LanguageModel::kv_cache_storage_modes(&model);
             print_kv_cache_mode_banner(
                 &args,
