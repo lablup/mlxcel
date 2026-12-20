@@ -39,13 +39,12 @@ impl MuseVisionAttention {
         layout: VisionLinearLayout,
     ) -> Result<Self, String> {
         let head_dim = config.head_dim() as i32;
+        let hidden = config.hidden_size;
         let linear = |name: &str| {
-            load_tower_linear(
-                weights,
-                &format!("{prefix}.attn.{name}"),
-                BiasMode::Required,
-                layout,
-            )
+            let prefix = format!("{prefix}.attn.{name}");
+            let linear = load_tower_linear(weights, &prefix, BiasMode::Required, layout)?;
+            check_tower_linear_dims(&linear, &prefix, hidden, hidden)?;
+            Ok::<_, String>(linear)
         };
         Ok(Self {
             q_proj: linear("q_proj")?,
@@ -132,20 +131,20 @@ pub(crate) struct MuseVisionMlp {
 impl MuseVisionMlp {
     fn from_weights(
         weights: &WeightMap,
+        config: &MuseGlimmerVisionConfig,
         prefix: &str,
         layout: VisionLinearLayout,
     ) -> Result<Self, String> {
-        let linear = |name: &str| {
-            load_tower_linear(
-                weights,
-                &format!("{prefix}.mlp.{name}"),
-                BiasMode::Required,
-                layout,
-            )
+        let (hidden, intermediate) = (config.hidden_size, config.intermediate_size);
+        let linear = |name: &str, out_features: usize, in_features: usize| {
+            let prefix = format!("{prefix}.mlp.{name}");
+            let linear = load_tower_linear(weights, &prefix, BiasMode::Required, layout)?;
+            check_tower_linear_dims(&linear, &prefix, out_features, in_features)?;
+            Ok::<_, String>(linear)
         };
         Ok(Self {
-            fc1: linear("fc1")?,
-            fc2: linear("fc2")?,
+            fc1: linear("fc1", intermediate, hidden)?,
+            fc2: linear("fc2", hidden, intermediate)?,
         })
     }
 
@@ -177,7 +176,7 @@ impl MuseVisionLayer {
             norm1: load_layer_norm(weights, &format!("{prefix}.norm1"), config.layer_norm_eps)?,
             norm2: load_layer_norm(weights, &format!("{prefix}.norm2"), config.layer_norm_eps)?,
             attn: MuseVisionAttention::from_weights(weights, config, &prefix, layout)?,
-            mlp: MuseVisionMlp::from_weights(weights, &prefix, layout)?,
+            mlp: MuseVisionMlp::from_weights(weights, config, &prefix, layout)?,
             window_attention: config.is_window_layer(layer_idx),
         })
     }
@@ -308,6 +307,68 @@ pub(crate) fn load_tower_linear(
         )),
         _ => Ok(linear),
     }
+}
+
+/// Check a loaded tower linear against the config's `[out, in]` shape and its
+/// bias against `[out]`. A mismatch would otherwise pass loading and throw in
+/// the first image forward's matmul or head reshape, an uncatchable abort.
+pub(crate) fn check_tower_linear_dims(
+    linear: &UnifiedLinear,
+    prefix: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Result<(), String> {
+    let (rows, cols, bias) = match linear {
+        UnifiedLinear::Regular(dense) => {
+            let shape = mlxcel_core::array_shape(&dense.weight);
+            match shape[..] {
+                [rows, cols] => (i64::from(rows), i64::from(cols), dense.bias.as_ref()),
+                _ => {
+                    return Err(format!(
+                        "Muse Glimmer linear {prefix} weight must be 2-D, got {shape:?}"
+                    ));
+                }
+            }
+        }
+        UnifiedLinear::Quantized { weight, bias } => {
+            let w_shape = mlxcel_core::array_shape(&weight.weight);
+            let s_shape = mlxcel_core::array_shape(&weight.scales);
+            match (&w_shape[..], &s_shape[..]) {
+                ([rows, _], [_, groups]) => (
+                    i64::from(*rows),
+                    i64::from(*groups) * i64::from(weight.group_size),
+                    bias.as_ref(),
+                ),
+                _ => {
+                    return Err(format!(
+                        "Muse Glimmer linear {prefix} plane must be 2-D, got weight {w_shape:?}, \
+                         scales {s_shape:?}"
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Muse Glimmer linear {prefix} has an unsupported layout"
+            ));
+        }
+    };
+    let want = (out_features as i64, in_features as i64);
+    if (rows, cols) != want {
+        return Err(format!(
+            "Muse Glimmer linear {prefix} is [{rows}, {cols}], the config needs \
+             [{out_features}, {in_features}]"
+        ));
+    }
+    if let Some(bias) = bias {
+        let shape = mlxcel_core::array_shape(bias);
+        if shape[..] != [want.0 as i32] {
+            return Err(format!(
+                "Muse Glimmer linear {prefix}.bias must be [{out_features}], got {shape:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_dense_linear(weights: &WeightMap, prefix: &str) -> Result<(), String> {

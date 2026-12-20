@@ -15,7 +15,7 @@
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::vision::encoders::muse_glimmer_layers::{
-    BiasMode, VisionLinearLayout, load_tower_linear,
+    BiasMode, VisionLinearLayout, check_tower_linear_dims, load_tower_linear,
 };
 use mlxcel_core::layers::UnifiedLinear;
 
@@ -231,4 +231,47 @@ fn dense_tower_layout_refuses_a_packed_plane() {
         Err(err) => err,
     };
     assert!(err.contains("sidecar"), "{err}");
+}
+
+/// A packed plane whose shape disagrees with the config, or whose bias is not
+/// `[out]`, is a load error; it would otherwise throw (an uncatchable abort)
+/// in the first image forward.
+#[test]
+fn packed_tower_linear_shape_must_match_the_config() {
+    let _guard = mlx_test_guard();
+    let (rows, k) = (4usize, 96usize);
+    let mut weights = WeightMap::new();
+    release_layer(&mut weights, rows, k);
+    let mut converted = convert_glimmer_15_vision_weights(weights, 1).unwrap();
+    for name in ["attn.q_proj", "mlp.fc2"] {
+        let prefix = format!("{ROOT}.layers.0.{name}");
+        let linear = load_tower_linear(
+            &converted,
+            &prefix,
+            BiasMode::Required,
+            VisionLinearLayout::PackedAffine,
+        )
+        .unwrap();
+        check_tower_linear_dims(&linear, &prefix, rows, k).unwrap();
+        for (out_features, in_features) in [(rows * 2, k), (rows, k - 32), (rows, k + 32)] {
+            let err = check_tower_linear_dims(&linear, &prefix, out_features, in_features)
+                .expect_err("a mismatched plane must be refused");
+            assert!(err.contains("the config needs"), "{err}");
+        }
+    }
+
+    let prefix = format!("{ROOT}.layers.0.mlp.fc1");
+    converted.insert(
+        format!("{prefix}.bias"),
+        mlxcel_core::from_slice_f32(&[0.0; 3], &[3]),
+    );
+    let linear = load_tower_linear(
+        &converted,
+        &prefix,
+        BiasMode::Required,
+        VisionLinearLayout::PackedAffine,
+    )
+    .unwrap();
+    let err = check_tower_linear_dims(&linear, &prefix, rows, k).expect_err("short bias");
+    assert!(err.contains(".bias must be"), "{err}");
 }
