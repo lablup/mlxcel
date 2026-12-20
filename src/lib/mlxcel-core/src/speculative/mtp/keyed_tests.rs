@@ -123,6 +123,7 @@ fn verify_output(cache_len: usize) -> MtpVerifyOutput {
 struct ToyTarget {
     cache: Rc<RefCell<Vec<i32>>>,
     block_start: RefCell<usize>,
+    eos: Vec<i32>,
 }
 
 impl MtpTarget for ToyTarget {
@@ -193,7 +194,7 @@ impl MtpTarget for ToyTarget {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        Vec::new()
+        self.eos.clone()
     }
 }
 
@@ -287,6 +288,7 @@ fn run_b1_counted(
     block: usize,
     proposals: Proposals,
     probes: usize,
+    eos: &[i32],
 ) -> (Vec<i32>, usize) {
     let cache = Rc::new(RefCell::new(Vec::new()));
     let mut reference = PROMPT.to_vec();
@@ -294,6 +296,7 @@ fn run_b1_counted(
     let target = ToyTarget {
         cache: Rc::clone(&cache),
         block_start: RefCell::new(0),
+        eos: eos.to_vec(),
     };
     let drafter = ToyDrafter {
         proposals,
@@ -322,7 +325,7 @@ pub(super) fn run_b1(
     proposals: Proposals,
     probes: usize,
 ) -> Vec<i32> {
-    run_b1_counted(sampler, block, proposals, probes).0
+    run_b1_counted(sampler, block, proposals, probes, &[]).0
 }
 
 #[test]
@@ -337,13 +340,32 @@ fn a_keyed_mtp_request_emits_plain_keyed_decode_for_every_draft_count() {
     for block in 2..=5 {
         for proposals in [Proposals::Greedy, Proposals::Oracle] {
             for probes in [0, 2] {
-                let (tokens, accepted) = run_b1_counted(&sampler, block, proposals, probes);
+                let (tokens, accepted) = run_b1_counted(&sampler, block, proposals, probes, &[]);
                 assert_eq!(tokens, expected, "block {block}, probes {probes}");
                 // The oracle's right drafts are accepted, so the walk accepted
                 // keyed draws rather than emitting one token per round.
                 if matches!(proposals, Proposals::Oracle) {
                     assert!(accepted > 0, "block {block}: no oracle draft accepted");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_keyed_mtp_request_stops_at_the_same_eos_as_plain_keyed_decode() {
+    let sampler = keyed_sampler();
+    let expected = classic_keyed(&PROMPT, &sampler, TOKENS);
+    // An end token drawn mid-stream: the MTP request must emit the plain
+    // keyed stream up to and including its first occurrence, whether the
+    // draw lands on the first bonus, inside a block, or on a block's bonus.
+    for eos_at in [0, 5, 11] {
+        let eos = expected[eos_at];
+        let stop = expected.iter().position(|&t| t == eos).expect("present");
+        for block in 2..=5 {
+            for proposals in [Proposals::Greedy, Proposals::Oracle] {
+                let (tokens, _) = run_b1_counted(&sampler, block, proposals, 0, &[eos]);
+                assert_eq!(tokens, expected[..=stop], "eos {eos}, block {block}");
             }
         }
     }
