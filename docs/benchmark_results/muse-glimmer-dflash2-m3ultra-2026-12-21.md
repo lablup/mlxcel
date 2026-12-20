@@ -50,6 +50,18 @@ Width 8 is the fastest on both prompts, so it is the default verify width of the
 | 6 | 64.52 (3.18) | 45.03 (1.90) | 64.87 (3.11) | 43.31 (1.72) |
 | 8 | 65.86 (3.65) | 53.16 (2.66) | 66.12 (3.57) | 49.78 (2.40) |
 
+### After #4130 and #4134 (1.5 as the VLM, Q4 global-layer KV)
+
+Re-measured on the merged branch with the `fractional_q4` drafter at width 8. The 13 global layers now store Q4 KV ("fp16 applied to 39 of 52 layers").
+
+| Front end | p1 | p2 |
+|---|---|---|
+| classic (`mlxcel generate`) | 24.48 | 24.47 |
+| `mlxcel generate` | 58.77 (3.05) | 42.79 (1.91) |
+| `mlxcel-server`, default width 8 | 59.4 (3.05, 192 / 63) | 42.9 (1.91, 168 / 88) |
+
+The greedy text diverges from the earlier text-only runs after about 160 characters, so these runs verify a different continuation. Acceptance is lower on this text, and classic decode is unchanged.
+
 ## Commands
 
 ```bash
