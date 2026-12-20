@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime};
 // concurrently — undefined behavior under Rust 2024's unsafe env contract.
 use crate::test_support::env_lock::env_lock;
 
+use super::test_server::{ClientEnvGuard, REQUEST_DEADLINE, accept_within, serve_responses};
+
 fn args(repo_id: &str) -> DownloadArgs {
     DownloadArgs {
         repo_id: repo_id.to_string(),
@@ -420,7 +422,7 @@ fn anonymous_probe_clears_saved_hf_cache_token() {
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).expect("read request");
         *captured_for_thread.lock().expect("captured") =
@@ -492,7 +494,7 @@ fn anonymous_fd_download_sends_no_ambient_credentials_on_metadata_head_or_get() 
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
         for _ in 0..4 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -629,7 +631,7 @@ fn anonymous_fd_download_maps_metadata_status_without_publishing() {
         let addr = listener.local_addr().expect("addr");
         let endpoint = format!("http://{addr}");
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf).expect("read request");
             write!(
@@ -673,6 +675,9 @@ fn anonymous_fd_download_offline_rejects_before_metadata_request() {
 
     let root = tempfile::tempdir().expect("download root");
     let root_dir = std::fs::File::open(root.path()).expect("open root fd");
+    // The offline flag is process-global: hold env_lock for the whole window so
+    // env-locked tests that run canned servers never observe it.
+    let env_guard = env_lock();
     set_offline_mode(true);
     let result = download_repo_to_existing_dir_fd(
         "owner/model",
@@ -682,6 +687,7 @@ fn anonymous_fd_download_offline_rejects_before_metadata_request() {
         DownloadHooks::default(),
     );
     set_offline_mode(false);
+    drop(env_guard);
 
     let err = result.expect_err("offline mode must fail before metadata");
     assert!(err.to_string().contains("offline mode is on"), "{err:#}");
@@ -715,7 +721,7 @@ fn anonymous_fd_download_rejects_disconnect_truncation_before_publish() {
     };
     let server = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -797,7 +803,7 @@ fn fd_stream_timeout_keeps_partial_private_and_unpublished() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
     let addr = listener.local_addr().expect("addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 1024];
         let _ = stream.read(&mut buf).expect("read request");
         write!(
@@ -883,7 +889,7 @@ fn fd_stream_enospc_writer_cleans_partial_without_publishing() {
     let addr = listener.local_addr().expect("addr");
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 1024];
         let _ = stream.read(&mut buf).expect("read request");
         let body = b"data";
@@ -949,7 +955,7 @@ fn anonymous_fd_download_rejects_metadata_without_weight_files_before_transfer()
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured_for_thread = captured.clone();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).expect("read request");
         captured_for_thread
@@ -1011,7 +1017,7 @@ fn anonymous_fd_download_rejects_same_size_checksum_mismatch_before_publish() {
     };
     let server = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).expect("read request");
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -1475,34 +1481,6 @@ fn repo_info_url_encodes_the_revision_as_one_segment() {
     );
 }
 
-/// Serve `responses` (status line, body) one per connection on loopback.
-/// Joining the thread returns the request heads it saw.
-fn serve_responses(
-    responses: Vec<(&'static str, Vec<u8>)>,
-) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
-    let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let mut requests = Vec::new();
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).expect("read request");
-            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .expect("write head");
-            stream.write_all(&body).expect("write body");
-        }
-        requests
-    });
-    (endpoint, server)
-}
-
 /// The manifest request sends the resolved token, never the one saved under
 /// `HF_HOME`, refuses a plaintext endpoint for it, and words HTTP failures.
 #[test]
@@ -1567,6 +1545,8 @@ fn manifest_request_token_and_status_handling() {
 /// A file is fetched once into the HF layout and then served from it.
 #[test]
 fn fetch_into_hub_cache_writes_the_hf_layout_and_reuses_it() {
+    // The client reads env when it is built (issue #4156).
+    let _env_guard = ClientEnvGuard::acquire();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let info =
         format!(r#"{{"sha":"{commit}","siblings":[{{"rfilename":"tokenizer.json","size":4}}]}}"#);
@@ -1604,6 +1584,9 @@ fn fetch_into_hub_cache_writes_the_hf_layout_and_reuses_it() {
 /// that is not a hash never becomes a path.
 #[test]
 fn fetch_into_hub_cache_rejects_unverified_answers() {
+    // Without this, another test's broken MLXCEL_EXTRA_CA_CERTS made the client
+    // fail before its first request, and the join below waited forever (#4156).
+    let _env_guard = ClientEnvGuard::acquire();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let info = |sha: &str, size: u64| {
         format!(
@@ -1630,8 +1613,10 @@ fn fetch_into_hub_cache_rejects_unverified_answers() {
         let hub = tempfile::tempdir().expect("hub");
         let err = fetch_into_hub_cache(&endpoint, hub.path(), "owner/model", "tokenizer.json")
             .expect_err(expected);
-        server.join().expect("server thread");
+        // Check the error first: a client that failed for another reason
+        // reports that reason instead of the server's missed request.
         assert!(err.to_string().contains(expected), "{err}");
+        server.join().expect("server thread");
         assert_eq!(std::fs::read_dir(hub.path()).unwrap().count(), 0);
     }
 }
