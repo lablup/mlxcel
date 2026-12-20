@@ -1553,16 +1553,24 @@ std::vector<int> normalize_dynamic_axes(const char* who,
 // broadcast or strided start view reaches the backend's offset kernel
 // (lablup/mlxcel#4157) instead of the dense array `clip` would produce.
 // Deciding that evaluates `start`, which only the test-only callers below pay.
+// The range check runs in int64, so a 64-bit offset that only looks in range
+// after an int32 cast (2^32 + 1 reads as 1) is clamped, not passed through.
+// A float or multi-dimensional start always takes the clamped int32 copy.
 mlx::core::array clamp_dynamic_start(const mlx::core::array& start,
                                      const std::vector<int32_t>& upper) {
     const int n = static_cast<int>(upper.size());
-    auto lo = mlx::core::array(0, mlx::core::int32);
-    auto hi = mlx::core::array(upper.data(), mlx::core::Shape{n}, mlx::core::int32);
-    auto flat = mlx::core::reshape(mlx::core::astype(start, mlx::core::int32),
+    std::vector<int64_t> upper64(upper.begin(), upper.end());
+    auto lo = mlx::core::array(int64_t{0}, mlx::core::int64);
+    auto hi = mlx::core::array(upper64.data(), mlx::core::Shape{n}, mlx::core::int64);
+    auto flat = mlx::core::reshape(mlx::core::astype(start, mlx::core::int64),
                                    mlx::core::Shape{n});
     auto clamped = mlx::core::clip(flat, lo, hi);
-    auto in_range = mlx::core::all(mlx::core::equal(clamped, flat));
-    return in_range.item<bool>() ? start : clamped;
+    const bool passable =
+        mlx::core::issubdtype(start.dtype(), mlx::core::integer) && start.ndim() <= 1;
+    if (passable && mlx::core::all(mlx::core::equal(clamped, flat)).item<bool>()) {
+        return start;
+    }
+    return mlx::core::astype(clamped, mlx::core::int32);
 }
 
 }  // namespace

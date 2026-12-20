@@ -117,3 +117,12 @@ fn a_dense_start_slices_and_an_out_of_range_one_is_clamped() {
     assert_eq!(sliced(&ffi::from_slice_i32(&[3, 1], &[2])), block(3, 1));
     assert_eq!(sliced(&ffi::from_slice_i32(&[9, -4], &[2])), block(6, 0));
 }
+
+/// A 64-bit offset that only looks in range after an int32 cast (`2^32 + 1`
+/// reads as 1) is still clamped by the binding, not passed to the kernel.
+#[test]
+fn a_wide_offset_is_clamped_in_64_bits() {
+    let start = ffi::from_slice_i64(&[(1_i64 << 32) + 1, 1], &[2]);
+    assert_eq!(sliced(&start), block(6, 1));
+    assert_eq!(updated(&start), with_block(6, 1));
+}
