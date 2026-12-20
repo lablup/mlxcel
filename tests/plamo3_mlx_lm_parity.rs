@@ -20,6 +20,9 @@
 //! are `mlx_lm.generate_step` greedy output (mlx-lm 0.32.2, mlx 0.32.5 CUDA,
 //! `trust_remote_code`, eos ignored) on `pfnet/plamo-3-610m-fin-instruct` for
 //! a Japanese and an English chat prompt built by the checkpoint's template.
+//! mlx-lm reproduces all 128 ids on a GB10 (sm_121) with the `mlx[cuda13]`
+//! wheel. The CUDA greedy floor differs from the Metal one; see
+//! [`EN_MIN_MATCH_CUDA`].
 
 use mlxcel::models::Plamo3Model;
 use mlxcel::models::rope_overrides::{self, RopeRuntimeOverride};
@@ -106,12 +109,49 @@ fn teacher_forced(model: &Plamo3Model, prompt: &[i32], generated: &[i32]) -> Vec
         .collect()
 }
 
-/// Greedy steps that must match before a divergence. Each later step is a
-/// one-ULP bf16 tie in mlx-lm's own logits: at ja step 59 its top two are
-/// 0.125 apart, and at en step 38 mlx-lm's incremental decode and its own
-/// teacher-forced prefill already pick different ids (63 of 64 agree).
+/// mlxcel's argmax at each step of an incremental decode that feeds the
+/// reference ids instead of its own picks, so one near-tie flip does not
+/// derail the steps after it.
+fn forced_incremental(model: &Plamo3Model, prompt: &[i32], reference: &[i32]) -> Vec<i32> {
+    let mut caches = LanguageModel::make_caches(model);
+    let input = mlxcel_core::from_slice_i32(prompt, &[1, prompt.len() as i32]);
+    let mut logits = LanguageModel::forward(model, &input, &mut caches, None);
+    let mut out = Vec::with_capacity(reference.len());
+    for &tok in reference {
+        let shape = mlxcel_core::array_shape(&logits);
+        let last = mlxcel_core::slice(&logits, &[0, shape[1] - 1, 0], &[1, shape[1], shape[2]]);
+        let next = mlxcel_core::argmax_last_axis(&last);
+        mlxcel_core::eval(&next);
+        out.push(mlxcel_core::item_i32(&next));
+        let step = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        logits = LanguageModel::forward(model, &step, &mut caches, None);
+    }
+    out
+}
+
+/// Greedy steps that must match before a divergence on Metal and CPU. Each
+/// later step is a one-ULP bf16 tie in mlx-lm's own logits: at ja step 59 its
+/// top two are 0.125 apart, and at en step 38 mlx-lm's incremental decode and
+/// its own teacher-forced prefill already pick different ids (63 of 64 agree).
 const JA_MIN_MATCH: usize = 59;
 const EN_MIN_MATCH: usize = 38;
+
+/// The CUDA en floor (#3901, GB10 sm_121, mlx 0.32.5 CUDA). mlxcel's greedy en
+/// decode leaves the reference at step 15, a four-way bf16 tie (ULP 0.0625 at
+/// this magnitude). mlx-lm 0.32.2 on the same box keeps 1087 at 14.625 over
+/// 7140 and 15605 at 14.5 and 3453 at 14.4375. mlxcel's incremental logits are
+/// 3453 14.625, 1087 14.5625, and its teacher-forced ones 1087 14.625, 3453
+/// 14.5625. mlxcel against mlx-lm differs by as much as mlx-lm's incremental
+/// decode differs from its own teacher-forced prefill (max |logit diff| about
+/// 0.27 per step, KL about 1e-3), and `MLXCEL_SDPA_DETERMINISTIC=1` and
+/// `MLX_ENABLE_TF32=0` give the same logits. The ja decode matches 64/64 on
+/// CUDA, but steps 53 and 62 are exact ties, so it keeps the shared 59.
+const EN_MIN_MATCH_CUDA: usize = 15;
+
+/// Steps 16..64 are not covered by the low CUDA en floor, so on CUDA an
+/// incremental decode that feeds the reference ids must still pick them at all
+/// but one step (en 63/64 and ja 64/64 measured on GB10).
+const FORCED_INCREMENTAL_CHECK: bool = cfg!(feature = "cuda");
 
 #[test]
 fn plamo3_yarn_off_greedy_matches_mlx_lm() {
@@ -126,7 +166,16 @@ fn plamo3_yarn_off_greedy_matches_mlx_lm() {
     let mut report = Vec::new();
     for (name, prompt, expected, min_match) in [
         ("ja", JA_PROMPT, JA_GREEDY, JA_MIN_MATCH),
-        ("en", EN_PROMPT, EN_GREEDY, EN_MIN_MATCH),
+        (
+            "en",
+            EN_PROMPT,
+            EN_GREEDY,
+            if cfg!(feature = "cuda") {
+                EN_MIN_MATCH_CUDA
+            } else {
+                EN_MIN_MATCH
+            },
+        ),
     ] {
         let got = greedy(&model, prompt, expected.len());
         let matched = got.iter().zip(expected).take_while(|(a, b)| a == b).count();
@@ -151,6 +200,23 @@ fn plamo3_yarn_off_greedy_matches_mlx_lm() {
             "{name}: teacher-forced top-1 agrees on only {agree}/{} positions",
             reference.len()
         );
+    }
+    if FORCED_INCREMENTAL_CHECK {
+        for (name, prompt, reference) in
+            [("ja", JA_PROMPT, JA_GREEDY), ("en", EN_PROMPT, EN_GREEDY)]
+        {
+            let ours = forced_incremental(&model, prompt, reference);
+            let agree = ours.iter().zip(reference).filter(|(a, b)| a == b).count();
+            eprintln!(
+                "plamo3 mlx-lm forced incremental top-1 {name}: {agree}/{}",
+                reference.len()
+            );
+            assert!(
+                agree + 1 >= reference.len(),
+                "{name}: incremental decode fed the reference picks it at only {agree}/{} steps",
+                reference.len()
+            );
+        }
     }
     for (name, matched, min_match, got) in report {
         assert!(
