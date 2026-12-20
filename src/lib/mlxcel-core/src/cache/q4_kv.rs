@@ -205,9 +205,14 @@ pub(crate) fn affine_params(
 /// Dequantize packed rows `[B, H, S, D / 8]` with their sidecar
 /// `[B, H, S, 2 * D / 32]` back to `[B, H, S, D]` in `out_dtype`.
 ///
-/// MLX's dequantize computes in, and returns, the scales' dtype, so the small
-/// affine parameters are cast to `out_dtype` and the window is produced in the
-/// attention dtype directly rather than as an f32 copy cast afterwards.
+/// MLX's dequantize computes in, and returns, the scales' dtype. The scales
+/// and biases stay f32 and the window is rounded to `out_dtype` once, as the
+/// reference round trip (`(code + zero) * scale` in f32, then the input
+/// dtype) does: BF16 affine parameters would drop three bits of each FP16
+/// scale and round `zero * scale` before the sum, which moves the
+/// dequantized K/V of a BF16 model (Glimmer 1.5) off its trained values.
+/// The f32 window lives only for one global layer of a prefill chunk; decode
+/// steps attend in place (`cache/q4_attention.rs`).
 pub(crate) fn dequantize_q4_rows(
     packed: &MlxArray,
     sidecar: &MlxArray,
@@ -217,7 +222,7 @@ pub(crate) fn dequantize_q4_rows(
     let rows = s[0] * s[1] * s[2];
     let groups = q4_sidecar_width(s[3]) / 2;
     let side = ffi::reshape(sidecar, &[rows, 2 * groups]);
-    let (scales, biases) = affine_params(&side, out_dtype);
+    let (scales, biases) = affine_params(&side, dtype::FLOAT32);
     let flat = ffi::reshape(packed, &[rows, s[3]]);
     // SAFETY: `biases` is a live array for the duration of the call; the
     // bridge reads it and does not keep the pointer.
@@ -230,6 +235,11 @@ pub(crate) fn dequantize_q4_rows(
             Q4_KV_BITS,
             AFFINE,
         )
+    };
+    let dense = if out_dtype == dtype::FLOAT32 {
+        dense
+    } else {
+        ffi::astype(&dense, out_dtype)
     };
     ffi::reshape(&dense, &[s[0], s[1], s[2], -1])
 }

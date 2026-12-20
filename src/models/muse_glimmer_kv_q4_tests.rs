@@ -292,3 +292,40 @@ fn q4_storage_reproduces_the_glimmer_1_5_round_trip() {
     assert!(max_abs_diff(&got_v, &want_v) < 1e-5);
     assert!(max_abs_diff(&got_k, &want_k) < 1e-5);
 }
+
+/// The same round trip on BF16 rows, the dtype Glimmer 1.5's projections
+/// return: a prefill fetch reads back exactly the reference's BF16 values.
+/// Dequantizing with BF16 affine parameters moved 37% of them by one ulp.
+#[test]
+fn q4_bf16_fetch_is_bit_exact_to_the_glimmer_1_5_round_trip() {
+    use crate::models::muse_glimmer_kv_modes::rotary_groups_contiguous;
+    use crate::models::muse_glimmer_numerics::{
+        fractional_q4_qdq, fractional_q4_qdq_rotary_halves,
+    };
+    use mlxcel_core::dtype::BFLOAT16;
+    use mlxcel_core::layers::KVCache;
+
+    let _guard = mlx_test_guard();
+    let shape = [1, 2, 64, 128];
+    let k = mlxcel_core::astype(&varied(&shape, 11, 3.0), BFLOAT16);
+    let v = mlxcel_core::astype(&varied(&shape, 12, 3.0), BFLOAT16);
+    let mut cache = KVCache::new_with_mode(KVCacheMode::Q4);
+    let (got_k, got_v) =
+        cache.update_and_fetch(rotary_groups_contiguous(&k, 32), mlxcel_core::copy(&v));
+    let want_v = fractional_q4_qdq(&v, 32);
+    let want_k = rotary_groups_contiguous(&fractional_q4_qdq_rotary_halves(&k, 32), 32);
+    assert_eq!(mlxcel_core::array_dtype(&got_v), BFLOAT16);
+    let bytes = |a: &MlxArray| {
+        let a = mlxcel_core::contiguous(a, false);
+        mlxcel_core::eval(&a);
+        mlxcel_core::array_to_raw_bytes(&a)
+    };
+    assert!(
+        bytes(&got_v) == bytes(&want_v),
+        "V differs from the round trip"
+    );
+    assert!(
+        bytes(&got_k) == bytes(&want_k),
+        "K differs from the round trip"
+    );
+}
