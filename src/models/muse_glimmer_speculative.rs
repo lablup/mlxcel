@@ -450,6 +450,18 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
             .rollback_speculative_cache(caches, accepted, block_size);
     }
 
+    /// The batched window's uniform accept (issue #4132): one trim for every
+    /// row of the stacked caches.
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        _verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        self.rollback_speculative_cache_uniform(caches, accepted, block_size);
+    }
+
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
         debug_assert!(
             !verify_out.hidden_states.is_empty(),

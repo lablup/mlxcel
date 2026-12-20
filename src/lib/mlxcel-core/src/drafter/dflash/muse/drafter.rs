@@ -24,11 +24,13 @@ use crate::generate::{LanguageModel, SamplingConfig};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
+use super::batched::{block_input_batched, nonfinite_error, nonfinite_rows};
 use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
 use crate::drafter::dflash::drafter::{
     apply_drafter_load_dtype_policy, sample_block_per_position_array,
+    sample_block_per_position_batched,
 };
 
 /// Boxed [`Drafter`] for the Muse Glimmer assistant. Owns the model and its
@@ -316,6 +318,49 @@ impl Drafter for MuseAssistantDrafter {
     ) -> Result<UniquePtr<MlxArray>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
         sample_block_per_position_array(&logits, block_size, sampler)
+    }
+
+    /// One draft forward for every row of a batched DFlash window (issue
+    /// #4132). The context windows hold `[B, H, S, D]` rows; the batched round
+    /// loop's uniform accept keeps every row's consumed-row count equal, so
+    /// the absolute positions the sliding mask reads advance together. A
+    /// non-finite score in any row fails the call, and with it only the
+    /// window that drafted it.
+    fn draft_block_batched(
+        &mut self,
+        last_bonus: &[i32],
+        hidden: Option<&MlxArray>,
+        block_size: usize,
+        sampler: &SamplingConfig,
+    ) -> Result<Vec<Vec<i32>>, DrafterError> {
+        let target_hidden = hidden.ok_or_else(|| DrafterError::DraftFailed {
+            reason: "Muse Glimmer assistant (batched) requires the target's captured residual \
+                     streams; got hidden = None"
+                .to_string(),
+        })?;
+        Self::ensure_block_size(block_size)?;
+        if !self.bound {
+            return Err(DrafterError::DraftFailed {
+                reason: "Muse Glimmer assistant draft_block_batched called before bind".to_string(),
+            });
+        }
+        let batch = last_bonus.len();
+        let hidden_rows = ffi::array_shape(target_hidden).first().copied();
+        if batch == 0 || hidden_rows != Some(batch as i32) {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "Muse Glimmer assistant (batched) got {batch} bonus tokens for a hidden \
+                     slab of {hidden_rows:?} rows"
+                ),
+            });
+        }
+        let block = block_input_batched(last_bonus, self.model.config.mask_token_id, block_size);
+        let logits = self.model.forward(&block, target_hidden, &mut self.caches);
+        let bad = nonfinite_rows(&logits);
+        if !bad.is_empty() {
+            return Err(nonfinite_error(&bad, batch));
+        }
+        sample_block_per_position_batched(&logits, batch, block_size, sampler)
     }
 
     fn sanitize(&mut self, weights: &mut WeightMap) -> Result<(), DrafterError> {

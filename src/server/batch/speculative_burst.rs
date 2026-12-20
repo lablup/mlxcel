@@ -105,9 +105,11 @@
 //! - **DFlash / Muse Glimmer** (issue #1343): text-only requests on
 //!   [`crate::LoadedModel::MuseGlimmerVLM`], paired with the Muse Glimmer
 //!   assistant drafter (`muse_glimmer_assistant`) through the same
-//!   `SpeculativeDispatch::DFlash` variant. B = 1 only, the sliding caches
-//!   armed with a speculative buffer before the prefill, and gated on the
-//!   exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
+//!   `SpeculativeDispatch::DFlash` variant. The sliding caches are armed
+//!   with a speculative buffer before the prefill and the burst is gated on
+//!   the exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
+//!   Equal-length concurrent requests share a batched window (issue #4132,
+//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`).
 //!
 //! B > 1 batched bursts are deferred to a peer follow-up — they require
 //! the batched `MtpTarget` / `SpeculativeTarget` methods on the adapter
@@ -3215,9 +3217,11 @@ where
 /// (same asymmetry as the B = 1 path — do NOT add a manual bind here).
 ///
 /// Whether a family runs batched is the target's own policy
-/// ([`DFlashTargetModel::supports_batched`]): LFM2 DSpark (issue #1339) and
-/// Muse Glimmer (issue #1343) are B = 1 only, so their windows decline here
-/// and their rows are served classically.
+/// ([`DFlashTargetModel::supports_batched`]): LFM2 DSpark (issue #1339) is
+/// B = 1 only, so its windows decline here and their rows are served
+/// classically. Muse Glimmer runs batched (issue #4132) at its own width
+/// ([`DFlashTargetModel::batched_verify_width`]) behind its per-row batched
+/// probe ([`DFlashTargetModel::batched_exactness_allows`]).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
     seqs: &mut [SequenceInfo],
@@ -3242,7 +3246,8 @@ fn run_dflash_burst_batched(
     let Some(batched_supported) = dflash_target_supports_batched(ctx.model) else {
         tracing::warn!(
             "DFlash batched speculative dispatch declined: target is {:?}, expected \
-             Qwen 3.5 text or VLM-wrapped text-only; falling back to classic decode",
+             Qwen 3.5 text or VLM-wrapped text-only, or Muse Glimmer text-only; falling \
+             back to classic decode",
             model_variant_label(ctx.model),
         );
         return Err(BurstOutcome::DeclineToClassic);
@@ -3256,22 +3261,28 @@ fn run_dflash_burst_batched(
         return Err(BurstOutcome::DeclineToClassic);
     }
 
-    // Same exactness gate as the B = 1 arm, also before drafter IO (#2442): a
-    // window whose rows each verify a `block_size`-row block owes the same
-    // temperature-0 contract a single row does, and the B = 1 rows this
-    // window replaces would have declined on the same verdict.
-    if dflash_target_exactness_allows(ctx.model, block_size as usize) != Some(true) {
+    // The family's batched width and its exactness gate, also before drafter
+    // IO (#2442): a window whose rows each verify a block owes the same
+    // temperature-0 contract a single row does. Muse Glimmer tries its
+    // drafter's depth down to two rows and runs at the widest width whose
+    // per-row batched probe passes (issue #4132); every other family runs at
+    // the requested ceiling behind its B = 1 gate.
+    let requested_block_size = block_size;
+    let exact_width =
+        super::dflash_target::batched_exact_width_for(ctx.model, seqs.len(), block_size);
+    let Some(block_size) = exact_width else {
+        let block_size = requested_block_size;
         let ids: Vec<String> = seqs.iter().map(|seq| seq.seq_id.to_string()).collect();
         tracing::warn!(
             "DFlash batched speculative dispatch declined for seqs [{}]: the \
-             block-versus-chain exactness probe did not pass at block_size={block_size} on \
-             this host, so a {block_size}-row verify block would not reproduce classic \
+             block-versus-chain exactness probe did not pass at block_size={block_size} (or at \
+             any narrower width the target offers) on this host, so a verify block would not reproduce classic \
              decode's tokens; falling back to classic decode (see the probe verdict logged \
              above; MLXCEL_MTP_ALLOW_INEXACT=1 engages anyway and forfeits the contract)",
             ids.join(", "),
         );
         return Err(BurstOutcome::DeclineToClassic);
-    }
+    };
 
     if let Some(load) = ctx
         .drafter_slot
@@ -3288,7 +3299,13 @@ fn run_dflash_burst_batched(
         .ok_or_else(|| BurstOutcome::Error("drafter slot empty after ensure_loaded".to_string()))?;
 
     let sampling = seqs[0].sampling.clone();
-    let max_tokens = seqs[0].max_tokens.max(1);
+    // Near the context bound the round loop narrows its blocks to what still
+    // fits rather than verifying positions the stream would discard.
+    let max_tokens = super::dflash_target::batched_max_tokens_within_context(
+        seqs[0].max_tokens,
+        seqs[0].prompt_tokens.len(),
+        ctx.context_bound,
+    );
     let eos_token_ids = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
 
@@ -3309,6 +3326,7 @@ fn run_dflash_burst_batched(
     match ctx.model {
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => drive!(m),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => drive!(m),
+        LoadedModel::MuseGlimmerVLM(m) => drive!(m),
         _ => {
             // Defensive: unreachable per the variant gate above. Restore
             // the drafter to the slot since we took it without using it.
@@ -3343,12 +3361,11 @@ fn run_dflash_burst_batched(
 ///   so a per-row stop set that differs would mis-terminate siblings.
 /// - `token_bias` — applied before sampling; a per-row bias that
 ///   differs would skew that row's distribution under the shared
-///   sampler. [`TokenBiasMap`](mlxcel_core::sampling::TokenBiasMap) does
-///   not derive `PartialEq`, so rather than a structural comparison we
-///   require **both** configs to carry an empty bias map. A request
-///   that sets `logit_bias` therefore never joins a batched window — it
-///   falls back to the B=1 burst, which is correct (just not batched).
-///   The empty-bias case is the overwhelmingly common one.
+///   sampler, so both maps must hold the same entries ([`token_bias_eq`]).
+///   Before issue #4132 both had to be empty, which kept every Muse
+///   Glimmer request (its placeholder ids are suppressed through the bias,
+///   issue #350) out of every window. The batched DFlash round loop applies
+///   the bias before its verify argmax.
 ///
 /// - History-dependent sampling uses each row's own tokens, but the shared
 ///   sampler must apply the same penalty parameters to those tokens.
@@ -3367,8 +3384,7 @@ pub(crate) fn sampling_config_eq(a: &SamplingConfig, b: &SamplingConfig) -> bool
         && b.xtc_probability == 0.0
         && a.seed == b.seed
         && a.stop_token_ids == b.stop_token_ids
-        && a.token_bias.is_empty()
-        && b.token_bias.is_empty()
+        && token_bias_eq(&a.token_bias, &b.token_bias)
         && ((!a.needs_token_history() && !b.needs_token_history())
             || (a.repetition_penalty.to_bits() == b.repetition_penalty.to_bits()
                 && a.frequency_penalty.to_bits() == b.frequency_penalty.to_bits()
@@ -3388,6 +3404,22 @@ pub(crate) fn sampling_config_eq(a: &SamplingConfig, b: &SamplingConfig) -> bool
         && b.effective_mirostat() == 0
         && !a.needs_extended_chain()
         && !b.needs_extended_chain()
+}
+
+/// Whether two token-bias maps hold the same `(token, bias)` entries, bias
+/// compared bit for bit. The batched round loops apply the window's one
+/// sampler, so rows may share a window only when their bias is the same; the
+/// common non-empty case is a model's own suppressed placeholder ids (issue
+/// #350), which every Muse Glimmer request carries (issue #4132).
+fn token_bias_eq(
+    a: &mlxcel_core::sampling::TokenBiasMap,
+    b: &mlxcel_core::sampling::TokenBiasMap,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(token, bias)| {
+            b.get(token)
+                .is_some_and(|other| other.to_bits() == bias.to_bits())
+        })
 }
 
 /// Best-effort diagnostic name for a [`LoadedModel`] variant, used in
