@@ -385,7 +385,7 @@ pub(crate) fn ensure_supported_muse_weight_map(
         };
         // Only the Glimmer 1.5 release packs its vision tower (issue #4130).
         let packed_tower = config.text_config.numerics.is_glimmer_1_5()
-            && key.starts_with(&format!("{MUSE_GLIMMER_VISION_TOWER_ROOT}.layers."));
+            && crate::loading::muse_glimmer_vision_packed::is_packed_tower_sidecar(key);
         if !key.starts_with(&format!("{MUSE_GLIMMER_LANGUAGE_ROOT}."))
             && !key.starts_with(&format!("{MUSE_GLIMMER_LM_HEAD_ROOT}."))
             && !key.starts_with(&format!("{MUSE_GLIMMER_VISION_ADAPTER_ROOT}."))

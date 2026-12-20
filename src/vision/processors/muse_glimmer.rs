@@ -267,10 +267,10 @@ pub fn smart_resize(height: u32, width: u32, factor: u32, max_tokens: usize) -> 
         }
     }
     // No candidate fits only when the scaled grid is under one cell tall or
-    // wide (an aspect above the cap), where the reference's `min` of an empty
-    // list raises. Keep the cap there instead: one cell on the short side and
-    // at most `max_tokens` cells on the long side, so an extreme strip cannot
-    // grow the vision sequence past the cap.
+    // wide (an aspect above the cap). The reference then takes the rounded
+    // grid uncapped; mlxcel departs from it on purpose and keeps the cap: one
+    // cell on the short side and at most `max_tokens` cells on the long side,
+    // so an extreme strip cannot grow the vision sequence past the cap.
     let (grid_h, grid_w) = best.map(|(grid, _)| grid).unwrap_or_else(|| {
         let cap = i64::try_from(max_tokens.max(1)).unwrap_or(i64::MAX);
         let clamp = |ideal: f64| (ideal.round_ties_even().max(1.0) as i64).min(cap);

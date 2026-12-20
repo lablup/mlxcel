@@ -310,3 +310,47 @@ fn muse_glimmer_refuses_a_dflash2_drafter() {
         assert!(err.contains("DFlash2"), "{err}");
     }
 }
+
+/// The Glimmer 1.5 VLM (#4130) detects like 1.0 but refuses every drafter,
+/// including the 1.0 assistant the generic arm would accept, and the draft
+/// knobs on their own.
+#[test]
+fn muse_glimmer_1_5_vlm_refuses_every_drafter() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        model.path().join("config.json"),
+        r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"},"vision_config":{"model_type":"muse_glimmer_vision"},"quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256}}"#,
+    ) {
+        panic!("failed to write Muse Glimmer config: {err}");
+    }
+    assert!(matches!(
+        crate::models::get_model_type(model.path()),
+        Ok(crate::models::ModelType::MuseGlimmerVLM)
+    ));
+    let assistant = drafter_dir("muse_glimmer_assistant");
+    let mut startup = startup_for(model.path());
+    startup.draft_model_path = Some(assistant.path().to_path_buf());
+    let err = match validate_muse_glimmer_unsupported_startup(&startup) {
+        Ok(()) => panic!("Glimmer 1.5 must refuse the 1.0 assistant"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("Muse Glimmer 1.5"), "{err}");
+
+    let mut knobs_only = startup_for(model.path());
+    knobs_only.draft_block_size = Some(4);
+    let err = match validate_muse_glimmer_unsupported_startup(&knobs_only) {
+        Ok(()) => panic!("Glimmer 1.5 must refuse draft knobs"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("Muse Glimmer 1.5"), "{err}");
+
+    // 1.0 still accepts its assistant.
+    let v10 = muse_model_dir();
+    let mut accepted = startup_for(v10.path());
+    accepted.draft_model_path = Some(assistant.path().to_path_buf());
+    assert!(validate_muse_glimmer_unsupported_startup(&accepted).is_ok());
+}

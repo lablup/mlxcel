@@ -275,3 +275,24 @@ fn packed_tower_linear_shape_must_match_the_config() {
     let err = check_tower_linear_dims(&linear, &prefix, rows, k).expect_err("short bias");
     assert!(err.contains(".bias must be"), "{err}");
 }
+
+#[test]
+fn only_the_six_packed_linears_carry_tower_sidecars() {
+    for key in [
+        "model.vision_tower.layers.0.attn.q_proj.scales",
+        "model.vision_tower.layers.49.mlp.fc2.biases",
+        "model.vision_tower.layers.7.attn.v_proj.scales",
+    ] {
+        assert!(is_packed_tower_sidecar(key), "{key}");
+    }
+    for key in [
+        "model.vision_tower.layers.0.norm1.scales",
+        "model.vision_tower.layers.0.attn.q_proj.weight",
+        "model.vision_tower.layers.x.attn.q_proj.scales",
+        "model.vision_tower.layers..attn.q_proj.scales",
+        "model.vision_tower.patch_embedder.patch_embedding.scales",
+        "model.vision_adapter.fc1.scales",
+    ] {
+        assert!(!is_packed_tower_sidecar(key), "{key}");
+    }
+}

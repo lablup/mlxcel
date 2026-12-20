@@ -28,9 +28,10 @@
 //!   bias is `-128 * scale`.
 //!
 //! Scales and biases load in FP32, where `128 * scale` and `q * scale + bias`
-//! of the FP16 inputs are exact, so every converted plane dequantizes to the
-//! release's own `q * scale + min` and `w * scale` values (bit-exact to the
-//! mmproj's GGUF Q4_1 and Q8_0 tensors, as the release states). The patch
+//! of the FP16 inputs are exact, so every converted plane dequantizes exactly
+//! to `q * scale + min` and `w * scale` in FP32, the mmproj GGUF's Q4_1 and
+//! Q8_0 dequantization the reference runs (the release's own formula then
+//! rounds to BF16, which this loader does not). The patch
 //! kernel, position table, norms, biases and the fusion weights ship in BF16
 //! and pass through unchanged.
 
@@ -48,8 +49,8 @@ const SCALE_SUFFIX: &str = ".weight_scale";
 const MIN_SUFFIX: &str = ".weight_min";
 
 /// The tower linears the release packs, by storage scheme.
-const INT4_LINEARS: &[&str] = &["attn.q_proj", "attn.k_proj", "attn.proj", "mlp.fc1"];
-const INT8_LINEARS: &[&str] = &["attn.v_proj", "mlp.fc2"];
+pub(crate) const INT4_LINEARS: &[&str] = &["attn.q_proj", "attn.k_proj", "attn.proj", "mlp.fc1"];
+pub(crate) const INT8_LINEARS: &[&str] = &["attn.v_proj", "mlp.fc2"];
 
 type Plane = (
     UniquePtr<MlxArray>,
@@ -212,6 +213,29 @@ fn finish(
         );
     }
     Ok((weight, scales, biases))
+}
+
+/// Whether `key` names a sidecar (`.scales` / `.biases`) of one of the six
+/// packed tower linears this conversion produces, at any layer index.
+pub(crate) fn is_packed_tower_sidecar(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix(&format!("{MUSE_GLIMMER_VISION_TOWER_ROOT}.layers.")) else {
+        return false;
+    };
+    let Some((layer, linear)) = rest.split_once('.') else {
+        return false;
+    };
+    let Some(linear) = linear
+        .strip_suffix(".scales")
+        .or_else(|| linear.strip_suffix(".biases"))
+    else {
+        return false;
+    };
+    !layer.is_empty()
+        && layer.bytes().all(|b| b.is_ascii_digit())
+        && INT4_LINEARS
+            .iter()
+            .chain(INT8_LINEARS)
+            .any(|name| *name == linear)
 }
 
 #[cfg(test)]
