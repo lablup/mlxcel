@@ -497,6 +497,7 @@ pub(crate) fn build_server_generate_options_with_live(
         // parts after the helper returns; the raw text-completion endpoints
         // carry no image parts and always leave it `None`.
         image_soft_tokens: None,
+        cache_salt_seed: None,
         // Server-wide frame knobs (#2399): copied here so admission-time media
         // preparation can sample native-video frames without reaching back
         // for the live config.

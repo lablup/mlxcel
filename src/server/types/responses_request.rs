@@ -190,7 +190,8 @@ pub struct CreateResponseRequest {
     /// chat request, so `/v1/responses` refuses them the way
     /// `/v1/chat/completions` does (#3265). Everything else stays ignored.
     #[serde(default, flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra:
+        crate::server::prompt_cache::RedactCacheSalt<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `input` field discriminator: a bare string or an array of typed items.
