@@ -450,6 +450,115 @@ async fn a_summary_cut_at_max_output_tokens_is_refused_without_a_retry() {
 }
 
 #[tokio::test]
+async fn summary_overflow_error_reports_prompt_output_and_window_tokens() {
+    // The whole history fits the window, but the summary prompt with
+    // `SUMMARY_INSTRUCTION` appended plus the output budget does not (#3904).
+    let window = 1400;
+    let h = harness(ServerConfig {
+        context_size: window,
+        ..ServerConfig::default()
+    });
+    let (status, body) = h
+        .post("/v1/responses/compact", &compact_body(history()), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), Some("context_length_exceeded"), "{body}");
+    let message = body["error"]["message"].as_str().expect("message");
+    let pattern = fancy_regex::Regex::new(
+        r"needs (\d+) prompt tokens plus (\d+) output tokens, above the (\d+)-token context window",
+    )
+    .expect("pattern compiles");
+    let captures = pattern
+        .captures(message)
+        .expect("regex matches")
+        .unwrap_or_else(|| panic!("three figures missing: {message}"));
+    let figure = |index: usize| {
+        captures
+            .get(index)
+            .expect("capture group")
+            .as_str()
+            .parse::<usize>()
+            .expect("number")
+    };
+    let (prompt_tokens, output_tokens, context) = (figure(1), figure(2), figure(3));
+    // The resolved budget is the request's default summary budget (1024),
+    // clamped to the context window.
+    let expected_output = 1024.min(window);
+    assert_eq!(output_tokens, expected_output, "{message}");
+    assert_eq!(context, window, "{message}");
+    assert!(
+        prompt_tokens + output_tokens > context,
+        "{prompt_tokens} + {output_tokens} <= {context}: {message}"
+    );
+    assert!(h.prompts.try_recv().is_err(), "no summary generation ran");
+}
+
+#[tokio::test]
+async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
+    let _private = crate::server::media_net::allow_private_media_urls_in_tests();
+    let (url, _hits, server) = png_origin().await;
+    let (options_tx, _options_rx) = mpsc::channel();
+    let (count_tx, count_rx) = mpsc::channel();
+    // Counts media on the "worker" (image soft tokens included) and answers
+    // every generation with one token, which serves as the summary.
+    let provider = Arc::new(
+        ModelProvider::media_expanding_for_route_tests_with_count_prompts(options_tx, 50, count_tx),
+    );
+    let batch_metrics = provider.batch_metrics().clone();
+    let state = AppState::new(
+        provider,
+        ServerConfig::default(),
+        ChatTemplateProcessor::with_template(TEMPLATE.to_string()),
+        MlxcelTokenizer::stub_all_byte_fallback(),
+        PathBuf::from("compact-test-model"),
+        batch_metrics,
+    )
+    .with_media_support(ModelMediaSupport {
+        image: true,
+        ..ModelMediaSupport::default()
+    });
+    let app = create_app(state);
+    let input = json!([
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": format!("{OLD} look {}", "x".repeat(300))},
+            {"type": "input_image", "image_url": url},
+        ]},
+        {"type": "message", "role": "assistant", "content": format!("{OLD} {}", "y".repeat(300))},
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "and again"},
+            {"type": "input_image", "image_url": url},
+        ]},
+        {"type": "message", "role": "assistant", "content": "seen"},
+        {"type": "message", "role": "user", "content": "latest"},
+    ]);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses/compact")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(compact_body(input).to_string()))
+        .expect("request builds");
+    let response = app.oneshot(request).await.expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body collects");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let counted: Vec<String> = count_rx.try_iter().collect();
+    assert!(
+        counted
+            .iter()
+            .all(|prompt| !prompt.contains(SUMMARY_INSTRUCTION)),
+        "the summary prompt was counted on the worker: {counted:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn history_over_one_window_fails_without_generating() {
     let h = harness(ServerConfig {
         context_size: 256,

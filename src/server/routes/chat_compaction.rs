@@ -31,7 +31,7 @@ use crate::server::config::ReasoningBudgetOverride;
 use crate::server::request_options::resolve_server_max_tokens_with_live;
 use crate::server::responses_compaction::{
     CompactionBackend, CompactionError, CompactionItem, CompactionLimits, SUMMARY_INSTRUCTION,
-    SummaryPass, compact_history_counted, default_keep_tokens, summary_text,
+    SummaryFit, SummaryPass, compact_history_counted, default_keep_tokens, summary_text,
 };
 use crate::server::types::request::{ChatCompletionRequest, Message, MessageContent, Role};
 use crate::server::types::{ErrorResponse, SamplingParams};
@@ -442,14 +442,8 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
             // `compact_history` checks the fit of every head it summarizes,
             // so this only runs if that order ever changes.
             None => match self.prepare_summary(head).await? {
-                (prepared, true) => prepared,
-                (_, false) => {
-                    return Err(CompactionError::ContextLengthExceeded(
-                        "the summary prompt and output budget exceed the active context \
-                         window; original context preserved"
-                            .to_string(),
-                    ));
-                }
+                (prepared, fit) if fit.fits => prepared,
+                (_, fit) => return Err(fit.overflow_error()),
             },
         };
         summarize_with_retry(summary, (retry > summary).then_some(retry), |budget| {
@@ -461,12 +455,12 @@ impl CompactionBackend<ChatGroup> for ChatCompactionBackend<'_> {
     }
 
     async fn summary_fits(&self, head: &[ChatGroup]) -> Result<bool, CompactionError> {
-        let (prepared, fits) = self.prepare_summary(head).await?;
+        let (prepared, fit) = self.prepare_summary(head).await?;
         // The binary search selects its last successful probe.
-        if fits {
+        if fit.fits {
             *self.fitting_summary.lock().unwrap() = Some(prepared);
         }
-        Ok(fits)
+        Ok(fit.fits)
     }
 }
 
@@ -476,7 +470,7 @@ impl ChatCompactionBackend<'_> {
     async fn prepare_summary(
         &self,
         head: &[ChatGroup],
-    ) -> Result<(PreparedChatRequest, bool), CompactionError> {
+    ) -> Result<(PreparedChatRequest, SummaryFit), CompactionError> {
         let request = self.summary_request(head);
         // Use server-selected kwargs and no reasoning-echo or KV cache scope.
         let mut prepared = prepare_chat_request_with_cache_and_video_allowlist(
@@ -495,8 +489,8 @@ impl ChatCompactionBackend<'_> {
         let budget = auto_retry_tokens(self.context, auto_summary_tokens(self.context));
         let budget =
             resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
-        let fits = count.saturating_add(budget) <= self.context;
-        Ok((prepared, fits))
+        let fit = SummaryFit::new(count, budget, self.context);
+        Ok((prepared, fit))
     }
 }
 

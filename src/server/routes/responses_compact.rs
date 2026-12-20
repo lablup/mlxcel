@@ -39,8 +39,8 @@ use super::responses_compact_media::MediaCache;
 use crate::server::request_options::resolve_server_max_tokens_with_live;
 use crate::server::responses_compaction::{
     CompactionBackend, CompactionError, CompactionLimits, DEFAULT_SUMMARY_TOKENS,
-    MAX_SUMMARY_TOKENS, SUMMARY_INSTRUCTION, SummaryPass, compact_history, compaction_item,
-    default_keep_tokens, encode_capsule, input_item_to_json, resolve_compaction,
+    MAX_SUMMARY_TOKENS, SUMMARY_INSTRUCTION, SummaryFit, SummaryPass, compact_history,
+    compaction_item, default_keep_tokens, encode_capsule, input_item_to_json, resolve_compaction,
 };
 use crate::server::responses_translator::responses_request_to_chat;
 use crate::server::responses_translator::{OutboundContext, build_response_object};
@@ -617,13 +617,20 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
         let (chat, prepared) = if let Some(fitting) = fitting {
             fitting
         } else {
-            let (chat, prepared, fits) = self.prepare_summary(head).await?;
-            if !fits {
-                return Err(CompactionError::ContextLengthExceeded(
-                    "the summary prompt and output budget exceed the active context window; original context preserved".into(),
-                ));
+            // A media prompt is counted only on the worker: skip the local
+            // fit count and let the scheduler's admission guard refuse an
+            // oversize prompt with its own figures, as before #3875 (#3904).
+            // A text prompt counts locally and reports the three figures.
+            let (chat, mut prepared) = self.render_summary(head).await?;
+            if prepared.carries_media() {
+                (chat, prepared)
+            } else {
+                let fit = self.summary_fit(&mut prepared).await?;
+                if !fit.fits {
+                    return Err(fit.overflow_error());
+                }
+                (chat, prepared)
             }
-            (chat, prepared)
         };
         summarize_with_retry(self.summary_tokens, self.retry_budget(), |budget| {
             let mut chat = chat.clone();
@@ -634,15 +641,53 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
     }
 
     async fn summary_fits(&self, head: &[ResponseInputItem]) -> Result<bool, CompactionError> {
-        let (chat, prepared, fits) = self.prepare_summary(head).await?;
-        if fits {
+        let (chat, prepared, fit) = self.prepare_summary(head).await?;
+        if fit.fits {
             *self.fitting_summary.lock().unwrap() = Some((chat, prepared));
         }
-        Ok(fits)
+        Ok(fit.fits)
     }
 }
 
 impl ResponsesCompactionBackend<'_> {
+    /// Render the summary prompt for `head` with the largest budget it may
+    /// use (the retry budget when there is one).
+    async fn render_summary(
+        &self,
+        head: &[ResponseInputItem],
+    ) -> Result<
+        (
+            ChatCompletionRequest,
+            crate::server::chat_request::PreparedChatRequest,
+        ),
+        CompactionError,
+    > {
+        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
+        let chat = self.summary_request(head, budget).await?;
+        let prepared = render_chat_prompt(self.state, self.live, chat.clone())
+            .await
+            .map_err(CompactionError::Response)?;
+        Ok((chat, prepared))
+    }
+
+    /// Count the rendered summary prompt and resolve its output budget.
+    async fn summary_fit(
+        &self,
+        prepared: &mut crate::server::chat_request::PreparedChatRequest,
+    ) -> Result<SummaryFit, CompactionError> {
+        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
+        let count = super::chat_compaction::count_prepared(self.state, self.live, prepared).await?;
+        let max_tokens =
+            resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
+        // The Responses summary budget is relative to the model window. The
+        // worker checks how much KV the input actually needs at admission.
+        Ok(SummaryFit::new(
+            count,
+            max_tokens,
+            self.state.effective_context_size(),
+        ))
+    }
+
     async fn prepare_summary(
         &self,
         head: &[ResponseInputItem],
@@ -650,23 +695,13 @@ impl ResponsesCompactionBackend<'_> {
         (
             ChatCompletionRequest,
             crate::server::chat_request::PreparedChatRequest,
-            bool,
+            SummaryFit,
         ),
         CompactionError,
     > {
-        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
-        let chat = self.summary_request(head, budget).await?;
-        let mut prepared = render_chat_prompt(self.state, self.live, chat.clone())
-            .await
-            .map_err(CompactionError::Response)?;
-        let count =
-            super::chat_compaction::count_prepared(self.state, self.live, &mut prepared).await?;
-        let max_tokens =
-            resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
-        // The Responses summary budget is relative to the model window. The
-        // worker checks how much KV the input actually needs at admission.
-        let fits = count.saturating_add(max_tokens) <= self.state.effective_context_size();
-        Ok((chat, prepared, fits))
+        let (chat, mut prepared) = self.render_summary(head).await?;
+        let fit = self.summary_fit(&mut prepared).await?;
+        Ok((chat, prepared, fit))
     }
 }
 

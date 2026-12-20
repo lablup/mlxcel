@@ -253,6 +253,37 @@ pub(crate) struct SummaryPass {
     pub cached_tokens: usize,
 }
 
+/// The fit of one rendered summary request against a context window: its
+/// prompt tokens, the output budget it would run with, the window itself and
+/// whether both fit (issue #3904).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SummaryFit {
+    pub prompt_tokens: usize,
+    pub max_tokens: usize,
+    pub context: usize,
+    pub fits: bool,
+}
+
+impl SummaryFit {
+    pub(crate) fn new(prompt_tokens: usize, max_tokens: usize, context: usize) -> Self {
+        Self {
+            prompt_tokens,
+            max_tokens,
+            context,
+            fits: prompt_tokens.saturating_add(max_tokens) <= context,
+        }
+    }
+
+    /// The overflow this fit describes, in the pre-#3875 wording.
+    pub(crate) fn overflow_error(self) -> CompactionError {
+        CompactionError::ContextLengthExceeded(format!(
+            "the summary request needs {} prompt tokens plus {} output tokens, above the \
+             {}-token context window; original context preserved",
+            self.prompt_tokens, self.max_tokens, self.context
+        ))
+    }
+}
+
 /// The render-and-generate operations compaction needs from a server.
 ///
 /// The route implements it on the `/v1/responses` render, count and worker

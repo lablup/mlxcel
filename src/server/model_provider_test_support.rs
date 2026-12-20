@@ -36,6 +36,7 @@ impl ModelProvider {
             None,
             None,
             0,
+            None,
         )
     }
 
@@ -53,6 +54,7 @@ impl ModelProvider {
             Some(speculative),
             None,
             0,
+            None,
         )
     }
 
@@ -69,6 +71,7 @@ impl ModelProvider {
                 budget_bytes: 1024,
             }),
             0,
+            None,
         )
     }
 
@@ -91,6 +94,26 @@ impl ModelProvider {
             None,
             None,
             tokens_per_media,
+            None,
+        )
+    }
+
+    /// [`Self::media_expanding_for_route_tests`] that also forwards every
+    /// count-only prompt to `count_only_tx`, so a route test can tell which
+    /// prompts were counted on the worker (#3904).
+    pub(crate) fn media_expanding_for_route_tests_with_count_prompts(
+        options_tx: mpsc::Sender<ServerGenerateOptions>,
+        tokens_per_media: usize,
+        count_only_tx: mpsc::Sender<String>,
+    ) -> Self {
+        Self::recording_for_route_tests_inner(
+            options_tx,
+            false,
+            usize::MAX,
+            None,
+            None,
+            tokens_per_media,
+            Some(count_only_tx),
         )
     }
 
@@ -101,6 +124,7 @@ impl ModelProvider {
         speculative: Option<SpeculativeStats>,
         memory_rejection: Option<crate::execution::request_memory::RequestMemoryRejection>,
         tokens_per_media: usize,
+        count_only_tx: Option<mpsc::Sender<String>>,
     ) -> Self {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         let loaded = Arc::new(AtomicBool::new(true));
@@ -123,6 +147,11 @@ impl ModelProvider {
                         ..
                     } => {
                         drop(queue_reservation);
+                        if let Some(count_only_tx) = count_only_tx.as_ref()
+                            && options.count_prompt_only
+                        {
+                            let _ = count_only_tx.send(prompt.clone());
+                        }
                         let prompt_tokens = if tokens_per_media == 0 {
                             0
                         } else {

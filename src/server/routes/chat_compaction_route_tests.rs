@@ -694,6 +694,71 @@ async fn prepared_prompt_survives_a_concurrent_stream_recording_reasoning() {
 }
 
 #[tokio::test]
+async fn summary_overflow_error_reports_prompt_output_and_window_tokens() {
+    use crate::server::responses_compaction::{CompactionBackend, CompactionError};
+    use crate::server::types::request::ChatCompletionRequest;
+
+    // The route reaches `summarize` only with a cached fit, so the uncached
+    // overflow is asserted on the backend directly (issue #3904).
+    let window = 1400;
+    let h = Harness::new(window);
+    let live = h.state.live();
+    let template: ChatCompletionRequest =
+        serde_json::from_value(history(CHAT, false, 0)).expect("chat request parses");
+    // System instruction, old question and old answer: the head `compact_history`
+    // would summarize for this history.
+    let head: Vec<super::ChatGroup> = super::group_messages(&template.messages, None)
+        .into_iter()
+        .take(3)
+        .collect();
+    let backend = super::ChatCompactionBackend {
+        state: &h.state,
+        live: &live,
+        template: &template,
+        context: window,
+        counted: Default::default(),
+        fitting_summary: Default::default(),
+    };
+    let error = backend
+        .summarize(&head)
+        .await
+        .expect_err("summary prompt plus budget exceeds the window");
+    let message = match error {
+        CompactionError::ContextLengthExceeded(message) => message,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    let pattern = fancy_regex::Regex::new(
+        r"needs (\d+) prompt tokens plus (\d+) output tokens, above the (\d+)-token context window",
+    )
+    .expect("pattern compiles");
+    let captures = pattern
+        .captures(&message)
+        .expect("regex matches")
+        .unwrap_or_else(|| panic!("three figures missing: {message}"));
+    let figure = |index: usize| {
+        captures
+            .get(index)
+            .expect("capture group")
+            .as_str()
+            .parse::<usize>()
+            .expect("number")
+    };
+    let (prompt_tokens, output_tokens, context) = (figure(1), figure(2), figure(3));
+    // `auto_retry_tokens(1400, auto_summary_tokens(1400))` = 350, under the
+    // default server max_tokens (512).
+    assert_eq!(output_tokens, 350, "{message}");
+    assert_eq!(context, window, "{message}");
+    assert!(
+        prompt_tokens + output_tokens > context,
+        "{prompt_tokens} + {output_tokens} <= {context}: {message}"
+    );
+    assert!(
+        h.drain_prompts().is_empty(),
+        "no summary generation was dispatched"
+    );
+}
+
+#[tokio::test]
 async fn summary_fit_uses_the_published_kv_admission_bound() {
     let h = Harness::new(4096);
     h.state
