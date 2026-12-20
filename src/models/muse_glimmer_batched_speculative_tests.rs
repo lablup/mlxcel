@@ -161,6 +161,48 @@ fn stacking_refuses_rows_that_do_not_line_up() {
     assert!(err.contains("different offsets"), "{err}");
 }
 
+/// A kept logits row must not pin the slab it was cut from: a plain slice
+/// keeps the whole parent buffer alive, `owned_copy` keeps only the row and
+/// matches it bit for bit.
+#[test]
+fn owned_copy_releases_the_parent_slab() {
+    let _guard = mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let (rows, vocab) = (64i32, 65_536i32);
+    let slab_bytes = (rows * vocab) as u64 * 4;
+    let make_last = || {
+        let values: Vec<f32> = (0..rows * vocab).map(|i| (i % 977) as f32).collect();
+        let parent = mlxcel_core::from_slice_f32(&values, &[1, rows, vocab]);
+        let last = mlxcel_core::slice(&parent, &[0, rows - 1, 0], &[1, rows, vocab]);
+        mlxcel_core::eval(&last);
+        last
+    };
+
+    let base = mlxcel_core::memory::active_memory();
+    let view = make_last();
+    let pinned = mlxcel_core::memory::active_memory().saturating_sub(base);
+    assert!(
+        pinned >= slab_bytes,
+        "a slice pins its parent ({pinned} bytes held)"
+    );
+    let copy = owned_copy(&view);
+    assert_eq!(mlxcel_core::array_shape(&copy), vec![1, 1, vocab]);
+    assert_eq!(
+        mlxcel_core::array_dtype(&copy),
+        mlxcel_core::array_dtype(&view)
+    );
+    assert_eq!(
+        mlxcel_core::array_to_raw_bytes(&copy),
+        mlxcel_core::array_to_raw_bytes(&view)
+    );
+    drop(view);
+    let held = mlxcel_core::memory::active_memory().saturating_sub(base);
+    assert!(
+        held < slab_bytes / 4,
+        "the owned row must not keep the {slab_bytes}-byte slab ({held} bytes held)"
+    );
+}
+
 /// The batched probe runs on the synthetic model, and declines to run below
 /// two rows or below width 2.
 #[test]

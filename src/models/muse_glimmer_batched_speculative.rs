@@ -108,6 +108,18 @@ fn widths_for(requested: usize, override_width: Option<usize>) -> Vec<usize> {
     }
 }
 
+/// A bit-identical copy of `array` in a buffer of its own. A slice (and an
+/// MLX `copy` or `contiguous` of a row-contiguous slice) shares its parent's
+/// buffer, so keeping one row of a large slab keeps the whole slab; reading
+/// the row back and rebuilding it does not. `array` must be evaluated.
+///
+/// Used by: [`MuseGlimmerTextModel::prefill_rows_for_batched_burst`].
+pub(crate) fn owned_copy(array: &MlxArray) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(array);
+    let dtype = mlxcel_core::array_dtype(array);
+    mlxcel_core::from_bytes(&mlxcel_core::array_to_raw_bytes(array), &shape, dtype)
+}
+
 /// Stack B per-row cache vectors (equal length, equal history) into one
 /// batched vector along the batch axis.
 ///
@@ -250,7 +262,10 @@ impl MuseGlimmerTextModel {
             // SAFETY: every pointer refers to an array owned by `last` or
             // `out`, both alive and unmutated for the duration of the call.
             unsafe { mlxcel_core::eval_all(&pending) };
-            last_logits.push(last);
+            // `last` is a view: it pins the whole `[1, L, vocab]` buffer it
+            // was cut from, so B rows would hold B full logits slabs at once.
+            // An owned copy lets each slab go with `out` below.
+            last_logits.push(owned_copy(&last));
             for (slot, slab) in out.hidden_states.into_iter().enumerate() {
                 hidden[slot].push(slab);
             }
