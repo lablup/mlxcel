@@ -262,7 +262,10 @@ fn lone_closes_between_bare_calls_keep_inner_blocks_in_linear_time() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(parsed.tool_calls.len(), 10_000);
+    assert_eq!(
+        parsed.tool_calls.len(),
+        crate::server::tool_calls::formats::TAGGED_MAX_CALLS
+    );
     assert!(
         parsed
             .tool_calls
