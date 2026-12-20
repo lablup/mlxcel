@@ -1090,9 +1090,7 @@ pub fn peek_raon_dflash2_default_block_size(model_path: &Path) -> Option<usize> 
     // `fractional_q4` drafter (the Glimmer 1.5 INT4 assistant, converted by
     // the binary crate's loader, issue #4133) reads its width with the
     // quantization block set aside.
-    let mut json: serde_json::Value = std::fs::read(model_path.join("config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    let mut json = raon_dflash2::RaonDFlash2Config::read_dir_json(model_path)?;
     if !raon_dflash2::RaonDFlash2Config::is_raon_dflash2_config(&json) {
         return None;
     }

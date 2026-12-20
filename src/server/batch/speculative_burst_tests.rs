@@ -698,6 +698,29 @@ fn worker_drafter_slot_carries_mtp_path() {
     );
 }
 
+/// Issue #4133: whether the configured drafter is a DFlash2 one is read from
+/// its `config.json` once, when the slot is built, so the scheduler's
+/// per-tick dispatch gates do not re-read the file on every queued head.
+#[test]
+fn worker_drafter_slot_reads_the_dflash2_flag_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = dir.path().join("config.json");
+    std::fs::write(&config, r#"{"architectures": ["DFlash2DraftModel"]}"#).expect("config");
+    let dispatch = crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 8,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    let slot = WorkerDrafterSlot::from_dispatch(&dispatch);
+    assert!(slot.is_dflash2_drafter());
+    // The flag does not follow later edits of the file.
+    std::fs::write(&config, r#"{"architectures": ["Qwen3ForCausalLM"]}"#).expect("config");
+    assert!(slot.is_dflash2_drafter());
+    assert!(!WorkerDrafterSlot::from_dispatch(&dispatch).is_dflash2_drafter());
+    assert!(!WorkerDrafterSlot::from_dispatch(&make_dflash_dispatch()).is_dflash2_drafter());
+}
+
 #[test]
 fn worker_drafter_slot_disabled_dispatch_has_no_path() {
     let slot = WorkerDrafterSlot::from_dispatch(&crate::server::SpeculativeDispatch::Disabled);

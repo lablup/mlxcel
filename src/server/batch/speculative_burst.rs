@@ -265,6 +265,12 @@ pub(crate) struct WorkerDrafterSlot {
     /// `ensure_loaded` call. On a load failure, stays `None` so the next
     /// request retries.
     drafter: Option<Box<dyn Drafter>>,
+    /// Whether [`Self::draft_model_path`] declares a `DFlash2DraftModel`
+    /// drafter, read once here so the scheduler's per-tick dispatch gates
+    /// (`dflash_burst_would_engage`, `batched_window_would_engage`) do not
+    /// re-read and re-parse `config.json` from disk on every queued head
+    /// (issue #4133).
+    dflash2_drafter: bool,
 }
 
 impl WorkerDrafterSlot {
@@ -275,14 +281,25 @@ impl WorkerDrafterSlot {
         // drafter is loaded by the worker through the model loader and
         // never reaches `load_drafter` (#2757).
         let bursts = dispatch.is_kind_specific();
+        let draft_model_path = dispatch
+            .draft_model_path()
+            .filter(|_| bursts)
+            .map(|p| p.to_path_buf());
+        let dflash2_drafter = draft_model_path.as_deref().is_some_and(
+            mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir,
+        );
         Self {
-            draft_model_path: dispatch
-                .draft_model_path()
-                .filter(|_| bursts)
-                .map(|p| p.to_path_buf()),
+            draft_model_path,
             kind: dispatch.drafter_kind().filter(|_| bursts),
             drafter: None,
+            dflash2_drafter,
         }
+    }
+
+    /// Whether the configured drafter is a `DFlash2DraftModel` one, as read
+    /// from its `config.json` when the slot was built.
+    pub(crate) fn is_dflash2_drafter(&self) -> bool {
+        self.dflash2_drafter
     }
 
     /// Ensure the drafter is loaded (lazy-load from disk on first
@@ -1965,9 +1982,10 @@ where
 /// ([`DFlashTargetModel::exactness_allows`], memoized per process), or `None`
 /// when no DFlash-family drafter can drive `model`.
 ///
-/// `draft_model_path` is the configured drafter: a Muse Glimmer target probes
-/// only `block_size` for a DFlash2 drafter, which verifies at that width every
-/// round, and every width its assistant's adaptive loop can settle on
+/// `dflash2_drafter` says whether the configured drafter is a
+/// `DFlash2DraftModel` one ([`WorkerDrafterSlot::is_dflash2_drafter`]): a
+/// Muse Glimmer target probes only `block_size` for it, which it verifies at
+/// every round, and every width its assistant's adaptive loop can settle on
 /// otherwise (issue #4133).
 ///
 /// Used by: the B = 1 and batched DFlash bursts (before any drafter IO),
@@ -1975,19 +1993,12 @@ where
 pub(crate) fn dflash_target_exactness_allows(
     model: &LoadedModel,
     block_size: usize,
-    draft_model_path: Option<&std::path::Path>,
+    dflash2_drafter: bool,
 ) -> Option<bool> {
     let bs = block_size;
-    // Read only on a Muse target, so no other family pays the config read.
-    let requested_width_only = || {
-        draft_model_path
-            .is_some_and(mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir)
-    };
     Some(match model {
-        LoadedModel::MuseGlimmerVLM(m) if requested_width_only() => {
-            m.text.dflash_exactness_allows(bs)
-        }
-        LoadedModel::MuseGlimmer(m) if requested_width_only() => m.dflash_exactness_allows(bs),
+        LoadedModel::MuseGlimmerVLM(m) if dflash2_drafter => m.text.dflash_exactness_allows(bs),
+        LoadedModel::MuseGlimmer(m) if dflash2_drafter => m.dflash_exactness_allows(bs),
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m.exactness_allows(bs),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => m.exactness_allows(bs),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => m.exactness_allows(bs),
@@ -2081,7 +2092,7 @@ pub(crate) fn dflash_burst_would_engage(
         && dflash_target_exactness_allows(
             model,
             block_size as usize,
-            drafter_slot.draft_model_path.as_deref(),
+            drafter_slot.is_dflash2_drafter(),
         ) == Some(true)
         && !(drafter_slot.drafter_ref().is_some_and(|d| d.greedy_only())
             && !sampler_is_greedy(&seq.sampling))
@@ -2164,7 +2175,7 @@ fn run_dflash_burst(
     let Some(exact) = dflash_target_exactness_allows(
         ctx.model,
         block_size as usize,
-        ctx.drafter_slot.draft_model_path.as_deref(),
+        ctx.drafter_slot.is_dflash2_drafter(),
     ) else {
         tracing::warn!(
             "DFlash speculative dispatch declined: target is {:?}, expected Qwen 3.5 \

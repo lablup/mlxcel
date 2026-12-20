@@ -901,7 +901,7 @@ pub(crate) fn batched_exact_width_for(
         _ => (super::speculative_burst::dflash_target_exactness_allows(
             model,
             requested as usize,
-            None,
+            false,
         ) == Some(true))
         .then_some(requested),
     }
@@ -942,9 +942,7 @@ pub(crate) fn batched_window_would_engage(
 fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
     match drafter_slot.drafter_ref() {
         Some(drafter) => drafter.drafts_batched(),
-        None => !drafter_slot.draft_model_path.as_deref().is_some_and(
-            mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir,
-        ),
+        None => !drafter_slot.is_dflash2_drafter(),
     }
 }
 

@@ -141,10 +141,22 @@ impl RaonDFlash2Config {
 
     /// Whether `path/config.json` declares this drafter.
     pub fn is_raon_dflash2_dir(path: &Path) -> bool {
-        std::fs::read(path.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|config| Self::is_raon_dflash2_config(&config))
+        Self::read_dir_json(path).is_some_and(|config| Self::is_raon_dflash2_config(&config))
+    }
+
+    /// `path/config.json` as JSON, read through
+    /// [`crate::weights::read_regular_file_bounded`] so a FIFO or an
+    /// oversized file named `config.json` in an untrusted drafter directory
+    /// can neither block the caller nor make it buffer gigabytes (#3954).
+    /// `None` when the file is missing, not a regular file, over
+    /// [`crate::weights::MAX_CONFIG_JSON_BYTES`], or not JSON.
+    pub fn read_dir_json(path: &Path) -> Option<serde_json::Value> {
+        let text = crate::weights::read_regular_file_bounded(
+            &path.join("config.json"),
+            crate::weights::MAX_CONFIG_JSON_BYTES,
+        )
+        .ok()?;
+        serde_json::from_str(&text).ok()
     }
 
     /// Parse and validate.
@@ -169,8 +181,7 @@ impl RaonDFlash2Config {
 
     /// The parsed config of `path/config.json`, when it is a DFlash2 one.
     pub fn from_dir(path: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path.join("config.json")).ok()?;
-        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let json = Self::read_dir_json(path)?;
         Self::is_raon_dflash2_config(&json)
             .then(|| Self::from_json(&json).ok())
             .flatten()
@@ -303,12 +314,14 @@ impl RaonDFlash2Config {
                 self.output_multiplier
             ));
         }
+        // The forward multiplies by `1 / cap`: a subnormal cap overflows it to
+        // infinity and turns a zero logit into NaN.
         if let Some(cap) = self.final_logit_softcapping
-            && !(cap.is_finite() && cap > 0.0)
+            && !(cap.is_finite() && cap > 0.0 && cap.recip().is_finite())
         {
             return Err(format!(
                 "DFlash2 config.json: dflash_config.final_logit_softcapping {cap} must be a \
-                 positive finite number"
+                 positive finite number with a finite reciprocal"
             ));
         }
         if let Some(q) = self.weight_quant

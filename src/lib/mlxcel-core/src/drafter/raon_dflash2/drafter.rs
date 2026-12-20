@@ -49,12 +49,19 @@ impl RaonDFlash2Drafter {
     /// or weight inventory.
     pub fn load(path: &Path) -> Result<Self, DrafterError> {
         let config_path = path.join("config.json");
-        let bytes = std::fs::read(&config_path).map_err(|e| DrafterError::ConfigIo {
+        // Bounded like every other pre-load config read (#3954): a FIFO or
+        // an oversized `config.json` is refused instead of blocking or being
+        // buffered whole.
+        let text = crate::weights::read_regular_file_bounded(
+            &config_path,
+            crate::weights::MAX_CONFIG_JSON_BYTES,
+        )
+        .map_err(|e| DrafterError::ConfigIo {
             path: config_path.display().to_string(),
-            source: e,
+            source: std::io::Error::other(e),
         })?;
         let json: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
+            serde_json::from_str(&text).map_err(|e| DrafterError::ConfigParse {
                 path: config_path.display().to_string(),
                 source: e,
             })?;

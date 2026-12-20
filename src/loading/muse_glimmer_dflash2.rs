@@ -49,11 +49,15 @@ pub(crate) fn is_fractional_q4_dflash2_dir(path: &Path) -> bool {
 
 fn read_config(path: &Path) -> Result<Value, DrafterError> {
     let config_path = path.join("config.json");
-    let bytes = std::fs::read(&config_path).map_err(|source| DrafterError::ConfigIo {
+    let text = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .map_err(|e| DrafterError::ConfigIo {
         path: config_path.display().to_string(),
-        source,
+        source: std::io::Error::other(e),
     })?;
-    serde_json::from_slice(&bytes).map_err(|source| DrafterError::ConfigParse {
+    serde_json::from_str(&text).map_err(|source| DrafterError::ConfigParse {
         path: config_path.display().to_string(),
         source,
     })

@@ -99,7 +99,11 @@ fn fractional_q4_is_left_to_the_binary_loader() {
 
 #[test]
 fn logit_knobs_and_quantization_are_validated() {
-    let cases: [(&str, serde_json::Value); 7] = [
+    let cases: [(&str, serde_json::Value); 8] = [
+        (
+            "final_logit_softcapping",
+            json!({"dflash_config": {"final_logit_softcapping": 1e-45}}),
+        ),
         (
             "output_multiplier",
             json!({"dflash_config": {"output_multiplier": 0.0}}),
@@ -409,6 +413,86 @@ fn sanitize_checks_affine_planes_against_the_dense_shape() {
     );
     let err = sanitize_weights(&mut w, &cfg).expect_err("codebook");
     assert!(err.contains("reads it dense"), "{err}");
+}
+
+/// A plane whose shape fits but whose dtype MLX cannot run throws at the
+/// first forward, which aborts the process across the cxx bridge; sanitize
+/// refuses each one as a load error instead.
+#[test]
+fn sanitize_refuses_dtypes_and_extras_mlx_would_throw_on() {
+    let cfg = RaonDFlash2Config::from_json(&tiny_glimmer_json(Some((32, 4)))).expect("config");
+    let h = cfg.hidden_size as i32;
+    let packed_shape = |w: &crate::weights::WeightMap| ffi::array_shape(&w["fc.weight"]);
+    // A packed weight stored as float.
+    let mut w = quantized_weights(&cfg, 51);
+    let shape = packed_shape(&w);
+    w.insert("fc.weight".into(), ffi::zeros(&shape, dtype::FLOAT32));
+    let err = sanitize_weights(&mut w, &cfg).expect_err("float packed weight");
+    assert!(err.contains("uint32"), "{err}");
+    // Integer scales.
+    let mut w = quantized_weights(&cfg, 51);
+    let shape = ffi::array_shape(&w["fc.scales"]);
+    w.insert("fc.scales".into(), ffi::zeros(&shape, dtype::UINT32));
+    let err = sanitize_weights(&mut w, &cfg).expect_err("integer scales");
+    assert!(err.contains("fc.scales"), "{err}");
+    // Scales and biases of different float dtypes.
+    let mut w = quantized_weights(&cfg, 51);
+    let shape = ffi::array_shape(&w["fc.biases"]);
+    w.insert("fc.biases".into(), ffi::zeros(&shape, dtype::BFLOAT16));
+    let scales = ffi::astype(&w["fc.scales"], dtype::FLOAT16);
+    w.insert("fc.scales".into(), scales);
+    let err = sanitize_weights(&mut w, &cfg).expect_err("mixed dtypes");
+    assert!(err.contains("different dtypes"), "{err}");
+    // A dense norm stored as integers.
+    let dense_cfg = RaonDFlash2Config::from_json(&tiny_glimmer_json(None)).expect("config");
+    let mut w = tiny_weights(&dense_cfg, 52);
+    w.insert("norm.weight".into(), ffi::zeros(&[h], dtype::INT32));
+    let err = sanitize_weights(&mut w, &dense_cfg).expect_err("integer norm");
+    assert!(err.contains("norm.weight"), "{err}");
+    // An output bias of the wrong length, and an NVFP4 global scale.
+    let mut w = tiny_weights(&dense_cfg, 52);
+    w.insert(
+        "layers.0.self_attn.q_proj.bias".into(),
+        ffi::zeros(&[h + 1], dtype::FLOAT32),
+    );
+    let err = sanitize_weights(&mut w, &dense_cfg).expect_err("bias");
+    assert!(err.contains("q_proj.bias"), "{err}");
+    let mut w = tiny_weights(&dense_cfg, 52);
+    w.insert("fc.global_scale".into(), ffi::ones(&[1], dtype::FLOAT32));
+    let err = sanitize_weights(&mut w, &dense_cfg).expect_err("global scale");
+    assert!(err.contains("global_scale"), "{err}");
+}
+
+/// The packed width is computed in i64: an fc input width near i32::MAX
+/// times 8 bits overflows i32, which would panic (or wrap past the check)
+/// rather than refuse the plane.
+#[test]
+fn sanitize_packed_width_does_not_overflow() {
+    let mut cfg = RaonDFlash2Config::from_json(&tiny_glimmer_json(Some((32, 8)))).expect("config");
+    let mut w = quantized_weights(&cfg, 53);
+    cfg.target_feature_size = 1_000_000_000;
+    let err = sanitize_weights(&mut w, &cfg).expect_err("oversized fc");
+    assert!(err.contains("quantized fc"), "{err}");
+}
+
+/// The width peek reads `config.json` bounded: a FIFO in its place is
+/// refused without blocking, as are the other pre-load config reads (#3954).
+#[cfg(unix)]
+#[test]
+fn the_dflash2_config_reads_refuse_a_fifo() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("config.json");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("c path");
+    // SAFETY: `c_path` is a valid NUL-terminated path inside a temp dir this
+    // test owns, and `mkfifo` only creates a filesystem entry at it.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    assert!(!RaonDFlash2Config::is_raon_dflash2_dir(dir.path()));
+    assert!(RaonDFlash2Config::from_dir(dir.path()).is_none());
+    assert_eq!(
+        crate::drafter::peek_raon_dflash2_default_block_size(dir.path()),
+        None
+    );
+    assert!(RaonDFlash2Drafter::load(dir.path()).is_err());
 }
 
 #[test]
