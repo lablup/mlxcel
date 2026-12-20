@@ -47,7 +47,7 @@ while [ $# -gt 0 ]; do
     --timeout) timeout=$2; shift 2 ;;
     --chat-overflow-type) chat_overflow_type=$2; shift 2 ;;
     --messages-overflow-type) messages_overflow_type=$2; shift 2 ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -234,12 +234,16 @@ def check_disabled(route, stream):
         fail(f"{label} with compaction disabled did not fail prompt admission: {text[:300]}")
 
 
-for stream in (False, True):
-    check_chat(stream)
-for stream in (False, True):
-    check_messages(stream)
-for route in ("/v1/chat/completions", "/v1/messages"):
+try:
     for stream in (False, True):
-        check_disabled(route, stream)
+        check_chat(stream)
+    for stream in (False, True):
+        check_messages(stream)
+    for route in ("/v1/chat/completions", "/v1/messages"):
+        for stream in (False, True):
+            check_disabled(route, stream)
+except (ValueError, KeyError, IndexError, TypeError, AttributeError) as err:
+    # A 200 whose body or SSE frame is not the expected shape is a failed check.
+    fail(f"unexpected response shape: {err!r}")
 print("OK")
 PY
