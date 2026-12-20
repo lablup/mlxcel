@@ -395,6 +395,36 @@ fn muse_glimmer_model_type_is_detected() {
     fs::remove_dir_all(model_dir).unwrap();
 }
 
+/// The Glimmer 1.5 packed INT4 release (`quant_method: "fractional_q4"`)
+/// detects as the text model even with a vision config: its vision encoder
+/// is not supported yet (#4129, #4130).
+#[test]
+fn muse_glimmer_1_5_packed_release_detects_as_the_text_model() {
+    let model_dir = temp_path("muse_glimmer_1_5");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {"model_type": "muse_glimmer_text", "num_hidden_layers": 52},
+            "vision_config": {"model_type": "muse_glimmer_vision"},
+            "quantization_config": {
+                "quant_method": "fractional_q4",
+                "format": "packed",
+                "bits": 4,
+                "group_size": 256
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::MuseGlimmer);
+
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
 /// `microsoft/Mage-VL-Cowork` is a Mage-VL checkpoint that declares
 /// `model_type: "llava_onevision2"` at the top level and in its vision
 /// config (mlx-vlm#2636).

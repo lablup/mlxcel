@@ -272,3 +272,41 @@ fn text_only_muse_glimmer_refuses_a_drafter() {
     };
     assert!(err.contains("text-only Muse Glimmer"), "{err}");
 }
+
+/// The Glimmer 1.5 assistant is a DFlash2 drafter (`DFlash2DraftModel`,
+/// model_type `qwen3`): refused by name on both Muse paths rather than
+/// treated as the DFlash assistant (#4129, #4133).
+#[test]
+fn muse_glimmer_refuses_a_dflash2_drafter() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let drafter = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp drafter dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        drafter.path().join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dflash_config":{"block_size":16}}"#,
+    ) {
+        panic!("failed to write drafter config: {err}");
+    }
+    let vlm = muse_model_dir();
+    let text = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        text.path().join("config.json"),
+        r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"},"quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256}}"#,
+    ) {
+        panic!("failed to write Muse Glimmer config: {err}");
+    }
+    for model_dir in [vlm.path(), text.path()] {
+        let mut startup = startup_for(model_dir);
+        startup.draft_model_path = Some(drafter.path().to_path_buf());
+        let err = match validate_muse_glimmer_unsupported_startup(&startup) {
+            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("DFlash2"), "{err}");
+    }
+}
