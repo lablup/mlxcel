@@ -617,8 +617,9 @@ mod ffi {
         /// offsets held in the int array `start`, one per entry of `axes`
         /// (MLX's `slice_update(src, update, start, axes)`, which builds the
         /// `DynamicSliceUpdate` primitive). Each offset is clamped to where
-        /// the update fits, since the GPU writes at it unchecked; an axis out
-        /// of range or a `start` length other than `axes.len()` is an `Err`.
+        /// the update fits, since the GPU writes at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range or a `start` length other than `axes.len()` is an `Err`.
         /// Test-only entry point: no model
         /// path uses it; `tests/rocm_slice_update_source.rs` drives the ROCm
         /// `DynamicSliceUpdate::eval_gpu` through it.
@@ -627,6 +628,24 @@ mod ffi {
             update: &MlxArray,
             start: &MlxArray,
             axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Dynamic-start slice: the `slice_size` block of `a` at the offsets
+        /// held in the int array `start`, one per entry of `axes` (MLX's
+        /// `slice(a, start, axes, slice_size)`, which builds the
+        /// `DynamicSlice` primitive). Each offset is clamped to where the
+        /// block fits, since the GPU reads at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range, a `start` length other than `axes.len()`, a negative
+        /// `slice_size` extent, or a `slice_size` length other than `a`'s
+        /// rank is an `Err`. Test-only entry point:
+        /// no model path uses it; `dynamic_slice_start_layout_tests.rs`
+        /// drives `DynamicSlice::eval_gpu` through it.
+        fn slice_dynamic(
+            a: &MlxArray,
+            start: &MlxArray,
+            axes: &[i32],
+            slice_size: &[i32],
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// Argmax along axis
@@ -1421,6 +1440,23 @@ mod ffi {
         fn cumprod(a: &MlxArray, axis: i32, reverse: bool, inclusive: bool) -> UniquePtr<MlxArray>;
 
         // Scatter operations
+        /// Assigning scatter with one index array per entry of `axes` (MLX's
+        /// `scatter(a, indices, updates, axes)`, the general `Scatter`
+        /// primitive). The op layer's shape, axis and dtype checks surface as
+        /// an `Err`. Test-only entry point: no model path uses it;
+        /// `index_bounds_tests.rs` drives `Scatter::eval_gpu` with five to
+        /// eight index arrays through it.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
+        unsafe fn scatter_indices(
+            a: &MlxArray,
+            indices: &[*const MlxArray],
+            updates: &MlxArray,
+            axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Scatter updates into array at indices
         fn scatter(
             a: &MlxArray,
@@ -5725,6 +5761,18 @@ mod sampling_topk_tests;
 #[cfg(test)]
 #[path = "gather_index_layout_tests.rs"]
 mod gather_index_layout_tests;
+
+// Dynamic-slice start offsets held in a broadcast or strided view (#4157):
+// DynamicSlice and DynamicSliceUpdate use the logical offsets on every backend.
+#[cfg(test)]
+#[path = "dynamic_slice_start_layout_tests.rs"]
+mod dynamic_slice_start_layout_tests;
+
+// Out-of-range gather and scatter indices on ROCm (#4157): gathers clamp the
+// index into the source and scatters drop the write.
+#[cfg(all(test, feature = "rocm"))]
+#[path = "index_bounds_tests.rs"]
+mod index_bounds_tests;
 
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
