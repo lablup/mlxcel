@@ -149,6 +149,10 @@ pub struct MuseGlimmerVisionConfig {
     pub layer_types: Vec<String>,
     #[serde(default)]
     pub rope_parameters: Option<MuseVisionRopeParameters>,
+    /// Glimmer 1.5 samples the learned position table with row-major (`ij`)
+    /// coordinates; 1.0 uses the transposed (`xy`) meshgrid (issue #4130).
+    #[serde(default)]
+    pub use_ij_pos_encoding: bool,
 }
 
 impl Default for MuseGlimmerVisionConfig {
@@ -171,6 +175,7 @@ impl Default for MuseGlimmerVisionConfig {
             rope_parameters: Some(MuseVisionRopeParameters {
                 rope_theta: default_vision_rope_theta(),
             }),
+            use_ij_pos_encoding: false,
         }
     }
 }

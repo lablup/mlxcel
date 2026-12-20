@@ -227,45 +227,106 @@ impl MuseGlimmerImageProcessor {
     }
 }
 
+/// The resized `(height, width)`, multiples of `factor`, under `max_tokens`
+/// cells of `factor x factor` pixels.
+///
+/// The rule of the HF, mlx-vlm and ExecuTorch processors (`smart_resize`,
+/// `compute_grid_size`): scale the ideal cell grid down to the cap when it is
+/// above it, then take the floor/ceil candidate whose aspect is closest to the
+/// image's, walking the candidates in CPython set order so equal-cost ties
+/// resolve as the reference does (ExecuTorch 3c0b0e2a0c `vision/preprocess.h`
+/// reproduces that order the same way). Below the cap the grid is not simply
+/// rounded: a 300x400 image takes 11x15 cells (aspect 0.733), not 11x14
+/// (issue #4130).
 pub fn smart_resize(height: u32, width: u32, factor: u32, max_tokens: usize) -> (u32, u32) {
-    let factor = factor.max(1);
-    let ratio = height.max(1) as f64 / width.max(1) as f64;
-    let ideal_h = height.max(1) as f64 / factor as f64;
-    let ideal_w = width.max(1) as f64 / factor as f64;
-    let mut grid_h = ideal_h.round().max(1.0) as usize;
-    let mut grid_w = ideal_w.round().max(1.0) as usize;
-    if grid_h * grid_w > max_tokens {
-        let scale = (max_tokens as f64 / (ideal_h * ideal_w)).sqrt();
-        let h_scaled = (ideal_h * scale).max(1.0);
-        let w_scaled = (ideal_w * scale).max(1.0);
-        let mut candidates = Vec::new();
-        for h in [h_scaled.floor(), h_scaled.ceil()] {
-            for w in [w_scaled.floor(), w_scaled.ceil()] {
-                let h = h.max(1.0) as usize;
-                let w = w.max(1.0) as usize;
-                if h * w <= max_tokens {
-                    candidates.push((h, w));
-                }
-            }
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-        let best = candidates
-            .into_iter()
-            .min_by(|(ah, aw), (bh, bw)| {
-                let a = ((*ah as f64 / *aw as f64) - ratio).abs();
-                let b = ((*bh as f64 / *bw as f64) - ratio).abs();
-                a.total_cmp(&b)
-            })
-            .unwrap_or_else(|| {
-                let h = h_scaled.floor().max(1.0) as usize;
-                let w = (max_tokens / h).max(1);
-                (h, w)
-            });
-        grid_h = best.0;
-        grid_w = best.1;
+    let cell = f64::from(factor.max(1));
+    let (height, width) = (height.max(1), width.max(1));
+    let mut ideal_h = f64::from(height) / cell;
+    let mut ideal_w = f64::from(width) / cell;
+    let ratio = ideal_w / ideal_h;
+    let max_tokens_f = max_tokens as f64;
+    if ideal_h * ideal_w > max_tokens_f {
+        ideal_h = (max_tokens_f / ratio).sqrt();
+        ideal_w = ideal_h * ratio;
     }
-    (grid_h as u32 * factor, grid_w as u32 * factor)
+    let aspect = f64::from(height) / f64::from(width);
+    let mut best: Option<((i64, i64), f64)> = None;
+    for (h, w) in grid_candidates_in_set_order(
+        ideal_h.floor() as i64,
+        ideal_h.ceil() as i64,
+        ideal_w.floor() as i64,
+        ideal_w.ceil() as i64,
+    ) {
+        if h < 1 || w < 1 || (h as u128) * (w as u128) > max_tokens as u128 {
+            continue;
+        }
+        let cost = (h as f64 / w as f64 - aspect).abs();
+        // Strict `<` in set order: what Python's `min` does.
+        if best.is_none_or(|(_, best_cost)| cost < best_cost) {
+            best = Some(((h, w), cost));
+        }
+    }
+    // No candidate fits only when the scaled grid is under one cell tall or
+    // wide (an aspect above the cap). The reference then takes the rounded
+    // grid uncapped; mlxcel departs from it on purpose and keeps the cap: one
+    // cell on the short side and at most `max_tokens` cells on the long side,
+    // so an extreme strip cannot grow the vision sequence past the cap.
+    let (grid_h, grid_w) = best.map(|(grid, _)| grid).unwrap_or_else(|| {
+        let cap = i64::try_from(max_tokens.max(1)).unwrap_or(i64::MAX);
+        let clamp = |ideal: f64| (ideal.round_ties_even().max(1.0) as i64).min(cap);
+        if ideal_h <= ideal_w {
+            let h = clamp(ideal_h);
+            (h, clamp(ideal_w).min(cap / h).max(1))
+        } else {
+            let w = clamp(ideal_w);
+            (clamp(ideal_h).min(cap / w).max(1), w)
+        }
+    });
+    let factor = i64::from(factor.max(1));
+    (
+        u32::try_from(grid_h * factor).unwrap_or(u32::MAX),
+        u32::try_from(grid_w * factor).unwrap_or(u32::MAX),
+    )
+}
+
+/// `set(itertools.product([fh, ch], [fw, cw]))` in CPython (3.8+) iteration
+/// order: small non-negative ints hash to themselves, 2-tuples use the
+/// xxHash-based tuple hash, and at most four entries stay in the 8-slot table
+/// with plain perturbed probing.
+fn grid_candidates_in_set_order(fh: i64, ch: i64, fw: i64, cw: i64) -> Vec<(i64, i64)> {
+    const SLOTS: usize = 8;
+    let mut table: [Option<(i64, i64)>; SLOTS] = [None; SLOTS];
+    for h in [fh, ch] {
+        for w in [fw, cw] {
+            let mut perturb = tuple2_hash(h, w);
+            let mut i = (perturb & (SLOTS as u64 - 1)) as usize;
+            while table[i].is_some_and(|entry| entry != (h, w)) {
+                perturb >>= 5;
+                i = ((i as u64)
+                    .wrapping_mul(5)
+                    .wrapping_add(1)
+                    .wrapping_add(perturb)
+                    & (SLOTS as u64 - 1)) as usize;
+            }
+            table[i] = Some((h, w));
+        }
+    }
+    table.into_iter().flatten().collect()
+}
+
+/// CPython's `hash((a, b))` for small non-negative ints.
+fn tuple2_hash(a: i64, b: i64) -> u64 {
+    const PRIME1: u64 = 11_400_714_785_074_694_791;
+    const PRIME2: u64 = 14_029_467_366_897_019_727;
+    const PRIME5: u64 = 2_870_177_450_012_600_261;
+    let mut acc = PRIME5;
+    for lane in [a, b] {
+        acc = acc.wrapping_add((lane as u64).wrapping_mul(PRIME2));
+        acc = acc.rotate_left(31);
+        acc = acc.wrapping_mul(PRIME1);
+    }
+    acc = acc.wrapping_add(2 ^ (PRIME5 ^ 3_527_539));
+    if acc == u64::MAX { 1_546_275_796 } else { acc }
 }
 
 pub fn merged_visual_token_count(

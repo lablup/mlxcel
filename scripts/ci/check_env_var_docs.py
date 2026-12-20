@@ -183,6 +183,14 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "RWKV7 StableHLO goldens", (
         "MLXCEL_FREEZE_RWKV7",
     )),
+    ("test-only: dump directory for the ignored Muse Glimmer 1.5 vision parity "
+     "test in src/loading/vlm_muse_glimmer_15_parity_tests.rs", (
+        "MLXCEL_GLIMMER15_DUMP_DIR",
+    )),
+    ("test-only: checkpoint path for the ignored Muse Glimmer batched DFlash "
+     "real-checkpoint test in src/models/muse_glimmer_batched_speculative_tests.rs", (
+        "MLXCEL_GLIMMER_CHECKPOINT",
+    )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
         "MLXCEL_FALCON_H1_MODEL",

@@ -396,10 +396,10 @@ fn muse_glimmer_model_type_is_detected() {
 }
 
 /// The Glimmer 1.5 packed INT4 release (`quant_method: "fractional_q4"`)
-/// detects as the text model even with a vision config: its vision encoder
-/// is not supported yet (#4129, #4130).
+/// carries its vision tower, so it detects as the VLM like 1.0 (#4130; it
+/// loaded text-only under #4129).
 #[test]
-fn muse_glimmer_1_5_packed_release_detects_as_the_text_model() {
+fn muse_glimmer_1_5_packed_release_detects_as_the_vlm() {
     let model_dir = temp_path("muse_glimmer_1_5");
     fs::create_dir_all(&model_dir).unwrap();
     fs::write(
@@ -420,7 +420,7 @@ fn muse_glimmer_1_5_packed_release_detects_as_the_text_model() {
     .unwrap();
 
     let detected = super::detection::get_model_type(&model_dir).unwrap();
-    assert_eq!(detected, ModelType::MuseGlimmer);
+    assert_eq!(detected, ModelType::MuseGlimmerVLM);
 
     fs::remove_dir_all(model_dir).unwrap();
 }

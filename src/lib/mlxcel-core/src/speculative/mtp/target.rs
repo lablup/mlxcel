@@ -252,6 +252,12 @@ pub trait MtpTarget {
     /// the first bonus is byte-identical to the classic decode path's
     /// first token; callers with no penalty configured pass `&[]`.
     ///
+    /// The first bonus is drawn at position `prompt_tokens.len()`
+    /// ([`crate::sampling::sample_token_optimized_at`]), so a seeded,
+    /// unfiltered sampler takes the keyed draw plain decode takes for its
+    /// first token (#4154). `prompt_tokens` is the whole prompt, also under
+    /// an adopted prefix.
+    ///
     /// `logprobs_config` controls first-bonus log-probability capture.
     /// When [`LogprobsConfig::enabled`] is false the returned
     /// `Option<TokenLogprobData>` is `None` (zero-overhead path); when
@@ -310,11 +316,20 @@ pub trait MtpTarget {
     /// as `None` (zero-overhead path); when enabled it populates one
     /// [`TokenLogprobData`] per verify position, aligned 1:1 with
     /// `target_tokens`.
+    ///
+    /// `draw_position` is the absolute sequence position of the token
+    /// `target_tokens[0]` stands for (prompt length plus tokens emitted so
+    /// far, the first bonus included); position `i` is `draw_position + i`.
+    /// A seeded, unfiltered sampler takes the keyed draw at those positions
+    /// ([`crate::sampling_keyed::keyed_block_tokens`], #4154), so the walk
+    /// emits what plain keyed decode emits; every other sampler keeps the
+    /// argmax.
     fn verify_forward(
         &self,
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput;
 
     /// Whether a tree round can complete on this target **right now**, asked
@@ -487,7 +502,9 @@ pub trait MtpTarget {
     /// responsible for left-padding into a `[B, max_prompt_len]` tensor and
     /// populating the per-row prefill caches accordingly. When sampling a seed
     /// with history-dependent penalties, use that row's original prompt, not
-    /// the padded prefill tensor or another row's history.
+    /// the padded prefill tensor or another row's history. Draw row `r`'s
+    /// seed at that prompt's length
+    /// ([`crate::sampling::sample_seed_rows_keyed`], #4154).
     ///
     /// Returns `(first_bonus_per_row, seed)` where:
     /// - `first_bonus_per_row[r]` is row `r`'s sampled first bonus.
@@ -523,11 +540,16 @@ pub trait MtpTarget {
     ///
     /// Returns target argmax (per row, per position) plus a
     /// [`VerifyCaptured`] opaque to the round-loop.
+    ///
+    /// `draw_positions[r]` is row `r`'s [`Self::verify_forward`]
+    /// `draw_position`: a keyed sampler draws row `r`, position `i` at
+    /// `draw_positions[r] + i` (#4154).
     #[allow(unused_variables)]
     fn verify_forward_batched(
         &self,
         verify_input_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
+        draw_positions: &[usize],
     ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
         Err(DrafterError::DraftFailed {
             reason: "MtpTarget::verify_forward_batched not implemented; target must \
@@ -589,8 +611,9 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
-        (**self).verify_forward(verify_input, sampler, logprobs_config)
+        (**self).verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -630,8 +653,9 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
         &self,
         verify_input_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
+        draw_positions: &[usize],
     ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
-        (**self).verify_forward_batched(verify_input_per_row, sampler)
+        (**self).verify_forward_batched(verify_input_per_row, sampler, draw_positions)
     }
 
     fn verify_finalize_batched(

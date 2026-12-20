@@ -1801,7 +1801,7 @@ fn divergent_hidden_probe_31b() {
     let mut chain: Vec<i32> = vec![b0[0]];
     for _ in 0..12 {
         let f = walk
-            .verify_forward_batched(&[vec![*chain.last().unwrap()]], &sampling)
+            .verify_forward_batched(&[vec![*chain.last().unwrap()]], &sampling, &[0])
             .expect("walk forward");
         let next = f.target_tokens_per_row[0][0];
         walk.verify_finalize_batched(&[0], 1, f.captured)
@@ -1849,17 +1849,23 @@ fn divergent_hidden_probe_31b() {
                 a1.push(fa[0]);
                 a2.push(fa[1]);
             }
-            let f1 = adapter.verify_forward_batched(&w1, &sampling).expect("r1");
+            let f1 = adapter
+                .verify_forward_batched(&w1, &sampling, &vec![0; w1.len()])
+                .expect("r1");
             let h1 = row0_hidden(&f1.captured);
             adapter
                 .verify_finalize_batched(&a1, 4, f1.captured)
                 .expect("r1 fin");
-            let f2 = adapter.verify_forward_batched(&w2, &sampling).expect("r2");
+            let f2 = adapter
+                .verify_forward_batched(&w2, &sampling, &vec![0; w2.len()])
+                .expect("r2");
             let h2 = row0_hidden(&f2.captured);
             adapter
                 .verify_finalize_batched(&a2, 4, f2.captured)
                 .expect("r2 fin");
-            let f3 = adapter.verify_forward_batched(&w3, &sampling).expect("r3");
+            let f3 = adapter
+                .verify_forward_batched(&w3, &sampling, &vec![0; w3.len()])
+                .expect("r3");
             let h3 = row0_hidden(&f3.captured);
             (f3.target_tokens_per_row[0].clone(), h1, h2, h3)
         };

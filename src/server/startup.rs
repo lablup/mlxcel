@@ -1638,6 +1638,18 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
              --draft-model/--model-draft, --draft-kind and --draft-block-size"
         );
     }
+    // The Glimmer 1.5 VLM (#4130) keeps the text-only path's refusal: its
+    // own assistant is the DFlash2 drafter refused above (#4133), and the 1.0
+    // assistant was trained against the 1.0 target.
+    if crate::loading::muse_glimmer_fractional_q4::is_glimmer_15_dir(&startup.model_path) {
+        anyhow::ensure!(
+            startup.draft_model_path.is_none()
+                && startup.draft_kind.is_none()
+                && startup.draft_block_size.is_none(),
+            "Muse Glimmer 1.5 does not support speculative decoding yet; remove \
+             --draft-model/--model-draft, --draft-kind and --draft-block-size"
+        );
+    }
     // Speculative decoding on Muse Glimmer is the DFlash round loop with the
     // Muse Glimmer assistant drafter only (issue #1343): no MTP drafter
     // exists for the family, and any other DFlash-family drafter reads
