@@ -223,6 +223,9 @@ where
                 .encode_video_pair(first, second, clip.height, clip.width)
                 .map_err(anyhow::Error::msg)?;
             check_rows(&features, per_pair)?;
+            // Evaluate per pair so a clip of hundreds of pairs holds only the
+            // projected rows, not every pair's pixel input and tower graph.
+            mlxcel_core::eval(&features);
             clip_features.push(features);
             video_tokens += per_pair;
             video_pairs += 1;

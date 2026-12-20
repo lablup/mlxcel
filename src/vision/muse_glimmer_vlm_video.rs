@@ -38,7 +38,8 @@ impl MuseGlimmerVlmModel {
             "this Muse Glimmer checkpoint declares no video processor".to_string()
         })?;
         let cell = video.cell as u32;
-        if height == 0 || width == 0 || !height.is_multiple_of(cell) || !width.is_multiple_of(cell) {
+        if height == 0 || width == 0 || !height.is_multiple_of(cell) || !width.is_multiple_of(cell)
+        {
             return Err(format!(
                 "Muse Glimmer video frames must be positive multiples of {cell} pixels, got \
                  {width}x{height}"
