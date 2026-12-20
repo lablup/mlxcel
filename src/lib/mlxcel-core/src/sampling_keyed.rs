@@ -163,6 +163,63 @@ pub(crate) fn single_key(draw: KeyedDraw) -> UniquePtr<MlxArray> {
     ffi::from_slice_u32(&draw.key_words(), &[1, 2])
 }
 
+/// Keyed target tokens of a speculative verify block (#4154).
+///
+/// `logits` is `[B, K, vocab]`, the verify logits after any token bias. Row
+/// `r`, position `k` is the keyed draw at absolute position
+/// `base_positions[r] + k`, the position plain decode samples that token at,
+/// so a walk that accepts while the draft equals the draw emits exactly the
+/// tokens plain keyed decode emits after the same prefix, for any draft
+/// count and batch. Every draw is one row of one [`keyed_gumbel_tokens`]
+/// call, built from host keys and read back with one evaluation.
+///
+/// Returns `None` when `sampler` is outside the keyed scope (no seed, greedy,
+/// a truncation filter, or a sampler that replaces the draw), and the caller
+/// keeps its argmax; such a block consumes nothing from the global key
+/// sequence either way.
+///
+/// Used by: the MTP verify forwards (`Gemma4MtpTargetAdapter::verify_tokens`
+/// and `verify_tokens_per_row` in the root crate, which every
+/// `*_mtp_target` verify calls)
+#[must_use]
+pub fn keyed_block_tokens(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    base_positions: &[usize],
+) -> Option<Vec<Vec<i32>>> {
+    KeyedDraw::for_row(sampler, 0)?;
+    let shape = ffi::array_shape(logits);
+    let (rows, width, vocab) = match shape.as_slice() {
+        &[rows, width, vocab] => (rows.max(0) as usize, width.max(0) as usize, vocab),
+        _ => panic!("keyed_block_tokens expects [B, K, vocab] logits, got {shape:?}"),
+    };
+    assert_eq!(
+        base_positions.len(),
+        rows,
+        "keyed_block_tokens needs one base position per row"
+    );
+    if width == 0 {
+        return Some(vec![Vec::new(); rows]);
+    }
+    let mut words = Vec::with_capacity(rows * width * 2);
+    for &base in base_positions {
+        for k in 0..width {
+            let draw = KeyedDraw::for_row(sampler, base + k)?;
+            words.extend_from_slice(&draw.key_words());
+        }
+    }
+    let flat_rows = (rows * width) as i32;
+    let keys = ffi::from_slice_u32(&words, &[flat_rows, 2]);
+    let flat = ffi::reshape(logits, &[flat_rows, vocab]);
+    let tokens = ffi::astype(
+        &keyed_gumbel_tokens(&flat, sampler.temperature, &keys),
+        dtype::INT32,
+    );
+    ffi::eval(&tokens);
+    let flat = crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, rows * width);
+    Some(flat.chunks(width).map(<[i32]>::to_vec).collect())
+}
+
 /// Whether every row of a fused step draws keyed noise, so
 /// [`keyed_batch_tokens`] never builds the unkeyed draw and the step needs no
 /// key from the global sequence.

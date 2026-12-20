@@ -220,6 +220,83 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
     );
 }
 
+/// #4154 on a real adapter (the tiny synthetic Gemma 4 wrapper): a keyed
+/// request's tokens do not depend on the verify width or on whether the drafts
+/// were right. Width-1 verify steps give the plain keyed sequence; width-3
+/// blocks with correct drafts, and with wrong drafts, must emit the same tokens,
+/// since each verify position draws at its own absolute position.
+#[test]
+fn a_keyed_verify_emits_the_same_tokens_for_every_block_width() {
+    use mlxcel_core::cache::SequenceId;
+
+    let _runtime = crate::initialize_runtime();
+    let sampler = SamplingConfig {
+        seed: Some(11),
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(1.5)
+    };
+    let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
+    let wrapper = crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("full_attention");
+    let prompt: Vec<i32> = vec![2, 5, 1, 7, 3, 6];
+    let steps = 9usize;
+
+    // `drafts(emitted)` proposes the two tokens after the bonus; `None` runs
+    // width-1 steps.
+    let run = |seq: u64, drafts: &dyn Fn(&[i32]) -> Option<[i32; 2]>| -> Vec<i32> {
+        let mut state = wrapper.make_layer_state().expect("layer state");
+        let adapter = Gemma4MtpTargetAdapter::for_sequence(
+            &wrapper,
+            SequenceId::from_raw(seq),
+            Some(&mut state),
+            4,
+        );
+        let (bonus, _, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+        let mut emitted = vec![bonus];
+        while emitted.len() < steps {
+            let mut input = vec![*emitted.last().expect("a bonus")];
+            if let Some(d) = drafts(&emitted) {
+                input.extend_from_slice(&d);
+            }
+            let position = prompt.len() + emitted.len();
+            let out = adapter.verify_forward(&input, &sampler, &logprobs, position);
+            let walk = mlxcel_core::speculative::mtp::speculative_walk(
+                &input[1..],
+                &out.target_tokens,
+                steps - emitted.len(),
+            );
+            emitted.extend_from_slice(&walk.new_tokens);
+            let _ = adapter.verify_finalize(walk.accepted, input.len(), out.captured);
+        }
+        emitted
+    };
+
+    let plain = run(52_001, &|_| None);
+    let right = {
+        let plain = plain.clone();
+        run(52_002, &move |emitted: &[i32]| {
+            let n = emitted.len();
+            Some([
+                plain.get(n).copied().unwrap_or(0),
+                plain.get(n + 1).copied().unwrap_or(0),
+            ])
+        })
+    };
+    let wrong = {
+        let plain = plain.clone();
+        run(52_003, &move |emitted: &[i32]| {
+            let n = emitted.len();
+            Some([
+                (plain.get(n).copied().unwrap_or(0) + 1) % 8,
+                (plain.get(n + 1).copied().unwrap_or(0) + 1) % 8,
+            ])
+        })
+    };
+    assert_eq!(right, plain, "correct drafts");
+    assert_eq!(wrong, plain, "wrong drafts");
+}
+
 #[test]
 fn verify_bias_suppresses_argmax_at_leaking_position_b1() {
     // issue #350: the B = 1 verify step applies `sampler.token_bias` to the
@@ -717,7 +794,7 @@ fn batched_greedy_extend_row(
         // Width-1 verify block per row = [bonus].
         let verify_input: Vec<Vec<i32>> = bonus_per_row.iter().map(|&b| vec![b]).collect();
         let fwd = adapter
-            .verify_forward_batched(&verify_input, sampler)
+            .verify_forward_batched(&verify_input, sampler, &vec![0; verify_input.len()])
             .expect("batched verify forward");
         // Per-row next greedy token (argmax at the single verify position).
         let next_per_row: Vec<i32> = (0..batch)
@@ -754,7 +831,7 @@ fn b1_greedy_extend(
         return emitted;
     }
     while emitted.len() < max_new {
-        let vout = adapter.verify_forward(&[bonus], sampler, logprobs);
+        let vout = adapter.verify_forward(&[bonus], sampler, logprobs, 0);
         let next = vout.target_tokens[0];
         let _seed = adapter.verify_finalize(0, 1, vout.captured);
         emitted.push(next);
@@ -974,11 +1051,11 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
         let a_short = Gemma4MtpTargetAdapter::fallback(&w_short);
         let (mut b_short, _, _) = a_short.prefill_and_seed(&short_row, &sampler, &[], &logprobs);
         for _ in 0..warmup_rounds {
-            let vout = a_short.verify_forward(&[b_short], &sampler, &logprobs);
+            let vout = a_short.verify_forward(&[b_short], &sampler, &logprobs, 0);
             b_short = vout.target_tokens[0];
             let _ = a_short.verify_finalize(0, 1, vout.captured);
         }
-        let std_capture = a_short.verify_forward(&[b_short], &sampler, &logprobs);
+        let std_capture = a_short.verify_forward(&[b_short], &sampler, &logprobs, 0);
         let std_h = row0_hidden_f32(&std_capture.captured, 1, hidden_dim);
 
         // ---- Ragged B = 2, most-padded row (row 0) ----
@@ -991,7 +1068,7 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
         for _ in 0..warmup_rounds {
             let verify_input: Vec<Vec<i32>> = bonus_per_row.iter().map(|&b| vec![b]).collect();
             let fwd = adapter
-                .verify_forward_batched(&verify_input, &sampler)
+                .verify_forward_batched(&verify_input, &sampler, &vec![0; verify_input.len()])
                 .expect("batched verify forward");
             bonus_per_row = (0..2).map(|r| fwd.target_tokens_per_row[r][0]).collect();
             let _ = adapter
@@ -1000,7 +1077,7 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
         }
         let verify_input: Vec<Vec<i32>> = bonus_per_row.iter().map(|&b| vec![b]).collect();
         let batched_capture = adapter
-            .verify_forward_batched(&verify_input, &sampler)
+            .verify_forward_batched(&verify_input, &sampler, &vec![0; verify_input.len()])
             .expect("batched verify forward");
         let batched_h = row0_hidden_f32(&batched_capture.captured, 1, hidden_dim);
 
@@ -1250,7 +1327,7 @@ fn divergent_round_hidden_matches_b1_replay() {
             .map(|&b| vec![b, drafts[0], drafts[1]])
             .collect();
         let fwd1 = adapter
-            .verify_forward_batched(&win1, &sampler)
+            .verify_forward_batched(&win1, &sampler, &vec![0; win1.len()])
             .expect("round-1 verify");
         // Row 0's real next bonus (accept 0 -> target argmax at window pos 0);
         // row 1 accepts both drafts (accept 2 -> bonus from window pos 2).
@@ -1262,7 +1339,7 @@ fn divergent_round_hidden_matches_b1_replay() {
 
         // Round 2 (divergent geometry: row 0 ve=4 vs o_pre=6).
         let fwd2 = adapter
-            .verify_forward_batched(&[vec![t0], vec![t1]], &sampler)
+            .verify_forward_batched(&[vec![t0], vec![t1]], &sampler, &[0, 0])
             .expect("round-2 verify");
         let batched_hidden = &fwd2.captured.tensors[0];
         let shape = mlxcel_core::array_shape(batched_hidden.as_ref().unwrap());
@@ -1285,7 +1362,11 @@ fn divergent_round_hidden_matches_b1_replay() {
             "[{layer_type}] B=1 replay prefill bonus must match the batched row 0 bonus"
         );
         let ref_fwd1 = ref_adapter
-            .verify_forward_batched(&[vec![ref_bonuses[0], drafts[0], drafts[1]]], &sampler)
+            .verify_forward_batched(
+                &[vec![ref_bonuses[0], drafts[0], drafts[1]]],
+                &sampler,
+                &[0],
+            )
             .expect("B=1 replay round-1 verify");
         assert_eq!(
             ref_fwd1.target_tokens_per_row[0][0], t0,
@@ -1295,7 +1376,7 @@ fn divergent_round_hidden_matches_b1_replay() {
             .verify_finalize_batched(&[0], 3, ref_fwd1.captured)
             .expect("B=1 replay finalize");
         let ref_fwd2 = ref_adapter
-            .verify_forward_batched(&[vec![t0]], &sampler)
+            .verify_forward_batched(&[vec![t0]], &sampler, &[0])
             .expect("B=1 replay round-2 verify");
         let ref_hidden = &ref_fwd2.captured.tensors[0];
         let ref_row0 = mlxcel_core::slice(
@@ -1473,7 +1554,7 @@ fn mtp_multi_token_verify_at_window_does_not_panic() {
     let (bonus, _seed, _lp) = a.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
     // K = 2 verify block => query_len == 2 > 1, buffered sliding cache at
     // live_len == window: the too-short mask must be discarded, not a panic.
-    let vout = a.verify_forward(&[bonus, 0], &sampler, &logprobs);
+    let vout = a.verify_forward(&[bonus, 0], &sampler, &logprobs, 0);
     assert_eq!(
         vout.target_tokens.len(),
         2,

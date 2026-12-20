@@ -145,6 +145,7 @@ impl MtpTarget for MockMtpTarget {
         _verify_input: &[i32],
         _sampler: &SamplingConfig,
         _logprobs_config: &LogprobsConfig,
+        _draw_position: usize,
     ) -> VerifyForwardOutput {
         let target_tokens = {
             let mut q = self.scripted_target_tokens.borrow_mut();

@@ -86,6 +86,7 @@ impl MtpTarget for ChainTarget {
         verify_input: &[i32],
         _sampler: &SamplingConfig,
         _logprobs_config: &LogprobsConfig,
+        _draw_position: usize,
     ) -> VerifyForwardOutput {
         self.log.borrow_mut().timeline.push('V');
         self.append(verify_input[0]);
