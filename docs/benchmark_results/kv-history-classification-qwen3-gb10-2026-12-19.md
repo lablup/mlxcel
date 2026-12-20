@@ -2,7 +2,7 @@
 
 Issue #4121, the follow-up of #2778. `examples/kv_history_divergence.rs` builds the same token history twice, one token per forward (plain) and `W` tokens per forward (block), and compares the stored K and V element by element. This record classifies every run with the comparator of `docs/kv-contents-reproducer-spec.md` ("Per-element classification"), names the kernels that change with the block width on CUDA, and runs Qwen3 dense through the block-versus-chain survey.
 
-Everything here was measured on CUDA. The M1 Pro Metal observations in #4121 (zero differing KV bytes through `W = 8`, differing bytes from `W = 16`) were not rerun, and nothing below answers them: the Metal kernel that switches between `W = 8` and `W = 16` is still unidentified.
+Everything here was measured on CUDA. The M1 Pro Metal observations in #4121 (zero differing KV bytes through `W = 8`, differing bytes from `W = 16`) were not rerun, and nothing below answers them: the Metal kernel that switches between `W = 8` and `W = 16` was identified afterwards in [kv-history-classification-qwen3-metal-2026-12-21.md](kv-history-classification-qwen3-metal-2026-12-21.md) (#4143).
 
 ## Host and inputs
 
@@ -119,7 +119,7 @@ EXACTNESS_SURVEY_DIAG=1 EXACTNESS_SURVEY_WIDTHS=3,4,7,8 EXACTNESS_SURVEY_PROMPTS
 
 ## What this does not show
 
-- Metal. The M1 Pro step between `W = 8` and `W = 16` and the M1 Ultra conditions of #2778 were not measured, and the CUDA thresholds above are not evidence for them.
+- Metal. The M1 Pro step between `W = 8` and `W = 16` and the M1 Ultra conditions of #2778 were not measured here, and the CUDA thresholds above are not evidence for them. An M3 Ultra Metal run followed in [kv-history-classification-qwen3-metal-2026-12-21.md](kv-history-classification-qwen3-metal-2026-12-21.md) (#4143).
 - The #2778 Qwen3 `copy` swing at position 197 (2.0 against about 35). The flips here are all at margins of one or two logit steps; the original prompt is still unavailable.
 - Other KV modes. Qwen3 does not own its caches, so the int8 and Turbo arms cannot be installed through this harness.
 - One checkpoint, one corpus, one host.
