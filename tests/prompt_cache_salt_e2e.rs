@@ -43,6 +43,9 @@ const QWEN3_MODEL: &str = "qwen3-0.6b-4bit";
 const ALIAS: &str = "qwen3-salt-e2e";
 const SALT_A: &str = "tenant-a-4106-secret";
 const SALT_B: &str = "tenant-b-4106-secret";
+const SALT_C: &str = "tenant-c-4106-secret";
+const SALT_D: &str = "tenant-d-4106-secret";
+const SALT_NESTED: &str = "tenant-nested-4106-secret";
 
 struct Server {
     child: Child,
@@ -249,11 +252,53 @@ async fn cache_salt_partitions_prefix_reuse() {
         "an empty salt is no salt"
     );
 
-    // Every inference endpoint accepts the field.
-    let completions = with_salt(
-        json!({"model": ALIAS, "prompt": system_prompt(), "max_tokens": 2, "temperature": 0.0}),
-        Some(json!(SALT_A)),
+    // A nested `extra_body.cache_salt` is the same salt as the root field.
+    let mut nested = chat_body(None);
+    nested["extra_body"] = json!({ "cache_salt": SALT_NESTED });
+    let (status, value) = post(&client, &server, "/v1/chat/completions", &nested).await;
+    assert_eq!(status, 200, "nested salt refused: {value}");
+    assert!(
+        cached(&client, &server, Some(SALT_NESTED)).await > 0,
+        "the root spelling must hit what the nested spelling stored"
     );
+
+    // `/v1/completions` builds its own context; check it the same way.
+    let raw = |salt: Option<&str>| {
+        with_salt(
+            json!({"model": ALIAS, "prompt": system_prompt(), "max_tokens": 2, "temperature": 0.0}),
+            salt.map(|s| json!(s)),
+        )
+    };
+    let completion_hits = |salt: Option<&'static str>| {
+        let client = &client;
+        let server = &server;
+        let body = raw(salt);
+        async move {
+            let before = stats_hits(client, server).await;
+            let (status, value) = post(client, server, "/v1/completions", &body).await;
+            assert_eq!(status, 200, "completion failed: {value}");
+            stats_hits(client, server).await - before
+        }
+    };
+    assert_eq!(completion_hits(None).await, 0, "first raw prompt is cold");
+    assert_eq!(
+        completion_hits(Some(SALT_C)).await,
+        0,
+        "a salted completion must not reuse the unsalted one"
+    );
+    assert_eq!(completion_hits(Some(SALT_C)).await, 1, "same salt must hit");
+    assert_eq!(
+        completion_hits(Some(SALT_D)).await,
+        0,
+        "another salt must miss"
+    );
+    assert_eq!(
+        completion_hits(None).await,
+        1,
+        "unsalted reuse is unchanged"
+    );
+
+    // Every inference endpoint accepts the field.
     let responses = with_salt(
         json!({"model": ALIAS, "input": "Name one prime number.", "max_output_tokens": 4}),
         Some(json!(SALT_A)),
@@ -265,7 +310,7 @@ async fn cache_salt_partitions_prefix_reuse() {
     );
     let endpoints = [
         ("/v1/chat/completions", chat_body(Some(json!(SALT_A)))),
-        ("/v1/completions", completions),
+        ("/v1/completions", raw(Some(SALT_A))),
         ("/v1/responses", responses),
         ("/v1/messages", messages),
     ];
@@ -286,29 +331,24 @@ async fn cache_salt_partitions_prefix_reuse() {
             let mut body = body.clone();
             body["cache_salt"] = bad.clone();
             let (status, value) = post(&client, &server, path, &body).await;
-            assert!(
-                (400..500).contains(&status),
-                "{path} accepted a malformed salt: {status} {value}"
-            );
+            assert_eq!(status, 400, "{path} on a malformed salt: {value}");
             assert!(
                 !value.to_string().contains("zzzz"),
                 "{path} echoed the salt"
             );
         }
     }
-    // The nested `extra_body` spelling is validated too.
     let mut nested = chat_body(None);
     nested["extra_body"] = json!({"cache_salt": 7});
     let (status, _) = post(&client, &server, "/v1/chat/completions", &nested).await;
     assert_eq!(status, 400, "nested malformed salt must be refused");
 
-    // The salt never reached the log, even with debug logging and APC tracing.
+    // The salt never reached the log, which did record debug lines and the
+    // APC trace, so the scan covers the verbose paths.
     let log = std::fs::read_to_string(&server.log).unwrap_or_default();
-    assert!(
-        !log.is_empty(),
-        "server log is empty; the check would prove nothing"
-    );
-    for salt in [SALT_A, SALT_B] {
+    assert!(log.contains("DEBUG"), "debug logging was not active");
+    assert!(log.contains("apc_event"), "MLXCEL_APC_TRACE was not active");
+    for salt in [SALT_A, SALT_B, SALT_C, SALT_D, SALT_NESTED] {
         assert!(
             !log.contains(salt),
             "salt {salt} leaked into the server log"

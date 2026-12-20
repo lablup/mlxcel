@@ -37,6 +37,7 @@ The current `main` branch tracks v0.10.0-beta.2. This beta added GLM-5 Next and 
 - **LFM3 across modalities.** LFM3-VL takes image and video input, LFM3-Audio listens and speaks (`--output-audio` with `--speech-mode`), LFM3-Omni combines both, and LiquidAI's d1-2B and d1-Omni-2B answer typed questions through `mlxcel decide` and `POST /v1/decisions`.
 - **FLUX.3 Image Klein and image-to-3D.** `mlxcel generate-image` and the image routes run FLUX.3 Image Klein text-to-image, editing with up to 10 reference images and layout boxes, and `mlxcel predict -m speridlabs/idol` turns one object photo into a 3D Gaussian Splatting `gaussian.ply`.
 - **Redesigned WebUI.** The shell, Chat, Models, Activity and Settings screens share one layout grammar and token scale, with a collapsible sidebar, a status bar on the same runtime source as Activity, and searchable one-setting rows in Settings.
+- **Per-tenant prompt-cache isolation.** An optional `cache_salt` on Chat Completions, Completions, Responses, and Anthropic Messages, compatible with vLLM's field, partitions prompt-prefix reuse between tenants of one engine: requests reuse cached prefixes only under the same salt, unsalted traffic is unchanged, and the salt is never logged (#4106). See [Tenant isolation with `cache_salt`](docs/server-features.md#tenant-isolation-with-cache_salt).
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact b10621 boundary.
 
@@ -49,7 +50,6 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - Added speculative decoding with the MTP heads bundled in Mellum and Nemotron-H checkpoints (#3868, #3869).
 - Added automatic history compaction for overflowing Chat Completions and Anthropic Messages requests, with `context_management: []` to disable it per request (#3875).
 - Added support for the Codex `compaction_trigger` input on the Responses API (#3833).
-- Added a per-request `cache_salt` field on Chat Completions, Completions, Responses, and Anthropic Messages that partitions prompt-prefix reuse between tenants of one engine, compatible with vLLM's field of the same name (#4106). Requests reuse cached prefixes only under the same salt, unsalted traffic is unchanged, and the salt is never logged. See [Tenant isolation with `cache_salt`](docs/server-features.md#tenant-isolation-with-cache_salt).
 - Added an optional disk-backed prompt-prefix cache that survives local eviction and server restarts, enabled with `--external-prefix-dir` (#3870).
 - Added supported and rejected reasoning-effort values to `/props` (#3888).
 
