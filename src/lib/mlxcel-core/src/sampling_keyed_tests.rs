@@ -351,3 +351,50 @@ fn unkeyed_rows_keep_the_global_key_sequence_draw() {
         );
     }
 }
+
+#[test]
+fn a_keyed_verify_block_draws_each_position_as_plain_decode_does() {
+    // [2 rows, 3 positions, 8] verify logits with distinct rows (#4154).
+    let (rows, width, vocab) = (2usize, 3usize, LOGITS.len());
+    let data: Vec<f32> = (0..rows * width)
+        .flat_map(|i| LOGITS.iter().map(move |&l| l * (1.0 + i as f32 * 0.3)))
+        .collect();
+    let logits = ffi::from_slice_f32(&data, &[rows as i32, width as i32, vocab as i32]);
+    let bases = [5usize, 11];
+    for seed in 0..16u64 {
+        let sampler = seeded(seed);
+        let block = keyed_block_tokens(&logits, &sampler, &bases).expect("a keyed sampler");
+        assert_eq!(block.len(), rows);
+        for (r, row_tokens) in block.iter().enumerate() {
+            assert_eq!(row_tokens.len(), width);
+            for (k, &token) in row_tokens.iter().enumerate() {
+                let at = (r * width + k) as i32;
+                let one = ffi::reshape(
+                    &crate::utils::slice_axis(
+                        &ffi::reshape(&logits, &[(rows * width) as i32, vocab as i32]),
+                        0,
+                        at,
+                        at + 1,
+                    ),
+                    &[1, 1, vocab as i32],
+                );
+                let (plain, _) = sample_token_optimized_at(&one, &sampler, &[], bases[r] + k);
+                ffi::eval(&plain);
+                assert_eq!(
+                    token,
+                    ffi::item_i32(&plain),
+                    "seed {seed} row {r} position {k}"
+                );
+            }
+        }
+    }
+    // Outside the keyed scope the caller keeps its argmax.
+    let unseeded = SamplingConfig::with_temperature(TEMPERATURE);
+    assert!(keyed_block_tokens(&logits, &unseeded, &bases).is_none());
+    let filtered = SamplingConfig {
+        top_k: 3,
+        ..seeded(1)
+    };
+    assert!(keyed_block_tokens(&logits, &filtered, &bases).is_none());
+    assert!(keyed_block_tokens(&logits, &SamplingConfig::greedy(), &bases).is_none());
+}

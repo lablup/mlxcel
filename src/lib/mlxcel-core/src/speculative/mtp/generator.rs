@@ -557,6 +557,14 @@ fn tree_drafting_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `sampling` takes the seed-and-position keyed draw (#4154). A keyed
+/// request is keyed on every token: the first bonus and every verify position
+/// draw at their absolute position, and the round loop declines the paths
+/// that produce greedy tokens (classic-step fallback, tree rounds).
+fn draws_keyed(sampling: &SamplingConfig) -> bool {
+    crate::sampling_keyed::KeyedDraw::for_row(sampling, 0).is_some()
+}
+
 impl<T: MtpTarget> MtpGenerator<T> {
     /// Construct a new generator.
     ///
@@ -849,12 +857,16 @@ impl<T: MtpTarget> MtpGenerator<T> {
             warned_block_override: false,
             announced_tree_round: false,
             probes_remaining: self.profile_probe_rounds,
+            // A keyed request (#4154) draws every token at its position, and
+            // a classic step returns the greedy token, so it never takes
+            // classic steps.
             fallback: ClassicFallback::for_session(
                 &self.target,
                 &*self.drafter,
                 self.block_size,
                 self.block_controller_mode == BlockControllerMode::Throughput
-                    && !logprobs_config.enabled,
+                    && !logprobs_config.enabled
+                    && !draws_keyed(sampling),
             ),
             diagnostics,
             prefill_time,
@@ -1031,10 +1043,10 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // verify forward is shape-identical to a classic decode step, so
         // its wall-clock is the measured classic step time the policy's
         // measured-cost estimator divides by. A probe emits exactly one
-        // greedy token (the walk over an empty draft returns the target
-        // argmax), so temperature-0 output stays byte-identical to
-        // classic decode. Probes are recorded separately from the
-        // speculative aggregates below.
+        // target token (the walk over an empty draft returns the target's
+        // argmax, or its keyed draw for a keyed request, #4154), the token
+        // classic decode picks from the same logits. Probes are recorded
+        // separately from the speculative aggregates below.
         let is_probe = state.probes_remaining > 0;
         // [#3425] The classic-decode fallback picks this round's width; at
         // width 1 it runs classic steps instead of a round. Before a drafted
@@ -1058,8 +1070,13 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // rollback moves with its cache state and the verify forward has
         // already appended the block by the time a refusal could surface
         // (issue #1204).
-        let tree_available =
-            !is_probe && self.tree_drafting && self.target.tree_round_is_available();
+        // A keyed request (#4154) stays on the chain: the tree verify has no
+        // keyed draw, so a tree round would emit argmax tokens between keyed
+        // ones.
+        let tree_available = !is_probe
+            && self.tree_drafting
+            && !draws_keyed(sampling)
+            && self.target.tree_round_is_available();
         let use_tree = tree_available;
         // Report the outcome once per session, at a level an operator sees.
         // "The flag is set" and "the tree path ran" are different claims: the
@@ -1072,6 +1089,11 @@ impl<T: MtpTarget> MtpGenerator<T> {
                 tracing::info!(
                     block_size = self.block_size,
                     "MTP is drafting trees this session (MLXCEL_MTP_TREE)"
+                );
+            } else if draws_keyed(sampling) {
+                tracing::info!(
+                    "MLXCEL_MTP_TREE is set but this request takes the keyed draw (#4154), \
+                     which the tree verify does not carry; staying on the chain path"
                 );
             } else {
                 tracing::warn!(
@@ -1255,9 +1277,14 @@ impl<T: MtpTarget> MtpGenerator<T> {
                     return MtpStepOutput::finished_empty();
                 }
             },
-            None => self
-                .target
-                .verify_forward(&verify_input, sampling, logprobs_config),
+            // `verify_input[0]` is the bonus, the last emitted token, so the
+            // first target token is drawn at the next position.
+            None => self.target.verify_forward(
+                &verify_input,
+                sampling,
+                logprobs_config,
+                state.prompt_len + state.emitted_count,
+            ),
         };
         let verify_elapsed_ms = duration_ms(verify_forward_start.elapsed());
 

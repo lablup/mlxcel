@@ -377,13 +377,10 @@ pub fn sample_token_optimized(
 /// Sample the first token of each speculative row from its last prefill logits.
 /// Use the original, unpadded prompts for penalties; otherwise keep the fused draw.
 ///
-/// Always the unkeyed draw: the MTP targets call this, and their verify rows
-/// still read the global key sequence, so keying only the seed bonus would mix
-/// two schemes inside one request. [`sample_seed_rows_keyed`] is the keyed
-/// variant for the DFlash burst.
+/// Always the unkeyed draw; [`sample_seed_rows_keyed`] is the variant every
+/// burst calls, and it falls back here for a sampler outside the keyed scope.
 ///
-/// Used by: the batched Gemma 4 MTP target seed, [`sample_seed_rows_keyed`]
-/// (rows outside the keyed scope)
+/// Used by: [`sample_seed_rows_keyed`] (rows outside the keyed scope)
 pub fn sample_seed_rows(
     logits: &MlxArray,
     sampler: &SamplingConfig,
@@ -411,7 +408,8 @@ pub fn sample_seed_rows(
 /// rows are built lazily and read back with one evaluation. Every other
 /// sampler takes [`sample_seed_rows`] unchanged.
 ///
-/// Used by: the batched DFlash burst (`dflash_target`)
+/// Used by: the batched DFlash burst (`dflash_target`), the batched Gemma 4
+/// MTP target seed (#4154)
 pub fn sample_seed_rows_keyed(
     logits: &MlxArray,
     sampler: &SamplingConfig,
@@ -501,7 +499,8 @@ fn sample_token_optimized_core(
 /// [`sample_token_optimized`] does.
 ///
 /// Used by: the DFlash sampled verify rows and first bonus (CLI and server),
-/// [`sample_seed_rows_keyed`], the pipeline CLI decode loop
+/// [`sample_seed_rows_keyed`], the pipeline CLI decode loop, the MTP targets'
+/// first bonus (#4154)
 pub fn sample_token_optimized_at(
     logits: &MlxArray,
     config: &SamplingConfig,

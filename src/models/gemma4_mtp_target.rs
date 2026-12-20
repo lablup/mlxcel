@@ -48,7 +48,7 @@ use std::cell::RefCell;
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::drafter::DrafterError;
 use mlxcel_core::generate::SamplingConfig;
-use mlxcel_core::sampling::sample_token_optimized;
+use mlxcel_core::sampling::sample_token_optimized_at;
 use mlxcel_core::speculative::mtp::target::{
     MtpBatchedVerifyForwardOutput, MtpBatchedVerifyOutput, MtpTarget, MtpVerifyOutput,
     VerifyCaptured, VerifyForwardOutput,
@@ -246,6 +246,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
         mask: Option<&mlxcel_core::MlxArray>,
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: Option<usize>,
     ) -> VerifyForwardOutput {
         self.verify_forward_with_mask_and_positions(
             verify_input,
@@ -253,6 +254,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
             None,
             sampler,
             logprobs_config,
+            draw_position,
         )
     }
 
@@ -261,6 +263,10 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
     /// `tree_positions` are node depths relative to the cache offset. `None`
     /// means the block's positions are the span itself, which is what the
     /// chain path wants and what a linear tree resolves to (issue #1204).
+    ///
+    /// `draw_position` is the chain's [`MtpTarget::verify_forward`] draw
+    /// position. A tree passes `None` and keeps the argmax: the round loop
+    /// never drafts a tree for a keyed request (#4154).
     fn verify_forward_with_mask_and_positions(
         &self,
         verify_input: &[i32],
@@ -268,6 +274,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
         tree_positions: Option<Vec<i32>>,
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: Option<usize>,
     ) -> VerifyForwardOutput {
         // Sink-aware forward over `[bonus, draft_0, …, draft_{K-2}]`.
         let verify_arr = mlxcel_core::from_slice_i32(verify_input, &[1, verify_input.len() as i32]);
@@ -310,16 +317,16 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
 
         // Greedy-parity gate: pull the per-position argmax tokens from
         // the verify logits. At temperature == 0 this is byte-identical
-        // to the drafter-less target's own argmax extension.
-        //
-        // At temperature > 0 a future enhancement plumbs the sampler
-        // through per-position; the round-loop driver's perf-sensitive
-        // path is greedy, so we keep argmax-only for now.
-        let target_tokens = {
-            let ids = Self::argmax_per_position(&logits);
-            Self::log_top_two_gaps(&logits, &ids);
-            ids
-        };
+        // to the drafter-less target's own argmax extension. A seeded,
+        // unfiltered sampler takes the keyed draw at each position instead
+        // (#4154); any other sampler keeps the argmax.
+        let target_tokens = draw_position
+            .and_then(|position| Self::keyed_verify_tokens(&logits, sampler, position))
+            .unwrap_or_else(|| {
+                let ids = Self::argmax_per_position(&logits);
+                Self::log_top_two_gaps(&logits, &ids);
+                ids
+            });
 
         // Per-position log-probability data, aligned 1:1 with
         // `target_tokens`. `None` (zero-overhead) when logprobs are
@@ -655,6 +662,33 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
         }
     }
 
+    /// The target tokens of a `[1, K, vocab]` verify block (after token
+    /// bias), position `i` standing for absolute position
+    /// `draw_position + i`: the keyed draws there for a seeded, unfiltered
+    /// sampler ([`mlxcel_core::sampling_keyed::keyed_block_tokens`], #4154),
+    /// otherwise the per-position argmax, unchanged. Every MTP target's
+    /// linear verify calls this, so a keyed request is keyed at every verify
+    /// position on every family.
+    pub(crate) fn verify_tokens(
+        logits: &MlxArray,
+        sampler: &SamplingConfig,
+        draw_position: usize,
+    ) -> Vec<i32> {
+        Self::keyed_verify_tokens(logits, sampler, draw_position)
+            .unwrap_or_else(|| Self::argmax_per_position(logits))
+    }
+
+    /// The keyed half of [`Self::verify_tokens`]: `None` outside the keyed
+    /// scope.
+    fn keyed_verify_tokens(
+        logits: &MlxArray,
+        sampler: &SamplingConfig,
+        draw_position: usize,
+    ) -> Option<Vec<i32>> {
+        mlxcel_core::sampling_keyed::keyed_block_tokens(logits, sampler, &[draw_position])
+            .and_then(|mut rows| rows.pop())
+    }
+
     pub(crate) fn argmax_per_position(logits: &MlxArray) -> Vec<i32> {
         let shape = mlxcel_core::array_shape(logits);
         debug_assert!(shape.len() == 3, "expected [1, block_size, vocab] logits");
@@ -803,7 +837,10 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         // penalty-adjusted `[1, vocab]` slice the bonus was sampled
         // from, and feeds `compute_logprobs` so the first-bonus logprob
         // is byte-identical to the classic path's first-token logprob
-        let (token_arr, adjusted_logits) = sample_token_optimized(&logits, sampler, token_history);
+        // Drawn at the prompt length, the position plain decode draws its first
+        // token at, so a seeded, unfiltered request takes the keyed draw (#4154).
+        let (token_arr, adjusted_logits) =
+            sample_token_optimized_at(&logits, sampler, token_history, prompt_tokens.len());
         mlxcel_core::eval(&token_arr);
         let first_bonus = mlxcel_core::item_i32(&token_arr);
         let first_bonus_lp =
@@ -884,8 +921,15 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
-        self.verify_forward_with_mask(verify_input, None, sampler, logprobs_config)
+        self.verify_forward_with_mask(
+            verify_input,
+            None,
+            sampler,
+            logprobs_config,
+            Some(draw_position),
+        )
     }
 
     /// Verify a draft tree in one forward.
@@ -938,6 +982,7 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
             Some(tree.depths()),
             sampler,
             logprobs_config,
+            None,
         ))
     }
 
@@ -1242,9 +1287,10 @@ impl<'a> MtpTarget for Gemma4VLMtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -1400,9 +1446,10 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -2150,7 +2197,7 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         // sequence as the equal-length path. At temperature 0 each row's bonus
         // is byte-identical to that row's standalone B = 1 seed.
         let first_bonus_per_row =
-            mlxcel_core::sampling::sample_seed_rows(&logits, sampler, prompt_tokens_per_row);
+            mlxcel_core::sampling::sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
 
         let next_hidden = self.last_position_draft_hidden(&hidden_full);
 
@@ -2243,6 +2290,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         _verify_input: &[i32],
         _sampler: &SamplingConfig,
         _logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        _draw_position: usize,
     ) -> VerifyForwardOutput {
         panic!(
             "Gemma4MtpBatchedTargetAdapter must be driven through \
@@ -2305,7 +2353,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         self.enable_rotating_cache_buffer();
 
         let first_bonus_per_row =
-            mlxcel_core::sampling::sample_seed_rows(&logits, sampler, prompt_tokens_per_row);
+            mlxcel_core::sampling::sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
 
         // Build the seed MtpBatchedVerifyOutput. After prefill every row
         // has `prompt_len` cache entries; the bonus token is NOT yet in
@@ -2332,6 +2380,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         &self,
         verify_input_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
+        draw_positions: &[usize],
     ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
         // Build the rectangular [B, block_size] verify batch.
         let (verify_arr, width) = Self::rectangular_input(verify_input_per_row, self.batch_size)?;
@@ -2399,8 +2448,12 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         // Greedy-parity: per-row argmax over the [B, width, vocab]
         // logits. At temperature 0 this matches the drafter-less
         // target's own argmax extension, identically to the B = 1
-        // adapter's `argmax_per_position`.
-        let target_tokens_per_row = Self::argmax_per_row(&logits, self.batch_size as i32, width);
+        // adapter's `argmax_per_position`. A seeded, unfiltered sampler
+        // takes each row's keyed draws at its own positions instead (#4154),
+        // so a row draws what it draws alone.
+        let target_tokens_per_row =
+            mlxcel_core::sampling_keyed::keyed_block_tokens(&logits, sampler, draw_positions)
+                .unwrap_or_else(|| Self::argmax_per_row(&logits, self.batch_size as i32, width));
 
         // Stash the captured hidden + shared K/V for finalize. Index 0 =
         // hidden_full ([B, width, hidden]), indices 1.. = shared K/V
@@ -2643,9 +2696,10 @@ impl<'a> MtpTarget for Gemma4VLMtpBatchedTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -2678,9 +2732,10 @@ impl<'a> MtpTarget for Gemma4VLMtpBatchedTargetAdapter<'a> {
         &self,
         verify_input_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
+        draw_positions: &[usize],
     ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
         self.inner
-            .verify_forward_batched(verify_input_per_row, sampler)
+            .verify_forward_batched(verify_input_per_row, sampler, draw_positions)
     }
 
     fn verify_finalize_batched(
@@ -2782,9 +2837,10 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -2817,9 +2873,10 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
         &self,
         verify_input_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
+        draw_positions: &[usize],
     ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
         self.inner
-            .verify_forward_batched(verify_input_per_row, sampler)
+            .verify_forward_batched(verify_input_per_row, sampler, draw_positions)
     }
 
     fn verify_finalize_batched(

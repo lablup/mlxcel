@@ -67,7 +67,7 @@ fn batched_adapter_marks_only_verify_forwards_as_mtp_verify() {
         );
         let window: Vec<Vec<i32>> = bonuses.iter().map(|&b| vec![b, 1, 2]).collect();
         let _ = adapter
-            .verify_forward_batched(&window, &sampler)
+            .verify_forward_batched(&window, &sampler, &vec![0; window.len()])
             .expect("verify");
         assert_eq!(
             mtp_verify_log::take(),
@@ -135,12 +135,12 @@ impl Lockstep<'_> {
             .collect();
         let batched = self
             .batched
-            .verify_forward_batched(&windows, &sampler)
+            .verify_forward_batched(&windows, &sampler, &vec![0; windows.len()])
             .expect("batched verify");
         let hidden = batched.captured.tensors[0].as_ref().unwrap();
         let mut next = Vec::with_capacity(self.singles.len());
         for (row, single) in self.singles.iter().enumerate() {
-            let reference = single.verify_forward(&windows[row], &sampler, &logprobs);
+            let reference = single.verify_forward(&windows[row], &sampler, &logprobs, 0);
             assert_eq!(
                 batched.target_tokens_per_row[row], reference.target_tokens,
                 "[{}] row {row}: verify argmax",

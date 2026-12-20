@@ -640,7 +640,7 @@ fn adapter_chain_with_perfect_drafts_matches_classic_chain() {
     let mut pos = 0usize;
     while pos + block_t < chain.len() {
         let verify_input: Vec<i32> = chain[pos..pos + block_t].to_vec();
-        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
         for (offset, &got) in out.target_tokens.iter().enumerate() {
             let expect = chain[pos + offset + 1];
             if got != expect {
@@ -703,7 +703,7 @@ fn adapter_chain_with_rejected_drafts_matches_classic_chain() {
         // Drafts guaranteed wrong: shift the classic continuation by one id.
         let wrong = |tok: i32| (tok + 1) % 1000 + 10;
         let verify_input = vec![chain[pos], wrong(chain[pos + 1]), wrong(chain[pos + 1])];
-        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
         let got = out.target_tokens[0];
         let expect = chain[pos + 1];
         if got != expect {
