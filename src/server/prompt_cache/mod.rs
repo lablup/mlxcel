@@ -70,7 +70,9 @@ pub use apc_lookup::ApcStoreStats;
 pub use block_hash::{
     ApcBlockHash, ApcHashAlgo, BlockHashChain, DEFAULT_APC_BLOCK_SIZE, ParseApcHashError,
 };
-pub use cache_salt::{CacheSalt, CacheSaltError, CacheSaltSeed, MAX_CACHE_SALT_BYTES};
+pub use cache_salt::{
+    CacheSalt, CacheSaltError, CacheSaltSeed, MAX_CACHE_SALT_BYTES, RedactCacheSalt,
+};
 pub use ctx_checkpoints::{
     CHECKPOINT_MIN_STEP_FLOOR, CtxCheckpointEnv, CtxCheckpointFlags, CtxCheckpointNotice,
     CtxCheckpointPolicy, resolve_ctx_checkpoint_policy,

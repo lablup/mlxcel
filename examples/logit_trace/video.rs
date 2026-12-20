@@ -163,6 +163,7 @@ pub fn trace(
         (!arm.untimed).then_some(&timing[..]),
         None,
         None,
+        None,
     )?;
 
     // By-id forwards of a scheduler-owned family go through a pool (#3254).

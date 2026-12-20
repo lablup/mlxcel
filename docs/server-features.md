@@ -188,8 +188,9 @@ the authenticated organization, team, or key.
 A request that sends no salt is served from the unsalted pool, which never
 reaches a salted prefix, so it cannot probe a salted tenant. The salt does not hide aggregate activity: `/v1/cache/stats` and `/metrics`
 report engine-wide hit, entry, and byte counters, so expose them only to
-operators. The vision feature cache, which keeps post-projection image
-embeddings, is not partitioned by salt.
+operators.
+
+The salt also partitions the vision feature cache (`--vision-cache-size`), which keeps post-projection image embeddings: a hit there skips the vision tower, so a shared entry would let one tenant detect that another recently sent the same image. Under a salt the cache key is derived from the salt seed and the image identity, so the same image under two salts, or under a salt and none, never shares an entry; unsalted keys are unchanged. This holds whether or not the prompt cache is on and with `cache_prompt: false`. A nested `extra_body.cache_salt` is also redacted when a request struct is formatted with `Debug`.
 
 ### External prefix tier
 

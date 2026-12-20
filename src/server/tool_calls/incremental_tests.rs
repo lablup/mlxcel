@@ -406,6 +406,52 @@ fn qwen3_coder_string_and_integer_parameters_stream_as_compact_json() {
 }
 
 #[test]
+fn qwen3_coder_untyped_parameters_stream_like_final() {
+    // #4086: an untyped Qwen3-Coder parameter keeps scalar text and decodes a
+    // JSON object/array only when its `properties` entry exists; the
+    // incremental streamer and the final parse must produce the same arguments
+    // for both shapes.
+    let cases = [
+        (
+            "absent_scalar",
+            "<function=get_weather>\n<parameter=n>\n5\n</parameter>\n</function>",
+        ),
+        (
+            "absent_container",
+            "<function=get_weather>\n<parameter=payload>\n{\"a\": 1}\n</parameter>\n</function>",
+        ),
+        (
+            "absent_string",
+            "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>",
+        ),
+    ];
+    for (name, body) in cases {
+        let text = format!("<tool_call>\n{body}\n</tool_call>");
+        let calls = assert_streams_like_final(&text, None, false);
+        assert!(!calls.is_empty(), "{name}: no streamed call");
+    }
+    // An untyped entry in `properties` (`count: {}`) keeps scalar text; a
+    // declared string keeps text too.
+    let tools = vec![tool(
+        "get_weather",
+        json!({"type": "object", "properties": {"count": {}, "payload": {}, "city": {"type": "string"}}}),
+    )];
+    let text = "<tool_call>\n<function=get_weather>\n<parameter=count>\n3\n</parameter>\n<parameter=payload>\n{\"a\": 1}\n</parameter>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let parsed = crate::server::tool_calls::parse_tool_calls(text, Some(&tools));
+    let args: serde_json::Value = serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+    assert_eq!(args["count"], "3");
+    assert_eq!(args["payload"], json!({"a": 1}));
+    assert_eq!(args["city"], "Paris");
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    let mut events = Vec::new();
+    for piece in per_char(text) {
+        events.extend(streamer.feed(piece));
+    }
+    let calls = collect(&events);
+    assert_eq!(calls[&0].arguments, parsed.tool_calls[0].arguments);
+}
+
+#[test]
 fn named_tool_choice_never_streams_the_other_call() {
     let text = concat!(
         "<tool_call>{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\"}}</tool_call>\n",
@@ -679,7 +725,11 @@ fn raw_string_predicate_matches_coerce_xml_param() {
         if xml_param_keeps_raw_string(Some(schema)) {
             for raw in ["null", "true", "12", "[1]", "{\"a\":1}", "text", "yes"] {
                 assert_eq!(
-                    coerce_xml_param(raw, Some(schema)),
+                    coerce_xml_param(
+                        raw,
+                        Some(schema),
+                        crate::server::tool_calls::formats::UntypedPolicy::KeepText
+                    ),
                     serde_json::Value::String(raw.to_string()),
                     "{schema} / {raw}"
                 );

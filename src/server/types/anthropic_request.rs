@@ -82,7 +82,8 @@ pub struct AnthropicRequest {
     /// Extra fields are tolerated (metadata, container, etc.) so SDK callers
     /// that send richer payloads do not get 400s.
     #[serde(default, flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra:
+        crate::server::prompt_cache::RedactCacheSalt<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `system` may be a plain string or an array of typed content blocks.
