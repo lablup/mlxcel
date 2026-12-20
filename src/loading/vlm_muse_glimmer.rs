@@ -37,6 +37,7 @@ use crate::vision::encoders::muse_glimmer_fusion::{
 };
 use crate::vision::muse_glimmer_vlm::MuseGlimmerVlmModel;
 use crate::vision::processors::muse_glimmer::MuseGlimmerImageProcessor;
+use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
 
 use super::{load_vlm_weights_common_filtered, read_sanitized_vlm_config};
 use crate::loading::muse_glimmer_fractional_q4::{
@@ -110,6 +111,9 @@ pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimm
     }
     let processor = MuseGlimmerImageProcessor::from_model_dir(model_path, &config.vision_config)
         .map_err(anyhow::Error::msg)?;
+    // Glimmer 1.5 declares a video processor; 1.0 has none (issue #4131).
+    let video_processor = MuseGlimmerVideoProcessor::from_model_dir(model_path, &processor)
+        .map_err(anyhow::Error::msg)?;
     let weights = normalize_muse_glimmer_weights(load_vlm_weights_common_filtered(
         model_path,
         None,
@@ -126,12 +130,13 @@ pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimm
         weights
     };
     ensure_supported_muse_weight_map(&weights, &config)?;
-    build_muse_glimmer_vlm_from_weights(
+    Ok(build_muse_glimmer_vlm_from_weights(
         &weights,
         &config,
         processor,
         crate::loading::read_eos_token_ids(model_path),
-    )
+    )?
+    .with_video_processor(video_processor))
 }
 
 pub(crate) fn parse_muse_glimmer_config(model_path: &Path) -> Result<MuseGlimmerConfig> {
