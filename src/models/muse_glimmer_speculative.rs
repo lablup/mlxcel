@@ -323,7 +323,7 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    fn probe_long_context(&self) -> Option<usize> {
+    pub(super) fn probe_long_context(&self) -> Option<usize> {
         self.make_muse_caches()
             .iter()
             .any(|cache| matches!(cache, MuseCache::Rotating(_)))
@@ -450,6 +450,18 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
     ) {
         self.model
             .rollback_speculative_cache(caches, accepted, block_size);
+    }
+
+    /// The batched window's uniform accept (issue #4132): one trim for every
+    /// row of the stacked caches.
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        _verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        self.rollback_speculative_cache_uniform(caches, accepted, block_size);
     }
 
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {

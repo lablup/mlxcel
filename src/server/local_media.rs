@@ -217,6 +217,7 @@ pub fn prepare_local_vlm_embeddings_with_prefix(
         &videos,
         None,
         media.image_soft_tokens,
+        None,
         crate::multimodal::video::VideoFrameKnobs {
             num_frames: media.video_num_frames,
             min_frames: media.video_min_frames,

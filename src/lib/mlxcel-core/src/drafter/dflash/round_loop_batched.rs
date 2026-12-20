@@ -228,32 +228,34 @@ pub(crate) fn clamp_uniform_acceptance(
 ///
 /// Mirrors upstream `sampler(verify_out.logits)` with the greedy
 /// `sampler = argmax(axis=-1)` on the raw-verify path.
-fn argmax_logits_per_row(logits: &MlxArray, batch_size: i32, seq_len: i32) -> Vec<Vec<i32>> {
+fn argmax_logits_per_row(
+    logits: &MlxArray,
+    batch_size: i32,
+    seq_len: i32,
+    token_bias: &crate::sampling::TokenBiasMap,
+) -> Vec<Vec<i32>> {
     let shape = ffi::array_shape(logits);
     debug_assert_eq!(shape.len(), 3, "expected [B, seq_len, vocab] logits");
     debug_assert_eq!(shape[0], batch_size, "logits batch dim must match B");
     debug_assert_eq!(shape[1], seq_len, "logits seq dim must match block_size");
 
-    // argmax_last_axis reduces over the trailing axis, producing [B, seq_len].
+    // The request's token bias first, as classic decode applies it: a model
+    // that suppresses its multimodal placeholder ids (issue #350; Muse
+    // Glimmer, batched since issue #4132) must not let one win a verify
+    // position. An empty bias is a no-op.
+    let biased;
+    let logits = if token_bias.is_empty() {
+        logits
+    } else {
+        biased = crate::sampling::apply_token_bias(logits, token_bias);
+        &*biased
+    };
+    // argmax_last_axis reduces over the trailing axis, producing [B, seq_len];
+    // one contiguous host copy reads every cell.
     let argmax = ffi::argmax_last_axis(logits);
     ffi::eval(&argmax);
-
-    // Materialize per cell. We pay the O(B * seq_len) scalar-extraction
-    // tax once per round; this dominates only at very small batch sizes
-    // (which is exactly the regime this driver targets). A future
-    // optimization could push the per-cell extraction into a single
-    // contiguous copy, but the data must be evaluated anyway.
-    let mut out: Vec<Vec<i32>> = Vec::with_capacity(batch_size as usize);
-    for b in 0..batch_size {
-        let mut row: Vec<i32> = Vec::with_capacity(seq_len as usize);
-        for s in 0..seq_len {
-            let cell = ffi::slice(&argmax, &[b, s], &[b + 1, s + 1]);
-            let scalar = ffi::reshape(&cell, &[]);
-            row.push(ffi::item_i32(&scalar));
-        }
-        out.push(row);
-    }
-    out
+    let flat = super::materialize_argmax_i32_vec(&argmax, (batch_size * seq_len) as usize);
+    flat.chunks(seq_len as usize).map(<[i32]>::to_vec).collect()
 }
 
 /// Round-loop run output for the batched driver.
@@ -695,7 +697,12 @@ impl DFlashBatchedGenerator {
                     })
                     .collect()
             } else {
-                argmax_logits_per_row(logits, batch_size as i32, bs as i32)
+                argmax_logits_per_row(
+                    logits,
+                    batch_size as i32,
+                    bs as i32,
+                    &self.sampler.token_bias,
+                )
             };
 
             // ---- Walk (per-row) ----
@@ -925,6 +932,29 @@ mod tests {
 
     /// All rows accept the full prefix when the drafter matches the
     /// target position-by-position.
+    /// The verify argmax applies the request's token bias before reducing
+    /// (issues #350 and #4132): a suppressed id that holds the raw maximum
+    /// never wins a position, and every cell is read back in row order.
+    #[test]
+    fn argmax_per_row_applies_the_token_bias() {
+        // [2, 2, 3]: token 2 is the raw maximum everywhere except row 1 pos 1.
+        let logits = ffi::from_slice_f32(
+            &[0.0, 1.0, 5.0, 2.0, 0.0, 5.0, 1.0, 0.0, 5.0, 0.0, 3.0, 1.0],
+            &[2, 2, 3],
+        );
+        let none = crate::sampling::TokenBiasMap::new();
+        assert_eq!(
+            argmax_logits_per_row(&logits, 2, 2, &none),
+            vec![vec![2, 2], vec![2, 1]]
+        );
+        let mut suppress = crate::sampling::TokenBiasMap::new();
+        suppress.suppress_tokens(&[2]);
+        assert_eq!(
+            argmax_logits_per_row(&logits, 2, 2, &suppress),
+            vec![vec![1, 0], vec![0, 1]]
+        );
+    }
+
     #[test]
     fn speculative_walk_batched_full_prefix_each_row() {
         let draft = vec![vec![10, 20, 30], vec![40, 50, 60]];

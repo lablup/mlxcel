@@ -486,7 +486,7 @@ fn non_stream_messages(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     crate::server::model_provider::AdmissionNotification::install_expanded_check(
         &mut options,
         prepared.expanded_prompt_check.take(),
@@ -766,7 +766,7 @@ async fn stream_messages(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     crate::server::model_provider::AdmissionNotification::install_expanded_check(
         &mut options,
         prepared.expanded_prompt_check.take(),

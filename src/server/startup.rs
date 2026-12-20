@@ -2512,6 +2512,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
             grammar: None,
             // Warmup is text-only; no image budget to override.
             image_soft_tokens: None,
+            cache_salt_seed: None,
             // Warmup carries no media, so the frame knobs never apply.
             video_num_frames: None,
             video_min_frames: None,
