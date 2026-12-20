@@ -396,7 +396,7 @@ fn muse_glimmer_request_rejects_reserved_video_token() {
         Err(err) => err.to_string(),
     };
 
-    assert!(err.contains("does not support video inputs"));
+    assert!(err.contains("no video was provided"), "{err}");
 }
 
 /// The text-only Muse Glimmer load has no vision tower, so a prompt carrying
@@ -840,6 +840,15 @@ fn muse_glimmer_video_markers_expand_to_timestamped_pair_blocks() {
         mlxcel_core::array_shape(&embeddings.inputs_embeds),
         vec![1, prompt.len() as i32, 8]
     );
+    // Each slot holds its own media's features, in prompt order.
+    let rows = to_vec_f32(&embeddings.inputs_embeds);
+    let row = |at: usize| rows[at * 8..(at + 1) * 8].to_vec();
+    let pair = to_vec_f32(&model.encode_video_pair(&frame(), &frame(), 4, 4).unwrap());
+    let (pixels, grids) = model.preprocess_images(&[tiny_image()]);
+    let image = to_vec_f32(&model.encode_and_fuse_images(&pixels, &grids).unwrap());
+    let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+    assert!(close(&row(4), &pair) && close(&row(8), &pair));
+    assert!(close(&row(12), &image));
 
     // A marker count that does not match the clips is refused, and so is a
     // checkpoint without a video processor.

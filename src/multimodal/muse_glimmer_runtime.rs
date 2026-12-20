@@ -80,7 +80,10 @@ fn reject_muse_glimmer_marker_tokens(
         );
     }
     if has_video {
-        anyhow::bail!("Muse Glimmer VLM does not support video inputs yet");
+        anyhow::bail!(
+            "Muse Glimmer prompt contains a video marker token but no video was provided \
+             (only Glimmer 1.5 takes video)"
+        );
     }
     if image_count == 0 && has_image {
         anyhow::bail!(
@@ -96,6 +99,12 @@ pub(crate) fn prepare_muse_glimmer_vlm_embeddings(
     images: &[DynamicImage],
 ) -> Result<PreparedVlmEmbeddings> {
     reject_muse_glimmer_text_fallback(model, prompt_tokens, images.len())?;
+    // Glimmer 1.5 (the release with a video processor) holds image-only
+    // prompts to the reference's per-prompt image count and pixel limits too
+    // (issue #4131); 1.0 keeps its historical limits.
+    if model.video_processor.is_some() {
+        crate::multimodal::muse_glimmer_video_runtime::check_media_budgets(model, images, &[])?;
+    }
 
     let (pixel_values, image_grid_thw) = model.preprocess_images(images);
     validate_preprocessed_pixels(model, &pixel_values, &image_grid_thw, images.len())?;

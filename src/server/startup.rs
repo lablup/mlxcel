@@ -1404,11 +1404,7 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // (issue #1322).
     // Muse Glimmer 1.5 declares a video processor and takes video natively
     // (issue #4131); 1.0 shares the model type and declares none.
-    let video_native = crate::models::model_type_has_native_video(model_type)
-        || (model_type == ModelType::MuseGlimmerVLM
-            && crate::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
-                model_path,
-            ));
+    let video_native = crate::models::model_has_native_video(model_type, model_path);
     if video_native {
         tracing::info!(
             "model_type={:?}: enabling native video_url content block support",

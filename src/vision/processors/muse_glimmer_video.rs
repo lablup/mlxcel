@@ -100,12 +100,14 @@ impl MuseGlimmerVideoProcessor {
         image: &MuseGlimmerImageProcessor,
     ) -> Result<Option<Self>, String> {
         let path = model_path.join("processor_config.json");
-        let Ok(raw) = mlxcel_core::weights::read_regular_file_bounded(
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = mlxcel_core::weights::read_regular_file_bounded(
             &path,
             mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
-        ) else {
-            return Ok(None);
-        };
+        )
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let parsed: RawConfig = serde_json::from_str(&raw)
             .map_err(|e| format!("Failed to parse processor_config.json: {e}"))?;
         let Some(video) = parsed.video_processor else {
@@ -260,7 +262,11 @@ impl MuseGlimmerVideoProcessor {
 /// Whether the checkpoint at `model_path` declares the Glimmer 1.5 video
 /// processor. An unreadable or invalid one is not video-capable.
 pub fn muse_glimmer_supports_video(model_path: &Path) -> bool {
-    let image = MuseGlimmerImageProcessor::from_vision_config(&Default::default());
+    // The checkpoint's own image processor, as the loader uses it.
+    let Ok(image) = MuseGlimmerImageProcessor::from_model_dir(model_path, &Default::default())
+    else {
+        return false;
+    };
     matches!(
         MuseGlimmerVideoProcessor::from_model_dir(model_path, &image),
         Ok(Some(_))

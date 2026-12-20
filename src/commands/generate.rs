@@ -808,7 +808,8 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
     // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
     ensure!(
         args.generation.video.is_empty()
-            || mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
+            || mlxcel::models::model_has_native_video(
+                mlxcel::models::ModelType::MuseGlimmerVLM,
                 &args.model.model
             ),
         "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
@@ -1224,10 +1225,8 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
         // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
-        Ok(mlxcel::models::ModelType::MuseGlimmerVLM)
-            if mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_supports_video(
-                model_path,
-            ) =>
+        Ok(model_type @ mlxcel::models::ModelType::MuseGlimmerVLM)
+            if mlxcel::models::model_has_native_video(model_type, model_path) =>
         {
             num_videos
         }

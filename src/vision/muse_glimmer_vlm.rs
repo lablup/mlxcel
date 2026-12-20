@@ -125,7 +125,7 @@ impl MuseGlimmerVlmModel {
 
     pub fn reject_video_inputs(&self) -> Result<(), String> {
         Err(format!(
-            "Muse Glimmer VLM does not support video inputs yet; token id {} is reserved only for fail-closed prompt validation",
+            "this Muse Glimmer checkpoint declares no video processor; video token id {} is reserved for Glimmer 1.5 video",
             self.video_token_id
         ))
     }

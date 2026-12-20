@@ -846,7 +846,7 @@ fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
     assert_muse_generate_rejects(
         |args| args.generation.video.push(PathBuf::from("clip.mp4")),
         KVCacheMode::Fp16,
-        "video input",
+        "declares no video processor",
     );
     assert_muse_generate_rejects(|_| {}, KVCacheMode::Turbo4Asym, "INT8/Turbo KV");
     assert_muse_generate_rejects(

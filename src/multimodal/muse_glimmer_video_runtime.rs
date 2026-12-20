@@ -61,9 +61,12 @@ pub(crate) struct MuseGlimmerMediaStats {
     pub video_tokens: usize,
 }
 
-/// Check the per-prompt media counts and resized-pixel budgets.
+/// Check the per-prompt media counts and pixel budgets the way the reference
+/// does (`prompt_preparation.cpp`): still images charge their decoded source
+/// pixels against 16 Mi, and with video every sampled frame's resized pixels
+/// join them against 96 Mi.
 pub(crate) fn check_media_budgets(
-    model: &MuseGlimmerVlmModel,
+    _model: &MuseGlimmerVlmModel,
     images: &[DynamicImage],
     videos: &[(u32, u32, usize)],
 ) -> Result<()> {
@@ -76,14 +79,11 @@ pub(crate) fn check_media_budgets(
         );
     }
     let image_pixels = images.iter().fold(0u64, |acc, image| {
-        let (h, w) = model
-            .image_processor
-            .smart_resize(image.height(), image.width());
-        acc.saturating_add(u64::from(h) * u64::from(w))
+        acc.saturating_add(u64::from(image.height()) * u64::from(image.width()))
     });
     if image_pixels > MAX_IMAGE_PIXELS {
         bail!(
-            "Muse Glimmer images need {image_pixels} resized pixels, above the \
+            "Muse Glimmer images hold {image_pixels} decoded pixels, above the \
              {MAX_IMAGE_PIXELS}-pixel prompt limit; send fewer or smaller images"
         );
     }
@@ -93,8 +93,8 @@ pub(crate) fn check_media_budgets(
     let total = image_pixels.saturating_add(video_pixels);
     if !videos.is_empty() && total > MAX_VIDEO_PIXELS {
         bail!(
-            "Muse Glimmer media need {total} resized pixels with every sampled video frame, \
-             above the {MAX_VIDEO_PIXELS}-pixel prompt limit. Trim or split the clip"
+            "Muse Glimmer media need {total} pixels with every sampled video frame, above \
+             the {MAX_VIDEO_PIXELS}-pixel prompt limit. Trim or split the clip"
         );
     }
     Ok(())
