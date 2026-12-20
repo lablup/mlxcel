@@ -28,7 +28,7 @@
 //! divergent accept, which the verify and finalize already handle.
 use mlxcel_core::drafter::DrafterError;
 use mlxcel_core::generate::SamplingConfig;
-use mlxcel_core::sampling::sample_token_optimized;
+use mlxcel_core::sampling::sample_token_optimized_at;
 use mlxcel_core::speculative::mtp::target::MtpBatchedVerifyOutput;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -131,7 +131,8 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         } else {
             &[]
         };
-        let (token, _) = sample_token_optimized(&logits, sampler, history);
+        // The row's seed is drawn at its prompt length, as alone (#4154).
+        let (token, _) = sample_token_optimized_at(&logits, sampler, history, prompt.len());
         mlxcel_core::eval(&token);
         let bonus = mlxcel_core::item_i32(&token);
 

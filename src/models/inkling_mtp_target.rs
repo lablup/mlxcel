@@ -98,8 +98,12 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
             &[0, shape[1] - 1, 0],
             &[shape[0], shape[1], shape[2]],
         );
-        let (token, adjusted_logits) =
-            mlxcel_core::sampling::sample_token_optimized(&last_logits, sampler, token_history);
+        let (token, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
+            &last_logits,
+            sampler,
+            token_history,
+            prompt_tokens.len(),
+        );
         mlxcel_core::eval(&token);
         let first_bonus = mlxcel_core::item_i32(&token);
         let logprob =
@@ -134,6 +138,7 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         let input = mlxcel_core::from_slice_i32(verify_input, &[1, verify_input.len() as i32]);
         let (logits, hidden_pre, snapshot_tensors, snapshot_scalars) =
@@ -143,7 +148,7 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         } else {
             mlxcel_core::sampling::apply_token_bias(&logits, &sampler.token_bias)
         };
-        let target_tokens = Gemma4MtpTargetAdapter::argmax_per_position(&logits);
+        let target_tokens = Gemma4MtpTargetAdapter::verify_tokens(&logits, sampler, draw_position);
         let target_logprobs =
             Gemma4MtpTargetAdapter::per_position_logprobs(&logits, &target_tokens, logprobs_config);
         VerifyForwardOutput {
@@ -316,9 +321,10 @@ impl MtpTarget for InklingVLMtpTargetAdapter<'_> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
