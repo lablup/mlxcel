@@ -359,6 +359,7 @@ fn draw_row_rejects_rows_that_need_the_host_token() {
             sampling: &sampling,
             token_history: &mut history,
             generated: &mut generated,
+            prompt_len: 0,
             eos: &[super::direct_decode_tests::EOS],
             max_tokens: 8,
             logprobs,

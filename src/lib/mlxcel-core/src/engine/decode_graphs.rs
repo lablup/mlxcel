@@ -34,6 +34,7 @@ use crate::engine::{Engine, EngineError, StepBatch, StepRow, StepRowHooks, fused
 use crate::ffi::MlxArray;
 use crate::generate::LanguageModel;
 use crate::sampling::{FusedSampleParams, TokenBiasMap, batched_fused_sample_tokens};
+use crate::sampling_keyed::KeyedDraw;
 use crate::step_graph::{
     DecodeGraphMode, PendingTokens, StepGraph, StepWalk, capture_error_is_fatal,
 };
@@ -850,6 +851,7 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
+        keyed: &[Option<KeyedDraw>],
         pad_ids: &[SequenceId],
     ) -> Result<Option<GraphSubmit>, EngineError> {
         if !self.decode_graphs.as_ref().is_some_and(|g| g.armed) {
@@ -874,7 +876,7 @@ impl<M: LanguageModel> Engine<M> {
         biases.resize(bucket, &unbiased);
         let tokens = {
             let _key = SampleKeyScope::enter(params);
-            batched_fused_sample_tokens(&logits, params, &biases)
+            batched_fused_sample_tokens(&logits, params, &biases, keyed)
         };
         drop(biases);
         let notes = scope.notes();

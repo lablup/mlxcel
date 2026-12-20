@@ -461,7 +461,7 @@ fn sampled_step(
     let unbiased = TokenBiasMap::default();
     let tokens = {
         let _key = SampleKeyScope::enter(params);
-        batched_fused_sample_tokens(&logits, params, &[&unbiased; ROWS])
+        batched_fused_sample_tokens(&logits, params, &[&unbiased; ROWS], &[])
     };
     graphs.run(&tokens, ROWS, 0)
 }

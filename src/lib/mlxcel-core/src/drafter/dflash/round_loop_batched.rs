@@ -679,11 +679,17 @@ impl DFlashBatchedGenerator {
                             &[r as i32, 0, 0],
                             &[r as i32 + 1, bs as i32, vocab],
                         );
+                        // Row 0 follows the prompt, the first bonus and
+                        // the row's emitted tokens (#4135).
+                        let base_position = prompt_tokens_per_row
+                            .get(r)
+                            .map(|prompt| prompt.len() + 1 + tokens_out[r].len());
                         super::sampled_verify::sample_verify_rows(
                             &row_logits,
                             &draft_tokens_per_row[r],
                             &self.sampler,
                             history,
+                            base_position,
                         )
                         .0
                     })

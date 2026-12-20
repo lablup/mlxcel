@@ -1094,7 +1094,12 @@ where
         &[logits_shape[0], last_row + 1, vocab],
     );
     let (first_bonus_arr, first_bonus_adjusted_logits) =
-        mlxcel_core::sampling::sample_token_optimized(&last_logits, sampling, token_history);
+        mlxcel_core::sampling::sample_token_optimized_at(
+            &last_logits,
+            sampling,
+            token_history,
+            prompt_tokens.len(),
+        );
     mlxcel_core::eval(&first_bonus_arr);
     let first_bonus = mlxcel_core::item_i32(&first_bonus_arr);
     let first_bonus_lp = mlxcel_core::sampling::compute_logprobs(
@@ -1140,6 +1145,7 @@ where
     );
     // A sampled verify row reads the history classic decode would (#3436).
     generator.set_token_history(token_history.to_vec());
+    generator.set_prompt_len(prompt_tokens.len());
     generator.set_first_context_start(first_context_start);
     let result = generator.run(
         target,

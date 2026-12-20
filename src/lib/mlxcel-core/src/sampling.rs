@@ -376,11 +376,31 @@ pub fn sample_token_optimized(
 
 /// Sample the first token of each speculative row from its last prefill logits.
 /// Use the original, unpadded prompts for penalties; otherwise keep the fused draw.
+///
+/// A seeded, unfiltered sampler draws each row's keyed noise at the row's
+/// prompt length (#4135), the position plain decode samples its first token
+/// at; the rows are built lazily and read back with one evaluation.
 pub fn sample_seed_rows(
     logits: &MlxArray,
     sampler: &SamplingConfig,
     prompts: &[Vec<i32>],
 ) -> Vec<i32> {
+    if !sampler.needs_token_history()
+        && crate::sampling_keyed::KeyedDraw::for_row(sampler, 0).is_some()
+    {
+        let tokens: Vec<UniquePtr<MlxArray>> = prompts
+            .iter()
+            .enumerate()
+            .map(|(row, prompt)| {
+                let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
+                sample_token_optimized_at(&logits, sampler, &[], prompt.len()).0
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = tokens.iter().map(|t| &**t).collect();
+        let tokens = crate::ops::concatenate_many(&refs, 0);
+        ffi::eval(&tokens);
+        return crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len());
+    }
     if !sampler.needs_token_history() {
         let (tokens, _) = sample_token_optimized(logits, sampler, &[]);
         ffi::eval(&tokens);
@@ -391,7 +411,7 @@ pub fn sample_seed_rows(
         .enumerate()
         .map(|(row, prompt)| {
             let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
-            let (token, _) = sample_token_optimized(&logits, sampler, prompt);
+            let (token, _) = sample_token_optimized_at(&logits, sampler, prompt, prompt.len());
             ffi::item_i32(&token)
         })
         .collect()
@@ -449,7 +469,29 @@ fn sample_token_optimized_core(
     state: Option<&mut SamplerState>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     let (token, adjusted, _probs) =
-        sample_token_optimized_core_full(logits, config, token_history, state, false)
+        sample_token_optimized_core_full(logits, config, token_history, state, false, None)
+            .unwrap_or_else(|e| panic!("sampler host read failed: {e}"));
+    (token, adjusted)
+}
+
+/// [`sample_token_optimized`] for the token at absolute `position` of its
+/// sequence (prompt length plus generated index): a seeded, unfiltered config
+/// draws seed-and-position keyed noise ([`crate::sampling_keyed`]) instead of
+/// the global key sequence, so the token does not depend on batching or a
+/// speculative round's draft count. Every other config samples exactly as
+/// [`sample_token_optimized`] does.
+///
+/// Used by: the DFlash sampled verify rows, [`sample_seed_rows`], the MTP
+/// targets' per-position verify draws
+pub fn sample_token_optimized_at(
+    logits: &MlxArray,
+    config: &SamplingConfig,
+    token_history: &[i32],
+    position: usize,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let keyed = crate::sampling_keyed::KeyedDraw::for_row(config, position);
+    let (token, adjusted, _probs) =
+        sample_token_optimized_core_full(logits, config, token_history, None, false, keyed)
             .unwrap_or_else(|e| panic!("sampler host read failed: {e}"));
     (token, adjusted)
 }
@@ -488,6 +530,7 @@ fn sample_token_optimized_core_full(
     token_history: &[i32],
     mut state: Option<&mut SamplerState>,
     want_distribution: bool,
+    keyed: Option<crate::sampling_keyed::KeyedDraw>,
 ) -> Result<SampleWithOptionalDistribution, String> {
     if config.effective_mirostat() != 0 {
         return mirostat_sample_core(logits, config, state, want_distribution);
@@ -510,6 +553,20 @@ fn sample_token_optimized_core_full(
     }
 
     let last_logits = preprocess_logits_for_sampling(logits, config, token_history, state);
+
+    // A keyed draw (#4135) only exists for an unfiltered config, which has no
+    // XTC gate, so the reported distribution below is the one it samples.
+    if let Some(draw) = keyed.filter(|_| crate::sampling_keyed::keyed_draw_eligible(config)) {
+        let keys = crate::sampling_keyed::single_key(draw);
+        let token = crate::sampling_keyed::keyed_gumbel_tokens(
+            &ffi::slice_last_logits(&last_logits),
+            config.temperature,
+            &keys,
+        );
+        let probs =
+            want_distribution.then(|| fused_sample_probs_dispatch(&last_logits, config, None));
+        return Ok((token, last_logits, probs));
+    }
 
     let gate = xtc_gate_draw(config);
     let token = fused_sample_dispatch(&last_logits, config, gate.as_deref());
@@ -540,7 +597,7 @@ pub fn sample_token_with_state_and_distribution(
     UniquePtr<MlxArray>,
     UniquePtr<MlxArray>,
 ) {
-    try_sample_token_with_state_and_distribution(logits, config, token_history, state)
+    try_sample_token_with_state_and_distribution(logits, config, token_history, state, None)
         .unwrap_or_else(|e| panic!("sampler host read failed: {e}"))
 }
 
@@ -550,10 +607,17 @@ pub fn try_sample_token_with_state_and_distribution(
     config: &SamplingConfig,
     token_history: &[i32],
     state: &mut Option<SamplerState>,
+    keyed: Option<crate::sampling_keyed::KeyedDraw>,
 ) -> Result<SampleWithDistribution, String> {
     ensure_sampler_state(config, state);
-    let (token, adjusted, probs) =
-        sample_token_optimized_core_full(logits, config, token_history, state.as_mut(), true)?;
+    let (token, adjusted, probs) = sample_token_optimized_core_full(
+        logits,
+        config,
+        token_history,
+        state.as_mut(),
+        true,
+        keyed,
+    )?;
     let probs = probs.expect("want_distribution returns a distribution on every path");
     Ok((token, adjusted, probs))
 }
@@ -564,10 +628,17 @@ pub fn try_sample_token_optimized_with_state(
     config: &SamplingConfig,
     token_history: &[i32],
     state: &mut Option<SamplerState>,
+    keyed: Option<crate::sampling_keyed::KeyedDraw>,
 ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
     ensure_sampler_state(config, state);
-    let (token, adjusted, _) =
-        sample_token_optimized_core_full(logits, config, token_history, state.as_mut(), false)?;
+    let (token, adjusted, _) = sample_token_optimized_core_full(
+        logits,
+        config,
+        token_history,
+        state.as_mut(),
+        false,
+        keyed,
+    )?;
     Ok((token, adjusted))
 }
 
@@ -1155,7 +1226,7 @@ pub fn batched_fused_sample_with_bias(
     params: &FusedSampleParams,
     biases: &[&TokenBiasMap],
 ) -> Vec<i32> {
-    token_ids_to_host(&batched_fused_sample_tokens(logits, params, biases))
+    token_ids_to_host(&batched_fused_sample_tokens(logits, params, biases, &[]))
 }
 
 /// The device half of [`batched_fused_sample_with_bias`]: the lazy `[B]`
@@ -1165,10 +1236,15 @@ pub fn batched_fused_sample_with_bias(
 ///
 /// Used by: [`batched_fused_sample_with_bias`], `Engine::step` (fused branch),
 /// `Engine::submit`
+///
+/// `keyed[r]` is row `r`'s seed-and-position keyed draw (#4135), `None` for a
+/// row on the shared fused draw; pass an empty slice when no row is keyed,
+/// which adds no graph node. Rows past `keyed.len()` are pad rows.
 pub fn batched_fused_sample_tokens(
     logits: &MlxArray,
     params: &FusedSampleParams,
     biases: &[&TokenBiasMap],
+    keyed: &[Option<crate::sampling_keyed::KeyedDraw>],
 ) -> UniquePtr<MlxArray> {
     // [B, 1, vocab] -> [B, vocab]; a 2-D input is returned unchanged.
     let last_logits = ffi::slice_last_logits(logits);
@@ -1178,15 +1254,17 @@ pub fn batched_fused_sample_tokens(
     // Row filters (top-n-sigma) apply to the whole [B, vocab] batch before the
     // single fused dispatch; a no-op when every filter is disabled.
     let last_logits = apply_row_filters(last_logits, params);
-    let tokens = ffi::fused_sample(
-        &last_logits,
-        params.temperature,
-        params.top_k,
-        params.top_p,
-        params.min_p,
-    );
-    crate::sampling_dispatch::report_sampling_dispatch();
-    tokens
+    crate::sampling_keyed::keyed_batch_tokens(&last_logits, params, keyed, || {
+        let tokens = ffi::fused_sample(
+            &last_logits,
+            params.temperature,
+            params.top_k,
+            params.top_p,
+            params.min_p,
+        );
+        crate::sampling_dispatch::report_sampling_dispatch();
+        tokens
+    })
 }
 
 /// Copy a 1-D `[B]` token-id array to host as `Vec<i32>` with a single

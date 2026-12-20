@@ -41,6 +41,7 @@ use crate::cache::{
 use crate::decode_finish::FinishCause;
 use crate::generate::LanguageModel;
 use crate::sampling::{FusedSampleParams, TokenBiasMap, batched_fused_sample_tokens};
+use crate::sampling_keyed::KeyedDraw;
 use crate::{MlxArray, UniquePtr};
 
 pub mod decode_graphs;
@@ -63,8 +64,8 @@ pub use prefill::{PrefillOutcome, PrefillStep, piece_input, trim_padded_prefill}
 use rows::fail_batch;
 pub use rows::{
     FusedRowGate, RowError, RowOutcome, StepRow, StepRowHooks, finish_row, fused_params,
-    row_biases, row_logits, sample_and_finish, sample_and_finish_row, shared_fused_params,
-    tokens_to_host, try_tokens_to_host,
+    row_biases, row_keyed_draws, row_logits, sample_and_finish, sample_and_finish_row,
+    shared_fused_params, tokens_to_host, try_tokens_to_host,
 };
 pub use speculative::{SpeculativeRounds, SpeculativeRun, SpeculativeRunError};
 pub use verify_round::{VerifyRound, token_only_rounds_unsupported};
@@ -348,9 +349,11 @@ impl<M: LanguageModel> Engine<M> {
         let unbiased = TokenBiasMap::default();
         let mut biases = row_biases(rows);
         biases.resize(rows.len() + pad_ids.len(), &unbiased);
+        // Pad rows carry no keyed draw: their tokens are dropped.
+        let keyed = row_keyed_draws(rows);
         let tokens = {
             let _key = decode_graphs::SampleKeyScope::enter(params);
-            batched_fused_sample_tokens(&logits, params, &biases)
+            batched_fused_sample_tokens(&logits, params, &biases, &keyed)
         };
         drop(biases);
         let bucket = rows.len() + pad_ids.len();
@@ -393,13 +396,18 @@ impl<M: LanguageModel> Engine<M> {
     /// appends with [`Engine::unwind_appends`] when it tears the step down,
     /// including after an `Err`: an [`EngineError::Eval`] leaves the
     /// speculative appends in place.
+    ///
+    /// `keyed` holds each row's seed-and-position keyed draw (#4135) at the
+    /// position this step samples, which a caller with a step in flight
+    /// counts past its uncommitted token; empty when no row is keyed.
     pub fn submit(
         &mut self,
         batch: &StepBatch<'_>,
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
+        keyed: &[Option<KeyedDraw>],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
-        self.submit_padded(batch, params, biases, &[])
+        self.submit_padded(batch, params, biases, keyed, &[])
     }
 
     /// [`Engine::submit`] with the forward padded by `pad_ids` (issue
@@ -412,6 +420,7 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
+        keyed: &[Option<KeyedDraw>],
         pad_ids: &[SequenceId],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
         let logits = {
@@ -426,7 +435,7 @@ impl<M: LanguageModel> Engine<M> {
         } else {
             None
         };
-        let tokens = batched_fused_sample_tokens(&logits, params, biases);
+        let tokens = batched_fused_sample_tokens(&logits, params, biases, keyed);
         let submitted = crate::eval_faults::check(crate::eval_faults::FaultPoint::Submit)
             .map_err(EngineError::Eval)
             .and_then(|()| schedule(&tokens));
@@ -484,10 +493,11 @@ impl<M: LanguageModel> Engine<M> {
             )));
         }
         let snapshot = row.sampler.feedback_snapshot();
+        let position = row.next_position(0);
         let result = (|| {
             let draw = row
                 .sampler
-                .draw_and_accept(logits, row.sampling, row.token_history)
+                .draw_and_accept(logits, row.sampling, row.token_history, position)
                 .map_err(EngineError::Eval)?;
             crate::eval_faults::check(crate::eval_faults::FaultPoint::Draw)
                 .map_err(EngineError::Eval)?;
@@ -761,3 +771,8 @@ mod verify_round_tests;
 
 #[cfg(test)]
 mod eval_fault_tests;
+
+// Batch, pipeline and draft-count invariance of a seeded row's keyed draw
+// (#4135).
+#[cfg(test)]
+mod keyed_draw_tests;

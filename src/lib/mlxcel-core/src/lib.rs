@@ -4208,6 +4208,11 @@ mod ffi {
             key: *const MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        /// Raw uint32 words `[rows, cols]` with one key per row: `keys` is
+        /// `[rows, 2]` uint32, row `r` is drawn from key `r` alone with the
+        /// column as its counter, independent of `rows` (issue #4135).
+        fn random_bits_row_keys(keys: &MlxArray, cols: i32) -> UniquePtr<MlxArray>;
+
         /// Gumbel random samples
         unsafe fn random_gumbel(
             shape: &[i32],
@@ -5346,6 +5351,11 @@ pub mod sampling;
 // The one per-row sampling step and its sampler-state lifecycle, shared by the
 // CLI decode loops and the server scheduler (#2169, ADR 0007).
 pub mod sampling_row_step;
+
+// Seed-and-position keyed Gumbel noise for batch-invariant seeded sampling
+// (#4135): a seeded, unfiltered row draws noise keyed by (seed, position,
+// token id) instead of the global key sequence.
+pub mod sampling_keyed;
 
 // The one token-bias composition (request bias, language bias, output
 // suppression) the CLI and the server both call once per request (#2169).
