@@ -460,7 +460,7 @@ fn sampled_step(
     note_params(params);
     let unbiased = TokenBiasMap::default();
     let tokens = {
-        let _key = SampleKeyScope::enter(params);
+        let _key = SampleKeyScope::enter(params, &[]);
         batched_fused_sample_tokens(&logits, params, &[&unbiased; ROWS], &[])
     };
     graphs.run(&tokens, ROWS, 0)
@@ -514,6 +514,101 @@ fn a_sampled_step_replays_with_a_fresh_key_each_step() {
         assert!(
             distinct.len() >= 6,
             "{sampler:?}: the key did not change: {replayed:?}"
+        );
+    }
+    assert_eq!(buffers.stats().unevaluated, 0);
+}
+
+/// [`sampled_step`] with per-row keyed draws (#4135): the keys and the
+/// keyed-row mask are staged like the token ids.
+fn keyed_step(
+    graphs: &mut DecodeGraphs,
+    buffers: &StepInputBuffers,
+    params: &FusedSampleParams,
+    keyed: &[Option<KeyedDraw>],
+) -> Result<Vec<i32>, String> {
+    let _inputs = buffers.begin_step().expect("begin step");
+    let _scope = StructureScope::enter();
+    let logits =
+        crate::step_inputs::stage_f32(&[0.0f32; ROWS * VOCAB], &[ROWS as i32, VOCAB as i32]);
+    note_params(params);
+    let unbiased = TokenBiasMap::default();
+    let tokens = {
+        let _key = SampleKeyScope::enter(params, keyed);
+        batched_fused_sample_tokens(&logits, params, &[&unbiased; ROWS], keyed)
+    };
+    graphs.run(&tokens, ROWS, 0)
+}
+
+/// A replayed keyed step draws with the keys staged for that step, not the
+/// captured step's (#4135): each keyed row's token equals its standalone
+/// keyed draw at that step's position, and the replay matches the eager
+/// steps, with every row keyed and with keyed and unkeyed rows mixed.
+#[test]
+fn a_keyed_step_replays_with_each_steps_own_keys() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let params = FusedSampleParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_n_sigma: 0.0,
+        p_less: false,
+        typical_p: 1.0,
+    };
+    let draws = |step: usize, mixed: bool| -> Vec<Option<KeyedDraw>> {
+        (0..ROWS)
+            .map(|r| {
+                (!mixed || r % 2 == 0).then_some(KeyedDraw {
+                    seed: 40 + r as u64,
+                    position: 100 + step as u64,
+                })
+            })
+            .collect()
+    };
+    for mixed in [false, true] {
+        let run = |mode: DecodeGraphMode| {
+            ffi::random_seed(3650);
+            let mut graphs = DecodeGraphs::new(mode, None);
+            let tokens: Vec<Vec<i32>> = (0..8)
+                .map(|s| {
+                    keyed_step(&mut graphs, &buffers, &params, &draws(s, mixed))
+                        .expect("keyed step")
+                })
+                .collect();
+            (tokens, graphs.stats())
+        };
+        let (replayed, stats) = run(DecodeGraphMode::Replay);
+        assert_eq!(
+            (stats.captures, stats.replays),
+            (1, 6),
+            "mixed={mixed}: {stats:?}"
+        );
+        let (eager, _) = run(DecodeGraphMode::Structure);
+        assert_eq!(replayed, eager, "mixed={mixed}: replay against eager");
+        let flat = ffi::zeros(&[1, VOCAB as i32], crate::dtype::FLOAT32);
+        for (s, tokens) in replayed.iter().enumerate() {
+            for (r, draw) in draws(s, mixed).iter().enumerate() {
+                let Some(draw) = draw else { continue };
+                let alone = crate::sampling_keyed::keyed_gumbel_tokens(
+                    &flat,
+                    params.temperature,
+                    &crate::sampling_keyed::single_key(*draw),
+                );
+                ffi::eval(&alone);
+                let alone = crate::engine::tokens_to_host(&alone).expect("keyed draw on host");
+                assert_eq!(
+                    tokens[r], alone[0],
+                    "mixed={mixed} step {s} row {r}: the replay used another step's key"
+                );
+            }
+        }
+        let row0: std::collections::HashSet<_> = replayed.iter().map(|t| t[0]).collect();
+        assert!(
+            row0.len() >= 5,
+            "mixed={mixed}: the keyed row repeats across positions: {replayed:?}"
         );
     }
     assert_eq!(buffers.stats().unevaluated, 0);

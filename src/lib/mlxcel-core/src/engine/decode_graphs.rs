@@ -746,14 +746,17 @@ pub fn greedy_draw(params: &FusedSampleParams) -> bool {
 /// step never replayed. Here the key is the next word of the host key stream
 /// ([`crate::ffi::next_sample_key`], reseeded by `random_seed`), staged into
 /// the step-input buffer like the token ids, so the graph reads a fresh key
-/// at the same address on every replay. Greedy draws stage nothing.
+/// at the same address on every replay. Greedy draws stage nothing, and
+/// neither does a step whose every row draws seed-and-position keyed noise
+/// (#4135): no sampler would read the staged key, which would then be left
+/// unevaluated.
 ///
 /// Used by: `Engine::graph_step`, `Engine::submit_graph_padded`
 pub(crate) struct SampleKeyScope(bool);
 
 impl SampleKeyScope {
-    pub(crate) fn enter(params: &FusedSampleParams) -> Self {
-        if greedy_draw(params) {
+    pub(crate) fn enter(params: &FusedSampleParams, keyed: &[Option<KeyedDraw>]) -> Self {
+        if greedy_draw(params) || crate::sampling_keyed::every_row_keyed(params, keyed) {
             return Self(false);
         }
         let word = crate::ffi::next_sample_key();
@@ -875,7 +878,7 @@ impl<M: LanguageModel> Engine<M> {
         let mut biases = biases.to_vec();
         biases.resize(bucket, &unbiased);
         let tokens = {
-            let _key = SampleKeyScope::enter(params);
+            let _key = SampleKeyScope::enter(params, keyed);
             batched_fused_sample_tokens(&logits, params, &biases, keyed)
         };
         drop(biases);

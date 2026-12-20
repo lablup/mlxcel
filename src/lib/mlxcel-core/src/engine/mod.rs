@@ -352,7 +352,7 @@ impl<M: LanguageModel> Engine<M> {
         // Pad rows carry no keyed draw: their tokens are dropped.
         let keyed = row_keyed_draws(rows);
         let tokens = {
-            let _key = decode_graphs::SampleKeyScope::enter(params);
+            let _key = decode_graphs::SampleKeyScope::enter(params, &keyed);
             batched_fused_sample_tokens(&logits, params, &biases, &keyed)
         };
         drop(biases);

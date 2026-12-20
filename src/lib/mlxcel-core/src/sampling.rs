@@ -377,30 +377,18 @@ pub fn sample_token_optimized(
 /// Sample the first token of each speculative row from its last prefill logits.
 /// Use the original, unpadded prompts for penalties; otherwise keep the fused draw.
 ///
-/// A seeded, unfiltered sampler draws each row's keyed noise at the row's
-/// prompt length (#4135), the position plain decode samples its first token
-/// at; the rows are built lazily and read back with one evaluation.
+/// Always the unkeyed draw: the MTP targets call this, and their verify rows
+/// still read the global key sequence, so keying only the seed bonus would mix
+/// two schemes inside one request. [`sample_seed_rows_keyed`] is the keyed
+/// variant for the DFlash burst.
+///
+/// Used by: the batched Gemma 4 MTP target seed, [`sample_seed_rows_keyed`]
+/// (rows outside the keyed scope)
 pub fn sample_seed_rows(
     logits: &MlxArray,
     sampler: &SamplingConfig,
     prompts: &[Vec<i32>],
 ) -> Vec<i32> {
-    if !sampler.needs_token_history()
-        && crate::sampling_keyed::KeyedDraw::for_row(sampler, 0).is_some()
-    {
-        let tokens: Vec<UniquePtr<MlxArray>> = prompts
-            .iter()
-            .enumerate()
-            .map(|(row, prompt)| {
-                let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
-                sample_token_optimized_at(&logits, sampler, &[], prompt.len()).0
-            })
-            .collect();
-        let refs: Vec<&MlxArray> = tokens.iter().map(|t| &**t).collect();
-        let tokens = crate::ops::concatenate_many(&refs, 0);
-        ffi::eval(&tokens);
-        return crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len());
-    }
     if !sampler.needs_token_history() {
         let (tokens, _) = sample_token_optimized(logits, sampler, &[]);
         ffi::eval(&tokens);
@@ -411,10 +399,41 @@ pub fn sample_seed_rows(
         .enumerate()
         .map(|(row, prompt)| {
             let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
-            let (token, _) = sample_token_optimized_at(&logits, sampler, prompt, prompt.len());
+            let (token, _) = sample_token_optimized(&logits, sampler, prompt);
             ffi::item_i32(&token)
         })
         .collect()
+}
+
+/// [`sample_seed_rows`] for a burst whose verify rows draw keyed noise: a
+/// seeded, unfiltered sampler draws each row's seed bonus at the row's prompt
+/// length (#4135), the position plain decode samples its first token at. The
+/// rows are built lazily and read back with one evaluation. Every other
+/// sampler takes [`sample_seed_rows`] unchanged.
+///
+/// Used by: the batched DFlash burst (`dflash_target`)
+pub fn sample_seed_rows_keyed(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    prompts: &[Vec<i32>],
+) -> Vec<i32> {
+    if crate::sampling_keyed::KeyedDraw::for_row(sampler, 0).is_none() {
+        return sample_seed_rows(logits, sampler, prompts);
+    }
+    let history_free = !sampler.needs_token_history();
+    let tokens: Vec<UniquePtr<MlxArray>> = prompts
+        .iter()
+        .enumerate()
+        .map(|(row, prompt)| {
+            let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
+            let history: &[i32] = if history_free { &[] } else { prompt };
+            sample_token_optimized_at(&logits, sampler, history, prompt.len()).0
+        })
+        .collect();
+    let refs: Vec<&MlxArray> = tokens.iter().map(|t| &**t).collect();
+    let tokens = crate::ops::concatenate_many(&refs, 0);
+    ffi::eval(&tokens);
+    crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len())
 }
 
 /// Incremental-state variant of [`sample_token_optimized`].
@@ -481,8 +500,8 @@ fn sample_token_optimized_core(
 /// speculative round's draft count. Every other config samples exactly as
 /// [`sample_token_optimized`] does.
 ///
-/// Used by: the DFlash sampled verify rows, [`sample_seed_rows`], the MTP
-/// targets' per-position verify draws
+/// Used by: the DFlash sampled verify rows and first bonus (CLI and server),
+/// [`sample_seed_rows_keyed`], the pipeline CLI decode loop
 pub fn sample_token_optimized_at(
     logits: &MlxArray,
     config: &SamplingConfig,

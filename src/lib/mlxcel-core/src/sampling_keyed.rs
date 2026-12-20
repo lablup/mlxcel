@@ -163,6 +163,15 @@ pub(crate) fn single_key(draw: KeyedDraw) -> UniquePtr<MlxArray> {
     ffi::from_slice_u32(&draw.key_words(), &[1, 2])
 }
 
+/// Whether every row of a fused step draws keyed noise, so
+/// [`keyed_batch_tokens`] never builds the unkeyed draw and the step needs no
+/// key from the global sequence.
+///
+/// Used by: [`keyed_batch_tokens`], `SampleKeyScope::enter` (decode graphs)
+pub(crate) fn every_row_keyed(params: &FusedSampleParams, keyed: &[Option<KeyedDraw>]) -> bool {
+    params_unfiltered(params) && !keyed.is_empty() && keyed.iter().all(Option::is_some)
+}
+
 /// Tokens `[B]` for a fused batch in which some rows draw keyed noise.
 ///
 /// `keyed[r]` is row `r`'s keyed draw, `None` for a row that keeps the
@@ -199,7 +208,7 @@ pub(crate) fn keyed_batch_tokens(
     let staged = crate::step_inputs::stage_i32(&words, &[rows as i32, 2]);
     let keys = ffi::view(&staged, dtype::UINT32);
     let drawn = keyed_gumbel_tokens(logits, params.temperature, &keys);
-    if keyed.iter().all(Option::is_some) {
+    if every_row_keyed(params, keyed) {
         return drawn;
     }
     let mask: Vec<i32> = (0..rows)

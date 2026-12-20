@@ -1337,7 +1337,7 @@ where
         &[logits_shape[0], last_pos + 1, vocab],
     );
     let first_bonus_per_row =
-        mlxcel_core::sampling::sample_seed_rows(&last_logits, sampling, prompts);
+        mlxcel_core::sampling::sample_seed_rows_keyed(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
     let prefill_end = Instant::now();
 
