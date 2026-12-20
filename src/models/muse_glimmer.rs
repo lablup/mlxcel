@@ -92,7 +92,9 @@ impl MuseGlimmerTextModel {
     ) -> UniquePtr<MlxArray> {
         let mut h = match input_embeddings {
             Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
-            None => self.embed_input_ids(input_ids),
+            None => self
+                .numerics
+                .residual_input(self.embed_input_ids(input_ids)),
         };
         for (idx, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, &mut caches[idx], mask);
@@ -166,10 +168,12 @@ impl MuseGlimmerTextModel {
             config.group_size(),
             config.bits(),
         )?;
-        // 1.5 rounds the FP32 embedding lookup once, to the residual dtype.
+        // 1.5 rounds the normed FP32 embedding lookup once to BF16, as the
+        // reference's `embed_text` does even when the residual stream is FP32
+        // (`residual_input` then upcasts it).
         let numerics = config.numerics;
         let embed_norm =
-            MuseRmsNorm::no_weight_rounded(config.rms_norm_eps, numerics.post_norm_dtype());
+            MuseRmsNorm::no_weight_rounded(config.rms_norm_eps, numerics.pre_norm_dtype());
         let sliding_cache_window = config.validated_sliding_window()?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {

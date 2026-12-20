@@ -14,7 +14,9 @@
 
 use super::muse_glimmer_cache::MuseLayerCache;
 use super::muse_glimmer_config::MuseGlimmerTextConfig;
-use super::muse_glimmer_numerics::{MuseLinear, MuseNumerics, fractional_q4_qdq, swiglu_fp32};
+use super::muse_glimmer_numerics::{
+    MuseLinear, MuseNumerics, fractional_q4_qdq, fractional_q4_qdq_rotary_halves, swiglu_fp32,
+};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -214,7 +216,11 @@ impl MuseGlimmerAttention {
         };
 
         let (k, v) = match self.kv_fq4_group_size {
-            Some(group) => (fractional_q4_qdq(&k, group), fractional_q4_qdq(&v, group)),
+            // K groups as the reference's interleaved Q/K rows do.
+            Some(group) => (
+                fractional_q4_qdq_rotary_halves(&k, group),
+                fractional_q4_qdq(&v, group),
+            ),
             None => (k, v),
         };
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);

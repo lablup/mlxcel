@@ -210,6 +210,46 @@ pub fn fractional_q4_qdq(x: &MlxArray, group_size: i32) -> UniquePtr<MlxArray> {
     )
 }
 
+/// [`fractional_q4_qdq`] of keys in the half-split RoPE layout, grouped as the
+/// reference groups them in its interleaved layout.
+///
+/// The reference converter interleaves every layer's Q/K projection rows
+/// (`interleave_rotary_rows`: rotary pair `i` sits at dims `2i` and `2i + 1`),
+/// including the NoPE global layers, so its K round trip groups `group_size`
+/// contiguous interleaved dims: rotary pairs `[g * group_size / 2, (g + 1) *
+/// group_size / 2)`. mlxcel keeps the checkpoint's half-split layout (pair `i`
+/// at dims `i` and `i + head_dim / 2`), where those pairs are two runs of
+/// `group_size / 2` dims, one in each half. This gathers each reference group,
+/// round-trips it, and scatters it back; V keeps [`fractional_q4_qdq`], since
+/// the converter does not permute V.
+///
+/// # Panics
+///
+/// When `group_size` is not a positive even divisor of the last axis.
+pub fn fractional_q4_qdq_rotary_halves(x: &MlxArray, group_size: i32) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    let last = shape.last().copied().unwrap_or(0);
+    assert!(
+        group_size > 0 && group_size % 2 == 0 && last % group_size == 0,
+        "fractional_q4_qdq_rotary_halves: group size {group_size} must be an even divisor of \
+         the last axis {last}"
+    );
+    let lead = shape.len() - 1;
+    let mut halves = shape[..lead].to_vec();
+    halves.extend([2, last / group_size, group_size / 2]);
+    // Swap the half axis with the group axis: [..., 2, G, g/2] <-> [..., G, 2, g/2].
+    let mut axes: Vec<i32> = (0..lead as i32).collect();
+    axes.extend([lead as i32 + 1, lead as i32, lead as i32 + 2]);
+    let grouped = mlxcel_core::transpose_axes(&mlxcel_core::reshape(x, &halves), &axes);
+    let mut grouped_shape = shape[..lead].to_vec();
+    grouped_shape.extend([last / group_size, 2, group_size / 2]);
+    let flat = mlxcel_core::reshape(&grouped, &shape);
+    let out = mlxcel_core::reshape(&fractional_q4_qdq(&flat, group_size), &grouped_shape);
+    // The swap is its own inverse.
+    let back = mlxcel_core::transpose_axes(&out, &axes);
+    mlxcel_core::reshape(&back, &shape)
+}
+
 /// SwiGLU in FP32 with one rounding: `(g * sigmoid(g) * up)` with `g` and
 /// `up` upcast, rounded once to the gate's dtype.
 pub fn swiglu_fp32(gate: &MlxArray, up: &MlxArray) -> UniquePtr<MlxArray> {

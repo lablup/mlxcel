@@ -162,6 +162,43 @@ fn fractional_q4_qdq_matches_the_reference_formula_per_group() {
 }
 
 #[test]
+fn key_qdq_groups_rotary_pairs_as_the_interleaved_reference_does() {
+    let _guard = mlx_test_guard();
+    const HEAD_DIM: usize = 128;
+    let data = values(3 * HEAD_DIM, 13, 2.0);
+    let input: Vec<f32> = data.iter().map(|&v| bf16(v)).collect();
+    let x = mlxcel_core::astype(
+        &mlxcel_core::from_slice_f32(&data, &[1, 1, 3, HEAD_DIM as i32]),
+        BFLOAT16,
+    );
+    let out = fractional_q4_qdq_rotary_halves(&x, 32);
+    assert_eq!(
+        mlxcel_core::array_shape(&out),
+        vec![1, 1, 3, HEAD_DIM as i32]
+    );
+    assert_eq!(mlxcel_core::array_dtype(&out), BFLOAT16);
+    let got = to_vec_f32(&out);
+
+    // The reference: interleave each half-split row (`interleave_rotary_rows`:
+    // half-split dim `half * 64 + i` goes to `2 * i + half`), round-trip
+    // contiguous groups of 32, and map back.
+    let half = HEAD_DIM / 2;
+    let mut want = Vec::with_capacity(input.len());
+    for row in input.chunks(HEAD_DIM) {
+        let mut interleaved = vec![0f32; HEAD_DIM];
+        for (dim, &v) in row.iter().enumerate() {
+            interleaved[2 * (dim % half) + dim / half] = v;
+        }
+        let qdq: Vec<f32> = interleaved.chunks(32).flat_map(host_fq4_qdq).collect();
+        want.extend((0..HEAD_DIM).map(|dim| bf16(qdq[2 * (dim % half) + dim / half])));
+    }
+    assert_eq!(got, want);
+    // The half-split grouping is a different round trip.
+    let contiguous = fractional_q4_qdq(&x, 32);
+    assert_ne!(to_vec_f32(&contiguous), want);
+}
+
+#[test]
 fn swiglu_fp32_rounds_once() {
     let _guard = mlx_test_guard();
     let gate = values(64, 3, 4.0);

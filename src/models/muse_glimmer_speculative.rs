@@ -173,7 +173,9 @@ impl MuseGlimmerTextModel {
         caches: &mut [MuseCache],
         capture_layer_ids: &[usize],
     ) -> VerifyOutput {
-        let mut h = self.embed_input_ids(input_ids);
+        let mut h = self
+            .numerics
+            .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
