@@ -82,6 +82,7 @@ pub(crate) fn kv_cache_mode_to_i32(mode: KVCacheMode) -> i32 {
         KVCacheMode::Turbo4 => 4,
         KVCacheMode::Turbo4Delegated => 5,
         KVCacheMode::Fp8E4m3 => 6,
+        KVCacheMode::Q4 => 7,
     }
 }
 
@@ -98,6 +99,7 @@ pub(crate) fn kv_cache_mode_from_i32(tag: i32) -> Result<KVCacheMode, String> {
         4 => Ok(KVCacheMode::Turbo4),
         5 => Ok(KVCacheMode::Turbo4Delegated),
         6 => Ok(KVCacheMode::Fp8E4m3),
+        7 => Ok(KVCacheMode::Q4),
         other => Err(format!("unknown serialized KV cache mode tag {other}")),
     }
 }

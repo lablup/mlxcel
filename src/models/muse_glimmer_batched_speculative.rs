@@ -46,6 +46,7 @@ use std::sync::OnceLock;
 
 use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
+use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::speculative::{VerifyOutput, speculative_buffer_size};
@@ -124,9 +125,9 @@ pub(crate) fn owned_copy(array: &MlxArray) -> UniquePtr<MlxArray> {
 /// batched vector along the batch axis.
 ///
 /// Every row must hold the same variant, offset and rotating write state
-/// layer by layer, which equal-length rows prefilled the same way do; a
-/// quantized storage mode is refused, since its sidecar buffers are not
-/// reachable from here. The stacked arrays are new, so no row cache's
+/// layer by layer, which equal-length rows prefilled the same way do. A
+/// full layer may store FP16 or Q4 (`KVCache::stack_batch_rows`); a sliding
+/// ring must be FP16. The stacked arrays are new, so no row cache's
 /// in-place write marker can match them.
 ///
 /// Used by: [`MuseGlimmerTextModel::prefill_rows_for_batched_burst`].
@@ -167,25 +168,15 @@ fn stack_layer(mut caches: Vec<MuseCache>) -> Result<MuseCache, String> {
     }
     match caches.first() {
         Some(MuseCache::Standard(_)) => {
-            let mut keys = Vec::with_capacity(caches.len());
-            let mut values = Vec::with_capacity(caches.len());
-            for cache in &caches {
-                let MuseCache::Standard(c) = cache else {
-                    return Err("rows mix full and sliding caches".to_string());
-                };
-                if c.mode != KVCacheMode::Fp16 {
-                    return Err(format!("{:?} storage cannot be stacked", c.mode));
-                }
-                keys.push(c.keys.as_deref());
-                values.push(c.values.as_deref());
-            }
-            let (k, v) = (concat_rows(&keys)?, concat_rows(&values)?);
-            let MuseCache::Standard(mut first) = caches.swap_remove(0) else {
-                unreachable!("checked above");
-            };
-            first.keys = Some(k);
-            first.values = Some(v);
-            Ok(MuseCache::Standard(first))
+            let rows = caches
+                .into_iter()
+                .map(|cache| match cache {
+                    MuseCache::Standard(c) => Ok(c),
+                    MuseCache::Rotating(_) => Err("rows mix full and sliding caches".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // FP16 or the Q4 global layers (issue #4134), sidecars included.
+            KVCache::stack_batch_rows(rows).map(MuseCache::Standard)
         }
         Some(MuseCache::Rotating(head)) => {
             let state = head.snapshot_state();

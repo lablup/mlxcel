@@ -1906,6 +1906,34 @@ fn kv_banner_counts_cache_visits_not_config_layers() {
     );
 }
 
+/// A per-layer Q4 family (Muse Glimmer) reports Q4 only on the layers that
+/// store it; the sliding layers stay FP16 and are not counted (issue #4134).
+#[test]
+fn kv_banner_counts_only_the_q4_global_layers() {
+    let mut stored = vec![Some(KVCacheMode::Fp16); 8];
+    for idx in [2, 5, 7] {
+        stored[idx] = Some(KVCacheMode::Q4);
+    }
+    let layers = BannerLayers {
+        num_layers: 8,
+        storage_modes: Some(&stored),
+    };
+    assert_eq!(
+        kv_cache_mode_banner_suffix(KVCacheMode::Q4, KVCacheMode::Q4, layers),
+        " (applied to 3 of 8 layers)"
+    );
+    // A family that refused q4 reports the substitution and counts zero.
+    let all_fp16 = vec![Some(KVCacheMode::Fp16); 8];
+    let layers = BannerLayers {
+        num_layers: 8,
+        storage_modes: Some(&all_fp16),
+    };
+    assert_eq!(
+        kv_cache_mode_banner_suffix(KVCacheMode::Q4, KVCacheMode::Fp16, layers),
+        " (requested q4; effective fp16; applied to 8 of 8 layers)"
+    );
+}
+
 #[test]
 fn kv_banner_without_a_storage_table_keeps_the_layer_count() {
     let layers = BannerLayers {

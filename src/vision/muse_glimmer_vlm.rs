@@ -238,6 +238,14 @@ impl LanguageModel for MuseGlimmerVlmModel {
         LanguageModel::trim_state(&self.text, seq, excess)
     }
 
+    fn set_kv_cache_layer_modes(&self, modes: Vec<mlxcel_core::cache::KVCacheMode>) {
+        LanguageModel::set_kv_cache_layer_modes(&self.text, modes);
+    }
+
+    fn kv_cache_layer_modes(&self) -> Option<Vec<mlxcel_core::cache::KVCacheMode>> {
+        LanguageModel::kv_cache_layer_modes(&self.text)
+    }
+
     /// The text model owns the KV caches; forward what it stores (#2790).
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         LanguageModel::kv_cache_storage_modes(&self.text)

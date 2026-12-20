@@ -48,6 +48,10 @@ pub mod tree;
 pub mod walk;
 
 #[cfg(test)]
+mod keyed_batched_tests;
+#[cfg(test)]
+mod keyed_tests;
+#[cfg(test)]
 mod tests;
 
 pub use generator::{MtpAcceptanceSummary, MtpGenerator, MtpSessionState, MtpStepOutput};

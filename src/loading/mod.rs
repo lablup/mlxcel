@@ -47,6 +47,7 @@ pub(crate) mod config_backed;
 mod materialize;
 pub(crate) mod muse_glimmer_dflash2;
 pub(crate) mod muse_glimmer_fractional_q4;
+pub(crate) mod muse_glimmer_vision_packed;
 pub(crate) mod nonstandard;
 pub(crate) mod special;
 mod vlm;

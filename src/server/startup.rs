@@ -1608,6 +1608,19 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
         startup.adapter_path.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter/--lora"
     );
+    // The 1.0 v1 assistant was trained against the 1.0 target; a Glimmer 1.5
+    // target (#4130) drafts with its own DFlash2 assistant (issue #4133).
+    if let Some(draft_model_path) = &startup.draft_model_path
+        && crate::loading::muse_glimmer_fractional_q4::is_glimmer_15_dir(&startup.model_path)
+    {
+        anyhow::ensure!(
+            !mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path),
+            "the Muse Glimmer assistant ({}) was trained against Muse Glimmer 1.0; a Muse \
+             Glimmer 1.5 target drafts with a DFlash2 drafter such as \
+             meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+            draft_model_path.display()
+        );
+    }
     // Speculative decoding on Muse Glimmer is the DFlash round loop with the
     // Muse Glimmer assistant drafter (issue #1343) or a `DFlash2DraftModel`
     // drafter (issue #4133: z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5
@@ -1647,12 +1660,16 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
             );
         }
     }
+    // `q4` stores the global layers as 4-bit and keeps the sliding
+    // layers FP16 (issue #4134); the other quantized modes are not wired.
     anyhow::ensure!(
-        startup.kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
-            && !startup.batch_kv_quant.is_enabled(),
+        matches!(
+            startup.kv_cache_mode,
+            mlxcel_core::cache::KVCacheMode::Fp16 | mlxcel_core::cache::KVCacheMode::Q4
+        ) && !startup.batch_kv_quant.is_enabled(),
         "Muse Glimmer VLM does not support INT8/Turbo KV cache modes or batch KV \
-         quantization because it owns mixed sliding/full caches; use fp16 KV cache \
-         mode and leave --kv-bits 0"
+         quantization because it owns mixed sliding/full caches; use --kv-cache-mode \
+         fp16 or q4 and leave --kv-bits 0"
     );
     anyhow::ensure!(
         startup.tp_size == 1,

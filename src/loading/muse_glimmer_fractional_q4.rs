@@ -67,6 +67,19 @@ pub(crate) fn declares_fractional_q4(config: &Value) -> bool {
     declares(config) || config.get("text_config").is_some_and(declares)
 }
 
+/// Whether `model_path/config.json` declares the Glimmer 1.5 packed release.
+/// An unreadable or unparsable config is not 1.5.
+pub(crate) fn is_glimmer_15_dir(model_path: &Path) -> bool {
+    mlxcel_core::weights::read_regular_file_bounded(
+        &model_path.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()
+    .map(|raw| crate::models::sanitize_config_json(&raw))
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    .is_some_and(|config| declares_fractional_q4(&config))
+}
+
 /// Check a 1.5 `fractional_q4` config and its QAT spec, rewrite the
 /// quantization contract to the MLX affine layout the converted weights load
 /// at, and return the 1.5 numerics. `None` for any other checkpoint, whose

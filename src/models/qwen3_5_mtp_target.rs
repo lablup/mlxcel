@@ -336,8 +336,12 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
             &[0, last_pos, 0],
             &[logits_shape[0], last_pos + 1, vocab],
         );
-        let (token_arr, adjusted_logits) =
-            mlxcel_core::sampling::sample_token_optimized(&last_logits, sampler, token_history);
+        let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
+            &last_logits,
+            sampler,
+            token_history,
+            prompt_tokens.len(),
+        );
         mlxcel_core::eval(&token_arr);
         let first_bonus = mlxcel_core::item_i32(&token_arr);
         let first_bonus_lp =
@@ -408,6 +412,7 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         let verify_arr = mlxcel_core::from_slice_i32(verify_input, &[1, verify_input.len() as i32]);
         let capture = self.capture_last_layer();
@@ -428,8 +433,9 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
 
         // Greedy-parity gate: per-position argmax. At temperature 0 this is
         // byte-identical to the drafter-less target's own argmax extension
-        // (the verify pass runs the per-position target-verify attention).
-        let target_tokens = Gemma4MtpTargetAdapter::argmax_per_position(&logits);
+        // (the verify pass runs the per-position target-verify attention). A
+        // seeded, unfiltered sampler takes the keyed draws instead (#4154).
+        let target_tokens = Gemma4MtpTargetAdapter::verify_tokens(&logits, sampler, draw_position);
         let target_logprobs =
             Gemma4MtpTargetAdapter::per_position_logprobs(&logits, &target_tokens, logprobs_config);
 
@@ -605,9 +611,10 @@ impl<'a> MtpTarget for Qwen35VLMtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn verify_finalize(
@@ -720,7 +727,7 @@ mod tests {
         let sampler = SamplingConfig::greedy();
         let logprobs = LogprobsConfig::default();
         let (bonus, seed, _) = adapter.prefill_and_seed(&[1, 2, 3, 4, 5], &sampler, &[], &logprobs);
-        let verify = adapter.verify_forward(&[bonus, 3, 6, 2], &sampler, &logprobs);
+        let verify = adapter.verify_forward(&[bonus, 3, 6, 2], &sampler, &logprobs, 6);
         // Accept one of the four verify positions: the rollback trims the
         // attention rows and replays the GatedDeltaNet state.
         let out = adapter.verify_finalize(1, 4, verify.captured);

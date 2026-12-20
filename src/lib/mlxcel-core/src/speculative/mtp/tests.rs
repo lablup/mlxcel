@@ -173,6 +173,7 @@ impl MtpTarget for MockMtpTarget {
         _verify_input: &[i32],
         _sampler: &SamplingConfig,
         logprobs_config: &crate::sampling::LogprobsConfig,
+        _draw_position: usize,
     ) -> VerifyForwardOutput {
         *self.call_count.borrow_mut() += 1;
         // Pop the next scripted target tokens. If the queue is
@@ -232,7 +233,7 @@ impl MtpTarget for MockMtpTarget {
             });
         }
         // A linear tree's node list is exactly the chain's verify input.
-        Ok(self.verify_forward(tree.tokens(), sampler, logprobs_config))
+        Ok(self.verify_forward(tree.tokens(), sampler, logprobs_config, 0))
     }
 
     fn verify_finalize_tree(
@@ -1258,9 +1259,10 @@ impl MtpTarget for BranchingTreeTarget {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         self.inner
-            .verify_forward(verify_input, sampler, logprobs_config)
+            .verify_forward(verify_input, sampler, logprobs_config, draw_position)
     }
 
     fn tree_round_is_available(&self) -> bool {
