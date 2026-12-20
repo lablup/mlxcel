@@ -827,6 +827,35 @@ where
     );
 }
 
+/// Glimmer 1.5 declares a video processor and takes `--video` (issue #4131);
+/// 1.0 shares the model type and does not, so the same flag stays refused.
+#[test]
+fn muse_glimmer_cli_video_follows_the_declared_video_processor() {
+    let processor = r#"{
+      "image_processor": {"patch_size": 14, "merge_size": 2, "temporal_patch_size": 2,
+                          "max_image_tokens": 4096},
+      "video_processor": {"fps": 2.0, "num_frames": 600, "max_video_frame_tokens": 256,
+                          "merge_size": 2, "patch_size": 14, "temporal_patch_size": 2,
+                          "video_compression_ratio": 4}
+    }"#;
+    let mut args = muse_generate_args();
+    fs::write(
+        args.model.model.join("config.json"),
+        r#"{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],
+            "vision_config":{"model_type":"muse_glimmer_vision"}}"#,
+    )
+    .unwrap();
+    args.generation.video.push(PathBuf::from("clip.mp4"));
+    assert!(validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16).is_err());
+    assert_eq!(cli_video_content_part_count(&args.model.model, 1), 0);
+
+    fs::write(args.model.model.join("processor_config.json"), processor).unwrap();
+    if let Err(err) = validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        panic!("Glimmer 1.5 should accept --video: {err}");
+    }
+    assert_eq!(cli_video_content_part_count(&args.model.model, 2), 2);
+}
+
 #[test]
 fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
     let args = muse_generate_args();
