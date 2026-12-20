@@ -50,6 +50,13 @@ pub(crate) use super::muse_glimmer_layers::{MuseGlimmerDecoderLayer, MuseRmsNorm
 mod speculative;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
 
+/// Batched (B > 1) DFlash target hooks (issue #4132): per-row prefill into
+/// stacked caches, the uniform rollback and the per-row batched exactness
+/// probe. A child module for the same reason as `speculative`.
+#[path = "muse_glimmer_batched_speculative.rs"]
+mod batched_speculative;
+pub use batched_speculative::{batched_dflash_enabled, batched_verify_widths};
+
 pub struct MuseGlimmerTextModel {
     embed_tokens: UnifiedEmbedding,
     embed_norm: MuseRmsNorm,

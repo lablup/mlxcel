@@ -1994,27 +1994,28 @@ fn sampling_config_eq_distinguishes_seed() {
 }
 
 #[test]
-fn sampling_config_eq_requires_empty_token_bias_on_both_sides() {
+fn sampling_config_eq_requires_the_same_token_bias_on_both_sides() {
     use mlxcel_core::sampling::TokenBiasMap;
-    let a = SamplingConfig::default();
-    // Give `b` a non-empty token-bias map. `sampling_config_eq` requires
-    // BOTH sides to carry an empty bias, so a request with logit_bias
-    // never joins a batched window.
-    let mut bias = TokenBiasMap::new();
-    bias.insert(7, 1.5);
-    let b = SamplingConfig {
-        token_bias: bias,
-        ..SamplingConfig::default()
+    let with = |entries: &[(i32, f32)]| {
+        let mut bias = TokenBiasMap::new();
+        for &(token, value) in entries {
+            bias.insert(token, value);
+        }
+        SamplingConfig {
+            token_bias: bias,
+            ..SamplingConfig::default()
+        }
     };
-    assert!(
-        !super::speculative_burst::sampling_config_eq(&a, &b),
-        "a non-empty token_bias on either side must make the configs unequal"
-    );
-    // Sanity: the empty-bias default on both sides is equal.
-    assert!(super::speculative_burst::sampling_config_eq(
-        &SamplingConfig::default(),
-        &SamplingConfig::default()
-    ));
+    let eq = super::speculative_burst::sampling_config_eq;
+    // A bias on one side only, or a different bias, keeps the rows apart.
+    assert!(!eq(&SamplingConfig::default(), &with(&[(7, 1.5)])));
+    assert!(!eq(&with(&[(7, 1.5)]), &with(&[(7, 2.0)])));
+    assert!(!eq(&with(&[(7, 1.5)]), &with(&[(7, 1.5), (8, 1.0)])));
+    // The same bias on both sides shares a window (issue #4132): a model's
+    // suppressed placeholder ids reach every request of that model.
+    let suppressed = [(200_092, f32::NEG_INFINITY), (200_018, f32::NEG_INFINITY)];
+    assert!(eq(&with(&suppressed), &with(&suppressed)));
+    assert!(eq(&SamplingConfig::default(), &SamplingConfig::default()));
 }
 
 #[test]
