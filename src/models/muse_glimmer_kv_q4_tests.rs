@@ -267,3 +267,28 @@ fn q4_layer_state_snapshot_restores_whole_and_truncated() {
             .is_err()
     );
 }
+
+/// Glimmer 1.5's trained K/V round trip is what a Q4 layer stores: V read
+/// back from the cache equals `fractional_q4_qdq`, and K stored in the
+/// reference's interleaved grouping equals `fractional_q4_qdq_rotary_halves`
+/// in that grouping.
+#[test]
+fn q4_storage_reproduces_the_glimmer_1_5_round_trip() {
+    use crate::models::muse_glimmer_kv_modes::rotary_groups_contiguous;
+    use crate::models::muse_glimmer_numerics::{
+        fractional_q4_qdq, fractional_q4_qdq_rotary_halves,
+    };
+    use mlxcel_core::layers::KVCache;
+
+    let _guard = mlx_test_guard();
+    let shape = [1, 2, 9, 128];
+    let k = varied(&shape, 11, 3.0);
+    let v = varied(&shape, 12, 3.0);
+    let mut cache = KVCache::new_with_mode(KVCacheMode::Q4);
+    let (got_k, got_v) =
+        cache.update_and_fetch(rotary_groups_contiguous(&k, 32), mlxcel_core::copy(&v));
+    let want_v = fractional_q4_qdq(&v, 32);
+    let want_k = rotary_groups_contiguous(&fractional_q4_qdq_rotary_halves(&k, 32), 32);
+    assert!(max_abs_diff(&got_v, &want_v) < 1e-5);
+    assert!(max_abs_diff(&got_k, &want_k) < 1e-5);
+}

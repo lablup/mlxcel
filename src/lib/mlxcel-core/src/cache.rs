@@ -358,8 +358,8 @@ pub enum KVCacheMode {
     /// ([`Self::dense_storage_mode`]), so a layer outside the pool (a dense
     /// ring cache, the CLI) keeps f16 storage.
     Fp8E4m3,
-    /// MLX affine 4-bit storage, group size 32, FP16/BF16 scale and zero
-    /// point per group, for both K and V (issue #4134).
+    /// 4-bit storage, group size 32, one FP16 scale and one FP16 zero point
+    /// per group, for both K and V (issue #4134).
     ///
     /// The layout `muse-inference` calls `q4_gs32_zpf16`: about 31% of the
     /// FP16 bytes at head dim 128. Rows are quantized on append; a decode

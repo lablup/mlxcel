@@ -12,29 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Affine 4-bit K/V rows in a [`KVCache`] under [`KVCacheMode::Q4`]
-//! (issue #4134).
+//! 4-bit K/V rows in a [`KVCache`] under [`KVCacheMode::Q4`] (issue #4134).
 //!
-//! Each new row of K and of V is quantized on append with the MLX affine codec
-//! (`mx.quantize`, 4 bits, groups of [`Q4_KV_GROUP_SIZE`]) and the live window
-//! is dequantized on fetch, so the attention kernels read the activation dtype
-//! exactly as under `Fp16`. Decode steps and short verify blocks skip the
-//! fetch and attend over the packed rows in place (`cache/q4_attention.rs`). This is the layout `muse-inference` stores Muse
-//! Glimmer's global layers in on Metal (`q4_gs32_zpf16`): one FP16 scale and
-//! one FP16 zero point (MLX's `bias`) per group of 32 coordinates.
+//! The codec is `muse-inference`'s `q4_gs32_zpf16`, which is also Muse
+//! Glimmer 1.5's trained `kv_fake_quant` round trip (`fractional_q4_qdq` in the
+//! reference). Per group of [`Q4_KV_GROUP_SIZE`] coordinates:
+//!
+//! ```text
+//! span   = max - min                  (|max| for a constant group)
+//! scale  = fp16(max(span / 15, 2^-24))
+//! zero   = fp16(min / scale)          the FP16 zero point, in units of scale
+//! code   = clamp(rtne(x / scale - zero), 0, 15)
+//! x'     = (code + zero) * scale
+//! ```
+//!
+//! Codes are packed eight to a `uint32`, low nibble first, which is the layout
+//! MLX's affine kernels read, so `dequantize` and `quantized_matmul` decode a
+//! row with `bias = zero * scale`. Each new row of K and of V is quantized on
+//! append. Decode steps and short verify blocks attend over the packed rows
+//! in place (`cache/q4_attention.rs`); a prefill chunk dequantizes the live
+//! window on fetch, in the activation dtype.
 //!
 //! The four per-token buffers reuse the slots a per-head `Int8` cache already
-//! has, with each scale slot holding the group scales and biases side by side,
-//! so `trim`, `trim_front`, `gather_positions`, detach/adopt and the prompt
-//! cache move them with the rows without Q4-specific code (the same reuse the
-//! quantized MLA latent makes, `cache/latent_quant.rs`):
+//! has, with each scale slot holding the group scales and zero points side by
+//! side, so `trim`, `trim_front`, `gather_positions`, detach/adopt and the
+//! prompt cache move them with the rows without Q4-specific code (the same
+//! reuse the quantized MLA latent makes, `cache/latent_quant.rs`):
 //!
 //! | slot         | holds                        | shape                    | dtype  |
 //! |--------------|------------------------------|--------------------------|--------|
-//! | `keys`       | packed K                     | `[B, H, L, D / 8]`       | uint32 |
-//! | `values`     | packed V                     | `[B, H, L, D / 8]`       | uint32 |
-//! | `key_scales` | K scales, then K biases      | `[B, H, L, 2 * D / 32]`  | fp16   |
-//! | `val_scales` | V scales, then V biases      | `[B, H, L, 2 * D / 32]`  | fp16   |
+//! | `keys`       | packed K codes               | `[B, H, L, D / 8]`       | uint32 |
+//! | `values`     | packed V codes               | `[B, H, L, D / 8]`       | uint32 |
+//! | `key_scales` | K scales, then K zero points | `[B, H, L, 2 * D / 32]`  | fp16   |
+//! | `val_scales` | V scales, then V zero points | `[B, H, L, 2 * D / 32]`  | fp16   |
 //!
 //! At head dim 128 a token costs 64 + 16 bytes per head for each of K and V,
 //! 31% of the 256 FP16 bytes.
@@ -77,12 +87,71 @@ pub const fn q4_sidecar_width(packed_width: i32) -> i32 {
     2 * (packed_width * Q4_VALUES_PER_WORD / Q4_KV_GROUP_SIZE)
 }
 
-/// Quantize rows `[B, H, T, D]` into the packed rows `[B, H, T, D / 8]` and
-/// the sidecar `[B, H, T, 2 * D / 32]` (scales, then biases).
-///
-/// The codec runs in f32, so a group's range is not rounded before its scale
-/// is derived; the scale and bias are then stored FP16. An all-constant group
-/// gets a zero scale and reads back as its bias.
+/// Smallest scale the codec stores: the smallest positive FP16 subnormal.
+const MIN_SCALE: f32 = 1.0 / 16_777_216.0;
+
+/// Round an f32 array through FP16 and back.
+fn through_fp16(x: &MlxArray) -> UniquePtr<MlxArray> {
+    ffi::astype(&ffi::astype(x, dtype::FLOAT16), dtype::FLOAT32)
+}
+
+fn f32_scalar(value: f32) -> UniquePtr<MlxArray> {
+    ffi::full_f32(&[1], value, dtype::FLOAT32)
+}
+
+/// The 4-bit codes `[rows, D]` (f32 values 0..=15), FP16 scales and FP16 zero
+/// points `[rows, D / 32]` of rows `[rows, D]`, by the module's formula.
+fn q4_codes(flat: &MlxArray, rows: i32, d: i32) -> [UniquePtr<MlxArray>; 3] {
+    let groups = d / Q4_KV_GROUP_SIZE;
+    let x = ffi::reshape(
+        &ffi::astype(flat, dtype::FLOAT32),
+        &[rows, groups, Q4_KV_GROUP_SIZE],
+    );
+    let low = ffi::min_axis(&x, -1, true);
+    let high = ffi::max_axis(&x, -1, true);
+    let span = ffi::subtract(&high, &low);
+    let span = ffi::where_cond(
+        &ffi::greater(&span, &f32_scalar(0.0)),
+        &span,
+        &ffi::abs(&high),
+    );
+    let scale = ffi::maximum(
+        &ffi::multiply(&span, &f32_scalar(1.0 / 15.0)),
+        &f32_scalar(MIN_SCALE),
+    );
+    let scale = through_fp16(&scale);
+    let zero = through_fp16(&ffi::divide(&low, &scale));
+    let codes = ffi::clip(
+        &ffi::round(&ffi::subtract(&ffi::divide(&x, &scale), &zero)),
+        &f32_scalar(0.0),
+        &f32_scalar(15.0),
+    );
+    [
+        ffi::reshape(&codes, &[rows, d]),
+        ffi::reshape(&scale, &[rows, groups]),
+        ffi::reshape(&zero, &[rows, groups]),
+    ]
+}
+
+/// Pack codes `[rows, D]` eight to a `uint32`, low nibble first.
+fn pack_codes(codes: &MlxArray, rows: i32, d: i32) -> UniquePtr<MlxArray> {
+    let words = d / Q4_VALUES_PER_WORD;
+    let codes = ffi::reshape(
+        &ffi::astype(codes, dtype::UINT32),
+        &[rows, words, Q4_VALUES_PER_WORD],
+    );
+    let shifts: Vec<i32> = (0..Q4_VALUES_PER_WORD)
+        .map(|i| 1 << (Q4_KV_BITS * i))
+        .collect();
+    let weights = ffi::astype(
+        &ffi::from_slice_i32(&shifts, &[1, 1, Q4_VALUES_PER_WORD]),
+        dtype::UINT32,
+    );
+    ffi::sum_axis_native_dtype(&ffi::multiply(&codes, &weights), -1, false)
+}
+
+/// Quantize rows `[B, H, T, D]` into the packed codes `[B, H, T, D / 8]` and
+/// the sidecar `[B, H, T, 2 * D / 32]` (FP16 scales, then FP16 zero points).
 ///
 /// # Panics
 ///
@@ -95,23 +164,50 @@ pub(crate) fn quantize_q4_rows(x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<
         "Q4 KV rows need shape [B, H, T, D] with D a multiple of {Q4_KV_GROUP_SIZE}, got {shape:?}"
     );
     let (b, h, t, d) = (shape[0], shape[1], shape[2], shape[3]);
-    let flat = ffi::reshape(&ffi::astype(x, dtype::FLOAT32), &[b * h * t, d]);
-    let q = ffi::quantize_weights(&flat, Q4_KV_GROUP_SIZE, Q4_KV_BITS);
-    let unflatten = |a: UniquePtr<MlxArray>| ffi::reshape(&a, &[b, h, t, -1]);
-    let packed = unflatten(ffi::quantized_weights_w(&q));
-    let scales = ffi::astype(&ffi::quantized_weights_scales(&q), dtype::FLOAT16);
-    let biases = ffi::astype(&ffi::quantized_weights_biases(&q), dtype::FLOAT16);
-    let sidecar = unflatten(concatenate(&scales, &biases, 1));
-    (packed, sidecar)
+    let rows = b * h * t;
+    let [codes, scale, zero] = q4_codes(&ffi::reshape(x, &[rows, d]), rows, d);
+    let packed = ffi::reshape(&pack_codes(&codes, rows, d), &[b, h, t, -1]);
+    let sidecar = ffi::astype(&concatenate(&scale, &zero, 1), dtype::FLOAT16);
+    (packed, ffi::reshape(&sidecar, &[b, h, t, -1]))
+}
+
+/// The MLX affine `(scales, biases)` of a sidecar `[..., 2 * G]`, each
+/// `[..., G]`, contiguous and in `dtype`: `bias = zero * scale`, computed in
+/// f32 before the cast.
+pub(crate) fn affine_params(
+    sidecar: &MlxArray,
+    dtype: i32,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let s = ffi::array_shape(sidecar);
+    let last = s.len() - 1;
+    let groups = s[last] / 2;
+    let side = ffi::astype(sidecar, dtype::FLOAT32);
+    let half = |from: i32| {
+        let mut start = vec![0; s.len()];
+        let mut stop = s.clone();
+        start[last] = from;
+        stop[last] = from + groups;
+        ffi::slice(&side, &start, &stop)
+    };
+    let scales = half(0);
+    let biases = ffi::multiply(&half(groups), &scales);
+    let cast = |a: UniquePtr<MlxArray>| {
+        let a = if dtype == dtype::FLOAT32 {
+            a
+        } else {
+            ffi::astype(&a, dtype)
+        };
+        ffi::contiguous(&a, false)
+    };
+    (cast(scales), cast(biases))
 }
 
 /// Dequantize packed rows `[B, H, S, D / 8]` with their sidecar
 /// `[B, H, S, 2 * D / 32]` back to `[B, H, S, D]` in `out_dtype`.
 ///
-/// MLX's dequantize computes in, and returns, the scales' dtype. The small
-/// sidecar is cast to `out_dtype` first, so the window is produced in the
-/// attention dtype directly instead of as an FP16 copy cast afterwards: that
-/// second full-window buffer per layer is what the cast would cost.
+/// MLX's dequantize computes in, and returns, the scales' dtype, so the small
+/// affine parameters are cast to `out_dtype` and the window is produced in the
+/// attention dtype directly rather than as an f32 copy cast afterwards.
 pub(crate) fn dequantize_q4_rows(
     packed: &MlxArray,
     sidecar: &MlxArray,
@@ -120,12 +216,8 @@ pub(crate) fn dequantize_q4_rows(
     let s = ffi::array_shape(packed);
     let rows = s[0] * s[1] * s[2];
     let groups = q4_sidecar_width(s[3]) / 2;
-    let mut side = ffi::reshape(sidecar, &[rows, 2 * groups]);
-    if ffi::array_dtype(&side) != out_dtype {
-        side = ffi::astype(&side, out_dtype);
-    }
-    let scales = ffi::contiguous(&ffi::slice(&side, &[0, 0], &[rows, groups]), false);
-    let biases = ffi::contiguous(&ffi::slice(&side, &[0, groups], &[rows, 2 * groups]), false);
+    let side = ffi::reshape(sidecar, &[rows, 2 * groups]);
+    let (scales, biases) = affine_params(&side, out_dtype);
     let flat = ffi::reshape(packed, &[rows, s[3]]);
     // SAFETY: `biases` is a live array for the duration of the call; the
     // bridge reads it and does not keep the pointer.

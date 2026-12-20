@@ -1670,7 +1670,7 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
             );
         }
     }
-    // `q4` stores the global layers as affine 4-bit and keeps the sliding
+    // `q4` stores the global layers as 4-bit and keeps the sliding
     // layers FP16 (issue #4134); the other quantized modes are not wired.
     anyhow::ensure!(
         matches!(

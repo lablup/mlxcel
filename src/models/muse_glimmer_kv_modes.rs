@@ -25,45 +25,91 @@
 //! different layouts.
 //!
 //! The decision is per layer: an entry of [`KVCacheMode::Q4`] on a global
-//! layer stores Q4, and anything else stores FP16. A later change can hand a
-//! table with Q4 on chosen layers only (for example Glimmer 1.5, whose global
-//! layers were trained with 4-bit K/V) without touching the cache builders.
+//! layer stores Q4, and anything else stores FP16. Glimmer 1.5 is the
+//! exception: its global layers were trained with a 4-bit K/V round trip in
+//! groups of 32 (`kv_fake_quant`), whose codes are exactly what a Q4 layer
+//! stores, so they store Q4 under every table and the cache performs the
+//! round trip the decoder would otherwise run as a separate step
+//! (`muse_glimmer_numerics::fractional_q4_qdq`).
 
 use std::cell::RefCell;
 
-use mlxcel_core::cache::{KVCacheMode, q4_supports_head_dim};
+use mlxcel_core::cache::{KVCacheMode, Q4_KV_GROUP_SIZE, q4_supports_head_dim};
+use mlxcel_core::{MlxArray, UniquePtr};
 
 /// The mode a Muse Glimmer layer stores when `requested` is its entry in the
-/// injected table.
+/// injected table and `fake_quant_group` is the layer's trained K/V round-trip
+/// group (Glimmer 1.5 global layers), if any.
 ///
-/// Only a global layer whose head dim is a multiple of the Q4 group stores
-/// [`KVCacheMode::Q4`]. A sliding layer keeps its FP16 ring, and every other
-/// mode (Int8, the Turbo family, FP8) stays FP16, because the family has not
-/// been measured under them.
+/// A sliding layer keeps its FP16 ring. A 1.5 global layer whose round trip
+/// uses the Q4 group stores [`KVCacheMode::Q4`] whatever was requested, since
+/// that is the round trip itself; one with another group keeps FP16 and its
+/// separate round trip. A 1.0 global layer stores Q4 only when asked and its
+/// head dim is a multiple of the group. Every other mode (Int8, the Turbo
+/// family, FP8) stays FP16, because the family has not been measured under
+/// them.
 #[must_use]
 pub(crate) fn muse_layer_kv_mode(
     use_sliding: bool,
     head_dim: i32,
     requested: KVCacheMode,
+    fake_quant_group: Option<i32>,
 ) -> KVCacheMode {
-    if !use_sliding && requested == KVCacheMode::Q4 && q4_supports_head_dim(head_dim) {
+    if use_sliding || !q4_supports_head_dim(head_dim) {
+        return KVCacheMode::Fp16;
+    }
+    let q4 = match fake_quant_group {
+        Some(group) => group == Q4_KV_GROUP_SIZE,
+        None => requested == KVCacheMode::Q4,
+    };
+    if q4 {
         KVCacheMode::Q4
     } else {
         KVCacheMode::Fp16
     }
 }
 
+/// Reorder the last axis (head dim) of a half-split RoPE tensor so each of the
+/// reference's interleaved K groups is contiguous: the `group / 2` dims of
+/// group `g` from the first half, then its `group / 2` dims from the second
+/// half. This is the grouping `fractional_q4_qdq_rotary_halves` quantizes in;
+/// applied to Q and K alike it leaves every Q.K product unchanged, so a Q4
+/// cache can store K in that grouping and attention reads it directly.
+///
+/// # Panics
+///
+/// When `group` is not a positive even divisor of the last axis.
+pub(crate) fn rotary_groups_contiguous(x: &MlxArray, group: i32) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    let last = shape.last().copied().unwrap_or(0);
+    assert!(
+        group > 0 && group % 2 == 0 && last % group == 0,
+        "rotary_groups_contiguous: group {group} must be an even divisor of {last}"
+    );
+    let lead = shape.len() - 1;
+    let mut halves = shape[..lead].to_vec();
+    halves.extend([2, last / group, group / 2]);
+    let mut axes: Vec<i32> = (0..lead as i32).collect();
+    axes.extend([lead as i32 + 1, lead as i32, lead as i32 + 2]);
+    let grouped = mlxcel_core::transpose_axes(&mlxcel_core::reshape(x, &halves), &axes);
+    mlxcel_core::reshape(&grouped, &shape)
+}
+
 /// The injected per-layer KV mode table of one Muse Glimmer decoder.
 pub(crate) struct MuseKvModes {
     head_dim: i32,
+    /// Glimmer 1.5: the global layers' trained K/V round-trip group.
+    fake_quant_group: Option<i32>,
     injected: RefCell<Option<Vec<KVCacheMode>>>,
 }
 
 impl MuseKvModes {
-    /// An empty table (every layer FP16) for a decoder of `head_dim`.
-    pub(crate) fn new(head_dim: i32) -> Self {
+    /// An empty table for a decoder of `head_dim` whose global layers run a
+    /// K/V round trip in groups of `fake_quant_group` (Glimmer 1.5) or none.
+    pub(crate) fn new(head_dim: i32, fake_quant_group: Option<i32>) -> Self {
         Self {
             head_dim,
+            fake_quant_group,
             injected: RefCell::new(None),
         }
     }
@@ -93,7 +139,7 @@ impl MuseKvModes {
             .as_ref()
             .and_then(|modes| modes.get(layer_idx).copied())
             .unwrap_or(KVCacheMode::Fp16);
-        muse_layer_kv_mode(use_sliding, self.head_dim, requested)
+        muse_layer_kv_mode(use_sliding, self.head_dim, requested, self.fake_quant_group)
     }
 }
 
@@ -108,15 +154,15 @@ mod tests {
     #[test]
     fn only_global_layers_store_q4() {
         assert_eq!(
-            muse_layer_kv_mode(false, 128, KVCacheMode::Q4),
+            muse_layer_kv_mode(false, 128, KVCacheMode::Q4, None),
             KVCacheMode::Q4
         );
         assert_eq!(
-            muse_layer_kv_mode(true, 128, KVCacheMode::Q4),
+            muse_layer_kv_mode(true, 128, KVCacheMode::Q4, None),
             KVCacheMode::Fp16
         );
         assert_eq!(
-            muse_layer_kv_mode(false, 80, KVCacheMode::Q4),
+            muse_layer_kv_mode(false, 80, KVCacheMode::Q4, None),
             KVCacheMode::Fp16
         );
         for other in [
@@ -127,7 +173,7 @@ mod tests {
             KVCacheMode::Fp8E4m3,
         ] {
             assert_eq!(
-                muse_layer_kv_mode(false, 128, other),
+                muse_layer_kv_mode(false, 128, other, None),
                 KVCacheMode::Fp16,
                 "{other}"
             );
@@ -136,7 +182,7 @@ mod tests {
 
     #[test]
     fn the_table_is_read_per_layer() {
-        let modes = MuseKvModes::new(128);
+        let modes = MuseKvModes::new(128, None);
         assert_eq!(modes.layer_mode(3, false), KVCacheMode::Fp16);
         modes.set(vec![KVCacheMode::Q4, KVCacheMode::Fp16, KVCacheMode::Q4]);
         assert_eq!(modes.layer_mode(0, false), KVCacheMode::Q4);

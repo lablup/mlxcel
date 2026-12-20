@@ -528,7 +528,7 @@ fn print_kv_cache_mode_banner(
         }
         KVCacheMode::Q4 => {
             println!(
-                "KV cache mode: q4 (affine 4-bit K/V, group 32, global layers only){kv_cache_mode_suffix}"
+                "KV cache mode: q4 (4-bit K/V, group 32, global layers only){kv_cache_mode_suffix}"
             );
         }
         KVCacheMode::Turbo4Asym => {
@@ -814,7 +814,7 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
         args.generation.video.is_empty(),
         "Muse Glimmer VLM does not support video input yet; use --image for static images"
     );
-    // `q4` stores the global layers as affine 4-bit and keeps the sliding
+    // `q4` stores the global layers as 4-bit and keeps the sliding
     // layers FP16 (issue #4134); the other quantized modes are not wired.
     ensure!(
         matches!(kv_cache_mode, KVCacheMode::Fp16 | KVCacheMode::Q4),

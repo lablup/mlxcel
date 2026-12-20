@@ -231,7 +231,10 @@ impl MuseGlimmerTextModel {
             suppressed_token_ids,
             output_multiplier: config.output_multiplier,
             final_logit_softcapping: config.final_logit_softcapping,
-            kv_modes: MuseKvModes::new(config.head_dim as i32),
+            kv_modes: MuseKvModes::new(
+                config.head_dim as i32,
+                config.numerics.kv_fq4_group_for_layer(false),
+            ),
             numerics,
         })
     }

@@ -72,7 +72,7 @@ pub struct TurboKvCacheArgs {
     ///                      tail + packed turbo cold body. Targets >= 97% of
     ///                      FP16 decode speed at 4K and >= 95% at 16K on
     ///                      M5 Max.
-    ///   q4                 MLX affine 4-bit K and V, groups of 32, fp16 scale
+    ///   q4                 4-bit K and V, groups of 32, fp16 scale
     ///                      and zero point (alias: q4_gs32). Pass it on both
     ///                      sides. Muse Glimmer global layers only; sliding
     ///                      layers stay fp16 and other families use fp16.
@@ -112,10 +112,11 @@ pub struct TurboKvCacheArgs {
     /// turbo3-asym / turbo3), turbo4 (alias turbo4-sym), turbo4-delegated,
     /// q4 (alias q4_gs32).
     ///
-    /// q4 stores K and V as MLX affine 4 bits with groups of 32 and an fp16
+    /// q4 stores K and V as 4 bits with groups of 32 and an fp16
     /// scale and zero point per group, about 31% of the fp16 bytes. Only Muse
     /// Glimmer takes it, on its global (full-attention) layers; its sliding
-    /// layers stay fp16. Other families fall back to fp16 with a warning.
+    /// layers stay fp16, and Glimmer 1.5 stores its global layers this way
+    /// by default. Other families fall back to fp16 with a warning.
     ///
     /// When --cache-type-k or --cache-type-v are also supplied, the split
     /// flags win and this flag is ignored (with a warning).

@@ -14,6 +14,7 @@
 
 use super::muse_glimmer_cache::MuseLayerCache;
 use super::muse_glimmer_config::MuseGlimmerTextConfig;
+use super::muse_glimmer_kv_modes::rotary_groups_contiguous;
 use super::muse_glimmer_numerics::{
     MuseLinear, MuseNumerics, fractional_q4_qdq, fractional_q4_qdq_rotary_halves, swiglu_fp32,
 };
@@ -215,17 +216,40 @@ impl MuseGlimmerAttention {
             ),
         };
 
-        let (k, v) = match self.kv_fq4_group_size {
+        let (q, k, v) = match (self.kv_fq4_group_size, cache.stores_q4()) {
+            // The cache stores the reference's 4-bit K/V codes itself (issue
+            // #4134), so the round trip happens there. K's groups follow the
+            // reference's interleaved rows: Q and K take the same permutation,
+            // which leaves every Q.K dot product unchanged.
+            (Some(group), true) => (
+                rotary_groups_contiguous(&q, group),
+                rotary_groups_contiguous(&k, group),
+                v,
+            ),
             // K groups as the reference's interleaved Q/K rows do.
-            Some(group) => (
+            (Some(group), false) => (
+                q,
                 fractional_q4_qdq_rotary_halves(&k, group),
                 fractional_q4_qdq(&v, group),
             ),
-            None => (k, v),
+            (None, _) => (q, k, v),
         };
+        let q4 = cache.stores_q4();
         let attn_out = match cache.in_place_kv(l).filter(|_| mask.is_none()) {
             Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
-            None => self.fetch_and_attend(&q, k, v, cache, mask),
+            None => {
+                let out = self.fetch_and_attend(&q, k, v, cache, mask);
+                if q4 && l > mlxcel_core::cache::Q4_ATTENTION_MAX_QUERY {
+                    // A Q4 prefill chunk attends over a dequantized copy of
+                    // the window. Lazily, the copies of every global layer
+                    // are in flight together (1.7 GB at 128k tokens on 1.0,
+                    // more than the 4-bit rows save), so finish this layer's
+                    // attention before the next one is built. One sync per
+                    // global layer per chunk is noise next to the chunk.
+                    mlxcel_core::eval(&out);
+                }
+                out
+            }
         };
 
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);

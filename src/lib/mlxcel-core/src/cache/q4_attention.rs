@@ -58,18 +58,11 @@ pub const Q4_ATTENTION_MAX_QUERY: i32 = 16;
 
 const AFFINE: &str = "affine";
 
-/// The scales and biases halves of a Q4 sidecar `[B, H, S, 2 * G]`, each
-/// `[B, H, 1, S, G]` (broadcast over the query rows), contiguous and in
-/// `dtype`.
+/// The affine scales and biases of a Q4 sidecar `[B, H, S, 2 * G]`, each
+/// `[B, H, 1, S, G]` (broadcast over the query rows), in `dtype`.
 fn split_sidecar(sidecar: &MlxArray, dtype: i32) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-    let s = ffi::array_shape(sidecar);
-    let groups = s[3] / 2;
-    let side = ffi::astype(sidecar, dtype);
-    let half = |from: i32| {
-        let part = ffi::slice(&side, &[0, 0, 0, from], &[s[0], s[1], s[2], from + groups]);
-        ffi::expand_dims(&ffi::contiguous(&part, false), 2)
-    };
-    (half(0), half(groups))
+    let (scales, biases) = super::q4_kv::affine_params(sidecar, dtype);
+    (ffi::expand_dims(&scales, 2), ffi::expand_dims(&biases, 2))
 }
 
 /// `x @ dequant(w)^T` (`transpose`) or `x @ dequant(w)` over Q4 rows.
