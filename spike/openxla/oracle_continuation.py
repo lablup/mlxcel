@@ -212,9 +212,24 @@ def _shard_files(model_dir: str) -> list[tuple[str, list[str]]]:
     raise FileNotFoundError(f"no model.safetensors or index.json in {model_dir}")
 
 
+def _stacked_expert_stem(name: str) -> str | None:
+    """The stacked-bank infix of a 3-D expert tensor name, or ``None``.
+
+    mlx-lm stacks experts under ``switch_mlp``; dots.llm1 conversions keep the
+    stacked bank under ``experts`` (``mlp.experts.gate_proj.weight``).
+    """
+    if ".switch_mlp." in name:
+        return ".switch_mlp."
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        if f".experts.{proj}." in name:
+            return ".experts."
+    return None
+
+
 def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
+    import torch
     from safetensors import safe_open
     from safetensors.numpy import save_file
 
@@ -234,10 +249,14 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
                 if base is not None and f"{base}.scales" in nameset:
                     packed = fnp.get_tensor(name).astype(np.uint32)
-                    raw_scales = fnp.get_tensor(f"{base}.scales")
-                    scales_u8 = raw_scales.dtype == np.uint8
+                    # numpy has no bfloat16, so the scale plane's dtype and shape
+                    # come from the torch handle; only a block-float (uint8)
+                    # plane is read through numpy.
+                    scales_pt = fpt.get_tensor(f"{base}.scales")
+                    scales_u8 = scales_pt.dtype == torch.uint8
+                    raw_scales = fnp.get_tensor(f"{base}.scales") if scales_u8 else None
                     mode, bits, group = resolve_spec(
-                        quant, base, packed.shape, raw_scales.shape, scales_u8
+                        quant, base, packed.shape, tuple(scales_pt.shape), scales_u8
                     )
                     lead = packed.shape[:-1]
                     flat = packed.reshape(-1, packed.shape[-1])
@@ -274,10 +293,11 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                                 flat, sc, mode, None if gs is None else float(gs[0])
                             )
                     w = w.reshape(*lead, -1)
-                    if w.ndim == 3 and ".switch_mlp." in name:
+                    stem = _stacked_expert_stem(name) if w.ndim == 3 else None
+                    if stem is not None:
                         # The HF reference reads one tensor per expert.
                         for e in range(w.shape[0]):
-                            tensors[name.replace(".switch_mlp.", f".experts.{e}.")] = w[e]
+                            tensors[name.replace(stem, f".experts.{e}.")] = w[e]
                     else:
                         tensors[name] = w
                 else:

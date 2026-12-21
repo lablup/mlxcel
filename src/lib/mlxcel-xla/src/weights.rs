@@ -23,7 +23,7 @@
 //! feature-gated `iree.rs`) so it is unit-tested without the IREE runtime and stays
 //! in lock-step with the emitter's arg order (`emitter::model::take_layer_weights`).
 
-use crate::emitter::{Config, ExpertAct, MixerKind, MoeScoring, ProjectionLayout};
+use crate::emitter::{Config, ExpertAct, ExpertBank, MixerKind, MoeScoring, ProjectionLayout};
 
 /// One checkpoint weight the loader reads, in the emitter's arg order. Most are a
 /// whole safetensors tensor; a Phi3 checkpoint fuses q/k/v into one `qkv_proj` and
@@ -45,6 +45,15 @@ pub(crate) enum WeightSpec {
     /// projection, split into an emitter arg). Row-major `[out, in]`, so this is
     /// the `[start, end)` slice of the `out` axis.
     Rows {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    /// Load rows `[start, end)` of every expert of a stacked `[E, rows, in]`
+    /// bank as an f32 `[E, end - start, in]` (issue #4196). GraniteMoE's fused
+    /// `input_linear` gate/up bank is split this way, with the rows
+    /// [`mlxcel_model_spec::fused_gate_up`] names.
+    ExpertRows {
         name: String,
         start: usize,
         end: usize,
@@ -81,6 +90,7 @@ impl WeightSpec {
             WeightSpec::Whole(n) => n,
             WeightSpec::Proj(n) => n,
             WeightSpec::Rows { name, .. } => name,
+            WeightSpec::ExpertRows { name, .. } => name,
             WeightSpec::Elements { name, .. } => name,
             WeightSpec::QuantRaw { name, .. } => name,
         }
@@ -795,36 +805,56 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     out.push(WeightSpec::Whole(name));
                 }
             };
-            let router = crate::weight_names::moe_router_stem(cfg.weight_scheme);
+            let names = m.names;
+            let router = names
+                .router
+                .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
             out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.weight")));
             if matches!(
                 m.scoring,
                 MoeScoring::Sigmoid {
                     correction_bias: true,
                     ..
-                }
+                } | MoeScoring::SoftmaxCorrected
             ) {
                 out.push(WeightSpec::Whole(format!(
-                    "{p}{mp}.gate.e_score_correction_bias"
+                    "{p}{mp}.{}",
+                    names.correction_bias
                 )));
             }
-            match m.expert_act {
-                ExpertAct::SwiGlu => {
-                    expert(&mut out, format!("{p}{mp}.switch_mlp.gate_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.switch_mlp.up_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.switch_mlp.down_proj.weight"));
+            match (m.expert_act, names.bank) {
+                (ExpertAct::SwiGlu, ExpertBank::Stacked(bank)) => {
+                    expert(&mut out, format!("{p}{mp}.{bank}.gate_proj.weight"));
+                    expert(&mut out, format!("{p}{mp}.{bank}.up_proj.weight"));
+                    expert(&mut out, format!("{p}{mp}.{bank}.down_proj.weight"));
                 }
-                ExpertAct::Relu2 => {
-                    expert(&mut out, format!("{p}{mp}.switch_mlp.fc1.weight"));
-                    expert(&mut out, format!("{p}{mp}.switch_mlp.fc2.weight"));
+                (ExpertAct::SwiGlu, ExpertBank::FusedGateUp { gate_up, down }) => {
+                    // The reader refuses a packed fused bank, so this is f32.
+                    let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
+                    let fused = format!("{p}{mp}.{gate_up}.weight");
+                    for range in [rows.gate, rows.up] {
+                        out.push(WeightSpec::ExpertRows {
+                            name: fused.clone(),
+                            start: range.start,
+                            end: range.end,
+                        });
+                    }
+                    expert(&mut out, format!("{p}{mp}.{down}.weight"));
+                }
+                (ExpertAct::Relu2, ExpertBank::Stacked(bank)) => {
+                    expert(&mut out, format!("{p}{mp}.{bank}.fc1.weight"));
+                    expert(&mut out, format!("{p}{mp}.{bank}.fc2.weight"));
+                }
+                (ExpertAct::Relu2, ExpertBank::FusedGateUp { .. }) => {
+                    unreachable!("a relu2 expert bank has no gate to fuse")
                 }
             }
             if let Some(sh) = m.shared {
-                let stem = if m.expert_act == ExpertAct::Relu2 {
+                let stem = names.shared.unwrap_or(if m.expert_act == ExpertAct::Relu2 {
                     "shared_experts"
                 } else {
                     "shared_expert"
-                };
+                });
                 if m.expert_act == ExpertAct::SwiGlu {
                     expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
                 }
@@ -861,6 +891,37 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
 
 /// Slice rows `[start, end)` of a row-major `[out, in]` f32 buffer into a
 /// `[end - start, in]` buffer (the Phi3 fused-projection split at load).
+/// Rows `[start, end)` of every expert of a row-major `[experts, rows, cols]`
+/// bank, as a row-major `[experts, end - start, cols]` buffer (issue #4196).
+pub(crate) fn slice_expert_rows(
+    buf: &[f32],
+    shape: &[usize],
+    start: usize,
+    end: usize,
+) -> Result<Vec<f32>, String> {
+    let [experts, rows, cols] = *shape else {
+        return Err(format!(
+            "an expert row slice needs a rank-3 [experts, rows, cols] bank, got {shape:?}"
+        ));
+    };
+    if experts.checked_mul(rows).and_then(|n| n.checked_mul(cols)) != Some(buf.len()) {
+        return Err(format!(
+            "a {} element buffer is not the [{experts}, {rows}, {cols}] bank",
+            buf.len()
+        ));
+    }
+    if start > end || end > rows {
+        return Err(format!(
+            "expert row slice [{start}, {end}) out of range for {rows} rows"
+        ));
+    }
+    let mut out = Vec::with_capacity(experts * (end - start) * cols);
+    for expert in buf.chunks_exact(rows * cols) {
+        out.extend_from_slice(&expert[start * cols..end * cols]);
+    }
+    Ok(out)
+}
+
 pub(crate) fn slice_rows(
     buf: &[f32],
     out: usize,
@@ -2369,6 +2430,23 @@ mod tests {
 
     /// `slice_rows` extracts a row band of a row-major `[out, in]` buffer and
     /// rejects an out-of-range band or a non-divisible length.
+    #[test]
+    fn slice_expert_rows_takes_the_band_of_every_expert() {
+        // 2 experts x 4 rows x 2 cols.
+        let buf: Vec<f32> = (0..16).map(|x| x as f32).collect();
+        assert_eq!(
+            slice_expert_rows(&buf, &[2, 4, 2], 0, 2).unwrap(),
+            vec![0.0, 1.0, 2.0, 3.0, 8.0, 9.0, 10.0, 11.0]
+        );
+        assert_eq!(
+            slice_expert_rows(&buf, &[2, 4, 2], 2, 4).unwrap(),
+            vec![4.0, 5.0, 6.0, 7.0, 12.0, 13.0, 14.0, 15.0]
+        );
+        assert!(slice_expert_rows(&buf, &[2, 4, 2], 3, 5).is_err());
+        assert!(slice_expert_rows(&buf, &[4, 4], 0, 1).is_err());
+        assert!(slice_expert_rows(&buf, &[2, 4, 3], 0, 1).is_err());
+    }
+
     #[test]
     fn slice_rows_extracts_the_row_band() {
         let buf: Vec<f32> = (0..8).map(|x| x as f32).collect(); // 4 rows x 2 cols

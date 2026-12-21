@@ -25,6 +25,7 @@
 //!   non-finite tokens.
 //! - [`config_defaults`]: Hugging Face class defaults for fields a LLaVA
 //!   `text_config` leaves implicit.
+//! - [`fused_gate_up`]: the GraniteMoE fused gate/up expert bank split.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
@@ -36,5 +37,6 @@
 pub mod config;
 pub mod config_defaults;
 pub mod falcon_h1_layout;
+pub mod fused_gate_up;
 pub mod quant;
 pub mod shard;

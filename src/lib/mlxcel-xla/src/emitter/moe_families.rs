@@ -1,0 +1,416 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! MoE family readers on the shared MoE FFN and routing primitives (issue #4196).
+//!
+//! Each reader turns one family's `config.json` fields into a [`MoeConfig`]
+//! the shared primitive already emits; none adds routing math of its own.
+//! The attention side of each family is set by `Config::from_json_str`'s
+//! family arm. The tensor names a family's expert bank uses are recorded in
+//! [`MoeTensorNames`], which the loader (`weights::weight_specs`) reads.
+//!
+//! | family | routing | bank |
+//! |---|---|---|
+//! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
+//! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
+//! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
+
+use serde_json::Value;
+
+use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
+
+/// Where a family's routed bank lives under the layer's MoE prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertBank {
+    /// One stacked `[E, out, in]` tensor per projection under this stem:
+    /// mlx-lm's `switch_mlp` or dots.llm1's `experts`.
+    Stacked(&'static str),
+    /// GraniteMoE's fused `[E, 2I, H]` gate/up bank and its `[E, H, I]` down
+    /// bank ([`mlxcel_model_spec::fused_gate_up`]).
+    FusedGateUp {
+        gate_up: &'static str,
+        down: &'static str,
+    },
+}
+
+/// A family's MoE tensor names under the layer's `weight_prefix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeTensorNames {
+    /// The router stem; `None` takes the weight scheme's default (`gate`,
+    /// Jamba's `router`).
+    pub router: Option<&'static str>,
+    /// The routed expert bank.
+    pub bank: ExpertBank,
+    /// The shared-expert stem; `None` takes the activation's default
+    /// (`shared_expert` for SwiGLU, `shared_experts` for relu2).
+    pub shared: Option<&'static str>,
+    /// The selection-only correction bias.
+    pub correction_bias: &'static str,
+}
+
+impl MoeTensorNames {
+    /// The mlx-lm `switch_mlp` layout every family before #4196 uses.
+    pub const SWITCH_MLP: Self = Self {
+        router: None,
+        bank: ExpertBank::Stacked("switch_mlp"),
+        shared: None,
+        correction_bias: "gate.e_score_correction_bias",
+    };
+}
+
+/// A typed field reader over one family's `config.json` object.
+struct Fields<'a> {
+    v: &'a Value,
+    family: &'static str,
+}
+
+impl Fields<'_> {
+    fn opt_usize(&self, key: &str) -> Result<Option<usize>, String> {
+        match self.v.get(key).filter(|x| !x.is_null()) {
+            None => Ok(None),
+            Some(x) => x
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| format!("{} `{key}` must be a non-negative integer", self.family)),
+        }
+    }
+
+    fn usize(&self, key: &str) -> Result<usize, String> {
+        self.opt_usize(key)?
+            .ok_or_else(|| format!("{} config.json missing integer `{key}`", self.family))
+    }
+
+    fn bool_or(&self, key: &str, default: bool) -> Result<bool, String> {
+        match self.v.get(key).filter(|x| !x.is_null()) {
+            None => Ok(default),
+            Some(x) => x
+                .as_bool()
+                .ok_or_else(|| format!("{} `{key}` must be a boolean", self.family)),
+        }
+    }
+
+    fn f64_or(&self, key: &str, default: f64) -> Result<f64, String> {
+        match self.v.get(key).filter(|x| !x.is_null()) {
+            None => Ok(default),
+            Some(x) => x
+                .as_f64()
+                .ok_or_else(|| format!("{} `{key}` must be a number", self.family)),
+        }
+    }
+
+    fn str_or<'s>(&'s self, key: &str, default: &'s str) -> Result<&'s str, String> {
+        match self.v.get(key).filter(|x| !x.is_null()) {
+            None => Ok(default),
+            Some(x) => x
+                .as_str()
+                .ok_or_else(|| format!("{} `{key}` must be a string", self.family)),
+        }
+    }
+}
+
+/// Check the routed-expert counts every reader shares.
+fn check_counts(family: &str, n_experts: usize, top_k: usize, inter: usize) -> Result<(), String> {
+    if n_experts == 0 || top_k == 0 || top_k > n_experts || inter == 0 {
+        return Err(format!(
+            "{family} MoE requires 0 < experts-per-token <= experts and a positive expert \
+             width; got experts={n_experts}, top_k={top_k}, intermediate={inter}"
+        ));
+    }
+    Ok(())
+}
+
+/// GLM-4.5 (`glm4_moe`) and dots.llm1 (`dots1`): the DeepSeek-V3 router. The
+/// sigmoid scores plus `e_score_correction_bias` select the experts within the
+/// best `topk_group` of `n_group` groups; the combine weights are the
+/// uncorrected scores, renormalized (`norm_topk_prob`) and scaled
+/// (`routed_scaling_factor`). The first `first_k_dense_replace` layers are
+/// dense, and `n_shared_experts` always-on experts are one ungated SwiGLU of
+/// `n_shared_experts * moe_intermediate_size`.
+pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<MoeConfig, String> {
+    let f = Fields { v, family };
+    let scoring = f.str_or("scoring_func", "sigmoid")?;
+    if scoring != "sigmoid" {
+        return Err(format!(
+            "{family} scoring_func {scoring:?} is not supported (the router is sigmoid)"
+        ));
+    }
+    let topk_method = f.str_or("topk_method", "noaux_tc")?;
+    if topk_method != "noaux_tc" {
+        return Err(format!(
+            "{family} topk_method {topk_method:?} is not supported (the router is the \
+             correction-bias noaux_tc selection)"
+        ));
+    }
+    if family == "dots1" && f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
+        return Err(
+            "dots1 moe_layer_freq other than 1 is not supported (every layer past \
+                    first_k_dense_replace is MoE)"
+                .to_string(),
+        );
+    }
+    let n_experts = f.usize("n_routed_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    let inter = f.usize("moe_intermediate_size")?;
+    check_counts(family, n_experts, top_k, inter)?;
+    let n_group = f.opt_usize("n_group")?.unwrap_or(1);
+    let topk_group = f.opt_usize("topk_group")?.unwrap_or(1);
+    if n_group == 0 || topk_group == 0 || topk_group > n_group || !n_experts.is_multiple_of(n_group)
+    {
+        return Err(format!(
+            "{family} grouped routing needs 0 < topk_group <= n_group dividing the {n_experts} \
+             experts; got n_group={n_group}, topk_group={topk_group}"
+        ));
+    }
+    if topk_group < n_group && n_experts / n_group < 2 {
+        return Err(format!(
+            "{family} grouped routing scores each group by its two best experts, so a group \
+             needs at least 2 experts; got {n_experts} experts in {n_group} groups"
+        ));
+    }
+    let norm_topk_prob = f.bool_or("norm_topk_prob", false)?;
+    let routed_scaling_factor = f.f64_or("routed_scaling_factor", 1.0)?;
+    if !routed_scaling_factor.is_finite() {
+        return Err(format!(
+            "{family} routed_scaling_factor {routed_scaling_factor} must be finite"
+        ));
+    }
+    let n_shared = f.opt_usize("n_shared_experts")?.unwrap_or(0);
+    let first_k_dense = f.opt_usize("first_k_dense_replace")?.unwrap_or(0);
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        norm_topk_prob,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::Sigmoid {
+            correction_bias: true,
+            n_group,
+            topk_group,
+            routed_scaling_factor: routed_scaling_factor as f32,
+            // HF renormalizes only when asked; with one expert per token the
+            // renormalized weight is exactly 1 either way.
+            norm_topk_prob,
+        },
+        expert_act: ExpertAct::SwiGlu,
+        shared: (n_shared > 0).then_some(SharedExpertConfig {
+            intermediate: n_shared * inter,
+            gated: false,
+        }),
+        first_k_dense,
+        layer_mask: None,
+        weight_prefix: "mlp",
+        names: MoeTensorNames {
+            router: Some("gate"),
+            // mlx-lm stacks GLM-4.5's experts into `switch_mlp`; dots.llm1
+            // conversions keep the stacked bank under `experts`.
+            bank: ExpertBank::Stacked(if family == "dots1" {
+                "experts"
+            } else {
+                "switch_mlp"
+            }),
+            shared: Some("shared_experts"),
+            correction_bias: "gate.e_score_correction_bias",
+        },
+    })
+}
+
+/// HF's `moe_norm_min` default: the floor of the corrected router's
+/// renormalization sum ([`MoeScoring::SoftmaxCorrected`]).
+const ERNIE_NORM_MIN: f64 = 1e-12;
+
+/// ERNIE-4.5-MoE (`ernie4_5_moe`): softmax gate scores; `moe_statics`'
+/// correction bias ranks the experts and the uncorrected scores, renormalized,
+/// weight them ([`MoeScoring::SoftmaxCorrected`]). The MoE layers are those
+/// with `(i + 1) % moe_layer_interval == 0` inside
+/// `[moe_layer_start_index, moe_layer_end_index]`; the shared experts are one
+/// ungated SwiGLU of `moe_num_shared_experts * moe_intermediate_size`.
+///
+/// HF `Ernie4_5_MoeTopKRouter` always adds `moe_statics` (zero-initialized
+/// when a checkpoint has none) and no config field switches it off, so the
+/// reader always selects the corrected router. A checkpoint that ships no bias
+/// (the mlx-community conversions drop `moe_statics`) routes on the plain
+/// scores, which a zero bias reproduces exactly; `Config::from_json` adopts
+/// that from the checkpoint. The renormalization floor is fixed at HF's
+/// default `moe_norm_min = 1e-12`, and any other value is refused.
+pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
+    let f = Fields {
+        v,
+        family: "ernie4_5_moe",
+    };
+    let gate_act = f.str_or("moe_gate_act", "softmax")?;
+    if gate_act != "softmax" {
+        return Err(format!(
+            "ernie4_5_moe moe_gate_act {gate_act:?} is not supported (the router is softmax)"
+        ));
+    }
+    let n_experts = f.usize("moe_num_experts")?;
+    let top_k = f.opt_usize("moe_k")?.unwrap_or(1);
+    let inter = f
+        .opt_usize("moe_intermediate_size")?
+        .map_or_else(|| f.usize("intermediate_size"), Ok)?;
+    check_counts("ernie4_5_moe", n_experts, top_k, inter)?;
+    let start = f.opt_usize("moe_layer_start_index")?.unwrap_or(0);
+    let interval = f.opt_usize("moe_layer_interval")?.unwrap_or(1);
+    let end = f
+        .opt_usize("moe_layer_end_index")?
+        .unwrap_or(n_layers.saturating_sub(1));
+    if interval == 0 {
+        return Err("ernie4_5_moe moe_layer_interval must be positive".to_string());
+    }
+    let mask: Vec<bool> = (0..n_layers)
+        .map(|i| (i + 1).is_multiple_of(interval) && i >= start && i <= end)
+        .collect();
+    if !mask.contains(&true) {
+        return Err("ernie4_5_moe config declares no MoE layer".to_string());
+    }
+    // A leading-dense schedule is the `first_k_dense` prefix; anything else
+    // keeps the exact per-layer mask.
+    let first_moe = mask.iter().position(|&m| m).unwrap_or(0);
+    let prefix = mask.iter().enumerate().all(|(i, &m)| m == (i >= first_moe));
+    let n_shared = f.opt_usize("moe_num_shared_experts")?.unwrap_or(0);
+    let norm_min = f.f64_or("moe_norm_min", ERNIE_NORM_MIN)?;
+    if norm_min != ERNIE_NORM_MIN {
+        return Err(format!(
+            "ernie4_5_moe moe_norm_min {norm_min} is not supported (the corrected router \
+             floors the renormalization at {ERNIE_NORM_MIN})"
+        ));
+    }
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        // Both routers renormalize the selected scores.
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::SoftmaxCorrected,
+        expert_act: ExpertAct::SwiGlu,
+        shared: (n_shared > 0).then_some(SharedExpertConfig {
+            intermediate: n_shared * inter,
+            gated: false,
+        }),
+        first_k_dense: if prefix { first_moe } else { 0 },
+        layer_mask: (!prefix).then_some(mask),
+        weight_prefix: "mlp",
+        names: MoeTensorNames {
+            router: Some("gate"),
+            bank: ExpertBank::Stacked("switch_mlp"),
+            shared: Some("shared_experts"),
+            correction_bias: ERNIE_CORRECTION_BIAS,
+        },
+    })
+}
+
+/// ERNIE-4.5-MoE's correction bias under the layer's `mlp` prefix, stored
+/// `[1, E]`.
+pub(super) const ERNIE_CORRECTION_BIAS: &str = "moe_statics.e_score_correction_bias";
+
+/// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
+/// softmaxed among themselves. That is the softmax over all experts
+/// renormalized over the selected ones, which the softmax router emits with
+/// `norm_topk_prob`. No shared expert; the bank is the fused `input_linear` /
+/// `output_linear` pair, so it is refused when quantized (it cannot be split
+/// into gate and up once packed, as on the MLX side).
+pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String> {
+    let f = Fields {
+        v,
+        family: "granitemoe",
+    };
+    if quantized {
+        return Err(
+            "granitemoe: a quantized checkpoint packs the fused input_linear gate/up \
+                    bank, which cannot be split into gate and up; convert from the \
+                    unquantized checkpoint (mlx_lm.convert splits it before quantizing)"
+                .to_string(),
+        );
+    }
+    let n_experts = f.usize("num_local_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    let inter = f.usize("intermediate_size")?;
+    check_counts("granitemoe", n_experts, top_k, inter)?;
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::Softmax,
+        expert_act: ExpertAct::SwiGlu,
+        shared: None,
+        first_k_dense: 0,
+        layer_mask: None,
+        weight_prefix: "block_sparse_moe",
+        names: MoeTensorNames {
+            router: Some("router.layer"),
+            bank: ExpertBank::FusedGateUp {
+                gate_up: mlxcel_model_spec::fused_gate_up::GRANITEMOE_GATE_UP,
+                down: mlxcel_model_spec::fused_gate_up::GRANITEMOE_DOWN,
+            },
+            shared: None,
+            correction_bias: "gate.e_score_correction_bias",
+        },
+    })
+}
+
+/// Adopt the ERNIE-4.5-MoE checkpoint's router: the corrected router when
+/// every MoE layer ships its `moe_statics` bias, the plain softmax router when
+/// none does (the mlx-community conversions drop it; the MLX loader then uses
+/// a zero bias, which selects and weights exactly as the plain router). A
+/// checkpoint with the bias on some MoE layers only is refused by name.
+/// No-op for any other config, and for a directory without weights.
+pub(super) fn adopt_ernie_correction_bias(
+    config: &mut Config,
+    model_dir: &std::path::Path,
+) -> Result<(), String> {
+    let n_layers = config.n_layers;
+    let Some(moe) = config.moe.as_mut() else {
+        return Ok(());
+    };
+    if moe.scoring != MoeScoring::SoftmaxCorrected {
+        return Ok(());
+    }
+    if !model_dir.join("model.safetensors").is_file()
+        && !model_dir.join("model.safetensors.index.json").is_file()
+    {
+        return Ok(());
+    }
+    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
+    let header = super::quant_plan::checkpoint_header(files)?;
+    let moe_layers: Vec<usize> = (0..n_layers)
+        .filter(|&li| {
+            moe.layer_mask
+                .as_ref()
+                .and_then(|mask| mask.get(li).copied())
+                .unwrap_or(li >= moe.first_k_dense)
+        })
+        .collect();
+    let with_bias = moe_layers
+        .iter()
+        .filter(|&&li| {
+            let name = format!("model.layers.{li}.mlp.{ERNIE_CORRECTION_BIAS}");
+            header.contains_key(&name) || header.contains_key(&format!("language_model.{name}"))
+        })
+        .count();
+    if with_bias == 0 {
+        moe.scoring = MoeScoring::Softmax;
+    } else if with_bias != moe_layers.len() {
+        return Err(format!(
+            "{}: ERNIE-4.5-MoE checkpoint ships {ERNIE_CORRECTION_BIAS} on {with_bias} of \
+             its {} MoE layers; expected all or none",
+            model_dir.display(),
+            moe_layers.len()
+        ));
+    }
+    Ok(())
+}

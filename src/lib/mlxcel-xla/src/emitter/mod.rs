@@ -71,6 +71,7 @@ mod kimi_linear_config;
 mod mamba1_config;
 mod model;
 mod moe;
+mod moe_families;
 mod moe_packed;
 mod moe_routing;
 mod molmo2_config;
@@ -121,6 +122,8 @@ mod jamba_tests;
 mod kimi_linear_tests;
 #[cfg(test)]
 mod moe_compile_tests;
+#[cfg(test)]
+mod moe_families_tests;
 #[cfg(test)]
 mod moe_packed_tests;
 #[cfg(test)]
@@ -231,6 +234,8 @@ pub(crate) use qwen3_vl::{
 // validation harness. `SharedExpertConfig` is only named in some build cfgs.
 #[allow(unused_imports)]
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
+#[allow(unused_imports)]
+pub(crate) use moe_families::{ExpertBank, MoeTensorNames};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
@@ -546,6 +551,7 @@ mod tests {
                 first_k_dense: 0,
                 layer_mask: None,
                 weight_prefix: "mlp",
+                names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
             }),
             // sliding_pattern (2), use_rope_layers, weight_scheme, and the #498
             // dense-arch-pack flags take their Llama defaults.
@@ -3424,9 +3430,9 @@ mod tests {
 
     /// MoE families whose routing or attention the shared MoE FFN primitive / attention
     /// core does not reproduce are deferred with a specific message rather than
-    /// mis-emitted (issue #501): DeepSeek-V2/V3 (MLA attention), PhiMoE (sparsemixer
-    /// routing), GLM4-MoE / dots1 (grouped sigmoid routing), ERNIE-4.5-MoE (interleaved
-    /// RoPE), gpt-oss (attention sinks). Each error names its blocker.
+    /// mis-emitted: DeepSeek-V2/V3 (MLA attention), PhiMoE (sparsemixer routing),
+    /// gpt-oss (attention sinks), Qwen4-MoE (hyper-connections). GLM4-MoE, dots1 and
+    /// ERNIE-4.5-MoE are served since #4196. Each error names its blocker.
     #[test]
     fn from_json_defers_unsupported_moe_families() {
         let base = |mt: &str| {
@@ -3440,10 +3446,8 @@ mod tests {
             ("deepseek_v2", "latent attention"),
             ("deepseek_v3", "latent attention"),
             ("phimoe", "sparsemixer"),
-            ("glm4_moe", "grouped"),
-            ("dots1", "sigmoid"),
-            ("ernie4_5_moe", "interleaved"),
             ("gpt_oss", "attention sinks"),
+            ("qwen4_moe", "hyper-connections"),
         ] {
             let err = Config::from_json_str(&base(mt)).unwrap_err();
             assert!(

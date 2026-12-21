@@ -2931,6 +2931,20 @@ where
                             emit_weight!(i, WeightBuf::F32(data), WDT_F32, 2, dims)?;
                         }
                     }
+                    WeightSpec::ExpertRows { start, end, .. } => {
+                        // A fused expert bank's row band (issue #4196): f32
+                        // `[E, end - start, in]`, uploaded as stored like `Whole`.
+                        let sliced =
+                            crate::weights::slice_expert_rows(data_ref, shape, *start, *end)
+                                .map_err(|e| format!("expert row slice {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} experts"))?;
+                        dims[1] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[2] = checked_ffi_i64(shape[2], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 3, dims)?;
+                    }
                     WeightSpec::Elements { start, end, .. } => {
                         if shape.len() != 1 {
                             return Err(format!(
