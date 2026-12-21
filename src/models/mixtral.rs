@@ -402,7 +402,7 @@ impl Attention {
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims: head_dim,
             rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
-            rope: args.rope_scaling_kind().duplicate(),
+            rope: args.rope_scaling_kind(),
             rope_traditional: args.rope_traditional,
         })
     }

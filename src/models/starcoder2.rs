@@ -226,7 +226,7 @@ impl StarCoder2Attention {
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
             rope_base: crate::models::rope_overrides::resolve_base(cfg.rope_theta),
-            rope: cfg.rope_scaling_kind().duplicate(),
+            rope: cfg.rope_scaling_kind(),
         })
     }
 

@@ -175,8 +175,8 @@ impl Attention {
         let mscale = self.rope.attn_scale();
         let (q_scaled, k_scaled);
         let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
-            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
-            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
             (&q_scaled, &k_scaled)
         } else {
             (q, k)
@@ -203,8 +203,8 @@ impl Attention {
         let mscale = self.rope.attn_scale();
         let (q_scaled, k_scaled);
         let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
-            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
-            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
             (&q_scaled, &k_scaled)
         } else {
             (q, k)
@@ -349,7 +349,7 @@ impl Attention {
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims: args.rope_dims(),
             rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
-            rope: args.rope_scaling_kind().duplicate(),
+            rope: args.rope_scaling_kind(),
         })
     }
 }

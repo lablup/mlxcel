@@ -163,8 +163,8 @@ impl Attention {
         let mscale = self.rope.attn_scale();
         let (q_scaled, k_scaled);
         let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
-            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
-            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
             (&q_scaled, &k_scaled)
         } else {
             (q, k)
@@ -191,8 +191,8 @@ impl Attention {
         let mscale = self.rope.attn_scale();
         let (q_scaled, k_scaled);
         let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
-            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
-            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
             (&q_scaled, &k_scaled)
         } else {
             (q, k)
@@ -374,7 +374,7 @@ impl Attention {
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims,
             rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
-            rope: args.rope_scaling_kind().duplicate(),
+            rope: args.rope_scaling_kind(),
         })
     }
 }
@@ -809,7 +809,25 @@ mod batched_tests {
         w.insert(key.into(), mlxcel_core::from_slice_f32(&data, shape));
     }
     fn model() -> StableLMModel {
-        let args:ModelArgs=serde_json::from_str(r#"{"model_type":"stablelm","vocab_size":32,"hidden_size":8,"num_attention_heads":2,"num_hidden_layers":1,"num_key_value_heads":2,"intermediate_size":12,"rope_theta":10000.0,"use_qkv_bias":false,"partial_rotary_factor":0.5,"layer_norm_eps":0.00001,"use_parallel_residual":true,"qk_layernorm":false}"#).unwrap();
+        model_with(serde_json::json!({}))
+    }
+    /// A YaRN block at partial rotary 0.5, so the magnitude correction is
+    /// live and half of every head is pass-through.
+    fn yarn_model() -> StableLMModel {
+        model_with(serde_json::json!({
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 16
+            }
+        }))
+    }
+    fn model_with(extra: serde_json::Value) -> StableLMModel {
+        let mut config: serde_json::Value = serde_json::from_str(r#"{"model_type":"stablelm","vocab_size":32,"hidden_size":8,"num_attention_heads":2,"num_hidden_layers":1,"num_key_value_heads":2,"intermediate_size":12,"rope_theta":10000.0,"use_qkv_bias":false,"partial_rotary_factor":0.5,"layer_norm_eps":0.00001,"use_parallel_residual":true,"qk_layernorm":false}"#).unwrap();
+        for (k, v) in extra.as_object().unwrap() {
+            config[k] = v.clone();
+        }
+        let args: ModelArgs = serde_json::from_value(config).unwrap();
         let mut w = WeightMap::new();
         put(&mut w, "model.embed_tokens.weight", &[32, 8], -0.1);
         for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
@@ -859,5 +877,53 @@ mod batched_tests {
             3,
         );
         crate::models::batched_decode_harness::assert_empty_batch_returns_empty_logits(&model);
+    }
+
+    /// YaRN scales only the rotated lanes (upstream `x[..., :dims]`), so the
+    /// batched route, which hands `fast_rope` the full head, must leave the
+    /// pass-through half of q and k untouched and agree with the
+    /// single-sequence route, which slices before rotating.
+    #[test]
+    fn yarn_partial_rope_batched_route_matches_the_sliced_route() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let model = yarn_model();
+        let attn = &model.layers[0].self_attn;
+        assert!(
+            attn.rope.attn_scale() > 1.0,
+            "yarn block must carry an mscale"
+        );
+        assert_eq!((attn.rope_dims, attn.head_dim), (2, 4));
+        let data: Vec<f32> = (0..16).map(|i| 0.1 + i as f32 * 0.05).collect();
+        let q = mlxcel_core::from_slice_f32(&data, &[2, 2, 1, 4]);
+        let k = mlxcel_core::from_slice_f32(&data, &[2, 2, 1, 4]);
+        let offsets = [3, 5];
+        let (q_full, k_full) = attn.apply_rope_batched(&q, &k, &offsets);
+
+        let q_rot = mlxcel_core::slice_last_dim(&q, 0, 2);
+        let k_rot = mlxcel_core::slice_last_dim(&k, 0, 2);
+        let (q_rot, k_rot) = attn.apply_rope_batched(&q_rot, &k_rot, &offsets);
+        let q_ref = mlxcel_core::concatenate(&q_rot, &mlxcel_core::slice_last_dim(&q, 2, 4), -1);
+        let k_ref = mlxcel_core::concatenate(&k_rot, &mlxcel_core::slice_last_dim(&k, 2, 4), -1);
+        for (got, want) in [(&q_full, &q_ref), (&k_full, &k_ref)] {
+            mlxcel_core::eval(got);
+            mlxcel_core::eval(want);
+            let got = mlxcel_core::utils::array_to_vec_f32(got);
+            let want = mlxcel_core::utils::array_to_vec_f32(want);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() < 1e-6, "lane {i}: batched {g} vs sliced {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn yarn_partial_rope_batched_decode_matches_sequential() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let model = yarn_model();
+        crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
+            &model,
+            &[&[1], &[2, 3], &[4, 5, 6]],
+            &[7, 8, 9],
+            1e-4,
+        );
     }
 }
