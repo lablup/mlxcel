@@ -19,9 +19,11 @@ use mlxcel_core::layers::{LayerNorm, Linear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::muse_glimmer_layers::{BiasMode, MuseVisionLayer, load_layer_norm, load_linear};
+use super::muse_glimmer_layers::{
+    BiasMode, MuseVisionLayer, VisionLinearLayout, load_layer_norm, load_linear,
+};
 use super::muse_glimmer_layout::{full_cu_seqlens, window_index_plan};
-use super::muse_glimmer_pos::{interpolate_position_table, muse_2d_rope};
+use super::muse_glimmer_pos::{PositionGridOrder, interpolate_position_table, muse_2d_rope};
 
 pub const MUSE_GLIMMER_VISION_TOWER_ROOT: &str = "model.vision_tower";
 
@@ -31,6 +33,7 @@ pub struct MuseGlimmerPatchEmbedder {
     patch_input_size: usize,
     pos_emb_height: usize,
     pos_emb_width: usize,
+    position_order: PositionGridOrder,
 }
 
 impl MuseGlimmerPatchEmbedder {
@@ -41,6 +44,10 @@ impl MuseGlimmerPatchEmbedder {
     ) -> Result<Self, String> {
         let prefix = format!("{root}.patch_embedder");
         let patch_input_size = patch_input_size(config);
+        // The patch kernel stays dense in every release: Glimmer 1.5 keeps it
+        // in BF16 next to its packed tower (issue #4130). Its flat
+        // `[hidden, t * c * ps * ps]` layout holds both temporal planes, the
+        // `v.patch_embd.weight` / `v.patch_embd.weight.1` pair of the mmproj.
         let patch_embedding = load_linear(
             weights,
             &format!("{prefix}.patch_embedding"),
@@ -76,6 +83,7 @@ impl MuseGlimmerPatchEmbedder {
             patch_input_size,
             pos_emb_height: config.pos_emb_height,
             pos_emb_width: config.pos_emb_width,
+            position_order: PositionGridOrder::from_ij_flag(config.use_ij_pos_encoding),
         })
     }
 
@@ -91,6 +99,7 @@ impl MuseGlimmerPatchEmbedder {
             grid_thw,
             self.pos_emb_height,
             self.pos_emb_width,
+            self.position_order,
         )?;
         Ok(mlxcel_core::add(&patch_embeds, &pos_embeds))
     }
@@ -111,17 +120,40 @@ pub struct MuseGlimmerVisionTower {
 }
 
 impl MuseGlimmerVisionTower {
+    /// Build the dense BF16 tower of a Glimmer 1.0 checkpoint; a quantized
+    /// tower linear is refused.
     pub fn from_weights(
         weights: &WeightMap,
         config: &MuseGlimmerVisionConfig,
     ) -> Result<Self, String> {
-        Self::from_weights_with_root(weights, config, MUSE_GLIMMER_VISION_TOWER_ROOT)
+        Self::from_weights_with_root(
+            weights,
+            config,
+            MUSE_GLIMMER_VISION_TOWER_ROOT,
+            VisionLinearLayout::Dense,
+        )
+    }
+
+    /// Build the Glimmer 1.5 tower, whose attention and MLP linears were
+    /// converted from the release's packed INT4/INT8 tensors to MLX affine
+    /// planes (`loading::muse_glimmer_vision_packed`, issue #4130).
+    pub fn from_packed_weights(
+        weights: &WeightMap,
+        config: &MuseGlimmerVisionConfig,
+    ) -> Result<Self, String> {
+        Self::from_weights_with_root(
+            weights,
+            config,
+            MUSE_GLIMMER_VISION_TOWER_ROOT,
+            VisionLinearLayout::PackedAffine,
+        )
     }
 
     pub fn from_weights_with_root(
         weights: &WeightMap,
         config: &MuseGlimmerVisionConfig,
         root: &str,
+        layout: VisionLinearLayout,
     ) -> Result<Self, String> {
         config.validate()?;
         let patch_embedder = MuseGlimmerPatchEmbedder::from_weights(weights, config, root)?;
@@ -129,7 +161,9 @@ impl MuseGlimmerVisionTower {
         let ln_post = load_layer_norm(weights, &format!("{root}.ln_post"), config.layer_norm_eps)?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for idx in 0..config.num_hidden_layers {
-            layers.push(MuseVisionLayer::from_weights(weights, config, idx, root)?);
+            layers.push(MuseVisionLayer::from_weights(
+                weights, config, idx, root, layout,
+            )?);
         }
 
         Ok(Self {

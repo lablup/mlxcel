@@ -21,6 +21,7 @@ use super::granite_docling_tower::GraniteDoclingTower;
 use super::merge::InputEmbeddings;
 use super::processors::granite_docling::GraniteDoclingProcessor;
 use crate::models::GraniteModel;
+use crate::server::prompt_cache::CacheSaltSeed;
 use mlxcel_core as mx;
 use mx::generate::{BatchedDecodeKind, LanguageModel};
 use mx::layers::KVCache;
@@ -44,13 +45,16 @@ impl GraniteDoclingVlModel {
         input_ids: &MlxArray,
         pages: &[UniquePtr<MlxArray>],
         cache: Option<&Mutex<VisionFeatureCache<DeepStackFeatures>>>,
+        cache_salt_seed: Option<CacheSaltSeed>,
     ) -> Result<InputEmbeddings, String> {
         if pages.is_empty() {
             return Err("Granite Docling requires at least one page".into());
         }
         let mut encoded = Vec::with_capacity(pages.len());
         for page in pages {
-            let entry = cached_page(page, cache, || self.vision_tower.forward(page))?;
+            let entry = cached_page(page, cache, cache_salt_seed, || {
+                self.vision_tower.forward(page)
+            })?;
             encoded.push(entry);
         }
         let embeds = self.text_model.input_embeddings(input_ids);
@@ -86,6 +90,7 @@ fn project(
 fn cached_page(
     page: &MlxArray,
     cache: Option<&Mutex<VisionFeatureCache<DeepStackFeatures>>>,
+    cache_salt_seed: Option<CacheSaltSeed>,
     encode: impl FnOnce() -> Result<DeepStackFeatures, String>,
 ) -> Result<DeepStackFeatures, String> {
     let Some(cache) = cache else {
@@ -93,10 +98,12 @@ fn cached_page(
     };
     // The model-local cache keys processed pixels and the connector route
     // (0 = coarse), never a request's prompt-dependent scatter positions.
+    // A salted request keys under its `cache_salt` seed (issue #4155).
     let key = CacheKey::from_hash(hash_with_grid_layout(
         &image_hash_from_pixels(page),
         &[(0, mx::array_shape(page)[0], 0)],
-    ));
+    ))
+    .salted(cache_salt_seed);
     if let Some(hit) = cache.lock().ok().and_then(|mut c| c.get(&key)) {
         return Ok(hit);
     }

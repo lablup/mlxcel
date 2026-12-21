@@ -122,3 +122,27 @@ fn hy_v4_counts_the_indexer_key_on_full_layers_only() {
         3 * (640 + 64) * 2 + 3 * (512 + 64) * 2
     );
 }
+
+#[test]
+fn estimate_kv_arch_refuses_a_config_padded_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = json!({
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 2,
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 32,
+        "v_head_dim": 32,
+    });
+    let mut text = body.to_string();
+    let limit = mlxcel_core::weights::MAX_CONFIG_JSON_BYTES as usize;
+    text.push_str(&" ".repeat(limit + 1 - text.len()));
+    std::fs::write(dir.path().join("config.json"), text).unwrap();
+    assert!(
+        estimate_kv_arch(dir.path(), 1024, KVCacheMode::Fp16, 1).is_none(),
+        "a config past the limit must read as unavailable"
+    );
+}

@@ -389,6 +389,11 @@ impl KVCache {
         scale: f32,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        // Q4 decode and short verify blocks read the packed rows in place
+        // instead of dequantizing the window (issue #4134).
+        if mask.is_none() && self.q4_attention_available(q_len) {
+            return self.update_and_q4_attention(q, new_keys, new_values, scale);
+        }
         if q_len == 1 {
             // Turbo4Asym (FP16 K, 4-bit V) decodes dequant-first by default:
             // exact and 3-6x faster than the lossy sparse-V weighted sum, which

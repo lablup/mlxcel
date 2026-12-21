@@ -2382,6 +2382,11 @@ pub(crate) fn vision_cache_keys(
 /// against the supported ladder at the request boundary. Every non-Gemma-4
 /// family ignores it.
 ///
+/// `cache_salt_seed` is the request's `cache_salt` seed (issue #4155). It
+/// partitions every vision feature cache lookup and insert of this request, so
+/// a salted request neither reads nor feeds an entry another salt can reach;
+/// `None` keeps the unsalted keys byte-identical.
+///
 /// `video_knobs` carries the server-wide `--video-num-frames` /
 /// `--video-min-frames` knobs (issue #2399) into the native-video decode paths.
 /// Only the families that decode frames natively consume them; Inkling keeps
@@ -2397,6 +2402,7 @@ pub(crate) fn prepare_request_vlm_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     vision_caches: Option<&ModelVisionCaches>,
     image_soft_tokens: Option<usize>,
+    cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
     cancelled: &AtomicBool,
     observability: &BatchObservability,
@@ -2707,6 +2713,7 @@ pub(crate) fn prepare_request_vlm_embeddings(
                 Some(&image_cache_keys),
                 Some(caches),
                 image_soft_tokens,
+                cache_salt_seed,
                 |text, add_special| {
                     tokenizer
                         .encode(text, add_special)
@@ -4089,6 +4096,26 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
+    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // two-plane patch kernel, mixed with images in prompt order.
+    if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
+        if video_knobs != video::VideoFrameKnobs::default()
+            || videos.iter().any(|resolved| resolved.fps.is_some())
+        {
+            tracing::warn!(
+                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
+                 frames); per-video fps and the frame-count options are ignored"
+            );
+        }
+        return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
+            glimmer,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+        );
+    }
+
     // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
     // group's source timestamp, sharing the image placeholder id.
     if let LoadedModel::Glm5NextVLM(glm) = model {
@@ -4637,6 +4664,7 @@ fn qwen_vl_embeddings_from_sampled_videos(
         &decoded_videos,
         timestamps.as_ref(),
         second_per_grid.as_deref(),
+        None,
         None,
         None,
     )?;

@@ -32,24 +32,31 @@ pub(super) fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_f32(&data, shape)
 }
 pub(super) fn dense_weights() -> WeightMap {
+    dense_weights_with_hidden(8)
+}
+
+pub(super) fn dense_weights_with_hidden(hidden: i32) -> WeightMap {
     let mut weights = WeightMap::new();
-    weights.insert("model.embed_tokens.weight".into(), patterned(&[16, 8], 1));
-    weights.insert("lm_head.weight".into(), patterned(&[16, 8], 2));
+    weights.insert(
+        "model.embed_tokens.weight".into(),
+        patterned(&[16, hidden], 1),
+    );
+    weights.insert("lm_head.weight".into(), patterned(&[16, hidden], 2));
     weights.insert(
         "model.norm.weight".into(),
-        mlxcel_core::ones(&[8], mlxcel_core::dtype::FLOAT32),
+        mlxcel_core::ones(&[hidden], mlxcel_core::dtype::FLOAT32),
     );
     for layer in 0..2 {
         let p = format!("model.layers.{layer}");
         for (name, shape) in [
-            ("self_attn.q_proj", vec![8, 8]),
-            ("self_attn.k_proj", vec![4, 8]),
-            ("self_attn.v_proj", vec![4, 8]),
-            ("self_attn.o_proj", vec![8, 8]),
-            ("self_attn.g_proj", vec![2, 8]),
-            ("mlp.gate_proj", vec![16, 8]),
-            ("mlp.up_proj", vec![16, 8]),
-            ("mlp.down_proj", vec![8, 16]),
+            ("self_attn.q_proj", vec![8, hidden]),
+            ("self_attn.k_proj", vec![4, hidden]),
+            ("self_attn.v_proj", vec![4, hidden]),
+            ("self_attn.o_proj", vec![hidden, 8]),
+            ("self_attn.g_proj", vec![2, hidden]),
+            ("mlp.gate_proj", vec![16, hidden]),
+            ("mlp.up_proj", vec![16, hidden]),
+            ("mlp.down_proj", vec![hidden, 16]),
         ] {
             weights.insert(
                 format!("{p}.{name}.weight"),
@@ -63,7 +70,7 @@ pub(super) fn dense_weights() -> WeightMap {
         ] {
             weights.insert(
                 format!("{p}.{name}.weight"),
-                mlxcel_core::ones(&[8], mlxcel_core::dtype::FLOAT32),
+                mlxcel_core::ones(&[hidden], mlxcel_core::dtype::FLOAT32),
             );
         }
         for name in ["q_norm", "k_norm"] {

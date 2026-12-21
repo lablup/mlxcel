@@ -28,6 +28,7 @@ mod chat_request;
 pub mod chat_template;
 pub mod chat_template_json;
 pub mod chat_template_kwargs;
+pub mod chat_template_type;
 pub mod cli_input;
 pub(crate) mod clock;
 pub(crate) mod completion_control;
@@ -36,6 +37,7 @@ pub mod conversation_store;
 mod cors;
 pub mod decision_model;
 pub mod decision_worker;
+pub mod deepseek_v32_chat;
 pub mod deepseek_v4_chat;
 mod deepseek_vl2_chat;
 pub(crate) mod diffusion_worker;
@@ -78,6 +80,7 @@ pub mod media_root;
 pub mod model_meta;
 pub mod model_provider;
 pub mod model_source;
+pub(crate) mod muse_glimmer_video;
 pub(crate) mod nemotron_parse_worker;
 pub mod prompt_cache;
 mod read_budget;
@@ -207,6 +210,12 @@ pub use startup_notice::{StartupNotice, StartupNoticeLevel};
 pub use state::{AppState, BatchMetrics, Metrics, ModelMediaSupport};
 
 #[cfg(test)]
+mod cache_salt_debug_tests;
+
+#[cfg(test)]
+mod cache_salt_request_tests;
+
+#[cfg(test)]
 mod got_chat_template_tests;
 
 #[cfg(test)]
@@ -230,6 +239,8 @@ mod llmjp_chat_template_tests;
 #[cfg(test)]
 mod max_tokens_route_tests;
 
+#[cfg(test)]
+mod muse_glimmer_15_template_tests;
 #[cfg(test)]
 mod muse_glimmer_template_tests;
 

@@ -28,14 +28,20 @@
 //!
 //! The layout is told apart by the vendor fields: a config that names
 //! `target_feature_size` or `target_streams_per_layer` is the stream layout,
-//! any other is the mixed one. Knobs the forward does not implement
-//! (`output_multiplier`, logit soft-capping, attention sinks, Gemma norms, an
-//! own embedding table, full-attention layers) are refused by name rather
-//! than silently ignored.
+//! any other is the mixed one. The Muse Glimmer drafters (issue #4133) are
+//! the mixed layout too: `fc` reads one row per tap layer, the plain residual
+//! output of a single-stream target. `output_multiplier` and
+//! `final_logit_softcapping` (the Glimmer 1.0 drafter's) scale the head
+//! logits, and an MLX affine `quantization` block sizes the quantized
+//! linears. Knobs the forward does not implement (attention sinks, Gemma
+//! norms, an own embedding table, full-attention layers, other quantization
+//! methods) are refused by name rather than silently ignored.
 
 use serde::Deserialize;
 
-use super::config::{DFlash2FeatureLayout, RAON_DFLASH2_ARCHITECTURE, RaonDFlash2Config};
+use super::config::{
+    DFlash2FeatureLayout, DFlash2WeightQuant, RAON_DFLASH2_ARCHITECTURE, RaonDFlash2Config,
+};
 
 /// Nested `dflash_config` block.
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +137,10 @@ struct RawConfig {
     rope_is_neox_style: Option<bool>,
     #[serde(default)]
     partial_rotary_factor: Option<f64>,
+    #[serde(default)]
+    quantization: Option<serde_json::Value>,
+    #[serde(default)]
+    quantization_config: Option<serde_json::Value>,
     dflash_config: DFlashBlock,
 }
 
@@ -225,9 +235,68 @@ pub(super) fn resolve(value: &serde_json::Value) -> Result<RaonDFlash2Config, St
         layout,
         causal,
         num_target_layers: d.num_target_layers.or(raw.num_target_layers),
+        output_multiplier: d.output_multiplier.unwrap_or(1.0) as f32,
+        final_logit_softcapping: d.final_logit_softcapping.map(|cap| cap as f32),
+        weight_quant: weight_quant(&raw)?,
     };
     config.validate()?;
     Ok(config)
+}
+
+/// The affine quantization the linears are stored in, from `quantization`
+/// (MLX) or `quantization_config` (Hugging Face); `None` for a dense
+/// checkpoint. A `fractional_q4` block (the Muse Glimmer 1.5 INT4 drafter)
+/// is converted by the binary crate's drafter loader before this runs, so
+/// reaching it here means the checkpoint came in through another path.
+fn weight_quant(raw: &RawConfig) -> Result<Option<DFlash2WeightQuant>, String> {
+    let Some(block) = raw
+        .quantization
+        .as_ref()
+        .or(raw.quantization_config.as_ref())
+    else {
+        return Ok(None);
+    };
+    let obj = block
+        .as_object()
+        .ok_or("DFlash2 config.json: quantization must be an object")?;
+    if let Some(method) = obj.get("quant_method").and_then(serde_json::Value::as_str)
+        && method != "affine"
+    {
+        return Err(if method == "fractional_q4" {
+            "DFlash2 config.json: quant_method fractional_q4 is converted by mlxcel's drafter \
+             loader (mlxcel generate / mlxcel-server --draft-model); this load path cannot \
+             read it"
+                .to_string()
+        } else {
+            format!(
+                "DFlash2 config.json: quant_method {method:?} is not implemented; only MLX \
+                 affine quantization is"
+            )
+        });
+    }
+    if let Some(mode) = obj.get("mode").and_then(serde_json::Value::as_str)
+        && mode != "affine"
+    {
+        return Err(format!(
+            "DFlash2 config.json: quantization mode {mode:?} is not implemented; only affine is"
+        ));
+    }
+    if let Some((key, _)) = obj.iter().find(|(_, v)| v.is_object()) {
+        return Err(format!(
+            "DFlash2 config.json: quantization.{key} is a per-module override; mixed-precision \
+             DFlash2 checkpoints are not implemented"
+        ));
+    }
+    let int = |key: &str| -> Result<i32, String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| format!("DFlash2 config.json: quantization.{key} is missing"))
+    };
+    Ok(Some(DFlash2WeightQuant {
+        group_size: int("group_size")?,
+        bits: int("bits")?,
+    }))
 }
 
 /// The context window of the mixed layout: `sliding_window`, with every
@@ -341,14 +410,8 @@ fn refuse_unimplemented(raw: &RawConfig) -> Result<(), String> {
             return refuse(&format!("{name}.use_fope"), "is true");
         }
     }
-    if d.output_multiplier.is_some_and(|m| m != 1.0) {
-        return refuse("dflash_config.output_multiplier", "is not 1.0");
-    }
     if d.input_embedding_scale.is_some_and(|m| m != 1.0) {
         return refuse("dflash_config.input_embedding_scale", "is not 1.0");
-    }
-    if d.final_logit_softcapping.is_some() {
-        return refuse("dflash_config.final_logit_softcapping", "is set");
     }
     if let Some(mode) = &d.attention_mode
         && mode != "gqa"

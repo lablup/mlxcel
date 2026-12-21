@@ -219,6 +219,10 @@ pub(crate) struct PreparedChatRequest {
     /// an unsupported value fails the whole request with a 400 before any
     /// image is decoded.
     pub(crate) image_soft_tokens: Option<usize>,
+    /// Seed of the request's resolved `cache_salt` (issue #4155), `None` when
+    /// unsalted. Reaches the scheduler through
+    /// [`Self::install_media_options`] and partitions the vision feature cache.
+    pub(crate) cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
     pub(crate) audio_data: Vec<Vec<u8>>,
     /// Resolved video items (hardened).
     ///
@@ -249,6 +253,16 @@ pub(crate) struct BoundaryRenders<'a> {
 }
 
 impl PreparedChatRequest {
+    /// Copy the per-request media settings the scheduler reads at admission
+    /// into `options`: the Gemma 4 soft-token budget and the `cache_salt` seed
+    /// that partitions the vision feature cache (issue #4155). Every route
+    /// that generates from a prepared chat request calls this, so a new route
+    /// cannot forget the salt.
+    pub(crate) fn install_media_options(&self, options: &mut crate::server::ServerGenerateOptions) {
+        options.image_soft_tokens = self.image_soft_tokens;
+        options.cache_salt_seed = self.cache_salt_seed;
+    }
+
     /// Whether the prompt continues an assistant prefill with visible text,
     /// so the reply's content has already started (#4082): its leading
     /// whitespace is content on the stream and in the non-streamed reply,
@@ -1019,6 +1033,11 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
     video_dir_allowlist: &[PathBuf],
 ) -> Result<PreparedChatRequest> {
+    // A nested `extra_body.cache_salt` is untyped, so it is validated here,
+    // where every chat-shaped route turns a preparation error into a 400. It
+    // runs whether or not the prompt cache is on, so a malformed salt is
+    // refused the same way on every server (issue #4106).
+    let cache_salt_seed = request.resolve_cache_salt()?.map(|salt| salt.seed());
     // Refuse rather than fall back to the generic template when the loaded
     // tokenizer's vocabulary family is Kimi K3 but no native renderer could be
     // attached (#1743 security review). The fallback below would render user
@@ -1528,6 +1547,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         image_data,
         media,
         image_soft_tokens,
+        cache_salt_seed,
         audio_data,
         videos,
     })
@@ -1649,6 +1669,13 @@ fn prepare_kimi_k3_chat_request(
         image_data,
         media,
         image_soft_tokens: None,
+        // `prepare_chat_request_with_cache` validated the salt before this
+        // renderer ran, so a salt that fails to resolve cannot get here.
+        cache_salt_seed: request
+            .resolve_cache_salt()
+            .ok()
+            .flatten()
+            .map(|salt| salt.seed()),
         audio_data: Vec::new(),
         videos: Vec::new(),
     })

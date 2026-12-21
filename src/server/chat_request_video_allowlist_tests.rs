@@ -48,6 +48,7 @@ fn video_request(path: &std::path::Path) -> ChatCompletionRequest {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),

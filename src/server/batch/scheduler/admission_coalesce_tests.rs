@@ -193,6 +193,7 @@ fn only_a_generation_request_opens_the_window() {
             root_prefix_tokens: None,
             snapshot_lineage: Default::default(),
             model_reasoning_effort: None,
+            cache_salt_seed: None,
         },
     };
     assert!(!super::opens_admission_window(&warmup));

@@ -439,10 +439,20 @@ pub struct DFlashGenerator {
     /// History before the first bonus (the prompt when the sampler reads
     /// history), for the sampled verify rows (issue #3436).
     token_history: Vec<i32>,
+    /// The prompt's token count, which places the sampled verify rows at
+    /// their absolute positions for a keyed draw (#4135). `None` until the
+    /// caller sets it; the rows then keep the unkeyed draw.
+    prompt_len: Option<usize>,
     /// Prompt rows before the first hidden's first row, which the target did
     /// not capture (issue #3436); handed to [`Drafter::skip_context`] after
     /// the drafter resets.
     first_context_start: usize,
+    /// The verify widths the target's exactness gate measured, when the
+    /// caller supplies them (issue #4172). A round whose width falls outside
+    /// this set (the emission budget narrows the last blocks) would verify
+    /// at an unprobed width, so the loop finishes the remaining tokens with
+    /// classic steps instead. `None` keeps every width, as before.
+    probed_widths: Option<Vec<usize>>,
 }
 
 impl DFlashGenerator {
@@ -470,8 +480,24 @@ impl DFlashGenerator {
             generated_tokens: Vec::new(),
             accept_lens: Vec::new(),
             token_history: Vec::new(),
+            prompt_len: None,
             first_context_start: 0,
+            probed_widths: None,
         }
+    }
+
+    /// Restrict verify rounds to the widths the exactness gate measured
+    /// (issue #4172); a narrower budget-clamped width finishes with classic
+    /// steps instead of an unprobed verify.
+    pub fn set_probed_widths(&mut self, widths: Vec<usize>) {
+        self.probed_widths = Some(widths);
+    }
+
+    /// The prompt's token count: the first bonus sits at this position and
+    /// the round loop's tokens follow it, so a seeded row's sampled verify
+    /// rows key their noise as plain decode would (#4135).
+    pub fn set_prompt_len(&mut self, prompt_len: usize) {
+        self.prompt_len = Some(prompt_len);
     }
 
     /// The history plain decode starts from (the prompt when the sampler
@@ -895,9 +921,17 @@ impl DFlashGenerator {
                 (None, Some(controller)) => controller.decide(remaining_plus_one),
                 (None, None) => block_size_cfg.min(remaining_plus_one),
             };
+            // A width the exactness gate never measured (the budget clamp
+            // narrowed the block below the probed widths) must not verify:
+            // classic steps finish the remaining tokens (issue #4172).
+            let unprobed = bs > 1
+                && self
+                    .probed_widths
+                    .as_ref()
+                    .is_some_and(|widths| !widths.contains(&bs));
             // A one-row round is a classic decode step, which only the width
             // policy asks for; otherwise a width of 1 drafts nothing.
-            let classic_step = bs == 1 && width_policy.is_some();
+            let classic_step = (bs == 1 && width_policy.is_some()) || unprobed;
             if bs <= 1 && !classic_step {
                 break;
             }
@@ -907,10 +941,24 @@ impl DFlashGenerator {
             // decode steps back to back, pipelined, up to its next re-try
             // of the drafter. Their hidden rows queue for that draft.
             if classic_step {
-                let steps = width_policy
-                    .as_ref()
-                    .map_or(1, |p| p.classic_run_len())
-                    .min(max_tokens - emitted);
+                if unprobed {
+                    // The fallback consumes the rest of the budget, so this
+                    // fires at most once per run.
+                    tracing::debug!(
+                        width = bs,
+                        probed = ?self.probed_widths,
+                        "DFlash verify width not probed by the exactness gate; \
+                         finishing with classic steps"
+                    );
+                }
+                let steps = if unprobed {
+                    max_tokens - emitted
+                } else {
+                    width_policy
+                        .as_ref()
+                        .map_or(1, |p| p.classic_run_len())
+                        .min(max_tokens - emitted)
+                };
                 let run = super::classic_steps::run_classic_steps(
                     target,
                     caches,
@@ -998,6 +1046,13 @@ impl DFlashGenerator {
             // gates parity on. Stochastic sampling for DFlash is sub-9.
             let verify_logits = target.verify_logits(&verify_out);
             let phase_start = Instant::now();
+            // The request's token bias first, as classic decode applies it,
+            // so a suppressed placeholder id (issue #350, Muse Glimmer) cannot
+            // win a verify position. An empty bias skips the edit.
+            let biased_logits = (!self.sampler.token_bias.is_empty()).then(|| {
+                crate::sampling::apply_token_bias(verify_logits, &self.sampler.token_bias)
+            });
+            let verify_logits = biased_logits.as_deref().unwrap_or(verify_logits);
             let target_tokens_arr = argmax_logits_to_array(verify_logits, bs as i32);
 
             // Build the next round's hidden graph before host materialization,
@@ -1038,11 +1093,16 @@ impl DFlashGenerator {
                 } else {
                     Vec::new()
                 };
+                // Row 0 follows the first bonus and every emitted token.
+                let base_position = self
+                    .prompt_len
+                    .map(|len| len + 1 + self.generated_tokens.len());
                 let (tokens, adjusted) = super::sampled_verify::sample_verify_rows(
                     verify_logits,
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    base_position,
                 );
                 (tokens, Some(adjusted))
             } else {
@@ -1247,15 +1307,13 @@ impl DFlashGenerator {
 /// `sampler = argmax(axis=-1)`. Stochastic samplers are out of scope
 /// for this sub-issue (sub-9 covers stochastic DFlash parity).
 ///
-/// LATENT GAP (issue #350): this argmax is raw — it applies no token bias.
-/// Today that is safe because only `gemma4_unified` carries a non-empty
-/// `output_suppressed_token_ids` set, and gemma4_unified uses the MTP verify
-/// path (not DFlash). If a model with a non-empty suppressed-id set ever
-/// adopts the DFlash verify path, this call must be preceded by
-/// `mlxcel_core::sampling::apply_token_bias(logits, token_bias)` — exactly as
-/// the Gemma 4 MTP verify forward does before its per-position argmax — so
-/// that suppressed placeholder token ids cannot win a verify position and
-/// reintroduce the #350 leak.
+/// This argmax is raw: it applies no token bias. The round loop's verify
+/// step applies the request's bias before calling it (issue #350; Muse
+/// Glimmer suppresses its multimodal placeholder ids and runs this loop,
+/// issue #4132), so a suppressed id cannot win a verify position. The
+/// classic steps in `classic_steps.rs` still call it raw; they run only for a
+/// target that declares every verify width exact, which no target with a
+/// suppressed-id set does today.
 pub(super) fn argmax_logits_to_array(logits: &MlxArray, seq_len: i32) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     debug_assert!(shape.len() == 3, "expected [1, seq_len, vocab] logits");
@@ -2455,5 +2513,51 @@ mod tests {
         assert!(out.accept_lens.is_empty());
         assert!(rollback_events.is_empty());
         assert!(verify_lens.is_empty());
+    }
+
+    /// Issue #4172 item 5: with probed widths `{4}`, the budget clamp that
+    /// would narrow the last block to width 3 runs classic steps instead,
+    /// and the emitted tokens stay the target's chain.
+    #[test]
+    fn an_unprobed_budget_width_finishes_with_classic_steps() {
+        let run = |probed: Option<Vec<usize>>| {
+            let target = SyntheticTarget::new(vec![1, 8, 15, 22, 29], 5 * 8, |_s, prev| prev + 1);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            // An oracle drafter: every round accepts all three proposals.
+            let drafter =
+                SyntheticDrafter::new(|bonus, bs| (1..bs as i32).map(|s| bonus + s).collect());
+            let mut r#gen =
+                DFlashGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+            r#gen.block_size = 4;
+            if let Some(widths) = probed {
+                r#gen.set_probed_widths(widths);
+            }
+            let out = r#gen
+                .run(
+                    &target,
+                    &EmbedOnlyLm,
+                    &mut caches,
+                    0,
+                    ffi::zeros(&[1, 1, 5 * 8], crate::dtype::FLOAT32),
+                    &[],
+                    // 1 + 4 + 4 emitted, then 2 tokens of budget: width 3.
+                    11,
+                    &AtomicBool::new(false),
+                    &crate::sampling::LogprobsConfig::default(),
+                )
+                .expect("synthetic round loop must not fail");
+            (out.tokens, target.verify_call_lens())
+        };
+        let (unrestricted, unrestricted_lens) = run(None);
+        assert_eq!(unrestricted_lens.last(), Some(&3), "{unrestricted_lens:?}");
+        let (tokens, lens) = run(Some(vec![4]));
+        assert_eq!(tokens, unrestricted);
+        assert_eq!(tokens, (1..=10).collect::<Vec<i32>>());
+        assert!(
+            lens.iter().all(|&len| len == 4 || len == 1),
+            "no verify at an unprobed width: {lens:?}"
+        );
+        assert_eq!(lens[lens.len() - 2..], [1, 1], "{lens:?}");
     }
 }

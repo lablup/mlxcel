@@ -416,14 +416,21 @@ pub(super) fn cuts_at_lone_close(text: &str, tools: Option<&[Tool]>) -> bool {
         false,
         crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
     );
-    let bare = BareSpans::new(&spans);
+    cuts_at_lone_close_in(text, &spans)
+}
+
+/// [`cuts_at_lone_close`] with the bare call blocks already known: `spans`
+/// are what [`bare_call_spans`] gives `text` unprimed, which the walk that
+/// produced the reply's content has recorded (`reply_content::ReplyWalk`).
+pub(super) fn cuts_at_lone_close_in(text: &str, spans: &[std::ops::Range<usize>]) -> bool {
+    let bare = BareSpans::new(spans);
     lone_close_ends_block(text, false, bare) && primed_block_end(text, false, bare) > 0
 }
 
 /// The next `needle` of `text` at or after `pos`, searched again only once
 /// the scan has moved past the cached one (`cache`, `Some(None)` when there
 /// is none left), so each needle is read forward once.
-fn next_at(
+pub(super) fn next_at(
     text: &str,
     needle: &str,
     pos: usize,
@@ -461,21 +468,34 @@ pub(super) fn lone_close_ends_block(text: &str, primed: bool, bare: BareSpans<'_
 /// blocks the stream filter enters for them count as call blocks, as in the
 /// final parse, so a bare block the parse rejects (an undeclared name) does
 /// not turn its markup into reasoning (#4072).
-pub(crate) fn lone_think_close(text: &str, primed: bool, tools: Option<&[Tool]>) -> Option<usize> {
+///
+/// `spans` are those blocks when the caller holds them: the ones the parse's
+/// walk of `text` recorded (`parser::parse_tool_reply_with_spans`, #4144).
+/// With `None` the reply is replayed for them.
+pub(crate) fn lone_think_close_with_spans(
+    text: &str,
+    primed: bool,
+    tools: Option<&[Tool]>,
+    spans: Option<&[std::ops::Range<usize>]>,
+) -> Option<usize> {
     let (open, close) = THINKING_MARKER_PAIRS[0];
     // A primed reply ends at its first close wherever it is, so it needs no
     // spans (and its replay would record none).
-    let spans = if primed {
-        Vec::new()
-    } else {
-        bare_call_spans(
-            text,
-            tools,
-            false,
-            crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
-        )
+    let replayed;
+    let spans = match spans {
+        _ if primed => &[][..],
+        Some(spans) => spans,
+        None => {
+            replayed = bare_call_spans(
+                text,
+                tools,
+                false,
+                crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
+            );
+            &replayed[..]
+        }
     };
-    let bare = BareSpans::new(&spans);
+    let bare = BareSpans::new(spans);
     if !lone_close_ends_block(text, primed, bare) {
         return None;
     }

@@ -898,6 +898,7 @@ mod tests {
             None,
             Some(&caches),
             None,
+            None,
             |_, _| vec![],
         )
         .expect("prepare first multi-image turn")
@@ -915,6 +916,7 @@ mod tests {
             &[img_a, img_b],
             None,
             Some(&caches),
+            None,
             None,
             |_, _| vec![],
         )

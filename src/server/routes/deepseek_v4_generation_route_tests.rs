@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Generation through the three HTTP translators with a scripted DeepSeek-V4 checkpoint.
+//! Generation through the three HTTP translators with a scripted DeepSeek-V4
+//! checkpoint, and through the chat route with a DeepSeek-V3.2 one (#4123).
 
 use super::{post_bytes, post_sse, reconstruct_chat, tools};
 use crate::server::chat_request::deepseek_v4_tests::CHECKPOINT_TEMPLATE;
@@ -28,6 +29,8 @@ const RESPONSES: &str = "/v1/responses";
 const WEATHER: &str = r#"Before.<｜DSML｜tool_calls><｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>After."#;
 
 struct Checkpoint {
+    /// The native DeepSeek-V4 encoder renders this checkpoint's prompts.
+    chat_template_is_v4: bool,
     app: Router,
     handle: ScriptedStreamHandle,
     prompts: mpsc::Receiver<String>,
@@ -36,12 +39,60 @@ struct Checkpoint {
 
 impl Checkpoint {
     fn new() -> Self {
+        let model = Self::with_files(r#"{"model_type":"deepseek_v4"}"#, None, |_| {
+            ChatTemplateProcessor::with_template(CHECKPOINT_TEMPLATE.to_string())
+        });
+        assert!(model.chat_template_is_v4);
+        model
+    }
+
+    /// A DeepSeek-V3.2 checkpoint: no Jinja template, and
+    /// `chat_template_type: deepseek_v32` in its tokenizer config (#4123).
+    fn v32() -> Self {
+        let tokenizer_config = json!({
+            "bos_token": "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+            "eos_token": "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+            "chat_template_type": "deepseek_v32"
+        });
+        let model = Self::with_files(
+            r#"{"model_type":"deepseek_v32"}"#,
+            Some(&tokenizer_config),
+            |dir| {
+                let processor = crate::server::startup::resolve_chat_template(None, None, dir)
+                    .expect("V3.2 template resolves");
+                // The native template selects the DSML parser, and nothing
+                // forces a JSON grammar onto DSML output.
+                assert_eq!(
+                    processor.default_tool_call_format(),
+                    Some(crate::server::tool_calls::ToolCallFormat::DeepSeekV4)
+                );
+                assert_eq!(
+                    processor.tool_call_parser_name(None).as_deref(),
+                    Some("deepseek_v4")
+                );
+                assert_eq!(processor.forced_tool_call_format(), None);
+                processor
+            },
+        );
+        assert!(!model.chat_template_is_v4);
+        model
+    }
+
+    fn with_files(
+        config: &str,
+        tokenizer_config: Option<&Value>,
+        processor: impl FnOnce(&std::path::Path) -> ChatTemplateProcessor,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("model directory");
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"model_type":"deepseek_v4"}"#,
-        )
-        .expect("model config");
+        std::fs::write(dir.path().join("config.json"), config).expect("model config");
+        if let Some(tokenizer_config) = tokenizer_config {
+            std::fs::write(
+                dir.path().join("tokenizer_config.json"),
+                tokenizer_config.to_string(),
+            )
+            .expect("tokenizer config");
+        }
+        let chat_template = processor(dir.path());
         let (options_tx, _) = mpsc::channel();
         let (prompt_tx, prompts) = mpsc::channel();
         let (provider, handle) =
@@ -50,13 +101,14 @@ impl Checkpoint {
         let state = AppState::new(
             Arc::new(provider),
             ServerConfig::default(),
-            ChatTemplateProcessor::with_template(CHECKPOINT_TEMPLATE.to_string()),
+            chat_template,
             MlxcelTokenizer::stub_with_byte_fallback(),
             dir.path().to_path_buf(),
             metrics,
         );
-        assert!(state.chat_template.deepseek_v4().is_some());
+        let chat_template_is_v4 = state.chat_template.deepseek_v4().is_some();
         Self {
+            chat_template_is_v4,
             app: create_app(state),
             handle,
             prompts,
@@ -222,4 +274,64 @@ async fn responses_max_effort_and_messages_translate_dsml() {
         .expect("tool_use");
     assert_eq!(item["name"], "get_weather");
     assert_eq!(item["input"], json!({"city":"Paris"}));
+}
+
+/// What a DeepSeek-V3.2 model emits for the native template's tool schemas: two
+/// invokes in a `function_calls` block, string and non-string parameters.
+const V32_WEATHER: &str = "Checking.\n\n<｜DSML｜function_calls>
+<｜DSML｜invoke name=\"get_weather\">
+<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>
+<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>
+</｜DSML｜invoke>
+<｜DSML｜invoke name=\"get_time\">
+<｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜function_calls>";
+
+/// The reference template renders tool schemas into a system (or developer)
+/// message only, so the request carries one.
+fn v32_chat_body() -> Value {
+    let mut body = chat_body();
+    body["messages"] = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "Weather?"}
+    ]);
+    body
+}
+
+#[tokio::test]
+async fn v32_dsml_function_calls_become_tool_calls_in_both_chat_modes() {
+    let model = Checkpoint::v32();
+    let response = model.json(CHAT, v32_chat_body(), V32_WEATHER).await;
+    let prompt = model.prompts.try_recv().expect("V3.2 prompt");
+    assert!(
+        prompt.contains("<functions>\n{\"name\": \"get_weather\""),
+        "the native template renders the tool schemas: {prompt}"
+    );
+    let choice = &response["choices"][0];
+    let message = &choice["message"];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(message["content"], "Checking.");
+    let returned = message["tool_calls"].as_array().expect("calls");
+    let expected = [
+        ("get_weather", r#"{"city":"Paris","days":3}"#),
+        ("get_time", r#"{"tz":"UTC"}"#),
+    ];
+    assert_eq!(returned.len(), expected.len());
+    for (call, (name, arguments)) in returned.iter().zip(expected) {
+        assert_eq!(call["function"]["name"], name);
+        assert_eq!(call["function"]["arguments"], arguments);
+    }
+
+    let frames = model.stream(CHAT, v32_chat_body(), V32_WEATHER).await;
+    let (calls, finish_reason) = reconstruct_chat(&frames);
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(chat_content(&frames), "Checking.");
+    assert_eq!(calls.len(), expected.len());
+    for (index, (name, arguments)) in expected.iter().enumerate() {
+        let streamed = &calls[&(index as u64)];
+        assert_eq!(streamed.name.as_deref(), Some(*name));
+        assert_eq!(streamed.arguments, *arguments);
+    }
+    assert!(calls[&0].argument_chunks > 1);
 }

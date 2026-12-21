@@ -245,8 +245,11 @@ pub(crate) use youtu_vl_loader::load_youtu_vl_vlm;
 
 pub(super) fn read_sanitized_vlm_config(model_path: &Path) -> Result<(String, Value)> {
     let config_path = model_path.join("config.json");
-    let config_str = std::fs::read_to_string(&config_path)
-        .map_err(|e| anyhow::anyhow!("Failed to read config.json: {}", e))?;
+    let config_str = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to read config.json: {}", e))?;
     let config_str = sanitize_config_json(&config_str);
     let full_config: Value = parse_vlm_config(&config_str, "config")?;
     Ok((config_str, full_config))
@@ -543,11 +546,14 @@ fn finish_vlm_weights_common(
         }
     };
     if let Some(transform) = resolved_transform {
-        let cfg = std::fs::read_to_string(model_path.join("config.json"))
-            .ok()
-            .map(|s| crate::models::sanitize_config_json(&s))
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
+        let cfg = mlxcel_core::weights::read_regular_file_bounded(
+            &model_path.join("config.json"),
+            mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+        )
+        .ok()
+        .map(|s| crate::models::sanitize_config_json(&s))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
         transform
             .apply(weights, &cfg)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -560,7 +566,10 @@ fn finish_vlm_weights_common(
 /// or a `quantization` field in config.json.
 fn is_model_quantized(model_path: &Path) -> bool {
     let config_path = model_path.join("config.json");
-    if let Ok(config_str) = std::fs::read_to_string(&config_path) {
+    if let Ok(config_str) = mlxcel_core::weights::read_regular_file_bounded(
+        &config_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    ) {
         let config_str = crate::models::sanitize_config_json(&config_str);
         if let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str) {
             if config.get("quantization").is_some() {

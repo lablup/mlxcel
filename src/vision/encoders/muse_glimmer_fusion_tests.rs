@@ -72,6 +72,8 @@ fn tiny_config() -> MuseGlimmerConfig {
 
     MuseGlimmerConfig {
         text_config: MuseGlimmerTextConfig {
+            residual_fp32: false,
+            numerics: Default::default(),
             model_type: "muse_glimmer_text".to_string(),
             hidden_size: 6,
             intermediate_size: 8,

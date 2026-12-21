@@ -7036,8 +7036,14 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       1,
       std::numeric_limits<int>::max(),
       "a positive integer");
+  // The grouping kernels read lhs_indices[b] and rhs_indices[b] for every b
+  // in [0, B), so both must be dense (lablup/mlxcel#4118): a broadcast view
+  // collapses to one dimension with stride 0 and would be read past its end.
   if (kGroupedPrefillEnabled && M == 1 && B >= kGroupedPrefillMinB && transpose_ &&
-      E > 0 && batch_ndim == 1 &&
+      E > 0 && batch_ndim == 1 && lhs_indices.flags().row_contiguous &&
+      rhs_indices.flags().row_contiguous &&
+      lhs_indices.size() == static_cast<size_t>(B) &&
+      rhs_indices.size() == static_cast<size_t>(B) &&
       mode_ == QuantizationMode::Affine && x.dtype() == bfloat16 &&
       group_size_ == 64 && bits_ == 4) {
     // WMMA arch gate (must hold for the grouped path to be worthwhile).

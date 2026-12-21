@@ -57,7 +57,7 @@
 
 use std::collections::HashSet;
 
-use super::super::deepseek_v4::DSML_BLOCK_OPEN;
+use super::super::deepseek_v4::DSML_BLOCKS;
 use super::super::formats::{
     QWEN3_CODER_MAX_CALLS, decide_qwen_name, match_qwen_name, qwen_nameless_run,
 };
@@ -122,7 +122,9 @@ pub(super) fn classify_marker(marker: &str, action: DelimiterAction) -> Option<B
         DelimiterAction::EnterToolCall if marker == super::granite::TOOL_CALL_LIST => {
             Some(BareMarker::GraniteList)
         }
-        DelimiterAction::EnterToolCall if marker == DSML_BLOCK_OPEN => Some(BareMarker::Dsml),
+        DelimiterAction::EnterToolCall if DSML_BLOCKS.iter().any(|(open, _)| *open == marker) => {
+            Some(BareMarker::Dsml)
+        }
         DelimiterAction::EnterToolCall if LATER_FAMILY_OPENERS.contains(&marker) => None,
         DelimiterAction::EnterToolCall
         | DelimiterAction::EnterInklingInvoke

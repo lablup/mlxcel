@@ -31,10 +31,19 @@
 //!   `<invoke name=` ends only at its own close, which is where its final
 //!   parser ends it; another family's end marker inside it is suppressed.
 //!
+//! * The blocks the shared tagged-region scanner reads
+//!   (`formats::tagged_calls_bounded`: `<tool_call>`, Gemma 4's
+//!   `<|tool_call>`, function-calling Gemma's `<start_function_call>` and a
+//!   bare Functionary v3.1 `<function=`) are counted as they are entered
+//!   from content. That scanner reads no block whose opener comes once it
+//!   holds `TAGGED_MAX_CALLS` calls plus errors, one per well-formed block,
+//!   and drops the text from that opener on, so the opener past the cap
+//!   suppresses the rest of the reply here too (#4147).
+//!
 //! Used by: tool_calls::stream_filter
 
-use super::super::deepseek_v4::DSML_INVOKE_OPEN;
-use super::super::formats::{MINICPM5_FN_CLOSE, MINICPM5_FN_OPEN};
+use super::super::deepseek_v4::{DSML_BLOCKS, DSML_INVOKE_OPEN};
+use super::super::formats::{MINICPM5_FN_CLOSE, MINICPM5_FN_OPEN, TAGGED_MAX_CALLS};
 use super::super::wrapper_tags::{
     GRANITE_CLOSE, GRANITE_OPEN, INVOKE_CLOSE, INVOKE_OPEN, MINIMAX_BLOCK_CLOSE,
     MINIMAX_BLOCK_OPEN, WRAP_CLOSE, WRAP_OPEN, granite_wrapper_of,
@@ -82,12 +91,68 @@ pub(super) fn block_close(marker: &str, action: DelimiterAction) -> Option<&'sta
         DelimiterAction::EnterToolCall if marker == WRAP_OPEN => Some(WRAP_CLOSE),
         DelimiterAction::EnterToolCall if marker == MINIMAX_BLOCK_OPEN => Some(MINIMAX_BLOCK_CLOSE),
         DelimiterAction::EnterMinimaxInvoke => Some(INVOKE_CLOSE),
+        // Either DSML block spelling ends at its own close (#4123).
+        DelimiterAction::EnterToolCall => DSML_BLOCKS
+            .iter()
+            .find(|(open, _)| *open == marker)
+            .map(|&(_, close)| close),
         DelimiterAction::EnterMiniCPM5Function => Some(MINICPM5_FN_CLOSE),
         _ => None,
     }
 }
 
+/// Openers of the call blocks `formats::tagged_calls_bounded` reads that
+/// reach the filter as delimiter rows: Hermes and the Granite `<response>`
+/// form, Gemma 4, and function-calling Gemma.
+const TAGGED_OPENERS: [&str; 3] = [WRAP_OPEN, "<|tool_call>", "<start_function_call>"];
+
+/// Whether the delimiter `marker`, matched with `action`, opens a call block
+/// the shared tagged-region scanner reads: a [`TAGGED_OPENERS`] row or a
+/// bare Functionary v3.1 opener.
+pub(super) fn opens_tagged_block(marker: &str, action: DelimiterAction) -> bool {
+    match action {
+        DelimiterAction::EnterToolCall => TAGGED_OPENERS.contains(&marker),
+        DelimiterAction::EnterBareFunctionary => true,
+        _ => false,
+    }
+}
+
 impl StreamFilter {
+    /// Turn the opener of a tagged call block past `TAGGED_MAX_CALLS` into
+    /// the action that suppresses the rest of the reply, where the final
+    /// parse stops reading (#4147). `found` is a delimiter about to be acted
+    /// on. Only a request that parses tool calls has a final parse to
+    /// agree with, and only a block opened from content is counted.
+    pub(super) fn cap_tagged_block(
+        &self,
+        found: (usize, usize, DelimiterAction),
+    ) -> (usize, usize, DelimiterAction) {
+        let (pos, len, action) = found;
+        if self.counts_tagged_blocks()
+            && self.tagged_blocks >= TAGGED_MAX_CALLS
+            && self.state == FilterState::Content
+            && self.reasoning_tool.is_none()
+            && opens_tagged_block(&self.buffer[pos..pos + len], action)
+        {
+            return (pos, len, DelimiterAction::EnterBareCapped);
+        }
+        found
+    }
+
+    /// Whether the tagged-block cap applies to this reply: only on a request
+    /// that parses tool calls, and not in a reply Qwen3-Coder, MiniMax M2 or
+    /// MiniCPM5 owns. Those parsers do not read `<tool_call>` blocks through
+    /// `formats::tagged_calls_bounded` and cap their own calls, so a
+    /// `<tool_call>` there is not counted and the prose after their cap stays
+    /// as before (#4147).
+    pub(super) fn counts_tagged_blocks(&self) -> bool {
+        self.bare_function_calls
+            && !matches!(
+                self.bare_family,
+                Some(BareFamily::Qwen3Coder | BareFamily::MinimaxM2 | BareFamily::MiniCPM5)
+            )
+    }
+
     /// Whether wrapper markup can act at the current position.
     fn wrapper_scan_active(&self) -> bool {
         self.bare_function_calls

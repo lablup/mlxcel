@@ -235,3 +235,88 @@ fn quantized_fold_keeps_the_packed_planes_and_matches_the_dequantized_fold() {
     assert!(max_rel_error(&to_vec_f32(&gk), &to_vec_f32(&wk)) < 1e-4);
     assert!(max_rel_error(&to_vec_f32(&gv), &to_vec_f32(&wv)) < 1e-4);
 }
+
+#[test]
+fn quantized_fold_refuses_a_non_uint32_or_width_mismatched_plane() {
+    // Issue #4115: the fold builds `QuantizedMultiLinear`s from kv_b_proj
+    // slices through `new`, which checks only the declared pair. A packed
+    // plane that is not uint32, or whose packed width disagrees with its
+    // scales, would abort inside `quantized_matmul` at the first decode.
+    let fx = MlaFixture::new(TINY, 1, 1, 4, 0x4115);
+    let (honest, _) = quantized_kv_b(&fx);
+    MlaAbsorbedProjections::from_kv_b_proj(&honest, TINY).expect("honest plane folds");
+
+    let (mut float_packed, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut float_packed {
+        weight.weight = ffi::astype(&weight.weight, dtype::FLOAT32);
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&float_packed, TINY) else {
+        panic!("a float32 packed plane must be refused");
+    };
+    assert!(err.contains("uint32") && err.contains("kv_b_proj"), "{err}");
+
+    let (mut narrow, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut narrow {
+        let shape = ffi::array_shape(&weight.weight);
+        weight.weight = ffi::contiguous(
+            &ffi::slice(&weight.weight, &[0, 0], &[shape[0], shape[1] - 1]),
+            false,
+        );
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&narrow, TINY) else {
+        panic!("a packed width the scales do not describe must be refused");
+    };
+    assert!(
+        err.contains("kv_b_proj") && err.contains("packed width"),
+        "{err}"
+    );
+}
+
+#[test]
+fn quantized_fold_refuses_scales_rows_or_biases_shape_that_disagree() {
+    // Issue #4115: the per-head slices are cut from the scales and biases with
+    // the weight's row count, so a scales plane with fewer rows or a biases
+    // plane of a different shape must be refused before slicing.
+    let fx = MlaFixture::new(TINY, 1, 1, 4, 0x4115);
+
+    let (mut short_scales, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut short_scales {
+        let shape = ffi::array_shape(&weight.scales);
+        weight.scales = ffi::contiguous(
+            &ffi::slice(&weight.scales, &[0, 0], &[shape[0] - 1, shape[1]]),
+            false,
+        );
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&short_scales, TINY) else {
+        panic!("a scales plane with too few rows must be refused");
+    };
+    assert!(
+        err.contains("kv_b_proj") && err.contains("disagrees with geometry"),
+        "{err}"
+    );
+
+    let (mut odd_biases, _) = quantized_kv_b(&fx);
+    if let crate::layers::UnifiedLinear::Quantized { weight, .. } = &mut odd_biases {
+        let biases = weight.biases.as_ref().expect("affine fixture has biases");
+        let shape = ffi::array_shape(biases);
+        weight.biases = Some(ffi::contiguous(
+            &ffi::slice(biases, &[0, 0], &[shape[0] - 1, shape[1]]),
+            false,
+        ));
+    } else {
+        panic!("fixture must be quantized");
+    }
+    let Err(err) = MlaAbsorbedProjections::from_kv_b_proj(&odd_biases, TINY) else {
+        panic!("a biases plane whose shape differs from the scales must be refused");
+    };
+    assert!(
+        err.contains("kv_b_proj") && err.contains("disagrees with geometry"),
+        "{err}"
+    );
+}

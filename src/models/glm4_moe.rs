@@ -459,6 +459,10 @@ impl SwitchLinear {
             validate_expert_quantization_params(prefix, group_size, bits)?;
             let scales = mlxcel_core::copy(weights.get(&scales_key).unwrap());
             let biases = get_weight_copy(weights, &format!("{}.biases", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             let shape = mlxcel_core::array_shape(&weight);
             let num_experts = shape[0] as usize;
             Ok(Self::Quantized {
@@ -523,6 +527,14 @@ impl SwitchLinear {
             let gate_biases = get_weight_ref(weights, &format!("{}.biases", gate_prefix))?;
             let up_biases = get_weight_ref(weights, &format!("{}.biases", up_prefix))?;
             let biases = mlxcel_core::concatenate(gate_biases, up_biases, EXPERT_OUT_AXIS);
+            // Checked on the fused plane that is stored: concatenation
+            // promotes, so a float gate or up half shows up here (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                gate_prefix,
+                &weight,
+                &scales,
+                true,
+            )?;
 
             Ok(Self::Quantized {
                 weight,

@@ -23,7 +23,7 @@ use crate::models::mla_rope::MlaRope;
 use crate::models::raon1_nano::checked_linear;
 use mlxcel_core as mx;
 use mx::cache::LayerState;
-use mx::layers::{KVCache, MultiLinear, RMSNorm, RegularMultiLinear, UnifiedLinear};
+use mx::layers::{KVCache, MlaPlaneDims, MultiLinear, RMSNorm, RegularMultiLinear, UnifiedLinear};
 use mx::utils::{materialized_state_tail, silu, slice_axis};
 use mx::weights::WeightMap;
 use mx::{MlxArray, UniquePtr};
@@ -244,7 +244,19 @@ impl Mla {
         };
         let (embed_q, unembed_out) = if weights.contains_key(&format!("{prefix}.kv_b_proj.weight"))
         {
-            let kv = linear("kv_b_proj", heads * (nope + value), rank)?.dequantized_weight();
+            let rows = heads * (nope + value);
+            let kv = linear("kv_b_proj", rows, rank)?.dequantized_weight();
+            // `checked_linear` reads only the first and last axes, so a 3-D or
+            // integer dense plane would pass it and then throw inside the
+            // reshape below or the first `matmul`, uncatchably (issue #4115).
+            let shape = mx::array_shape(&kv);
+            if shape != [rows as i32, rank as i32] || !mx::dtype::is_float(mx::array_dtype(&kv)) {
+                return Err(format!(
+                    "unexpected {prefix}.kv_b_proj.weight shape {shape:?} dtype {}: expected a \
+                     float [{rows}, {rank}] matrix to split into embed_q / unembed_out",
+                    mx::dtype::name(mx::array_dtype(&kv))
+                ));
+            }
             let kv = mx::reshape(&kv, &[heads as i32, (nope + value) as i32, rank as i32]);
             let keys = slice_axis(&kv, 1, 0, nope as i32);
             let values = slice_axis(&kv, 1, nope as i32, -1);
@@ -255,27 +267,20 @@ impl Mla {
                 MultiLinear::Regular(RegularMultiLinear { weight: values }),
             )
         } else {
-            let plane = |name, out, input| {
-                let path = format!("{prefix}.{name}");
-                let key = format!("{path}.weight");
-                let w = weights.get(&key).ok_or_else(|| format!("Missing {key}"))?;
-                let shape = mx::array_shape(w);
-                if shape.len() != 3
-                    || shape[0] != heads as i32
-                    || shape[1] != out as i32
-                    || (!weights.contains_key(&format!("{path}.scales"))
-                        && shape[2] != input as i32)
-                {
-                    return Err(format!(
-                        "{key}: expected [{heads},{out},{input}] per-head matrix, got {shape:?}"
-                    ));
-                }
-                MultiLinear::from_weights(weights, &path, quant.0, quant.1)
-            };
-            (
-                plane("embed_q", rank, nope)?,
-                plane("unembed_out", value, rank)?,
-            )
+            // Checked after loading, so a quantized plane's input width is
+            // compared unpacked at its resolved bits (issue #4115).
+            MultiLinear::load_mla_pair(
+                weights,
+                prefix,
+                quant.0,
+                quant.1,
+                MlaPlaneDims {
+                    heads,
+                    kv_lora_rank: rank,
+                    qk_nope: nope,
+                    v_head: value,
+                },
+            )?
         };
         let hidden = args.hidden_size;
         Ok(Self {

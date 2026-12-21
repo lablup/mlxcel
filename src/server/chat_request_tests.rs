@@ -39,6 +39,7 @@ fn request_with_messages(messages: Vec<Message>) -> ChatCompletionRequest {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -677,6 +678,7 @@ fn build_raw_json_messages_includes_tool_fields() {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -729,6 +731,7 @@ fn req_with_tool_call_arguments(arguments: &str) -> ChatCompletionRequest {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -1133,7 +1136,7 @@ async fn preserve_thinking_via_extra_body_nested_works() {
         "chat_template_kwargs".to_string(),
         serde_json::Value::Object(nested),
     );
-    request.extra_body = Some(extra);
+    request.extra_body = Some(extra.into());
 
     let processor = ChatTemplateProcessor::with_template(dump_template());
     let prepared = prepare_chat_request(&processor, &request, None)
@@ -1151,7 +1154,7 @@ async fn preserve_thinking_via_extra_body_flat_dashscope_works() {
         "preserve_thinking".to_string(),
         serde_json::Value::Bool(true),
     );
-    request.extra_body = Some(extra);
+    request.extra_body = Some(extra.into());
 
     let processor = ChatTemplateProcessor::with_template(dump_template());
     let prepared = prepare_chat_request(&processor, &request, None)
@@ -1279,6 +1282,7 @@ async fn prefix_stability_across_turns_when_preserve_thinking_true() {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -1299,6 +1303,7 @@ async fn prefix_stability_across_turns_when_preserve_thinking_true() {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -1395,7 +1400,7 @@ async fn top_level_wins_over_extra_body_when_both_present() {
         "preserve_thinking".to_string(),
         serde_json::Value::Bool(false),
     );
-    request.extra_body = Some(extra);
+    request.extra_body = Some(extra.into());
 
     let processor = ChatTemplateProcessor::with_template(dump_template());
     let prepared = prepare_chat_request(&processor, &request, None)
@@ -1803,7 +1808,7 @@ async fn prompt_cache_on_respects_explicit_false_via_extra_body() {
         "preserve_thinking".to_string(),
         serde_json::Value::Bool(false),
     );
-    request.extra_body = Some(extra);
+    request.extra_body = Some(extra.into());
 
     let processor = ChatTemplateProcessor::with_template(dump_template());
     let prepared = prepare_chat_request_with_cache(
@@ -2101,6 +2106,7 @@ async fn chat_request_drops_temp_files_on_completion() {
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
+        cache_salt: None,
         user: None,
         reasoning_effort: None,
         extra_body_fields: serde_json::Map::new(),
@@ -4655,7 +4661,8 @@ async fn image_geometry_fields_are_not_silently_ignored() {
         serde_json::json!({"min_pixels": 200704})
             .as_object()
             .unwrap()
-            .clone(),
+            .clone()
+            .into(),
     );
     let error = prepare_chat_request(&processor, &nested, None)
         .await
@@ -4717,7 +4724,8 @@ async fn image_geometry_fields_on_text_requests_are_ignored() {
         serde_json::json!({"resize_shape": [448, 448]})
             .as_object()
             .unwrap()
-            .clone(),
+            .clone()
+            .into(),
     );
     let prepared = prepare_chat_request(&processor, &request, None)
         .await

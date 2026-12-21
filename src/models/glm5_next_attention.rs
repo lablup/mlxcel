@@ -44,6 +44,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{Glm5NextTextConfig, cast_to, rms_norm, take_weight};
 use crate::models::kimi_linear::MultiLinear;
+use mlxcel_core::layers::MlaPlaneDims;
 
 #[path = "glm5_next_sparse_cache.rs"]
 mod sparse_cache;
@@ -392,9 +393,19 @@ impl Glm5NextSparseAttention {
         } else {
             None
         };
-        let embed_q = MultiLinear::from_weights(weights, &format!("{prefix}.embed_q"), gs, bits)?;
-        let unembed_out =
-            MultiLinear::from_weights(weights, &format!("{prefix}.unembed_out"), gs, bits)?;
+        // NoPE attention: `embed_q` maps the whole `qk_nope_head_dim` query.
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
+            weights,
+            prefix,
+            gs,
+            bits,
+            MlaPlaneDims {
+                heads: config.num_attention_heads,
+                kv_lora_rank: config.kv_lora_rank,
+                qk_nope: config.qk_nope_head_dim,
+                v_head: config.v_head_dim,
+            },
+        )?;
         let head_dim = config.qk_nope_head_dim as i32;
         Ok(Self {
             q_a_proj: linear("q_a_proj")?,

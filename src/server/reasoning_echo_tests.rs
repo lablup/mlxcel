@@ -54,6 +54,7 @@ fn scope() -> ReasoningEchoScope {
         model_id: "m".to_string(),
         template_sig: "sig".to_string(),
         session_key: "__mlxcel_anon__".to_string(),
+        cache_salt_seed: None,
     }
 }
 

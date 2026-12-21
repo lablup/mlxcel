@@ -164,6 +164,12 @@ impl MuseGlimmerTextModel {
     /// the probe below measures whether the kernels honour it at this block
     /// width.
     ///
+    /// `verify` marks a verify block (the burst's verify and the probe's
+    /// block arm): its attention runs row by row so each row reproduces its
+    /// single-token decode step's kernel and key order (issue #4172).
+    /// Prefill and the probe's chain arm pass `false`, so they stay the
+    /// generation forward exactly.
+    ///
     /// Used by: `SpeculativeTarget::verify_forward_with_capture_layers`,
     /// `SpeculativeTarget::prefill_forward_with_capture_layers`,
     /// [`Self::probe_block_chain_exactness`].
@@ -172,19 +178,31 @@ impl MuseGlimmerTextModel {
         input_ids: &MlxArray,
         caches: &mut [MuseCache],
         capture_layer_ids: &[usize],
+        verify: bool,
     ) -> VerifyOutput {
-        let mut h = self.embed_input_ids(input_ids);
+        // Verify projections in row chunks `qmv` serves (issue #4172).
+        let _row_chunks = crate::models::muse_glimmer_numerics::verify_rows::Scope::enter(verify);
+        let mut h = self
+            .numerics
+            .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
             (0..capture_layer_ids.len()).map(|_| None).collect();
 
         for (idx, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[idx], None);
+            h = layer.forward_with_verify(&h, &mut caches[idx], None, verify);
             for (slot, &want) in capture_layer_ids.iter().enumerate() {
                 if want == idx {
                     hidden_slots[slot] = Some(mlxcel_core::copy(&h));
                 }
+            }
+        }
+        // A multi-row prefill reaches classic decode's ring as one block, so
+        // the row-wise verify that follows must take its key order from there.
+        if !verify && shape[1] > 1 {
+            for cache in caches.iter_mut() {
+                cache.reanchor_speculative_ring_after_prefill();
             }
         }
 
@@ -274,12 +292,18 @@ impl MuseGlimmerTextModel {
     ///
     /// Used by: [`Self::dflash_exactness_allows_every_width`].
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
-        let key = ProbeKey {
+        mtp_exactness_gate(self.single_probe_key(block_size), || {
+            self.probe_block_chain_exactness(block_size)
+        })
+    }
+
+    /// The verdict-cache key of the B = 1 probe at `block_size`.
+    pub(super) fn single_probe_key(&self, block_size: usize) -> ProbeKey {
+        ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.hidden_size as u32,
             num_hidden_layers: self.layers.len() as u32,
-        };
-        mtp_exactness_gate(key, || self.probe_block_chain_exactness(block_size))
+        }
     }
 
     /// Whether the DFlash burst may engage with `block_size` as its verify
@@ -321,7 +345,7 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    fn probe_long_context(&self) -> Option<usize> {
+    pub(super) fn probe_long_context(&self) -> Option<usize> {
         self.make_muse_caches()
             .iter()
             .any(|cache| matches!(cache, MuseCache::Rotating(_)))
@@ -371,17 +395,17 @@ impl MuseGlimmerTextModel {
         };
 
         let mut chain_caches = self.make_muse_caches();
-        let _ = self.forward_speculative(&as_input(&prompt), &mut chain_caches, &[]);
+        let _ = self.forward_speculative(&as_input(&prompt), &mut chain_caches, &[], false);
         let mut chain_positions: Vec<Vec<u8>> = Vec::with_capacity(block_size);
         for token in &block {
-            let out = self.forward_speculative(&as_input(&[*token]), &mut chain_caches, &[]);
+            let out = self.forward_speculative(&as_input(&[*token]), &mut chain_caches, &[], false);
             chain_positions.push(position_bytes(&out.logits, 0));
         }
 
         let mut block_caches = self.make_muse_caches();
         self.enable_speculative_buffers(&mut block_caches, speculative_buffer_size(block_size));
-        let _ = self.forward_speculative(&as_input(&prompt), &mut block_caches, &[]);
-        let out = self.forward_speculative(&as_input(&block), &mut block_caches, &[]);
+        let _ = self.forward_speculative(&as_input(&prompt), &mut block_caches, &[], false);
+        let out = self.forward_speculative(&as_input(&block), &mut block_caches, &[], true);
         let block_positions: Vec<Vec<u8>> = (0..block_size)
             .map(|i| position_bytes(&out.logits, i as i32))
             .collect();
@@ -407,6 +431,13 @@ impl MuseGlimmerTextWrapper {
     pub fn dflash_exactness_allows_every_width(&self, block_size: usize) -> bool {
         self.model.dflash_exactness_allows_every_width(block_size)
     }
+
+    /// The probe at `block_size` alone, for a drafter that verifies at the
+    /// requested width every round (a DFlash2 drafter, issue #4133), where
+    /// the assistant's 4-row warm-up width is never run.
+    pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
+        self.model.dflash_exactness_allows(block_size)
+    }
 }
 
 /// DFlash target adapter for the Muse Glimmer text decoder. The VLM wrapper
@@ -426,7 +457,8 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
         verify_input: &MlxArray,
         caches: &mut [Self::Cache],
     ) -> Self::VerifyOut {
-        self.model.forward_speculative(verify_input, caches, &[])
+        self.model
+            .forward_speculative(verify_input, caches, &[], true)
     }
 
     fn verify_forward_with_capture_layers(
@@ -436,7 +468,19 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
         capture_layer_ids: &[usize],
     ) -> Self::VerifyOut {
         self.model
-            .forward_speculative(verify_input, caches, capture_layer_ids)
+            .forward_speculative(verify_input, caches, capture_layer_ids, true)
+    }
+
+    /// The prompt prefill is not a verify block: it keeps the generation
+    /// forward's fused attention (issue #4172).
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.model
+            .forward_speculative(verify_input, caches, capture_layer_ids, false)
     }
 
     fn rollback_partial(
@@ -448,6 +492,18 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
     ) {
         self.model
             .rollback_speculative_cache(caches, accepted, block_size);
+    }
+
+    /// The batched window's uniform accept (issue #4132): one trim for every
+    /// row of the stacked caches.
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        _verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        self.rollback_speculative_cache_uniform(caches, accepted, block_size);
     }
 
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {

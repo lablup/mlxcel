@@ -335,6 +335,12 @@ fn zeros(shape: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
     mlxcel_core::from_slice_f32(&vec![0.0; n as usize], shape)
 }
 
+/// A packed quantized weight: `uint32`, as MLX packs it and the plane
+/// loader requires (issue #4119).
+fn packed(shape: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+    mlxcel_core::zeros(shape, mlxcel_core::dtype::UINT32)
+}
+
 /// A HuggingFace GPT-BigCode export: `transformer.`-prefixed keys and
 /// `nn.Linear` `[out, in]` weights throughout. No `h.N.attn.bias` mask buffer,
 /// because HuggingFace registers GPT-BigCode's causal mask non-persistently.
@@ -590,7 +596,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // `UnifiedLinear` reconciles the quantization layout itself. Shapes here
     // follow the 4-bit affine packing (8 values per u32).
     let mut weights = WeightMap::new();
-    weights.insert("q.weight".into(), zeros(&[10, 1]));
+    weights.insert("q.weight".into(), packed(&[10, 1]));
     weights.insert("q.scales".into(), ones(&[10, 1]));
     weights.insert("q.biases".into(), zeros(&[10, 1]));
 
@@ -608,7 +614,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // `reshape` throw, which crosses the cxx bridge as `std::terminate`.
     for rows in [12, 8] {
         let mut weights = WeightMap::new();
-        weights.insert("q.weight".into(), zeros(&[rows, 1]));
+        weights.insert("q.weight".into(), packed(&[rows, 1]));
         weights.insert("q.scales".into(), ones(&[rows, 1]));
         weights.insert("q.biases".into(), zeros(&[rows, 1]));
 
@@ -622,7 +628,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // A quantized projection's bias is a plain 1-D vector, so it is checked on
     // the packed path too.
     let mut weights = WeightMap::new();
-    weights.insert("q.weight".into(), zeros(&[10, 1]));
+    weights.insert("q.weight".into(), packed(&[10, 1]));
     weights.insert("q.scales".into(), ones(&[10, 1]));
     weights.insert("q.biases".into(), zeros(&[10, 1]));
     weights.insert("q.bias".into(), zeros(&[11]));

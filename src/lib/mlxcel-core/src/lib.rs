@@ -617,8 +617,9 @@ mod ffi {
         /// offsets held in the int array `start`, one per entry of `axes`
         /// (MLX's `slice_update(src, update, start, axes)`, which builds the
         /// `DynamicSliceUpdate` primitive). Each offset is clamped to where
-        /// the update fits, since the GPU writes at it unchecked; an axis out
-        /// of range or a `start` length other than `axes.len()` is an `Err`.
+        /// the update fits, since the GPU writes at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range or a `start` length other than `axes.len()` is an `Err`.
         /// Test-only entry point: no model
         /// path uses it; `tests/rocm_slice_update_source.rs` drives the ROCm
         /// `DynamicSliceUpdate::eval_gpu` through it.
@@ -627,6 +628,24 @@ mod ffi {
             update: &MlxArray,
             start: &MlxArray,
             axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Dynamic-start slice: the `slice_size` block of `a` at the offsets
+        /// held in the int array `start`, one per entry of `axes` (MLX's
+        /// `slice(a, start, axes, slice_size)`, which builds the
+        /// `DynamicSlice` primitive). Each offset is clamped to where the
+        /// block fits, since the GPU reads at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range, a `start` length other than `axes.len()`, a negative
+        /// `slice_size` extent, or a `slice_size` length other than `a`'s
+        /// rank is an `Err`. Test-only entry point:
+        /// no model path uses it; `dynamic_slice_start_layout_tests.rs`
+        /// drives `DynamicSlice::eval_gpu` through it.
+        fn slice_dynamic(
+            a: &MlxArray,
+            start: &MlxArray,
+            axes: &[i32],
+            slice_size: &[i32],
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// Argmax along axis
@@ -1421,6 +1440,23 @@ mod ffi {
         fn cumprod(a: &MlxArray, axis: i32, reverse: bool, inclusive: bool) -> UniquePtr<MlxArray>;
 
         // Scatter operations
+        /// Assigning scatter with one index array per entry of `axes` (MLX's
+        /// `scatter(a, indices, updates, axes)`, the general `Scatter`
+        /// primitive). The op layer's shape, axis and dtype checks surface as
+        /// an `Err`. Test-only entry point: no model path uses it;
+        /// `index_bounds_tests.rs` drives `Scatter::eval_gpu` with five to
+        /// eight index arrays through it.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
+        unsafe fn scatter_indices(
+            a: &MlxArray,
+            indices: &[*const MlxArray],
+            updates: &MlxArray,
+            axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Scatter updates into array at indices
         fn scatter(
             a: &MlxArray,
@@ -3408,6 +3444,19 @@ mod ffi {
         /// [`crate::rocm_host_shadow::host_shadow_stats`].
         fn rocm_host_shadow_stats() -> Vec<u64>;
 
+        /// Raw counters of the ROCm hipBLASLt matmul handles (issue
+        /// #4117): handles created, handles destroyed, stream seats
+        /// assigned, failed creates, failed GEMMs, seats per handle. Six
+        /// zeros off ROCm.
+        /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
+        fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
+
+        /// Test-only (issue #4117): `mlx::core::clear_streams()`. On ROCm it
+        /// destroys every command encoder, releasing each stream's hipBLASLt
+        /// handle seat; later ops get new encoders. Prefer
+        /// [`crate::rocm_hipblaslt_handles::clear_streams_for_test`].
+        fn clear_streams_for_test();
+
         /// Test-only (issue #2643): one element of an evaluated,
         /// row-contiguous float32 array through the bridge's read-only host
         /// path. Errors for another dtype, a non-contiguous array or an
@@ -4194,6 +4243,11 @@ mod ffi {
             width: i32,
             key: *const MlxArray,
         ) -> UniquePtr<MlxArray>;
+
+        /// Raw uint32 words `[rows, cols]` with one key per row: `keys` is
+        /// `[rows, 2]` uint32, row `r` is drawn from key `r` alone with the
+        /// column as its counter, independent of `rows` (issue #4135).
+        fn random_bits_row_keys(keys: &MlxArray, cols: i32) -> UniquePtr<MlxArray>;
 
         /// Gumbel random samples
         unsafe fn random_gumbel(
@@ -5334,6 +5388,11 @@ pub mod sampling;
 // CLI decode loops and the server scheduler (#2169, ADR 0007).
 pub mod sampling_row_step;
 
+// Seed-and-position keyed Gumbel noise for batch-invariant seeded sampling
+// (#4135): a seeded, unfiltered row draws noise keyed by (seed, position,
+// token id) instead of the global key sequence.
+pub mod sampling_keyed;
+
 // The one token-bias composition (request bias, language bias, output
 // suppression) the CLI and the server both call once per request (#2169).
 pub mod sampling_token_bias;
@@ -5383,6 +5442,10 @@ pub mod rocm_arch;
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;
+
+// Counters of the ROCm hipBLASLt matmul handles, shared by up to 64 streams
+// each (issue #4117).
+pub mod rocm_hipblaslt_handles;
 
 // Counters of the Windows ROCm host shadows (#2643): the pinned bytes they
 // hold, read into `memory::snapshot`, and the copy counts
@@ -5693,6 +5756,24 @@ mod sampling_rejection_tests;
 #[path = "sampling_topk_tests.rs"]
 mod sampling_topk_tests;
 
+// Axis-0 row gathers with a broadcast or column-major index (#4118): the
+// rows come back in logical order on every backend.
+#[cfg(test)]
+#[path = "gather_index_layout_tests.rs"]
+mod gather_index_layout_tests;
+
+// Dynamic-slice start offsets held in a broadcast or strided view (#4157):
+// DynamicSlice and DynamicSliceUpdate use the logical offsets on every backend.
+#[cfg(test)]
+#[path = "dynamic_slice_start_layout_tests.rs"]
+mod dynamic_slice_start_layout_tests;
+
+// Out-of-range gather and scatter indices on ROCm (#4157): gathers clamp the
+// index into the source and scatters drop the write.
+#[cfg(all(test, feature = "rocm"))]
+#[path = "index_bounds_tests.rs"]
+mod index_bounds_tests;
+
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
 // two-sample test against the graph sampler. GPU-only; they skip without a port.
@@ -5808,6 +5889,12 @@ mod ssm_update_parity_tests;
 #[cfg(test)]
 #[path = "rms_norm_small_axis_tests.rs"]
 mod rms_norm_small_axis_tests;
+
+// `fast::rms_norm` over a broadcast input (#4118): the ROCm packed path
+// counts the stored rows, not the logical ones. GPU-only.
+#[cfg(test)]
+#[path = "rms_norm_broadcast_input_tests.rs"]
+mod rms_norm_broadcast_input_tests;
 
 // The wavefront rule every ROCm port table lookup applies (#2147). Pure, so
 // it runs on every backend; the device-level tests are in the root crate's

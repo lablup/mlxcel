@@ -68,6 +68,15 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
         let model = DeepseekV41DsparkDrafter::from_path(path)?;
         return Ok((Box::new(model), resolved));
     }
+    // The Muse Glimmer 1.5 INT4 DFlash2 drafter (issue #4133): its packed
+    // `fractional_q4` linears are converted with the 1.5 target's converter,
+    // which lives in this crate, before core builds the drafter.
+    if resolved == DrafterKind::Dflash
+        && crate::loading::muse_glimmer_dflash2::is_fractional_q4_dflash2_dir(path)
+    {
+        let drafter = crate::loading::muse_glimmer_dflash2::load_fractional_q4_dflash2(path)?;
+        return Ok((Box::new(drafter), resolved));
+    }
     if resolved == DrafterKind::Mtp {
         match peek_drafter_model_type(path)?.as_deref() {
             Some(GLM4_MOE_LITE_MTP_MODEL_TYPE) => {

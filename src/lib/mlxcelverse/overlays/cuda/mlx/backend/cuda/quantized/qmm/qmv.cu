@@ -1400,6 +1400,9 @@ namespace cu {
 constexpr int aqmv_rows = 16;
 constexpr int aqmv_k_step = 128;
 
+// Only the CC 10.x dispatcher uses this kernel. Keep its BF16 and
+// m16n8k16 device code out of pre-Ampere compilation passes.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <typename T>
 struct aqmv_traits;
 
@@ -1467,6 +1470,7 @@ __device__ __forceinline__ uint4 aqmv_load_stream(const void* p) {
       : "l"(p));
   return r;
 }
+#endif
 
 // `nt` tiles of 8 input rows; `warps` warps split K, each loading `nv` steps
 // before using any.
@@ -1481,6 +1485,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void affine_qmv_tc(
     int cols,
     int rows_x,
     int group_size) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using traits = aqmv_traits<T>;
   // Up to eight warps' partials; warps w + 8, w + 16, ... fold into warp w
   // first, in that order.
@@ -1597,6 +1602,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void affine_qmv_tc(
     }
     out[size_t(xr) * rows + row0 + r] = static_cast<T>(v);
   }
+#endif
 }
 
 } // namespace cu

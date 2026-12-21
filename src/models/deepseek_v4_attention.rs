@@ -189,7 +189,17 @@ impl V4Attention {
                 get_weight_copy(weights, &format!("{prefix}.kv_norm.weight"))?,
                 args.rms_norm_eps,
             ),
-            wo_a: MultiLinear::from_weights(weights, &format!("{prefix}.wo_a"), group_size, bits)?,
+            // `[o_groups, o_lora_rank, heads_per_group * head_dim]`: forward
+            // feeds it each group's heads concatenated (issue #4115).
+            wo_a: MultiLinear::from_weights_checked(
+                weights,
+                &format!("{prefix}.wo_a"),
+                group_size,
+                bits,
+                args.o_groups,
+                args.o_lora_rank,
+                (args.num_attention_heads / args.o_groups.max(1)).saturating_mul(args.head_dim),
+            )?,
             wo_b: UnifiedLinear::from_weights(
                 weights,
                 &format!("{prefix}.wo_b"),

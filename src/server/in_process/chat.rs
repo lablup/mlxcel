@@ -338,7 +338,7 @@ impl InProcessServer {
                             .as_ref()
                             .and_then(|choice| choice.specific_function()),
                     );
-            let mut parsed = tool_calls::parse_tool_reply(&shaping.text, &config).0;
+            let mut parsed = tool_calls::parse_tool_calls_only(&shaping.text, &config).0;
             shaping.unmask_parsed(&mut parsed);
             if parsed.has_tool_calls() {
                 let specific = request
@@ -409,11 +409,19 @@ impl InProcessServer {
             anyhow::bail!(reason);
         }
         let live = state.live();
+        // Same resolution as the HTTP route (#4106): a nested
+        // `extra_body.cache_salt` counts, and a malformed one is an error
+        // rather than an unsalted request.
+        let cache_salt = request.resolve_cache_salt()?;
         let options = completion_options(
             &request,
             &state.config,
             &live,
-            crate::server::routes::chat::build_raw_prompt_cache_context(state, None),
+            crate::server::routes::chat::build_raw_prompt_cache_context(
+                state,
+                None,
+                cache_salt.as_ref(),
+            ),
         );
         let mut text = TurnText {
             raw: String::new(),

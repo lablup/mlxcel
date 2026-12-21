@@ -397,7 +397,7 @@ fn verify_finalize_trims_every_layer_to_accepted_prefix() {
         let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, seq_id);
         let (bonus, _seed, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
         let verify_input = [bonus, 4, 13];
-        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+        let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
         assert_eq!(out.target_tokens.len(), block_size);
         assert_eq!(out.captured.tensors.len(), 1);
         assert_eq!(
@@ -447,7 +447,7 @@ fn verify_forward_target_tokens_are_the_classic_greedy_tokens() {
     let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, None);
     let (bonus, _seed, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
     let verify_input = [bonus, 4, 13];
-    let out = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+    let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
 
     let mut caches = model.make_caches();
     let _ = model.forward(&ids(&prompt), &mut caches, None);

@@ -249,7 +249,7 @@ pub(crate) async fn prepare_chat_generation<'r>(
     options.reasoning_budget = budget_override;
     options.prompt_cache_ctx = prompt_cache_ctx;
     // Per-request Gemma 4 image soft-token budget, validated by preparation.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     crate::server::model_provider::AdmissionNotification::install_expanded_check(
         &mut options,
         prepared.expanded_prompt_check.take(),

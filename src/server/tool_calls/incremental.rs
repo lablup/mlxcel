@@ -28,7 +28,8 @@
 //! so the final emission sends it, #4084), Granite 3.x `<|tool_call|>[{..}]`
 //! lists (#4018), Qwen3-Coder
 //! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
-//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Inkling streams the object-valued
+//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205), also in the V3.2
+//! `<｜DSML｜function_calls>` block (#4123). Inkling streams the object-valued
 //! args member of framed invoke messages. Every other format
 //! produces no events, and the routes emit its calls in one shot as before.
 //!
@@ -56,7 +57,8 @@ use self::dsml::DsmlState;
 use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
-use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::deepseek_v4::{DSML_BLOCKS, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::formats::TAGGED_MAX_CALLS;
 use super::granite_native::{BlockEnd, ENCLOSING_BLOCKS, PRECEDING_OPENERS, TOOL_CALL_LIST};
 use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
@@ -272,6 +274,16 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// `<tool_call>` blocks read outside a Qwen3-Coder reply (Hermes and the
+    /// Granite `<response>` form), against `TAGGED_MAX_CALLS` (#4147).
+    tagged_blocks: usize,
+    /// Elements read from call lists (Llama 3, Granite `<|tool_call|>`,
+    /// Mistral), against the list's family cap (#4147).
+    list_elements: usize,
+    /// Framed Inkling invoke headers read, against `INKLING_MAX_CALLS`. The
+    /// final parse counts one entry per framed message, so the streamer stops
+    /// at the same frame (#4147).
+    inkling_frames: usize,
     /// Families that can no longer add a call, because a call the final
     /// dispatcher prefers to theirs came first, even one that is invalid or
     /// names an unknown tool: a first `<tool_call>` body that is not
@@ -329,6 +341,9 @@ impl IncrementalToolCallStreamer {
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            tagged_blocks: 0,
+            list_elements: 0,
+            inkling_frames: 0,
             locked_out: Vec::new(),
             granite_owner: false,
             opener_seen: false,
@@ -447,7 +462,8 @@ impl IncrementalToolCallStreamer {
             let mode = std::mem::replace(&mut self.mode, Mode::Done);
             let thinking = matches!(mode, Mode::Thinking { .. });
             let dsml_region = matches!(mode, Mode::Dsml(_))
-                || matches!(mode, Mode::SkipUntil { marker } if marker == DSML_BLOCK_CLOSE);
+                || matches!(mode, Mode::SkipUntil { marker }
+                    if DSML_BLOCKS.iter().any(|(_, close)| *close == marker));
             let (mode, progress) = self.step(mode, &input[pos..]);
             if !thinking
                 && !matches!(mode, Mode::Thinking { .. })
@@ -551,7 +567,11 @@ impl IncrementalToolCallStreamer {
                 )
             }
             Mode::InklingHeader => match inkling::header(s) {
+                inkling::Header::Invoke(_) if self.inkling_frames >= inkling::INKLING_MAX_CALLS => {
+                    (Mode::Done, Progress::Consumed(0))
+                }
                 inkling::Header::Invoke(len) => {
+                    self.inkling_frames += 1;
                     self.inkling_body_start = self.consumed_bytes + len;
                     (Mode::InklingBody, Progress::Consumed(len))
                 }
@@ -609,6 +629,7 @@ impl IncrementalToolCallStreamer {
             Mode::Mistral(state) => mistral::step_mistral(self, state, s),
             Mode::Qwen(state) => qwen::step_qwen(self, state, s),
             Mode::Dsml(state) => {
+                let close = state.close;
                 let prefix = capped_prefix(s, self.dsml_bytes_left);
                 if !prefix.is_empty() {
                     let result = dsml::step_dsml(self, state, prefix);
@@ -617,12 +638,7 @@ impl IncrementalToolCallStreamer {
                     }
                 }
                 // No further header or invoke close can fit in the budget.
-                (
-                    Mode::SkipUntil {
-                        marker: DSML_BLOCK_CLOSE,
-                    },
-                    Progress::Consumed(0),
-                )
+                (Mode::SkipUntil { marker: close }, Progress::Consumed(0))
             }
             Mode::Done => (Mode::Done, Progress::Consumed(s.len())),
         }
@@ -760,7 +776,7 @@ impl IncrementalToolCallStreamer {
             let open_to = |f: Family| {
                 self.family.is_none_or(|locked| locked == f) && !self.locked_out.contains(&f)
             };
-            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(5);
+            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(6);
             if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
                 openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
             }
@@ -776,13 +792,15 @@ impl IncrementalToolCallStreamer {
             if open_to(Family::Llama3) {
                 openers.push((PYTHON_TAG, Mode::List(json_call::ListState::python_tag())));
             }
-            // Only a `<` can start the DSML opener, so the state is not
-            // allocated for every other character of visible text.
+            // Only a `<` can start a DSML opener, and a state is allocated
+            // only for a spelling the text can still become.
             if b == b'<' && open_to(Family::DeepSeekV4) {
-                openers.push((
-                    super::deepseek_v4::DSML_BLOCK_OPEN,
-                    Mode::Dsml(Box::default()),
-                ));
+                for (open, close) in DSML_BLOCKS {
+                    if prefix_state(rest, open) == Prefix::No {
+                        continue;
+                    }
+                    openers.push((open, Mode::Dsml(Box::new(dsml::DsmlState::new(close)))));
+                }
             }
             // A Mistral model may write prose before `[TOOL_CALLS]`; the
             // marker opens its calls until another family's opener has come
@@ -795,6 +813,11 @@ impl IncrementalToolCallStreamer {
                     Prefix::Full => {
                         self.at_start = false;
                         self.opener_seen = true;
+                        let next = if marker == TOOL_CALL_OPEN && !self.admit_tagged_block() {
+                            Mode::Done
+                        } else {
+                            next
+                        };
                         return (next, Progress::Consumed(i + marker.len()));
                     }
                     Prefix::Partial => partial = true,
@@ -874,6 +897,23 @@ impl IncrementalToolCallStreamer {
             Prefix::Partial => (Mode::HermesBody, consumed_or_more(lead)),
             _ => (skip, Progress::Consumed(lead)),
         }
+    }
+
+    /// Count a `<tool_call>` block against `TAGGED_MAX_CALLS`. The final
+    /// parse reads no block whose opener comes once it holds that many calls
+    /// plus errors (`formats::tagged_calls_bounded`), one per well-formed
+    /// block, so the block past the cap is not read here either and
+    /// streaming ends (#4147). A Qwen3-Coder reply is capped by its own
+    /// count of `<function=` openers.
+    fn admit_tagged_block(&mut self) -> bool {
+        if self.family == Some(Family::Qwen3Coder) {
+            return true;
+        }
+        if self.tagged_blocks >= TAGGED_MAX_CALLS {
+            return false;
+        }
+        self.tagged_blocks += 1;
+        true
     }
 
     /// Keep `families` from adding calls from here on.
@@ -1059,3 +1099,7 @@ fn step_skip_to_any(
 #[cfg(test)]
 #[path = "incremental_tests.rs"]
 mod incremental_tests;
+
+#[cfg(test)]
+#[path = "incremental_dsml_v32_tests.rs"]
+mod incremental_dsml_v32_tests;

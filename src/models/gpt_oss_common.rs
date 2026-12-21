@@ -287,6 +287,14 @@ impl ExpertLinear {
             // A mode the running backend has no kernel for (issue #1806).
             mlxcel_core::layers::validate_quantization_mode_for_running_backend(mode)
                 .map_err(|e| format!("{prefix}: {e}"))?;
+            // A non-uint32 packed plane, or float scales on the bias-free
+            // mxfp4 plane, throw inside gather_qmm (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix,
+                &weight,
+                &scales,
+                quant_biases.is_some(),
+            )?;
 
             Ok(Self::Quantized {
                 weight,

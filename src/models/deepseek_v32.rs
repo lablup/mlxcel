@@ -80,7 +80,9 @@ use crate::models::rope_utils::RopeScalingSpec;
 use crate::models::switch_layers::validate_expert_quantization_params;
 use indexer::Indexer;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::mla::LatentWindow;
 use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{silu, slice_axis, stack_arrays};
@@ -1352,6 +1354,12 @@ impl DeepSeekV32Model {
                         args.kv_lora_rank as i32,
                         &format!("{prefix}.kv_b_proj"),
                     )?;
+                // dequantize throws on a non-uint32 packed plane, an uncatchable
+                // abort; refuse it as a load error instead (issue #4119).
+                mlxcel_core::layers::check_packed_weight_dtype(
+                    &format!("{prefix}.kv_b_proj.weight"),
+                    mlxcel_core::array_dtype(&w),
+                )?;
                 unsafe {
                     mlxcel_core::dequantize(
                         &w,
@@ -1538,13 +1546,17 @@ fn load_mla_attention_with_rope(
     };
 
     // Load embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
-    let embed_q =
-        MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
-    let unembed_out = MultiLinear::from_weights(
+    let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
         weights,
-        &format!("{}.unembed_out", prefix),
+        prefix,
         group_size,
         bits,
+        MlaPlaneDims {
+            heads: args.num_attention_heads,
+            kv_lora_rank: args.kv_lora_rank,
+            qk_nope: args.qk_nope_head_dim,
+            v_head: args.v_head_dim,
+        },
     )?;
 
     Ok(MLAAttention {
@@ -1757,10 +1769,14 @@ fn load_stacked_switch_linear(
         }
         Ok(array)
     };
+    let scales = plane("scales")?;
+    let biases = plane("biases")?;
+    // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+    crate::models::switch_layers::check_expert_plane_dtypes(&stacked, &weight, &scales, true)?;
     Ok(Some(SwitchLinear::Quantized {
         weight,
-        scales: plane("scales")?,
-        biases: plane("biases")?,
+        scales,
+        biases,
         group_size,
         bits,
     }))
@@ -1814,6 +1830,14 @@ fn load_switch_linear(
         let weight = mlxcel_core::utils::stack_arrays(&expert_weights, 0);
         let scales = mlxcel_core::utils::stack_arrays(&expert_scales, 0);
         let biases = mlxcel_core::utils::stack_arrays(&expert_biases, 0);
+        // Checked on the stacked plane that is stored: stacking promotes, so a
+        // float expert shows up here (issue #4119).
+        crate::models::switch_layers::check_expert_plane_dtypes(
+            &format!("{prefix}.{weight_name}"),
+            &weight,
+            &scales,
+            true,
+        )?;
         Ok(SwitchLinear::Quantized {
             weight,
             scales,

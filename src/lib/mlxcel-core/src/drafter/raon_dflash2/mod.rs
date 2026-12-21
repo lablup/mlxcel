@@ -69,7 +69,8 @@ pub mod sanitize;
 pub mod selector;
 
 pub use config::{
-    DEFAULT_VERIFY_WIDTH, DFlash2FeatureLayout, MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH,
+    DEFAULT_VERIFY_WIDTH, DFlash2FeatureLayout, DFlash2WeightQuant,
+    LAYER_OUTPUT_DEFAULT_VERIFY_WIDTH, MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH,
     RAON_DFLASH2_ARCHITECTURE, RaonDFlash2Config,
 };
 pub use drafter::RaonDFlash2Drafter;
@@ -77,5 +78,7 @@ pub use model::RaonDFlash2DraftModel;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_glimmer;
 #[cfg(test)]
 mod tests_mixed;

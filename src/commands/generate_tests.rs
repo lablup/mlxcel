@@ -827,6 +827,35 @@ where
     );
 }
 
+/// Glimmer 1.5 declares a video processor and takes `--video` (issue #4131);
+/// 1.0 shares the model type and does not, so the same flag stays refused.
+#[test]
+fn muse_glimmer_cli_video_follows_the_declared_video_processor() {
+    let processor = r#"{
+      "image_processor": {"patch_size": 14, "merge_size": 2, "temporal_patch_size": 2,
+                          "max_image_tokens": 4096},
+      "video_processor": {"fps": 2.0, "num_frames": 600, "max_video_frame_tokens": 256,
+                          "merge_size": 2, "patch_size": 14, "temporal_patch_size": 2,
+                          "video_compression_ratio": 4}
+    }"#;
+    let mut args = muse_generate_args();
+    fs::write(
+        args.model.model.join("config.json"),
+        r#"{"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],
+            "vision_config":{"model_type":"muse_glimmer_vision"}}"#,
+    )
+    .unwrap();
+    args.generation.video.push(PathBuf::from("clip.mp4"));
+    assert!(validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16).is_err());
+    assert_eq!(cli_video_content_part_count(&args.model.model, 1), 0);
+
+    fs::write(args.model.model.join("processor_config.json"), processor).unwrap();
+    if let Err(err) = validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        panic!("Glimmer 1.5 should accept --video: {err}");
+    }
+    assert_eq!(cli_video_content_part_count(&args.model.model, 2), 2);
+}
+
 #[test]
 fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
     let args = muse_generate_args();
@@ -841,18 +870,49 @@ fn muse_glimmer_cli_generate_rejects_unsupported_baselines() {
     assert_muse_generate_rejects(
         |args| args.model.draft_model = Some(PathBuf::from("draft")),
         KVCacheMode::Fp16,
-        "speculative decoding or DFlash",
+        "DFlash2 drafter",
+    );
+    assert_muse_generate_rejects(
+        |args| args.speculative.draft_block_size = Some(4),
+        KVCacheMode::Fp16,
+        "only together with",
     );
     assert_muse_generate_rejects(
         |args| args.generation.video.push(PathBuf::from("clip.mp4")),
         KVCacheMode::Fp16,
-        "video input",
+        "declares no video processor",
     );
     assert_muse_generate_rejects(|_| {}, KVCacheMode::Turbo4Asym, "INT8/Turbo KV");
     assert_muse_generate_rejects(
         |args| args.pipeline_parallel.pp_layers = Some("0-24,25-49".to_string()),
         KVCacheMode::Fp16,
         "pipeline-parallel",
+    );
+}
+
+/// A DFlash2 drafter is the offline Muse Glimmer pairing (issue #4133), on
+/// the DFlash round loop only.
+#[test]
+fn muse_glimmer_cli_generate_accepts_a_dflash2_drafter() {
+    let drafter = temp_model_dir("muse-glimmer-dflash2-drafter");
+    fs::write(
+        drafter.join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}"#,
+    )
+    .unwrap();
+    let mut args = muse_generate_args();
+    args.model.draft_model = Some(drafter.clone());
+    args.speculative.draft_block_size = Some(4);
+    if let Err(err) = validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        panic!("a DFlash2 drafter must be accepted on Muse Glimmer: {err}");
+    }
+    assert_muse_generate_rejects(
+        |args| {
+            args.model.draft_model = Some(drafter.clone());
+            args.speculative.draft_kind = Some("mtp".to_string());
+        },
+        KVCacheMode::Fp16,
+        "DFlash round loop only",
     );
 }
 
@@ -1875,6 +1935,34 @@ fn kv_banner_counts_cache_visits_not_config_layers() {
     );
 }
 
+/// A per-layer Q4 family (Muse Glimmer) reports Q4 only on the layers that
+/// store it; the sliding layers stay FP16 and are not counted (issue #4134).
+#[test]
+fn kv_banner_counts_only_the_q4_global_layers() {
+    let mut stored = vec![Some(KVCacheMode::Fp16); 8];
+    for idx in [2, 5, 7] {
+        stored[idx] = Some(KVCacheMode::Q4);
+    }
+    let layers = BannerLayers {
+        num_layers: 8,
+        storage_modes: Some(&stored),
+    };
+    assert_eq!(
+        kv_cache_mode_banner_suffix(KVCacheMode::Q4, KVCacheMode::Q4, layers),
+        " (applied to 3 of 8 layers)"
+    );
+    // A family that refused q4 reports the substitution and counts zero.
+    let all_fp16 = vec![Some(KVCacheMode::Fp16); 8];
+    let layers = BannerLayers {
+        num_layers: 8,
+        storage_modes: Some(&all_fp16),
+    };
+    assert_eq!(
+        kv_cache_mode_banner_suffix(KVCacheMode::Q4, KVCacheMode::Fp16, layers),
+        " (requested q4; effective fp16; applied to 8 of 8 layers)"
+    );
+}
+
 #[test]
 fn kv_banner_without_a_storage_table_keeps_the_layer_count() {
     let layers = BannerLayers {
@@ -2008,5 +2096,34 @@ fn pipeline_decode_stops_at_max_tokens_without_an_extra_step() {
         collect_tokens_until_eos(0, &[2], |_| unreachable!())
             .unwrap()
             .is_empty()
+    );
+}
+
+/// `mlxcel generate` on a checkpoint whose `tokenizer_config.json` names
+/// `chat_template_type: deepseek_v32` and ships no template (#4123): the CLI
+/// prompt is the native DeepSeek-V3.2 render, not the raw text.
+#[test]
+fn cli_prompt_renders_through_the_configured_chat_template_type() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"add_bos_token": false, "chat_template_type": "deepseek_v32"}"#,
+    )
+    .expect("write tokenizer_config.json");
+    let mut processor = ChatTemplateProcessor::from_model_path(dir.path())
+        .expect("loads")
+        .expect("the configured type is a template");
+    let prompt = resolve_cli_prompt("Hello", false, Some(&processor), &media(0, 0, 0)).unwrap();
+    assert_eq!(
+        prompt,
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>Hello<\u{ff5c}Assistant\u{ff5c}></think>"
+    );
+    // A think-marker tokenizer turns the thinking default on
+    // (`chat_front::apply_thinking_default`), as mlx-lm's `has_thinking` does.
+    processor.set_default_enable_thinking(true);
+    let prompt = resolve_cli_prompt("Hello", false, Some(&processor), &media(0, 0, 0)).unwrap();
+    assert!(
+        prompt.ends_with("<\u{ff5c}Assistant\u{ff5c}><think>"),
+        "{prompt:?}"
     );
 }

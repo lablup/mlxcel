@@ -217,7 +217,8 @@ pub fn python_tojson(value: Value, indent: Option<Value>, kwargs: Kwargs) -> Res
 /// Fails only past [`MAX_DEPTH`] levels of nesting or [`MAX_OUTPUT_BYTES`] of
 /// output, the same ceilings the template filter enforces.
 ///
-/// Used by: `server::deepseek_v4_chat` (tool schemas and DSML argument values).
+/// Used by: `server::deepseek_v4_chat` and `server::deepseek_v32_chat` (tool
+/// schemas and DSML argument values).
 pub(crate) fn python_json_dumps(value: &serde_json::Value) -> anyhow::Result<String> {
     let options = DumpOptions {
         ensure_ascii: false,
