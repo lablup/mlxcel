@@ -5511,13 +5511,17 @@ pub mod rope_lanes;
 // reads the flat `rope_theta` / `rope_scaling` keys (#2443).
 pub mod rope_parameters;
 
+// Backend-neutral YaRN / LongRoPE table arithmetic shared by the MLX model
+// crate and the OpenXLA emitter (#4195).
+pub mod rope_scaling_math;
+
 // Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
 // target config in the model crate and the MTP drafter config here (#3215).
 pub mod gemma4_per_layer;
 
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
-pub mod falcon_h1_layout;
+pub use mlxcel_model_spec::falcon_h1_layout;
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make

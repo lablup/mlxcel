@@ -20,7 +20,8 @@
 //! checkpoint tensors; the OpenXLA path reads only `config.json`, so it applies
 //! the same Hugging Face class defaults here. One table serves the text-graph
 //! emitter, the IREE vision config, and the host preprocessor so they cannot
-//! disagree. Ungated: the host preprocessor needs it without the `iree` feature.
+//! disagree. It lives in the backend-neutral spec crate (#4203) so the MLX LLaVA
+//! loader reads the same table under the root `xla-backend` feature.
 
 use serde_json::{Map, Value, json};
 
