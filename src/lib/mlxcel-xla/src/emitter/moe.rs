@@ -295,6 +295,15 @@ pub(crate) fn moe_block(
     dispatch: MoeDispatch,
 ) -> Val {
     let h = c.hidden;
+    // Demote the hidden for every contraction once, here, so each dot (router,
+    // routed experts, shared expert, shared-expert gate) and each broadcast of
+    // it into the expert batch reads the same narrow value (issue #4189: a
+    // per-dot convert after the single-token `[1, H]` reshape and the expert
+    // broadcast fails IREE legalization). Every use of `hn` below is a dot
+    // operand or a broadcast feeding one, so no f32 copy is needed. No-op under
+    // `Precision::F32`, so the f32 graphs are byte-unchanged; router numerics
+    // are unchanged too, since `dot_general` already demoted its inputs.
+    let hn = &b.dot_operand(hn);
     let logits = b.linear_seq(hn, &mw.router); // [N, E]
     let route = moe_routing::route(b, moe, mw, k, &logits, n);
     let routed = if matches!(mw.w_up, ExpertProj::Packed(_)) {

@@ -118,6 +118,8 @@ mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
 #[cfg(test)]
+mod moe_compile_tests;
+#[cfg(test)]
 mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
