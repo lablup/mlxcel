@@ -1069,8 +1069,8 @@ impl LanguageModel for Phi3Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Phi3 EOS tokens
-        vec![32000, 32007] // <|end|>, <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("phi3")
     }
 
     /// LongRoPE picks its table from the whole prompt length, so a cached

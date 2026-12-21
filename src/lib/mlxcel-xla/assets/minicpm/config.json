@@ -6,7 +6,7 @@
   "num_hidden_layers": 2,
   "vocab_size": 32,
   "rope_theta": 10000.0,
-  "model_type": "llama",
+  "model_type": "minicpm",
   "rms_norm_eps": 1e-05,
   "scale_emb": 12,
   "scale_depth": 1.4,

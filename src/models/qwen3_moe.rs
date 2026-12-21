@@ -1336,8 +1336,8 @@ impl LanguageModel for Qwen3MoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Qwen3 MoE EOS token (same as Qwen3)
-        vec![151645]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen3_moe")
     }
 
     fn supports_maskless_padded_prefill(&self) -> bool {
