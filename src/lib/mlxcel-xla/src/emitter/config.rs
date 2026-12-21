@@ -2480,6 +2480,30 @@ impl Config {
                 .unwrap_or(li >= m.first_k_dense)
         })
     }
+
+    /// The bytes of the routed and shared expert banks once dequantized to
+    /// f32, the form the loader uploads them in when the bank cannot stay
+    /// packed (issue #4196). Computed from the config alone, so a load can
+    /// refuse a bank that would not fit before reading any weight. `0` for a
+    /// dense config.
+    #[must_use]
+    pub fn dequantized_expert_bank_bytes(&self) -> u128 {
+        let Some(m) = self.moe.as_ref() else {
+            return 0;
+        };
+        let projections: u128 = match m.expert_act {
+            ExpertAct::SwiGlu => 3,
+            ExpertAct::Relu2 => 2,
+        };
+        let hidden = self.hidden as u128;
+        let routed = m.n_experts as u128 * m.intermediate as u128;
+        let shared = m.shared.map_or(0, |s| s.intermediate as u128);
+        let per_layer = projections * hidden * (routed + shared);
+        let layers = (0..self.n_layers)
+            .filter(|&li| self.is_moe_layer(li))
+            .count() as u128;
+        4 * per_layer * layers
+    }
 }
 
 /// `Err` for a `qwen3_5` checkpoint with a `loop/` directory beside its weights

@@ -310,3 +310,36 @@ fn wide_top_k_multi_row_decode_needs_default_fusion() {
     }
     assert!(!Config::llama_3_2_1b().multi_row_decode_needs_default_fusion(8));
 }
+
+/// The f32 bank of the real dots.llm1 config (62 layers, one leading dense
+/// layer, 128 experts of width 1408 plus two shared, hidden 4096) is about
+/// 550 GB, which is what the loader would allocate if it dequantized the mixed
+/// 4/6-bit bank at load (issue #4196); the packed-bank resolution refuses that
+/// up front on a host it does not fit.
+#[test]
+fn dequantized_expert_bank_bytes_matches_the_dots1_bank() {
+    let mut v: serde_json::Value = serde_json::from_str(DOTS1).unwrap();
+    for (key, value) in [
+        ("num_hidden_layers", 62),
+        ("first_k_dense_replace", 1),
+        ("n_routed_experts", 128),
+        ("num_experts_per_tok", 6),
+        ("moe_intermediate_size", 1408),
+        ("n_shared_experts", 2),
+        ("hidden_size", 4096),
+        ("intermediate_size", 10944),
+        ("num_attention_heads", 32),
+        ("num_key_value_heads", 32),
+        ("head_dim", 128),
+    ] {
+        v[key] = serde_json::json!(value);
+    }
+    let c = parse(&v.to_string());
+    let expected: u128 = 4 * 61 * 3 * 4096 * (128 * 1408 + 2 * 1408);
+    assert_eq!(c.dequantized_expert_bank_bytes(), expected);
+    assert!(expected > 500_000_000_000);
+    let dense = parse(
+        r#"{"model_type":"llama","hidden_size":8,"intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":2,"num_hidden_layers":2,"vocab_size":32,"rms_norm_eps":1e-5,"rope_theta":10000.0}"#,
+    );
+    assert_eq!(dense.dequantized_expert_bank_bytes(), 0);
+}

@@ -889,8 +889,6 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
     out
 }
 
-/// Slice rows `[start, end)` of a row-major `[out, in]` f32 buffer into a
-/// `[end - start, in]` buffer (the Phi3 fused-projection split at load).
 /// Rows `[start, end)` of every expert of a row-major `[experts, rows, cols]`
 /// bank, as a row-major `[experts, end - start, cols]` buffer (issue #4196).
 pub(crate) fn slice_expert_rows(
@@ -922,6 +920,8 @@ pub(crate) fn slice_expert_rows(
     Ok(out)
 }
 
+/// Slice rows `[start, end)` of a row-major `[out, in]` f32 buffer into a
+/// `[end - start, in]` buffer (the Phi3 fused-projection split at load).
 pub(crate) fn slice_rows(
     buf: &[f32],
     out: usize,
@@ -2428,8 +2428,8 @@ mod tests {
         }
     }
 
-    /// `slice_rows` extracts a row band of a row-major `[out, in]` buffer and
-    /// rejects an out-of-range band or a non-divisible length.
+    /// `slice_expert_rows` takes the same row band of every expert of a
+    /// stacked bank and rejects an out-of-range band or a mis-sized buffer.
     #[test]
     fn slice_expert_rows_takes_the_band_of_every_expert() {
         // 2 experts x 4 rows x 2 cols.
@@ -2447,6 +2447,8 @@ mod tests {
         assert!(slice_expert_rows(&buf, &[2, 4, 3], 0, 1).is_err());
     }
 
+    /// `slice_rows` extracts a row band of a row-major `[out, in]` buffer and
+    /// rejects an out-of-range band or a non-divisible length.
     #[test]
     fn slice_rows_extracts_the_row_band() {
         let buf: Vec<f32> = (0..8).map(|x| x as f32).collect(); // 4 rows x 2 cols

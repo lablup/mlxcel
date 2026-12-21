@@ -398,8 +398,7 @@ pub(super) fn adopt_ernie_correction_bias(
     let with_bias = moe_layers
         .iter()
         .filter(|&&li| {
-            let name = format!("model.layers.{li}.mlp.{ERNIE_CORRECTION_BIAS}");
-            header.contains_key(&name) || header.contains_key(&format!("language_model.{name}"))
+            header.contains_key(&format!("model.layers.{li}.mlp.{ERNIE_CORRECTION_BIAS}"))
         })
         .count();
     if with_bias == 0 {
