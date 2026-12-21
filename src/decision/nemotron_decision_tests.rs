@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::nemotron_decision::{answer, is_nemotron_decision_config, system_one_confidence};
 use super::nemotron_decision_prompt::{MAX_REQUEST_TOKENS, NemotronPrompter};
+use super::nemotron_decision_settings::control_tokens;
 use super::{
     Answer, DecisionError, DecisionKind, MediaPresence, Question, QuestionKind,
     detect_decision_kind, validate_questions,
@@ -444,4 +445,105 @@ fn answers_follow_the_shared_contract_and_keep_the_reference_confidence() {
         system_one_confidence(QuestionKind::Choice, &[0.5, 0.5]),
         0.0
     );
+}
+
+/// Without `chat_control_tokens`, the control tokens are every special added
+/// token plus the non-whitespace added tokens the template writes, as
+/// transformers' `_get_control_tokens` falls back to; with the list, the
+/// special tokens plus the listed ones.
+#[test]
+fn control_tokens_keep_special_tokens_without_the_list() {
+    let added = json!([
+        {"id": 1, "content": "<s>", "special": true},
+        {"id": 101, "content": "<SPECIAL_101>", "special": true},
+        {"id": 12, "content": "<think>", "special": false},
+        {"id": 13, "content": "</think>", "special": false},
+        {"id": 14, "content": "<tool_call>", "special": false},
+        {"id": 20, "content": "\n", "special": false}
+    ]);
+    let template = "<|im_start|>user\n{{ decision_content }}<think></think>";
+    let flat = |control: std::collections::HashMap<char, Vec<String>>| {
+        let mut tokens: Vec<String> = control.into_values().flatten().collect();
+        tokens.sort();
+        tokens
+    };
+
+    let (fallback, ids) = control_tokens(&added, None, template);
+    assert_eq!(
+        flat(fallback),
+        ["</think>", "<SPECIAL_101>", "<s>", "<think>"],
+        "special tokens count even when the template does not write them"
+    );
+    assert_eq!(ids["<SPECIAL_101>"], 101);
+    assert_eq!(ids.len(), 6);
+
+    let listed = ["<tool_call>".to_string()];
+    let (listed, _) = control_tokens(&added, Some(&listed), template);
+    assert_eq!(flat(listed), ["<SPECIAL_101>", "<s>", "<tool_call>"]);
+}
+
+/// A copy of the BF16 sidecars in a temp dir, with `decision.json` and
+/// `tokenizer_config.json` replaced when given.
+fn sidecars(decision: Option<Value>, tokenizer_config: Option<&str>) -> Option<tempfile::TempDir> {
+    let source = checkpoint(BF16, false)?;
+    let dir = tempfile::tempdir().expect("temp dir");
+    for file in [
+        "tokenizer.json",
+        "decision_template.jinja",
+        "decision.json",
+        "tokenizer_config.json",
+    ] {
+        std::fs::copy(source.join(file), dir.path().join(file)).expect("copy sidecar");
+    }
+    if let Some(decision) = decision {
+        std::fs::write(dir.path().join("decision.json"), decision.to_string()).expect("write");
+    }
+    if let Some(config) = tokenizer_config {
+        std::fs::write(dir.path().join("tokenizer_config.json"), config).expect("write");
+    }
+    Some(dir)
+}
+
+/// The sidecar checks the reference makes at load: the state separator must
+/// be an added token, and a damaged `chat_control_tokens` is refused rather
+/// than silently replaced by the template fallback.
+#[test]
+fn damaged_sidecars_are_load_errors() {
+    let Some(source) = checkpoint(BF16, false) else {
+        return;
+    };
+    let mut decision: Value =
+        serde_json::from_str(&std::fs::read_to_string(source.join("decision.json")).unwrap())
+            .unwrap();
+    decision["state_end_token_id"] = json!(50_000);
+    let dir = sidecars(Some(decision), None).unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+    );
+    assert!(
+        error.contains("state_end_token_id 50000 is not an added tokenizer token"),
+        "{error}"
+    );
+
+    let dir = sidecars(None, Some(r#"{"chat_control_tokens": "<think>"}"#)).unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+    );
+    assert!(
+        error.contains("chat_control_tokens must be a list of strings"),
+        "{error}"
+    );
+
+    let dir = sidecars(None, Some("{not json")).unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+    );
+    assert!(error.contains("invalid tokenizer_config.json"), "{error}");
+
+    // An absent list still loads, with the template fallback.
+    let dir = sidecars(None, Some("{}")).unwrap();
+    assert!(NemotronPrompter::load(dir.path(), 262_144).is_ok());
 }

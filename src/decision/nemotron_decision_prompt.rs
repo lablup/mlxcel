@@ -129,12 +129,35 @@ impl NemotronPrompter {
             .parse()
             .map_err(|e| anyhow::anyhow!("{}: plain tokenizer: {e}", dir.display()))?;
 
-        let listed: Option<Vec<String>> = read("tokenizer_config.json")
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|config| config.get("chat_control_tokens").cloned())
-            .and_then(|value| serde_json::from_value(value).ok());
+        // An absent file or key falls back to the template's tokens; a damaged
+        // one is a load error, because the fallback would stop sanitizing the
+        // listed tokens the template does not write (`<tool_call>`, ...).
+        let config_path = dir.join("tokenizer_config.json");
+        let listed: Option<Vec<String>> = if config_path.is_file() {
+            let config: Value = serde_json::from_str(&read("tokenizer_config.json")?)
+                .with_context(|| format!("{}: invalid tokenizer_config.json", dir.display()))?;
+            match config.get("chat_control_tokens") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(serde_json::from_value(value.clone()).with_context(|| {
+                    format!(
+                        "{}: tokenizer_config.json chat_control_tokens must be a list of strings",
+                        dir.display()
+                    )
+                })?),
+            }
+        } else {
+            None
+        };
         let (control, added) = control_tokens(&added_tokens, listed.as_deref(), &template_source);
+        // As the reference's `prepare_decisions`: the separator is inserted by
+        // id, so it must be one of the tokenizer's added tokens.
+        if !added.values().any(|&id| id == settings.state_end_token_id) {
+            bail!(
+                "{}: decision.json state_end_token_id {} is not an added tokenizer token",
+                dir.display(),
+                settings.state_end_token_id
+            );
+        }
 
         // transformers compiles templates with `trim_blocks` and
         // `lstrip_blocks` and drops the trailing newline (jinja2's default).
@@ -183,6 +206,16 @@ impl NemotronPrompter {
                         encoded.len()
                     ),
                 }
+            }
+            // As the reference's `label_token_ids`: the codes of a type must
+            // be distinct tokens, or two options would read the same logit.
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            if let Some(index) = ids.iter().position(|id| !seen.insert(*id)) {
+                bail!(
+                    "{}: option code {:?} of {kind} encodes to the same token as an earlier code",
+                    dir.display(),
+                    codes[index]
+                );
             }
             prompter.code_ids.insert(kind.clone(), ids);
         }

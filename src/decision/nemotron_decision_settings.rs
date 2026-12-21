@@ -89,9 +89,10 @@ pub(crate) fn validate_settings(settings: &DecisionSettings) -> Result<()> {
 }
 
 /// The control tokens by first character (longest first) and the ids of
-/// every added token. With `chat_control_tokens` listed, the control tokens
-/// are the special added tokens plus those; without the list, the added
-/// tokens the template writes, as transformers falls back to.
+/// every added token. The control tokens are the special added tokens plus,
+/// with `chat_control_tokens` listed, those tokens, or, without the list, the
+/// non-whitespace added tokens the template text contains, as transformers'
+/// `_get_control_tokens` falls back to.
 pub(crate) fn control_tokens(
     added_tokens: &Value,
     listed: Option<&[String]>,
@@ -111,7 +112,7 @@ pub(crate) fn control_tokens(
         let special = token.get("special").and_then(Value::as_bool) == Some(true);
         let is_control = match listed {
             Some(listed) => special || listed.iter().any(|item| item == content),
-            None => !content.trim().is_empty() && template.contains(content),
+            None => special || (!content.trim().is_empty() && template.contains(content)),
         };
         if let (true, Some(first)) = (is_control, content.chars().next()) {
             control.entry(first).or_default().push(content.to_string());
