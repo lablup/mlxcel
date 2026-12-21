@@ -30,6 +30,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use super::config::ResolvedQwen4ExpConfig;
 use super::fp8;
 use super::layout::{self, NormStorage};
+use super::modelopt::{self, ModelOptPlan};
 
 pub struct SanitizedWeights {
     pub text: WeightMap,
@@ -65,6 +66,11 @@ pub struct SanitizeOptions {
     /// Load the n-gram table without its `weight_scale`
     /// ([`super::fp8::SKIP_NGRAM_SCALE_ENV`]). A diagnostic control only.
     pub skip_ngram_weight_scale: bool,
+    /// `config.json` declares a ModelOpt pack (issue #4163): the routed
+    /// experts' NVFP4 triplets are repacked and stacked with their tensor
+    /// scales, and a per-tensor FP8 n-gram table is requantized to `mxfp8`.
+    /// `None` leaves every other checkpoint's load exactly as it was.
+    pub modelopt: Option<ModelOptPlan>,
 }
 
 pub(crate) fn canonical_key(key: &str) -> String {
@@ -203,8 +209,32 @@ pub fn sanitize_weights_with(
                 .then(|| format!("model.layers.{layer}.mlp"))
         })
         .collect();
+    let modelopt_experts = options.modelopt.is_some_and(|plan| plan.nvfp4_experts);
+    if modelopt_experts {
+        modelopt::repack_expert_triplets(&mut text)?;
+    }
     for prefix in &expert_blocks {
-        canonicalize_expert_block(&mut text, prefix, config.raw.num_experts, options.fp8_block)?;
+        let route = ExpertRoute {
+            fp8_block: options.fp8_block,
+            modelopt: modelopt_experts,
+        };
+        stack_expert_block(&mut text, prefix, config.raw.num_experts, route)?;
+        if modelopt_experts {
+            // A stacked plane cannot reuse the buffers its per-expert sources
+            // freed, so the cache would grow to a second copy of the experts.
+            mlxcel_core::clear_memory_cache();
+        }
+    }
+    if options.modelopt.is_some() {
+        modelopt::refuse_unstacked_expert_tensors(&text)?;
+    }
+    let modelopt_table =
+        options.modelopt.is_some_and(|plan| plan.fp8_ngram_table) && config.ple_storage.is_none();
+    if modelopt_table {
+        // The table is the vendor FP8 build's: raw E4M3 row shards and one
+        // per-tensor scale, applied per looked-up row.
+        fp8::convert_ngram_tables(&mut text, !options.skip_ngram_weight_scale)?;
+        mlxcel_core::clear_memory_cache();
     }
     if let Some(block) = options.fp8_block {
         // Block-FP8 projections outside the experts (none in the released
@@ -220,18 +250,8 @@ pub fn sanitize_weights_with(
     // consumes above. A dense or affine table keeps its scale, and with
     // `ple_storage` a non-unit scale is still refused below.
     if options.skip_ngram_weight_scale {
-        if options.fp8_block.is_some() && config.ple_storage.is_none() {
-            tracing::warn!(
-                "{}: the FP8 n-gram table loads without its weight_scale",
-                fp8::SKIP_NGRAM_SCALE_ENV
-            );
-        } else {
-            tracing::warn!(
-                "{} has no effect: it applies only to a vendor FP8 n-gram table loaded from the \
-                 checkpoint shards",
-                fp8::SKIP_NGRAM_SCALE_ENV
-            );
-        }
+        let vendor_table = options.fp8_block.is_some() && config.ple_storage.is_none();
+        fp8::warn_skipped_ngram_scale(modelopt_table, vendor_table);
     }
 
     layout::apply_ngram_weight_scale(&mut text, config.ple_storage.is_some())
@@ -290,9 +310,37 @@ pub(crate) fn canonicalize_expert_block(
     num_experts: usize,
     fp8_block: Option<usize>,
 ) -> Result<(), String> {
-    let lut = fp8_block.map(|_| crate::models::fp8_block::e4m3_lookup_table());
+    let route = ExpertRoute {
+        fp8_block,
+        modelopt: false,
+    };
+    stack_expert_block(weights, prefix, num_experts, route)
+}
+
+/// How one MoE block's per-expert tensors reach the stacked layout.
+#[derive(Debug, Clone, Copy)]
+struct ExpertRoute {
+    /// Vendor block FP8: requantize each expert to `mxfp8` first.
+    fp8_block: Option<usize>,
+    /// ModelOpt NVFP4 (issue #4163): the triplet repack left a `global_scale`
+    /// beside each expert plane, stacked into `inv_global_scale`.
+    modelopt: bool,
+}
+
+/// [`canonicalize_expert_block`] for a given route. On either quantized
+/// route the stacked plane of a projection is realized before the next
+/// projection starts.
+fn stack_expert_block(
+    weights: &mut WeightMap,
+    prefix: &str,
+    num_experts: usize,
+    route: ExpertRoute,
+) -> Result<(), String> {
+    let lut = route
+        .fp8_block
+        .map(|_| crate::models::fp8_block::e4m3_lookup_table());
     for projection in ["gate_proj", "up_proj", "down_proj"] {
-        if let (Some(block), Some(lut)) = (fp8_block, &lut) {
+        if let (Some(block), Some(lut)) = (route.fp8_block, &lut) {
             fp8::requantize_expert_projection(
                 weights,
                 prefix,
@@ -303,7 +351,10 @@ pub(crate) fn canonicalize_expert_block(
             )?;
         }
         stack_per_expert(weights, prefix, projection, num_experts)?;
-        if fp8_block.is_some() {
+        if route.modelopt {
+            modelopt::stack_expert_global_scale(weights, prefix, projection, num_experts)?;
+        }
+        if route.fp8_block.is_some() || route.modelopt {
             fp8::realize_stacked(weights, prefix, projection);
         }
     }
@@ -329,32 +380,45 @@ fn stack_per_expert(
         if !weights.contains_key(&format!("{prefix}.experts.0.{projection}.{suffix}")) {
             continue;
         }
-        let mut parts: Vec<UniquePtr<MlxArray>> = Vec::new();
-        let mut first_shape = None;
-        for expert in 0..num_experts {
-            let key = format!("{prefix}.experts.{expert}.{projection}.{suffix}");
-            let part = weights
-                .remove(&key)
-                .ok_or_else(|| format!("Qwen4-Exp checkpoint is missing {key}"))?;
-            let shape = mlxcel_core::array_shape(&part);
-            match &first_shape {
-                None => first_shape = Some(shape),
-                Some(first) if *first != shape => {
-                    return Err(format!(
-                        "{key} has shape {shape:?}, but expert 0 has {first:?}: \
-                         the experts cannot be stacked"
-                    ));
-                }
-                Some(_) => {}
-            }
-            parts.push(part);
-        }
+        let parts = take_expert_parts(weights, prefix, projection, suffix, num_experts)?;
         weights.insert(
             format!("{prefix}.switch_mlp.{projection}.{suffix}"),
             mlxcel_core::utils::stack_arrays(&parts, 0),
         );
     }
     Ok(())
+}
+
+/// Remove `{prefix}.experts.{e}.{projection}.{suffix}` for every expert:
+/// each must be present and shaped like expert 0's.
+pub(super) fn take_expert_parts(
+    weights: &mut WeightMap,
+    prefix: &str,
+    projection: &str,
+    suffix: &str,
+    num_experts: usize,
+) -> Result<Vec<UniquePtr<MlxArray>>, String> {
+    let mut parts: Vec<UniquePtr<MlxArray>> = Vec::new();
+    let mut first_shape = None;
+    for expert in 0..num_experts {
+        let key = format!("{prefix}.experts.{expert}.{projection}.{suffix}");
+        let part = weights
+            .remove(&key)
+            .ok_or_else(|| format!("Qwen4-Exp checkpoint is missing {key}"))?;
+        let shape = mlxcel_core::array_shape(&part);
+        match &first_shape {
+            None => first_shape = Some(shape),
+            Some(first) if *first != shape => {
+                return Err(format!(
+                    "{key} has shape {shape:?}, but expert 0 has {first:?}: \
+                     the experts cannot be stacked"
+                ));
+            }
+            Some(_) => {}
+        }
+        parts.push(part);
+    }
+    Ok(parts)
 }
 
 /// Fused `{prefix}.experts.gate_up_proj` (`[experts, 2 * intermediate, hidden]`)

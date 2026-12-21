@@ -69,6 +69,8 @@ mod hyper;
 pub mod layout;
 #[path = "qwen4_exp_linear.rs"]
 mod linear;
+#[path = "qwen4_exp_modelopt.rs"]
+pub mod modelopt;
 #[path = "qwen4_exp_moe.rs"]
 mod moe;
 #[path = "qwen4_exp_norm.rs"]
