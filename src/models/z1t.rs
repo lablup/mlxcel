@@ -272,6 +272,7 @@ impl Z1t {
 
     pub fn load(model_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: Z1tConfig = serde_json::from_str(&config_str)?;
         let weights = crate::models::load_text_weights(model_dir, None)?;
         let mut model = Self::from_weights(&weights, config)?;

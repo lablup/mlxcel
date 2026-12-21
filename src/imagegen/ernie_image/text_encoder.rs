@@ -55,6 +55,7 @@ pub fn load_ministral3(dir: &Path) -> Result<(Ministral3Model, ModelArgs)> {
     let config_path = dir.join("config.json");
     let text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("cannot read {}", config_path.display()))?;
+    let text = crate::models::sanitize_config_json(&text);
     let config: Value = serde_json::from_str(&text)
         .with_context(|| format!("cannot parse {}", config_path.display()))?;
     reject_quantized_config(&config, &config_path)?;

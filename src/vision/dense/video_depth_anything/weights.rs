@@ -14,10 +14,10 @@ pub fn load(path: &Path) -> Result<WeightMap> {
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("load Video Depth Anything weights from {}", path.display()))?;
     sanitize_convolutions(&mut weights)?;
-    let config: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(path.join("config.json"))
-            .context("read VDA config for dtype policy")?,
-    )?;
+    let config_text = std::fs::read_to_string(path.join("config.json"))
+        .context("read VDA config for dtype policy")?;
+    let config: serde_json::Value =
+        serde_json::from_str(&crate::models::sanitize_config_json(&config_text))?;
     if crate::models::bf16_to_f16_at_load(false, Some(&config)) {
         let _ = crate::models::convert_bf16_weights(&mut weights);
     }

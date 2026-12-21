@@ -250,6 +250,7 @@ impl Flux2TransformerConfig {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        let text = crate::models::sanitize_config_json(&text);
         let config: Self = serde_json::from_str(&text)
             .with_context(|| format!("invalid FLUX.2 transformer config {}", path.display()))?;
         config.validate()?;

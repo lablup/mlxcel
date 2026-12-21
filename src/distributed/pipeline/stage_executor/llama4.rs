@@ -61,6 +61,7 @@ impl Llama4StageExecutor {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|err| anyhow!("failed to read {}: {}", config_path.display(), err))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|err| anyhow!("failed to parse {}: {}", config_path.display(), err))?;
 

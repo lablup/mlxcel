@@ -15,11 +15,11 @@ pub fn load_sanitized_weights(
     config: &Sapiens2Config,
 ) -> Result<WeightMap> {
     let config_path = path.join("config.json");
-    let raw_config: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&config_path)
-            .with_context(|| format!("read {}", config_path.display()))?,
-    )
-    .with_context(|| format!("parse {}", config_path.display()))?;
+    let raw_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let raw_config: serde_json::Value =
+        serde_json::from_str(&crate::models::sanitize_config_json(&raw_text))
+            .with_context(|| format!("parse {}", config_path.display()))?;
     let mut weights = load_weights_from_dir(path).map_err(anyhow::Error::msg)?;
     prefix_bare_backbone(&mut weights);
     merge_qkv(&mut weights, config)?;
