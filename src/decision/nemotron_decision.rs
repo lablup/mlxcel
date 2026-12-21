@@ -35,6 +35,7 @@ use anyhow::{Context, Result, anyhow};
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde_json::{Map, Value, json};
 
+use super::cancellation_requested;
 use super::nemotron_decision_prompt::{NemotronPrompter, Read};
 use super::{
     Answer, DecisionError, DecisionMedia, DecisionModel, DecisionResult, DecisionUsage, MediaKind,
@@ -105,7 +106,14 @@ impl NemotronDecisionModel {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(DEFAULT_MAX_POSITIONS);
-        let prompter = NemotronPrompter::load(dir, max_positions)?;
+        // The embedding and head rows: every id of a read must be below it.
+        let vocab_size = config
+            .get("vocab_size")
+            .or_else(|| config.get("text_config")?.get("vocab_size"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .with_context(|| format!("{}: config.json has no vocab_size", dir.display()))?;
+        let prompter = NemotronPrompter::load(dir, max_positions, vocab_size)?;
         let (model, _args) = Ministral3Model::load(dir)
             .map_err(|e| anyhow!("{}: Nemotron Decision backbone: {e}", dir.display()))?;
         Ok(Self { model, prompter })
@@ -262,6 +270,12 @@ impl DecisionModel for NemotronDecisionModel {
         let reads = self.reads(state, questions)?;
         let mut answers = Vec::with_capacity(questions.len());
         for ((name, question), read) in questions.iter().zip(&reads) {
+            // Many sequential forwards: stop once the caller has timed out.
+            if cancellation_requested() {
+                return Err(DecisionError::Internal(
+                    "nemotron_decision: request cancelled after the caller timed out".into(),
+                ));
+            }
             let probabilities = self.score(read)?;
             answers.push((name.clone(), answer(question, probabilities)?));
         }

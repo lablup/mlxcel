@@ -16,7 +16,7 @@
 //! checkpoint, read once at load by
 //! [`super::nemotron_decision_prompt::NemotronPrompter`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -88,17 +88,62 @@ pub(crate) fn validate_settings(settings: &DecisionSettings) -> Result<()> {
     Ok(())
 }
 
-/// The control tokens by first character (longest first) and the ids of
-/// every added token. The control tokens are the special added tokens plus,
-/// with `chat_control_tokens` listed, those tokens, or, without the list, the
-/// non-whitespace added tokens the template text contains, as transformers'
-/// `_get_control_tokens` falls back to.
+/// The control tokens a read marks in caller content.
+///
+/// Matching is longest first, as transformers' `_get_control_token_patterns`
+/// alternation sorted by length descending (two tokens of one length cannot
+/// both match at one position). Per first character only the distinct byte
+/// lengths are kept, so a position costs one set lookup per length rather
+/// than a compare against every token sharing the character (987 of the BF16
+/// checkpoint's control tokens start with `<`).
+#[derive(Debug, Default)]
+pub(crate) struct ControlTokens {
+    /// Distinct token byte lengths per first character, longest first.
+    lengths: HashMap<char, Vec<usize>>,
+    tokens: HashSet<String>,
+}
+
+impl ControlTokens {
+    fn insert(&mut self, token: &str) {
+        let Some(first) = token.chars().next() else {
+            return;
+        };
+        if self.tokens.insert(token.to_string()) {
+            let lengths = self.lengths.entry(first).or_default();
+            if !lengths.contains(&token.len()) {
+                lengths.push(token.len());
+                lengths.sort_unstable_by_key(|&length| std::cmp::Reverse(length));
+            }
+        }
+    }
+
+    /// The longest control token `rest` starts with.
+    pub(crate) fn longest_prefix<'a>(&self, rest: &'a str) -> Option<&'a str> {
+        let lengths = self.lengths.get(&rest.chars().next()?)?;
+        lengths.iter().find_map(|&length| {
+            let candidate = rest.get(..length)?;
+            self.tokens.contains(candidate).then_some(candidate)
+        })
+    }
+
+    /// Every control token, in no particular order.
+    #[cfg(test)]
+    pub(crate) fn tokens(&self) -> &HashSet<String> {
+        &self.tokens
+    }
+}
+
+/// The control tokens and the ids of every added token. The control tokens
+/// are the special added tokens plus, with `chat_control_tokens` listed,
+/// those tokens, or, without the list, the non-whitespace added tokens the
+/// template text contains, as transformers' `_get_control_tokens` falls back
+/// to.
 pub(crate) fn control_tokens(
     added_tokens: &Value,
     listed: Option<&[String]>,
     template: &str,
-) -> (HashMap<char, Vec<String>>, HashMap<String, u32>) {
-    let mut control: HashMap<char, Vec<String>> = HashMap::new();
+) -> (ControlTokens, HashMap<String, u32>) {
+    let mut control = ControlTokens::default();
     let mut added = HashMap::new();
     for token in added_tokens.as_array().map_or(&[][..], Vec::as_slice) {
         let (Some(content), Some(id)) = (
@@ -114,12 +159,9 @@ pub(crate) fn control_tokens(
             Some(listed) => special || listed.iter().any(|item| item == content),
             None => special || (!content.trim().is_empty() && template.contains(content)),
         };
-        if let (true, Some(first)) = (is_control, content.chars().next()) {
-            control.entry(first).or_default().push(content.to_string());
+        if is_control {
+            control.insert(content);
         }
-    }
-    for tokens in control.values_mut() {
-        tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
     }
     (control, added)
 }

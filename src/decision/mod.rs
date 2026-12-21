@@ -75,6 +75,7 @@
 //! thread or the `mlxcel decide` main thread.
 
 pub mod answer;
+pub(crate) mod cancel;
 pub(crate) mod clef;
 pub(crate) mod clef_head;
 mod clef_layers;
@@ -96,6 +97,7 @@ pub(crate) mod marker_head;
 pub mod media;
 pub(crate) mod nemotron_decision;
 pub(crate) mod nemotron_decision_prompt;
+mod nemotron_decision_questions;
 pub(crate) mod nemotron_decision_settings;
 pub mod validate;
 
@@ -154,6 +156,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub use answer::Answer;
+pub(crate) use cancel::{cancellation_requested, with_cancellation};
 pub use loader::{DecisionKind, LoadedDecisionModel, detect_decision_kind, load_decision_model};
 pub use validate::{MediaPresence, validate_question_structure, validate_questions};
 

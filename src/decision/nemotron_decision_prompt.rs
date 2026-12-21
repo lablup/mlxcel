@@ -36,11 +36,13 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use super::decider2_prompt::python_json;
-use super::nemotron_decision_settings::{DecisionSettings, control_tokens, validate_settings};
+use super::nemotron_decision_settings::{
+    ControlTokens, DecisionSettings, control_tokens, validate_settings,
+};
 use super::validate::python_repr;
 use super::{DecisionError, Question, QuestionKind};
 
@@ -57,20 +59,12 @@ const MARK_END: char = '\u{F0001}';
 pub(crate) const MAX_REQUEST_TOKENS: usize = 1 << 22;
 const _: () = assert!(MAX_REQUEST_TOKENS >= 32 * 131_072);
 
-fn invalid(message: impl Into<String>) -> DecisionError {
+pub(super) fn invalid(message: impl Into<String>) -> DecisionError {
     DecisionError::InvalidInput(message.into())
 }
 
 fn internal(message: impl Into<String>) -> DecisionError {
     DecisionError::Internal(message.into())
-}
-
-/// The type name `decision.json` keys a question kind by.
-fn type_key(kind: QuestionKind) -> &'static str {
-    match kind {
-        QuestionKind::Bool => "noul",
-        other => other.as_str(),
-    }
 }
 
 /// One prepared read: its token ids, the option code ids it is read at and
@@ -88,23 +82,30 @@ pub(crate) struct NemotronPrompter {
     /// `tokenizer.json` with `added_tokens` emptied: plain-text encoding.
     plain: Tokenizer,
     template: minijinja::Environment<'static>,
-    /// Control tokens by first character, longest first.
-    control: HashMap<char, Vec<String>>,
+    control: ControlTokens,
     /// Ids of every added token, for the sanitize refusal.
     added: HashMap<String, u32>,
     newline_ids: Vec<u32>,
     /// Code token ids per type key, in `labels` order.
-    code_ids: HashMap<String, Vec<u32>>,
+    pub(super) code_ids: HashMap<String, Vec<u32>>,
     pub(crate) settings: DecisionSettings,
     /// `min(max_input_tokens, max_position_embeddings)`.
     pub(crate) read_limit: usize,
+    /// Content bytes (state plus one question) that cannot fit `read_limit`
+    /// tokens, so a read over it is refused before it is rendered or
+    /// tokenized. The template writes the content verbatim and one token
+    /// covers at most as many input bytes as its vocabulary entry has UTF-8
+    /// bytes, so `read_limit` times the longest entry is a safe bound.
+    /// `usize::MAX` (no pre-check) when the tokenizer normalizes its input,
+    /// since a normalizer can shrink text.
+    pub(crate) byte_limit: usize,
 }
 
 impl NemotronPrompter {
     /// Load the tokenizer, `decision_template.jinja` and `decision.json` of
     /// the checkpoint at `dir`; `max_positions` is the backbone's
-    /// `max_position_embeddings`.
-    pub(crate) fn load(dir: &Path, max_positions: usize) -> Result<Self> {
+    /// `max_position_embeddings` and `vocab_size` its embedding rows.
+    pub(crate) fn load(dir: &Path, max_positions: usize, vocab_size: usize) -> Result<Self> {
         let read = |name: &str| {
             std::fs::read_to_string(dir.join(name))
                 .with_context(|| format!("{}: cannot read {name}", dir.display()))
@@ -149,6 +150,26 @@ impl NemotronPrompter {
             None
         };
         let (control, added) = control_tokens(&added_tokens, listed.as_deref(), &template_source);
+        // Every id the prompt can contain indexes the backbone's embedding
+        // and head; an out-of-range one would reach an unchecked `take`.
+        let tokenizer_size = tokenizer.get_vocab_size(true);
+        if tokenizer_size > vocab_size {
+            bail!(
+                "{}: the tokenizer has {tokenizer_size} tokens but the backbone vocab_size is {vocab_size}",
+                dir.display()
+            );
+        }
+        for (name, id) in [
+            ("readout_token_id", settings.readout_token_id),
+            ("state_end_token_id", settings.state_end_token_id),
+        ] {
+            if usize::try_from(id).map_or(true, |id| id >= vocab_size) {
+                bail!(
+                    "{}: decision.json {name} {id} is outside the backbone vocab_size {vocab_size}",
+                    dir.display()
+                );
+            }
+        }
         // As the reference's `prepare_decisions`: the separator is inserted by
         // id, so it must be one of the tokenizer's added tokens.
         if !added.values().any(|&id| id == settings.state_end_token_id) {
@@ -178,6 +199,19 @@ impl NemotronPrompter {
             .add_template_owned("decision", template_source)
             .with_context(|| format!("{}: decision_template.jinja", dir.display()))?;
 
+        let read_limit = settings.max_input_tokens.min(max_positions);
+        let byte_limit = if tokenizer.get_normalizer().is_some() {
+            usize::MAX
+        } else {
+            let longest = tokenizer
+                .get_vocab(true)
+                .keys()
+                .map(String::len)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            read_limit.saturating_mul(longest)
+        };
         let mut prompter = Self {
             tokenizer,
             plain,
@@ -186,7 +220,8 @@ impl NemotronPrompter {
             added,
             newline_ids: Vec::new(),
             code_ids: HashMap::new(),
-            read_limit: settings.max_input_tokens.min(max_positions),
+            read_limit,
+            byte_limit,
             settings,
         };
         prompter.newline_ids = prompter
@@ -217,8 +252,19 @@ impl NemotronPrompter {
                     codes[index]
                 );
             }
+            if let Some(index) = ids.iter().position(|&id| id as usize >= vocab_size) {
+                bail!(
+                    "{}: option code {:?} of {kind} is token {}, outside the backbone vocab_size {vocab_size}",
+                    dir.display(),
+                    codes[index],
+                    ids[index]
+                );
+            }
             prompter.code_ids.insert(kind.clone(), ids);
         }
+        prompter
+            .probe()
+            .map_err(|e| anyhow::anyhow!("{}: decision template: {e}", dir.display()))?;
         Ok(prompter)
     }
 
@@ -249,10 +295,7 @@ impl NemotronPrompter {
         let mut out = String::with_capacity(text.len());
         let mut rest = text.as_str();
         while let Some(first) = rest.chars().next() {
-            let hit = self
-                .control
-                .get(&first)
-                .and_then(|tokens| tokens.iter().find(|token| rest.starts_with(token.as_str())));
+            let hit = self.control.longest_prefix(rest);
             match hit {
                 Some(token) => {
                     out.push(MARK_START);
@@ -332,11 +375,16 @@ impl NemotronPrompter {
         self.encode_with(tokenizer, piece)
     }
 
-    /// The state part: the template over `{"state": <state>`, then the
-    /// state end id.
-    pub(crate) fn state_ids(&self, state: &Value) -> Result<Vec<u32>, DecisionError> {
-        let content = python_json(&json!({ "state": state }));
-        let content = &content[..content.len() - 1];
+    /// `{"state": <state>` of the state part: the JSON object without its
+    /// closing brace.
+    fn state_content(state: &Value) -> String {
+        let mut content = python_json(&json!({ "state": state }));
+        content.pop();
+        content
+    }
+
+    /// The state part: the template over `content`, then the state end id.
+    fn state_ids(&self, content: &str) -> Result<Vec<u32>, DecisionError> {
         let mut ids = self.render_ids("state", content)?;
         let reserved = [
             self.settings.state_end_token_id,
@@ -349,6 +397,60 @@ impl NemotronPrompter {
         }
         ids.push(self.settings.state_end_token_id);
         Ok(ids)
+    }
+
+    /// Refuse content that cannot fit `read_limit` tokens by its byte length
+    /// alone, before it is rendered or tokenized.
+    fn check_bytes(&self, what: &str, bytes: usize) -> Result<(), DecisionError> {
+        if bytes > self.byte_limit {
+            return Err(invalid(format!(
+                "{what}: {bytes} bytes cannot fit max_input_tokens={}; input is not truncated",
+                self.read_limit
+            )));
+        }
+        Ok(())
+    }
+
+    /// Render one read of a minimal question so a template that does not end
+    /// its question part with exactly one readout fails at load.
+    fn probe(&self) -> Result<(), DecisionError> {
+        let probe = json!({"probe": {"type": "noul", "instructions": "probe"}});
+        let questions = super::validate_questions(
+            &[QuestionKind::Bool],
+            &[],
+            Some(&json!("probe")),
+            &probe,
+            super::MediaPresence::default(),
+        )?;
+        let (content, _, _) = self.question_fields("probe", &questions[0].1)?;
+        // Length limits do not apply: a limit below the template's own fixed
+        // text is the checkpoint's choice, not a template bug.
+        self.state_ids(&Self::state_content(&Value::Null))?;
+        self.question_ids(&content).map(|_| ())
+    }
+
+    /// The question part's ids, checked for the one trailing readout and no
+    /// state separator.
+    fn question_ids(&self, content: &Value) -> Result<Vec<u32>, DecisionError> {
+        let suffix = python_json(content);
+        let ids = self.render_ids("question", &format!(", {}", &suffix[1..]))?;
+        self.check_question_ids(&ids)?;
+        Ok(ids)
+    }
+
+    fn check_question_ids(&self, ids: &[u32]) -> Result<(), DecisionError> {
+        let readout = self.settings.readout_token_id;
+        if ids.contains(&self.settings.state_end_token_id) {
+            return Err(invalid(
+                "The state separator must occur exactly once in the rendered prompt",
+            ));
+        }
+        if ids.last() != Some(&readout) || ids.iter().filter(|&&id| id == readout).count() != 1 {
+            return Err(invalid(
+                "The decision template must produce exactly one trailing trained mask",
+            ));
+        }
+        Ok(())
     }
 
     /// Every read of a request, in question order, after every limit check.
@@ -367,24 +469,16 @@ impl NemotronPrompter {
             .iter()
             .map(|(name, question)| self.question_fields(name, question))
             .collect::<Result<_, _>>()?;
-        let state_ids = self.state_ids(state.unwrap_or(&Value::Null))?;
+        let state_content = Self::state_content(state.unwrap_or(&Value::Null));
+        self.check_bytes("state", state_content.len())?;
+        let state_ids = self.state_ids(&state_content)?;
         let mut reads = Vec::with_capacity(questions.len());
         let mut total = 0usize;
         for ((name, _), (content, codes, temperature)) in questions.iter().zip(fields) {
             let suffix = python_json(&content);
+            self.check_bytes(name, state_content.len() + suffix.len() + 1)?;
             let ids = self.render_ids("question", &format!(", {}", &suffix[1..]))?;
-            let readout = self.settings.readout_token_id;
-            if ids.contains(&self.settings.state_end_token_id) {
-                return Err(invalid(
-                    "The state separator must occur exactly once in the rendered prompt",
-                ));
-            }
-            if ids.last() != Some(&readout) || ids.iter().filter(|&&id| id == readout).count() != 1
-            {
-                return Err(invalid(
-                    "The decision template must produce exactly one trailing trained mask",
-                ));
-            }
+            self.check_question_ids(&ids)?;
             let length = state_ids.len() + ids.len();
             if length > self.read_limit {
                 return Err(invalid(format!(
@@ -407,95 +501,5 @@ impl NemotronPrompter {
             });
         }
         Ok(reads)
-    }
-
-    /// `{"question": ..., "options": [{"code", "label", "meaning"}, ...]}`
-    /// of one question, its code ids and its temperature.
-    fn question_fields(
-        &self,
-        name: &str,
-        question: &Question,
-    ) -> Result<(Value, &[u32], f64), DecisionError> {
-        let instructions = question
-            .raw
-            .get("instructions")
-            .ok_or_else(|| invalid(format!("{name}: instructions is required by this model")))?;
-        let criteria = question
-            .raw
-            .get("criteria")
-            .filter(|value| !value.is_null());
-        let options: Vec<(String, Value)> = match question.kind {
-            QuestionKind::Choice => match criteria {
-                Some(Value::Object(map)) => map
-                    .iter()
-                    .map(|(label, meaning)| (label.clone(), meaning.clone()))
-                    .collect(),
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .map(|label| (label.as_str().unwrap_or_default().to_string(), Value::Null))
-                    .collect(),
-                _ => Vec::new(),
-            },
-            QuestionKind::Score => match criteria {
-                Some(Value::Array(levels)) => levels
-                    .iter()
-                    .enumerate()
-                    .map(|(index, level)| (index.to_string(), level.clone()))
-                    .collect(),
-                _ => Vec::new(),
-            },
-            QuestionKind::Bool => {
-                let empty = Map::new();
-                let map = criteria.and_then(Value::as_object).unwrap_or(&empty);
-                // The shared validation reads `false` and `true` and ignores
-                // other keys; the reference refuses them.
-                if map.keys().any(|key| key != "false" && key != "true") {
-                    return Err(invalid(format!(
-                        "{name}: boolean criteria may only contain false and true"
-                    )));
-                }
-                let meaning = |key: &str, default: &str| {
-                    map.get(key)
-                        .cloned()
-                        .unwrap_or_else(|| Value::String(default.to_string()))
-                };
-                vec![
-                    (
-                        "false".to_string(),
-                        meaning("false", "No, the condition does not hold."),
-                    ),
-                    (
-                        "true".to_string(),
-                        meaning("true", "Yes, the condition holds."),
-                    ),
-                ]
-            }
-            other => {
-                return Err(invalid(format!(
-                    "This model does not support '{}' decisions",
-                    other.as_str()
-                )));
-            }
-        };
-        let key = type_key(question.kind);
-        let labels = self.settings.labels.get(key).map_or(&[][..], Vec::as_slice);
-        if options.len() > labels.len() {
-            return Err(invalid(format!(
-                "{name}: at most {} options are supported",
-                labels.len()
-            )));
-        }
-        let options: Vec<Value> = options
-            .into_iter()
-            .zip(labels)
-            .map(|((label, meaning), code)| json!({ "code": code, "label": label, "meaning": meaning }))
-            .collect();
-        let temperature = self.settings.temperature.get(key).copied().unwrap_or(1.0);
-        let codes = &self.code_ids(key)[..options.len()];
-        Ok((
-            json!({ "question": instructions, "options": options }),
-            codes,
-            temperature,
-        ))
     }
 }

@@ -518,3 +518,33 @@ fn loader_detects_the_stub_and_refuses_other_checkpoints() {
         "{missing}"
     );
 }
+
+#[test]
+fn cancellation_is_scoped_to_the_call_and_restored_after_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    assert!(!cancellation_requested(), "false outside any call");
+    let flag = Arc::new(AtomicBool::new(false));
+    with_cancellation(Arc::clone(&flag), || {
+        assert!(!cancellation_requested());
+        flag.store(true, Ordering::Release);
+        assert!(cancellation_requested(), "true once the flag is set");
+        // A nested call shadows the outer flag and restores it on return.
+        with_cancellation(Arc::new(AtomicBool::new(false)), || {
+            assert!(!cancellation_requested());
+        });
+        assert!(cancellation_requested());
+    });
+    assert!(!cancellation_requested(), "restored after the call");
+
+    flag.store(false, Ordering::Release);
+    let panicked = std::panic::catch_unwind(|| {
+        with_cancellation(Arc::new(AtomicBool::new(true)), || {
+            assert!(cancellation_requested());
+            panic!("scorer panicked");
+        });
+    });
+    assert!(panicked.is_err());
+    assert!(!cancellation_requested(), "restored after a panic");
+}

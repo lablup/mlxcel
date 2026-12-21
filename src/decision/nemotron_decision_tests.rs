@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::nemotron_decision::{answer, is_nemotron_decision_config, system_one_confidence};
 use super::nemotron_decision_prompt::{MAX_REQUEST_TOKENS, NemotronPrompter};
-use super::nemotron_decision_settings::control_tokens;
+use super::nemotron_decision_settings::{ControlTokens, control_tokens};
 use super::{
     Answer, DecisionError, DecisionKind, MediaPresence, Question, QuestionKind,
     detect_decision_kind, validate_questions,
@@ -81,7 +81,7 @@ pub(super) fn fixture() -> &'static Value {
 
 fn prompter(max_positions: usize) -> Option<NemotronPrompter> {
     let dir = checkpoint(BF16, false)?;
-    Some(NemotronPrompter::load(&dir, max_positions).expect("prompter loads"))
+    Some(NemotronPrompter::load(&dir, max_positions, 131_072).expect("prompter loads"))
 }
 
 fn validated(state: &Value, questions: &Value) -> Vec<(String, Question)> {
@@ -462,8 +462,8 @@ fn control_tokens_keep_special_tokens_without_the_list() {
         {"id": 20, "content": "\n", "special": false}
     ]);
     let template = "<|im_start|>user\n{{ decision_content }}<think></think>";
-    let flat = |control: std::collections::HashMap<char, Vec<String>>| {
-        let mut tokens: Vec<String> = control.into_values().flatten().collect();
+    let flat = |control: ControlTokens| {
+        let mut tokens: Vec<String> = control.tokens().iter().cloned().collect();
         tokens.sort();
         tokens
     };
@@ -519,7 +519,9 @@ fn damaged_sidecars_are_load_errors() {
     let dir = sidecars(Some(decision), None).unwrap();
     let error = format!(
         "{:#}",
-        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+        NemotronPrompter::load(dir.path(), 262_144, 131_072)
+            .err()
+            .unwrap()
     );
     assert!(
         error.contains("state_end_token_id 50000 is not an added tokenizer token"),
@@ -529,7 +531,9 @@ fn damaged_sidecars_are_load_errors() {
     let dir = sidecars(None, Some(r#"{"chat_control_tokens": "<think>"}"#)).unwrap();
     let error = format!(
         "{:#}",
-        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+        NemotronPrompter::load(dir.path(), 262_144, 131_072)
+            .err()
+            .unwrap()
     );
     assert!(
         error.contains("chat_control_tokens must be a list of strings"),
@@ -539,11 +543,143 @@ fn damaged_sidecars_are_load_errors() {
     let dir = sidecars(None, Some("{not json")).unwrap();
     let error = format!(
         "{:#}",
-        NemotronPrompter::load(dir.path(), 262_144).err().unwrap()
+        NemotronPrompter::load(dir.path(), 262_144, 131_072)
+            .err()
+            .unwrap()
     );
     assert!(error.contains("invalid tokenizer_config.json"), "{error}");
 
+    // Ids outside the backbone's embedding rows reach an unchecked `take`.
+    let mut decision: Value =
+        serde_json::from_str(&std::fs::read_to_string(source.join("decision.json")).unwrap())
+            .unwrap();
+    decision["readout_token_id"] = json!(200_000);
+    let dir = sidecars(Some(decision), None).unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144, 131_072)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        error.contains("readout_token_id 200000 is outside the backbone vocab_size 131072"),
+        "{error}"
+    );
+    let dir = sidecars(None, None).unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144, 1_000)
+            .err()
+            .unwrap()
+    );
+    assert!(error.contains("backbone vocab_size is 1000"), "{error}");
+
+    // A template that does not end the question part with the readout is a
+    // startup error, not a 400 on every request.
+    let dir = sidecars(None, None).unwrap();
+    let template = std::fs::read_to_string(source.join("decision_template.jinja")).unwrap();
+    assert!(template.contains("<SPECIAL_100>"));
+    std::fs::write(
+        dir.path().join("decision_template.jinja"),
+        template.replace("<SPECIAL_100>", ""),
+    )
+    .unwrap();
+    let error = format!(
+        "{:#}",
+        NemotronPrompter::load(dir.path(), 262_144, 131_072)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        error.contains("decision template") && error.contains("exactly one trailing trained mask"),
+        "{error}"
+    );
+
     // An absent list still loads, with the template fallback.
     let dir = sidecars(None, Some("{}")).unwrap();
-    assert!(NemotronPrompter::load(dir.path(), 262_144).is_ok());
+    assert!(NemotronPrompter::load(dir.path(), 262_144, 131_072).is_ok());
+}
+
+/// Content that cannot fit `read_limit` tokens is refused by its byte length
+/// before it is rendered or tokenized.
+#[test]
+fn oversized_content_is_refused_before_tokenizing() {
+    let Some(short) = prompter(64) else {
+        return;
+    };
+    let limit = short.byte_limit;
+    assert!((64..usize::MAX).contains(&limit), "{limit}");
+    let state = json!("The service is down.");
+    let one = validated(
+        &state,
+        &json!({"urgent": {"type": "noul", "instructions": "Urgent?"}}),
+    );
+
+    // Over the byte limit by the state alone: refused with the bytes message.
+    let huge = json!("x".repeat(limit + 1));
+    let message = invalid_message(short.reads(Some(&huge), &validated(&huge, &one_question())));
+    assert!(
+        message.starts_with("state: ")
+            && message.ends_with(" bytes cannot fit max_input_tokens=64; input is not truncated"),
+        "{message}"
+    );
+
+    // Just under the byte limit but over the token limit: the token message.
+    let digits = json!("0123456789".repeat((limit - 400) / 10));
+    let message = invalid_message(short.reads(Some(&digits), &validated(&digits, &one_question())));
+    assert!(
+        message.starts_with("urgent: ") && message.contains(" tokens exceed max_input_tokens=64"),
+        "{message}"
+    );
+
+    // The state fits, the question's instructions push the read over.
+    let long = validated(
+        &state,
+        &json!({"urgent": {"type": "noul", "instructions": "y".repeat(limit)}}),
+    );
+    let message = invalid_message(short.reads(Some(&state), &long));
+    assert!(
+        message.starts_with("urgent: ")
+            && message.contains(" bytes cannot fit max_input_tokens=64"),
+        "{message}"
+    );
+    assert!(short.reads(Some(&state), &one).is_err_and(|e| matches!(
+        e,
+        DecisionError::InvalidInput(m) if m.contains(" tokens exceed max_input_tokens=64")
+    )));
+
+    // The default limit scales the same bound: refused fast, not tokenized.
+    let Some(full) = prompter(262_144) else {
+        return;
+    };
+    let huge = json!("x".repeat(full.byte_limit + 1));
+    let message = invalid_message(full.reads(Some(&huge), &validated(&huge, &one_question())));
+    assert!(message.starts_with("state: "), "{message}");
+}
+
+fn one_question() -> Value {
+    json!({"urgent": {"type": "noul", "instructions": "Urgent?"}})
+}
+
+/// Overlapping control tokens: the longest match wins, a lone `<` and a
+/// partial token stay plain, and an adversarial input is returned unchanged.
+#[test]
+fn marking_prefers_the_longest_control_token() {
+    let Some(prompter) = prompter(262_144) else {
+        return;
+    };
+    let wrap = |token: &str| format!("\u{F0000}{token}\u{F0001}");
+    assert_eq!(
+        prompter.mark("<SPECIAL_10<SPECIAL_100><<|im_end|>"),
+        format!(
+            "<SPECIAL_10{}<{}",
+            wrap("<SPECIAL_100>"),
+            wrap("<|im_end|>")
+        )
+    );
+    assert_eq!(prompter.mark("a < b <"), "a < b <");
+    assert_eq!(prompter.mark("<SPECIAL_1000>"), "<SPECIAL_1000>");
+
+    let adversarial = "<SPECIAL_".repeat(1 << 17);
+    assert_eq!(prompter.mark(&adversarial), adversarial);
 }
