@@ -199,3 +199,44 @@ fn dense_names_resolve_per_expert_banks_and_name_missing_tensors() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The dtype probes behind the native head, packed-projection, and packed
+/// expert-bank decisions resolve the checkpoint root as the upload does: an
+/// mlx-vlm Qwen3.5 conversion (`language_model.model.*`) reports its packed
+/// tensors instead of reading as absent and silently dequantizing (#4191).
+#[test]
+fn dtype_probe_follows_the_resolved_checkpoint_root() {
+    let dir = temp_dir("dtype-probe-root");
+    let tensors: Vec<RawTensor> = vec![
+        (
+            "language_model.model.embed_tokens.weight".into(),
+            "U32",
+            vec![1],
+            vec![0; 4],
+        ),
+        (
+            "language_model.model.layers.0.mlp.up_proj.scales".into(),
+            "F16",
+            vec![2],
+            vec![0; 4],
+        ),
+    ];
+    write_shard(&dir.join("model.safetensors"), &tensors);
+    let mut c = Config::llama_3_2_1b();
+    c.weight_scheme = WeightScheme::Qwen35;
+    let cfg = RuntimeConfig::Dense(Box::new(c));
+    let wanted = vec![
+        "model.language_model.embed_tokens.weight".to_string(),
+        "model.language_model.layers.0.mlp.up_proj.scales".to_string(),
+        "model.language_model.norm.weight".to_string(),
+    ];
+    let found = checkpoint_tensor_dtypes(&dir, &cfg, &wanted).unwrap();
+    assert_eq!(found.get(&wanted[0]), Some(&Dtype::U32));
+    assert_eq!(found.get(&wanted[1]), Some(&Dtype::F16));
+    assert_eq!(found.get(&wanted[2]), None);
+    assert_eq!(
+        checkpoint_tensor_dtype(&dir, &cfg, &wanted[0]).unwrap(),
+        Some(Dtype::U32)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

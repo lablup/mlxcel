@@ -763,30 +763,14 @@ fn native_ragged_supported(cfg: &RuntimeConfig) -> bool {
     }
 }
 
-/// The dtype of one checkpoint tensor, from the safetensors header only.
-fn checkpoint_tensor_dtype(model_dir: &Path, tensor: &str) -> Result<Option<Dtype>, String> {
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
-    let wrapped = language_model_tensor_name(tensor);
-    for shard in shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for name in [tensor, wrapped.as_str()] {
-            if let Ok(t) = tensors.tensor(name) {
-                return Ok(Some(t.dtype()));
-            }
-        }
-    }
-    Ok(None)
+/// The dtype of one checkpoint tensor, from the safetensors header only. The
+/// name is resolved like [`checkpoint_tensor_dtypes`] resolves it.
+fn checkpoint_tensor_dtype(
+    model_dir: &Path,
+    cfg: &RuntimeConfig,
+    tensor: &str,
+) -> Result<Option<Dtype>, String> {
+    Ok(checkpoint_tensor_dtypes(model_dir, cfg, &[tensor.to_string()])?.remove(tensor))
 }
 
 /// Whether the checkpoint's LM head tensor is MLX-quantized, so the native
@@ -804,7 +788,7 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
         names.lm_head
     };
     Ok(matches!(
-        checkpoint_tensor_dtype(model_dir, tensor)?,
+        checkpoint_tensor_dtype(model_dir, cfg, tensor)?,
         Some(Dtype::U32)
     ))
 }
@@ -827,20 +811,35 @@ fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(),
     }
 }
 
-/// The dtypes of the named checkpoint tensors (canonical or language-model
-/// wrapped name), from one pass over every shard's safetensors header. A name
-/// absent from every shard is absent from the map.
+/// The dtypes of the named checkpoint tensors, from one pass over every
+/// shard's safetensors header. Each name is resolved as the upload resolves it
+/// ([`resolve_dense_checkpoint_names`]): rewritten to the checkpoint root of
+/// `cfg`'s weight scheme (#4191), then tried canonical and language-model
+/// wrapped. A name absent from every shard is absent from the map; a
+/// checkpoint under no known root keeps the names as written, so its probes
+/// come back absent and the upload reports the missing tensor by name.
 fn checkpoint_tensor_dtypes(
     model_dir: &Path,
+    cfg: &RuntimeConfig,
     wanted: &[String],
 ) -> Result<std::collections::HashMap<String, Dtype>, String> {
     let paths = checkpoint_shard_paths(model_dir, &[])?;
     let maps = crate::checkpoint_shards::map_shards(&paths)?;
     let shards = crate::checkpoint_shards::Shards::new(&paths, &maps)?;
+    let root = match cfg {
+        RuntimeConfig::Dense(config) => {
+            crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                shards.has(n)
+            })
+            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY)
+        }
+        RuntimeConfig::Gemma3n(_) => crate::checkpoint_root::CheckpointRoot::IDENTITY,
+    };
     let mut found: std::collections::HashMap<String, Dtype> = std::collections::HashMap::new();
     for name in wanted {
-        let wrapped = language_model_tensor_name(name);
-        for candidate in [name.as_str(), wrapped.as_str()] {
+        let rooted = root.name(name);
+        let wrapped = language_model_tensor_name(&rooted);
+        for candidate in [rooted.as_str(), wrapped.as_str()] {
             // A per-expert checkpoint stacks into the named bank at upload
             // (#4191); its dtype is the experts' dtype.
             let source = match shards.expert_sources(candidate, None)? {
@@ -877,7 +876,7 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
     if wanted.is_empty() {
         return Ok(QuantScaleDtype::default());
     }
-    let found = checkpoint_tensor_dtypes(model_dir, &wanted)?;
+    let found = checkpoint_tensor_dtypes(model_dir, cfg, &wanted)?;
     let mut parts = Vec::with_capacity(wanted.len());
     for name in &wanted {
         let dtype = found
@@ -5268,26 +5267,27 @@ mod whole_graph_shape_tests {
     /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
     /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
     /// accepts it: Mamba2 / Nemotron-H `mixer.conv1d`, Falcon-H1 / Jamba
-    /// `mamba.conv1d` and RecurrentGemma `temporal_block.conv_1d` (#3806;
+    /// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806;
     /// before, a Falcon-H1 mlx-lm conversion failed the prefill's `1792x1x4`
-    /// input assertion, and the RecurrentGemma name was not remapped either).
+    /// input assertion, and the RecurrentGemma name was not remapped either),
+    /// and the Qwen3-Next / Qwen3.5 gated-delta `linear_attn.conv1d`, whose
+    /// checkpoint check accepts the MLX layout since #4191.
     #[test]
     fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
         for name in [
             "backbone.layers.0.mixer.conv1d.weight",
             "model.layers.3.mamba.conv1d.weight",
             "model.layers.1.temporal_block.conv_1d.weight",
+            "model.layers.0.linear_attn.conv1d.weight",
         ] {
             assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
             assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
             // K = 1 is already both layouts.
             assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
         }
-        // Other tensors keep their checkpoint dims: Qwen3-Next's delta conv,
-        // a projection, and Kimi Linear's short conv, whose graph declares the
-        // MLX `[C, K, 1]` itself.
+        // Other tensors keep their checkpoint dims: a projection, and Kimi
+        // Linear's short conv, whose graph declares the MLX `[C, K, 1]` itself.
         for name in [
-            "model.layers.0.linear_attn.conv1d.weight",
             "model.layers.0.mamba.in_proj.weight",
             "model.layers.0.self_attn.q_conv.conv.weight",
             "model.layers.1.temporal_block.conv_1d.bias",

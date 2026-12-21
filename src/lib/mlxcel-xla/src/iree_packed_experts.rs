@@ -67,7 +67,7 @@ fn packed_expert_scale_dtype(
             _ => None,
         })
         .collect();
-    let dtypes = checkpoint_tensor_dtypes(model_dir, &packed)?;
+    let dtypes = checkpoint_tensor_dtypes(model_dir, cfg, &packed)?;
     for name in &packed {
         match dtypes.get(name) {
             Some(Dtype::U32) => {}
