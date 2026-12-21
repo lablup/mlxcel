@@ -20,6 +20,7 @@
 [workspace]
 members = [
     ".",
+    "src/lib/mlxcel-rngd",
     "src/lib/mlxcel-core",
     "src/lib/mlxcel-mlx-pin",
     "src/lib/mlxcel-surgery",
@@ -107,6 +108,14 @@ test-utils = ["mlxcel-xla?/test-support", "mlxcel-core/test-utils"]
 # MLX) implements `ComputeBackend`. No kernels ship with this feature today; it
 # only lands the boundary.
 experimental-backend = []
+# FuriosaAI RNGD serving backend.
+#
+# Default OFF. Pulls in the `mlxcel-rngd` loader (which depends on `libc` alone)
+# and compiles the RNGD serve worker and the `MLXCEL_BACKEND=rngd` selection
+# arm. The chips are driven by a plugin, a shared library named by
+# `MLXCEL_RNGD_PLUGIN` and loaded at run time: nothing of the vendor's is
+# compiled or linked into mlxcel, with or without this feature.
+rngd-backend = ["dep:mlxcel-rngd"]
 # OpenXLA / StableHLO compiler-family backend (issue #449, ADR 0004 Track B).
 #
 # Default OFF. Pulls in the `mlxcel-xla` crate and compiles the `crate::backend::xla`
@@ -171,6 +180,7 @@ mlxcel-surgery = { path = "src/lib/mlxcel-surgery", optional = true }
 # OpenXLA / StableHLO compiler-family backend — opt-in via the `xla-backend`
 # feature below. Default OFF; never enters Apple-Silicon or CUDA shipping builds.
 mlxcel-xla = { path = "src/lib/mlxcel-xla", optional = true }
+mlxcel-rngd = { path = "src/lib/mlxcel-rngd", optional = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

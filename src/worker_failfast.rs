@@ -76,7 +76,7 @@ where
 /// The message is already logged by the caller with its own context; this adds
 /// the thread label and the exit.
 // The OpenXLA IREE serve worker uses this during model startup.
-#[cfg(feature = "xla-iree")]
+#[cfg(any(feature = "xla-iree", feature = "rngd-backend"))]
 pub(crate) fn exit_on_worker_startup_failure(label: &str, reason: &str) -> ! {
     tracing::error!(
         target: "mlxcel::worker",

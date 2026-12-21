@@ -2263,6 +2263,7 @@ dependencies = [
  "mime_guess",
  "minijinja",
  "mlxcel-core",
+ "mlxcel-rngd",
  "mlxcel-surgery",
  "mlxcel-xla",
  "path-clean",
@@ -2327,6 +2328,13 @@ name = "mlxcel-mlx-pin"
 version = "0.10.0-beta.2"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "mlxcel-rngd"
+version = "0.10.0-beta.2"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

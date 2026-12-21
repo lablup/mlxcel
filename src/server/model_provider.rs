@@ -1152,6 +1152,26 @@ impl ModelProvider {
             return Ok(provider);
         }
 
+        // RNGD backend: with `MLXCEL_BACKEND=rngd` on an `rngd-backend` build,
+        // serve through the chip's plugin instead of the MLX scheduler. The
+        // engine decodes greedily and owns its own KV and scheduling, so the
+        // scheduler's config (`no_batch`, preemption, speculative dispatch,
+        // prompt cache) does not apply; `max_batch_size` bounds the sequences
+        // it decodes at once.
+        #[cfg(feature = "rngd-backend")]
+        if rngd_serve_backend_selected() {
+            let mut provider = Self::new_with_rngd_worker(
+                model_path,
+                config.max_batch_size,
+                config.max_queue_depth,
+                batch_metrics,
+                batch_observability,
+                config.serving_mode,
+            )?;
+            provider.decode_hang_timeout = decode_hang_timeout;
+            return Ok(provider);
+        }
+
         // Pre-tokenizer for the request-dispatch thread (issue #633). Loaded
         // once here (borrowing `model_path` before it is moved into the worker
         // constructor) so `send_generate_request_with_cancellation` can encode a
@@ -1585,6 +1605,74 @@ impl ModelProvider {
             request_memory_admission: false,
             // The OpenXLA serve worker has no idle-sleep lifecycle, so the flag
             // is truthfully never set on this path (#1440).
+            sleeping: Arc::new(AtomicBool::new(false)),
+            prompt_cache: None,
+            prompt_tokenizer: None,
+            decode_hang_timeout: DECODE_HANG_TIMEOUT,
+            worker_exit,
+            _worker_handle: worker_handle,
+            #[cfg(test)]
+            wait_for_watcher_on_drop: false,
+        })
+    }
+
+    /// Create and start a model provider backed by FuriosaAI RNGD chips.
+    ///
+    /// Spawns [`spawn_rngd_model_worker`](model_worker::spawn_rngd_model_worker),
+    /// which loads the plugin, the checkpoint and the tokenizer on the worker
+    /// thread and serves through the
+    /// [`BatchEngine`](crate::server::batch::BatchEngine) contract.
+    /// `max_batch_size` is the most sequences decoded at once, and
+    /// `max_queue_depth` the most queued behind them.
+    #[cfg(feature = "rngd-backend")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_rngd_worker(
+        model_path: PathBuf,
+        max_batch_size: usize,
+        max_queue_depth: usize,
+        batch_metrics: Arc<BatchMetrics>,
+        batch_observability: Arc<BatchObservability>,
+        serving_mode: crate::distributed::disaggregated::ServingMode,
+    ) -> Result<Self> {
+        let model_id = model_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let created_at = crate::server::clock::unix_seconds_now();
+        let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
+        let loaded = Arc::new(AtomicBool::new(false));
+        let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let single_stream_queue_admission = Arc::new(AtomicBool::new(false));
+
+        let worker_handle = model_worker::spawn_rngd_model_worker(
+            model_path,
+            max_batch_size,
+            max_queue_depth,
+            request_rx,
+            loaded.clone(),
+            model_id.clone(),
+            batch_metrics.clone(),
+            batch_observability.clone(),
+            serving_mode,
+        );
+        let (worker_handle, worker_exit) = observe_worker_exit(worker_handle);
+
+        Ok(Self {
+            request_tx,
+            model_id,
+            created_at,
+            loaded,
+            snapshot_reuse_capable,
+            paged_sliding_capable,
+            batch_metrics,
+            batch_observability,
+            chat_unavailable: Arc::new(AtomicBool::new(false)),
+            max_queue_depth,
+            single_stream_queue_admission,
+            request_memory_admission: false,
+            // The RNGD serve worker has no idle-sleep lifecycle.
             sleeping: Arc::new(AtomicBool::new(false)),
             prompt_cache: None,
             prompt_tokenizer: None,
@@ -3449,6 +3537,12 @@ pub(crate) fn validated_decode_hang_timeout(decode_timeout_seconds: u64) -> Dura
         );
     }
     Duration::from_secs(effective_decode_timeout_seconds(decode_timeout_seconds))
+}
+
+/// Whether this process serves through RNGD chips: `MLXCEL_BACKEND=rngd`.
+#[cfg(feature = "rngd-backend")]
+pub(crate) fn rngd_serve_backend_selected() -> bool {
+    std::env::var("MLXCEL_BACKEND").ok().as_deref() == Some("rngd")
 }
 
 /// Map the server's `--max-batch-size` to one of the OpenXLA engine's bundled

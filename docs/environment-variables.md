@@ -484,7 +484,7 @@ for how to build the backend.
 
 | Variable | Values | Default | Notes |
 |----------|--------|---------|-------|
-| `MLXCEL_BACKEND` | `mlx`, `xla` | `mlx` | Runtime compute-backend selector read by `select_backend()`. `xla` routes `load_model` / `forward` through the OpenXLA/IREE engine; it takes effect only when the binary was built with `xla-backend` (else it is ignored and MLX runs). Any other value selects MLX. |
+| `MLXCEL_BACKEND` | `mlx`, `xla`, `rngd` | `mlx` | Runtime compute-backend selector read by `select_backend()`. `rngd` serves through FuriosaAI RNGD chips, on a binary built with `rngd-backend`: see [RNGD backend variables](#rngd-backend-variables). `xla` routes `load_model` / `forward` through the OpenXLA/IREE engine; it takes effect only when the binary was built with `xla-backend` (else it is ignored and MLX runs). Any other value selects MLX. |
 | `MLXCEL_XLA_DEVICE` | `metal`, `cuda`, `hip`, `local-task` | `metal` on macOS, `local-task` elsewhere | IREE HAL device for the XLA engine. `cuda` and `hip` are never auto-selected (they require a CUDA- or ROCm-enabled runtime build), so set `cuda` or `hip` explicitly on GPU hosts. `local-task` is the CPU device. |
 | `MLXCEL_XLA_LOCAL_TASK_WORKERS` | integer, 1 to 256 | unset (one worker per physical core of the current NUMA node, at most 64) | Worker count of the `local-task` (CPU) device. The shim builds that device itself with 8 MiB worker stacks instead of reading IREE's global task flags, whose 128 KiB default stack cannot hold the static TLS of a process that has loaded the CUDA or ROCm runtime libraries (`thread creation failed with 22`). Read only when the device is `local-task`; the valid range is 1 to 256 (IREE's `IREE_TASK_TOPOLOGY_MAX_GROUP_COUNT`); `0`, a negative, a non-integer or a value above 256 fails the load with an error naming the variable instead of being clamped silently. |
 | `MLXCEL_XLA_ROCM_TARGET` | single `gfx*` chip SKU (e.g. `gfx1151`, `gfx1100`, `gfx942`) | unset | Required when `MLXCEL_XLA_DEVICE=hip`. Passed as `--iree-rocm-target=<sku>` to `iree-compile`. Unset, empty, comma-separated, or non-`gfx*` values are rejected before spawning `iree-compile` with a `[compile]` diagnostic. |
@@ -516,6 +516,17 @@ loaded; the first load after upgrading compiles once into the schema
 subdirectory and leaves the older v1 entry in place. The contract does not name
 the kernel IREE selects for each dispatch (it is recorded as unobserved), so it
 identifies an artifact without claiming that it passed an operator oracle.
+
+## RNGD backend variables
+
+Read by the RNGD serve worker (`src/server/batch/rngd_worker.rs`), which exists only in a binary built with the default-off `rngd-backend` feature and runs only under `MLXCEL_BACKEND=rngd`. mlxcel links nothing of the vendor's: the chips are driven by a plugin, a shared library built separately against the `src/lib/mlxcel-rngd/include/mlxcel_rngd.h` interface and loaded at run time. The backend decodes greedily (start the server with `--temp 0`) and serves text requests on a single node.
+
+| Variable | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `MLXCEL_RNGD_PLUGIN` | path to a shared library | unset | The RNGD plugin to load. Required under `MLXCEL_BACKEND=rngd`: the server refuses to start without it, and when the library does not export the plugin interface at the version this binary was built for. |
+| `MLXCEL_RNGD_CHIP` | chip index | `0` | The chip to open, as the device driver numbers it. One chip serves one model. |
+| `MLXCEL_RNGD_CACHE_BLOCKS` | positive integer | derived | KV cache blocks to allocate on the chip. Unset, the worker allocates what `--max-batch-size` sequences need at the model's whole window, within nine tenths of what the chip's free memory holds. A value above what the chip holds is a startup error. |
+| `MLXCEL_RNGD_BATCH_INVARIANT` | `1` | unset | Loads a model whose rows do not depend on what else is in their call, so a request's output is the same at any concurrency. Unset, the engine tiles rows for throughput and a request's output can differ with the batch it shares. |
 
 ## Downloader variables
 

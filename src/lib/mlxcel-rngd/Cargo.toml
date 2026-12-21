@@ -1,0 +1,20 @@
+# Loader for the RNGD plugin (ADR 0004's seam, taken out of process
+# boundaries): shared libraries that run models on a device mlxcel has no
+# backend for, written against `include/mlxcel_rngd.h` alone.
+#
+# A leaf with no dependency on the rest of mlxcel, so it builds and tests
+# without MLX, and so that neither mlxcel nor a plugin links the other. The
+# root crate depends on it only behind its default-off plugin feature.
+[package]
+name = "mlxcel-rngd"
+version = "0.10.0-beta.2"
+edition = "2024"
+description = "Runtime loader for mlxcel the RNGD plugin"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

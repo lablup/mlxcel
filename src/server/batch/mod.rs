@@ -99,6 +99,11 @@ mod xla_preprocess;
 #[cfg(feature = "xla-iree")]
 pub(crate) mod xla_worker;
 
+/// FuriosaAI RNGD serve worker: serves through the plugin `mlxcel-rngd` loads
+/// at run time, under the [`BatchEngine`] contract. Behind `rngd-backend`; the
+/// MLX serving path is unaffected.
+#[cfg(feature = "rngd-backend")]
+pub(crate) mod rngd_worker;
 pub use active::ActiveBatch;
 pub use mtp_policy::{
     MtpPolicySnapshot, MtpPolicyStatus, MtpPolicyUnavailableReason, Verdict as MtpPolicyVerdict,

@@ -2295,6 +2295,121 @@ pub(crate) fn spawn_xla_model_worker(
     })
 }
 
+/// Spawn the FuriosaAI RNGD serve worker.
+///
+/// Parallel to [`spawn_legacy_model_worker`], for the RNGD backend: inside the
+/// worker thread it loads the tokenizer, then the plugin `MLXCEL_RNGD_PLUGIN`
+/// names, opens chip `MLXCEL_RNGD_CHIP` (default 0), loads the checkpoint in
+/// `model_path` onto it and allocates the KV cache, marks the model loaded,
+/// and drives the [`RngdServeWorker`](crate::server::batch::rngd_worker::RngdServeWorker)
+/// through the [`BatchEngine`](crate::server::batch::BatchEngine) contract.
+/// `max_batch_size` is the most sequences decoded at once.
+#[cfg(feature = "rngd-backend")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_rngd_model_worker(
+    model_path: PathBuf,
+    max_batch_size: usize,
+    max_queue_depth: usize,
+    request_rx: mpsc::Receiver<ModelRequest>,
+    loaded: Arc<AtomicBool>,
+    worker_model_id: String,
+    batch_metrics: Arc<BatchMetrics>,
+    batch_observability: Arc<BatchObservability>,
+    serving_mode: crate::distributed::disaggregated::ServingMode,
+) -> thread::JoinHandle<()> {
+    use crate::distributed::disaggregated::ServingMode;
+    use crate::server::batch::rngd_worker::{
+        BATCH_INVARIANT_ENV, CACHE_BLOCKS_ENV, CHIP_ENV, PLUGIN_ENV, RngdEngine, RngdServeWorker,
+    };
+    const WORKER: &str = "model-worker-rngd";
+    thread::spawn(move || {
+        // Same fail-fast posture as the MLX workers (issue #375).
+        run_core_thread_or_abort(WORKER, move || {
+            let fail = |reason: String| -> ! {
+                crate::worker_failfast::exit_on_worker_startup_failure(WORKER, &reason)
+            };
+            let Some(plugin) = std::env::var_os(PLUGIN_ENV).map(PathBuf::from) else {
+                fail(format!(
+                    "{PLUGIN_ENV} names no plugin: set it to the RNGD plugin library"
+                ))
+            };
+            let number = |name: &str| -> Option<u64> {
+                let value = std::env::var(name).ok()?;
+                match value.parse() {
+                    Ok(number) => Some(number),
+                    Err(_) => fail(format!("{name}={value} is not a number")),
+                }
+            };
+            let chip = number(CHIP_ENV).unwrap_or(0);
+            let Ok(chip) = u32::try_from(chip) else {
+                fail(format!("{CHIP_ENV}={chip} is not a chip"))
+            };
+            let cache_blocks = number(CACHE_BLOCKS_ENV);
+            let batch_invariant =
+                std::env::var(BATCH_INVARIANT_ENV).is_ok_and(|value| value == "1");
+            tracing::info!(
+                plugin = %plugin.display(),
+                chip,
+                "Model worker thread starting (RNGD continuous batching, up to {max_batch_size} sequences), loading model..."
+            );
+            // This worker has no MTP dispatch; say so now instead of leaving
+            // the policy route on `worker_not_ready`.
+            batch_observability.set_mtp_policy(MtpPolicySnapshot::unavailable(
+                MtpPolicyUnavailableReason::NoMtpDispatch,
+                Some(false),
+            ));
+
+            let load_start = Instant::now();
+            let tokenizer = match crate::tokenizer::load_tokenizer(&model_path) {
+                Ok(tokenizer) => tokenizer,
+                Err(error) => fail(format!(
+                    "failed to load the tokenizer for the RNGD backend: {error}"
+                )),
+            };
+            // Stop on the ids the eager backend stops on for this checkpoint.
+            let eos = crate::loading::read_eos_token_ids(&model_path);
+            let engine = match RngdEngine::load(
+                &plugin,
+                &model_path,
+                chip,
+                max_batch_size,
+                cache_blocks,
+                batch_invariant,
+                eos,
+            ) {
+                Ok(engine) => engine,
+                Err(error) => fail(format!("failed to load the RNGD engine: {error}")),
+            };
+            let mut worker = RngdServeWorker::new(
+                engine,
+                tokenizer,
+                max_queue_depth,
+                request_rx,
+                batch_metrics,
+                batch_observability,
+            );
+            let load_elapsed = load_start.elapsed();
+            tracing::info!(
+                worker_model_id = %worker_model_id,
+                load_seconds = load_elapsed.as_secs_f64(),
+                "RNGD model {worker_model_id} loaded in {:.3}s (chip {chip})",
+                load_elapsed.as_secs_f64(),
+            );
+            loaded.store(true, Ordering::Release);
+            match serving_mode {
+                ServingMode::Hybrid | ServingMode::Router => worker.serve(),
+                // A decode node of disaggregated serving has to take part in
+                // the negotiated KV handoff, which this worker does not yet.
+                ServingMode::DecodeOnly | ServingMode::PrefillOnly => fail(
+                    "the RNGD backend serves single-node requests only; it does not yet serve \
+                     --node-role prefill or decode"
+                        .to_string(),
+                ),
+            }
+        })
+    })
+}
+
 pub(crate) fn merge_config_stop_tokens(
     mut sampling: SamplingConfig,
     config_eos: &[i32],
@@ -5398,7 +5513,7 @@ impl StreamingDecodeState {
     /// the non-streaming `result.text` consistent with what was streamed.
     /// `keep_bytes` counts whole emitted pieces and so lands on a char boundary;
     /// it is floored to the nearest boundary defensively rather than panicking.
-    #[cfg(feature = "xla-iree")]
+    #[cfg(any(feature = "xla-iree", feature = "rngd-backend"))]
     pub(crate) fn finish_truncated(
         self,
         keep_bytes: usize,
