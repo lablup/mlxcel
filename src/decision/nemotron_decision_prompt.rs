@@ -414,6 +414,13 @@ impl NemotronPrompter {
             QuestionKind::Bool => {
                 let empty = Map::new();
                 let map = criteria.and_then(Value::as_object).unwrap_or(&empty);
+                // The shared validation reads `false` and `true` and ignores
+                // other keys; the reference refuses them.
+                if map.keys().any(|key| key != "false" && key != "true") {
+                    return Err(invalid(format!(
+                        "{name}: boolean criteria may only contain false and true"
+                    )));
+                }
                 let meaning = |key: &str, default: &str| {
                     map.get(key)
                         .cloned()

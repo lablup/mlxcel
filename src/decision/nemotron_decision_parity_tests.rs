@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use super::nemotron_decision_tests::{BF16, NVFP4, checkpoint, fixture};
 use super::{DecisionMedia, DecisionModel, DecisionResult, load_decision_model, predict};
+use crate::test_support::checkpoint_serial::decision_checkpoint_serial;
 
 /// BF16 against the reference (the acceptance bound).
 const TOLERANCE: f64 = 1e-2;
@@ -131,6 +132,7 @@ fn bf16_matches_transformers_on_the_published_checkpoint() {
     let Some(dir) = checkpoint(BF16, true) else {
         return;
     };
+    let _serial = decision_checkpoint_serial();
     let mut loaded = load_decision_model(&dir).expect("BF16 checkpoint loads");
     assert_eq!(loaded.kind.as_str(), "nemotron_decision");
     let mut largest = 0.0f64;
@@ -161,6 +163,7 @@ fn nvfp4_matches_mlxcel_bf16_on_the_card_request() {
     else {
         return;
     };
+    let _serial = decision_checkpoint_serial();
     let card = fixture()["requests"]
         .as_array()
         .unwrap()

@@ -277,6 +277,36 @@ fn missing_instructions_is_a_400_and_non_string_instructions_render() {
     );
 }
 
+/// `bool` criteria keys other than `false` and `true` are refused, as the
+/// reference refuses them; `null` meanings are kept, not defaulted.
+#[test]
+fn bool_criteria_keys_are_checked() {
+    let Some(prompter) = prompter(262_144) else {
+        return;
+    };
+    let state = json!("The service is down.");
+    let stray = validated(
+        &state,
+        &json!({"urgent": {"type": "noul", "instructions": "Urgent?", "criteria": {"yes": "Urgent"}}}),
+    );
+    assert_eq!(
+        invalid_message(prompter.reads(Some(&state), &stray)),
+        "urgent: boolean criteria may only contain false and true"
+    );
+    let defaults = validated(
+        &state,
+        &json!({"u": {"type": "noul", "instructions": "Urgent?"}}),
+    );
+    let nulls = validated(
+        &state,
+        &json!({"u": {"type": "noul", "instructions": "Urgent?", "criteria": {"false": null}}}),
+    );
+    assert_ne!(
+        prompter.reads(Some(&state), &defaults).unwrap()[0].ids,
+        prompter.reads(Some(&state), &nulls).unwrap()[0].ids
+    );
+}
+
 #[test]
 fn option_question_and_length_limits_are_400s() {
     let Some(prompter) = prompter(262_144) else {
