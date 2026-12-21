@@ -778,12 +778,28 @@ fn llava_image_floor_matches_the_loader_expression() {
 
 #[test]
 fn qwen2_vl_image_floor_bounds_every_admissible_image() {
+    // With the OpenXLA crate the IREE host preprocessor caps the resize at the
+    // vision graph's largest patch bucket (issue #4192): 256 patches, 64
+    // merged tokens. Without it the processor default bounds the count.
+    #[cfg(feature = "xla-backend")]
+    let (expected_floor, processor) = (
+        64,
+        crate::multimodal::xla_vision_capacity::cap_processor(
+            crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new(14, 2, 2),
+            mlxcel_xla::QWEN2_VL_MAX_IMAGE_PATCHES,
+        ),
+    );
+    #[cfg(not(feature = "xla-backend"))]
+    let (expected_floor, processor) = (
+        16384,
+        crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new(14, 2, 2),
+    );
     for dir in [
         qwen2_vl_checkpoint_dir(14, 2),
         qwen2_5_vl_checkpoint_dir(14, 2),
     ] {
         let floor = xla_image_context_floor(dir.path()).expect("qwen_vl must derive a floor");
-        assert_eq!(floor, 16384);
+        assert_eq!(floor, expected_floor);
     }
 
     // Validation against the processor rather than against the same formula:
@@ -791,8 +807,7 @@ fn qwen2_vl_image_floor_bounds_every_admissible_image() {
     // confirm none exceeds the floor. A floor that is too low reinstates the
     // late-admission failure the guard exists to prevent, so this is the
     // property that matters.
-    let floor = 16384;
-    let processor = crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new(14, 2, 2);
+    let floor = expected_floor;
     let mut worst = 0usize;
     for (h, w) in [
         (224u32, 224u32),
@@ -852,9 +867,12 @@ fn the_capacity_guard_covers_the_new_families_at_the_boundary() {
         qwen2_vl_checkpoint_dir(14, 2),
         qwen2_5_vl_checkpoint_dir(14, 2),
     ] {
-        assert!(ensure_xla_image_context_capacity(qwen.path(), 16384, false).is_ok());
-        assert!(ensure_xla_image_context_capacity(qwen.path(), 16383, false).is_err());
-        assert!(ensure_xla_image_context_capacity(qwen.path(), 16383, true).is_ok());
+        // 16384 tokens at the processor default, 64 under the OpenXLA vision
+        // capacity cap (issue #4192); the boundary is the derived floor either way.
+        let floor = xla_image_context_floor(qwen.path()).expect("qwen_vl floor");
+        assert!(ensure_xla_image_context_capacity(qwen.path(), floor, false).is_ok());
+        assert!(ensure_xla_image_context_capacity(qwen.path(), floor - 1, false).is_err());
+        assert!(ensure_xla_image_context_capacity(qwen.path(), floor - 1, true).is_ok());
     }
 }
 
@@ -888,6 +906,13 @@ fn a_real_checkpoint_never_exceeds_its_derived_floor() {
             let temporal = vision["temporal_patch_size"].as_u64().unwrap_or(2) as usize;
             let processor =
                 crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new(patch, temporal, merge);
+            // The OpenXLA host preprocessor resizes under its vision capacity cap
+            // (issue #4192), and the floor is derived for that processor.
+            #[cfg(feature = "xla-backend")]
+            let processor = crate::multimodal::xla_vision_capacity::cap_processor(
+                processor,
+                mlxcel_xla::QWEN2_VL_MAX_IMAGE_PATCHES,
+            );
             let mut worst = 0usize;
             for (h, w) in [
                 (224u32, 224u32),

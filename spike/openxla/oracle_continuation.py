@@ -2,8 +2,8 @@
 """Architecture-generic HF fp32 greedy oracle for the OpenXLA token-exactness gate
 (issue #496).
 
-Given a checkpoint (bf16 / f16 / f32, or an MLX affine 4-bit / 8-bit quantized
-checkpoint), this produces the external reference the `xla_oracle_check` example
+Given a checkpoint (bf16 / f16 / f32, or an MLX quantized checkpoint: affine at
+2 to 8 bits, mxfp4 or nvfp4, resolved per tensor like the Rust loader), this produces the external reference the `xla_oracle_check` example
 diffs against: the pure next-token-argmax trajectory for N steps with NO EOS stop,
 loaded and run in fp32 (the exact widening the XLA path applies to its weights).
 The first generated token is the argmax after the FULL prompt, matching
@@ -70,24 +70,89 @@ def dequantize_affine(
         ``[out, in]`` float32 array, ``w[o, i] = q[o, i] * scale[o, i // group_size]
         + bias[o, i // group_size]``.
     """
-    if bits not in (4, 8):
-        raise ValueError(f"unsupported quantization bits {bits} (expected 4 or 8)")
+    if bits not in (2, 3, 4, 5, 6, 8):
+        raise ValueError(f"unsupported quantization bits {bits} (expected 2-6 or 8)")
     out, in_packed = packed.shape
-    per_u32 = 32 // bits
-    in_ = in_packed * per_u32
+    in_ = in_packed * 32 // bits
     n_groups = scales.shape[1]
     if group_size <= 0 or in_ != n_groups * group_size:
         raise ValueError(
             f"group_size {group_size} x n_groups {n_groups} != in dimension {in_}"
         )
-    mask = np.uint32((1 << bits) - 1)
-    shifts = np.arange(per_u32, dtype=np.uint32) * np.uint32(bits)
-    # [out, in_packed, per_u32]: code j of packed[o, p] is (u >> (bits*j)) & mask.
-    codes = (packed[:, :, None] >> shifts[None, None, :]) & mask
-    codes = codes.reshape(out, in_).astype(np.float32)
+    if 32 % bits == 0:
+        per_u32 = 32 // bits
+        mask = np.uint32((1 << bits) - 1)
+        shifts = np.arange(per_u32, dtype=np.uint32) * np.uint32(bits)
+        # [out, in_packed, per_u32]: code j of packed[o, p] is (u >> (bits*j)) & mask.
+        codes = (packed[:, :, None] >> shifts[None, None, :]) & mask
+        codes = codes.reshape(out, in_).astype(np.float32)
+    else:
+        # 3/5/6-bit: one little-endian bit stream per row (issue #4193).
+        row_bits = np.unpackbits(
+            packed.astype("<u4").view(np.uint8).reshape(out, -1), axis=1, bitorder="little"
+        )
+        codes = row_bits[:, : in_ * bits].reshape(out, in_, bits)
+        weights = (1 << np.arange(bits)).astype(np.uint32)
+        codes = (codes.astype(np.uint32) * weights).sum(axis=2).astype(np.float32)
     scale_full = np.repeat(scales.astype(np.float32), group_size, axis=1)
     bias_full = np.repeat(biases.astype(np.float32), group_size, axis=1)
     return codes * scale_full + bias_full
+
+
+_FP4_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+
+
+def _e4m3_to_f32(b: np.ndarray) -> np.ndarray:
+    b = b.astype(np.int32)
+    sign = np.where(b & 0x80, -1.0, 1.0).astype(np.float32)
+    exp = (b >> 3) & 0xF
+    mant = (b & 0x7).astype(np.float32)
+    normal = np.ldexp(1.0 + mant / 8.0, exp - 7).astype(np.float32)
+    sub = (mant * np.float32(2.0**-9)).astype(np.float32)
+    v = sign * np.where(exp == 0, sub, normal)
+    return np.where((exp == 0xF) & ((b & 0x7) == 0x7), np.float32(np.nan), v).astype(np.float32)
+
+
+def dequantize_block_float(
+    packed: np.ndarray, scales: np.ndarray, mode: str, global_scale: float | None
+) -> np.ndarray:
+    """MXFP4 / NVFP4 to ``[out, in]`` f32, as ``weights_block_float.rs`` and
+    MLX's ``fp_dequantize`` do (issue #4193)."""
+    out, in_packed = packed.shape
+    shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+    nib = ((packed[:, :, None] >> shifts[None, None, :]) & np.uint32(0xF)).reshape(out, -1)
+    vals = _FP4_LUT[nib]
+    group = 16 if mode == "nvfp4" else 32
+    if mode == "nvfp4":
+        sc = _e4m3_to_f32(scales)
+        if global_scale is not None:
+            sc = (sc * np.float32(global_scale / (448.0 * 6.0))).astype(np.float32)
+    else:
+        e = scales.astype(np.int32)
+        sc = np.where(e == 0xFF, np.float32(np.nan), np.ldexp(np.float32(1.0), e - 127)).astype(
+            np.float32
+        )
+    return (vals * np.repeat(sc, group, axis=1)).astype(np.float32)
+
+
+def resolve_spec(quant: dict, module: str, wshape, sshape, scales_u8: bool) -> tuple[str, int, int]:
+    """``(mode, bits, group_size)`` of one packed tensor, with the rules of
+    ``mlxcel_model_spec::quant::QuantPlan::for_tensor``: a uint8 scale plane is
+    block-float by its word / group ratio; otherwise affine with the module's
+    (or top-level) group size and bits solved from the shapes."""
+    if scales_u8:
+        ratio = wshape[-1] // sshape[-1]
+        mode = {2: "nvfp4", 4: "mxfp4"}.get(ratio)
+        if mode is None:
+            raise ValueError(f"{module}: unsupported block-float ratio {ratio}")
+        return mode, 4, 16 if mode == "nvfp4" else 32
+    entry = quant.get(module)
+    group = int(entry.get("group_size", 64)) if isinstance(entry, dict) else int(quant["group_size"])
+    bits = wshape[-1] * 32 // (sshape[-1] * group)
+    return "affine", bits, group
 
 
 def _selftest() -> None:
@@ -106,6 +171,15 @@ def _selftest() -> None:
     want8 = np.array([[30.0, 50.0, 14.0, 19.0]], dtype=np.float32)
     assert np.array_equal(w8, want8), f"8-bit mismatch: {w8}"
 
+    # NVFP4: nibbles 7 (6.0) x16 then 9 (-0.5) x16; E4M3 scales 1.0, 0.5.
+    nib = [7] * 16 + [9] * 16
+    words = [sum(n << (4 * j) for j, n in enumerate(nib[i : i + 8])) for i in range(0, 32, 8)]
+    packed = np.array([words], dtype=np.uint32)
+    w = dequantize_block_float(packed, np.array([[0x38, 0x30]], dtype=np.uint8), "nvfp4", None)
+    assert np.all(w[0, :16] == 6.0) and np.all(w[0, 16:] == -0.25), f"nvfp4 mismatch: {w}"
+    w = dequantize_block_float(packed, np.array([[128]], dtype=np.uint8), "mxfp4", None)
+    assert np.all(w[0, :16] == 12.0) and np.all(w[0, 16:] == -1.0), f"mxfp4 mismatch: {w}"
+
 
 def read_quantization(model_dir: str) -> dict | None:
     """Return ``{"bits", "group_size"}`` if ``config.json`` marks an MLX-quantized
@@ -113,9 +187,9 @@ def read_quantization(model_dir: str) -> dict | None:
     with open(os.path.join(model_dir, "config.json")) as f:
         cfg = json.load(f)
     q = cfg.get("quantization") or cfg.get("quantization_config")
-    if not q:
+    if not q or "quant_method" in q:
         return None
-    return {"bits": int(q["bits"]), "group_size": int(q["group_size"])}
+    return q
 
 
 def _shard_files(model_dir: str) -> list[tuple[str, list[str]]]:
@@ -138,7 +212,7 @@ def _shard_files(model_dir: str) -> list[tuple[str, list[str]]]:
     raise FileNotFoundError(f"no model.safetensors or index.json in {model_dir}")
 
 
-def dequant_checkpoint(model_dir: str, out_dir: str, bits: int, group_size: int) -> None:
+def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
     from safetensors import safe_open
@@ -155,16 +229,57 @@ def dequant_checkpoint(model_dir: str, out_dir: str, bits: int, group_size: int)
             safe_open(path, framework="pt") as fpt,
         ):
             for name in names:
-                if name.endswith(".scales") or name.endswith(".biases"):
+                if name.endswith((".scales", ".biases", ".global_scale")):
                     continue  # consumed with the paired .weight
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
                 if base is not None and f"{base}.scales" in nameset:
                     packed = fnp.get_tensor(name).astype(np.uint32)
-                    scales = fpt.get_tensor(f"{base}.scales").float().numpy()
-                    biases = fpt.get_tensor(f"{base}.biases").float().numpy()
-                    tensors[name] = dequantize_affine(
-                        packed, scales, biases, bits, group_size
+                    raw_scales = fnp.get_tensor(f"{base}.scales")
+                    scales_u8 = raw_scales.dtype == np.uint8
+                    mode, bits, group = resolve_spec(
+                        quant, base, packed.shape, raw_scales.shape, scales_u8
                     )
+                    lead = packed.shape[:-1]
+                    flat = packed.reshape(-1, packed.shape[-1])
+                    if mode == "affine":
+                        scales = fpt.get_tensor(f"{base}.scales").float().numpy()
+                        biases = fpt.get_tensor(f"{base}.biases").float().numpy()
+                        w = dequantize_affine(
+                            flat,
+                            scales.reshape(-1, scales.shape[-1]),
+                            biases.reshape(-1, biases.shape[-1]),
+                            bits,
+                            group,
+                        )
+                    else:
+                        gs = None
+                        if f"{base}.global_scale" in nameset:
+                            gs = fpt.get_tensor(f"{base}.global_scale").float().numpy().reshape(-1)
+                        sc = raw_scales.reshape(-1, raw_scales.shape[-1])
+                        if gs is not None and len(lead) == 2:
+                            rows = lead[1]
+                            w = np.concatenate(
+                                [
+                                    dequantize_block_float(
+                                        flat[e * rows : (e + 1) * rows],
+                                        sc[e * rows : (e + 1) * rows],
+                                        mode,
+                                        float(gs[e]),
+                                    )
+                                    for e in range(lead[0])
+                                ]
+                            )
+                        else:
+                            w = dequantize_block_float(
+                                flat, sc, mode, None if gs is None else float(gs[0])
+                            )
+                    w = w.reshape(*lead, -1)
+                    if w.ndim == 3 and ".switch_mlp." in name:
+                        # The HF reference reads one tensor per expert.
+                        for e in range(w.shape[0]):
+                            tensors[name.replace(".switch_mlp.", f".experts.{e}.")] = w[e]
+                    else:
+                        tensors[name] = w
                 else:
                     tensors[name] = fpt.get_tensor(name).float().numpy()
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
@@ -305,11 +420,12 @@ def main() -> int:
         target = args.dequant_dir or tempfile.mkdtemp(prefix="mlxcel-dequant-")
         tmp_dir = None if (args.dequant_dir or args.keep_dequant) else target
         print(
-            f"[oracle] {args.model} is MLX-quantized (bits={quant['bits']}, "
-            f"group_size={quant['group_size']}); dequantizing to f32 -> {target}",
+            f"[oracle] {args.model} is MLX-quantized (mode={quant.get('mode', 'affine')}, "
+            f"bits={quant['bits']}, group_size={quant['group_size']}, per-tensor specs "
+            f"from the headers); dequantizing to f32 -> {target}",
             flush=True,
         )
-        dequant_checkpoint(args.model, target, quant["bits"], quant["group_size"])
+        dequant_checkpoint(args.model, target, quant)
         source = target
 
     print(

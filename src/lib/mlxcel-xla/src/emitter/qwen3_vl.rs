@@ -30,12 +30,7 @@ use super::qwen3_vl_ops::{
     round_bf16, tanh_gelu_bf16,
 };
 
-/// Qualified flattened-patch capacities for the pinned Qwen3-VL image path.
-///
-/// Every capacity is divisible by `spatial_merge_size²` for the checkpoint's
-/// 2x2 merger. Larger grids fail explicitly instead of triggering an unbounded
-/// compile or falling back to the MLX vision encoder.
-pub(crate) const QWEN3_VL_PATCH_BUCKETS: [usize; 4] = [16, 64, 256, 512];
+pub(crate) use crate::vision_capacity::QWEN3_VL_PATCH_BUCKETS;
 
 /// Compact DeepStack side-input capacity after the required 2x2 merge.
 pub(crate) const QWEN3_VL_MAX_MERGED_VISUAL_POSITIONS: usize = 512 / 4;
@@ -276,6 +271,11 @@ impl Qwen3VlConfig {
                 let object = value
                     .as_object()
                     .ok_or_else(|| "config.json quantization must be an object".to_string())?;
+                // The vision loader decodes affine only (issue #4193).
+                super::quant_plan::parse_affine_quantization(
+                    &serde_json::json!({"quantization": value}),
+                    "Qwen3-VL IREE vision",
+                )?;
                 let bits = positive_usize(object, "bits")
                     .map_err(|error| error.replace("vision_config.", "quantization."))?;
                 let group_size = positive_usize(object, "group_size")
