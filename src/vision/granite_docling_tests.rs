@@ -27,14 +27,14 @@ fn granite_docling_cached_features_and_chunked_logits() {
     let page = mx::from_slice_f32(&[1., 2., 3.], &[1, 3, 1, 1]);
     let cache = Mutex::new(VisionFeatureCache::new(1));
     let data: Vec<_> = (0..32).map(|n| (n as f32 * 0.23).sin()).collect();
-    let cold = cached_page(&page, Some(&cache), || {
+    let cold = cached_page(&page, Some(&cache), None, || {
         Ok(DeepStackFeatures::new(
             mx::from_slice_f32(&data, &[4, 8]),
             vec![mx::from_slice_f32(&data, &[4, 8])],
         ))
     })
     .unwrap();
-    let warm = cached_page(&page, Some(&cache), || panic!("cache miss")).unwrap();
+    let warm = cached_page(&page, Some(&cache), None, || panic!("cache miss")).unwrap();
     let no_taps = DeepStackFeatures::new(mx::copy(&cold.hidden_states), vec![]);
     let pack = |p| pack_features(&ids, &embeds, 7, &[p]).unwrap().inputs_embeds;
     let predict = |e: &MlxArray| project(&model, 8, e, &mut model.make_caches(), None, None);
@@ -67,6 +67,42 @@ fn granite_docling_cached_features_and_chunked_logits() {
     for (a, b) in actual.iter().zip(expected) {
         assert!((a - b).abs() < 1e-4, "{a} vs {b}");
     }
+}
+
+/// A salted request keys the Docling page cache under its `cache_salt` seed
+/// (issue #4155): the same page misses under another salt and under none, and
+/// hits under its own salt.
+#[test]
+fn granite_docling_page_cache_is_partitioned_by_cache_salt() {
+    use crate::server::prompt_cache::CacheSalt;
+
+    let _guard = mlx_test_guard();
+    let seed = |salt: &str| Some(CacheSalt::parse(salt).unwrap().unwrap().seed());
+    let page = mx::from_slice_f32(&[1., 2., 3.], &[1, 3, 1, 1]);
+    let cache = Mutex::new(VisionFeatureCache::new(8));
+    let data: Vec<_> = (0..32).map(|n| (n as f32 * 0.23).sin()).collect();
+    let encode = || {
+        Ok(DeepStackFeatures::new(
+            mx::from_slice_f32(&data, &[4, 8]),
+            vec![mx::from_slice_f32(&data, &[4, 8])],
+        ))
+    };
+    let misses = std::cell::Cell::new(0);
+    let counted = || {
+        misses.set(misses.get() + 1);
+        encode()
+    };
+
+    cached_page(&page, Some(&cache), seed("org-a"), counted).unwrap();
+    assert_eq!(misses.get(), 1);
+    cached_page(&page, Some(&cache), seed("org-a"), counted).unwrap();
+    assert_eq!(misses.get(), 1, "the same salt hits");
+    cached_page(&page, Some(&cache), seed("org-b"), counted).unwrap();
+    assert_eq!(misses.get(), 2, "another salt misses");
+    cached_page(&page, Some(&cache), None, counted).unwrap();
+    assert_eq!(misses.get(), 3, "no salt misses a salted entry");
+    cached_page(&page, Some(&cache), None, counted).unwrap();
+    assert_eq!(misses.get(), 3, "unsalted behavior is unchanged");
 }
 
 #[test]
@@ -209,13 +245,13 @@ fn granite_docling_tiny_model_chunked_prefill_and_feature_cache() {
     let page = mx::from_slice_f32(&pixels, &[1, 16, 16, 3]);
     let cache = Mutex::new(VisionFeatureCache::new(4));
     let cold = model
-        .get_input_embeddings_with_cache(&ids, std::slice::from_ref(&page), Some(&cache))
+        .get_input_embeddings_with_cache(&ids, std::slice::from_ref(&page), Some(&cache), None)
         .unwrap()
         .inputs_embeds;
     // Two taps ride as extra channels beside the 32-wide input embedding.
     assert_eq!(mx::array_shape(&cold), [1, 9, 96]);
     let warm = model
-        .get_input_embeddings_with_cache(&ids, std::slice::from_ref(&page), Some(&cache))
+        .get_input_embeddings_with_cache(&ids, std::slice::from_ref(&page), Some(&cache), None)
         .unwrap()
         .inputs_embeds;
     let full = |e: &MlxArray| {

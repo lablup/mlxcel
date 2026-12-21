@@ -29,7 +29,9 @@
 //! an image prompt is prefilled from its merged embeddings), Raon-1 mini
 //! ([`LoadedModel::Raon1Mini`], its DFlash2 drafter, issue #3436) and dense
 //! Qwen3 and Llama ([`LoadedModel::Qwen3`], [`LoadedModel::Llama`], a Red Hat
-//! Speculators or OpenBMB DSpark drafter, issue #3261). Qwen 3.5 DFlash
+//! Speculators or OpenBMB DSpark drafter, issue #3261), and Muse Glimmer
+//! ([`LoadedModel::MuseGlimmer`], [`LoadedModel::MuseGlimmerVLM`], a
+//! `DFlash2DraftModel` drafter, issue #4133, in `generate_dflash_glimmer`). Qwen 3.5 DFlash
 //! keeps its server-only status (its offline arm was never wired).
 
 use std::path::Path;
@@ -44,7 +46,7 @@ use mlxcel_core::drafter::dflash::{DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
-use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized};
+use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized_at};
 
 /// Whether the offline DFlash path serves `model`.
 pub(super) fn offline_dflash_target_supported(model: &LoadedModel) -> bool {
@@ -57,6 +59,8 @@ pub(super) fn offline_dflash_target_supported(model: &LoadedModel) -> bool {
             | LoadedModel::Llama(_)
             | LoadedModel::DeepSeekV41(_)
             | LoadedModel::DeepSeekV41VLM(_)
+            | LoadedModel::MuseGlimmer(_)
+            | LoadedModel::MuseGlimmerVLM(_)
     )
 }
 
@@ -198,9 +202,32 @@ pub(super) fn run_offline_dflash(
                 token_bias,
             )
         }
+        LoadedModel::MuseGlimmer(_) | LoadedModel::MuseGlimmerVLM(_) => {
+            if vlm_embeddings.is_some() {
+                return Err(anyhow!(
+                    "--draft-model on Muse Glimmer does not serve image prompts in the offline \
+                     `mlxcel generate` path; rerun with a text-only prompt, or omit \
+                     --draft-model"
+                ));
+            }
+            let text = match model {
+                LoadedModel::MuseGlimmerVLM(vlm) => &vlm.text,
+                LoadedModel::MuseGlimmer(text) => text,
+                _ => unreachable!("matched a Muse Glimmer variant above"),
+            };
+            super::generate_dflash_glimmer::run_muse_glimmer(
+                text,
+                draft_model_path,
+                prompt_tokens,
+                max_tokens,
+                sampling_config,
+                block_size,
+                token_bias,
+            )
+        }
         _ => Err(anyhow!(
             "--draft-kind dflash is only wired offline for Laguna, Inkling 2, Raon-1 mini, \
-             Qwen3, Llama and DeepSeek-V4.1 targets (the Qwen 3.5 DFlash pairing runs through \
+             Muse Glimmer, Qwen3, Llama and DeepSeek-V4.1 targets (the Qwen 3.5 DFlash pairing runs through \
              mlxcel-server); omit --draft-model to run classic decode"
         )),
     }
@@ -224,7 +251,7 @@ fn refuse_sampling(sampling_config: &SamplingConfig) -> Result<()> {
 /// Load the DFlash-kind drafter at `draft_model_path`, refuse it unless
 /// `family_ok` accepts it (`family_error` says why), then run the drafter's
 /// compatibility gate and a fail-fast bind against `target_lm`.
-fn load_paired_drafter(
+pub(super) fn load_paired_drafter(
     draft_model_path: &Path,
     target_lm: &dyn LanguageModel,
     family_ok: fn(&dyn Drafter) -> bool,
@@ -265,7 +292,7 @@ fn load_paired_drafter(
     Ok((drafter, capture_layer_ids))
 }
 
-fn inexact_error(family: &str, block_size: usize) -> anyhow::Error {
+pub(super) fn inexact_error(family: &str, block_size: usize) -> anyhow::Error {
     anyhow!(
         "{family} DFlash speculative decoding declined: at --draft-block-size {block_size} \
          this GPU's multi-token verify block is not byte-identical to the single-token \
@@ -702,7 +729,7 @@ fn run_deepseek_v41_vlm(
 /// The shared tail: first bonus from the prefill's last logits, the whole
 /// prompt's captures as the drafter's initial context, then the round loop.
 #[allow(clippy::too_many_arguments)]
-fn drive_round_loop<T>(
+pub(super) fn drive_round_loop<T>(
     target: &T,
     drafter: Box<dyn Drafter>,
     caches: &mut [T::Cache],
@@ -732,7 +759,7 @@ where
         &[logits_shape[0], last_pos + 1, logits_shape[2]],
     );
     let (first_bonus_arr, _adjusted) =
-        sample_token_optimized(&last_logits, &sampling, &token_history);
+        sample_token_optimized_at(&last_logits, &sampling, &token_history, prompt_tokens.len());
     mlxcel_core::eval(&first_bonus_arr);
     let first_bonus = mlxcel_core::item_i32(&first_bonus_arr);
     // The whole prompt's captured hidden states seed the drafter context;
@@ -757,6 +784,7 @@ where
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
     );
     generator.set_token_history(token_history);
+    generator.set_prompt_len(prompt_tokens.len());
     generator.set_first_context_start(first_context_start);
     let output = generator
         .run(

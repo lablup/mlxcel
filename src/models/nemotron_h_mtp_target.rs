@@ -279,8 +279,12 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
                 }
             },
         );
-        let (token_arr, adjusted_logits) =
-            mlxcel_core::sampling::sample_token_optimized(&last_logits, sampler, token_history);
+        let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
+            &last_logits,
+            sampler,
+            token_history,
+            prompt_tokens.len(),
+        );
         mlxcel_core::eval(&token_arr);
         let first_bonus = mlxcel_core::item_i32(&token_arr);
         let first_bonus_lp =
@@ -321,6 +325,7 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         let out = {
             let mut state = self.state.borrow_mut();
@@ -335,7 +340,7 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
         } else {
             mlxcel_core::sampling::apply_token_bias(&out.logits, &sampler.token_bias)
         };
-        let target_tokens = Gemma4MtpTargetAdapter::argmax_per_position(&logits);
+        let target_tokens = Gemma4MtpTargetAdapter::verify_tokens(&logits, sampler, draw_position);
         let target_logprobs =
             Gemma4MtpTargetAdapter::per_position_logprobs(&logits, &target_tokens, logprobs_config);
         VerifyForwardOutput {

@@ -33,6 +33,8 @@ mod json_scan;
 mod minicpm5_tool_tests;
 pub mod parser;
 pub(crate) mod reply_content;
+#[cfg(test)]
+mod reply_walk_tests;
 mod stream_commit;
 pub mod stream_filter;
 mod thinking;
@@ -48,11 +50,13 @@ pub use parser::{
     generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, thinking_marker_pair,
     thinking_marker_pair_for_close,
 };
-pub(crate) use parser::{
-    parse_tool_calls_for_stream, parse_tool_calls_for_stream_with, parse_tool_reply,
-};
-pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, filtered_reply, final_reply};
-pub(crate) use thinking::lone_think_close;
+#[cfg(test)]
+pub(crate) use parser::{parse_tool_calls_for_stream, parse_tool_calls_for_stream_with};
+pub(crate) use parser::{parse_tool_calls_only, parse_tool_reply, parse_tool_reply_with_spans};
+#[cfg(test)]
+pub(crate) use reply_content::filtered_reply;
+pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, final_reply};
+pub(crate) use thinking::lone_think_close_with_spans;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 
 use super::types::request::{ChatCompletionRequest, Tool, ToolChoice};
@@ -546,6 +550,9 @@ pub fn build_tool_call_responses(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod call_cap_tests;
 
 #[cfg(test)]
 mod qwen3_coder_content_tests;

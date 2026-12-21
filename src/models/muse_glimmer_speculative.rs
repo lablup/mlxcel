@@ -173,7 +173,9 @@ impl MuseGlimmerTextModel {
         caches: &mut [MuseCache],
         capture_layer_ids: &[usize],
     ) -> VerifyOutput {
-        let mut h = self.embed_input_ids(input_ids);
+        let mut h = self
+            .numerics
+            .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
@@ -321,7 +323,7 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    fn probe_long_context(&self) -> Option<usize> {
+    pub(super) fn probe_long_context(&self) -> Option<usize> {
         self.make_muse_caches()
             .iter()
             .any(|cache| matches!(cache, MuseCache::Rotating(_)))
@@ -407,6 +409,13 @@ impl MuseGlimmerTextWrapper {
     pub fn dflash_exactness_allows_every_width(&self, block_size: usize) -> bool {
         self.model.dflash_exactness_allows_every_width(block_size)
     }
+
+    /// The probe at `block_size` alone, for a drafter that verifies at the
+    /// requested width every round (a DFlash2 drafter, issue #4133), where
+    /// the assistant's 4-row warm-up width is never run.
+    pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
+        self.model.dflash_exactness_allows(block_size)
+    }
 }
 
 /// DFlash target adapter for the Muse Glimmer text decoder. The VLM wrapper
@@ -448,6 +457,18 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
     ) {
         self.model
             .rollback_speculative_cache(caches, accepted, block_size);
+    }
+
+    /// The batched window's uniform accept (issue #4132): one trim for every
+    /// row of the stacked caches.
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        _verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        self.rollback_speculative_cache_uniform(caches, accepted, block_size);
     }
 
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {

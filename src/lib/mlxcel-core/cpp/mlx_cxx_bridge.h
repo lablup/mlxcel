@@ -507,6 +507,14 @@ std::unique_ptr<MlxArray> slice_update_dynamic(const MlxArray& src,
                                                const MlxArray& start,
                                                rust::Slice<const int32_t> axes);
 
+// Dynamic-start slice: the slice_size block of a at the offsets in the int
+// array start, along axes (the DynamicSlice primitive). Offsets are clamped to
+// where the block fits. Test-only entry point.
+std::unique_ptr<MlxArray> slice_dynamic(const MlxArray& a,
+                                        const MlxArray& start,
+                                        rust::Slice<const int32_t> axes,
+                                        rust::Slice<const int32_t> slice_size);
+
 // Argmax along axis
 std::unique_ptr<MlxArray> argmax(const MlxArray& a, int32_t axis, bool keepdims);
 
@@ -1115,6 +1123,12 @@ std::unique_ptr<MlxArray> cummin(const MlxArray& a, int32_t axis, bool reverse, 
 std::unique_ptr<MlxArray> cumprod(const MlxArray& a, int32_t axis, bool reverse, bool inclusive);
 
 // Scatter operations
+// Assigning scatter with one index array per entry of axes (MLX's
+// scatter(a, indices, updates, axes)). Test-only entry point.
+std::unique_ptr<MlxArray> scatter_indices(const MlxArray& a,
+                                          rust::Slice<const MlxArray* const> indices,
+                                          const MlxArray& updates,
+                                          rust::Slice<const int32_t> axes);
 std::unique_ptr<MlxArray> scatter(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_add(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_max(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
@@ -2201,6 +2215,7 @@ std::unique_ptr<MlxArray> random_randint(int32_t low, int32_t high, rust::Slice<
 std::unique_ptr<MlxArray> random_truncated_normal(float lower, float upper, rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_gumbel(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_bits(rust::Slice<const int32_t> shape, int32_t width, const MlxArray* key);
+std::unique_ptr<MlxArray> random_bits_row_keys(const MlxArray& keys, int32_t cols);
 std::unique_ptr<MlxArray> random_laplace(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_permutation(int32_t x, const MlxArray* key);
 std::unique_ptr<MlxArray> random_permutation_array(const MlxArray& a, int32_t axis, const MlxArray* key);

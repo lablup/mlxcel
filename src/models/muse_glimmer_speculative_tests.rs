@@ -22,7 +22,7 @@ use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::weights::WeightMap;
 
 const SPEC_HIDDEN: usize = 4;
-const SPEC_VOCAB: usize = 8;
+pub(super) const SPEC_VOCAB: usize = 8;
 
 fn spec_config(window: usize) -> MuseGlimmerTextConfig {
     serde_json::from_value(serde_json::json!({
@@ -122,7 +122,7 @@ fn spec_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
     w
 }
 
-fn spec_model(window: usize) -> MuseGlimmerTextModel {
+pub(super) fn spec_model(window: usize) -> MuseGlimmerTextModel {
     let config = spec_config(window);
     let weights = spec_weights(&config);
     MuseGlimmerTextModel::from_weights(

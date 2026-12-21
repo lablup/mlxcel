@@ -144,6 +144,15 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
 
+    /// Prompt-cache tenant salt; same contract as
+    /// [`crate::server::types::request::ChatCompletionRequest::cache_salt`]
+    /// (issue #4106). Never echoed back in a response.
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<crate::server::prompt_cache::CacheSalt>,
+
     /// OpenAI-deprecated end-user identifier.
     #[serde(default)]
     pub user: Option<String>,
@@ -181,7 +190,8 @@ pub struct CreateResponseRequest {
     /// chat request, so `/v1/responses` refuses them the way
     /// `/v1/chat/completions` does (#3265). Everything else stays ignored.
     #[serde(default, flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra:
+        crate::server::prompt_cache::RedactCacheSalt<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `input` field discriminator: a bare string or an array of typed items.

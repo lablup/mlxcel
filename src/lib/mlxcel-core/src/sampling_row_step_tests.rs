@@ -92,7 +92,14 @@ fn server_row_stream<M: LanguageModel>(
         let ids = ffi::from_slice_i32(&input, &[1, input.len() as i32]);
         let logits = model.forward(&ids, &mut caches, None);
         let draw = sampler
-            .draw(&logits, sampling, &history, None, false)
+            .draw(
+                &logits,
+                sampling,
+                &history,
+                None,
+                false,
+                prompt.len() + emitted.len(),
+            )
             .expect("an unmasked draw cannot fail");
         ffi::eval(&draw.token);
         let (_, token) = sampler.resolve(ffi::item_i32(&draw.token), |t| t);
@@ -382,13 +389,13 @@ fn the_mask_runs_before_the_chain_and_its_error_aborts_the_draw() {
     let mut sampler = RowSampler::new(&greedy);
 
     let draw = sampler
-        .draw(&logits, &greedy, &[], None, false)
+        .draw(&logits, &greedy, &[], None, false, 0)
         .expect("unmasked");
     assert_eq!(ffi::item_i32(&draw.token), 1);
 
     let mut ban_argmax = TestMask { banned: Some(1) };
     let draw = sampler
-        .draw(&logits, &greedy, &[], Some(&mut ban_argmax), true)
+        .draw(&logits, &greedy, &[], Some(&mut ban_argmax), true, 0)
         .expect("masked");
     assert_eq!(ffi::item_i32(&draw.token), 2);
     assert!(
@@ -398,7 +405,7 @@ fn the_mask_runs_before_the_chain_and_its_error_aborts_the_draw() {
 
     let mut refuse = TestMask { banned: None };
     let err = sampler
-        .draw(&logits, &greedy, &[], Some(&mut refuse), false)
+        .draw(&logits, &greedy, &[], Some(&mut refuse), false, 0)
         .err()
         .expect("a refusing mask aborts the draw");
     assert_eq!(err, super::DrawError::Mask("no token is allowed".into()));

@@ -1522,41 +1522,108 @@ std::unique_ptr<MlxArray> slice_update_reduce(const MlxArray& src,
     }
 }
 
-std::unique_ptr<MlxArray> slice_update_dynamic(const MlxArray& src,
-                                               const MlxArray& update,
-                                               const MlxArray& start,
-                                               rust::Slice<const int32_t> axes) {
-    // The start offsets are data, and the GPU kernels write at them without a
-    // bounds check, so clamp each one to where the update still fits. That
-    // keeps this safe Rust entry point from writing outside `src`.
-    const int ndim = static_cast<int>(src.inner.ndim());
-    const int dim_diff = ndim - static_cast<int>(update.inner.ndim());
-    if (start.inner.size() != axes.size()) {
+namespace {
+
+// Normalize the dynamic-slice axes against `ndim`, throwing for one out of
+// range, and check that `start` holds one offset per axis.
+std::vector<int> normalize_dynamic_axes(const char* who,
+                                        int ndim,
+                                        const mlx::core::array& start,
+                                        rust::Slice<const int32_t> axes) {
+    if (start.size() != axes.size()) {
         throw std::invalid_argument(
-            "slice_update_dynamic: start must hold one offset per axis");
+            std::string(who) + ": start must hold one offset per axis");
     }
     std::vector<int> axes_vec;
-    std::vector<int32_t> upper;
     for (int32_t ax : axes) {
         const int a = ax < 0 ? ax + ndim : ax;
         if (a < 0 || a >= ndim) {
             throw std::invalid_argument(
-                "slice_update_dynamic: axis " + std::to_string(ax) +
+                std::string(who) + ": axis " + std::to_string(ax) +
                 " is out of range for a " + std::to_string(ndim) + "-d source");
         }
-        const int u = a >= dim_diff ? update.inner.shape(a - dim_diff) : 1;
-        upper.push_back(std::max(0, src.inner.shape(a) - std::min(u, src.inner.shape(a))));
         axes_vec.push_back(a);
     }
-    auto lo = mlx::core::array(0, mlx::core::int32);
-    auto hi = mlx::core::array(
-        upper.data(), mlx::core::Shape{static_cast<int>(upper.size())}, mlx::core::int32);
-    auto start_c = mlx::core::clip(
-        mlx::core::reshape(mlx::core::astype(start.inner, mlx::core::int32),
-                           mlx::core::Shape{static_cast<int>(upper.size())}),
-        lo, hi);
+    return axes_vec;
+}
+
+// The dynamic-slice GPU kernels read and write at the start offsets
+// unchecked, so each offset is clamped to [0, upper[i]]. When every offset is
+// already in range the caller's `start` goes to the primitive as it is, so a
+// broadcast or strided start view reaches the backend's offset kernel
+// (lablup/mlxcel#4157) instead of the dense array `clip` would produce.
+// Deciding that evaluates `start`, which only the test-only callers below pay.
+// The range check runs in int64, so a 64-bit offset that only looks in range
+// after an int32 cast (2^32 + 1 reads as 1) is clamped, not passed through.
+// A float or multi-dimensional start always takes the clamped int32 copy.
+mlx::core::array clamp_dynamic_start(const mlx::core::array& start,
+                                     const std::vector<int32_t>& upper) {
+    const int n = static_cast<int>(upper.size());
+    std::vector<int64_t> upper64(upper.begin(), upper.end());
+    auto lo = mlx::core::array(int64_t{0}, mlx::core::int64);
+    auto hi = mlx::core::array(upper64.data(), mlx::core::Shape{n}, mlx::core::int64);
+    auto flat = mlx::core::reshape(mlx::core::astype(start, mlx::core::int64),
+                                   mlx::core::Shape{n});
+    auto clamped = mlx::core::clip(flat, lo, hi);
+    const bool passable =
+        mlx::core::issubdtype(start.dtype(), mlx::core::integer) && start.ndim() <= 1;
+    if (passable && mlx::core::all(mlx::core::equal(clamped, flat)).item<bool>()) {
+        return start;
+    }
+    return mlx::core::astype(clamped, mlx::core::int32);
+}
+
+}  // namespace
+
+std::unique_ptr<MlxArray> slice_update_dynamic(const MlxArray& src,
+                                               const MlxArray& update,
+                                               const MlxArray& start,
+                                               rust::Slice<const int32_t> axes) {
+    // Clamp each offset to where the update still fits, so this safe Rust
+    // entry point cannot write outside `src`.
+    const int ndim = static_cast<int>(src.inner.ndim());
+    const int dim_diff = ndim - static_cast<int>(update.inner.ndim());
+    std::vector<int> axes_vec =
+        normalize_dynamic_axes("slice_update_dynamic", ndim, start.inner, axes);
+    std::vector<int32_t> upper;
+    for (int a : axes_vec) {
+        const int u = a >= dim_diff ? update.inner.shape(a - dim_diff) : 1;
+        upper.push_back(std::max(0, src.inner.shape(a) - std::min(u, src.inner.shape(a))));
+    }
     return std::make_unique<MlxArray>(mlx::core::slice_update(
-        src.inner, update.inner, start_c, std::move(axes_vec)));
+        src.inner, update.inner, clamp_dynamic_start(start.inner, upper),
+        std::move(axes_vec)));
+}
+
+std::unique_ptr<MlxArray> slice_dynamic(const MlxArray& a,
+                                        const MlxArray& start,
+                                        rust::Slice<const int32_t> axes,
+                                        rust::Slice<const int32_t> slice_size) {
+    // Clamp each offset to where the slice still fits, so this safe Rust
+    // entry point cannot read outside `a`.
+    const int ndim = static_cast<int>(a.inner.ndim());
+    if (static_cast<int>(slice_size.size()) != ndim) {
+        throw std::invalid_argument(
+            "slice_dynamic: slice_size must hold one extent per dimension");
+    }
+    for (int32_t extent : slice_size) {
+        // MLX checks only the upper bound; a negative extent would make the
+        // clamp below allow offsets past the end of the axis.
+        if (extent < 0) {
+            throw std::invalid_argument(
+                "slice_dynamic: slice_size extents must not be negative");
+        }
+    }
+    std::vector<int> axes_vec =
+        normalize_dynamic_axes("slice_dynamic", ndim, start.inner, axes);
+    std::vector<int32_t> upper;
+    for (int ax : axes_vec) {
+        upper.push_back(std::max(0, a.inner.shape(ax) - std::min(slice_size[ax], a.inner.shape(ax))));
+    }
+    mlx::core::Shape size(slice_size.begin(), slice_size.end());
+    return std::make_unique<MlxArray>(mlx::core::slice(
+        a.inner, clamp_dynamic_start(start.inner, upper), std::move(axes_vec),
+        std::move(size)));
 }
 
 std::unique_ptr<MlxArray> argmax(const MlxArray& a, int32_t axis, bool keepdims) {
@@ -3830,6 +3897,20 @@ std::unique_ptr<MlxArray> cumprod(const MlxArray& a, int32_t axis, bool reverse,
 }
 
 // Scatter operations
+std::unique_ptr<MlxArray> scatter_indices(const MlxArray& a,
+                                          rust::Slice<const MlxArray* const> indices,
+                                          const MlxArray& updates,
+                                          rust::Slice<const int32_t> axes) {
+    std::vector<array> idx_vec;
+    idx_vec.reserve(indices.size());
+    for (const auto* idx : indices) {
+        idx_vec.push_back(idx->inner);
+    }
+    std::vector<int> axes_vec(axes.begin(), axes.end());
+    return std::make_unique<MlxArray>(
+        mlx::core::scatter(a.inner, idx_vec, updates.inner, std::move(axes_vec)));
+}
+
 std::unique_ptr<MlxArray> scatter(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis) {
     // MLX scatter uses different signature - simplified version
     std::vector<array> idx_vec = {indices.inner};
@@ -8222,6 +8303,29 @@ std::unique_ptr<MlxArray> random_gumbel(rust::Slice<const int32_t> shape, int32_
 std::unique_ptr<MlxArray> random_bits(rust::Slice<const int32_t> shape, int32_t width, const MlxArray* key) {
     std::optional<mlx::core::array> opt_key = key ? std::make_optional(key->inner) : std::nullopt;
     return std::make_unique<MlxArray>(mlx::core::random::bits(to_shape(shape), width, opt_key));
+}
+
+// Raw 32-bit random words with one key per row (issue #4135): `keys` is
+// `[rows, 2]` uint32 and the result is `[rows, cols]` uint32, row r drawn
+// from key r alone with the column as its counter, so a row's words do not
+// depend on how many other rows share the call. `random::bits` accepts one
+// key only, but the RandomBits primitive splits its output evenly over every
+// key it is handed (the layout its own vmap builds), on every backend.
+std::unique_ptr<MlxArray> random_bits_row_keys(const MlxArray& keys, int32_t cols) {
+    const auto& k = keys.inner;
+    if (k.dtype() != mlx::core::uint32 || k.ndim() != 2 || k.shape(1) != 2) {
+        throw std::invalid_argument("[random_bits_row_keys] expected uint32 keys of shape [rows, 2]");
+    }
+    if (cols <= 0) {
+        throw std::invalid_argument("[random_bits_row_keys] cols must be positive");
+    }
+    mlx::core::Shape shape{k.shape(0), cols};
+    auto stream = mlx::core::default_stream(mlx::core::default_device());
+    return std::make_unique<MlxArray>(mlx::core::array(
+        shape,
+        mlx::core::uint32,
+        std::make_shared<mlx::core::RandomBits>(stream, shape, 4),
+        {k}));
 }
 
 std::unique_ptr<MlxArray> random_laplace(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key) {

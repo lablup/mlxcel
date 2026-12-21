@@ -25,9 +25,9 @@
 //!
 //! Used by: routes/chat, tool_calls::mod
 
-use super::reply_content::{ReplyFilterConfig, final_reply};
+use super::reply_content::{ReplyFilterConfig, ReplyWalk, final_reply};
 use super::thinking::{self, SeamScope, without_seams};
-use super::types::{ToolCallFormat, ToolCallParseResult};
+use super::types::{ToolCallFormat, ToolCallParseResult, UnreadContent};
 use super::{atem, deepseek_v4, formats, function_tags, granite_native, inkling, wrapper_tags};
 use crate::server::types::request::Tool;
 
@@ -477,15 +477,56 @@ pub fn parse_tool_calls_with_context(
 /// `config`, so it is the content a streaming client receives (#4082).
 /// `reasoning_content` stays the parser's own (Harmony, Muse); the returned
 /// reasoning is the filter's, which the routes use for every other family.
+/// The reply is walked once for all of it (#4085), so a route passes the
+/// returned reasoning on instead of replaying for it.
 pub(crate) fn parse_tool_reply(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Option<String>) {
-    let (result, reasoning, _) = parse_with_origins(raw_output, config);
+    let (result, reasoning, _) = parse_tool_reply_with_spans(raw_output, config);
     (result, reasoning)
 }
 
-/// Streaming routes keep origins alongside the final parse, not in the public call records.
+/// [`parse_tool_reply`] with the bare call blocks its walk recorded: the
+/// ranges `stream_filter::bare_call_spans` returns for the reply, unprimed or
+/// primed as `config` is, or `None` when the walk recorded none (a reply
+/// without both a bare opener and a thinking marker, provenance, an
+/// `<answer>` wrapper, started content). The routes hand them to the raw
+/// reasoning fallback (`tool_calls::lone_think_close_with_spans`), so it
+/// does not replay the reply for them (#4144).
+pub(crate) fn parse_tool_reply_with_spans(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (
+    ToolCallParseResult,
+    Option<String>,
+    Option<Vec<std::ops::Range<usize>>>,
+) {
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.reasoning, parse.walk_spans)
+}
+
+/// The calls of a reply whose content the caller does not read: the end of
+/// a stream, whose filter has already sent the content, the in-process
+/// chat, and the MCP tool loop. `content` is empty, and the stream filter is
+/// not replayed for it (#4085); everything else is [`parse_tool_reply`]'s.
+/// The origins are the Inkling frame origins of the calls, which the
+/// streaming routes keep alongside the final parse, not in the public call
+/// records.
+pub(crate) fn parse_tool_calls_only(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let parse = parse_with_origins(raw_output, config, false);
+    (parse.result, parse.origins)
+}
+
+/// The end-of-stream parse the streaming routes run
+/// ([`parse_tool_calls_only`]) with the content their stream filter sent
+/// ([`final_reply`]), for the tests that compare the end of a stream with
+/// the non-streamed parse. The calls come from the production calls-only
+/// path, so those tests exercise it (#4085).
+#[cfg(test)]
 pub(crate) fn parse_tool_calls_for_stream(
     raw_output: &str,
     tools: Option<&[Tool]>,
@@ -497,16 +538,28 @@ pub(crate) fn parse_tool_calls_for_stream(
     )
 }
 
-/// [`parse_tool_calls_for_stream`] for a route that reads the parse's
-/// `content` (the Responses failed-status text, #4084): `config` is the
-/// route's whole stream filter configuration, so that content is what its
-/// stream filter emitted (`content_started`, `answer_wrapper`).
+/// [`parse_tool_calls_for_stream`] with a route's whole stream filter
+/// configuration, so the content is what its stream filter emitted
+/// (`content_started`, `answer_wrapper`; #4084).
+#[cfg(test)]
 pub(crate) fn parse_tool_calls_for_stream_with(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
 ) -> (ToolCallParseResult, Vec<usize>) {
-    let (parsed, _, origins) = parse_with_origins(raw_output, config);
+    let (mut parsed, origins) = parse_tool_calls_only(raw_output, config);
+    parsed.content = final_reply(raw_output, config).content;
     (parsed, origins)
+}
+
+/// [`parse_tool_reply`]'s parse with the Inkling frame origins of its calls,
+/// for the tests that compare it with [`parse_tool_calls_only`].
+#[cfg(test)]
+pub(crate) fn parse_tool_reply_with_origins(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.origins)
 }
 
 /// Split Qwen4's masked output into visible spans before scanning for Inkling
@@ -538,29 +591,86 @@ fn qwen4_inkling_spans(text: &str, primed: bool) -> Vec<(usize, &str)> {
 /// The parse every route reads: the dispatcher's calls, bound to the calls a
 /// streaming client holds (`stream_commit`, #4084), the stream filter's
 /// content and reasoning, and the Inkling frame origins of the calls.
+///
+/// The reply is walked once ([`ReplyWalk`], #4085): the walk gives the
+/// content and reasoning, the streamed calls the parse is bound to, and the
+/// bare call blocks the dispatcher's thinking pass keeps. Without
+/// `with_content` the content and reasoning are left empty and the filter
+/// runs only when the dispatcher needs those blocks.
 fn parse_with_origins(
     raw_output: &str,
     config: &ReplyFilterConfig<'_>,
-) -> (ToolCallParseResult, Option<String>, Vec<usize>) {
+    with_content: bool,
+) -> ReplyParse {
+    let qwen4_tool_calls = crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance();
+    let needs_spans = needs_bare_call_spans(raw_output, config.tools, qwen4_tool_calls);
+    let walk = if with_content {
+        ReplyWalk::new(raw_output, config, true)
+    } else {
+        ReplyWalk::calls_only(raw_output, config, needs_spans)
+    };
+    // A walk that could not record the blocks (a Qwen4 reply's provenance,
+    // an `<answer>` wrapper, started content) leaves them to their own
+    // replay.
+    let own_spans;
+    let bare_spans = match walk.bare_spans() {
+        _ if !needs_spans => &[][..],
+        Some(spans) => spans,
+        None => {
+            own_spans = bare_call_spans(
+                raw_output,
+                config.tools,
+                config.primed_open_thinking,
+                qwen4_tool_calls,
+            );
+            &own_spans[..]
+        }
+    };
     let mut origins = Vec::new();
     let mut result = parse_reply(
         raw_output,
         config.tools,
         config.primed_open_thinking,
+        bare_spans,
         |start| origins.push(start),
     );
     keep_cut_off_whitespace(raw_output, &mut result);
-    super::stream_commit::bind_streamed_calls(
-        raw_output,
-        config.tools,
-        config.primed_open_thinking,
-        config.specific_function,
-        &mut result,
-        &mut origins,
-    );
-    let reply = final_reply(raw_output, config);
+    if let Some(streamer) = walk.streamer() {
+        super::stream_commit::bind_streamed_calls(
+            streamer,
+            config.specific_function,
+            &mut result,
+            &mut origins,
+        );
+    }
+    if !with_content {
+        result.content.clear();
+        return ReplyParse {
+            result,
+            reasoning: None,
+            origins,
+            walk_spans: None,
+        };
+    }
+    let walk_spans = walk.bare_spans().map(<[_]>::to_vec);
+    let reply = walk.into_final(raw_output, config);
     result.content = reply.content;
-    (result, reply.reasoning, origins)
+    ReplyParse {
+        result,
+        reasoning: reply.reasoning,
+        origins,
+        walk_spans,
+    }
+}
+
+/// What [`parse_with_origins`] returns: the parse, the filter's reasoning
+/// (with content only), the Inkling frame origins of the calls, and the
+/// bare call blocks the walk recorded (with content only).
+struct ReplyParse {
+    result: ToolCallParseResult,
+    reasoning: Option<String>,
+    origins: Vec<usize>,
+    walk_spans: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// Give a call the reply ends inside the whitespace the reply ends with
@@ -588,8 +698,12 @@ fn parse_reply(
     raw_output: &str,
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
+    bare_spans: &[std::ops::Range<usize>],
     mut record_origin: impl FnMut(usize),
 ) -> ToolCallParseResult {
+    // The caller replaces the content with the stream filter's, or reads
+    // none (`parse_with_origins`), so no parser builds its own (#4085).
+    let _unread = UnreadContent::enter();
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
@@ -640,14 +754,13 @@ fn parse_reply(
     // The seam is a character the reply does not contain, so the cleanup
     // never drops a character the model wrote (#4019, #4040).
     let seam = thinking::seam_for(raw_output);
-    let bare_spans = bare_call_spans(raw_output, tools, primed_open_thinking, qwen4_tool_calls);
     let cleaned = match qwen4_visible {
         Some(visible) => strip_thinking(&visible),
         None => strip_reasoning(
             raw_output,
             primed_open_thinking,
             seam,
-            thinking::BareSpans::new(&bare_spans),
+            thinking::BareSpans::new(bare_spans),
         ),
     };
     let _seams = SeamScope::enter(seam.filter(|&seam| cleaned.contains(seam)));
@@ -880,18 +993,31 @@ pub(super) fn bare_call_spans(
     primed: bool,
     qwen4_tool_calls: bool,
 ) -> Vec<std::ops::Range<usize>> {
-    let Some(tools) = tools else {
-        return Vec::new();
-    };
+    match tools {
+        Some(tools) if needs_bare_call_spans(raw, Some(tools), qwen4_tool_calls) => {
+            super::stream_filter::bare_call_spans(raw, tools, primed)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether [`bare_call_spans`] replays `raw` at all: only a reply that has
+/// both a bare opener and a thinking marker can hold a thinking marker
+/// inside a bare call block.
+pub(super) fn needs_bare_call_spans(
+    raw: &str,
+    tools: Option<&[Tool]>,
+    qwen4_tool_calls: bool,
+) -> bool {
+    if tools.is_none() || qwen4_tool_calls {
+        return false;
+    }
     let has_bare_opener =
         raw.contains(function_tags::FUNCTION_OPEN) || raw.contains(wrapper_tags::INVOKE_OPEN);
-    let has_thinking_marker = THINKING_MARKER_PAIRS
-        .iter()
-        .any(|(open, close)| raw.contains(open) || raw.contains(close));
-    if qwen4_tool_calls || !has_bare_opener || !has_thinking_marker {
-        return Vec::new();
-    }
-    super::stream_filter::bare_call_spans(raw, tools, primed)
+    has_bare_opener
+        && THINKING_MARKER_PAIRS
+            .iter()
+            .any(|(open, close)| raw.contains(open) || raw.contains(close))
 }
 
 fn declares_tools(tools: Option<&[Tool]>) -> bool {
@@ -1866,15 +1992,17 @@ mod tests {
     }
 
     #[test]
-    fn qwen3_coder_single_call_multiple_params_with_type_coercion() {
+    fn qwen3_coder_single_call_multiple_params_keep_untyped_text() {
+        // A tool registered without `parameters` leaves `limit` and `fuzzy` as
+        // the text the model wrote (upstream Qwen3-Coder keeps untyped text).
         let output = "<tool_call><function=search><parameter=query>rust async</parameter><parameter=limit>5</parameter><parameter=fuzzy>true</parameter></function></tool_call>";
         let tools = vec![make_tool("search")];
         let result = parse_tool_calls(output, Some(&tools));
         assert!(result.has_tool_calls());
         let args = arg_obj(&result.tool_calls[0]);
         assert_eq!(args["query"], "rust async");
-        assert_eq!(args["limit"], 5); // coerced to integer
-        assert_eq!(args["fuzzy"], true); // coerced to boolean
+        assert_eq!(args["limit"], "5");
+        assert_eq!(args["fuzzy"], "true");
     }
 
     #[test]
@@ -2143,6 +2271,27 @@ mod tests {
                 parameters: Some(schema),
             },
         }
+    }
+
+    #[test]
+    fn parse_laguna_resolves_to_glm47_and_reads_the_function_name_tag() {
+        use std::str::FromStr;
+
+        assert_eq!(
+            ToolCallFormat::from_str("laguna"),
+            Ok(ToolCallFormat::Glm47)
+        );
+        assert_eq!(ToolCallFormat::Glm47.as_str(), "glm47");
+
+        let body = "<tool_call><function_name>set_config</function_name>\
+                    <arg_key>note</arg_key><arg_value>plain</arg_value></tool_call>";
+        let result = parse_tool_calls(body, None);
+        assert_eq!(result.format, Some(ToolCallFormat::Glm47));
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "set_config");
+        let args: serde_json::Value =
+            serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["note"], "plain");
     }
 
     #[test]

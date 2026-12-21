@@ -439,6 +439,10 @@ pub struct DFlashGenerator {
     /// History before the first bonus (the prompt when the sampler reads
     /// history), for the sampled verify rows (issue #3436).
     token_history: Vec<i32>,
+    /// The prompt's token count, which places the sampled verify rows at
+    /// their absolute positions for a keyed draw (#4135). `None` until the
+    /// caller sets it; the rows then keep the unkeyed draw.
+    prompt_len: Option<usize>,
     /// Prompt rows before the first hidden's first row, which the target did
     /// not capture (issue #3436); handed to [`Drafter::skip_context`] after
     /// the drafter resets.
@@ -470,8 +474,16 @@ impl DFlashGenerator {
             generated_tokens: Vec::new(),
             accept_lens: Vec::new(),
             token_history: Vec::new(),
+            prompt_len: None,
             first_context_start: 0,
         }
+    }
+
+    /// The prompt's token count: the first bonus sits at this position and
+    /// the round loop's tokens follow it, so a seeded row's sampled verify
+    /// rows key their noise as plain decode would (#4135).
+    pub fn set_prompt_len(&mut self, prompt_len: usize) {
+        self.prompt_len = Some(prompt_len);
     }
 
     /// The history plain decode starts from (the prompt when the sampler
@@ -998,6 +1010,13 @@ impl DFlashGenerator {
             // gates parity on. Stochastic sampling for DFlash is sub-9.
             let verify_logits = target.verify_logits(&verify_out);
             let phase_start = Instant::now();
+            // The request's token bias first, as classic decode applies it,
+            // so a suppressed placeholder id (issue #350, Muse Glimmer) cannot
+            // win a verify position. An empty bias skips the edit.
+            let biased_logits = (!self.sampler.token_bias.is_empty()).then(|| {
+                crate::sampling::apply_token_bias(verify_logits, &self.sampler.token_bias)
+            });
+            let verify_logits = biased_logits.as_deref().unwrap_or(verify_logits);
             let target_tokens_arr = argmax_logits_to_array(verify_logits, bs as i32);
 
             // Build the next round's hidden graph before host materialization,
@@ -1038,11 +1057,16 @@ impl DFlashGenerator {
                 } else {
                     Vec::new()
                 };
+                // Row 0 follows the first bonus and every emitted token.
+                let base_position = self
+                    .prompt_len
+                    .map(|len| len + 1 + self.generated_tokens.len());
                 let (tokens, adjusted) = super::sampled_verify::sample_verify_rows(
                     verify_logits,
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    base_position,
                 );
                 (tokens, Some(adjusted))
             } else {
@@ -1247,15 +1271,13 @@ impl DFlashGenerator {
 /// `sampler = argmax(axis=-1)`. Stochastic samplers are out of scope
 /// for this sub-issue (sub-9 covers stochastic DFlash parity).
 ///
-/// LATENT GAP (issue #350): this argmax is raw — it applies no token bias.
-/// Today that is safe because only `gemma4_unified` carries a non-empty
-/// `output_suppressed_token_ids` set, and gemma4_unified uses the MTP verify
-/// path (not DFlash). If a model with a non-empty suppressed-id set ever
-/// adopts the DFlash verify path, this call must be preceded by
-/// `mlxcel_core::sampling::apply_token_bias(logits, token_bias)` — exactly as
-/// the Gemma 4 MTP verify forward does before its per-position argmax — so
-/// that suppressed placeholder token ids cannot win a verify position and
-/// reintroduce the #350 leak.
+/// This argmax is raw: it applies no token bias. The round loop's verify
+/// step applies the request's bias before calling it (issue #350; Muse
+/// Glimmer suppresses its multimodal placeholder ids and runs this loop,
+/// issue #4132), so a suppressed id cannot win a verify position. The
+/// classic steps in `classic_steps.rs` still call it raw; they run only for a
+/// target that declares every verify width exact, which no target with a
+/// suppressed-id set does today.
 pub(super) fn argmax_logits_to_array(logits: &MlxArray, seq_len: i32) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     debug_assert!(shape.len() == 3, "expected [1, seq_len, vocab] logits");

@@ -77,6 +77,13 @@ pub(crate) async fn serve_native_completion(
         return response.into_response();
     }
 
+    // A malformed `cache_salt` (root or nested) is refused here, before any
+    // work, with a message that does not quote it (issue #4106). Dropping it
+    // would serve a salted caller from the shared unsalted pool.
+    if let Err(err) = request.resolve_cache_salt() {
+        return ErrorResponse::new(err.to_string(), "invalid_request_error").into_response();
+    }
+
     // the native `/completion` endpoint does not support
     // `response_format`. Reject up front with a clear 400 so the client
     // does not assume their schema was honored — the chat-completions
@@ -1282,8 +1289,14 @@ fn build_native_options(
     // a prefix up and never donated one back, whatever the flag said. The
     // per-request field opts one request out of both halves by withholding the
     // context, which is the same mechanism the chat routes use.
-    options.prompt_cache_ctx =
-        super::chat::build_raw_prompt_cache_context(state, request.cache_prompt);
+    // The salt was validated at the route; should a malformed one still
+    // arrive, decline the cache rather than share the unsalted pool (#4106).
+    options.prompt_cache_ctx = match request.resolve_cache_salt() {
+        Ok(salt) => {
+            super::chat::build_raw_prompt_cache_context(state, request.cache_prompt, salt.as_ref())
+        }
+        Err(_) => None,
+    };
     options
 }
 

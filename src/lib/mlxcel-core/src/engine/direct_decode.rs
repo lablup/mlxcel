@@ -66,6 +66,7 @@ use crate::cache::{SequenceId, SequenceStateBackend};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::generation_policy::initial_token_history;
 use crate::sampling::{FusedSampleParams, LogprobsConfig};
+use crate::sampling_keyed::KeyedDraw;
 use crate::sampling_row_step::RowSampler;
 use crate::{MlxArray, UniquePtr};
 
@@ -77,6 +78,9 @@ pub(super) struct DecodeState<'s> {
     pub(super) sampler: RowSampler,
     pub(super) history: Vec<i32>,
     pub(super) generated: Vec<i32>,
+    /// The prompt's token count: the next draw's absolute position is
+    /// `prompt_len + generated.len()` (#4135).
+    pub(super) prompt_len: usize,
     /// Merged EOS ids (model EOS plus the request's stop ids).
     pub(super) eos: Vec<i32>,
     pub(super) max_tokens: usize,
@@ -97,6 +101,7 @@ impl<'s> DecodeState<'s> {
             sampler: RowSampler::new(sampling),
             history: initial_token_history(prompt_tokens, sampling.needs_token_history()),
             generated: Vec::new(),
+            prompt_len: prompt_tokens.len(),
             eos,
             max_tokens,
             logprobs: LogprobsConfig::default(),
@@ -111,6 +116,7 @@ impl<'s> DecodeState<'s> {
             sampling: self.sampling,
             token_history: &mut self.history,
             generated: &mut self.generated,
+            prompt_len: self.prompt_len,
             eos: &self.eos,
             max_tokens: self.max_tokens,
             logprobs: &self.logprobs,
@@ -118,6 +124,16 @@ impl<'s> DecodeState<'s> {
             needs_override: false,
             hooks: BareHooks,
         }
+    }
+
+    /// The keyed draw of the step that samples the token `in_flight` tokens
+    /// past the committed stream (#4135), as the one-row slice the engine's
+    /// submit takes; empty when the row is not keyed.
+    pub(super) fn keyed_draws(&self, in_flight: usize) -> Vec<Option<KeyedDraw>> {
+        let position = self.prompt_len + self.generated.len() + in_flight;
+        KeyedDraw::for_row(self.sampling, position)
+            .map(|draw| vec![Some(draw)])
+            .unwrap_or_default()
     }
 
     pub(super) fn last_token(&self) -> Result<i32, DirectEngineError> {
@@ -286,12 +302,16 @@ impl<M: LanguageModel> DirectEngine<M> {
     }
 
     /// Submit one pipelined step for `id` on `input` (`[1, 1]`).
+    ///
+    /// `keyed` is [`DecodeState::keyed_draws`] at the position this step
+    /// samples.
     pub(super) fn submit_lookahead(
         &mut self,
         id: SequenceId,
         sampling: &SamplingConfig,
         input: &MlxArray,
         params: &FusedSampleParams,
+        keyed: &[Option<KeyedDraw>],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
         let batch = StepBatch {
             seq_ids: std::slice::from_ref(&id),
@@ -299,7 +319,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         };
         let _scope = self.begin_step_inputs();
         self.engine_mut()
-            .submit(&batch, params, &[&sampling.token_bias])
+            .submit(&batch, params, &[&sampling.token_bias], keyed)
     }
 
     /// Unwind after a failed [`super::Engine::submit`]: the `uncommitted`

@@ -51,14 +51,19 @@ impl GroupedConv {
         taps: usize,
         group_size: usize,
         hidden: usize,
+        (quant_group, quant_bits): (i32, i32),
     ) -> Result<Self, String> {
         let key = format!("{prefix}.base_kernel");
         let base_kernel = weights
             .get(&key)
             .map(|w| ffi::copy(w))
             .ok_or_else(|| format!("Raon DFlash2: missing weight {key}"))?;
-        let kernel_projection =
-            UnifiedLinear::from_weights(weights, &format!("{prefix}.kernel_projection"), 64, 4)?;
+        let kernel_projection = UnifiedLinear::from_weights(
+            weights,
+            &format!("{prefix}.kernel_projection"),
+            quant_group,
+            quant_bits,
+        )?;
         Ok(Self {
             base_kernel,
             kernel_projection,

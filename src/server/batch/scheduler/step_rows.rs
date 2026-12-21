@@ -182,6 +182,7 @@ pub(crate) fn step_row<'s>(
         ..
     } = seq;
     let constraint = structured.as_ref();
+    let prompt_len = prompt_tokens.len();
     let hooks = SequenceStepHooks {
         finish: SequenceFinishHooks {
             decode_state,
@@ -215,6 +216,7 @@ pub(crate) fn step_row<'s>(
         sampling,
         token_history,
         generated: generated_tokens,
+        prompt_len,
         eos: merged_eos,
         max_tokens: *max_tokens,
         logprobs: logprobs_config,

@@ -120,17 +120,9 @@ fn the_raon_config_keeps_its_layout_and_values() {
 
 #[test]
 fn the_mixed_layout_refuses_what_the_forward_does_not_implement() {
-    let cases: [(&str, &str, serde_json::Value); 12] = [
-        (
-            "output_multiplier",
-            "dflash_config",
-            json!({"output_multiplier": 2.0}),
-        ),
-        (
-            "final_logit_softcapping",
-            "dflash_config",
-            json!({"final_logit_softcapping": 30.0}),
-        ),
+    // `output_multiplier` and `final_logit_softcapping` are implemented since
+    // issue #4133 (`tests_glimmer`).
+    let cases: [(&str, &str, serde_json::Value); 10] = [
         (
             "attention_sink_bias",
             "",

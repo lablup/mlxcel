@@ -1470,6 +1470,10 @@ mod scheduler_decode_graphs_tests;
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]
 mod scheduler_prompt_cache_metrics_tests;
 
+#[cfg(test)]
+#[path = "../scheduler_cache_salt_tests.rs"]
+mod scheduler_cache_salt_tests;
+
 /// Resolve a request's context-retention values against the server policy
 /// (#1472), pure so the arithmetic is unit-testable without a scheduler.
 ///

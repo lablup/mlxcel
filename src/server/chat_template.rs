@@ -4254,6 +4254,47 @@ mod tests {
     }
 
     #[test]
+    fn laguna_rendered_call_parses_as_glm47() {
+        // The rendered tool-call history is the shape `parse_tool_calls` reads
+        // back as the GLM-4.7 grammar (#4086).
+        let template = concat!(
+            r#"{% for message in messages %}{% if message.tool_calls %}"#,
+            r#"{% for call in message.tool_calls %}"#,
+            r#"<tool_call><function_name>{{ call.function.name }}</function_name>"#,
+            r#"{% for k, v in call.function.arguments.items() %}"#,
+            r#"<arg_key>{{ k }}</arg_key>"#,
+            r#"<arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>"#,
+            r#"{% endfor %}</tool_call>{% endfor %}"#,
+            r#"{% else %}{{ message.content }}{% endif %}{% endfor %}"#,
+        );
+        let messages = serde_json::json!([
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {
+                        "name": "set_config",
+                        "arguments": {"payload": {"x": 1}, "note": "plain"}
+                    }
+                }]
+            }
+        ]);
+        let out = ChatTemplateProcessor::with_template(template.to_string())
+            .apply_raw(&messages, None)
+            .expect("Laguna-shaped template must render");
+        let parsed = tool_calls::parse_tool_calls(&out, None);
+        assert_eq!(parsed.format, Some(ToolCallFormat::Glm47));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "set_config");
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["note"], "plain");
+        assert_eq!(args["payload"], serde_json::json!({"x": 1}));
+    }
+
+    #[test]
     fn inkling_template_renders_tool_declarations() {
         // Shape of thinkingmachines/Inkling-Small's chat_template.jinja.
         let template = concat!(

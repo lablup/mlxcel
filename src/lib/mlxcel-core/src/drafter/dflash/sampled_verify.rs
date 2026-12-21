@@ -66,11 +66,18 @@ pub fn sampled_verify_serves(sampler: &SamplingConfig) -> bool {
 /// reads; the second value is the sampler-adjusted logits of those rows
 /// (`[1, accepted + 1, vocab]`), the logits plain decode reports
 /// log-probabilities from.
+///
+/// `base_position` is the absolute position row 0's token takes (prompt
+/// length plus tokens emitted before the block). Row `i` then draws at
+/// `base_position + i`, so a seeded, unfiltered sampler takes the keyed draw
+/// plain decode takes at that position and acceptance is "the draft equals the
+/// target's keyed draw" (#4135). `None` keeps the unkeyed draw.
 pub(crate) fn sample_verify_rows(
     logits: &MlxArray,
     draft: &[i32],
     sampler: &SamplingConfig,
     history: Vec<i32>,
+    base_position: Option<usize>,
 ) -> (Vec<i32>, UniquePtr<MlxArray>) {
     let shape = ffi::array_shape(logits);
     let rows = shape[1] as usize;
@@ -87,8 +94,12 @@ pub(crate) fn sample_verify_rows(
             &[0, i as i32, 0],
             &[shape[0], i as i32 + 1, shape[2]],
         );
-        let (token, adjusted) =
-            crate::sampling::sample_token_optimized(&row, sampler, &row_history);
+        let (token, adjusted) = match base_position {
+            Some(base) => {
+                crate::sampling::sample_token_optimized_at(&row, sampler, &row_history, base + i)
+            }
+            None => crate::sampling::sample_token_optimized(&row, sampler, &row_history),
+        };
         adjusted_rows.push(ffi::reshape(&adjusted, &[1, 1, shape[2]]));
         ffi::eval(&token);
         let y = ffi::item_i32(&token);
