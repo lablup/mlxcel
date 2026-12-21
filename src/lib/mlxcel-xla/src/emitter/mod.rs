@@ -95,6 +95,7 @@ mod recurrent_config;
 mod recurrent_gemma_checkpoint;
 mod recurrent_gemma_config;
 mod rope;
+mod rope_config;
 mod rwkv7_config;
 mod ssm;
 mod ssm_mamba1;
@@ -131,6 +132,10 @@ mod recurrent_gemma_tests;
 mod recurrent_ragged_tests;
 #[cfg(test)]
 mod recurrent_tests;
+#[cfg(test)]
+mod rope_hf_reference;
+#[cfg(test)]
+mod rope_tests;
 #[cfg(test)]
 mod rwkv7_tests;
 
@@ -3146,20 +3151,21 @@ mod tests {
         assert_eq!(c.sliding_pattern, 4, "3 sliding : 1 global");
     }
 
-    /// OLMo3 at full size uses yarn RoPE, which is rejected with a clear message
-    /// (the documented follow-up), rather than silently mis-emitted.
+    /// OLMo3 at full size uses yarn RoPE, which reads as the YaRN scheme
+    /// (#4195; this test asserted the refusal before YaRN was implemented).
     #[test]
-    fn from_json_rejects_yarn_olmo3() {
+    fn from_json_accepts_yarn_olmo3() {
         let olmo3_yarn = r#"{"model_type":"olmo3","hidden_size":5120,"num_attention_heads":40,
             "num_key_value_heads":8,"intermediate_size":27648,"num_hidden_layers":64,
             "rms_norm_eps":1e-6,"rope_theta":500000,"vocab_size":100278,"sliding_window":4096,
             "tie_word_embeddings":false,"rope_scaling":{"rope_type":"yarn","factor":8.0,
             "original_max_position_embeddings":8192}}"#;
         assert!(
-            Config::from_json_str(olmo3_yarn)
-                .unwrap_err()
-                .contains("rope_type"),
-            "yarn RoPE is rejected"
+            matches!(
+                Config::from_json_str(olmo3_yarn).unwrap().rope,
+                RopeScaling::Yarn { factor, orig_ctx, .. } if factor == 8.0 && orig_ctx == 8192.0
+            ),
+            "yarn RoPE is accepted"
         );
     }
 
