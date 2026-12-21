@@ -38,8 +38,8 @@
 //! (non-gated) MLP (StarCoder2), the o_proj / MLP biases, and the Granite / MiniCPM
 //! scalar multipliers, plus the Phi3 fused q/k/v and gate/up projections split at
 //! load. Out-of-scope deltas an emit would get wrong (interleaved RoPE where the
-//! family is not validated, an unsupported activation, yarn RoPE, MiniCPM3's MLA)
-//! are rejected rather than mis-emitted.
+//! family is not validated, an unsupported activation, an unimplemented RoPE
+//! scaling scheme, MiniCPM3's MLA) are rejected rather than mis-emitted.
 
 use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
@@ -48,9 +48,11 @@ pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use mlxcel_model_spec::config::parse_hf_config_json_tracked;
 
-/// How the RoPE inverse-frequency table is computed. Both kinds share the
+/// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
-/// only in `inv_freq`.
+/// in `inv_freq` and in the attention factor that scales the cos/sin tables.
+/// A `rope_scaling` block is read into one by
+/// [`rope_config`](super::rope_config).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RopeScaling {
     /// Plain RoPE: `inv_freq[i] = 1 / theta^(2i/head_dim)` (Qwen2, Qwen3, Gemma,
@@ -63,10 +65,44 @@ pub enum RopeScaling {
         high_freq_factor: f64,
         orig_ctx: usize,
     },
-    /// Phi-3/Phi-4 SuScaled LongRoPE. The released Phi4MM runtime always
-    /// materializes the checkpoint's long-factor table and applies the
-    /// amplitude correction derived from max/original context.
-    LongRope { factors: Vec<f64>, amplitude: f64 },
+    /// YaRN (OLMo 3.1, DeepSeek-style `mscale` configs, ministral-3's
+    /// `rope_parameters`), matching HF `_compute_yarn_parameters`: the
+    /// ramp-masked mix of interpolated and extrapolated frequencies, with the
+    /// resolved attention factor scaling cos and sin (#4195).
+    Yarn {
+        factor: f64,
+        orig_ctx: f64,
+        beta_fast: f64,
+        beta_slow: f64,
+        /// Floor / ceil the correction band (HF default `true`).
+        truncate: bool,
+        /// Declared `attention_factor`, else the `mscale` / `mscale_all_dim`
+        /// ratio, else `0.1 * ln(factor) + 1`.
+        attention_factor: f64,
+    },
+    /// Phi-3/Phi-4 SuScaled LongRoPE. `factors` / `amplitude` are the long
+    /// table and its attention scale. `short` is the table used while the
+    /// compiled context capacity fits in `original_max_position_embeddings`;
+    /// `None` rotates with the long table at every capacity (Phi4MM, whose
+    /// released runtime always materializes the long table, and blocks with no
+    /// `short_factor`).
+    LongRope {
+        factors: Vec<f64>,
+        amplitude: f64,
+        short: Option<LongRopeShort>,
+    },
+}
+
+/// The short LongRoPE table and the context it covers (#4195).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LongRopeShort {
+    /// `short_factor`, `rotary_width / 2` entries.
+    pub factors: Vec<f64>,
+    /// The attention scale applied with the short table.
+    pub amplitude: f64,
+    /// `original_max_position_embeddings`: a capacity above it selects the
+    /// long table.
+    pub original_max: usize,
 }
 
 /// Official Phi4MM request-time LoRA contract.
@@ -969,8 +1005,8 @@ impl Config {
     /// reproduce are rejected with a clear error rather than silently mis-emitted:
     /// an unsupported `model_type`, a `llama` checkpoint with `attention_bias`, an
     /// unsupported activation, an o_proj / MLP bias on an arch with no emit for it,
-    /// a `rope_scaling` whose `rope_type` is not `llama3` (e.g. yarn), or MiniCPM3's
-    /// MLA attention.
+    /// a `rope_scaling` scheme the emitter does not implement (see
+    /// [`rope_config`](super::rope_config)), or MiniCPM3's MLA attention.
     pub fn from_json_str(s: &str) -> Result<Self, String> {
         // HF writes Python's bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`); quote it only when the strict parse fails, so
@@ -1182,6 +1218,18 @@ impl Config {
             );
         }
 
+        // transformers 5 configs keep RoPE under a nested `rope_parameters`
+        // block (ministral-3, the per-layer-type OLMo 3 form). Lift it into the
+        // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
+        // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
+        // Flat keys that are present win. Only the dense reader below sees the
+        // lifted copy; the family readers above parse their own blocks.
+        let lifted = {
+            let mut lifted = v.clone();
+            mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+            lifted
+        };
+        let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {
             v.get(k)
                 .and_then(serde_json::Value::as_u64)
@@ -1511,9 +1559,8 @@ impl Config {
             }
             Some("olmo3") => {
                 // OLMo3: OLMo2 plus a sliding-window schedule. The full-size
-                // checkpoint additionally uses yarn RoPE scaling, which the rope
-                // block below rejects (a documented follow-up); a plain-RoPE OLMo3
-                // config exercises the norm/qk/sliding structure.
+                // checkpoints (OLMo 3.1 32B) use yarn RoPE scaling on every layer,
+                // as transformers' single `Olmo3RotaryEmbedding` does (#4195).
                 norm_style = NormStyle::OlmoPost;
                 qk_norm = Some(QkNorm {
                     per_head: false,
@@ -1811,118 +1858,20 @@ impl Config {
         }
 
         // rope_scaling is optional: absent -> plain RoPE (Qwen2.5, plain Llama).
-        // When present, the supported schemes are llama3 (scaled) and, served as
-        // plain RoPE, the `default` (identity) and in-context `dynamic` types;
-        // anything else (e.g. yarn, which OLMo3 uses at full size) is a follow-up.
+        // The reader lives in `rope_config` (#4195): plain / default /
+        // in-context dynamic, llama3, yarn and longrope; any other scheme fails
+        // by name.
         let rope_scaling = v.get("rope_scaling");
-        let rope = match rope_scaling {
-            None | Some(serde_json::Value::Null) => RopeScaling::Plain,
-            Some(scaling) => {
-                let rope_type = scaling
-                    .get("rope_type")
-                    .or_else(|| scaling.get("type"))
-                    .and_then(serde_json::Value::as_str);
-                let has_mrope_section = scaling.get("mrope_section").is_some();
-                if rope_type == Some("mrope") && !has_mrope_section {
-                    return Err("config.json rope_scaling.rope_type = \"mrope\" requires \
-                         rope_scaling.mrope_section"
-                        .to_string());
-                }
-                match rope_type {
-                    // `default` is HF's identity rope (Seed-OSS). `dynamic` NTK
-                    // (InternLM2/3) is identity within the original context and only
-                    // rescales beyond it, so short / in-context generation is served
-                    // as plain RoPE here (both use `rope_theta`); the long-context
-                    // NTK rescale is a follow-up. Some Qwen/GLM configs omit the
-                    // type while carrying the M-RoPE section table; the table is
-                    // the explicit schema signal in that representation.
-                    Some("default") | Some("dynamic") | Some("mrope") => RopeScaling::Plain,
-                    // The qualified Gemma3 MLX implementation and upstream
-                    // mlx-vlm Gemma3 model select distinct local/global bases
-                    // but do not apply the conversion metadata's legacy linear
-                    // scaling block. Preserve that reference contract instead
-                    // of silently applying a different HF-only position scale.
-                    Some("linear") if model_type == Some("gemma3_text") => RopeScaling::Plain,
-                    None if has_mrope_section => RopeScaling::Plain,
-                    Some("llama3") => {
-                        let sf = |k: &str| -> Result<f64, String> {
-                            scaling
-                                .get(k)
-                                .and_then(serde_json::Value::as_f64)
-                                .ok_or_else(|| {
-                                    format!("config.json rope_scaling missing number `{k}`")
-                                })
-                        };
-                        let orig_ctx = scaling
-                            .get("original_max_position_embeddings")
-                            .and_then(serde_json::Value::as_u64)
-                            .map(|x| x as usize)
-                            .ok_or_else(|| {
-                                "config.json rope_scaling missing \
-                                 `original_max_position_embeddings`"
-                                    .to_string()
-                            })?;
-                        RopeScaling::Llama3 {
-                            factor: sf("factor")?,
-                            low_freq_factor: sf("low_freq_factor")?,
-                            high_freq_factor: sf("high_freq_factor")?,
-                            orig_ctx,
-                        }
-                    }
-                    Some("longrope") if is_phi4mm => {
-                        let values = scaling
-                            .get("long_factor")
-                            .and_then(serde_json::Value::as_array)
-                            .ok_or_else(|| {
-                                "Phi4MM LongRoPE requires rope_scaling.long_factor".to_string()
-                            })?;
-                        let factors = values
-                            .iter()
-                            .enumerate()
-                            .map(|(index, value)| {
-                                value.as_f64().ok_or_else(|| {
-                                    format!(
-                                        "Phi4MM rope_scaling.long_factor[{index}] must be finite"
-                                    )
-                                })
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        if factors.len() != rotary_dim.unwrap_or(head_dim) / 2
-                            || factors
-                                .iter()
-                                .any(|factor| !factor.is_finite() || *factor <= 0.0)
-                        {
-                            return Err(format!(
-                                "Phi4MM LongRoPE requires {} positive finite factors, got {}",
-                                rotary_dim.unwrap_or(head_dim) / 2,
-                                factors.len()
-                            ));
-                        }
-                        let original = ou("original_max_position_embeddings").ok_or_else(|| {
-                            "Phi4MM LongRoPE requires original_max_position_embeddings".to_string()
-                        })?;
-                        let maximum = ou("max_position_embeddings").ok_or_else(|| {
-                            "Phi4MM LongRoPE requires max_position_embeddings".to_string()
-                        })?;
-                        if original <= 1 || maximum < original {
-                            return Err(format!(
-                                "invalid Phi4MM LongRoPE context bounds: original={original}, maximum={maximum}"
-                            ));
-                        }
-                        let ratio = maximum as f64 / original as f64;
-                        let amplitude = (1.0 + ratio.ln() / (original as f64).ln()).sqrt();
-                        RopeScaling::LongRope { factors, amplitude }
-                    }
-                    other => {
-                        return Err(format!(
-                            "the OpenXLA emitter supports plain / default / (in-context) dynamic \
-                             RoPE and llama3 RoPE scaling; config.json rope_scaling.rope_type = \
-                             {other:?} (e.g. yarn is a follow-up)"
-                        ));
-                    }
-                }
-            }
-        };
+        let rope = super::rope_config::rope_scaling_from_json(
+            rope_scaling,
+            &super::rope_config::RopeContext {
+                model_type,
+                rotary_width: rotary_dim.unwrap_or(head_dim),
+                max_position_embeddings: ou("max_position_embeddings"),
+                original_max_position_embeddings: ou("original_max_position_embeddings"),
+                phi4mm: is_phi4mm,
+            },
+        )?;
 
         let mrope = match rope_scaling.and_then(|scaling| scaling.get("mrope_section")) {
             None => None,
@@ -1991,6 +1940,21 @@ impl Config {
                 })
             }
         };
+        // The M-RoPE path builds its angles in-graph from `inv_freq` and has no
+        // attention-factor multiply, so a scaled table with a magnitude
+        // correction would be served without it.
+        if mrope.is_some()
+            && matches!(
+                rope,
+                RopeScaling::Yarn { .. } | RopeScaling::LongRope { .. }
+            )
+        {
+            return Err(
+                "M-RoPE sections combined with yarn or longrope RoPE scaling are not supported \
+                 by the OpenXLA emitter"
+                    .to_string(),
+            );
+        }
 
         // MoE FFN (issues #500 / #501). A recognized MoE `model_type` builds a
         // `MoeConfig`; the FFN then routes the top-k of N experts. The router does a
@@ -2902,7 +2866,10 @@ mod tests {
                 vision_scale: 2.5,
             })
         );
-        let RopeScaling::LongRope { factors, amplitude } = config.rope else {
+        let RopeScaling::LongRope {
+            factors, amplitude, ..
+        } = config.rope
+        else {
             panic!("Phi4MM must preserve LongRoPE");
         };
         assert_eq!(factors, vec![1.0, 2.0]);
