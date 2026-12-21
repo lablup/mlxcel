@@ -269,6 +269,11 @@ fn cascade3_bf16_residual_stream_stays_bf16() {
 /// and the host ran out of memory. The test reads the allocator's peak over
 /// the first forward: a lazy stack shows up as one whole plane above the
 /// resident weights, the forward's own activations are a few KiB.
+///
+/// CUDA only: on Metal `from_weights` evaluates every weight itself, so the
+/// lazy control arm is stacked before its first forward, and the peak is
+/// process-wide, which only the single-threaded CUDA suite keeps to this test.
+#[cfg(feature = "cuda")]
 #[test]
 fn cascade3_bf16_expert_stacks_are_materialized_at_load() {
     use mlxcel_core::memory::{active_memory, peak_memory, reset_peak_memory};
