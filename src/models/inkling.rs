@@ -339,13 +339,16 @@ pub struct InklingModel {
     eos_token_ids: Vec<i32>,
     fallback: RefCell<Vec<InklingLayerCache>>,
     /// Dense products go through the row-invariant kernel, so a verify
-    /// block's rows equal decode steps (issue #3409). Fixed at load.
+    /// block's rows equal decode steps (issue #3409). Fixed at load, and off
+    /// where the kernel is unavailable so the family gate refuses prompt
+    /// lookup and the rows decode plainly.
     row_kernel: bool,
 }
 
 /// `MLXCEL_INKLING_ROW_INVARIANT`: `0`, `false`, `no` or `off` keeps MLX
 /// `matmul` for Inkling's dense products (the A/B arm of the decode
-/// comparison); anything else, or unset, takes the row-invariant kernel.
+/// comparison); anything else, or unset, takes the row-invariant kernel
+/// where [`row_invariant::available`] says it can run.
 fn row_invariant_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -417,7 +420,7 @@ impl InklingModel {
             audio_tower,
             eos_token_ids,
             fallback: RefCell::new(state),
-            row_kernel: row_invariant_enabled(),
+            row_kernel: row_invariant_enabled() && row_invariant::available(),
         })
     }
 
@@ -445,7 +448,8 @@ impl InklingModel {
         self.row_kernel = on;
     }
 
-    /// Whether the row-invariant products are on (`MLXCEL_INKLING_ROW_INVARIANT`).
+    /// Whether the row-invariant products are on: `MLXCEL_INKLING_ROW_INVARIANT`
+    /// allows them and [`row_invariant::available`] says the kernel runs here.
     pub(crate) fn row_kernel_enabled(&self) -> bool {
         self.row_kernel
     }
