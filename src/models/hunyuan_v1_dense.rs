@@ -232,8 +232,11 @@ impl Attention {
 
         // Compute adjusted RoPE base with scaling_alpha
         let scaling_alpha = args.scaling_alpha();
-        let dims = head_dim as f32;
-        let adjusted_base = args.rope_theta * scaling_alpha.powf(dims / (dims - 2.0));
+        let adjusted_base = mlxcel_model_spec::dense_family::ntk_alpha_rope_base(
+            args.rope_theta,
+            scaling_alpha,
+            head_dim as usize,
+        );
 
         // Load Q/K normalization layers if enabled
         let (query_layernorm, key_layernorm) = if args.use_qk_norm {
@@ -627,7 +630,7 @@ impl LanguageModel for HunyuanV1DenseModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![120020] // Hunyuan v1 dense EOS token (from config.json)
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("hunyuan_v1_dense")
     }
 
     fn forward_batched(

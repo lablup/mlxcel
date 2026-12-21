@@ -25,6 +25,9 @@
 //!   non-finite tokens.
 //! - [`config_defaults`]: Hugging Face class defaults for fields a LLaVA
 //!   `text_config` leaves implicit.
+//! - [`dense_family`]: norm kind, block layout, query/key norm, RoPE layout
+//!   and tie default of the dense decoder families, plus OLMo's config
+//!   mapping and the NTK-alpha RoPE base.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
@@ -37,6 +40,7 @@
 
 pub mod config;
 pub mod config_defaults;
+pub mod dense_family;
 pub mod falcon_h1_layout;
 pub mod quant;
 pub mod shard;

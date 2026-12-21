@@ -72,7 +72,11 @@ fn default_attention_bias() -> bool {
 }
 
 fn default_rope_traditional() -> bool {
-    true
+    // GLM-4 rotates adjacent dimension pairs; the layout is a shared family
+    // fact the OpenXLA emitter reads too (#4194).
+    mlxcel_model_spec::dense_family::GLM4
+        .rope_layout
+        .mlx_traditional()
 }
 
 fn default_max_position_embeddings() -> usize {
@@ -580,8 +584,9 @@ impl LanguageModel for Glm4Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // GLM4 EOS tokens
-        vec![2, 151329, 151336, 151338] // </s>, <|endoftext|>, <|user|>, <|observation|>
+        // </s>, <|endoftext|>, <|user|>, <|observation|>, from the shared stop
+        // table (#4194).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("glm4")
     }
 
     fn forward_batched(

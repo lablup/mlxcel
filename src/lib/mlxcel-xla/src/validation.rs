@@ -581,6 +581,32 @@ dense_fixture!(INTERNLM3, "internlm3", true);
 // and the `num_layers` / `layer_norm_epsilon` alternate config fields.
 dense_fixture!(EXAONE, "exaone", true);
 
+// issue #4194 dense family table (argmax-token goldens): one synthetic config per
+// family added as a table row, frozen once the family ran on a real checkpoint.
+// Mistral: the Llama forward, untied, `sliding_window = null`.
+dense_fixture!(MISTRAL, "mistral", true);
+// ERNIE 4.5: Llama with interleaved RoPE, tied.
+dense_fixture!(ERNIE4_5, "ernie4_5", true);
+// EXAONE 4: post-norm blocks, per-head q/k RMSNorm before RoPE, llama3 RoPE.
+dense_fixture!(EXAONE4, "exaone4", true);
+// HunYuan dense v1: per-head q/k RMSNorm after RoPE on the NTK-alpha base.
+dense_fixture!(HUNYUAN_V1_DENSE, "hunyuan_v1_dense", true);
+// OLMo: `hf_olmo` config names, fused projections, LayerNorm without tensors.
+dense_fixture!(OLMO, "olmo", true);
+// GLM-4: sandwich norms, q/k/v bias, fused gate/up, partial interleaved RoPE.
+dense_fixture!(GLM4, "glm4", true);
+
+/// The families [`tests::freeze_dense_family_goldens`] authors.
+#[cfg(test)]
+const DENSE_FAMILY_FIXTURES: &[&ArchFixture] = &[
+    &MISTRAL,
+    &ERNIE4_5,
+    &EXAONE4,
+    &HUNYUAN_V1_DENSE,
+    &OLMO,
+    &GLM4,
+];
+
 /// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
 /// `qwen2-moe-packed-tiny` with the loader's `packed_experts` flag set, so each routed and
 /// shared-expert projection is the raw affine triple dequantized in the graph.
@@ -901,6 +927,12 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &MIMO,
     &INTERNLM3,
     &EXAONE,
+    &MISTRAL,
+    &ERNIE4_5,
+    &EXAONE4,
+    &HUNYUAN_V1_DENSE,
+    &OLMO,
+    &GLM4,
     &QWEN2_MOE_TINY,
     &QWEN3_MOE_TINY,
     &OLMOE_TINY,
@@ -1343,6 +1375,31 @@ mod tests {
             let p = root.join(name);
             std::fs::write(&p, mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
             eprintln!("froze {}", p.display());
+        }
+    }
+
+    /// Author the goldens of the dense family table rows (issue #4194). A no-op
+    /// unless `MLXCEL_FREEZE_DENSE_FAMILIES=1`; when set it emits each graph from
+    /// `assets/<family>/config.json` through [`emit_graphs`], which needs no
+    /// committed golden, and writes the `.mlir` files.
+    #[test]
+    fn freeze_dense_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_DENSE_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in DENSE_FAMILY_FIXTURES {
+            let root = assets.join(fx.arch);
+            let cfg_json =
+                std::fs::read_to_string(root.join("config.json")).expect("read config.json");
+            for graph in fx.graphs {
+                let graphs = emit_graphs(&cfg_json, &[graph.kind])
+                    .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+                let p = root.join(graph.golden_name);
+                std::fs::write(&p, &graphs[0].1)
+                    .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
         }
     }
 

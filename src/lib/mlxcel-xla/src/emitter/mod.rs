@@ -52,6 +52,8 @@ mod delta_chunk;
 mod delta_model;
 #[cfg(test)]
 mod delta_tests;
+mod dense_family;
+mod dense_family_readers;
 mod falcon_h1_config;
 mod gemma3n;
 mod gemma3n_audio_attention;
