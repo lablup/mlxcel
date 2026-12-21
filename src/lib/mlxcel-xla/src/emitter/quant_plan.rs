@@ -80,6 +80,20 @@ impl QuantConfig {
     pub fn top_affine(&self) -> QuantSpec {
         QuantSpec::affine(self.bits, self.group_size)
     }
+
+    /// Whether the packed in-graph paths can run the top-level width.
+    /// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes,
+    /// so a width whose values straddle words (3, 5, 6 bits) would emit a
+    /// mis-shaped graph; the loader dequantizes those at load instead.
+    pub fn check_packed_width(&self) -> Result<(), String> {
+        if self.bits == 0 || !32usize.is_multiple_of(self.bits) {
+            return Err(format!(
+                "the packed path unpacks whole u32 words, and {}-bit values straddle them",
+                self.bits
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Refuse a quantization the OpenXLA backend cannot load, by name.
@@ -160,10 +174,7 @@ pub(crate) fn validate_checkpoint_quantization(
     {
         return Ok(());
     }
-    let mut header: HashMap<String, (String, Vec<usize>)> = HashMap::new();
-    for file in super::recurrent_checkpoint::checkpoint_files(model_dir)? {
-        header.extend(super::recurrent_checkpoint::header_tensors(&file)?);
-    }
+    let header = checkpoint_header(super::recurrent_checkpoint::checkpoint_files(model_dir)?)?;
     let mut seen = std::collections::HashSet::new();
     for spec in crate::weights::weight_specs(config) {
         let canonical = spec.tensor_name();
@@ -191,6 +202,20 @@ pub(crate) fn validate_checkpoint_quantization(
         }
     }
     Ok(())
+}
+
+/// The dtype name and shape of every tensor in `files`, from each file's
+/// safetensors JSON header alone (the bounded, offset-checked reader the
+/// recurrent shape cross-check uses). The one header scan the quantization
+/// checks share, so no caller maps and parses whole shards for it.
+pub(crate) fn checkpoint_header(
+    files: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Result<HashMap<String, (String, Vec<usize>)>, String> {
+    let mut header = HashMap::new();
+    for file in files {
+        header.extend(super::recurrent_checkpoint::header_tensors(&file)?);
+    }
+    Ok(header)
 }
 
 /// [`QuantPlan::for_tensor`] for the packed weight `{prefix}.weight` of shape

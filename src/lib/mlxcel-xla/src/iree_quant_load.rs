@@ -23,7 +23,6 @@
 //! the packed in-graph paths, which run only the top-level affine pair, off
 //! any tensor whose own spec differs.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
@@ -283,26 +282,15 @@ pub(super) fn packed_parts_match_top_level(
     if packed.is_empty() {
         return Ok(());
     }
+    quant.check_packed_width()?;
+    let top = quant.top_affine();
     let single = model_dir.join("model.safetensors");
     let shards = if single.exists() {
         vec![single]
     } else {
         checkpoint_candidate_shards(model_dir)?
     };
-    let mut header: HashMap<String, (String, Vec<usize>)> = HashMap::new();
-    for shard in shards {
-        let file = std::fs::File::open(&shard)
-            .map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for (tensor, view) in tensors.tensors() {
-            header.insert(tensor, (dtype_name(view.dtype()), view.shape().to_vec()));
-        }
-    }
-    let top = quant.top_affine();
+    let header = crate::emitter::checkpoint_header(shards)?;
     for name in &packed {
         let wrapped = language_model_tensor_name(name);
         let Some((checkpoint, (_, shape))) = [name.as_str(), wrapped.as_str()]

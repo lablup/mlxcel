@@ -203,7 +203,9 @@ pub(crate) use phi4_audio::{
     phi4_audio_weight_specs, validate_phi4_audio_weight_shapes,
 };
 #[allow(unused_imports)]
-pub(crate) use quant_plan::{XLA_QUANT_MODES, check_global_scale, resolve_header_tensor};
+pub(crate) use quant_plan::{
+    XLA_QUANT_MODES, check_global_scale, checkpoint_header, resolve_header_tensor,
+};
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
 #[cfg(feature = "diagnostics")]

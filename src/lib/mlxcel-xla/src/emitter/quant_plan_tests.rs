@@ -136,3 +136,15 @@ fn header_resolution_enforces_the_global_scale_flag() {
     header.remove(&format!("{expert}.global_scale"));
     assert!(resolve_header_tensor(quant.plan(), &header, expert, &[64, 1024, 256]).is_err());
 }
+
+/// A uniform 3/5/6-bit export must leave the packed paths (the MoE bank takes
+/// them by default off Metal) and dequantize at load.
+#[test]
+fn packed_paths_take_only_word_aligned_affine_widths() {
+    for bits in [1, 2, 4, 8] {
+        assert_eq!(QuantConfig::affine(bits, 64).check_packed_width(), Ok(()));
+    }
+    for bits in [3, 5, 6] {
+        assert!(QuantConfig::affine(bits, 64).check_packed_width().is_err());
+    }
+}
