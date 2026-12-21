@@ -5511,6 +5511,10 @@ pub mod rope_lanes;
 // reads the flat `rope_theta` / `rope_scaling` keys (#2443).
 pub mod rope_parameters;
 
+// Backend-neutral YaRN / LongRoPE table arithmetic shared by the MLX model
+// crate and the OpenXLA emitter (#4195).
+pub mod rope_scaling_math;
+
 // Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
 // target config in the model crate and the MTP drafter config here (#3215).
 pub mod gemma4_per_layer;
