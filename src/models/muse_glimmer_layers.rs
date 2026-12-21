@@ -271,8 +271,8 @@ impl MuseGlimmerAttention {
 
     /// Append to the cache, fetch its window and run the fused SDPA: causal
     /// (windowed on a sliding layer) without a mask, the masked kernel with
-    /// one. A speculative verify block (`verify`, more than one row, no
-    /// mask) instead attends row by row through
+    /// one. A speculative verify block (`verify`, no mask) instead attends
+    /// row by row through
     /// [`attend_verify_rows`], each row over exactly the keys, in exactly
     /// the physical order, its single-token decode step reduces over, so the
     /// block's logits equal the decode chain's byte for byte (issue #4172).
@@ -288,9 +288,13 @@ impl MuseGlimmerAttention {
         let ring_cursor = cache.speculative_ring_cursor();
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
         let query_len = mlxcel_core::array_shape(q)[2];
+        // One row counts too: a classic step on armed caches (the B = 1
+        // loop's budget fallback) must reduce over the decode ring's order
+        // once the window has wrapped; `attend_verify_rows` keeps the fused
+        // dispatch for a single row everywhere else.
         if verify
             && mask.is_none()
-            && (2..=MAX_ROW_WISE_VERIFY).contains(&query_len)
+            && (1..=MAX_ROW_WISE_VERIFY).contains(&query_len)
             && let Some(rows) = attend_verify_rows(
                 q,
                 &cache_k,

@@ -137,6 +137,39 @@ fn width_four_verify_matches_the_decode_chain_past_the_window() {
     }
 }
 
+/// One-row forwards on armed caches (the classic steps the B = 1 round loop
+/// finishes with when the emission budget narrows the block to a width the
+/// gate never probed, issue #4172 item 5) must equal the decode chain too,
+/// past the window as well: the buffered sliding cache returns its keys in
+/// chronological order, which a single fused query reduces in a different
+/// order than the decode ring.
+#[test]
+fn one_row_steps_on_armed_caches_match_the_decode_chain_past_the_window() {
+    let _guard = mlx_test_guard();
+    let model = gqa16_model();
+    for prompt_len in [6usize, WINDOW + 13, 3 * WINDOW + 5] {
+        let prompt: Vec<i32> = (0..prompt_len)
+            .map(|i| ((i * 7 + 3) % VOCAB) as i32)
+            .collect();
+        let mut armed = model.make_speculative_caches();
+        model.enable_speculative_buffers(&mut armed, speculative_buffer_size(4));
+        let _ = model.forward_speculative(&ids(&prompt), &mut armed, &[], false);
+        let mut chain = model.make_speculative_caches();
+        let _ = model.forward_speculative(&ids(&prompt), &mut chain, &[], false);
+        for step in 0..(WINDOW + 6) {
+            let token = ((step * 5 + 1) % VOCAB) as i32;
+            let out = model.forward_speculative(&ids(&[token]), &mut armed, &[], true);
+            let expected = model.forward_speculative(&ids(&[token]), &mut chain, &[], false);
+            assert_eq!(
+                row_bytes(&out.logits, 0),
+                row_bytes(&expected.logits, 0),
+                "prompt {prompt_len}, step {step}: a one-row step on the armed caches left \
+                 the decode chain"
+            );
+        }
+    }
+}
+
 /// Issue #4172 item 2: the request-time lookup reads memoized verdicts only.
 /// With nothing recorded for a (rows, width) key it answers `None` (and the
 /// window declines) rather than running the probe; seeded verdicts answer.
