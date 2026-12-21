@@ -1491,6 +1491,42 @@ pub(crate) fn dequantize_affine_stacked(
 
 #[cfg(test)]
 mod tests {
+    /// 3- and 5-bit values also straddle the u32 words; one bit stream per row
+    /// with 32 values fills exactly `bits` words.
+    #[test]
+    fn three_and_five_bit_affine_rows_decode_the_mlx_bit_stream() {
+        for bits in [3usize, 5] {
+            let modulus = 1u32 << bits;
+            let values: Vec<u32> = (0..32).map(|i| (i * 5 + 1) % modulus).collect();
+            let mut bytes = vec![0u8; bits * 4];
+            for (i, &v) in values.iter().enumerate() {
+                for b in 0..bits {
+                    if (v >> b) & 1 == 1 {
+                        let bit = i * bits + b;
+                        bytes[bit / 8] |= 1 << (bit % 8);
+                    }
+                }
+            }
+            let f16 = |x: f32| f32_to_f16_bits(x).to_le_bytes();
+            let scales: Vec<u8> = [0.5f32, 2.0].iter().flat_map(|&x| f16(x)).collect();
+            let biases: Vec<u8> = [-1.0f32, 1.0].iter().flat_map(|&x| f16(x)).collect();
+            let got =
+                dequantize_affine(&bytes, &scales, &biases, 1, bits, bits, 16, false).unwrap();
+            let want: Vec<f32> = values
+                .iter()
+                .enumerate()
+                .map(|(i, &q)| {
+                    if i < 16 {
+                        q as f32 * 0.5 - 1.0
+                    } else {
+                        q as f32 * 2.0 + 1.0
+                    }
+                })
+                .collect();
+            assert_eq!(got, want, "{bits}-bit");
+        }
+    }
+
     /// 6-bit affine (dots.llm1 mixed 4/6-bit, issue #4193): MLX packs the
     /// values as one little-endian bit stream per row. Four values fill three
     /// bytes; the expected values are packed by hand here.
