@@ -127,9 +127,10 @@ fn optional_number(scaling: &Value, scheme: &str, key: &str) -> Result<Option<f6
     }
 }
 
-/// A positive finite value, or an error naming the key.
+/// A positive value that stays finite in f32 (the tables are built and
+/// scaled in f32), or an error naming the key.
 fn positive(scheme: &str, key: &str, value: f64) -> Result<f64, String> {
-    if value.is_finite() && value > 0.0 {
+    if value.is_finite() && (value as f32).is_finite() && value > 0.0 {
         Ok(value)
     } else {
         Err(format!(

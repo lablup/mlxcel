@@ -230,6 +230,9 @@ fn unsupported_and_malformed_rope_scaling_fail_by_name() {
     assert!(err.contains("`factor`"), "{err}");
     let err = Config::from_json_str(&dense(r#"{"rope_type":"yarn","factor":-2.0}"#)).unwrap_err();
     assert!(err.contains("`factor`"), "{err}");
+    // Finite in f64 but not in f32, where the table is built.
+    let err = Config::from_json_str(&dense(r#"{"rope_type":"yarn","factor":1e39}"#)).unwrap_err();
+    assert!(err.contains("`factor`"), "{err}");
     let err = Config::from_json_str(&dense(
         r#"{"rope_type":"yarn","factor":2.0,"truncate":"no"}"#,
     ))
