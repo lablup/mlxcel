@@ -1225,6 +1225,15 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "minicpm5_moe" => Ok(ModelType::MiniCPM5Moe),
         "stablelm" => Ok(ModelType::StableLM),
         "smollm3" => Ok(ModelType::SmolLM3),
+        // Nemotron 3.5 Decision declares the generator's `ministral3` but is
+        // a bidirectional decision model read at option codes; running it
+        // causally would answer silently wrong (#4162).
+        "ministral3" if crate::decision::nemotron_decision::is_nemotron_decision_config(v) => {
+            Err(anyhow::anyhow!(
+                "nemotron_decision is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
+                model_path.display()
+            ))
+        }
         "ministral3" => Ok(ModelType::Ministral3),
         "mistral3" => Ok(detect_text_or_vlm(
             v,

@@ -22,13 +22,20 @@
 //! block-float decoder for that spec. [`packed_parts_match_top_level`] keeps
 //! the packed in-graph paths, which run only the top-level affine pair, off
 //! any tensor whose own spec differs.
+//!
+//! The tensor and its companions (`.scales`, `.biases`, `.global_scale`) are
+//! read by name through the checkpoint's cross-shard index, not from the
+//! weight's own shard, and a stacked expert bank stored one tensor per expert
+//! is restacked first (issue #4191). The header check resolves names the same
+//! way, over the same shard set.
 
 use std::path::Path;
 
 use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::Dtype;
 
-use super::{RuntimeConfig, checkpoint_candidate_shards, language_model_tensor_name};
+use super::{RuntimeConfig, checkpoint_shard_paths};
+use crate::checkpoint_shards::{Shards, TensorRef};
 use crate::emitter::{QuantConfig, WeightScheme, check_global_scale};
 use crate::weights::{
     QuantPart, WeightSpec, dequantize_affine, dequantize_affine_bf16_sequential,
@@ -41,18 +48,17 @@ fn dtype_name(dtype: Dtype) -> String {
     format!("{dtype:?}")
 }
 
-/// Resolve the packed weight `{prefix}.weight` (`t`) in `st` to its spec.
+/// Resolve the packed weight `{prefix}.weight` (`t`) to its spec, with its
+/// `scales` already read.
 fn resolve(
     quant: &QuantConfig,
-    st: &SafeTensors<'_>,
+    shards: &Shards<'_>,
+    experts: Option<usize>,
     prefix: &str,
-    t: &TensorView<'_>,
+    t: &TensorRef<'_>,
+    scales: &TensorRef<'_>,
 ) -> Result<QuantSpec, String> {
-    let scales_name = format!("{prefix}.scales");
-    let scales = st
-        .tensor(&scales_name)
-        .map_err(|e| format!("{scales_name} (for {prefix}.weight): {e}"))?;
-    let has_biases = st.tensor(&format!("{prefix}.biases")).is_ok();
+    let has_biases = shards.resolves(&format!("{prefix}.biases"), experts)?;
     let spec = quant.plan().for_tensor(
         &format!("{prefix}.weight"),
         t.shape(),
@@ -63,16 +69,22 @@ fn resolve(
     check_global_scale(
         prefix,
         spec,
-        st.tensor(&format!("{prefix}.global_scale")).is_ok(),
+        shards.resolves(&format!("{prefix}.global_scale"), experts)?,
     )?;
     Ok(spec)
 }
 
 /// The NVFP4 global scales of `{prefix}`: one per expert of a stacked bank, or
 /// one for a dense plane.
-fn global_scales(st: &SafeTensors<'_>, prefix: &str) -> Result<Vec<f32>, String> {
+fn global_scales(
+    shards: &Shards<'_>,
+    experts: Option<usize>,
+    prefix: &str,
+) -> Result<Vec<f32>, String> {
     let name = format!("{prefix}.global_scale");
-    let t = st.tensor(&name).map_err(|e| format!("{name}: {e}"))?;
+    let t = shards
+        .tensor_or_restack(&name, experts)
+        .map_err(|e| format!("{name}: {e}"))?;
     if t.dtype() != Dtype::F32 {
         return Err(format!("{name} is {:?}, expected F32", t.dtype()));
     }
@@ -81,12 +93,15 @@ fn global_scales(st: &SafeTensors<'_>, prefix: &str) -> Result<Vec<f32>, String>
 
 /// Dequantize the packed `U32` weight `t` (checkpoint name `checkpoint_name`,
 /// canonical `name`) to f32, returning the values and the unpacked shape.
+/// Companions resolve through `shards` like the weight did, restacked across
+/// `experts` when the checkpoint stores experts one tensor each.
 pub(super) fn dequantize_packed(
     cfg: &RuntimeConfig,
-    st: &SafeTensors<'_>,
+    shards: &Shards<'_>,
+    experts: Option<usize>,
     name: &str,
     checkpoint_name: &str,
-    t: &TensorView<'_>,
+    t: &TensorRef<'_>,
 ) -> Result<(Vec<f32>, Vec<usize>), String> {
     let quant = cfg.quantization().ok_or_else(|| {
         format!("weight {name} is U32 (quantized) but config.json has no `quantization`")
@@ -94,10 +109,12 @@ pub(super) fn dequantize_packed(
     let prefix = checkpoint_name
         .strip_suffix(".weight")
         .ok_or_else(|| format!("quantized weight {checkpoint_name} does not end in `.weight`"))?;
-    let spec = resolve(&quant, st, prefix, t).map_err(|e| format!("dequantize {name}: {e}"))?;
-    let scales = st
-        .tensor(&format!("{prefix}.scales"))
-        .map_err(|e| format!("{prefix}.scales: {e}"))?;
+    let scales_name = format!("{prefix}.scales");
+    let scales = shards
+        .tensor_or_restack(&scales_name, experts)
+        .map_err(|e| format!("{scales_name} (for {name}): {e}"))?;
+    let spec = resolve(&quant, shards, experts, prefix, t, &scales)
+        .map_err(|e| format!("dequantize {name}: {e}"))?;
     let shape = t.shape();
     if !matches!(shape.len(), 2 | 3) {
         return Err(format!(
@@ -107,10 +124,12 @@ pub(super) fn dequantize_packed(
     }
     let gemma3n = matches!(cfg, RuntimeConfig::Gemma3n(_));
     match spec.mode {
-        QuantMode::Affine => dequantize_affine_tensor(cfg, st, name, prefix, t, &scales, spec),
+        QuantMode::Affine => {
+            dequantize_affine_tensor(cfg, shards, experts, name, prefix, t, &scales, spec)
+        }
         QuantMode::Mxfp4 | QuantMode::Nvfp4 if !gemma3n => {
             let globals = if spec.global_scale {
-                Some(global_scales(st, prefix)?)
+                Some(global_scales(shards, experts, prefix)?)
             } else {
                 None
             };
@@ -159,18 +178,20 @@ pub(super) fn dequantize_packed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dequantize_affine_tensor(
     cfg: &RuntimeConfig,
-    st: &SafeTensors<'_>,
+    shards: &Shards<'_>,
+    experts: Option<usize>,
     name: &str,
     prefix: &str,
-    t: &TensorView<'_>,
-    scales: &TensorView<'_>,
+    t: &TensorRef<'_>,
+    scales: &TensorRef<'_>,
     spec: QuantSpec,
 ) -> Result<(Vec<f32>, Vec<usize>), String> {
     let biases_name = format!("{prefix}.biases");
-    let biases = st
-        .tensor(&biases_name)
+    let biases = shards
+        .tensor_or_restack(&biases_name, experts)
         .map_err(|e| format!("{biases_name} (for {name}): {e}"))?;
     let sb_dtype = match (scales.dtype(), biases.dtype()) {
         (Dtype::F16, Dtype::F16) => Dtype::F16,
@@ -284,25 +305,31 @@ pub(super) fn packed_parts_match_top_level(
     }
     quant.check_packed_width()?;
     let top = quant.top_affine();
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
+    // The shard set and name resolution the dtype probes and the upload use
+    // (#4191): a wrapper root, a `language_model.` prefix, or per-expert
+    // tensors restacked into the bank, with companions from any shard.
+    let header = crate::emitter::checkpoint_header(checkpoint_shard_paths(model_dir, &[])?)?;
+    let (root, experts) = match cfg {
+        RuntimeConfig::Dense(config) => (
+            crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                header.contains_key(n)
+            })
+            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY),
+            config.moe.as_ref().map(|moe| moe.n_experts),
+        ),
+        RuntimeConfig::Gemma3n(_) => (crate::checkpoint_root::CheckpointRoot::IDENTITY, None),
     };
-    let header = crate::emitter::checkpoint_header(shards)?;
     for name in &packed {
-        let wrapped = language_model_tensor_name(name);
-        let Some((checkpoint, (_, shape))) = [name.as_str(), wrapped.as_str()]
-            .into_iter()
-            .find_map(|n| header.get(n).map(|t| (n, t)))
+        let Some((checkpoint, (_, shape))) =
+            crate::emitter::header_checkpoint_tensor(&header, root, name, experts)?
         else {
             continue;
         };
         let Some(prefix) = checkpoint.strip_suffix(".weight") else {
             continue;
         };
-        let spec = crate::emitter::resolve_header_tensor(quant.plan(), &header, prefix, shape)?;
+        let spec =
+            crate::emitter::resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
         if spec != top {
             return Err(format!(
                 "{checkpoint} is {spec}, but the packed path runs the top-level {top}"

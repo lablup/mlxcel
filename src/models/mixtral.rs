@@ -675,7 +675,8 @@ impl SparseMoeBlock {
             &format!("{}.switch_mlp", prefix),
             args.group_size(),
             args.bits(),
-            ["w1", "w3", "w2"], // gate=w1, up=w3, down=w2
+            // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
 
         Ok(Self {
