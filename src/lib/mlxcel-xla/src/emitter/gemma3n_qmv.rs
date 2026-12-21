@@ -90,6 +90,12 @@ pub(crate) fn executable_source() -> String {
     );
     let bytes = ptx();
     assert!(!bytes.is_empty(), "Gemma3n native QMV PTX is empty");
+    format_executable_source(bytes)
+}
+
+/// Render the `hal.executable.source` text around `bytes`. Split out so the
+/// text shape can be checked without a compiled PTX.
+fn format_executable_source(bytes: &[u8]) -> String {
     let mut dense = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(dense, "{byte:02X}");
@@ -2169,12 +2175,18 @@ mod tests {
         {
             result.unwrap();
         }
-        let source = executable_source();
+    }
+
+    /// Issue #4192: the properties form must hold even in builds without PTX.
+    #[test]
+    fn executable_source_text_uses_the_properties_form() {
+        let source = format_executable_source(&[0x01, 0xAB]);
         assert!(
             !source.contains("attributes {"),
             "inherent attributes must use the properties form"
         );
         assert!(source.contains("hal.executable.source private @custom_qmv <{"));
+        assert!(source.contains("dense<\"0x01AB\"> : vector<2xi8>"));
     }
 
     #[test]

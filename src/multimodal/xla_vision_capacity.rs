@@ -19,6 +19,7 @@ pub(crate) fn capacity_max_pixels(patch_size: usize, max_patches: usize) -> usiz
 }
 
 /// `processor` with its resize area capped at `max_patches` patches.
+#[cfg(any(feature = "xla-iree", test))]
 #[must_use]
 pub(crate) fn cap_processor(processor: Qwen2VLProcessor, max_patches: usize) -> Qwen2VLProcessor {
     let pixels = capacity_max_pixels(processor.patch_size, max_patches);
@@ -27,6 +28,7 @@ pub(crate) fn cap_processor(processor: Qwen2VLProcessor, max_patches: usize) -> 
 
 /// The per-image `original -> resized` descriptions for every image the
 /// capacity cap changed, in request order. Empty when none was changed.
+#[cfg(any(feature = "xla-iree", test))]
 #[must_use]
 pub(crate) fn capacity_resizes(
     processor: &Qwen2VLProcessor,

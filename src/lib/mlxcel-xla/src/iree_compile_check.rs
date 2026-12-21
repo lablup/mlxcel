@@ -13,9 +13,8 @@ use std::process::Command;
 /// The `iree-compile` the runtime would use: `MLXCEL_XLA_IREE_COMPILE` at run
 /// time, else the one baked at build time. `None` when neither is set.
 fn pinned_compiler() -> Option<PathBuf> {
-    std::env::var_os("MLXCEL_XLA_IREE_COMPILE")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("MLXCEL_XLA_IREE_COMPILE").map(PathBuf::from))
+    crate::iree::iree_compile_bin()
+        .ok()
         .filter(|path| path.exists())
 }
 
@@ -27,9 +26,12 @@ pub(crate) fn compile_for_cuda(tag: &str, mlir: &str) -> Option<Result<(), Strin
         eprintln!("skipping {tag}: no MLXCEL_XLA_IREE_COMPILE (runtime or baked)");
         return None;
     };
-    let stem = format!("mlxcel-iree-compile-check-{tag}-{}", std::process::id());
-    let mlir_path = std::env::temp_dir().join(format!("{stem}.mlir"));
-    let vmfb_path = std::env::temp_dir().join(format!("{stem}.vmfb"));
+    let dir = match tempfile::TempDir::new() {
+        Ok(dir) => dir,
+        Err(error) => return Some(Err(format!("create temp dir: {error}"))),
+    };
+    let mlir_path = dir.path().join(format!("{tag}.mlir"));
+    let vmfb_path = dir.path().join(format!("{tag}.vmfb"));
     let result = (|| {
         std::fs::write(&mlir_path, mlir)
             .map_err(|error| format!("write {}: {error}", mlir_path.display()))?;
@@ -51,7 +53,5 @@ pub(crate) fn compile_for_cuda(tag: &str, mlir: &str) -> Option<Result<(), Strin
             ))
         }
     })();
-    let _ = std::fs::remove_file(&mlir_path);
-    let _ = std::fs::remove_file(&vmfb_path);
     Some(result)
 }
