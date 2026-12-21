@@ -37,7 +37,7 @@
 //! - a throughput reproduction: the fastest per-call time of the 16K-key f16
 //!   call must reach the achieved TFLOP/s floor below (see `THROUGHPUT_CALLS`
 //!   for why the fastest call and not the median). On gfx1151, both arms
-//!   the probe's median of 5 calls on an idle GPU: before the fix the call
+//!   were measured as the probe's median of 5 calls on an idle GPU: before the fix the call
 //!   measured 540.1 ms/call (0.95 TFLOP/s), after the fix 429.2 ms/call (1.20
 //!   TFLOP/s), 1.26x; the non-WMMA fallback arm (`MLX_SDPA_NO_WMMA=1`) is
 //!   another 3.5x slower (1516.8 ms/call, 0.34 TFLOP/s). A gate run under
