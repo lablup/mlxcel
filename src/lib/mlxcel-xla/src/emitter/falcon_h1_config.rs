@@ -9,7 +9,7 @@
 //! except `key_multiplier` folded into its weights, with two gaps: `v_proj`
 //! lacks `attention_in_multiplier` and no bias is scaled. [`Config::from_json`]
 //! tells the two apart from the checkpoint's `conv1d.weight` orientation
-//! ([`mlxcel_core::falcon_h1_layout`], shared with the MLX loader) and
+//! ([`mlxcel_model_spec::falcon_h1_layout`], shared with the MLX loader) and
 //! [`adopt_checkpoint_layout`] then sets the folded factors to 1.0 and records
 //! the two gaps ([`MlxFoldGaps`]) for the emitter to close, so both backends
 //! read a checkpoint under the same contract (#3806).
@@ -20,7 +20,7 @@ use super::config::{
 };
 use super::recurrent_config::json_f32;
 use super::ssm::{scale, to_f32};
-use mlxcel_core::falcon_h1_layout::FalconH1Layout;
+use mlxcel_model_spec::falcon_h1_layout::FalconH1Layout;
 use serde_json::Value;
 
 /// Runtime factors for original HF weights, which have not folded muP scaling.
@@ -281,7 +281,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
 /// Whether every factor the raw layout leaves unfolded (all but `key`) is
 /// 1.0, so a raw and an mlx-lm checkpoint of this config carry the same
 /// weights: the `fold_is_identity` input of
-/// [`mlxcel_core::falcon_h1_layout::falcon_h1_layout`].
+/// [`mlxcel_model_spec::falcon_h1_layout::falcon_h1_layout`].
 pub(super) fn raw_fold_is_identity(c: &Config, f: &FalconH1Config) -> bool {
     [
         c.embedding_multiplier.unwrap_or(1.0),
@@ -316,7 +316,7 @@ pub(super) fn raw_fold_is_identity(c: &Config, f: &FalconH1Config) -> bool {
 ///   reference does. No released config has either gap.
 ///
 /// A tied head on an mlx-lm conversion is refused when f32 cannot hold that
-/// logit ratio ([`mlxcel_core::falcon_h1_layout::tied_head_logit_ratio`]: not
+/// logit ratio ([`mlxcel_model_spec::falcon_h1_layout::tied_head_logit_ratio`]: not
 /// finite, or underflowing to zero while `lm_head_multiplier` is non-zero; a
 /// subnormal ratio is kept), naming both fields. The raw and untied readings
 /// never divide.
@@ -345,7 +345,7 @@ pub(super) fn adopt_checkpoint_layout(
     let embedding = c.embedding_multiplier.unwrap_or(1.0);
     let lm_head = c.logit_mul.unwrap_or(1.0);
     c.logit_mul = Some(if c.tie_word_embeddings {
-        mlxcel_core::falcon_h1_layout::tied_head_logit_ratio(lm_head, embedding).ok_or_else(
+        mlxcel_model_spec::falcon_h1_layout::tied_head_logit_ratio(lm_head, embedding).ok_or_else(
             || {
                 format!(
                     "falcon_h1 `lm_head_multiplier` / `embedding_multiplier` ({lm_head} / \

@@ -281,54 +281,7 @@ pub fn gpu_backend_kind() -> GpuBackendKind {
     })
 }
 
-/// A quantization mode, as MLX names it.
-///
-/// The closed set MLX's `string_to_quantization_mode` parses; the string form
-/// is [`QuantMode::as_str`], which matches
-/// [`crate::layers::SUPPORTED_QUANTIZATION_MODES`] entry for entry (a test
-/// holds the two together).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuantMode {
-    Affine,
-    Mxfp4,
-    Mxfp8,
-    Nvfp4,
-}
-
-impl QuantMode {
-    /// Every mode, in the order of `SUPPORTED_QUANTIZATION_MODES`.
-    pub const ALL: [QuantMode; 4] = [
-        QuantMode::Affine,
-        QuantMode::Mxfp4,
-        QuantMode::Mxfp8,
-        QuantMode::Nvfp4,
-    ];
-
-    /// The mode string MLX parses (`"affine"`, `"mxfp4"`, `"mxfp8"`, `"nvfp4"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            QuantMode::Affine => "affine",
-            QuantMode::Mxfp4 => "mxfp4",
-            QuantMode::Mxfp8 => "mxfp8",
-            QuantMode::Nvfp4 => "nvfp4",
-        }
-    }
-
-    /// Parse an MLX mode string. Exact comparison, like
-    /// [`crate::layers::validate_quantization_mode`]: `None` for anything MLX
-    /// itself would not parse.
-    #[must_use]
-    pub fn from_mlx_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
-    }
-}
-
-impl std::fmt::Display for QuantMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use mlxcel_model_spec::quant::QuantMode;
 
 /// Whether a backend can run a [`QuantMode`], and if not, what to do about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2334,20 +2287,6 @@ mod tests {
     }
 
     // --- Quantization capability table (issue #1806) ---
-
-    #[test]
-    fn quant_mode_names_match_the_mlx_mode_allowlist() {
-        let names: Vec<&str> = QuantMode::ALL.iter().map(|m| m.as_str()).collect();
-        assert_eq!(names, crate::layers::SUPPORTED_QUANTIZATION_MODES);
-        for mode in QuantMode::ALL {
-            assert_eq!(QuantMode::from_mlx_name(mode.as_str()), Some(mode));
-            assert_eq!(mode.to_string(), mode.as_str());
-        }
-        // Exact, like MLX's own parser.
-        assert_eq!(QuantMode::from_mlx_name("NVFP4"), None);
-        assert_eq!(QuantMode::from_mlx_name(" affine"), None);
-        assert_eq!(QuantMode::from_mlx_name(""), None);
-    }
 
     /// Metal, CUDA and the no-GPU column must report every mode native: that is
     /// the behavior before the table existed, and the table must not change it.

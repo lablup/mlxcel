@@ -1293,13 +1293,20 @@ mod ffi {
         /// Take elements along axis using indices
         fn take(a: &MlxArray, indices: &MlxArray, axis: i32) -> UniquePtr<MlxArray>;
 
-        /// Gather elements using multi-dimensional indexing
+        /// Gather elements using multi-dimensional indexing (MLX's
+        /// `gather(a, indices, axes, slice_sizes)`). The op layer's checks
+        /// on the axes, the slice sizes and the index arrays surface as an
+        /// `Err` instead of aborting across the FFI boundary.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
         unsafe fn gather(
             a: &MlxArray,
             indices: &[*const MlxArray],
             axes: &[i32],
             slice_sizes: &[i32],
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Take along axis (like numpy.take_along_axis)
         fn take_along_axis(a: &MlxArray, indices: &MlxArray, axis: i32) -> UniquePtr<MlxArray>;
@@ -5510,7 +5517,7 @@ pub mod gemma4_per_layer;
 
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
-pub mod falcon_h1_layout;
+pub use mlxcel_model_spec::falcon_h1_layout;
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
@@ -5773,6 +5780,12 @@ mod dynamic_slice_start_layout_tests;
 #[cfg(all(test, feature = "rocm"))]
 #[path = "index_bounds_tests.rs"]
 mod index_bounds_tests;
+
+// [#4184] `ffi::gather` surfaces MLX's op-layer validation as an `Err`
+// instead of aborting across the FFI boundary.
+#[cfg(test)]
+#[path = "gather_binding_tests.rs"]
+mod gather_binding_tests;
 
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a

@@ -165,7 +165,7 @@ impl Gemma3nXlaAudioConfig {
         // The serve worker asks every OpenXLA checkpoint for an audio tower,
         // and HF writes a bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`, issue #3340), which strict JSON rejects.
-        let (root, quoted) = crate::hf_json::parse_hf_config_json_tracked(text)
+        let (root, quoted) = mlxcel_model_spec::config::parse_hf_config_json_tracked(text)
             .map_err(|error| format!("parse config JSON: {error}"))?;
         let Some(value) = root.get("audio_config") else {
             return Ok(None);

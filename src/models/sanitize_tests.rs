@@ -14,7 +14,7 @@
 
 use super::sanitize::{
     load_gemma4_text_weights_with_backing, load_text_weights, load_weights_from_dir_with_filter,
-    modelopt_nvfp4_group_size, sanitize_config_json, sanitize_tied_embeddings,
+    modelopt_nvfp4_group_size, sanitize_tied_embeddings,
 };
 use crate::test_support::env_lock::env_lock;
 use mlxcel_core::weights::{WeightMap, WeightTransform};
@@ -493,12 +493,6 @@ fn write_gemma4_nvfp4_repack_fixture(dir: &Path) -> usize {
     );
 
     out_dim
-}
-
-#[test]
-fn sanitize_config_json_replaces_non_standard_values() {
-    let sanitized = sanitize_config_json("{\"a\": Infinity, \"b\": -Infinity, \"c\": NaN}");
-    assert_eq!(sanitized, "{\"a\": 1e38, \"b\": -1e38, \"c\": 0.0}");
 }
 
 #[test]

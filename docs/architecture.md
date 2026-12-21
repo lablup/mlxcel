@@ -27,6 +27,8 @@ src/
 ├── tokenizer/                   # tokenizer loading helpers
 ├── lora/                        # LoRA adapter loading
 ├── lib/mlxcel-core/             # MLX C++ FFI crate and low-level generation primitives
+├── lib/mlxcel-model-spec/       # backend-neutral model facts shared by MLX and OpenXLA
+├── lib/mlxcel-xla/              # OpenXLA / IREE backend (default-off `xla-backend`)
 └── lib/mlxcelverse/             # mlxcelverse: MLX build, per-backend overlays, fused kernels
 ```
 
@@ -88,6 +90,16 @@ src/
 `src/lib/mlxcelverse/` and compiles the bridge code; see
 [mlxcelverse](#mlxcelverse-the-mlx-side-layer) for what is layered on top of
 upstream MLX.
+
+## `mlxcel-model-spec`
+
+`src/lib/mlxcel-model-spec/` holds per-family model facts that need no tensor runtime, so the MLX path and the OpenXLA backend read one copy instead of two (#4203). It depends on `serde_json` only. `mlxcel-core` re-exports what moved there at the old paths (`mlxcel_core::falcon_h1_layout`, `mlxcel_core::hardware::QuantMode`, `mlxcel_core::layers::{SUPPORTED_QUANTIZATION_MODES, validate_quantization_mode, infer_quantization_mode}`), and `mlxcel-xla` re-exports `parse_hf_config_json` and the LLaVA defaults.
+
+- `config`: the two tolerant `config.json` readers, `parse_hf_config_json` (OpenXLA, quotes Python's `Infinity`/`NaN` only when strict parsing fails) and `sanitize_config_json` (MLX, rewrites them to finite numbers). They stay separate because they give a reader different values.
+- `config_defaults`: Hugging Face `LlamaConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
+- `falcon_h1_layout`: the shapes-only Falcon-H1 muP layout classifier.
+- `quant`: MLX quantization mode names and the runtime-free mode checks. Backend capability (`QuantModeSupport`) stays in `mlxcel-core`.
+- `shard`: `is_plain_shard_name`, the rule every `model.safetensors.index.json` reader applies before joining a shard name onto the model directory.
 
 ## mlxcelverse: the MLX-side layer
 

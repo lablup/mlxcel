@@ -1,0 +1,38 @@
+// Copyright 2025-2026 Lablup Inc. and Jeongkyu Shin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Backend-neutral model facts shared by the MLX and OpenXLA paths.
+//!
+//! The MLX models (`mlxcel-core` and the root `mlxcel` crate) and the OpenXLA
+//! emitter (`mlxcel-xla`) both need to know how a Hugging Face checkpoint is
+//! laid out and configured. Facts that do not depend on a tensor runtime live
+//! here, once, so the two backends cannot drift apart. This crate depends on
+//! `serde_json` only; `mlxcel-core` re-exports what moved here at
+//! the old paths.
+//!
+//! - [`config`]: tolerant readers for `config.json` text with Python's
+//!   non-finite tokens.
+//! - [`config_defaults`]: Hugging Face class defaults for fields a LLaVA
+//!   `text_config` leaves implicit.
+//! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
+//!   from tensor shapes alone.
+//! - [`quant`]: MLX quantization mode names and the runtime-free mode checks.
+//! - [`shard`]: the shard file-name rule for untrusted
+//!   `model.safetensors.index.json` files.
+
+pub mod config;
+pub mod config_defaults;
+pub mod falcon_h1_layout;
+pub mod quant;
+pub mod shard;
