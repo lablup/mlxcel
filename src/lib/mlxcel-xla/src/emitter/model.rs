@@ -452,7 +452,7 @@ pub(super) fn take_weight(
     in_: usize,
     loc: String,
 ) -> Val {
-    match c.quantization {
+    match &c.quantization {
         Some(qc) if c.packed_args && c.supports_packed_quant() => {
             let in_packed = in_ * qc.bits / 32;
             let n_groups = in_ / qc.group_size;
@@ -590,6 +590,7 @@ fn take_lm_head(
             if c.native_head {
                 let qc = c
                     .quantization
+                    .as_ref()
                     .expect("a packed LM head needs the checkpoint quantization");
                 let in_packed = c.hidden * qc.bits / 32;
                 let n_groups = c.hidden / qc.group_size;
@@ -983,6 +984,7 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
     let p = |k: &str| format!("params['layers'][{}]['{}']", li, k);
     let packed = c.packed_expert_bank().then(|| {
         c.quantization
+            .as_ref()
             .expect("the packed expert bank requires a quantized checkpoint")
     });
     // One routed (`experts = Some(E)`) or shared (`None`) `[out, in]` projection.

@@ -276,6 +276,11 @@ impl Qwen3VlConfig {
                 let object = value
                     .as_object()
                     .ok_or_else(|| "config.json quantization must be an object".to_string())?;
+                // The vision loader decodes affine only (issue #4193).
+                super::quant_plan::parse_affine_quantization(
+                    &serde_json::json!({"quantization": value}),
+                    "Qwen3-VL IREE vision",
+                )?;
                 let bits = positive_usize(object, "bits")
                     .map_err(|error| error.replace("vision_config.", "quantization."))?;
                 let group_size = positive_usize(object, "group_size")

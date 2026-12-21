@@ -263,14 +263,22 @@ pub enum WeightScheme {
     KimiLinear,
 }
 
-/// MLX affine weight quantization (`config.json` `quantization`). The linear /
+/// MLX weight quantization (`config.json` `quantization`). The linear /
 /// embedding `*.weight` tensors are stored packed as `U32` with companion
-/// `*.scales` / `*.biases`; the loader dequantizes them to f32 as
-/// `q * scale + bias` per group of `group_size` input columns.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `*.scales` (and, for affine, `*.biases`); the loader dequantizes each one
+/// with the spec the shared [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
+/// resolves for it from its safetensors header (issue #4193): affine
+/// `q * scale + bias` per group of `group_size` input columns at any loadable
+/// width, or the MXFP4 / NVFP4 block-float decode.
+///
+/// `bits` / `group_size` are the top-level pair, which the packed in-graph
+/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]).
+/// Built by [`QuantConfig::affine`] or from `config.json`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
     pub bits: usize,
     pub group_size: usize,
+    pub(super) plan: std::sync::Arc<mlxcel_model_spec::quant::QuantPlan>,
 }
 
 /// A Mixture-of-Experts FFN's always-on shared-expert branch (issue #500). A plain
@@ -1013,6 +1021,10 @@ impl Config {
         // every other config is parsed from its unchanged text.
         let (root, quoted_non_finite) =
             parse_hf_config_json_tracked(s).map_err(|e| format!("parse config.json: {e}"))?;
+        // A quantization the OpenXLA loader cannot dequantize (a Hugging Face
+        // quant_method such as ModelOpt or fp8, mxfp8, an unknown mode) is
+        // refused by name before any family reader runs (issue #4193).
+        super::quant_plan::parse_quantization(&root)?;
         let wrapper_model_type = root.get("model_type").and_then(serde_json::Value::as_str);
         let is_phi4mm = wrapper_model_type == Some("phi4mm");
         let is_molmo2 = wrapper_model_type == Some("molmo2");
@@ -1141,23 +1153,10 @@ impl Config {
             );
         }
 
-        // MLX affine quantization: an optional `{bits, group_size}` block. The
-        // loader dequantizes the packed weights; the emitted graph is unchanged.
-        let quantization = match v.get("quantization") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(q) => {
-                let qu = |k: &str| -> Result<usize, String> {
-                    q.get(k)
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|x| x as usize)
-                        .ok_or_else(|| format!("config.json quantization missing integer `{k}`"))
-                };
-                Some(QuantConfig {
-                    bits: qu("bits")?,
-                    group_size: qu("group_size")?,
-                })
-            }
-        };
+        // MLX quantization: the shared descriptor (issue #4193), with what the
+        // OpenXLA loader cannot dequantize refused here by name. The loader
+        // dequantizes the packed weights; the emitted graph is unchanged.
+        let quantization = super::quant_plan::parse_quantization(&v)?;
 
         // Mamba2 (issue #3338) has no attention fields at all; its config is
         // built by its own reader.
@@ -2168,6 +2167,10 @@ impl Config {
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
         let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // Resolve every packed tensor from the headers before any weight loads,
+        // so an unsupported or inconsistent spec fails here (issue #4193).
+        super::quant_plan::validate_checkpoint_quantization(model_dir, &config)
+            .map_err(|e| format!("{}: {e}", model_dir.display()))?;
         if let Some(layout) = config.validate_recurrent_checkpoint(model_dir)? {
             super::falcon_h1_config::adopt_checkpoint_layout(&mut config, layout)
                 .map_err(|e| format!("{}: {e}", p.display()))?;
@@ -2196,7 +2199,8 @@ impl Config {
     /// the emitter (`take_weight`) and the loader (`weights::weight_specs`), so they
     /// agree on which projections carry packed args and never diverge.
     pub(crate) fn supports_packed_quant(&self) -> bool {
-        self.quantization.is_some()
+        // The in-graph dequant is the affine formula (issue #4193).
+        self.quantization.as_ref().is_some_and(QuantConfig::is_affine)
             && !self.fused_qkv
             && !self.fused_gate_up
             && !self.dense_mlp
@@ -2216,7 +2220,10 @@ impl Config {
     /// attention / MLP projections; the expert bank is a separate gate so a hybrid
     /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
     pub(crate) fn supports_packed_experts(&self) -> bool {
-        self.quantization.is_some() && self.moe.is_some()
+        self.quantization
+            .as_ref()
+            .is_some_and(QuantConfig::is_affine)
+            && self.moe.is_some()
     }
 
     /// The single expert-bank packing decision both the emitter
@@ -2231,13 +2238,9 @@ impl Config {
     /// inputs. Any other quantization keeps the f16 weight path, because the
     /// kernel hardcodes both the 8-lane nibble layout and the group width.
     pub(crate) fn native_qmv_supported(&self) -> bool {
-        matches!(
-            self.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64,
-            })
-        )
+        self.quantization
+            .as_ref()
+            .is_some_and(|q| q.is_affine() && q.bits == 4 && q.group_size == 64)
     }
 
     /// Whether the issue #572 f16-resident-weight path can apply: the standard
@@ -2437,18 +2440,9 @@ mod tests {
             config.quantization = quantization;
             config.native_qmv_supported()
         };
-        assert!(with(Some(QuantConfig {
-            bits: 4,
-            group_size: 64,
-        })));
-        assert!(!with(Some(QuantConfig {
-            bits: 8,
-            group_size: 64,
-        })));
-        assert!(!with(Some(QuantConfig {
-            bits: 4,
-            group_size: 32,
-        })));
+        assert!(with(Some(QuantConfig::affine(4, 64))));
+        assert!(!with(Some(QuantConfig::affine(8, 64))));
+        assert!(!with(Some(QuantConfig::affine(4, 32))));
         assert!(!with(None));
     }
 
@@ -2743,13 +2737,7 @@ mod tests {
         assert_eq!(config.hidden, 1024);
         assert_eq!(config.n_layers, 24);
         assert!(config.qkv_bias);
-        assert_eq!(
-            config.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64
-            })
-        );
+        assert_eq!(config.quantization, Some(QuantConfig::affine(4, 64)));
     }
 
     fn implicit_llama_llava_json(wrapper: &str, tie: Option<bool>) -> String {

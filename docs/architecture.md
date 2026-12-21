@@ -98,7 +98,7 @@ upstream MLX.
 - `config`: the two tolerant `config.json` readers, `parse_hf_config_json` (OpenXLA, quotes Python's `Infinity`/`NaN` only when strict parsing fails) and `sanitize_config_json` (MLX, rewrites them to finite numbers). They stay separate because they give a reader different values.
 - `config_defaults`: Hugging Face `LlamaConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
 - `falcon_h1_layout`: the shapes-only Falcon-H1 muP layout classifier.
-- `quant`: MLX quantization mode names and the runtime-free mode checks. Backend capability (`QuantModeSupport`) stays in `mlxcel-core`.
+- `quant`: MLX quantization mode names and the runtime-free mode checks; the shape-only layout rules (`infer_quantization_bits`, `block_float_layout`, which `mlxcel-core`'s `MlxArray` wrappers call); the E2M1 / E4M3 / E8M0 scalar decoders the MLX sanitizers use; and `QuantPlan` / `QuantSpec`, a checkpoint's declared quantization (the mlx-lm block with its per-module overrides, or a Hugging Face `quant_method`) and its per-tensor resolution from a safetensors header (#4193). The OpenXLA backend builds a `QuantPlan` from `config.json`, refuses a `quant_method` (ModelOpt, fp8, ...) or a mode it cannot decode (mxfp8) by name before any weight loads, resolves every packed tensor from the headers, and dequantizes affine (2 to 8 bits), mxfp4 and nvfp4 at load; its packed in-graph paths keep only tensors whose own spec is the top-level affine pair. Backend capability (`QuantModeSupport`) stays in `mlxcel-core`.
 - `shard`: `is_plain_shard_name`, the rule every `model.safetensors.index.json` reader applies before joining a shard name onto the model directory.
 
 ## mlxcelverse: the MLX-side layer

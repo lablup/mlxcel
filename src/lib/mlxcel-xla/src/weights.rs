@@ -929,7 +929,7 @@ const PARALLEL_MIN_ELEMENTS: usize = 1 << 20;
 const PARALLEL_MAX_THREADS: usize = 16;
 
 /// Threads to convert a tensor of `elements` values with.
-fn conversion_threads(elements: usize) -> usize {
+pub(crate) fn conversion_threads(elements: usize) -> usize {
     if elements < PARALLEL_MIN_ELEMENTS {
         return 1;
     }
@@ -945,7 +945,7 @@ fn conversion_threads(elements: usize) -> usize {
 /// compute every element from its position alone. Each element is then written
 /// by exactly one thread with the same arithmetic as the serial loop, so the
 /// result is bit-identical for every thread count.
-fn fill_rows_parallel<T: Send>(
+pub(crate) fn fill_rows_parallel<T: Send>(
     out: &mut [T],
     row_len: usize,
     threads: usize,
@@ -1085,6 +1085,29 @@ enum AffineMetadataDType {
     Float32,
 }
 
+/// Affine widths the load-time decoder handles: the MLX widths an mlx-lm
+/// mixed-bit export can carry (issue #4193). 1-bit layouts run on mlxcel's
+/// own kernels and are not decoded here.
+pub(crate) const DEQUANT_AFFINE_BITS: [usize; 6] = [2, 3, 4, 5, 6, 8];
+
+/// The unpacked input width of an affine row of `in_packed` u32 words.
+pub(crate) fn affine_in_dim(in_packed: usize, bits: usize) -> Result<usize, String> {
+    if !DEQUANT_AFFINE_BITS.contains(&bits) {
+        return Err(format!(
+            "unsupported quantization bits {bits} (expected one of {DEQUANT_AFFINE_BITS:?})"
+        ));
+    }
+    let total = in_packed
+        .checked_mul(32)
+        .ok_or_else(|| format!("packed width {in_packed} overflows"))?;
+    if !total.is_multiple_of(bits) {
+        return Err(format!(
+            "{in_packed} packed words do not hold a whole number of {bits}-bit values"
+        ));
+    }
+    Ok(total / bits)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dequantize_affine_with_metadata(
     packed: &[u8],
@@ -1096,13 +1119,7 @@ fn dequantize_affine_with_metadata(
     group_size: usize,
     metadata_dtype: AffineMetadataDType,
 ) -> Result<Vec<f32>, String> {
-    if !(bits == 4 || bits == 8) {
-        return Err(format!(
-            "unsupported quantization bits {bits} (expected 4 or 8)"
-        ));
-    }
-    let per_u32 = 32 / bits; // values packed per u32
-    let in_ = in_packed * per_u32;
+    let in_ = affine_in_dim(in_packed, bits)?;
     if group_size == 0 || !in_.is_multiple_of(group_size) {
         return Err(format!(
             "quantization group_size {group_size} does not divide in dimension {in_}"
@@ -1131,6 +1148,37 @@ fn dequantize_affine_with_metadata(
     }
     let mask: u32 = (1u32 << bits) - 1;
     let mut w = vec![0f32; out * in_];
+    if !32usize.is_multiple_of(bits) {
+        // 3-, 5- and 6-bit values straddle the u32 words: MLX packs them as
+        // one little-endian bit stream per row, value `i` at bits
+        // `[i * bits, (i + 1) * bits)` (`affine_dequantize` in
+        // `mlx/backend/metal/kernels/quantized.h`; issue #4193).
+        fill_rows_parallel(
+            &mut w,
+            in_,
+            conversion_threads(out * in_),
+            |first_row, band| {
+                for (r, wrow) in band.chunks_exact_mut(in_).enumerate() {
+                    let o = first_row + r;
+                    let row = &packed[o * in_packed * 4..(o + 1) * in_packed * 4];
+                    let grow = o * n_groups;
+                    for (i, value) in wrow.iter_mut().enumerate() {
+                        let bit = i * bits;
+                        let byte = bit / 8;
+                        let mut window = u32::from(row[byte]);
+                        if byte + 1 < row.len() {
+                            window |= u32::from(row[byte + 1]) << 8;
+                        }
+                        let q = ((window >> (bit % 8)) & mask) as f32;
+                        let g = i / group_size;
+                        *value = q * scales[grow + g] + biases[grow + g];
+                    }
+                }
+            },
+        );
+        return Ok(w);
+    }
+    let per_u32 = 32 / bits; // values packed per u32
     // Rows are independent, so bands of rows convert on separate threads with
     // the serial loop's arithmetic (issue #2961).
     fill_rows_parallel(
@@ -1404,13 +1452,7 @@ pub(crate) fn dequantize_affine_stacked(
     if experts == 0 {
         return Err("stacked expert weight has 0 experts".to_string());
     }
-    if !(bits == 4 || bits == 8) {
-        return Err(format!(
-            "unsupported quantization bits {bits} (expected 4 or 8)"
-        ));
-    }
-    let per_u32 = 32 / bits;
-    let in_ = in_packed * per_u32;
+    let in_ = affine_in_dim(in_packed, bits)?;
     if group_size == 0 || !in_.is_multiple_of(group_size) {
         return Err(format!(
             "quantization group_size {group_size} does not divide in dimension {in_}"
@@ -1449,6 +1491,61 @@ pub(crate) fn dequantize_affine_stacked(
 
 #[cfg(test)]
 mod tests {
+    /// 6-bit affine (dots.llm1 mixed 4/6-bit, issue #4193): MLX packs the
+    /// values as one little-endian bit stream per row. Four values fill three
+    /// bytes; the expected values are packed by hand here.
+    #[test]
+    fn six_bit_affine_rows_decode_the_mlx_bit_stream() {
+        // Values 0..64 cycle; 32 values per row = 6 words.
+        let values: Vec<u32> = (0..32).map(|i| (i * 7 + 3) % 64).collect();
+        let mut bytes = vec![0u8; 24];
+        for (i, &v) in values.iter().enumerate() {
+            for b in 0..6 {
+                if (v >> b) & 1 == 1 {
+                    let bit = i * 6 + b;
+                    bytes[bit / 8] |= 1 << (bit % 8);
+                }
+            }
+        }
+        let f16 = |x: f32| f32_to_f16_bits(x).to_le_bytes();
+        let scales: Vec<u8> = [0.5f32, 2.0].iter().flat_map(|&x| f16(x)).collect();
+        let biases: Vec<u8> = [-1.0f32, 1.0].iter().flat_map(|&x| f16(x)).collect();
+        let got = dequantize_affine(&bytes, &scales, &biases, 1, 6, 6, 16, false).unwrap();
+        let want: Vec<f32> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| {
+                if i < 16 {
+                    q as f32 * 0.5 - 1.0
+                } else {
+                    q as f32 * 2.0 + 1.0
+                }
+            })
+            .collect();
+        assert_eq!(got, want);
+        // The plan resolves dots.llm1's 6-bit `down_proj` header to 6 bits, and the
+        // decoder takes that width.
+        let plan = mlxcel_model_spec::quant::QuantPlan::from_config(&serde_json::json!({
+            "quantization": {"bits": 4, "group_size": 64,
+                "model.layers.0.mlp.down_proj": {"bits": 6, "group_size": 64}}
+        }))
+        .unwrap()
+        .unwrap();
+        let spec = plan
+            .for_tensor(
+                "model.layers.0.mlp.down_proj.weight",
+                &[4096, 2052],
+                &[4096, 171],
+                "BF16",
+                true,
+            )
+            .unwrap();
+        assert_eq!(spec.bits, 6);
+        assert_eq!(affine_in_dim(2052, spec.bits), Ok(10944));
+        // A width the decoder does not take is still an error.
+        assert!(affine_in_dim(4, 7).is_err());
+    }
+
     use super::*;
     use crate::emitter::{Phi4LoraConfig, WeightScheme};
 

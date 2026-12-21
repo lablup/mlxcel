@@ -408,6 +408,7 @@ fn load_weights(
 ) -> Result<Vec<AuxiliaryWeight>, String> {
     let quant = text
         .quantization
+        .as_ref()
         .ok_or_else(|| "Gemma3n audio runtime requires the pinned Q4 config".to_string())?;
     let mut loaded = (0..specs.len()).map(|_| None).collect::<Vec<_>>();
     for path in safetensor_files(model_dir)? {
