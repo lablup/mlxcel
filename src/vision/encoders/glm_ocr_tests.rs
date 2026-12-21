@@ -137,3 +137,52 @@ fn merge_window_perm_offsets_multiple_images() {
     let perm = merge_window_perm(&[(1, 2, 2), (1, 2, 2)], 2);
     assert_eq!(perm, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
+
+#[test]
+fn vision_config_rope_theta_defaults_to_10000_and_reads_a_declared_block() {
+    let plain: Glm4vVisionConfig = serde_json::from_value(serde_json::json!({
+        "depth": 1,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_heads": 4,
+        "patch_size": 2
+    }))
+    .unwrap();
+    assert_eq!(plain.rope_theta(), 10000.0);
+
+    let declared: Glm4vVisionConfig = serde_json::from_value(serde_json::json!({
+        "depth": 1,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_heads": 4,
+        "patch_size": 2,
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 40000.0}
+    }))
+    .unwrap();
+    assert_eq!(declared.rope_theta(), 40000.0);
+}
+
+#[test]
+fn vision_rotary_embedding_with_theta_matches_the_upstream_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use crate::vision::encoders::qwen2_vl::VisionRotaryEmbedding;
+
+    let with = VisionRotaryEmbedding::with_theta(4, 40000.0).forward(2);
+    let plain = VisionRotaryEmbedding::new(4).forward(2);
+    let with = mlxcel_core::astype(&with, mlxcel_core::dtype::FLOAT32);
+    let plain = mlxcel_core::astype(&plain, mlxcel_core::dtype::FLOAT32);
+    let with_vals = mlxcel_core::utils::array_to_vec_f32(&with);
+    let plain_vals = mlxcel_core::utils::array_to_vec_f32(&plain);
+    // [seq 2, half_dim 2]: element [1, 1] is position 1 times theta^(-0.5).
+    let last = 3;
+    assert!(
+        (with_vals[last] - 0.005).abs() < 1e-6,
+        "with_theta(4, 40000) [1,1] = {}",
+        with_vals[last]
+    );
+    assert!(
+        (plain_vals[last] - 0.01).abs() < 1e-6,
+        "new(4) [1,1] = {}",
+        plain_vals[last]
+    );
+}

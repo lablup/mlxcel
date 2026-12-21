@@ -445,6 +445,26 @@ pub(crate) fn yarn_get_mscale(scale: f32, mscale: f32) -> f32 {
     }
 }
 
+/// Multiply only the rotated prefix of `x` (its first `dims` lanes) by the
+/// YaRN magnitude `mscale`, leaving any pass-through lanes untouched.
+///
+/// Port of upstream `YarnRoPE.__call__`, which scales `x[..., :dims]` rather
+/// than the whole head (`mlx_lm/models/rope_utils.py`). A family with partial
+/// RoPE (stablelm, phi) hands `fast_rope` the full head and rotates only the
+/// first `dims` lanes; multiplying the whole head would scale the
+/// pass-through lanes too and change the logits. When `dims` covers the whole
+/// last axis this is a plain scalar multiply.
+pub(crate) fn scale_rotary_prefix(x: &MlxArray, dims: i32, mscale: f32) -> UniquePtr<MlxArray> {
+    let last = mlxcel_core::array_shape(x).last().copied().unwrap_or(dims);
+    if dims >= last {
+        return mlxcel_core::multiply_scalar(x, mscale);
+    }
+    let rotated = mlxcel_core::slice_last_dim(x, 0, dims);
+    let pass = mlxcel_core::slice_last_dim(x, dims, last);
+    let rotated = mlxcel_core::multiply_scalar(&rotated, mscale);
+    mlxcel_core::concatenate(&rotated, &pass, -1)
+}
+
 /// The pair index at which `num_rotations` full rotations fit into `max_pos`.
 ///
 /// Mirrors `yarn_find_correction_dim` in `src/models/deepseek_v2.rs` and

@@ -60,6 +60,7 @@ fn quantized_glm_position_lookup_and_interpolation_matches_explicit_dequantize()
         rms_norm_eps: 1e-5,
         quant_group_size: 64,
         quant_bits: 4,
+        rope_parameters: None,
     };
     let quantized = VisionEmbeddings::from_weights(&packed, &config, "vision")
         .expect("quantized GLM position table");
