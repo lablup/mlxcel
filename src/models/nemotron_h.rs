@@ -3569,6 +3569,10 @@ pub(crate) use mtp_hooks::NemotronSpeculativeCapture;
 pub(crate) mod tests;
 
 #[cfg(test)]
+#[path = "nemotron_h_cascade3_tests.rs"]
+mod cascade3_tests;
+
+#[cfg(test)]
 #[path = "nemotron_h_mtp_verify_survey_tests.rs"]
 mod mtp_verify_survey_tests;
 
