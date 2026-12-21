@@ -136,7 +136,7 @@ pub(crate) fn dequantize_block_float_stacked(
             g.len()
         ));
     }
-    if packed.len() % experts != 0 || scales.len() % experts != 0 {
+    if !packed.len().is_multiple_of(experts) || !scales.len().is_multiple_of(experts) {
         return Err(format!(
             "stacked packed weight ({} bytes) or scales ({} bytes) do not split into {experts} experts",
             packed.len(),

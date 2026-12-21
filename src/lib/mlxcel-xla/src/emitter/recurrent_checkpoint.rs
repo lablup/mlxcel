@@ -750,7 +750,10 @@ mod tests {
     #[test]
     fn projection_packed_width_does_not_wrap() {
         let q = Some(QuantConfig::affine(4, 16));
-        assert!(is_projection(&[8, 2], 8, 16, q.as_ref()), "16 * 4 / 32 = 2 words");
+        assert!(
+            is_projection(&[8, 2], 8, 16, q.as_ref()),
+            "16 * 4 / 32 = 2 words"
+        );
         assert!(!is_projection(&[8, (1usize << 59) + 2], 8, 16, q.as_ref()));
     }
 
