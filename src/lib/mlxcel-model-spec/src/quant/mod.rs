@@ -19,6 +19,21 @@
 //! for a loaded plane. Which modes a GPU backend can run, and everything that
 //! reads an `MlxArray`, stays in `mlxcel-core` (`mlxcel_core::hardware` and
 //! `mlxcel_core::layers`), which re-exports these items at their old paths.
+//!
+//! - [`layout`]: what a packed plane's shapes and scale dtype say about its
+//!   bits, group size and block-float mode.
+//! - [`decode`]: the E2M1, E4M3 and E8M0 scalar decoders.
+//! - [`QuantPlan`] / [`QuantSpec`]: a checkpoint's declared quantization and
+//!   its per-tensor resolution, shared by the MLX and OpenXLA loaders
+//!   (issue #4193).
+
+pub mod decode;
+pub mod layout;
+mod plan;
+
+pub use decode::{e8m0_to_f32, f8_e4m3_to_f32, fp4_e2m1_to_f32};
+pub use layout::{LOADABLE_AFFINE_BITS, block_float_layout, infer_quantization_bits};
+pub use plan::{ModuleQuant, QuantPlan, QuantSpec};
 
 /// A quantization mode, as MLX names it.
 ///

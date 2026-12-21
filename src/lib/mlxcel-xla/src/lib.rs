@@ -182,6 +182,12 @@ mod sampler;
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod weights;
 
+// Load-time MXFP4 / NVFP4 dequantization beside the affine decoder in
+// `weights` (issue #4193).
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod weights_block_float;
+
 // Per-architecture checkpoint tensor naming (#449 M3 Stage 2d; generalized in
 // #499). Pure Rust; present under `iree` (the loader orders weights with it) and
 // under `test` (the naming schemes are unit-tested without the IREE runtime).

@@ -88,11 +88,11 @@ use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3
 // (issue #499 naming schemes) and covers the #498 dense pack (LayerNorm / o_proj /
 // MLP biases, the dense StarCoder2 MLP, and the row-sliced fused Phi3 projections)
 // and the #500 MoE expert bank (the stacked `switch_mlp` weights, dequantized with
-// `dequantize_affine_stacked`). Both are pure-Rust and unit-tested without `iree`.
+// `dequantize_affine_stacked`, called per tensor spec from `iree_quant_load`).
+// Both are pure-Rust and unit-tested without `iree`.
 use crate::weights::{
-    QuantPart, WeightSpec, bf16_to_f32, dequantize_affine, dequantize_affine_bf16_sequential,
-    dequantize_affine_f32, dequantize_affine_stacked, f16_to_f32, f32_le_to_f32, pack_f16,
-    slice_rows, transpose_projection, weight_specs,
+    QuantPart, WeightSpec, bf16_to_f32, f16_to_f32, f32_le_to_f32, pack_f16, slice_rows,
+    transpose_projection, weight_specs,
 };
 
 /// Weight-buffer element dtype passed to the C shim (issue #516 per-weight ABI):
@@ -862,6 +862,8 @@ fn checkpoint_tensor_dtypes(
 /// metadata, or another dtype) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
+    // The packed paths run the top-level affine pair only (issue #4193).
+    quant_load::packed_parts_match_top_level(model_dir, cfg)?;
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
@@ -1115,8 +1117,8 @@ impl RuntimeConfig {
 
     fn quantization(&self) -> Option<QuantConfig> {
         match self {
-            Self::Dense(config) => config.quantization,
-            Self::Gemma3n(config) => config.quantization,
+            Self::Dense(config) => config.quantization.clone(),
+            Self::Gemma3n(config) => config.quantization.clone(),
         }
     }
 
@@ -1414,8 +1416,11 @@ fn gemma3n_native_qmv_eligibility(
 }
 
 fn gemma3n_native_qmv(device: &str, config: &Gemma3nConfig) -> Result<bool, String> {
-    let enabled =
-        gemma3n_native_qmv_eligibility(device, config.quantization, gemma3n_qmv_is_available())?;
+    let enabled = gemma3n_native_qmv_eligibility(
+        device,
+        config.quantization.clone(),
+        gemma3n_qmv_is_available(),
+    )?;
     if enabled {
         config.validate_native_cuda_dispatches()?;
     }
@@ -1426,46 +1431,31 @@ fn gemma3n_native_qmv(device: &str, config: &Gemma3nConfig) -> Result<bool, Stri
 mod gemma3n_qmv_eligibility_tests {
     use super::*;
 
-    const Q4_GROUP64: Option<QuantConfig> = Some(QuantConfig {
-        bits: 4,
-        group_size: 64,
-    });
+    fn q4_group64() -> Option<QuantConfig> {
+        Some(QuantConfig::affine(4, 64))
+    }
 
     #[test]
     fn cuda_q4_requires_native_qmv_and_exact_group_contract() {
-        assert!(gemma3n_native_qmv_eligibility("cuda", Q4_GROUP64, true).unwrap());
+        assert!(gemma3n_native_qmv_eligibility("cuda", q4_group64(), true).unwrap());
         assert!(
-            gemma3n_native_qmv_eligibility("cuda", Q4_GROUP64, false)
+            gemma3n_native_qmv_eligibility("cuda", q4_group64(), false)
                 .unwrap_err()
                 .contains("refusing the numerically different dot fallback")
         );
         assert!(
-            gemma3n_native_qmv_eligibility(
-                "cuda",
-                Some(QuantConfig {
-                    bits: 4,
-                    group_size: 32,
-                }),
-                true,
-            )
-            .unwrap_err()
-            .contains("group_size=64")
+            gemma3n_native_qmv_eligibility("cuda", Some(QuantConfig::affine(4, 32)), true,)
+                .unwrap_err()
+                .contains("group_size=64")
         );
     }
 
     #[test]
     fn only_cuda_q4_selects_native_qmv() {
-        assert!(!gemma3n_native_qmv_eligibility("local-task", Q4_GROUP64, true).unwrap());
+        assert!(!gemma3n_native_qmv_eligibility("local-task", q4_group64(), true).unwrap());
         assert!(
-            !gemma3n_native_qmv_eligibility(
-                "cuda",
-                Some(QuantConfig {
-                    bits: 8,
-                    group_size: 64,
-                }),
-                true,
-            )
-            .unwrap()
+            !gemma3n_native_qmv_eligibility("cuda", Some(QuantConfig::affine(8, 64)), true,)
+                .unwrap()
         );
         assert!(!gemma3n_native_qmv_eligibility("cuda", None, true).unwrap());
     }
@@ -1763,6 +1753,8 @@ fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
 
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
+#[path = "iree_quant_load.rs"]
+mod quant_load;
 
 #[cfg(test)]
 #[path = "iree_decode_flags_tests.rs"]
@@ -2749,108 +2741,18 @@ where
                 // graph's dtype): an MLX affine `U32`-packed weight is dequantized (the
                 // layernorms / biases are not quantized and take the widen path).
                 Some(if t.dtype() == Dtype::U32 {
-                    let qc = cfg.quantization().ok_or_else(|| {
-                        format!(
-                            "weight {name} is U32 (quantized) but config.json has no `quantization`"
-                        )
-                    })?;
-                    let prefix = checkpoint_name.strip_suffix(".weight").ok_or_else(|| {
-                        format!("quantized weight {checkpoint_name} does not end in `.weight`")
-                    })?;
-                    let scales_name = format!("{prefix}.scales");
-                    let biases_name = format!("{prefix}.biases");
-                    let scales = shards
-                        .tensor_or_restack(&scales_name, experts)
-                        .map_err(|e| format!("{scales_name} (for {name}): {e}"))?;
-                    let biases = shards
-                        .tensor_or_restack(&biases_name, experts)
-                        .map_err(|e| format!("{biases_name} (for {name}): {e}"))?;
-                    let sb_dtype = match (scales.dtype(), biases.dtype()) {
-                        (Dtype::F16, Dtype::F16) => Dtype::F16,
-                        (Dtype::BF16, Dtype::BF16) => Dtype::BF16,
-                        (Dtype::F32, Dtype::F32)
-                            if matches!(
-                                cfg,
-                                RuntimeConfig::Dense(config)
-                                    if config.weight_scheme == WeightScheme::Molmo2
-                            ) =>
-                        {
-                            Dtype::F32
-                        }
-                        (s, b) => {
-                            return Err(format!(
-                                "{prefix} scales/biases dtype {s:?}/{b:?}, expected a matching F16/BF16 pair or Molmo2 F32 pair"
-                            ));
-                        }
-                    };
-                    let shape = t.shape();
-                    match shape.len() {
-                        2 => {
-                            let (out, in_packed) = (shape[0], shape[1]);
-                            let in_ = in_packed * (32 / qc.bits);
-                            let d = if matches!(cfg, RuntimeConfig::Gemma3n(_)) {
-                                if sb_dtype != Dtype::BF16 {
-                                    return Err(format!(
-                                        "{prefix} uses F16 affine scales/biases, but Gemma3n requires BF16 affine metadata"
-                                    ));
-                                }
-                                dequantize_affine_bf16_sequential(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                )
-                            } else if sb_dtype == Dtype::F32 {
-                                dequantize_affine_f32(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                )
-                            } else {
-                                dequantize_affine(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                    sb_dtype == Dtype::BF16,
-                                )
-                            }
-                            .map_err(|e| format!("dequantize {name}: {e}"))?;
-                            (d, vec![out, in_])
-                        }
-                        3 => {
-                            let (experts, out, in_packed) = (shape[0], shape[1], shape[2]);
-                            let in_ = in_packed * (32 / qc.bits);
-                            let d = dequantize_affine_stacked(
-                                t.data(),
-                                scales.data(),
-                                biases.data(),
-                                experts,
-                                out,
-                                in_packed,
-                                qc.bits,
-                                qc.group_size,
-                                sb_dtype == Dtype::BF16,
-                            )
-                            .map_err(|e| format!("dequantize stacked {name}: {e}"))?;
-                            (d, vec![experts, out, in_])
-                        }
-                        r => {
-                            return Err(format!(
-                                "quantized weight {name} rank {r} not in {{2, 3}}"
-                            ));
-                        }
-                    }
+                    // Each packed tensor resolves to its own spec from its
+                    // header through the shared plan (issue #4193), with the
+                    // tensor and its companions read by name from any shard
+                    // (or restacked from per-expert tensors, #4191).
+                    quant_load::dequantize_packed(
+                        cfg,
+                        &shards,
+                        experts,
+                        name,
+                        &checkpoint_name,
+                        &t,
+                    )?
                 } else {
                     let d = match t.dtype() {
                         Dtype::BF16 => bf16_to_f32(t.data()),

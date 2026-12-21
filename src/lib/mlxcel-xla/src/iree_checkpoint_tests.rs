@@ -35,10 +35,7 @@ fn tiny_quantized_llama() -> Config {
     c.head_dim = 16;
     c.vocab = 8;
     c.tie_word_embeddings = true;
-    c.quantization = Some(QuantConfig {
-        bits: 4,
-        group_size: 32,
-    });
+    c.quantization = Some(QuantConfig::affine(4, 32));
     c
 }
 

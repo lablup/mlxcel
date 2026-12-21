@@ -707,7 +707,8 @@ impl LanguageModel for CohereModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![255001] // Cohere EOS token
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("cohere")
     }
 
     fn forward_batched(

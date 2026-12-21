@@ -30,9 +30,13 @@
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
-//! - [`quant`]: MLX quantization mode names and the runtime-free mode checks.
+//! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
+//!   checks, the block-float scalar decoders, and the per-tensor quantization
+//!   plan.
 //! - [`shard`]: the shard file-name rule for untrusted
 //!   `model.safetensors.index.json` files.
+//! - [`stop_tokens`]: per-family stop and chat turn-end tokens, resolved
+//!   through the checkpoint tokenizer.
 //! - [`tensor_names`]: per-family tensor-name roots (wrapper prefixes) and
 //!   the once-per-checkpoint root resolution.
 
@@ -43,4 +47,5 @@ pub mod falcon_h1_layout;
 pub mod layout;
 pub mod quant;
 pub mod shard;
+pub mod stop_tokens;
 pub mod tensor_names;

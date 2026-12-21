@@ -2264,78 +2264,10 @@ impl Linear {
     }
 }
 
-/// Infer actual per-tensor quantization bits from weight and scales shapes.
-///
-/// MLX stores affine-quantized linears as:
-/// - `weight`: u32 packed, shape `(..., out_features, packed_in_features)`
-/// - `scales`: float, shape `(..., out_features, num_groups)`
-///
-/// with the invariant `packed_in_features * 32 == bits * num_groups * group_size`.
-///
-/// When `caller_bits` is consistent with the observed shapes, it is returned
-/// unchanged. When it is not (e.g. per-layer override where a gate is stored
-/// at 8-bit while the rest of the model is 4-bit), this infers the actual bits
-/// by trusting `group_size` and solving the invariant.
-///
-/// This mirrors the upstream `nn.quantize(class_predicate=...)` pattern used
-/// by mlx-lm/mlx-vlm, which emits per-path bit overrides in `config.quantization`
-/// (e.g. Qwen3.5/3.6 MoE router gates).
-///
-/// Returns an error only when the inferred bits are not in
-/// [`LOADABLE_AFFINE_BITS`] — in that case `group_size` itself is likely
-/// wrong.
-fn infer_quantization_bits(
-    weight_shape: &[i32],
-    scales_shape: &[i32],
-    group_size: i32,
-    caller_bits: i32,
-) -> Result<i32, String> {
-    if weight_shape.is_empty() || scales_shape.is_empty() || group_size <= 0 {
-        return Ok(caller_bits);
-    }
-    let packed_in = *weight_shape.last().unwrap();
-    let num_groups = *scales_shape.last().unwrap();
-    if packed_in <= 0 || num_groups <= 0 {
-        return Ok(caller_bits);
-    }
-
-    let numerator = packed_in.checked_mul(32).ok_or_else(|| {
-        format!(
-            "Quantized weight shape overflow: packed_in={}, weight.shape={:?}",
-            packed_in, weight_shape
-        )
-    })?;
-    let denominator = num_groups.checked_mul(group_size).ok_or_else(|| {
-        format!(
-            "Quantized scales shape overflow: num_groups={}, group_size={}",
-            num_groups, group_size
-        )
-    })?;
-    if denominator == 0 || numerator % denominator != 0 {
-        return Err(format!(
-            "Quantized weight shape inconsistency: weight.shape={:?}, scales.shape={:?}, \
-             group_size={}: cannot derive integer bits",
-            weight_shape, scales_shape, group_size
-        ));
-    }
-    let inferred_bits = numerator / denominator;
-    if inferred_bits == caller_bits {
-        return Ok(caller_bits);
-    }
-    if !LOADABLE_AFFINE_BITS.contains(&inferred_bits) {
-        let accepted = LOADABLE_AFFINE_BITS
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        return Err(format!(
-            "Quantized weight shape inconsistency: inferred bits={} not in {{{}}}; \
-             weight.shape={:?}, scales.shape={:?}, group_size={}, caller_bits={}",
-            inferred_bits, accepted, weight_shape, scales_shape, group_size, caller_bits
-        ));
-    }
-    Ok(inferred_bits)
-}
+// Per-tensor affine bits solved from the weight / scales shapes. Shape-only,
+// so it lives in the shared spec crate (issue #4193), where the OpenXLA loader
+// applies the same rule to safetensors headers.
+use mlxcel_model_spec::quant::infer_quantization_bits;
 
 fn infer_quantization_group_size(
     weight_shape: &[i32],
@@ -2562,15 +2494,9 @@ pub const SUPPORTED_AFFINE_BITS: [i32; 6] = [2, 3, 4, 5, 6, 8];
 pub const SUPPORTED_AFFINE_GROUP_SIZES: [i32; 3] = [32, 64, 128];
 
 /// Affine widths a loaded checkpoint may use: MLX's own set plus 1 bit, which
-/// mlxcel runs with its own kernels (issue #1370).
-///
-/// Kept apart from [`SUPPORTED_AFFINE_BITS`] because that constant answers a
-/// producer's question ("what can MLX's affine quantize kernel emit"), which
-/// 1 bit is not: `split-mtp` and gemma4's per-module override validation read
-/// it and must keep refusing a width nothing in the tree can produce.
-///
-/// Used by: [`infer_quantization_bits`]
-pub const LOADABLE_AFFINE_BITS: [i32; 7] = [1, 2, 3, 4, 5, 6, 8];
+/// mlxcel runs with its own kernels (issue #1370). Defined in the shared spec
+/// crate with [`infer_quantization_bits`] (issue #4193).
+pub use mlxcel_model_spec::quant::LOADABLE_AFFINE_BITS;
 
 /// Reject a 1-bit layout mlxcel's 1-bit kernels cannot run (issue #1370).
 ///
@@ -2908,20 +2834,13 @@ fn infer_plane_block_float_layout(
     weight: &MlxArray,
     scales: &MlxArray,
 ) -> Option<(&'static str, i32, i32)> {
-    if ffi::array_dtype(scales) != crate::dtype::UINT8 {
-        return None;
-    }
-    let words = *ffi::array_shape(weight).last()?;
-    let groups = *ffi::array_shape(scales).last()?;
-    if words < 1 || groups < 1 || words % groups != 0 {
-        return None;
-    }
-    match words / groups {
-        2 => Some(("nvfp4", 16, 4)),
-        4 => Some(("mxfp4", 32, 4)),
-        8 => Some(("mxfp8", 32, 8)),
-        _ => None,
-    }
+    // The rule reads only the scale dtype and the two shapes, so it is the
+    // shared spec crate's (issue #4193); this wrapper reads them off the arrays.
+    mlxcel_model_spec::quant::block_float_layout(
+        ffi::array_dtype(scales) == crate::dtype::UINT8,
+        &ffi::array_shape(weight),
+        &ffi::array_shape(scales),
+    )
 }
 
 /// [`infer_quantization_mode`] for a plane whose tensors are in `weights`.

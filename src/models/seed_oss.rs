@@ -657,8 +657,8 @@ impl LanguageModel for SeedOssModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Seed-OSS generation config: <eos> token id 2.
-        vec![2]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("seed_oss")
     }
 
     fn forward_batched(

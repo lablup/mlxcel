@@ -302,7 +302,7 @@ fn decode_weight(
     tensors: &SafeTensors<'_>,
     checkpoint_name: &str,
     spec: &Gemma3nAudioGraphWeightSpec,
-    quant: Option<QuantConfig>,
+    quant: Option<&QuantConfig>,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<Vec<f32>, String> {
     let tensor = tensors
@@ -314,9 +314,10 @@ fn decode_weight(
         Dtype::F16 => (f16_to_f32(tensor.data()), tensor.shape().to_vec()),
         Dtype::F32 => (f32_le_to_f32(tensor.data()), tensor.shape().to_vec()),
         Dtype::U32 => {
-            let QuantConfig {
+            let &QuantConfig {
                 bits: quant_bits,
                 group_size: quant_group,
+                ..
             } = quant.ok_or_else(|| {
                 format!("weight {checkpoint_name} is U32 (quantized) but config.json has no `quantization`")
             })?;
@@ -451,7 +452,7 @@ fn load_weights(
 ) -> Result<Vec<AuxiliaryWeight>, String> {
     // A raw Hugging Face export (gemma-3n-e4b-bf16) is unquantized; only an
     // affine-packed tensor needs the quantization config (#4191).
-    let quant = text.quantization;
+    let quant = text.quantization.as_ref();
     // The audio towers sit under `model.` in the Hugging Face export and at
     // the top level in mlx-vlm conversions; resolve the root once (#4191).
     let root = crate::gemma3n_audio_weights::gemma3n_audio_root_of(model_dir)?;
