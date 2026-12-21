@@ -308,15 +308,38 @@ fn multi_layer_state_round_trip() {
     let limits = CacheIngestLimits::default();
     let strict = |frame: &[u8]| deserialize::decode_cache_frame(frame, &limits, true);
     strict(&bytes).unwrap();
+    // A version 3 frame ends with its tensors, so no reader takes a cut one.
     let mut partial = bytes.clone();
     partial.pop();
     assert!(strict(&partial).is_err());
-    deserialize_cache_state(&partial).expect("legacy JSON-only reader");
-    partial.push(0);
+    assert!(deserialize_cache_state(&partial).is_err());
+    // A presence flag that disagrees with the metadata fails only the strict reader.
+    let metadata_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    partial = bytes.clone();
+    partial[10 + metadata_len] = 0;
     assert!(strict(&partial).is_err());
+    deserialize_cache_state(&partial).expect("the flags are advisory outside a ticketed transfer");
     partial = bytes.clone();
     partial.push(1);
     assert!(strict(&partial).is_err());
+
+    // The same state as a version 2 frame: tensor bytes inside the JSON, then
+    // the flags. The legacy reader takes it with or without its flags; the
+    // strict reader takes only the current version.
+    let json = serde_json::to_vec(&state).unwrap();
+    let mut legacy = vec![CACHE_FORMAT_VERSION_V2, state.cache_type as u8];
+    legacy.extend_from_slice(&(num_layers as u32).to_le_bytes());
+    legacy.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    legacy.extend_from_slice(&json);
+    let flagless = deserialize_cache_state(&legacy).expect("legacy JSON-only reader");
+    legacy.extend(std::iter::repeat_n(1u8, num_layers));
+    let flagged = deserialize_cache_state(&legacy).unwrap();
+    for read in [&flagless, &flagged] {
+        for (sent, received) in state.tensors().zip(read.tensors()) {
+            assert_eq!(sent.data, received.data);
+        }
+    }
+    assert!(strict(&legacy).is_err());
 
     // Verify all layers have data
     for entry in &recovered.entries {
@@ -1143,6 +1166,44 @@ fn deserialize_cache_state_rejects_oversized_frame() {
     assert!(err.contains("exceeds limit"), "{err}");
     // The same bytes deserialize fine under the default cap.
     deserialize_cache_state(&bytes).unwrap();
+}
+
+/// A version 3 frame carries tensor bytes raw after the metadata: a byte of
+/// frame for a byte of tensor, where the JSON of version 2 spent several.
+#[test]
+fn version_3_frame_carries_tensor_bytes_outside_the_metadata() {
+    let mut payload = coherent_paged_payload();
+    // The fixture is a paged payload alone; a frame's header counts its dense entries.
+    payload.metadata.num_layers = payload.entries.len();
+    let tensor_bytes: usize = payload.tensors().map(|tensor| tensor.data.len()).sum();
+    assert!(tensor_bytes > 0);
+    let bytes = serialize_cache_state(&payload).unwrap();
+    assert_eq!(bytes[0], CACHE_FORMAT_VERSION_V3);
+    let metadata_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    let tensors = payload.tensors().count();
+    assert_eq!(
+        bytes.len(),
+        10 + metadata_len + payload.entries.len() + 4 + 8 * tensors + tensor_bytes
+    );
+    // The same state still writes its bytes into JSON anywhere else.
+    assert!(serde_json::to_vec(&payload).unwrap().len() > metadata_len + tensor_bytes);
+
+    let recovered = deserialize_cache_state(&bytes).unwrap();
+    for (sent, received) in payload.tensors().zip(recovered.tensors()) {
+        assert_eq!(sent.data, received.data);
+        assert_eq!((&sent.shape, sent.dtype), (&received.shape, received.dtype));
+    }
+
+    // A frame cut inside its tensors, or with bytes after them, is refused.
+    let cut = deserialize_cache_state(&bytes[..bytes.len() - 1]).unwrap_err();
+    assert!(cut.to_string().contains("too short"), "{cut}");
+    let mut long = bytes.clone();
+    long.push(0);
+    let long = deserialize_cache_state(&long).unwrap_err();
+    assert!(
+        long.to_string().contains("follow the last tensor"),
+        "{long}"
+    );
 }
 
 #[test]
