@@ -2008,7 +2008,7 @@ mod tests {
     fn metadata_identity_pins_numerical_abi() {
         let identity = artifact_identity();
         assert!(identity.contains("kernel-v8"));
-        assert!(identity.contains("abi-v6"));
+        assert!(identity.contains("abi-v7"));
         assert!(identity.contains("min-sm80"));
         assert!(identity.contains("ptx-fnv1a64="));
     }
