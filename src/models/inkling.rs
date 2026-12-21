@@ -448,7 +448,8 @@ impl InklingModel {
         self.row_kernel = on;
     }
 
-    /// Whether the row-invariant products are on (`MLXCEL_INKLING_ROW_INVARIANT`).
+    /// Whether the row-invariant products are on: `MLXCEL_INKLING_ROW_INVARIANT`
+    /// allows them and [`row_invariant::available`] says the kernel runs here.
     pub(crate) fn row_kernel_enabled(&self) -> bool {
         self.row_kernel
     }
