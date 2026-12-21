@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use mlxcel_model_spec::stop_tokens::{family_stop_tokens, resolve_stop_ids};
+use mlxcel_model_spec::stop_tokens::{StopToken, family_stop_tokens, resolve_stop_ids};
 
 /// `declared`, then each family stop token of the checkpoint's `model_type`
 /// that its tokenizer resolves, without duplicates.
@@ -30,14 +30,16 @@ use mlxcel_model_spec::stop_tokens::{family_stop_tokens, resolve_stop_ids};
 /// tokens: `tokenizer_config.json` `added_tokens_decoder` first, then
 /// `tokenizer.json` `added_tokens`. Turn-end tokens are special tokens, so the
 /// vocabulary, which is most of `tokenizer.json`, is not read. The tokenizer
-/// files are read only for a family that has table entries.
+/// files are read only for a family that has table entries, and
+/// `tokenizer.json` only when `added_tokens_decoder` leaves one of the
+/// family's token strings unresolved.
 ///
 /// Used by: [`super::read_eos_token_ids`]
 pub(super) fn with_family_stop_ids(model_dir: &Path, declared: Vec<i32>) -> Vec<i32> {
     let Some(model_type) = family_model_type(model_dir) else {
         return declared;
     };
-    let added = added_tokens(model_dir);
+    let added = added_tokens(model_dir, family_stop_tokens(&model_type));
     resolve_stop_ids(&declared, &model_type, &|text| added.get(text).copied())
 }
 
@@ -55,23 +57,10 @@ fn family_model_type(model_dir: &Path) -> Option<String> {
 }
 
 /// The tokenizer's added tokens by content. An entry of `added_tokens_decoder`
-/// wins over a `tokenizer.json` entry with the same content.
-fn added_tokens(model_dir: &Path) -> HashMap<String, i32> {
-    // Optional fields: one entry of an unexpected shape must not discard the
-    // whole list.
-    #[derive(serde::Deserialize)]
-    struct AddedToken {
-        #[serde(default)]
-        id: Option<i64>,
-        #[serde(default)]
-        content: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct AddedTokens {
-        #[serde(default)]
-        added_tokens: Vec<AddedToken>,
-    }
-
+/// wins over a `tokenizer.json` entry with the same content, and
+/// `tokenizer.json` is read only when the decoder misses one of the `family`
+/// token strings.
+fn added_tokens(model_dir: &Path, family: &[StopToken]) -> HashMap<String, i32> {
     let mut tokens = HashMap::new();
     let tokenizer_config = std::fs::read_to_string(model_dir.join("tokenizer_config.json"))
         .ok()
@@ -91,15 +80,12 @@ fn added_tokens(model_dir: &Path) -> HashMap<String, i32> {
             tokens.entry(content.to_owned()).or_insert(id);
         }
     }
-    let tokenizer = std::fs::read_to_string(model_dir.join("tokenizer.json"))
-        .ok()
-        .and_then(|content| serde_json::from_str::<AddedTokens>(&content).ok());
-    for token in tokenizer.map(|t| t.added_tokens).unwrap_or_default() {
-        let id = token
-            .id
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|id| *id >= 0);
-        if let (Some(content), Some(id)) = (token.content, id) {
+    let unresolved = family.iter().any(|token| match token {
+        StopToken::Token { text, .. } => !tokens.contains_key(*text),
+        _ => false,
+    });
+    if unresolved {
+        for (content, id) in super::tokenizer_json_added_tokens(model_dir) {
             tokens.entry(content).or_insert(id);
         }
     }

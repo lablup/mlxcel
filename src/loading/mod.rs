@@ -249,6 +249,23 @@ fn tokenizer_json_eos_token_ids(
     model_dir: &Path,
     tokenizer_config: &serde_json::Value,
 ) -> Vec<i32> {
+    let Some(eos_token) = tokenizer_eos_token_content(tokenizer_config) else {
+        return Vec::new();
+    };
+    tokenizer_json_added_tokens(model_dir)
+        .into_iter()
+        .filter(|(content, _)| content == eos_token)
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// The `added_tokens` of `tokenizer.json` as `(content, id)` pairs, in file
+/// order. Only `added_tokens` is deserialized; the vocabulary, which is most
+/// of the file, is skipped. Entries without content or with an id outside
+/// `0..=i32::MAX` are dropped; a missing or malformed file yields nothing.
+///
+/// Used by: [`tokenizer_json_eos_token_ids`], `stop_tokens::with_family_stop_ids`
+fn tokenizer_json_added_tokens(model_dir: &Path) -> Vec<(String, i32)> {
     // Optional fields: one entry of an unexpected shape must not discard the
     // whole list.
     #[derive(serde::Deserialize)]
@@ -264,9 +281,6 @@ fn tokenizer_json_eos_token_ids(
         added_tokens: Vec<AddedToken>,
     }
 
-    let Some(eos_token) = tokenizer_eos_token_content(tokenizer_config) else {
-        return Vec::new();
-    };
     let Ok(content) = std::fs::read_to_string(model_dir.join("tokenizer.json")) else {
         return Vec::new();
     };
@@ -276,10 +290,10 @@ fn tokenizer_json_eos_token_ids(
     tokenizer
         .added_tokens
         .into_iter()
-        .filter(|token| token.content.as_deref() == Some(eos_token))
-        .filter_map(|token| token.id)
-        .filter(|id| *id >= 0)
-        .filter_map(|id| i32::try_from(id).ok())
+        .filter_map(|token| {
+            let id = i32::try_from(token.id?).ok().filter(|id| *id >= 0)?;
+            Some((token.content?, id))
+        })
         .collect()
 }
 
