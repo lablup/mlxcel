@@ -941,6 +941,16 @@ impl DFlashGenerator {
             // decode steps back to back, pipelined, up to its next re-try
             // of the drafter. Their hidden rows queue for that draft.
             if classic_step {
+                if unprobed {
+                    // The fallback consumes the rest of the budget, so this
+                    // fires at most once per run.
+                    tracing::debug!(
+                        width = bs,
+                        probed = ?self.probed_widths,
+                        "DFlash verify width not probed by the exactness gate; \
+                         finishing with classic steps"
+                    );
+                }
                 let steps = if unprobed {
                     max_tokens - emitted
                 } else {

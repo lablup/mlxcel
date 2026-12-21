@@ -363,7 +363,16 @@ impl Drafter for MuseAssistantDrafter {
             // Greedy (the serving path): the finiteness flags and the draft
             // tokens come out of one evaluation, one sync per round.
             let n = block_size - 1;
-            let vocab = ffi::array_shape(&logits)[2];
+            let shape = ffi::array_shape(&logits);
+            if shape.len() != 3 || shape[0] != batch as i32 || shape[1] != block_size as i32 {
+                return Err(DrafterError::DraftFailed {
+                    reason: format!(
+                        "Muse Glimmer assistant (batched) expected logits shape \
+                         [{batch}, {block_size}, vocab]; got {shape:?}"
+                    ),
+                });
+            }
+            let vocab = shape[2];
             let proposals = ffi::slice(
                 &logits,
                 &[0, 1, 0],
