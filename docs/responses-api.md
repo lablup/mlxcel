@@ -637,7 +637,18 @@ split proceeds unchanged if it still fits. A latest turn that fills the
 window or a handoff that fails to reduce the prompt produces an HTTP error
 before the stream opens. Chat Completions reports `context_length_exceeded`
 for an unfit context. Messages reports an Anthropic `invalid_request_error`
-for the same condition.
+for the same condition. A summary request that does not fit names its figures:
+`the summary request needs N prompt tokens plus M output tokens, above the
+W-token context window; original context preserved`. A summary prompt with media
+is counted after the worker expands it when the scheduler can check expanded
+prompts; otherwise the prompt is counted before the summary runs, and the
+message is the same.
+
+To check these routes against a running server, start one with a small window and
+run `./scripts/server_compaction_smoke.sh --port 8080` (add `--ctx-size 2048` when
+`/props` does not report the window). It sends a history of about 1.5 times the
+window to both routes, JSON and streaming, and expects a reply; it then repeats
+the requests with `"context_management": []` and expects the route's normal 400.
 
 The compacted prompt belongs to that request. Every later request supplies
 its own messages. JSON and SSE carry the normal assistant reply and its

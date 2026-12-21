@@ -970,3 +970,66 @@ fn mismatched_message_groups_fall_back_to_one_message_per_item() {
         assert_eq!(texts(&items), all, "{groups:?}");
     }
 }
+
+#[tokio::test]
+async fn chat_summary_overflow_error_reports_prompt_output_and_window_tokens() {
+    // `compact_history` checks each head's fit before it summarizes, so the
+    // backend is driven directly with a head whose summary prompt plus the
+    // largest summary budget does not fit the window.
+    let window = 1024;
+    let h = Harness::new(window);
+    let request: crate::server::types::request::ChatCompletionRequest =
+        serde_json::from_value(history(CHAT, false, 0)).expect("request parses");
+    let live = h.state.live();
+    let backend = super::ChatCompactionBackend {
+        state: &h.state,
+        live: &live,
+        template: &request,
+        context: window,
+        counted: std::sync::Mutex::new(None),
+        fitting_summary: std::sync::Mutex::new(None),
+    };
+    let head = super::group_messages(&request.messages[..3], None);
+    let error =
+        match crate::server::responses_compaction::CompactionBackend::summarize(&backend, &head)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("the summary prompt does not fit the window"),
+        };
+    let message = match error {
+        crate::server::responses_compaction::CompactionError::ContextLengthExceeded(message) => {
+            message
+        }
+        other => panic!(
+            "expected ContextLengthExceeded, got {}",
+            other.into_error_response().error.message
+        ),
+    };
+    let pattern = fancy_regex::Regex::new(
+        r"needs (\d+) prompt tokens plus (\d+) output tokens, above the (\d+)-token context window",
+    )
+    .expect("pattern compiles");
+    let captures = pattern
+        .captures(message.as_str())
+        .expect("pattern runs")
+        .unwrap_or_else(|| panic!("no summary-overflow figures in {message:?}"));
+    let figure = |index: usize| {
+        captures
+            .get(index)
+            .expect("figure captured")
+            .as_str()
+            .parse::<usize>()
+            .expect("figure parses")
+    };
+    let (prompt, output, context) = (figure(1), figure(2), figure(3));
+    let summary = super::auto_summary_tokens(window);
+    assert_eq!(
+        output,
+        super::auto_retry_tokens(window, summary),
+        "{message}"
+    );
+    assert_eq!(context, window, "{message}");
+    assert!(prompt + output > context, "{message}");
+    assert!(h.drain_prompts().is_empty(), "no summary generation ran");
+}
