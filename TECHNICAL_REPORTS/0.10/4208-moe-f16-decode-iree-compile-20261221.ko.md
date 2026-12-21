@@ -62,7 +62,7 @@ IREE CUDA에서 OpenXLA emitter가 GPU 기본 정밀도(F16)로 만든 softmax �
 
 ## 6. 알려진 한계
 
-- **expert별 체크포인트 레이아웃.** mlx-community의 Mixtral과 Qwen1.5-MoE 체크포인트는 expert별 텐서(`block_sparse_moe.experts.N.w1`, `mlp.experts.N.gate_proj`)를 저장하지만, XLA 로더는 쌓인 `switch_mlp` 레이아웃만 읽습니다. 컴파일이 고쳐지자 "dense checkpoint is missing 96 (72) graph weight(s)"로 로드 단계에서 멈춥니다. 컴파일 실패가 이 문제를 가리고 있었습니다. 위 Mixtral, Qwen1.5-MoE 실행은 mlx-lm의 sanitize와 같은 방식으로 다시 쌓은 사본을 썼습니다. 별도 로더 이슈가 필요하며 이 PR에서는 고치지 않습니다.
+- **expert별 체크포인트 레이아웃.** mlx-community의 Mixtral과 Qwen1.5-MoE 체크포인트는 expert별 텐서(`block_sparse_moe.experts.N.w1`, `mlp.experts.N.gate_proj`)를 저장하지만, XLA 로더는 쌓인 `switch_mlp` 레이아웃만 읽습니다. 컴파일이 고쳐지자 "dense checkpoint is missing 96 (72) graph weight(s)"로 로드 단계에서 멈춥니다. 컴파일 실패가 이 문제를 가리고 있었습니다. 위 Mixtral, Qwen1.5-MoE 실행은 mlx-lm의 sanitize와 같은 방식으로 다시 쌓은 사본을 썼습니다. #4191(공용 텐서 레이아웃 해석기)의 범위에 추가해 추적하며 이 PR에서는 고치지 않습니다.
 - **OLMoE NVFP4.** olmoe-1b-7b-0924-nvfp4-gs는 수용 기준 대상이 아니었습니다. XLA 로더가 `mode: nvfp4`를 affine으로 잘못 읽으며, 이는 에픽 #4202의 다른 이슈가 맡습니다. 작은 fixture는 새 테스트에서 컴파일됩니다.
 - **테스트 게이트.** 컴파일 테스트는 `MLXCEL_XLA_IREE_COMPILE`이 없으면 조용히 건너뛰므로, 컴파일러를 제공하는 CI job과 호스트에서만 보호가 됩니다. golden만으로는 여전히 f16 legalization 회귀를 잡지 못합니다.
 - **패턴의 범위.** 이번 수정은 MoE 블록에 한정됩니다. 다른 emitter 위치에서도 f32 값 하나가 unit dim reshape와 broadcast를 거쳐 여러 dot으로 가면 같은 IREE 동작에 걸릴 수 있습니다. 현재 그렇게 실패하는 곳은 알려져 있지 않습니다.
