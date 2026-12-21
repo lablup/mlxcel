@@ -152,7 +152,8 @@ test.describe('shared Skeleton', () => {
       await bootProduct(page, { ...productVariants[0], width, appearance: { ...productVariants[0].appearance, locale: 'en' } });
       await submitSessionKey(page, 'good-key');
       const table = page.getByTestId('models-table');
-      const status = table.getByRole('status');
+      // Astryx 0.7.26 gives every Button an empty polite region for its loading announcement; only a region with text announces anything.
+      const status = table.getByRole('status').filter({ hasText: /\S/ });
       await expect(status).toHaveCount(1);
       await expect(status).toHaveText(text('models.library.waiting'));
       await expect(status.getByText(text('models.library.waiting'), { exact: true })).toBeVisible();

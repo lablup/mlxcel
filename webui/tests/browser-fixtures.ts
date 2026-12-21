@@ -235,8 +235,21 @@ export async function submitSessionKey(page: Page, token: string): Promise<void>
 
 export async function loginWithMockApi(page: Page, token = 'good-key'): Promise<void> {
   await submitSessionKey(page, token);
+  // The connection footer lives in the side navigation, or below the AppShell breakpoint in the
+  // navigation sheet, whose content Astryx 0.7.26 mounts on its first open: open it to read the footer,
+  // then close it so the caller starts from the closed shell either way.
+  const menu = page.getByTestId('toolbar-menu');
+  const compact = await menu.isVisible();
+  if (compact) await menu.click();
   await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/catalog 1|카탈로그 1/i);
   await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/operations 1|작업 1/i);
+  if (compact) {
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('mobile-nav-sheet')).toBeHidden();
+    // Closing hands focus back to the menu button; start the caller from the main content instead,
+    // where the skip link lands, so the next Tab moves into the page as it does after a wide login.
+    await page.evaluate(() => document.getElementById('astryx-app-shell-main')?.focus());
+  }
 }
 
 export async function gotoGalleryWithoutReload(page: Page): Promise<void> {
