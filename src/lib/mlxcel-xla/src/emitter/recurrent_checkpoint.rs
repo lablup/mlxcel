@@ -62,6 +62,16 @@ fn tensor_bytes(dtype: &str, shape: &[usize]) -> Option<u64> {
 /// the file, and the cross-check would bound nothing: a few-KB checkpoint
 /// would pass with any dims its `config.json` asks for.
 fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
+    Ok(header_tensors(path)?
+        .into_iter()
+        .map(|(name, (_, shape))| (name, shape))
+        .collect())
+}
+
+/// [`header_shapes`] with each tensor's safetensors dtype name, for the
+/// quantization check that resolves every packed tensor from its header
+/// (issue #4193).
+pub(super) fn header_tensors(path: &Path) -> Result<HashMap<String, (String, Vec<usize>)>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let file_len = file
@@ -132,7 +142,7 @@ fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
                 path.display()
             ));
         }
-        shapes.insert(name.clone(), shape);
+        shapes.insert(name.clone(), (dtype.to_string(), shape));
     }
     Ok(shapes)
 }
@@ -140,7 +150,7 @@ fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
 /// The checkpoint files of `model_dir`: the single `model.safetensors`, or the
 /// shards an index names, each a plain file name inside `model_dir`
 /// ([`index_shard_path`], the loader's rule).
-fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let single = model_dir.join("model.safetensors");
     if single.is_file() {
         return Ok(vec![single]);
@@ -174,7 +184,7 @@ fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
-fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<QuantConfig>) -> bool {
+fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<&QuantConfig>) -> bool {
     match shape {
         [o, i] if *o == out && *i == in_ => true,
         // `i` comes from an untrusted header, so its packed width is checked too.
@@ -197,7 +207,7 @@ fn is_packed_projection(
     leading: &[usize],
     out: usize,
     in_: usize,
-    quant: Option<QuantConfig>,
+    quant: Option<&QuantConfig>,
 ) -> bool {
     let Some(q) = quant.filter(|q| q.bits > 0) else {
         return false;
@@ -223,7 +233,7 @@ fn validate_affine_metadata(
     leading: &[usize],
     out: usize,
     in_: usize,
-    quant: QuantConfig,
+    quant: &QuantConfig,
 ) -> Result<(), String> {
     if quant.group_size == 0 || !in_.is_multiple_of(quant.group_size) {
         return Err(format!(
@@ -330,7 +340,7 @@ impl Config {
         if self.weight_scheme == WeightScheme::Plamo2 {
             return super::plamo2_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
-        let quant = self.quantization;
+        let quant = self.quantization.as_ref();
         let (h, di, cd) = (self.hidden, ssm.d_inner(), ssm.conv_dim);
         let k = ssm.conv_kernel;
         let shape = |name: &str| -> Result<&Vec<usize>, String> {
@@ -642,7 +652,7 @@ impl Config {
         let m = format!("{p}linear_attn.");
         let h = self.hidden;
         let (key_dim, value_dim, conv_dim) = (delta.key_dim(), delta.value_dim(), delta.conv_dim());
-        let quant = self.quantization;
+        let quant = self.quantization.as_ref();
         let shape = |name: &str| -> Result<&Vec<usize>, String> {
             shapes
                 .get(name)
@@ -739,12 +749,12 @@ mod tests {
     /// wrapping math `(2^59 + 2) * 32` equals `16 * 4` (hidden 16 at 4 bits).
     #[test]
     fn projection_packed_width_does_not_wrap() {
-        let q = Some(QuantConfig {
-            bits: 4,
-            group_size: 16,
-        });
-        assert!(is_projection(&[8, 2], 8, 16, q), "16 * 4 / 32 = 2 words");
-        assert!(!is_projection(&[8, (1usize << 59) + 2], 8, 16, q));
+        let q = Some(QuantConfig::affine(4, 16));
+        assert!(
+            is_projection(&[8, 2], 8, 16, q.as_ref()),
+            "16 * 4 / 32 = 2 words"
+        );
+        assert!(!is_projection(&[8, (1usize << 59) + 2], 8, 16, q.as_ref()));
     }
 
     #[test]
@@ -759,10 +769,7 @@ mod tests {
 
     #[test]
     fn stacked_affine_projection_requires_exact_companion_shapes() {
-        let quant = QuantConfig {
-            bits: 4,
-            group_size: 8,
-        };
+        let quant = QuantConfig::affine(4, 8);
         let name = "backbone.layers.2.mixer.switch_mlp.fc1.weight";
         let stem = name.strip_suffix(".weight").unwrap();
         let mut shapes = HashMap::from([
@@ -775,12 +782,12 @@ mod tests {
             &[8],
             12,
             16,
-            Some(quant)
+            Some(&quant)
         ));
-        validate_affine_metadata(&shapes, name, &[8], 12, 16, quant).unwrap();
+        validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap();
 
         shapes.insert(format!("{stem}.scales"), vec![8, 12, 1]);
-        let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, quant).unwrap_err();
+        let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap_err();
         assert!(error.contains("scales") && error.contains("[8, 12, 2]"));
     }
 }

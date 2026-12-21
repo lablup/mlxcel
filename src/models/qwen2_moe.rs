@@ -679,8 +679,8 @@ impl LanguageModel for Qwen2MoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Qwen2 EOS token
-        vec![151643]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen2_moe")
     }
 
     fn forward_batched(

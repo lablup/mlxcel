@@ -751,8 +751,8 @@ impl LanguageModel for MixtralModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Mixtral EOS token
-        vec![2]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("mixtral")
     }
 
     fn forward_batched(

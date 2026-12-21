@@ -1,0 +1,273 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The OpenXLA side of the shared quantization descriptor (issue #4193).
+//!
+//! `config.json` is read into an [`mlxcel_model_spec::quant::QuantPlan`], the
+//! same descriptor and rules the MLX loaders follow, and this module decides
+//! which of it the OpenXLA backend can run: MLX affine (dequantized at load or
+//! kept packed), and MXFP4 / NVFP4 dequantized at load. Anything else (a
+//! Hugging Face `quant_method` such as ModelOpt or fp8, MXFP8, an unknown mode)
+//! is refused by name while the config is read, before any weight loads.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use mlxcel_model_spec::quant::{QuantMode, QuantPlan, QuantSpec};
+use serde_json::Value;
+
+use super::config::{Config, QuantConfig};
+
+/// The modes the OpenXLA loader dequantizes. MXFP8 has no load-time decoder
+/// here yet and is refused.
+pub(crate) const XLA_QUANT_MODES: [QuantMode; 3] =
+    [QuantMode::Affine, QuantMode::Mxfp4, QuantMode::Nvfp4];
+
+impl QuantConfig {
+    /// A uniform MLX affine checkpoint: one `bits` / `group_size` for every
+    /// tensor and no overrides.
+    #[must_use]
+    pub fn affine(bits: usize, group_size: usize) -> Self {
+        Self::from_spec_plan(QuantPlan::uniform(QuantSpec::affine(bits, group_size)))
+            .expect("a uniform plan has a top-level spec")
+    }
+
+    /// Wrap a parsed plan. `None` when the plan has no MLX top-level spec.
+    fn from_spec_plan(plan: QuantPlan) -> Option<Self> {
+        let top = plan.top()?;
+        Some(Self {
+            bits: top.bits,
+            group_size: top.group_size,
+            plan: Arc::new(plan),
+        })
+    }
+
+    /// The shared per-tensor descriptor.
+    #[must_use]
+    pub fn plan(&self) -> &QuantPlan {
+        &self.plan
+    }
+
+    /// The top-level mode (the one the packed in-graph paths would run).
+    #[must_use]
+    pub fn mode(&self) -> QuantMode {
+        self.plan.top().map_or(QuantMode::Affine, |top| top.mode)
+    }
+
+    /// Whether the top-level spec is MLX affine. The packed in-graph paths
+    /// (issues #516, #3585, #2889) implement affine only, so they read this
+    /// before keeping anything packed; a per-tensor override that differs from
+    /// the top level is caught per tensor by the loader.
+    #[must_use]
+    pub fn is_affine(&self) -> bool {
+        self.mode() == QuantMode::Affine
+    }
+
+    /// The spec a packed tensor stays packed under: the top-level affine pair.
+    #[must_use]
+    pub fn top_affine(&self) -> QuantSpec {
+        QuantSpec::affine(self.bits, self.group_size)
+    }
+
+    /// Whether the packed in-graph paths can run the top-level width.
+    /// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes,
+    /// so a width whose values straddle words (3, 5, 6 bits) would emit a
+    /// mis-shaped graph; the loader dequantizes those at load instead.
+    pub fn check_packed_width(&self) -> Result<(), String> {
+        if self.bits == 0 || !32usize.is_multiple_of(self.bits) {
+            return Err(format!(
+                "the packed path unpacks whole u32 words, and {}-bit values straddle them",
+                self.bits
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Refuse a quantization the OpenXLA backend cannot load, by name.
+fn refuse_unsupported(plan: &QuantPlan) -> Result<(), String> {
+    if let Some(method) = plan.external_method() {
+        return Err(format!(
+            "quantization_config.quant_method {method:?} is not supported on the OpenXLA \
+             backend: it loads MLX (mlx-lm) affine, mxfp4 and nvfp4 checkpoints only. Use the \
+             MLX backend for this checkpoint, or convert it with mlx-lm"
+        ));
+    }
+    if let Some(mode) = plan
+        .declared_modes()
+        .into_iter()
+        .find(|mode| !XLA_QUANT_MODES.contains(mode))
+    {
+        return Err(format!(
+            "quantization mode {mode} is not supported on the OpenXLA backend (it dequantizes \
+             affine, mxfp4 and nvfp4); use the MLX backend for this checkpoint"
+        ));
+    }
+    Ok(())
+}
+
+/// Read the quantization `config` declares and refuse what the OpenXLA backend
+/// cannot load. `config` is the object the family reader takes its fields
+/// from; [`QuantPlan::from_config`] also looks into its `text_config`.
+///
+/// `Ok(None)` for a floating-point checkpoint.
+pub(crate) fn parse_quantization(config: &Value) -> Result<Option<QuantConfig>, String> {
+    let Some(plan) = QuantPlan::from_config(config)? else {
+        return Ok(None);
+    };
+    refuse_unsupported(&plan)?;
+    Ok(QuantConfig::from_spec_plan(plan))
+}
+
+/// [`parse_quantization`] for a reader whose loaders are affine-only (the
+/// Gemma3n BF16 carriers and the vision towers): any other mode is refused
+/// by name instead of being decoded with the affine formula.
+pub(crate) fn parse_affine_quantization(
+    config: &Value,
+    what: &str,
+) -> Result<Option<QuantConfig>, String> {
+    let quant = parse_quantization(config)?;
+    if let Some(mode) = quant.as_ref().and_then(|q| {
+        q.plan()
+            .declared_modes()
+            .into_iter()
+            .find(|m| *m != QuantMode::Affine)
+    }) {
+        return Err(format!(
+            "{what} loads MLX affine weights only; quantization mode {mode} is not supported \
+             on the OpenXLA backend"
+        ));
+    }
+    Ok(quant)
+}
+
+/// Resolve every packed tensor the loader will read from the checkpoint's
+/// safetensors headers, before any weight loads, so an unsupported or
+/// inconsistent spec fails while the config is read rather than mid-upload.
+///
+/// Only the tensors `config`'s weight list names are checked: those are the
+/// ones the loader dequantizes, and an unrelated tower (vision, audio) may use
+/// its own packing.
+pub(crate) fn validate_checkpoint_quantization(
+    model_dir: &Path,
+    config: &Config,
+) -> Result<(), String> {
+    let Some(quant) = config.quantization.as_ref() else {
+        return Ok(());
+    };
+    // A config read without its weights (a unit fixture, or a directory being
+    // assembled) has nothing to resolve yet; the loader checks again per tensor.
+    if !model_dir.join("model.safetensors").is_file()
+        && !model_dir.join("model.safetensors.index.json").is_file()
+    {
+        return Ok(());
+    }
+    let header = checkpoint_header(super::recurrent_checkpoint::checkpoint_files(model_dir)?)?;
+    let mut seen = std::collections::HashSet::new();
+    for spec in crate::weights::weight_specs(config) {
+        let canonical = spec.tensor_name();
+        if !seen.insert(canonical.to_string()) {
+            continue;
+        }
+        let wrapped = format!("language_model.{canonical}");
+        let Some((name, (dtype, shape))) = [canonical, wrapped.as_str()]
+            .into_iter()
+            .find_map(|n| header.get(n).map(|t| (n, t)))
+        else {
+            continue;
+        };
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if dtype != "U32" {
+            continue;
+        }
+        let spec = resolve_header_tensor(quant.plan(), &header, prefix, shape)?;
+        if !XLA_QUANT_MODES.contains(&spec.mode) {
+            return Err(format!(
+                "{name} is {spec}, which the OpenXLA backend does not dequantize"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The dtype name and shape of every tensor in `files`, from each file's
+/// safetensors JSON header alone (the bounded, offset-checked reader the
+/// recurrent shape cross-check uses). The one header scan the quantization
+/// checks share, so no caller maps and parses whole shards for it.
+pub(crate) fn checkpoint_header(
+    files: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Result<HashMap<String, (String, Vec<usize>)>, String> {
+    let mut header = HashMap::new();
+    for file in files {
+        header.extend(super::recurrent_checkpoint::header_tensors(&file)?);
+    }
+    Ok(header)
+}
+
+/// [`QuantPlan::for_tensor`] for the packed weight `{prefix}.weight` of shape
+/// `shape`, with its companion tensors looked up in `header`, plus the MLX
+/// rule that a `.global_scale` sidecar must be declared by the config.
+pub(crate) fn resolve_header_tensor(
+    plan: &QuantPlan,
+    header: &HashMap<String, (String, Vec<usize>)>,
+    prefix: &str,
+    shape: &[usize],
+) -> Result<QuantSpec, String> {
+    let scales = format!("{prefix}.scales");
+    let (scales_dtype, scales_shape) = header
+        .get(&scales)
+        .ok_or_else(|| format!("{prefix}.weight is packed U32 but {scales} is missing"))?;
+    let has_biases = header.contains_key(&format!("{prefix}.biases"));
+    let spec = plan.for_tensor(
+        &format!("{prefix}.weight"),
+        shape,
+        scales_shape,
+        scales_dtype,
+        has_biases,
+    )?;
+    check_global_scale(
+        prefix,
+        spec,
+        header.contains_key(&format!("{prefix}.global_scale")),
+    )?;
+    Ok(spec)
+}
+
+/// A `.global_scale` sidecar and the config's `"global_scale": true` flag must
+/// agree, as the MLX loader requires: one without the other means the plane
+/// would be decoded off by the scale.
+pub(crate) fn check_global_scale(
+    prefix: &str,
+    spec: QuantSpec,
+    tensor_present: bool,
+) -> Result<(), String> {
+    match (spec.global_scale, tensor_present) {
+        (true, false) => Err(format!(
+            "{prefix}: config.json declares \"global_scale\": true, but {prefix}.global_scale \
+             is missing"
+        )),
+        (false, true) => Err(format!(
+            "{prefix}.global_scale is present, but config.json does not declare \
+             \"global_scale\": true for {prefix}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[path = "quant_plan_tests.rs"]
+mod tests;

@@ -27,12 +27,17 @@
 //!   `text_config` leaves implicit.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
-//! - [`quant`]: MLX quantization mode names and the runtime-free mode checks.
+//! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
+//!   checks, the block-float scalar decoders, and the per-tensor quantization
+//!   plan.
 //! - [`shard`]: the shard file-name rule for untrusted
 //!   `model.safetensors.index.json` files.
+//! - [`stop_tokens`]: per-family stop and chat turn-end tokens, resolved
+//!   through the checkpoint tokenizer.
 
 pub mod config;
 pub mod config_defaults;
 pub mod falcon_h1_layout;
 pub mod quant;
 pub mod shard;
+pub mod stop_tokens;
