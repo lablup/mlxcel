@@ -37,7 +37,7 @@
 /// writes (HF Mamba2 configs carry `"time_step_limit": [0.0, Infinity]`) with
 /// strings, so `serde_json` accepts the document. Text inside string literals
 /// is left alone. Returns `None` when there is nothing to replace.
-pub fn quote_non_finite_json(text: &str) -> Option<String> {
+pub(crate) fn quote_non_finite_json(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 16);
     let mut in_string = false;
     let mut escaped = false;
@@ -150,6 +150,18 @@ mod tests {
         assert_eq!(value["n"], 24);
         assert_eq!(value["time_step_limit"][1], "Infinity");
         assert!(parse_hf_config_json("{not json").is_err());
+    }
+
+    #[test]
+    fn tracked_parser_reports_whether_tokens_were_quoted() {
+        let (plain, quoted) = parse_hf_config_json_tracked(r#"{"n": 1}"#).unwrap();
+        assert_eq!(plain["n"], 1);
+        assert!(!quoted);
+        let (value, quoted) = parse_hf_config_json_tracked(r#"{"x": NaN}"#).unwrap();
+        assert_eq!(value["x"], "NaN");
+        assert!(quoted);
+        assert!(parse_hf_config_json_tracked("{not json").is_err());
+        assert!(parse_hf_config_json_tracked(r#"{"x": Infinity,"#).is_err());
     }
 
     #[test]

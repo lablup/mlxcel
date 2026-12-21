@@ -617,9 +617,8 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #      workspace root IS the `mlxcel` package, so a bare `cargo test` or
 #      `cargo clippy` resolves to `-p mlxcel` and never builds mlxcel-core,
 #      mlxcel-mlx-pin, mlxcel-model-spec, mlxcel-surgery or mlxcel-xla, let
-#      alone their test
-#      targets. 1754 tests
-#      were invisible on that basis, mlxcel-core's 1354 of them, and so was
+#      alone their test targets. 1754 tests were invisible on that basis,
+#      mlxcel-core's 1354 of them, and so was
 #      test-only lint debt: six clippy errors sat in mlxcel-xla's lib-test
 #      target while the root gate passed clean, and during #973 five
 #      `Debug`-bound compile errors in new mlxcel-core tests passed both of the

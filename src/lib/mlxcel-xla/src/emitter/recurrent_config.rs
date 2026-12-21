@@ -402,10 +402,10 @@ impl Config {
 // MLX path reads the same module.
 
 /// A JSON number, or one of the quoted non-finite tokens
-/// [`quote_non_finite_json`](mlxcel_model_spec::config::quote_non_finite_json) produces, or `null` for +inf.
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) produces, or `null` for +inf.
 /// A config float. Besides plain numbers this accepts the spellings HF uses
 /// for an unbounded limit: `null`, the bare `Infinity` token (quoted by
-/// [`quote_non_finite_json`](mlxcel_model_spec::config::quote_non_finite_json) before parsing), and transformers 5's
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) before parsing), and transformers 5's
 /// `{"__float__": "Infinity"}` object.
 pub(super) fn json_f32(value: &serde_json::Value, what: &str) -> Result<f32, String> {
     if let Some(inner) = value.as_object().and_then(|object| object.get("__float__")) {
