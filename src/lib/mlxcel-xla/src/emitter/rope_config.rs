@@ -193,7 +193,7 @@ fn yarn_from_json(scaling: &Value, ctx: &RopeContext<'_>) -> Result<RopeScaling,
     let beta = |key: &str, default: f64| -> Result<f64, String> {
         match optional_number(scaling, SCHEME, key)? {
             None => Ok(default),
-            Some(value) if value == 0.0 => Ok(default),
+            Some(0.0) => Ok(default),
             Some(value) => positive(SCHEME, key, value),
         }
     };
