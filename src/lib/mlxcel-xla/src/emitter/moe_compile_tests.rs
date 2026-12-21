@@ -122,11 +122,8 @@ fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
         let config = fixture_config(json, packed);
         assert!(config.has_softmax_moe(), "{name} is a softmax MoE");
         assert_eq!(config.packed_expert_bank(), packed, "{name} bank layout");
-        let dir = std::env::temp_dir().join(format!(
-            "mlxcel-moe-f16-{device}-{name}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create the scratch directory");
+        let scratch = tempfile::tempdir().expect("create the scratch directory");
+        let dir = scratch.path();
         // The GPU default precision; local-task defaults to F32, which never
         // hit the failure, so both targets compile the F16 graphs.
         let precision = Precision::F16;
@@ -143,11 +140,10 @@ fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
             ("prefill", emit_prefill_with(&config, true, precision)),
         ];
         for (tag, mlir) in graphs {
-            if let Err(head) = compile(compiler, device, &dir, tag, &mlir) {
+            if let Err(head) = compile(compiler, device, dir, tag, &mlir) {
                 failures.push(format!("{device} {name} {tag}:\n{head}"));
             }
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
     failures
 }
