@@ -5695,6 +5695,7 @@ fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
 /// other rows in the batch (each is its own mma column), which the last check
 /// compares against eight rows. Nine rows is past the kernel and goes to
 /// cuBLAS, held to the same bound.
+#[cfg(feature = "cuda")]
 #[test]
 fn skinny_matmul_rows_match_f32_reference() {
     random_seed(3652);

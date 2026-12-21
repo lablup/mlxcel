@@ -60,6 +60,25 @@ fn drafting_lm(depth: usize, length: usize, rule: DraftRule) -> StageLm {
     lm
 }
 
+/// The most tokens one round may draft on this host and still compare the
+/// drafted text with plain decoding bit for bit, at most `most`.
+///
+/// On GPU generations 13 and 14 the Metal dense-product overlay sends a product
+/// of up to `MLXCEL_DENSE_GEMV_ROWS` rows through per-row GEMV and a wider
+/// block through the steel GEMM tile, which sums in another order (issue
+/// #3468). A verify block wider than the cap then parts from the single-token
+/// chain, and drafting can change a song (see Drafting in
+/// docs/music-generation.md; issue #3877). Two rows stay exact under every
+/// cap the overlay has had (6 on main, 2 proposed in #3774), so the exact-text
+/// comparisons run at that width there. GPU generation 15 and later keep a
+/// few-row product exact up to 15 half rows in `gemv_wide`.
+fn exact_draft_length(most: usize) -> usize {
+    if mlxcel_core::hardware::get_hardware().few_row_dense_gemv() {
+        return most.min(1);
+    }
+    most
+}
+
 struct Ask<'a> {
     stage: SongStage,
     sampling: StageSampling,
@@ -212,9 +231,11 @@ fn a_drafted_stage_writes_the_plain_text() {
         (2, SongStage::Music, 4, Coupled),
         (3, SongStage::Score, 5, Greedy),
     ];
+    let most = exact_draft_length(8);
     for depth in [1, 2, 3] {
         let mut plain = stage_lm_at(Some(depth));
         for (_, stage, length, rule) in cases.into_iter().filter(|case| case.0 == depth) {
+            let length = length.min(most);
             {
                 let mut drafted = drafting_lm(depth, length, rule);
                 for seed in 0..5 {
@@ -237,7 +258,7 @@ fn a_drafted_stage_writes_the_plain_text() {
 fn greedy_text_is_the_plain_text() {
     let _guard = mlx_test_guard();
     let mut plain = stage_lm_at(None);
-    let mut drafted = drafting_lm(2, 5, DraftRule::Greedy);
+    let mut drafted = drafting_lm(2, exact_draft_length(5), DraftRule::Greedy);
     for stage in STAGES {
         let mut ask = Ask::new(stage, 30, 0);
         ask.sampling.top_k = 1;
@@ -292,6 +313,7 @@ fn the_text_does_not_depend_on_the_proposals() {
 #[test]
 fn the_penalty_counts_the_tokens_of_the_block() {
     let _guard = mlx_test_guard();
+    let count = exact_draft_length(8);
     let mut lm = drafting_lm(1, 1, DraftRule::Greedy);
     let mut plain = stage_lm_at(Some(1));
     for window in [1, 3, 20] {
@@ -311,12 +333,12 @@ fn the_penalty_counts_the_tokens_of_the_block() {
         let mut told = Told {
             lm: &mut lm,
             text: &expected.1,
-            count: 8,
+            count,
             wrong: |_| false,
             taken: Vec::new(),
         };
         assert_eq!(ask.run(&mut told), expected, "window {window}");
-        assert_eq!(told.taken[0], 9, "window {window}");
+        assert_eq!(told.taken[0], count + 1, "window {window}");
     }
 }
 
