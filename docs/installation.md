@@ -1763,8 +1763,8 @@ that `release.yml` runs, which would start compiling the default-off
 
 Each member builds at the feature set the root selects. `mlxcel-core` resolves
 to `metal` and `accelerate` through the root package's forwarding, so there is
-one build of it shared by every member. `mlxcel-mlx-pin`, `mlxcel-surgery` and
-`mlxcel-xla` resolve to their empty defaults; in particular `mlxcel-xla`'s
+one build of it shared by every member. `mlxcel-mlx-pin`, `mlxcel-model-spec`,
+`mlxcel-surgery` and `mlxcel-xla` resolve to their empty defaults; in particular `mlxcel-xla`'s
 `iree` feature stays off, so its build script skips the native shim and the gate
 needs no IREE distribution. The code behind `iree`, `diagnostics` and
 `micro-oracle` is still outside the gate for that reason, and needs a local IREE
@@ -1772,7 +1772,10 @@ dist to check (see `scripts/iree/setup-macos.sh`). `mlxcel-mlx-pin` is a leaf
 with no production role, holding the unit tests for the MLX-pin logic in
 `mlxcel-core/build_support/mlx_pin.rs`; it deliberately does not depend on
 `mlxcel-core`, so `cargo test -p mlxcel-mlx-pin` runs in seconds instead of
-triggering an MLX C++ build.
+triggering an MLX C++ build. `mlxcel-model-spec` is the other MLX-free leaf: the
+backend-neutral model facts (config readers, HF defaults, quantization mode
+names, the shard-name rule) that `mlxcel-core`, the root crate and `mlxcel-xla`
+all read (#4203).
 
 `make verify-test-cuda` (#1048) says `--workspace` for the same reason and
 resolves the same way, with `cuda` in place of `metal,accelerate`. Pulling in
@@ -1786,8 +1789,8 @@ gated on macOS and nowhere else. `mlxcel-mlx-pin` does not depend on
 `mlxcel-core` at all and costs the run seconds.
 
 `make verify-test` also passes `--no-fail-fast`, which matters only now that
-the run covers five members: without it the first failing test binary ends the
-run and hides the other four behind whatever failed first. Cargo still exits
+the run covers six members: without it the first failing test binary ends the
+run and hides the other five behind whatever failed first. Cargo still exits
 non-zero, so the gate is no weaker for it. `make verify-test-cuda` passes it
 too.
 

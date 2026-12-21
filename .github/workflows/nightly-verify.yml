@@ -58,12 +58,12 @@
 #
 # WHICH MEMBERS IT COVERS
 #
-# All five, as of #1007 and #1047, because `verify-clippy` and `verify-test`
+# All six, as of #1007 and #1047, because `verify-clippy` and `verify-test`
 # now pass `--workspace`. They did not before, and the omission was not a small
 # one: the workspace root is itself the `mlxcel` package, so a bare `cargo test`
 # there resolves to `-p mlxcel` and never builds mlxcel-core, mlxcel-mlx-pin,
-# mlxcel-surgery or mlxcel-xla at all. This job was running 5238 of the 6992
-# tests in the repository and calling that the suite. mlxcel-core held 1354 of
+# mlxcel-model-spec, mlxcel-surgery or mlxcel-xla at all. This job was running
+# 5238 of the 6992 tests in the repository and calling that the suite. mlxcel-core held 1354 of
 # the missing ones and is the crate with the MLX `cxx` bridge, layers.rs, the
 # KV cache and the quantization loaders.
 #
@@ -78,8 +78,8 @@
 # Feature resolution across the members is not a complication here.
 # mlxcel-core resolves to metal + accelerate through the root package's
 # forwarding, so one build of it serves every member. mlxcel-mlx-pin,
-# mlxcel-surgery and mlxcel-xla resolve to their empty defaults, which matters
-# most for mlxcel-xla: its `iree` feature stays off, its build script skips the
+# mlxcel-model-spec, mlxcel-surgery and mlxcel-xla resolve to their empty
+# defaults, which matters most for mlxcel-xla: its `iree` feature stays off, its build script skips the
 # native shim, and this job therefore needs no IREE distribution. The code
 # behind `iree`, `diagnostics` and `micro-oracle` stays outside the gate for
 # the same reason. mlxcel-mlx-pin (#1047) adds nothing measurable to the

@@ -2263,6 +2263,7 @@ dependencies = [
  "mime_guess",
  "minijinja",
  "mlxcel-core",
+ "mlxcel-model-spec",
  "mlxcel-surgery",
  "mlxcel-xla",
  "path-clean",
@@ -2310,6 +2311,7 @@ dependencies = [
  "dirs 7.0.0",
  "libc",
  "libm",
+ "mlxcel-model-spec",
  "postcard",
  "serde",
  "serde_json",
@@ -2327,6 +2329,13 @@ name = "mlxcel-mlx-pin"
 version = "0.10.0-beta.2"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "mlxcel-model-spec"
+version = "0.10.0-beta.2"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -2351,6 +2360,7 @@ dependencies = [
  "cc",
  "memmap2",
  "mlxcel-core",
+ "mlxcel-model-spec",
  "safetensors",
  "serde",
  "serde_json",

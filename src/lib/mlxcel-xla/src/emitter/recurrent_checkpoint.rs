@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use super::config::{Config, ExpertAct, MoeScoring, QuantConfig, SsmKind, WeightScheme};
 use crate::shard_path::index_shard_path;
-use mlxcel_core::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
+use mlxcel_model_spec::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
 
 /// Largest safetensors header this check reads (the format caps it at 100 MB).
 const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;

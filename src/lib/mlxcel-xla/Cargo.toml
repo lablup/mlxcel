@@ -48,6 +48,9 @@ micro-oracle = ["iree"]
 # contract to a leaf crate so the non-MLX backend does not compile MLX. The
 # default build is unaffected either way (this crate is off unless `xla-backend`).
 mlxcel-core = { path = "../mlxcel-core" }
+# Backend-neutral model facts shared with the MLX path (#4203): config parsing,
+# HF defaults, the Falcon-H1 layout and the shard-name rule.
+mlxcel-model-spec = { path = "../mlxcel-model-spec" }
 
 # Weight loading (bf16 safetensors -> f32). Only pulled in under the `iree`
 # feature, where the session uploads the real weights to the device.
