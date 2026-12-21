@@ -36,16 +36,19 @@ function visibleByTestId(page: Page, testId: string) {
   return page.locator(`[data-testid="${testId}"]:visible`).first();
 }
 
-async function openNavigationIfNeeded(page: Page, testId: string): Promise<void> {
-  if ((await visibleByTestId(page, testId).count()) > 0) return;
+async function openNavigationIfNeeded(page: Page, testId: string): Promise<boolean> {
+  if ((await visibleByTestId(page, testId).count()) > 0) return false;
   await page.getByRole('button', { name: /navigation|내비게이션/i }).click();
   await expect(visibleByTestId(page, testId)).toBeVisible();
+  return true;
 }
 
 async function navigate(page: Page, testId: string, expectedHash: RegExp): Promise<void> {
-  await openNavigationIfNeeded(page, testId);
+  const opened = await openNavigationIfNeeded(page, testId);
   await visibleByTestId(page, testId).click();
   await expect(page).toHaveURL(expectedHash);
+  // Let the sheet finish closing before the next step types into the page behind it.
+  if (opened) await expect(page.getByTestId('mobile-nav-sheet')).toBeHidden();
 }
 
 for (const variant of engineVariants) {

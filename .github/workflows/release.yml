@@ -150,7 +150,7 @@ jobs:
           node-version: '26.5.1'
       - name: Install pnpm
         if: steps.layout.outputs.generated == 'true'
-        run: npm install --global pnpm@12.29.0
+        run: npm install --global pnpm@12.30.1
       - name: Install WebUI dependencies
         if: steps.layout.outputs.generated == 'true'
         run: pnpm --dir webui install --frozen-lockfile
