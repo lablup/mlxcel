@@ -41,6 +41,10 @@
 //! - `d1_lfm3`: the LiquidAI d1 checkpoints on LFM3 (`lfm3_vl` and
 //!   `lfm3_omni` with `D1Model`): set attention over packed questions, read
 //!   at the option tokens of the tied head.
+//! - `nemotron_decision*`: the NVIDIA Nemotron 3.5 Decision scorer
+//!   (`ministral3` with `NemotronForDecision`): one bidirectional Ministral 3
+//!   read per question, read at the option codes of the untied head; the
+//!   checkpoint's template and plain-text control-token encoding.
 //! - `head_layers`, `marker_head`: head building blocks shared across
 //!   families (linear, GELU, masked multi-head attention; the pre-norm
 //!   marker decision head and its calibration).
@@ -71,6 +75,7 @@
 //! thread or the `mlxcel decide` main thread.
 
 pub mod answer;
+pub(crate) mod cancel;
 pub(crate) mod clef;
 pub(crate) mod clef_head;
 mod clef_layers;
@@ -90,6 +95,10 @@ pub(crate) mod laya_sequence;
 pub mod loader;
 pub(crate) mod marker_head;
 pub mod media;
+pub(crate) mod nemotron_decision;
+pub(crate) mod nemotron_decision_prompt;
+mod nemotron_decision_questions;
+pub(crate) mod nemotron_decision_settings;
 pub mod validate;
 
 #[cfg(test)]
@@ -135,10 +144,19 @@ mod laya_tests;
 #[path = "laya_parity_tests.rs"]
 mod laya_parity_tests;
 
+#[cfg(test)]
+#[path = "nemotron_decision_tests.rs"]
+mod nemotron_decision_tests;
+
+#[cfg(test)]
+#[path = "nemotron_decision_parity_tests.rs"]
+mod nemotron_decision_parity_tests;
+
 use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub use answer::Answer;
+pub(crate) use cancel::{cancellation_requested, with_cancellation};
 pub use loader::{DecisionKind, LoadedDecisionModel, detect_decision_kind, load_decision_model};
 pub use validate::{MediaPresence, validate_question_structure, validate_questions};
 

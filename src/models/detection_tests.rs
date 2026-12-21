@@ -2032,6 +2032,63 @@ fn ministral3_model_is_embedding_only_when_not_causal() {
     assert_eq!(causal, ModelType::Ministral3);
 }
 
+/// Nemotron 3.5 Decision declares `ministral3` too: both exports (the BF16
+/// one with `auto_map`, the NVFP4 one with the architecture alone) are
+/// refused with the decision entry points, while Nemotron-3-Embed and the
+/// plain generator keep their routes (#4162).
+#[test]
+fn nemotron_decision_is_refused_with_the_decision_entry_points() {
+    let bf16 = json!({
+        "model_type": "ministral3",
+        "architectures": ["NemotronForDecision"],
+        "auto_map": {"AutoModel": "modeling_nemotron_decision.NemotronForDecision"},
+        "is_causal": false,
+        "hidden_size": 8
+    });
+    let nvfp4 = json!({
+        "model_type": "ministral3",
+        "architectures": ["NemotronForDecision"],
+        "is_causal": false,
+        "hidden_size": 8
+    });
+    for (name, config) in [
+        ("nemotron_decision_bf16", bf16),
+        ("nemotron_decision_nvfp4", nvfp4),
+    ] {
+        let error = detect_layout(name, &config, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "nemotron_decision is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model`"
+            ),
+            "{name}: {error}"
+        );
+    }
+
+    let embed = detect_layout(
+        "nemotron_embed_still_embeds",
+        &json!({
+            "model_type": "ministral3",
+            "architectures": ["Ministral3Model"],
+            "is_causal": false,
+            "hidden_size": 8
+        }),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(embed, ModelType::Ministral3Embedding);
+    let generator = detect_layout(
+        "ministral3_still_generates",
+        &json!({
+            "model_type": "ministral3",
+            "architectures": ["Ministral3ForCausalLM"],
+            "hidden_size": 8
+        }),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(generator, ModelType::Ministral3);
+}
+
 #[test]
 fn modules_json_pooling_entry_routes_qwen3_to_qwen3_embedding() {
     let detected = detect_layout(
