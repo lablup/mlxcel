@@ -49,6 +49,10 @@ pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use mlxcel_model_spec::config::parse_hf_config_json_tracked;
 
+/// The largest MoE top-k whose multi-row decode keeps aggressive fusion
+/// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
+pub const FUSED_MULTI_ROW_TOP_K: usize = 6;
+
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
 /// in `inv_freq` and in the attention factor that scales the cos/sin tables.
@@ -937,6 +941,21 @@ impl Config {
                 MoeScoring::Softmax | MoeScoring::SoftmaxCorrected
             )
         })
+    }
+
+    /// Whether a decode graph of `rows` rows must compile without IREE's
+    /// aggressive fusion because its MoE routes more than
+    /// [`FUSED_MULTI_ROW_TOP_K`] experts per token (issue #4196). The routers
+    /// pick their top-k with one argmax-and-mask step per expert; with two or
+    /// more rows and aggressive fusion, the CUDA compile time of that chain
+    /// grows without bound in k (see `decode_compile_flags` in `iree.rs`).
+    #[must_use]
+    pub fn multi_row_decode_needs_default_fusion(&self, rows: usize) -> bool {
+        rows > 1
+            && self
+                .moe
+                .as_ref()
+                .is_some_and(|moe| moe.top_k > FUSED_MULTI_ROW_TOP_K)
     }
 
     /// Hard-coded Llama-3.2-1B-Instruct values (config.json of the spike model).

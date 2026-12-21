@@ -1751,10 +1751,22 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// (IREE 3.12.0rc20260721). The Jamba, Qwen2-MoE and OLMoE ragged decode goldens
 /// all fail that way with the flag and compile without it. Sigmoid routing
 /// (#3411) already uses a single-result argmax and keeps the flag.
-fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
+///
+/// issue #4196: a multi-row decode (the ragged continuous-batching graph)
+/// whose MoE routes more than six experts per token stays on the defaults as
+/// well ([`Config::multi_row_decode_needs_default_fusion`]). The routers pick their top-k with one
+/// argmax-and-mask step per expert, and with aggressive fusion and two or more
+/// rows iree-compile's CUDA compile time grows without bound in k. On the
+/// GLM-4.5-Air graph (3 layers, 128 experts) at top-k 8 or 7 it did not finish
+/// in 170 s at any batch of 2 to 8, where top-k 6 compiles in 10 s at batch 8
+/// and the default flags compile every case in about 6 s (IREE 3.14.0). The
+/// single-row decode compiles in 2 s at top-k 8 and keeps the flag.
+fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
+        RuntimeConfig::Dense(config)
+            if config.multi_row_decode_needs_default_fusion(decode_rows) => {}
         RuntimeConfig::Dense(_) => decode_flags.push(AGGRESSIVE_FUSION_FLAG.to_string()),
         RuntimeConfig::Gemma3n(_) => {}
     }
@@ -1799,6 +1811,7 @@ fn compile_bundle(
     prefill_embeddings_deepstack: Option<(&str, &str)>,
     decode_mlir: &str,
     decode_tag: &str,
+    decode_rows: usize,
 ) -> Result<CompiledBundle, String> {
     let iree_compile = iree_compile_bin()?;
     if !iree_compile.exists() {
@@ -1809,7 +1822,7 @@ fn compile_bundle(
     }
     let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Vmfb)?;
     let flags = bundle_compile_flags(device, cfg, gemma3n_qmv || native_cuda_ptx, &cache)?;
-    let decode_flags = decode_compile_flags(cfg, &flags);
+    let decode_flags = decode_compile_flags(cfg, decode_rows, &flags);
     let pre = compile_one(
         &iree_compile,
         prefill_mlir,
@@ -1939,6 +1952,7 @@ fn compile_vmfbs(
             .map(|mlir| (mlir, "prefill_embeddings_deepstack")),
         &decode,
         "decode",
+        1,
     )
 }
 
@@ -4224,6 +4238,7 @@ impl IreeRaggedLlama {
                 .map(|mlir| (mlir, "prefill_embeddings_deepstack_logits")),
             &decode_mlir,
             &format!("decode_ragged_logits_b{b_max}"),
+            b_max,
         )?;
         report_load_timing("ragged-compile", compile_started);
         #[cfg(feature = "diagnostics")]

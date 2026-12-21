@@ -290,3 +290,23 @@ fn ernie_correction_bias_is_adopted_from_the_checkpoint() {
     let err = scoring(&[bias(1)]).expect_err("partial bias refused");
     assert!(err.contains("on 1 of its 2 MoE layers"), "{err}");
 }
+
+/// Issue #4196: a multi-row decode whose MoE routes more than six experts per
+/// token compiles without aggressive fusion; its single-row decode, a top-6
+/// MoE and a dense model keep it.
+#[test]
+fn wide_top_k_multi_row_decode_needs_default_fusion() {
+    let with_top_k = |k: usize| {
+        let mut c = parse(GLM);
+        c.moe.as_mut().unwrap().top_k = k;
+        c
+    };
+    for (k, rows, defaults) in [(8, 1, false), (8, 2, true), (7, 4, true), (6, 8, false)] {
+        assert_eq!(
+            with_top_k(k).multi_row_decode_needs_default_fusion(rows),
+            defaults,
+            "top-{k} x {rows} rows"
+        );
+    }
+    assert!(!Config::llama_3_2_1b().multi_row_decode_needs_default_fusion(8));
+}
