@@ -1977,6 +1977,28 @@ impl Builder {
 
     // --- dot_general -------------------------------------------------------
 
+    /// The operand `x` as [`Self::dot_general`] contracts it: converted to the
+    /// narrow dot type when the graph precision demotes matmuls and `x` is f32,
+    /// otherwise `x` itself (no op emitted). `dot_general` demotes each operand
+    /// through this, so a caller that feeds one value to several contractions
+    /// can demote it once up front and pass the narrow value instead.
+    ///
+    /// That matters when the value also reaches a dot through a reshape or a
+    /// broadcast (issue #4189): the single-token MoE decode reshapes the hidden
+    /// `[H] -> [1, H]`, then converts it once for the router dot and again
+    /// after a `[1, H] -> [E, 1, H]` broadcast for the expert dots. IREE folds
+    /// the convert of the broadcast and drops the unit dim, leaving an
+    /// `unrealized_conversion_cast` chain `tensor<1xHxf32> -> tensor<1xHxf16> ->
+    /// tensor<Hxf16>` that fails with "failed to legalize unresolved source
+    /// materialization". Converting once and broadcasting the f16 value
+    /// compiles, and is exact: a convert commutes with a broadcast or reshape.
+    pub fn dot_operand(&mut self, x: &Val) -> Val {
+        match self.precision.dot_elt() {
+            Some(elt) if x.ty.elt == "f32" => self.convert(x, elt),
+            _ => x.clone(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dot_general(
         &mut self,
@@ -1991,24 +2013,9 @@ impl Builder {
         // Low-precision mode: demote the f32 contraction inputs to the narrow
         // type, keeping the f32 accumulate + output (`ty` below stays f32). Only
         // matmuls change; norm/softmax/RoPE stay f32. No-op under `Precision::F32`.
-        let lhs_demoted;
-        let rhs_demoted;
-        let (lhs, rhs) = match self.precision.dot_elt() {
-            Some(elt) => {
-                lhs_demoted = if lhs.ty.elt == "f32" {
-                    self.convert(lhs, elt)
-                } else {
-                    lhs.clone()
-                };
-                rhs_demoted = if rhs.ty.elt == "f32" {
-                    self.convert(rhs, elt)
-                } else {
-                    rhs.clone()
-                };
-                (&lhs_demoted, &rhs_demoted)
-            }
-            None => (lhs, rhs),
-        };
+        let lhs = self.dot_operand(lhs);
+        let rhs = self.dot_operand(rhs);
+        let (lhs, rhs) = (&lhs, &rhs);
         let ty = Ty::new(out_shape, "f32");
         let r = self.fresh();
         let batch = if lhs_batch.is_empty() && rhs_batch.is_empty() {
