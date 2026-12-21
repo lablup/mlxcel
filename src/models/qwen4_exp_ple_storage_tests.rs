@@ -401,6 +401,56 @@ fn a_view_drops_the_table_keys_from_its_index_and_accounts_for_only_the_cache() 
 }
 
 #[test]
+fn a_footprint_index_naming_a_path_outside_the_model_is_refused() {
+    let root = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    write_checkpoint(source.path(), Quant::Affine(4));
+    let view_path = root.path().join("view");
+    std::fs::create_dir(&view_path).unwrap();
+    let view = &view_path;
+    prepare_external_ple_model(
+        source.path(),
+        view,
+        &PrepareOptions {
+            layout: PrepareLayout::Interleaved,
+            cache_rows: 0,
+        },
+    )
+    .unwrap();
+    assert!(external_ple_footprint(view).is_some());
+    // A readable shard at each non-plain target: the old reader followed the
+    // index out of the model directory and summed it, the fixed one refuses.
+    let shard = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let header = serde_json::json!({
+            "model.other.weight": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}
+        });
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = (bytes.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&bytes);
+        out.extend_from_slice(&[0u8; 4]);
+        std::fs::write(path, out).unwrap();
+    };
+    let index_path = view.join("model.safetensors.index.json");
+    let original = std::fs::read(&index_path).unwrap();
+    for bad in ["../outside.safetensors", "sub/x.safetensors"] {
+        let target = view.join(bad);
+        shard(&target);
+        let mut index: Value = serde_json::from_slice(&original).unwrap();
+        index["weight_map"]["model.other.weight"] = json!(bad);
+        std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(external_ple_footprint(view).is_none(), "{bad}");
+    }
+    for bad in ["/etc/passwd", "."] {
+        let mut index: Value = serde_json::from_slice(&original).unwrap();
+        index["weight_map"]["model.other.weight"] = json!(bad);
+        std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+        assert!(external_ple_footprint(view).is_none(), "{bad}");
+    }
+    std::fs::write(&index_path, &original).unwrap();
+}
+
+#[test]
 fn the_helper_refuses_a_non_empty_target_and_a_checkpoint_without_a_table() {
     let source = TempDir::new().unwrap();
     write_checkpoint(source.path(), Quant::Affine(4));

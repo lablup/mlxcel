@@ -320,12 +320,22 @@ fn gathering_out_of_range_ids_clamps_instead_of_panicking() {
 
 #[test]
 fn a_shard_name_that_escapes_the_model_directory_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("model.safetensors.index.json"),
-        r#"{"weight_map":{"model.layers.1.engram.embed.weight":"../escape.safetensors"}}"#,
-    )
-    .expect("write index");
-    let err = open_raw(dir.path()).expect_err("traversal must fail");
-    assert!(err.contains("escapes the model directory"), "{err}");
+    for bad in [
+        "../escape.safetensors",
+        "sub/x.safetensors",
+        ".",
+        "/etc/passwd",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = serde_json::json!({
+            "weight_map": {"model.layers.1.engram.embed.weight": bad}
+        });
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).expect("json"),
+        )
+        .expect("write index");
+        let err = open_raw(dir.path()).expect_err("a non-plain shard must fail");
+        assert!(err.contains("escapes the model directory"), "{bad}: {err}");
+    }
 }
