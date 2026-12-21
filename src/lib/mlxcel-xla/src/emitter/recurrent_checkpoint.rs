@@ -555,7 +555,7 @@ impl Config {
             // torch `[C, 1, K]`, or the MLX conversion's `[C, K, 1]` (same bytes).
             let conv = format!("{m}conv1d.weight");
             let conv_shape = shape(&conv)?.as_slice();
-            let ok = conv_shape == [cd, 1, k] || conv_shape == [cd, k, 1];
+            let ok = mlxcel_model_spec::layout::is_depthwise_conv_shape(conv_shape, cd, k);
             expect(&conv, ok, format!("[{cd}, 1, {k}]"))?;
             // The bytes agree, but the muP contract does not: Falcon-H1 reads
             // the orientation below to tell which factors are folded (#3806).
@@ -645,10 +645,15 @@ impl Config {
             shapes.extend(header_shapes(&file)?);
         }
         let scheme = crate::weight_names::scheme_names(self.weight_scheme);
+        // The checkpoint may nest the language model under another root
+        // (`language_model.model.*`, #4191); resolve it once from the headers.
+        let root = crate::checkpoint_root::CheckpointRoot::resolve(self.weight_scheme, &|name| {
+            shapes.contains_key(name)
+        })?;
         let li = (0..self.n_layers)
             .find(|&i| self.layer_mixer(i) == super::recurrent_config::MixerKind::GatedDelta)
             .ok_or("a delta config declares no linear_attention layer")?;
-        let p = format!("{}{li}.", scheme.layer_stem);
+        let p = root.name(&format!("{}{li}.", scheme.layer_stem));
         let m = format!("{p}linear_attn.");
         let h = self.hidden;
         let (key_dim, value_dim, conv_dim) = (delta.key_dim(), delta.value_dim(), delta.conv_dim());
@@ -689,11 +694,20 @@ impl Config {
             proj(format!("{m}in_proj_b.weight"), delta.n_v_heads, h)?;
             proj(format!("{m}in_proj_a.weight"), delta.n_v_heads, h)?;
         }
+        // torch `[C, 1, K]` or the MLX conversion's `[C, K, 1]` (same bytes,
+        // #4191); the upload reshapes the MLX one to the graph's layout.
         let conv_name = format!("{m}conv1d.weight");
         expect(
             &conv_name,
-            shape(&conv_name)?.as_slice() == [conv_dim, 1, delta.conv_kernel],
-            format!("[{conv_dim}, 1, {}]", delta.conv_kernel),
+            mlxcel_model_spec::layout::is_depthwise_conv_shape(
+                shape(&conv_name)?,
+                conv_dim,
+                delta.conv_kernel,
+            ),
+            format!(
+                "[{conv_dim}, 1, {k}] or [{conv_dim}, {k}, 1]",
+                k = delta.conv_kernel
+            ),
         )?;
         for (name, len) in [
             (format!("{m}dt_bias"), delta.n_v_heads),
@@ -721,7 +735,7 @@ impl Config {
         }
         // A full-attention layer's projections (the q gate doubles `q_proj`).
         if let Some(ai) = (0..self.n_layers).find(|&i| self.layer_mixer(i).has_attention()) {
-            let ap = format!("{}{ai}.", scheme.layer_stem);
+            let ap = root.name(&format!("{}{ai}.", scheme.layer_stem));
             let d = self.head_dim;
             let q_width = if self.q_gate {
                 2 * self.n_q * d
@@ -739,6 +753,35 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Read a gated-delta (Qwen3-Next / Qwen3.5) checkpoint's norm convention
+/// (#4191). The raw Hugging Face export stores every RMSNorm weight as an
+/// offset from one, applied as `(1 + w)`; an mlx-lm / mlx-vlm conversion has
+/// already added the one, so its norms are plain `w`. The conversion moves the
+/// conv1d out of the PyTorch layout in the same pass, which is the signal the
+/// MLX sanitize reads (`mlxcel_model_spec::layout::is_raw_conv1d_layout`).
+pub(crate) fn adopt_delta_norm_layout(config: &mut Config, model_dir: &Path) -> Result<(), String> {
+    if config.delta.is_none() || !config.norm_one_plus {
+        return Ok(());
+    }
+    let mut raw = false;
+    let mut convs = 0usize;
+    for file in checkpoint_files(model_dir)? {
+        for (name, shape) in header_shapes(&file)? {
+            if name.ends_with("linear_attn.conv1d.weight") {
+                convs += 1;
+                raw |= mlxcel_model_spec::layout::is_raw_conv1d_layout(&shape);
+            }
+        }
+    }
+    if convs > 0 && !raw {
+        config.norm_one_plus = false;
+        if let Some(qk) = config.qk_norm.as_mut() {
+            qk.one_plus = false;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -260,6 +260,14 @@ not fuse the in-graph dequant into the matmul on CUDA, so it regresses throughpu
 (see "int8 packed dequant on GB10 / CUDA" below). This is a transferable,
 correctness-first lever; it does not close the gap to MLX (see the perf note above).
 
+### Checkpoint layouts (issue #4191)
+
+The weight upload addresses every shard of a checkpoint by tensor name (`src/checkpoint_shards.rs`), so a tensor and its quantization companions may sit in different shards (`olmo-3.1-32b-think-4bit` stores `up_proj.biases` in a later shard than the `.weight` and `.scales`). A name stored in two shards is refused when a graph weight reads it.
+
+Checkpoints that store MoE experts one tensor each (stock Mixtral `experts.{e}.{w1,w3,w2}` and Qwen1.5-MoE `experts.{e}.{gate,up,down}_proj`) load too: the upload stacks the per-expert tensors into the `[experts, ...]` bank the graph takes, in index order. Every expert must share one dtype and shape, the count must match the config, and a per-expert tensor stored in two shards is refused. The names come from `mlxcel_model_spec::expert_layout`, the rule the MLX loader stacks with.
+
+A checkpoint that nests a family's tensors under another root resolves once per checkpoint (`src/checkpoint_root.rs`, rules in `mlxcel_model_spec::tensor_names`): Qwen3.5 text under `model.language_model.`, `language_model.model.` (mlx-vlm) or bare `model.`, and Gemma 3n audio under `model.` or at the top level. A checkpoint under none of the known roots, or under two, fails naming the probe tensor.
+
 ### Prefill from embeddings
 
 The emitter exposes a second, non-overloaded StableHLO module named
@@ -757,6 +765,8 @@ upstream fused quantized-matmul, rather than forcing an int8-beats-f16 win in-tr
 |------|---------|
 | `src/lib.rs` | `XlaInferenceSession`: the single-sequence `InferenceSession` impl + greedy drive loop. |
 | `src/iree.rs` | (feature `iree`) FFI to the shim; `IreeLlama` (single-seq) and `IreeRaggedLlama` (batched) load weights, compile + run the graphs. |
+| `src/checkpoint_shards.rs` | (feature `iree`) `Shards`: every shard mapped once and indexed by tensor name, with per-expert restacking (#4191). |
+| `src/checkpoint_root.rs` | `CheckpointRoot`: the per-family wrapper root a checkpoint uses, resolved once with the shared `mlxcel_model_spec::tensor_names` rule (#4191). |
 | `src/batch.rs` | (feature `iree`) `XlaBatchEngine`: the continuous-batching engine (slots + queue + admit/decode/evict) and `XlaReferenceEngine` (single-seq reference for validation). The backend-neutral `Scheduler` bookkeeping is unit-tested without IREE. |
 | `src/validation.rs` | (issue #496) Reusable per-architecture structural harness: the `ArchFixture` registry + `check_arch` byte-exact golden gate + `emit_graphs` freeze primitive. Pure Rust; runs under `cargo test`. The execution tier lives in `scripts/xla/validate_arch.sh` + `spike/openxla/oracle_continuation.py`. |
 | `csrc/xla_iree.c` | C shim over the IREE runtime C API (one session, resident weights, threaded KV; single-seq `prefill`/`decode` plus the ragged `prefill_slot`/`decode_ragged` with a device-side per-slot KV write). |

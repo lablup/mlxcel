@@ -204,7 +204,8 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    XLA_QUANT_MODES, check_global_scale, checkpoint_header, resolve_header_tensor,
+    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
+    resolve_header_tensor,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
