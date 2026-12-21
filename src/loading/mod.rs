@@ -50,6 +50,7 @@ pub(crate) mod muse_glimmer_fractional_q4;
 pub(crate) mod muse_glimmer_vision_packed;
 pub(crate) mod nonstandard;
 pub(crate) mod special;
+mod stop_tokens;
 mod vlm;
 
 use self::config_backed::{
@@ -640,7 +641,9 @@ pub fn read_generation_config_defaults(model_dir: &Path) -> GenerationConfigDefa
 /// integer or an array of integers. Tokenizer configs that declare only an
 /// `eos_token` string are resolved through `added_tokens_decoder`, or through
 /// the `added_tokens` of `tokenizer.json` when that table is absent or does
-/// not list the token. Returns an empty vec if no source declares an id.
+/// not list the token. The family's turn-end tokens from the shared stop table
+/// (`mlxcel_model_spec::stop_tokens`, #4190) follow, resolved through the
+/// tokenizer. Returns an empty vec if no source declares an id.
 pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
     let model_dir = resolve_model_dir(model_dir);
     let mut ids = read_generation_config_defaults(&model_dir).eos_token_ids;
@@ -671,7 +674,10 @@ pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
         }
     }
 
-    ids
+    // The family's chat turn-end tokens (#4190): a Gemma 3 or ChatML
+    // checkpoint whose sidecars name only `<eos>` or `<|endoftext|>` still
+    // stops at `<end_of_turn>` or `<|im_end|>`.
+    stop_tokens::with_family_stop_ids(&model_dir, ids)
 }
 
 /// The EOS ids a model reports when its args declare `declared` (#2729): the

@@ -2395,13 +2395,14 @@ mod tests {
         );
     }
 
-    /// A MiniCPM checkpoint ships as `model_type = "llama"` but keeps `scale_emb` /
-    /// `scale_depth` / `dim_model_base`; detection keys on those fields (a plain
-    /// Llama has none, so it is unaffected). The residual multiplier is
+    /// A `model_type = "minicpm"` checkpoint applies `scale_emb` / `scale_depth`
+    /// / `dim_model_base`: the residual multiplier is
     /// `scale_depth / sqrt(num_layers)` and the logit divide is
-    /// `hidden / dim_model_base`.
+    /// `hidden / dim_model_base`. A "llama-format" MiniCPM conversion
+    /// (`model_type = "llama"`) has those scalars folded into its weights and
+    /// keeps the fields as leftovers, so it gets none of them (#4190).
     #[test]
-    fn minicpm_llama_config_detects_scalars() {
+    fn minicpm_config_detects_scalars() {
         let m = Config::from_json_str(MINICPM_CFG).expect("minicpm");
         assert_eq!(m.embedding_multiplier, Some(12.0)); // scale_emb
         // scale_depth 1.4 / sqrt(2 layers).
@@ -2409,6 +2410,11 @@ mod tests {
         assert_eq!(m.residual_multiplier, Some(want));
         assert_eq!(m.logit_div, Some(4.0)); // hidden 32 / dim_model_base 8
         assert!(!m.tie_word_embeddings);
+        // The llama-format conversion keeps the fields but folds the scalars.
+        let llama_format = MINICPM_CFG.replace(r#""minicpm""#, r#""llama""#);
+        let lf = Config::from_json_str(&llama_format).expect("llama-format minicpm");
+        assert!(lf.embedding_multiplier.is_none() && lf.residual_multiplier.is_none());
+        assert!(lf.logit_div.is_none());
         // A plain Llama (no scale_emb) gets none of these.
         let llama = Config::llama_3_2_1b();
         assert!(llama.embedding_multiplier.is_none() && llama.residual_multiplier.is_none());
