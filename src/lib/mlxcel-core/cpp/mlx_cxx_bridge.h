@@ -1050,7 +1050,9 @@ std::unique_ptr<MlxArray> transformer_layer_forward(
 std::unique_ptr<MlxArray> take(const MlxArray& a, const MlxArray& indices, int32_t axis);
 
 // Gather elements using indices (multi-dimensional indexing)
-// indices can be a vector of index arrays for each dimension
+// indices can be a vector of index arrays for each dimension. Throws on
+// invalid axes, slice sizes or indices; the Rust binding returns Result, so
+// cxx turns the exception into an Err.
 std::unique_ptr<MlxArray> gather(
     const MlxArray& a,
     rust::Slice<const MlxArray* const> indices,

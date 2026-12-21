@@ -215,7 +215,7 @@ fn a_gather_with_five_to_eight_index_arrays_reads_every_axis() {
         let axes: Vec<i32> = (0..ndim as i32).collect();
         let sizes = vec![1; ndim];
         // SAFETY: every pointer comes from `idx`, which outlives the call.
-        let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &sizes) };
+        let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &sizes) }.expect("gather");
         let want: Vec<f32> = pts.iter().map(|p| linear(p)).collect();
         assert_eq!(evaluated(&out), want, "{ndim} index arrays");
     }
@@ -258,7 +258,7 @@ fn a_gather_or_scatter_with_nine_index_arrays_is_an_error() {
     let idx = index_arrays(&pts, ndim);
     let axes: Vec<i32> = (0..ndim as i32).collect();
     // SAFETY: every pointer comes from `idx`, which outlives the call.
-    let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &vec![1; ndim]) };
+    let out = unsafe { ffi::gather(&src, &pointers(&idx), &axes, &vec![1; ndim]) }.expect("gather");
     assert!(ffi::try_eval(&out).is_err(), "nine-index gather");
 
     let mut upd_shape = vec![pts.len() as i32];
@@ -268,4 +268,140 @@ fn a_gather_or_scatter_with_nine_index_arrays_is_an_error() {
     let out = unsafe { ffi::scatter_indices(&src, &pointers(&idx), &upd, &axes) }
         .expect("scatter_indices");
     assert!(ffi::try_eval(&out).is_err(), "nine-index scatter");
+}
+
+/// Unsigned index dtypes. The kernels read uint32 ids through the int32
+/// instantiation and uint64 ids through the int64 one, so without the
+/// unsigned flag the top bit made a huge id negative (issue #4184).
+#[derive(Clone, Copy, Debug)]
+enum Unsigned {
+    U32,
+    U64,
+}
+
+const UNSIGNED: [Unsigned; 2] = [Unsigned::U32, Unsigned::U64];
+
+/// Runs `case` for each unsigned dtype and fails after all of them, naming
+/// every dtype whose result differs from the expected one.
+fn for_each_unsigned(case: impl Fn(Unsigned) -> (Vec<f32>, Vec<f32>)) {
+    let wrong: Vec<String> = UNSIGNED
+        .into_iter()
+        .filter_map(|dt| {
+            let (got, want) = case(dt);
+            (got != want).then(|| format!("{dt:?}: got {got:?}, want {want:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The largest id of the dtype (`-1` once read as signed, so it wrapped to
+/// the last row and a scatter wrote there).
+const MAX: u64 = u64::MAX;
+/// The top bit alone (the most negative signed value, so it stayed negative
+/// after the wrap and a gather clamped it to row 0).
+const TOP: u64 = 1 << 63;
+
+impl Unsigned {
+    /// `ids` as an index array of this dtype; `MAX` and `TOP` map to the
+    /// dtype's own largest id and top bit.
+    fn array(self, ids: &[u64], shape: &[i32]) -> cxx::UniquePtr<ffi::MlxArray> {
+        match self {
+            Unsigned::U32 => {
+                let ids: Vec<u32> = ids
+                    .iter()
+                    .map(|&v| match v {
+                        MAX => u32::MAX,
+                        TOP => 1 << 31,
+                        v => u32::try_from(v).expect("small id"),
+                    })
+                    .collect();
+                ffi::from_slice_u32(&ids, shape)
+            }
+            Unsigned::U64 => {
+                let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                let arr = ffi::from_bytes(&bytes, shape, crate::dtype::UINT64);
+                // `from_bytes` borrows `bytes` until evaluation.
+                ffi::eval(&arr);
+                arr
+            }
+        }
+    }
+}
+
+/// Row-gather fast path: both huge ids clamp to the last row, not row 0.
+#[test]
+fn a_huge_unsigned_row_take_returns_the_last_row() {
+    for_each_unsigned(|dt| {
+        let idx = dt.array(&[MAX, TOP, 3], &[3]);
+        let got = evaluated(&ffi::take(&source(), &idx, 0));
+        let want: Vec<f32> = [7, 7, 3]
+            .iter()
+            .flat_map(|&r| (0..COLS).map(move |c| value(r, c)))
+            .collect();
+        (got, want)
+    });
+}
+
+/// General gather kernel: both huge ids clamp to the last column.
+#[test]
+fn a_huge_unsigned_column_take_returns_the_last_column() {
+    for_each_unsigned(|dt| {
+        let idx = dt.array(&[MAX, TOP, 1], &[3]);
+        let got = evaluated(&ffi::take(&source(), &idx, 1));
+        let want: Vec<f32> = (0..ROWS)
+            .flat_map(|r| [3, 3, 1].into_iter().map(move |c| value(r, c)))
+            .collect();
+        (got, want)
+    });
+}
+
+/// Axis gather kernel: both huge ids clamp to the last column.
+#[test]
+fn a_huge_unsigned_take_along_axis_returns_the_last_column() {
+    for_each_unsigned(|dt| {
+        let ids: Vec<u64> = (0..ROWS)
+            .map(|r| if r % 2 == 0 { MAX } else { TOP })
+            .collect();
+        let idx = dt.array(&ids, &[ROWS, 1]);
+        let got = evaluated(&ffi::take_along_axis(&source(), &idx, 1));
+        let want: Vec<f32> = (0..ROWS).map(|r| value(r, COLS - 1)).collect();
+        (got, want)
+    });
+}
+
+/// Axis scatter kernel: rows 1 and 2 carry huge ids and are dropped (the
+/// largest id used to land on the last column).
+#[test]
+fn a_huge_unsigned_put_along_axis_drops_the_write() {
+    for_each_unsigned(|dt| {
+        let idx = dt.array(&[1, MAX, TOP, 3, 0, 0, 0, 0], &[ROWS, 1]);
+        let vals: Vec<f32> = (0..ROWS).map(|r| (100 + r) as f32).collect();
+        let vals = ffi::from_slice_f32(&vals, &[ROWS, 1]);
+        let got = evaluated(&ffi::put_along_axis(&zeros(), &idx, &vals, 1));
+        let mut want = vec![0.0; (ROWS * COLS) as usize];
+        want[at(0, 1)] = 100.0;
+        want[at(3, 3)] = 103.0;
+        for r in 4..ROWS {
+            want[at(r, 0)] = (100 + r) as f32;
+        }
+        (got, want)
+    });
+}
+
+/// General scatter kernel: the slices at the two huge ids are dropped (the
+/// largest id used to land on the last column), and the one at column 2
+/// lands.
+#[test]
+fn a_huge_unsigned_scatter_drops_the_slice() {
+    for_each_unsigned(|dt| {
+        let idx = dt.array(&[MAX, TOP, 2], &[3]);
+        let upd: Vec<f32> = (1..=9).map(|v| v as f32).collect();
+        let upd = ffi::from_slice_f32(&upd, &[3, 3, 1]);
+        let got = evaluated(&ffi::scatter(&zeros(), &idx, &upd, 1));
+        let mut want = vec![0.0; (ROWS * COLS) as usize];
+        for (r, v) in [7.0, 8.0, 9.0].into_iter().enumerate() {
+            want[at(r as i32, 2)] = v;
+        }
+        (got, want)
+    });
 }
