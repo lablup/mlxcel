@@ -159,6 +159,115 @@ fn row_wise_batched_window_declines_outside_its_exact_limits() {
     assert_eq!(at_ceiling.decline_reason(), None);
 }
 
+/// A request that omits `max_tokens` gets the server default, which for the
+/// default `--n-predict -1` sentinel is the whole per-slot context window
+/// (`resolve_default_max_tokens`, `src/server/startup.rs`). That budget always
+/// covers more than the sliding window plus the MTP rollback buffer, so a
+/// row-wise batched Gemma 4 window never forms under the default request
+/// shape (#4169 item 2). This pins the reason string so the decline stays
+/// attributable in a log.
+#[test]
+fn row_wise_batched_window_declines_with_a_default_context_sized_budget() {
+    let base = measured_row_wise_window();
+    for budget in [4096usize, 131_072] {
+        let window = super::speculative_burst::RowWiseBatchedWindow {
+            max_tokens: budget,
+            ..base
+        };
+        assert_eq!(
+            window.decline_reason(),
+            Some("the burst could pass the sliding rollback buffer, where lagging rows lose keys"),
+            "a default-budget request must decline by the rollback reason"
+        );
+    }
+}
+
+/// The first row-wise decline per process must be a WARN carrying the window
+/// facts and the reason, so an operator can see why a queued window never
+/// formed. A default-budget request always declines, so without that WARN the
+/// fallback to classic decode is silent (#4169 item 2).
+#[test]
+fn row_wise_batched_decline_warns_with_the_reason_and_window_facts() {
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> BufWriter {
+            BufWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let window = super::speculative_burst::RowWiseBatchedWindow {
+        max_tokens: 4096,
+        ..measured_row_wise_window()
+    };
+    let reason = window.decline_reason().expect("a default budget declines");
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(Arc::clone(&buf)))
+        .with_ansi(false)
+        .finish();
+    // A local gate, so the test exercises the real first/later split without
+    // racing on the process-wide once flag.
+    let gate = std::sync::atomic::AtomicBool::new(false);
+    let first = super::speculative_burst::first_decline(&gate);
+    assert!(first, "the first decline on a fresh gate is the WARN path");
+    tracing::subscriber::with_default(subscriber, || {
+        window.log_decline(reason, first);
+    });
+
+    let output = String::from_utf8(buf.lock().expect("log buffer").clone()).expect("UTF-8 log");
+    assert!(
+        output.contains("WARN"),
+        "the first decline must log at WARN, got: {output}"
+    );
+    assert!(
+        output.contains("MTP batched dispatch declined for a row-wise Gemma 4 target"),
+        "the message must name the decline, got: {output}"
+    );
+    assert!(
+        output.contains(reason),
+        "the reason must be in the log, got: {output}"
+    );
+    assert!(
+        output.contains("max_tokens=4096") || output.contains("max_tokens: 4096"),
+        "the window facts must be in the log, got: {output}"
+    );
+
+    // The later-occurrence path stays at DEBUG (not a second WARN per request):
+    // the local gate was consumed by the call above.
+    let later = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(Arc::clone(&later)))
+        .with_ansi(false)
+        .finish();
+    let later_first = super::speculative_burst::first_decline(&gate);
+    assert!(
+        !later_first,
+        "the gate must be consumed after the first call"
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        window.log_decline(reason, later_first);
+    });
+    let output = String::from_utf8(later.lock().expect("log buffer").clone()).expect("UTF-8 log");
+    assert!(
+        !output.contains("WARN"),
+        "later declines must not log at WARN again, got: {output}"
+    );
+}
+
 #[test]
 fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
     let _runtime = crate::initialize_runtime();

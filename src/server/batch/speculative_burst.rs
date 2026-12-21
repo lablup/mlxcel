@@ -2982,6 +2982,16 @@ pub(crate) fn try_run_burst_batched(
 /// classic batched decode at the widths up to this one.
 pub(crate) const ROW_WISE_MTP_MAX_BATCH: usize = 4;
 
+/// Whether `flag` was unset, setting it. Separated from the process-wide gate
+/// so a test can exercise the first/later distinction on a local flag.
+pub(crate) fn first_decline(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the row-wise batched MTP decline has already been logged at WARN in
+/// this process. The later declines stay at DEBUG (#4169 item 2).
+static ROW_WISE_DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The window facts the row-wise batched MTP gate needs (issue #2190).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RowWiseBatchedWindow {
@@ -3001,6 +3011,42 @@ pub(crate) struct RowWiseBatchedWindow {
 }
 
 impl RowWiseBatchedWindow {
+    /// Log a row-wise batched MTP decline: the first occurrence per process at
+    /// WARN with the window facts and the reason, later ones at DEBUG. A
+    /// default-budget request always declines (the reach covers the whole
+    /// context window), so without the WARN an operator sees only the silent
+    /// fallback to classic decode (#4169 item 2).
+    pub(crate) fn log_decline_once(&self, reason: &'static str) {
+        let first = first_decline(&ROW_WISE_DECLINED);
+        self.log_decline(reason, first);
+    }
+
+    /// The emit half of [`Self::log_decline_once`], with the once gate passed
+    /// in so a test can exercise both the first-occurrence WARN and the
+    /// later-occurrence DEBUG without depending on process-wide state.
+    pub(crate) fn log_decline(&self, reason: &'static str, first: bool) {
+        if first {
+            tracing::warn!(
+                batch_size = self.batch_size,
+                max_prompt_len = self.max_prompt_len,
+                max_tokens = self.max_tokens,
+                block_size = self.block_size,
+                sliding_window = self.sliding_window,
+                reason,
+                "MTP batched dispatch declined for a row-wise Gemma 4 target; falling \
+                 back to classic decode (logged once per process; see \
+                 docs/CONTINUOUS_BATCHING.md for the window conditions)"
+            );
+        } else {
+            tracing::debug!(
+                batch_size = self.batch_size,
+                reason,
+                "MTP batched dispatch declined for a row-wise Gemma 4 target; falling \
+                 back to classic decode"
+            );
+        }
+    }
+
     /// Why this window must decline to classic decode, or `None` when the
     /// batched burst is decode-exact for it.
     ///
@@ -3086,11 +3132,7 @@ fn run_mtp_burst_batched(
             measured_backend: mlxcel_core::cuda_is_available() && !cfg!(feature = "rocm"),
         };
         if let Some(reason) = window.decline_reason() {
-            tracing::debug!(
-                batch_size,
-                reason,
-                "MTP batched dispatch declined for a row-wise Gemma 4 target; falling back to classic decode"
-            );
+            window.log_decline_once(reason);
             return Err(BurstOutcome::DeclineToClassic);
         }
     }
