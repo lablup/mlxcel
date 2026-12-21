@@ -1,0 +1,460 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Nemotron 3.5 Decision reads: the checkpoint's template, its control-token
+//! sanitizing tokenization and its limits.
+//!
+//! A port of the checkpoint's `decision_utils.prepare_decisions` in its
+//! default `state_sees_own_question` layout, and of transformers 5.23.0
+//! `mark_control_tokens` / `encode_marked_chat` / `_encode_chat_piece`
+//! (`apply_chat_template(..., sanitize_control_tokens=True)`). Everything
+//! here runs on the tokenizer alone, so the prompt tests need no weights.
+//!
+//! One read per question: the template rendered with `decision_part =
+//! "state"` over `{"state": <state>` (the closing brace dropped), then the
+//! `state_end_token_id`, then the template rendered with `decision_part =
+//! "question"` over `, "question": ..., "options": [...]}`. Both contents are
+//! Python `json.dumps(..., ensure_ascii=False)` text ([`python_json`]).
+//!
+//! Control tokens the caller's content contains (every special added token,
+//! plus `tokenizer_config.json`'s `chat_control_tokens`) are encoded as plain
+//! text: the content is marked, rendered, split at the marks, and each marked
+//! piece is encoded by a second tokenizer whose `added_tokens` are emptied.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use tokenizers::Tokenizer;
+
+use super::decider2_prompt::python_json;
+use super::nemotron_decision_settings::{DecisionSettings, control_tokens, validate_settings};
+use super::validate::python_repr;
+use super::{DecisionError, Question, QuestionKind};
+
+/// Private-use marks transformers wraps caller control tokens in.
+const MARK_START: char = '\u{F0000}';
+const MARK_END: char = '\u{F0001}';
+
+/// Most prompt tokens one request may read, summed over its reads.
+///
+/// Every question repeats the state, so 512 questions over a full
+/// 131072-token state would queue 67M prefill tokens on the one decision
+/// worker. 2^22 still reads 32 questions over a full state. Not a reference
+/// limit; see `docs/decisions.md`.
+pub(crate) const MAX_REQUEST_TOKENS: usize = 1 << 22;
+
+fn invalid(message: impl Into<String>) -> DecisionError {
+    DecisionError::InvalidInput(message.into())
+}
+
+fn internal(message: impl Into<String>) -> DecisionError {
+    DecisionError::Internal(message.into())
+}
+
+/// The type name `decision.json` keys a question kind by.
+fn type_key(kind: QuestionKind) -> &'static str {
+    match kind {
+        QuestionKind::Bool => "noul",
+        other => other.as_str(),
+    }
+}
+
+/// One prepared read: its token ids, the option code ids it is read at and
+/// the temperature its logits are divided by.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Read {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) codes: Vec<u32>,
+    pub(crate) temperature: f64,
+}
+
+/// Tokenizer, template and settings of one checkpoint.
+pub(crate) struct NemotronPrompter {
+    tokenizer: Tokenizer,
+    /// `tokenizer.json` with `added_tokens` emptied: plain-text encoding.
+    plain: Tokenizer,
+    template: minijinja::Environment<'static>,
+    /// Control tokens by first character, longest first.
+    control: HashMap<char, Vec<String>>,
+    /// Ids of every added token, for the sanitize refusal.
+    added: HashMap<String, u32>,
+    newline_ids: Vec<u32>,
+    /// Code token ids per type key, in `labels` order.
+    code_ids: HashMap<String, Vec<u32>>,
+    pub(crate) settings: DecisionSettings,
+    /// `min(max_input_tokens, max_position_embeddings)`.
+    pub(crate) read_limit: usize,
+}
+
+impl NemotronPrompter {
+    /// Load the tokenizer, `decision_template.jinja` and `decision.json` of
+    /// the checkpoint at `dir`; `max_positions` is the backbone's
+    /// `max_position_embeddings`.
+    pub(crate) fn load(dir: &Path, max_positions: usize) -> Result<Self> {
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .with_context(|| format!("{}: cannot read {name}", dir.display()))
+        };
+        let settings: DecisionSettings = serde_json::from_str(&read("decision.json")?)
+            .with_context(|| format!("{}: invalid decision.json", dir.display()))?;
+        validate_settings(&settings).with_context(|| format!("{}", dir.display()))?;
+        let template_source = read("decision_template.jinja")?;
+        let tokenizer_json = read("tokenizer.json")?;
+        let tokenizer: Tokenizer = tokenizer_json
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{}: tokenizer.json: {e}", dir.display()))?;
+        let mut stripped: Value = serde_json::from_str(&tokenizer_json)
+            .with_context(|| format!("{}: tokenizer.json is not JSON", dir.display()))?;
+        let added_tokens = stripped
+            .get_mut("added_tokens")
+            .map(Value::take)
+            .unwrap_or(Value::Array(Vec::new()));
+        stripped["added_tokens"] = Value::Array(Vec::new());
+        let plain: Tokenizer = stripped
+            .to_string()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{}: plain tokenizer: {e}", dir.display()))?;
+
+        let listed: Option<Vec<String>> = read("tokenizer_config.json")
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|config| config.get("chat_control_tokens").cloned())
+            .and_then(|value| serde_json::from_value(value).ok());
+        let (control, added) = control_tokens(&added_tokens, listed.as_deref(), &template_source);
+
+        // transformers compiles templates with `trim_blocks` and
+        // `lstrip_blocks` and drops the trailing newline (jinja2's default).
+        let mut template = minijinja::Environment::new();
+        let syntax = template
+            .syntax()
+            .to_builder()
+            .keep_trailing_newline(false)
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()
+            .with_context(|| format!("{}: template syntax", dir.display()))?;
+        template.set_syntax(syntax);
+        template.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+        // The template is the checkpoint's; bound a pathological one.
+        template.set_fuel(Some(1_000_000));
+        template
+            .add_template_owned("decision", template_source)
+            .with_context(|| format!("{}: decision_template.jinja", dir.display()))?;
+
+        let mut prompter = Self {
+            tokenizer,
+            plain,
+            template,
+            control,
+            added,
+            newline_ids: Vec::new(),
+            code_ids: HashMap::new(),
+            read_limit: settings.max_input_tokens.min(max_positions),
+            settings,
+        };
+        prompter.newline_ids = prompter
+            .encode_normal("\n")
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (kind, codes) in &prompter.settings.labels {
+            let mut ids = Vec::with_capacity(codes.len());
+            for code in codes {
+                let encoded = prompter
+                    .encode_normal(code)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                match encoded.as_slice() {
+                    [id] => ids.push(*id),
+                    _ => bail!(
+                        "{}: option code {code:?} of {kind} is {} tokens, not one",
+                        dir.display(),
+                        encoded.len()
+                    ),
+                }
+            }
+            prompter.code_ids.insert(kind.clone(), ids);
+        }
+        Ok(prompter)
+    }
+
+    fn encode_with(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, DecisionError> {
+        tokenizer
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|e| internal(format!("tokenizer failed: {e}")))
+    }
+
+    /// `tokenizer.encode(text, add_special_tokens=False)`.
+    pub(crate) fn encode_normal(&self, text: &str) -> Result<Vec<u32>, DecisionError> {
+        self.encode_with(&self.tokenizer, text)
+    }
+
+    /// Code token ids of `kind`, in `labels` order.
+    pub(crate) fn code_ids(&self, kind: &str) -> &[u32] {
+        self.code_ids.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    /// `mark_control_tokens` on one string: drop caller marks, then wrap
+    /// every control token (longest match first) in the marks.
+    pub(crate) fn mark(&self, text: &str) -> String {
+        let text: String = text
+            .chars()
+            .filter(|&c| c != MARK_START && c != MARK_END)
+            .collect();
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(first) = rest.chars().next() {
+            let hit = self
+                .control
+                .get(&first)
+                .and_then(|tokens| tokens.iter().find(|token| rest.starts_with(token.as_str())));
+            match hit {
+                Some(token) => {
+                    out.push(MARK_START);
+                    out.push_str(token);
+                    out.push(MARK_END);
+                    rest = &rest[token.len()..];
+                }
+                None => {
+                    out.push(first);
+                    rest = &rest[first.len_utf8()..];
+                }
+            }
+        }
+        out
+    }
+
+    /// Render the template for `part` over `content`, then encode it.
+    pub(crate) fn render_ids(&self, part: &str, content: &str) -> Result<Vec<u32>, DecisionError> {
+        let rendered = self
+            .template
+            .get_template("decision")
+            .and_then(|template| {
+                template.render(minijinja::context! {
+                    decision_part => part,
+                    decision_content => self.mark(content),
+                })
+            })
+            .map_err(|e| internal(format!("decision template failed: {e}")))?;
+        self.encode_marked(&rendered)
+    }
+
+    /// `encode_marked_chat`: the text before the first mark is encoded as
+    /// is; every later piece after a newline that is removed again, a marked
+    /// piece with the plain tokenizer.
+    pub(crate) fn encode_marked(&self, rendered: &str) -> Result<Vec<u32>, DecisionError> {
+        let (head, mut rest) = match rendered.find(MARK_START) {
+            Some(index) => (&rendered[..index], &rendered[index..]),
+            None => (rendered, ""),
+        };
+        let mut ids = self.encode_normal(head)?;
+        while let Some(after) = rest.strip_prefix(MARK_START) {
+            let end = after
+                .find(MARK_END)
+                .ok_or_else(|| internal("unterminated control-token mark"))?;
+            let token = &after[..end];
+            let piece = self.encode_piece(token, true)?;
+            if let Some(&id) = self.added.get(token)
+                && piece.contains(&id)
+            {
+                return Err(invalid(format!(
+                    "Can't sanitize {}: the tokenizer produces it from plain text",
+                    python_repr(&Value::String(token.to_string()))
+                )));
+            }
+            ids.extend(piece);
+            let after = &after[end + MARK_END.len_utf8()..];
+            let next = after.find(MARK_START).unwrap_or(after.len());
+            if next > 0 {
+                ids.extend(self.encode_piece(&after[..next], false)?);
+            }
+            rest = &after[next..];
+        }
+        Ok(ids)
+    }
+
+    /// `_encode_chat_piece`: encode after a newline, then drop the newline.
+    fn encode_piece(&self, piece: &str, as_text: bool) -> Result<Vec<u32>, DecisionError> {
+        let tokenizer = if as_text {
+            &self.plain
+        } else {
+            &self.tokenizer
+        };
+        let ids = self.encode_with(tokenizer, &format!("\n{piece}"))?;
+        if ids.starts_with(&self.newline_ids) {
+            return Ok(ids[self.newline_ids.len()..].to_vec());
+        }
+        self.encode_with(tokenizer, piece)
+    }
+
+    /// The state part: the template over `{"state": <state>`, then the
+    /// state end id.
+    pub(crate) fn state_ids(&self, state: &Value) -> Result<Vec<u32>, DecisionError> {
+        let content = python_json(&json!({ "state": state }));
+        let content = &content[..content.len() - 1];
+        let mut ids = self.render_ids("state", content)?;
+        let reserved = [
+            self.settings.state_end_token_id,
+            self.settings.readout_token_id,
+        ];
+        if ids.iter().any(|id| reserved.contains(id)) {
+            return Err(invalid(
+                "The rendered state already contains a reserved mask or state_end_token_id",
+            ));
+        }
+        ids.push(self.settings.state_end_token_id);
+        Ok(ids)
+    }
+
+    /// Every read of a request, in question order, after every limit check.
+    pub(crate) fn reads(
+        &self,
+        state: Option<&Value>,
+        questions: &[(String, Question)],
+    ) -> Result<Vec<Read>, DecisionError> {
+        let max = self.settings.max_questions;
+        if questions.len() > max {
+            return Err(invalid(format!(
+                "questions must contain 1\u{2013}{max} named questions"
+            )));
+        }
+        let fields: Vec<(Value, &[u32], f64)> = questions
+            .iter()
+            .map(|(name, question)| self.question_fields(name, question))
+            .collect::<Result<_, _>>()?;
+        let state_ids = self.state_ids(state.unwrap_or(&Value::Null))?;
+        let mut reads = Vec::with_capacity(questions.len());
+        let mut total = 0usize;
+        for ((name, _), (content, codes, temperature)) in questions.iter().zip(fields) {
+            let suffix = python_json(&content);
+            let ids = self.render_ids("question", &format!(", {}", &suffix[1..]))?;
+            let readout = self.settings.readout_token_id;
+            if ids.contains(&self.settings.state_end_token_id) {
+                return Err(invalid(
+                    "The state separator must occur exactly once in the rendered prompt",
+                ));
+            }
+            if ids.last() != Some(&readout) || ids.iter().filter(|&&id| id == readout).count() != 1
+            {
+                return Err(invalid(
+                    "The decision template must produce exactly one trailing trained mask",
+                ));
+            }
+            let length = state_ids.len() + ids.len();
+            if length > self.read_limit {
+                return Err(invalid(format!(
+                    "{name}: {length} tokens exceed max_input_tokens={}; input is not truncated",
+                    self.read_limit
+                )));
+            }
+            total += length;
+            if total > MAX_REQUEST_TOKENS {
+                return Err(invalid(format!(
+                    "the request reads more than {MAX_REQUEST_TOKENS} tokens in total (one state copy per question); send fewer questions or a shorter state"
+                )));
+            }
+            let mut read_ids = state_ids.clone();
+            read_ids.extend(ids);
+            reads.push(Read {
+                ids: read_ids,
+                codes: codes.to_vec(),
+                temperature,
+            });
+        }
+        Ok(reads)
+    }
+
+    /// `{"question": ..., "options": [{"code", "label", "meaning"}, ...]}`
+    /// of one question, its code ids and its temperature.
+    fn question_fields(
+        &self,
+        name: &str,
+        question: &Question,
+    ) -> Result<(Value, &[u32], f64), DecisionError> {
+        let instructions = question
+            .raw
+            .get("instructions")
+            .ok_or_else(|| invalid(format!("{name}: instructions is required by this model")))?;
+        let criteria = question
+            .raw
+            .get("criteria")
+            .filter(|value| !value.is_null());
+        let options: Vec<(String, Value)> = match question.kind {
+            QuestionKind::Choice => match criteria {
+                Some(Value::Object(map)) => map
+                    .iter()
+                    .map(|(label, meaning)| (label.clone(), meaning.clone()))
+                    .collect(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|label| (label.as_str().unwrap_or_default().to_string(), Value::Null))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            QuestionKind::Score => match criteria {
+                Some(Value::Array(levels)) => levels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, level)| (index.to_string(), level.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            QuestionKind::Bool => {
+                let empty = Map::new();
+                let map = criteria.and_then(Value::as_object).unwrap_or(&empty);
+                let meaning = |key: &str, default: &str| {
+                    map.get(key)
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(default.to_string()))
+                };
+                vec![
+                    (
+                        "false".to_string(),
+                        meaning("false", "No, the condition does not hold."),
+                    ),
+                    (
+                        "true".to_string(),
+                        meaning("true", "Yes, the condition holds."),
+                    ),
+                ]
+            }
+            other => {
+                return Err(invalid(format!(
+                    "This model does not support '{}' decisions",
+                    other.as_str()
+                )));
+            }
+        };
+        let key = type_key(question.kind);
+        let labels = self.settings.labels.get(key).map_or(&[][..], Vec::as_slice);
+        if options.len() > labels.len() {
+            return Err(invalid(format!(
+                "{name}: at most {} options are supported",
+                labels.len()
+            )));
+        }
+        let options: Vec<Value> = options
+            .into_iter()
+            .zip(labels)
+            .map(|((label, meaning), code)| json!({ "code": code, "label": label, "meaning": meaning }))
+            .collect();
+        let temperature = self.settings.temperature.get(key).copied().unwrap_or(1.0);
+        let codes = &self.code_ids(key)[..options.len()];
+        Ok((
+            json!({ "question": instructions, "options": options }),
+            codes,
+            temperature,
+        ))
+    }
+}
