@@ -165,8 +165,27 @@ impl<'a> Shards<'a> {
             return self.tensor(name);
         };
         let first = self.tensor(&sources[0])?;
-        let mut data = Vec::with_capacity(first.data().len() * sources.len());
+        let capacity = first
+            .data()
+            .len()
+            .checked_mul(sources.len())
+            .ok_or_else(|| {
+                format!(
+                    "{name}: stacking {} experts of {} bytes each overflows the buffer size",
+                    sources.len(),
+                    first.data().len()
+                )
+            })?;
+        let mut data = Vec::with_capacity(capacity);
         for source in &sources {
+            if let Some((a, b)) = self.duplicate(source) {
+                return Err(format!(
+                    "{name}: expert tensor {source} is stored in both {} and {}; refusing to \
+                     pick one to stack",
+                    a.display(),
+                    b.display()
+                ));
+            }
             let part = self.tensor(source)?;
             if part.dtype() != first.dtype() || part.shape() != first.shape() {
                 return Err(format!(

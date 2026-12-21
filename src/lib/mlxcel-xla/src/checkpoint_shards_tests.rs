@@ -170,3 +170,31 @@ fn missing_and_duplicated_names_are_reported() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A per-expert source stored in two shards is refused, not picked from.
+#[test]
+fn a_per_expert_source_in_two_shards_is_refused() {
+    let dir = temp_dir("restack-duplicate");
+    let root = "model.layers.0.mlp";
+    let expert = |e: usize| format!("{root}.experts.{e}.up_proj.weight");
+    let a = dir.join("a.safetensors");
+    let b = dir.join("b.safetensors");
+    write_shard(
+        &a,
+        &[
+            (expert(0), "F32", vec![1], u8s(4, 0)),
+            (expert(1), "F32", vec![1], u8s(4, 1)),
+        ],
+    );
+    write_shard(&b, &[(expert(1), "F32", vec![1], u8s(4, 2))]);
+    let paths = vec![a, b];
+    let maps = map_shards(&paths).unwrap();
+    let shards = Shards::new(&paths, &maps).unwrap();
+    let error = shards
+        .tensor_or_restack(&format!("{root}.switch_mlp.up_proj.weight"), Some(2))
+        .unwrap_err();
+    assert!(error.contains(&expert(1)), "{error}");
+    assert!(error.contains("a.safetensors"), "{error}");
+    assert!(error.contains("b.safetensors"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

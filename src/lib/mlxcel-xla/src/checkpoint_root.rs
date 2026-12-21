@@ -142,4 +142,27 @@ mod tests {
         assert_eq!(name, "model.audio_tower.conformer.0.norm.weight");
         assert_eq!(root.canonical(&name), "audio_tower.conformer.0.norm.weight");
     }
+
+    /// Gemma 3n resolves the mlx-vlm top-level root to an identity rewrite and
+    /// fails, naming the probe, when neither root is present.
+    #[test]
+    fn gemma3n_top_level_root_is_unchanged_and_a_miss_is_named() {
+        let has = |n: &str| n == "audio_tower.subsample_conv_projection.conv_0.conv.weight";
+        let root = CheckpointRoot::resolve_canonical(TensorFamily::Gemma3n, &has).unwrap();
+        assert_eq!(root.name("audio_tower.x"), "audio_tower.x");
+        assert_eq!(root.canonical("audio_tower.x"), "audio_tower.x");
+        let error =
+            CheckpointRoot::resolve_canonical(TensorFamily::Gemma3n, &|_| false).unwrap_err();
+        assert!(
+            error.contains("audio_tower.subsample_conv_projection"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn identity_root_leaves_names_alone() {
+        let root = CheckpointRoot::IDENTITY;
+        assert_eq!(root.name("model.norm.weight"), "model.norm.weight");
+        assert_eq!(root.canonical("model.norm.weight"), "model.norm.weight");
+    }
 }

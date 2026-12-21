@@ -213,4 +213,55 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn leaf_aliases_and_prefix_split_follow_the_projection() {
+        assert_eq!(expert_leaf_aliases("gate_proj"), vec!["gate_proj", "w1"]);
+        assert_eq!(expert_leaf_aliases("up_proj"), vec!["up_proj", "w3"]);
+        assert_eq!(expert_leaf_aliases("down_proj"), vec!["down_proj", "w2"]);
+        assert_eq!(expert_leaf_aliases("fc1"), vec!["fc1"]);
+        assert_eq!(
+            split_switch_mlp_prefix("model.layers.0.mlp.switch_mlp.up_proj"),
+            Some(("model.layers.0.mlp", "up_proj"))
+        );
+        assert_eq!(split_switch_mlp_prefix(".switch_mlp.up_proj"), None);
+        assert_eq!(split_switch_mlp_prefix("a.switch_mlp."), None);
+        assert_eq!(split_switch_mlp_prefix("a.switch_mlp.up.proj"), None);
+        assert_eq!(
+            per_expert_name("m.mlp", 5, "w2", "scales"),
+            "m.mlp.experts.5.w2.scales"
+        );
+    }
+
+    #[test]
+    fn surplus_experts_are_refused_and_no_count_accepts_any() {
+        let root = "model.layers.0.mlp";
+        let names = (0..3)
+            .map(|e| per_expert_name(root, e, "w1", "weight"))
+            .collect::<Vec<_>>();
+        let stacked = "model.layers.0.mlp.switch_mlp.gate_proj.weight";
+        let error = per_expert_sources(stacked, Some(2), &has(names.clone())).unwrap_err();
+        assert!(error.contains("3 contiguous"), "{error}");
+        let sources = per_expert_sources(stacked, None, &has(names))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sources.len(), 3);
+    }
+
+    /// Experts are gathered only up to the first gap.
+    #[test]
+    fn a_gap_in_the_expert_indices_ends_the_stack() {
+        let root = "model.layers.0.mlp";
+        let names = [0, 1, 3]
+            .map(|e| per_expert_name(root, e, "up_proj", "weight"))
+            .to_vec();
+        let sources = per_expert_sources(
+            "model.layers.0.mlp.switch_mlp.up_proj.weight",
+            None,
+            &has(names),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sources.len(), 2);
+    }
 }

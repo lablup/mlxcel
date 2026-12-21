@@ -224,4 +224,14 @@ mod tests {
         apply_llava_text_config_defaults(&mut text);
         assert!(text.get("hidden_size").is_none());
     }
+
+    #[test]
+    fn missing_field_message_names_the_declared_model_type() {
+        let text = map(json!({"model_type": "mistral"}));
+        let message = llava_text_field_missing("hidden_size", &text);
+        assert!(message.contains("text_config.hidden_size"), "{message}");
+        assert!(message.contains("mistral"), "{message}");
+        let bare = llava_text_field_missing("hidden_size", &map(json!({})));
+        assert!(bare.contains("llama"), "{bare}");
+    }
 }

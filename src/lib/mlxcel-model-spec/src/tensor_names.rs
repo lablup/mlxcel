@@ -336,4 +336,41 @@ mod tests {
             assert_eq!(g.to_canonical(key), want, "{key}");
         }
     }
+
+    /// The longest matching prefix wins and a layout round-trips a name.
+    #[test]
+    fn layouts_round_trip_and_prefer_the_longest_prefix() {
+        let hf = TensorFamily::Qwen35Text.hf_layout();
+        assert_eq!(hf.label, "hf-vlm");
+        assert_eq!(
+            hf.to_canonical("model.language_model.norm.weight"),
+            "model.norm.weight"
+        );
+        assert_eq!(
+            hf.to_checkpoint("model.norm.weight"),
+            "model.language_model.norm.weight"
+        );
+        assert_eq!(hf.to_checkpoint("lm_head.weight"), "lm_head.weight");
+        static OVERLAP: NameLayout = NameLayout {
+            label: "overlap",
+            renames: &[("a.", "b."), ("a.deep.", "c.")],
+        };
+        assert_eq!(OVERLAP.to_canonical("a.deep.x"), "c.x");
+        assert_eq!(OVERLAP.to_canonical("a.x"), "b.x");
+    }
+
+    #[test]
+    fn translate_rewrites_between_layouts_and_keeps_unrelated_names() {
+        let rule = TensorFamily::Qwen35Text.rule();
+        let (hf, mlx, text) = (&rule.layouts[0], &rule.layouts[1], &rule.layouts[2]);
+        assert_eq!(
+            translate(hf, mlx, "model.language_model.norm.weight"),
+            "language_model.model.norm.weight"
+        );
+        assert_eq!(
+            translate(hf, text, "model.language_model.norm.weight"),
+            "model.norm.weight"
+        );
+        assert_eq!(translate(hf, text, "mtp.fc.weight"), "mtp.fc.weight");
+    }
 }
