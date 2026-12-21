@@ -48,6 +48,8 @@ pub(crate) mod popular_dense_batched_decode_tests;
 #[cfg(test)]
 pub(crate) mod qwen_vl_batched_decode_test_support;
 #[cfg(test)]
+mod rope_scaling_families_tests;
+#[cfg(test)]
 pub(crate) mod vlm_family_batched_decode_test_support;
 #[cfg(test)]
 mod vlm_family_batched_decode_tests;
@@ -331,7 +333,9 @@ pub(crate) mod mtp_verify_subop_survey;
 pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
+pub(crate) mod muse_glimmer_kv_modes;
 pub(crate) mod muse_glimmer_layers;
+pub mod muse_glimmer_numerics;
 pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
@@ -412,6 +416,7 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod speculative_verify_attention;
 pub(crate) mod ssm_layer_state;
 #[cfg(test)]
 mod ssm_layer_state_tests;
@@ -464,7 +469,10 @@ pub(crate) use detection::{
     config_has_embedding_architecture, detect_model_type_with_probes,
     embedding_variant_for_model_type, is_encoder_only_model_type, modules_json_value_has_pooling,
 };
-pub use detection::{get_model_type, model_type_has_native_video, model_type_is_vision_capable};
+pub use detection::{
+    get_model_type, model_has_native_video, model_type_has_native_video,
+    model_type_is_vision_capable,
+};
 pub use diffusion_gemma::DiffusionGemmaModel;
 pub use dots1::Dots1Model;
 pub use ernie4_5::Ernie45Model;

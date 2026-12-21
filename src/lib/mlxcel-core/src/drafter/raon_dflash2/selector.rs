@@ -52,7 +52,11 @@ pub struct Selection {
 impl CandidateSelector {
     /// # Errors
     /// Returns a message naming a missing tensor.
-    pub fn from_weights(weights: &WeightMap, top_k: usize) -> Result<Self, String> {
+    pub fn from_weights(
+        weights: &WeightMap,
+        top_k: usize,
+        (group, bits): (i32, i32),
+    ) -> Result<Self, String> {
         let get = |key: &str| {
             weights
                 .get(key)
@@ -63,8 +67,8 @@ impl CandidateSelector {
             hidden_projection: UnifiedLinear::from_weights(
                 weights,
                 "candidate_selector.hidden_projection",
-                64,
-                4,
+                group,
+                bits,
             )?,
             predecessor: get("candidate_selector.predecessor_codebook")?,
             successor: get("candidate_selector.successor_codebook")?,

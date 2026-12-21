@@ -36,7 +36,12 @@ impl BatchScheduler {
     /// - DFlash: the burst's own pre-drafter gates
     ///   ([`crate::server::batch::speculative_burst::dflash_burst_would_engage`]).
     ///   The head then runs the B = 1 burst, or a batched window when
-    ///   [`Self::dispatch_runs_batched_window`] allows one;
+    ///   [`Self::dispatch_runs_batched_window`] allows one. A head whose B = 1
+    ///   burst would decline still takes the burst path when a queued window
+    ///   would engage on its own gate
+    ///   ([`crate::server::batch::dflash_target::batched_window_would_engage`]):
+    ///   Muse Glimmer on an M3 Ultra is exact only at a two-row verify, which
+    ///   its batched window runs and its B = 1 burst does not (issue #4132);
     /// - MTP: only when the batched MTP burst is enabled, so the head can lead
     ///   a window. With it off (the default) a queued window declines to
     ///   classic decode by design, so concurrent MTP requests keep classic
@@ -69,7 +74,16 @@ impl BatchScheduler {
                     &self.speculative_drafter_slot,
                     *block_size,
                     head,
-                )
+                ) || (self.prefill_queue.len() >= 2
+                    && self.active_batch.max_size() > 1
+                    && self.dispatch_runs_batched_window()
+                    && crate::server::batch::speculative_burst::can_join_batched_burst_window(head)
+                    && crate::server::batch::dflash_target::batched_window_would_engage(
+                        self.engine.model(),
+                        &self.speculative_drafter_slot,
+                        *block_size,
+                        head,
+                    ))
             }
             crate::server::SpeculativeDispatch::Mtp { .. } => {
                 crate::server::batch::speculative_burst::mtp_batched_burst_enabled()

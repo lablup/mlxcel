@@ -766,6 +766,33 @@ impl BatchScheduler {
                 );
             }
         }
+        // Muse Glimmer DFlash (issue #4172): warm the B = 1 gate at the served
+        // width and, for a drafter that drafts batched windows, the batched
+        // gate of every window size this worker can form. The request path
+        // reads only these memoized verdicts, so the probes' past-window
+        // draws never stall queued requests on the worker.
+        if let crate::server::SpeculativeDispatch::DFlash { block_size, .. } =
+            &self.speculative_dispatch
+            && *block_size >= 2
+            && matches!(
+                self.engine.model(),
+                crate::LoadedModel::MuseGlimmer(_) | crate::LoadedModel::MuseGlimmerVLM(_)
+            )
+        {
+            let dflash2 = self.speculative_drafter_slot.is_dflash2_drafter();
+            let _ = crate::server::batch::speculative_burst::dflash_target_exactness_allows(
+                self.engine.model(),
+                *block_size as usize,
+                dflash2,
+            );
+            if !dflash2 {
+                crate::server::batch::dflash_batched_width::warm_batched_dflash_gates(
+                    self.engine.model(),
+                    self.active_batch.max_size(),
+                    *block_size,
+                );
+            }
+        }
         // Prompt lookup on Qwen3.8-Flash-Next (#2880) rewinds the model's
         // own state, so its verify block must be byte-identical to the chain
         // for the same reason an MTP block must, and the same gate decides it
@@ -887,6 +914,7 @@ impl BatchScheduler {
             let exact = crate::server::batch::speculative_burst::dflash_target_exactness_allows(
                 self.engine.model(),
                 *block_size as usize,
+                self.speculative_drafter_slot.is_dflash2_drafter(),
             );
             exactness_veto = Some(if exact == Some(false) {
                 MtpPolicySnapshot::exactness_declined(

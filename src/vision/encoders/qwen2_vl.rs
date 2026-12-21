@@ -194,10 +194,14 @@ pub struct VisionRotaryEmbedding {
 
 impl VisionRotaryEmbedding {
     pub fn new(dim: usize) -> Self {
-        Self {
-            dim,
-            theta: 10000.0,
-        }
+        Self::with_theta(dim, 10000.0)
+    }
+
+    /// Build the table with an explicit base, for a vision tower whose
+    /// `vision_config.rope_parameters.rope_theta` is not the 10000 default
+    /// (GLM-OCR).
+    pub fn with_theta(dim: usize, theta: f32) -> Self {
+        Self { dim, theta }
     }
 
     /// Compute frequency table: [seqlen, dim/2]

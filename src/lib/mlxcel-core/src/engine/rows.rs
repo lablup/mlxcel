@@ -33,6 +33,7 @@ use crate::sampling::{
     batched_fused_sample_tokens, compute_logprobs, compute_post_sampling_probs,
     row_supports_fused_batch_except_bias,
 };
+use crate::sampling_keyed::KeyedDraw;
 use crate::sampling_row_step::{DrawError, LogitMask, RowSampler, TokenDraw};
 use crate::{MlxArray, UniquePtr};
 
@@ -75,6 +76,10 @@ pub struct StepRow<'a, H: StepRowHooks> {
     pub token_history: &'a mut Vec<i32>,
     /// The generated stream; pushed by the finish step unless EOS.
     pub generated: &'a mut Vec<i32>,
+    /// Tokens before the generated stream (the full prompt). The next draw's
+    /// absolute position is `prompt_len + generated.len()`, which keys a
+    /// seeded row's noise (#4135).
+    pub prompt_len: usize,
     /// Merged EOS ids (model EOS plus per-request stop tokens).
     pub eos: &'a [i32],
     pub max_tokens: usize,
@@ -196,6 +201,19 @@ pub fn shared_fused_params<'c>(
 }
 
 impl<H: StepRowHooks> StepRow<'_, H> {
+    /// The absolute position of this row's next draw, `in_flight` tokens
+    /// after the committed stream (a pipelined step built before the previous
+    /// step's token is committed passes 1).
+    pub fn next_position(&self, in_flight: usize) -> usize {
+        self.prompt_len + self.generated.len() + in_flight
+    }
+
+    /// This row's seed-and-position keyed draw for its next token (#4135), or
+    /// `None` when it keeps the unkeyed draw.
+    pub fn keyed_draw(&self) -> Option<KeyedDraw> {
+        KeyedDraw::for_row(self.sampling, self.next_position(0))
+    }
+
     /// This row's input to the fused-eligibility rule.
     pub fn fused_gate(&self) -> FusedRowGate<'_> {
         FusedRowGate {
@@ -233,7 +251,8 @@ pub fn sample_and_finish<H: StepRowHooks>(
     if rows.len() > 1
         && let Some(params) = fused_params(rows)
     {
-        let tokens = batched_fused_sample_tokens(logits, &params, &row_biases(rows));
+        let tokens =
+            batched_fused_sample_tokens(logits, &params, &row_biases(rows), &row_keyed_draws(rows));
         if let Err(err) = crate::try_eval(&tokens) {
             return fail_batch(rows, &err.to_string());
         }
@@ -279,12 +298,14 @@ pub fn sample_and_finish_row<H: StepRowHooks>(
     // The one per-row sampling step (#2169): the structured-output mask runs
     // on the row's logits before the chain; a mask failure is a clean row
     // error rather than silent non-conforming output.
+    let position = row.next_position(0);
     let draw = row.sampler.draw(
         logits,
         row.sampling,
         row.token_history,
         row.hooks.logit_mask(),
         want_distribution,
+        position,
     );
     let TokenDraw {
         token: token_arr,
@@ -369,6 +390,17 @@ pub fn finish_row<H: StepRowHooks>(
         token,
         finish,
         error: None,
+    }
+}
+
+/// Every row's keyed draw for its next token (#4135), empty when no row is
+/// keyed so the fused draw adds no graph node.
+pub fn row_keyed_draws<H: StepRowHooks>(rows: &[StepRow<'_, H>]) -> Vec<Option<KeyedDraw>> {
+    let keyed: Vec<Option<KeyedDraw>> = rows.iter().map(StepRow::keyed_draw).collect();
+    if keyed.iter().all(Option::is_none) {
+        Vec::new()
+    } else {
+        keyed
     }
 }
 

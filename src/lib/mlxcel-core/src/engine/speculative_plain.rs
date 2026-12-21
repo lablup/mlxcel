@@ -64,7 +64,10 @@ impl<M: LanguageModel> DirectEngine<M> {
             && let Some(params) = params
         {
             let input = lookahead_feedback_input(&pending);
-            match self.submit_lookahead(id, state.sampling, &input, params) {
+            // The in-flight draw is not committed yet: this step samples the
+            // token after it.
+            let keyed = state.keyed_draws(1);
+            match self.submit_lookahead(id, state.sampling, &input, params, &keyed) {
                 Ok(tokens) => {
                     rounds.rounds += 1;
                     next = Some(tokens);

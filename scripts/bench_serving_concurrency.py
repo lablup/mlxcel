@@ -155,6 +155,8 @@ def stream_request(
     max_tokens: int,
     timeout: float,
     system_prompt: str = "",
+    temperature: float = 0.0,
+    seed: int | None = None,
 ) -> RequestResult:
     """Issue one streaming chat completion and time it (blocking).
 
@@ -176,9 +178,10 @@ def stream_request(
             "model": model,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": 0.0,
+            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
+            **({} if seed is None else {"seed": seed}),
         }
     )
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
@@ -272,6 +275,8 @@ async def run_level(
     max_tokens: int,
     timeout: float,
     system_prompt: str = "",
+    temperature: float = 0.0,
+    seed: int | None = None,
 ) -> LevelSummary:
     """Run ``concurrency`` requests in parallel and aggregate the results.
 
@@ -294,6 +299,8 @@ async def run_level(
             max_tokens,
             timeout,
             system_prompt,
+            temperature,
+            None if seed is None else seed + i,
         )
         for i in range(concurrency)
     ]
@@ -434,6 +441,7 @@ async def _amain(args: argparse.Namespace) -> int:
             f"({len(system_prompt)} chars), identical across every client"
         )
     print(f"Max tokens:   {args.max_tokens}")
+    print(f"Temperature:  {args.temperature} (seed {args.seed})")
     print(f"Concurrency:  {levels}")
 
     summaries: list[LevelSummary] = []
@@ -449,6 +457,8 @@ async def _amain(args: argparse.Namespace) -> int:
             args.max_tokens,
             args.timeout,
             system_prompt,
+            args.temperature,
+            args.seed,
         )
         if args.metrics:
             after = scrape_paths(args.host, args.port)
@@ -528,6 +538,21 @@ def main() -> int:
             "occupancy, prefill chunks, mean decode step ms). Use it whenever "
             "the run is meant to compare cascade against flat: a level whose "
             "cascade counter did not move did not measure cascade."
+        ),
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="Sampling temperature of every request (default: 0.0, greedy)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "Request seed; client i of a level sends seed + i, so every row is "
+            "a seeded row with its own stream (default: unseeded)"
         ),
     )
     args = parser.parse_args()

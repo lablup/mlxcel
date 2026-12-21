@@ -24,11 +24,15 @@ use crate::generate::{LanguageModel, SamplingConfig};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
+use super::batched::{
+    block_input_batched, finite_row_flags, materialize, nonfinite_error, nonfinite_rows,
+};
 use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
 use crate::drafter::dflash::drafter::{
     apply_drafter_load_dtype_policy, sample_block_per_position_array,
+    sample_block_per_position_batched,
 };
 
 /// Boxed [`Drafter`] for the Muse Glimmer assistant. Owns the model and its
@@ -316,6 +320,79 @@ impl Drafter for MuseAssistantDrafter {
     ) -> Result<UniquePtr<MlxArray>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
         sample_block_per_position_array(&logits, block_size, sampler)
+    }
+
+    /// One draft forward for every row of a batched DFlash window (issue
+    /// #4132). The context windows hold `[B, H, S, D]` rows; the batched round
+    /// loop's uniform accept keeps every row's consumed-row count equal, so
+    /// the absolute positions the sliding mask reads advance together. A
+    /// non-finite score in any row fails the call, and with it only the
+    /// window that drafted it.
+    fn draft_block_batched(
+        &mut self,
+        last_bonus: &[i32],
+        hidden: Option<&MlxArray>,
+        block_size: usize,
+        sampler: &SamplingConfig,
+    ) -> Result<Vec<Vec<i32>>, DrafterError> {
+        let target_hidden = hidden.ok_or_else(|| DrafterError::DraftFailed {
+            reason: "Muse Glimmer assistant (batched) requires the target's captured residual \
+                     streams; got hidden = None"
+                .to_string(),
+        })?;
+        Self::ensure_block_size(block_size)?;
+        if !self.bound {
+            return Err(DrafterError::DraftFailed {
+                reason: "Muse Glimmer assistant draft_block_batched called before bind".to_string(),
+            });
+        }
+        let batch = last_bonus.len();
+        let hidden_rows = ffi::array_shape(target_hidden).first().copied();
+        if batch == 0 || hidden_rows != Some(batch as i32) {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "Muse Glimmer assistant (batched) got {batch} bonus tokens for a hidden \
+                     slab of {hidden_rows:?} rows"
+                ),
+            });
+        }
+        let block = block_input_batched(last_bonus, self.model.config.mask_token_id, block_size);
+        let logits = self.model.forward(&block, target_hidden, &mut self.caches);
+        let flags = finite_row_flags(&logits);
+        if sampler.temperature == 0.0 || sampler.top_k == 1 {
+            // Greedy (the serving path): the finiteness flags and the draft
+            // tokens come out of one evaluation, one sync per round.
+            let n = block_size - 1;
+            let shape = ffi::array_shape(&logits);
+            if shape.len() != 3 || shape[0] != batch as i32 || shape[1] != block_size as i32 {
+                return Err(DrafterError::DraftFailed {
+                    reason: format!(
+                        "Muse Glimmer assistant (batched) expected logits shape \
+                         [{batch}, {block_size}, vocab]; got {shape:?}"
+                    ),
+                });
+            }
+            let vocab = shape[2];
+            let proposals = ffi::slice(
+                &logits,
+                &[0, 1, 0],
+                &[batch as i32, block_size as i32, vocab],
+            );
+            let argmax = ffi::argmax_last_axis(&proposals);
+            materialize(&[&flags, &argmax]);
+            let bad = nonfinite_rows(&flags);
+            if !bad.is_empty() {
+                return Err(nonfinite_error(&bad));
+            }
+            let flat = crate::drafter::dflash::materialize_argmax_i32_vec(&argmax, batch * n);
+            return Ok(flat.chunks_exact(n).map(<[i32]>::to_vec).collect());
+        }
+        materialize(&[&flags]);
+        let bad = nonfinite_rows(&flags);
+        if !bad.is_empty() {
+            return Err(nonfinite_error(&bad));
+        }
+        sample_block_per_position_batched(&logits, batch, block_size, sampler)
     }
 
     fn sanitize(&mut self, weights: &mut WeightMap) -> Result<(), DrafterError> {

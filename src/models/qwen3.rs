@@ -31,6 +31,7 @@ use std::path::Path;
 use crate::models::rope_utils::{
     RopeScalingKind, RopeScalingSpec, deserialize_lifting_rope_parameters,
 };
+use crate::models::speculative_exactness_diag as diag;
 
 // Configuration.
 //
@@ -292,6 +293,21 @@ impl Attention {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_traced(0, x, cache, mask)
+    }
+
+    /// [`Self::forward`] that records its stages under `layer` when a
+    /// block-versus-chain capture scope is open (`speculative_exactness_diag`,
+    /// issue #4121): the post-RoPE keys and the values this step appends, the
+    /// attention output before `o_proj`, and `o_proj`'s output. Outside a
+    /// scope each record is one thread-local read.
+    fn forward_traced(
+        &self,
+        layer: usize,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
         let l = shape[1];
@@ -346,6 +362,15 @@ impl Attention {
             let (q, k) = self.apply_rope(&q, &k, offset);
             (q, k, v)
         };
+        if diag::capturing() {
+            // [B, H, T, D] to the [B, T, H * D] rows a stage compares.
+            let rows = |t: &MlxArray, heads: i32| {
+                let t = mlxcel_core::transpose_axes(t, &[0, 2, 1, 3]);
+                mlxcel_core::reshape(&t, &[b, l, heads * self.head_dim])
+            };
+            diag::capture(layer, "qwen3", "keys", &rows(&k, self.num_kv_heads));
+            diag::capture(layer, "qwen3", "values", &rows(&v, self.num_kv_heads));
+        }
 
         // Attention dispatch is a property of the cache (#2171, ADR 0008): the
         // cache appends this step's K/V and picks the kernel from the storage
@@ -357,9 +382,12 @@ impl Attention {
         // Transpose back and reshape
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
+        diag::capture(layer, "qwen3", "sdpa", &attn_out);
 
         // Output projection
-        self.o_proj.forward(&attn_out)
+        let out = self.o_proj.forward(&attn_out);
+        diag::capture(layer, "qwen3", "o_proj", &out);
+        out
     }
 
     /// One-shot attention over the whole sequence at explicit positions, with
@@ -556,15 +584,30 @@ impl TransformerBlock {
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_traced(0, x, cache, mask)
+    }
+
+    /// [`Self::forward`] recording its stages under `layer` inside a
+    /// block-versus-chain capture scope (see `Attention::forward_traced`).
+    pub(crate) fn forward_traced(
+        &self,
+        layer: usize,
+        x: &MlxArray,
+        cache: &mut KVCache,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = self.self_attn.forward_traced(layer, &normed, cache, mask);
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
-        mlxcel_core::add(&h, &ff_out)
+        diag::capture(layer, "qwen3", "mlp", &ff_out);
+        let out = mlxcel_core::add(&h, &ff_out);
+        diag::capture(layer, "qwen3", "layer output", &out);
+        out
     }
 
     /// [`Self::forward`] with the attention at explicit positions and no KV
@@ -743,7 +786,7 @@ impl Qwen3Model {
         // Pass through transformer layers
         let n = self.layers.len();
         for (i, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[i], mask);
+            h = layer.forward_traced(i, &h, &mut caches[i], mask);
             crate::models::dense_speculative::capture_layer(i, &h, capture_layer_ids, captured);
             pipeline_hint(&h, i, n);
         }

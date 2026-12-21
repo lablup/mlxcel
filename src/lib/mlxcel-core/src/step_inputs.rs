@@ -321,7 +321,7 @@ fn staged_i32(
 /// (`fast_rope_batched`, `fast_rope_batched_with_freqs`), `V2Context::build`
 /// and `V2Context::launch_with_lse` (paged decode v2),
 /// `PagedBlockPool::write_decode_rows`, `PagedBlockPool::paged_decode_fused`,
-/// `apply_token_bias_rows`
+/// `apply_token_bias_rows`, `keyed_batch_tokens` (keyed draw keys and mask)
 pub fn stage_i32(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
     staged_i32(values, shape, Region::Head, 0).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
 }

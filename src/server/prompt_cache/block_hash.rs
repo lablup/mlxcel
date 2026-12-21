@@ -144,6 +144,11 @@ impl ApcBlockHash {
     /// chain (analogous to a Merkle-tree zero-root).
     pub const ZERO: ApcBlockHash = ApcBlockHash([0u8; 32]);
 
+    /// Wrap raw bytes. Used for the salted first-block seed (issue #4106).
+    pub(super) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        ApcBlockHash(bytes)
+    }
+
     /// Raw bytes for serialization.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -183,7 +188,7 @@ impl fmt::Display for ApcBlockHash {
 /// A chained sequence of block hashes covering a token sequence.
 ///
 /// The first hash in [`BlockHashChain::hashes`] is derived from the seed
-/// parent hash (zero), the first `block_size` tokens, and the extra hash. Each
+/// parent hash (zero, or the request's `cache_salt` seed), the first `block_size` tokens, and the extra hash. Each
 /// subsequent block uses the previous block's hash as its parent so that any
 /// modification to an earlier block invalidates the entire downstream chain
 /// (Merkle-DAG semantics).
@@ -229,6 +234,24 @@ impl BlockHashChain {
         algo: ApcHashAlgo,
         extra_hash: &[u8; 32],
     ) -> Self {
+        Self::compute_seeded(tokens, block_size, algo, extra_hash, ApcBlockHash::ZERO)
+    }
+
+    /// [`BlockHashChain::compute`] with an explicit first-block parent.
+    ///
+    /// `seed` is [`ApcBlockHash::ZERO`] for an unsalted request, which makes
+    /// this byte-identical to [`BlockHashChain::compute`], and the request's
+    /// salt seed otherwise (see
+    /// [`super::cache_salt::apc_chain_seed`], issue #4106). Every later block
+    /// inherits the seed through its parent, so chains under different seeds
+    /// share no block, the first one included.
+    pub fn compute_seeded(
+        tokens: &[i32],
+        block_size: usize,
+        algo: ApcHashAlgo,
+        extra_hash: &[u8; 32],
+        seed: ApcBlockHash,
+    ) -> Self {
         let block_size = if block_size == 0 {
             debug_assert!(false, "BlockHashChain::compute called with block_size=0");
             DEFAULT_APC_BLOCK_SIZE
@@ -238,7 +261,7 @@ impl BlockHashChain {
 
         let block_count = tokens.len().div_ceil(block_size);
         let mut hashes = Vec::with_capacity(block_count);
-        let mut parent = ApcBlockHash::ZERO;
+        let mut parent = seed;
 
         for block_idx in 0..block_count {
             let start = block_idx * block_size;
@@ -268,6 +291,18 @@ impl BlockHashChain {
         mm_digest: &MultimodalDigest,
     ) -> Self {
         Self::compute(tokens, block_size, algo, mm_digest.as_bytes())
+    }
+
+    /// [`BlockHashChain::compute_with_mm`] with an explicit first-block
+    /// parent; see [`BlockHashChain::compute_seeded`].
+    pub fn compute_with_mm_seeded(
+        tokens: &[i32],
+        block_size: usize,
+        algo: ApcHashAlgo,
+        mm_digest: &MultimodalDigest,
+        seed: ApcBlockHash,
+    ) -> Self {
+        Self::compute_seeded(tokens, block_size, algo, mm_digest.as_bytes(), seed)
     }
 
     /// Number of block hashes in the chain.

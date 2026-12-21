@@ -332,9 +332,14 @@ pub fn responses_request_to_chat_with_mcp(
         tool_choice,
         parallel_tool_calls: request.parallel_tool_calls,
         chat_template_kwargs: None,
-        extra_body: None,
+        // Only a nested `extra_body.cache_salt` is carried, so the chat
+        // request resolves and validates it under the Chat rule (#4106).
+        extra_body: crate::server::prompt_cache::cache_salt::nested_extra_body(&request.extra),
         prompt_cache_key: request.prompt_cache_key.clone(),
         cache_prompt: None,
+        // The tenant salt (#4106) must survive translation, or the request
+        // would land in the shared unsalted pool.
+        cache_salt: request.cache_salt.clone(),
         user,
         reasoning_effort: request.reasoning.as_ref().and_then(|r| r.effort.clone()),
         // Carried so the shared image-geometry refusal sees them (#3265).
@@ -1061,13 +1066,14 @@ mod tests {
             top_logprobs: None,
             metadata: None,
             prompt_cache_key: None,
+            cache_salt: None,
             user: None,
             safety_identifier: None,
             background: None,
             service_tier: None,
             context_management: None,
             sampling: SamplingParams::default(),
-            extra: serde_json::Map::new(),
+            extra: Default::default(),
         }
     }
 

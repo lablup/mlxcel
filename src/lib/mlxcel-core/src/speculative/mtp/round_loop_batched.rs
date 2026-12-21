@@ -373,9 +373,16 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
                 verify_input_per_row.push(row);
             }
 
-            let forward_out = self
-                .target
-                .verify_forward_batched(&verify_input_per_row, sampler)?;
+            // Row `r`'s first target token is drawn at the position after its
+            // bonus, the row's last emitted token (#4154).
+            let draw_positions: Vec<usize> = (0..batch_size)
+                .map(|r| prompt_tokens_per_row[r].len() + tokens_per_row[r].len())
+                .collect();
+            let forward_out = self.target.verify_forward_batched(
+                &verify_input_per_row,
+                sampler,
+                &draw_positions,
+            )?;
             if forward_out.target_tokens_per_row.len() != batch_size {
                 return Err(DrafterError::DraftFailed {
                     reason: format!(
@@ -653,6 +660,7 @@ mod tests {
             _verify_input: &[i32],
             _sampler: &SamplingConfig,
             _logprobs_config: &crate::sampling::LogprobsConfig,
+            _draw_position: usize,
         ) -> VerifyForwardOutput {
             panic!("BatchedMockTarget should not be driven through the B=1 path");
         }
@@ -690,6 +698,7 @@ mod tests {
             &self,
             verify_input_per_row: &[Vec<i32>],
             _sampler: &SamplingConfig,
+            _draw_positions: &[usize],
         ) -> Result<MtpBatchedVerifyForwardOutput, DrafterError> {
             let mut script = self.script.borrow_mut();
             let mut target_tokens_per_row: Vec<Vec<i32>> =
@@ -1133,6 +1142,7 @@ mod tests {
                 _verify_input: &[i32],
                 _sampler: &SamplingConfig,
                 logprobs_config: &crate::sampling::LogprobsConfig,
+                _draw_position: usize,
             ) -> VerifyForwardOutput {
                 let target_tokens = {
                     let mut q = self.script.borrow_mut();

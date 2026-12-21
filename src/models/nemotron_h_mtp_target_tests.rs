@@ -140,7 +140,7 @@ fn mtp_tokens(
             .collect();
         let mut verify_input = vec![bonus];
         verify_input.extend(&drafts);
-        let out = adapter.verify_forward(&verify_input, &greedy(), &logprobs);
+        let out = adapter.verify_forward(&verify_input, &greedy(), &logprobs, 0);
         assert_eq!(out.target_tokens.len(), block);
         let accepted = drafts
             .iter()

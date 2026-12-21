@@ -832,8 +832,12 @@ struct ActivationDims {
 /// function does not means a model reports a real KV figure next to a zero
 /// activation reserve.
 fn activation_dims_from_path(model_dir: &Path) -> Option<ActivationDims> {
-    let config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json")).ok()?).ok()?;
+    let text = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
+    let config: serde_json::Value = serde_json::from_str(&text).ok()?;
     let text = config_fields::text_config(&config);
     let hidden = config_fields::get_u64(text, config_fields::HIDDEN_SIZE_KEYS)?;
     let intermediate = config_fields::get_u64(text, config_fields::INTERMEDIATE_SIZE_KEYS)
@@ -1202,7 +1206,11 @@ pub fn inspect_per_slot_overhead_bytes(model_dir: &Path, batch: u64) -> Option<u
 }
 
 fn read_model_config(model_dir: &Path) -> Option<serde_json::Value> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let config_str = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
     serde_json::from_str(&config_str).ok()
 }
 

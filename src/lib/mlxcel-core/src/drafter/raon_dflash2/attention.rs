@@ -60,8 +60,10 @@ impl DFlash2Attention {
         prefix: &str,
         config: &RaonDFlash2Config,
     ) -> Result<Self, String> {
-        let linear =
-            |leaf: &str| UnifiedLinear::from_weights(weights, &format!("{prefix}.{leaf}"), 64, 4);
+        let (group, bits) = config.linear_quant();
+        let linear = |leaf: &str| {
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.{leaf}"), group, bits)
+        };
         let norm = |leaf: &str| -> Result<RMSNorm, String> {
             let key = format!("{prefix}.{leaf}.weight");
             let w = weights

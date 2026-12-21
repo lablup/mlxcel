@@ -138,6 +138,16 @@ mod prefill_rewind;
 #[cfg(test)]
 #[path = "cache/prefill_rewind_tests.rs"]
 mod prefill_rewind_tests;
+mod q4_attention;
+#[cfg(test)]
+#[path = "cache/q4_attention_tests.rs"]
+mod q4_attention_tests;
+pub use q4_attention::Q4_ATTENTION_MAX_QUERY;
+mod q4_kv;
+pub use q4_kv::{Q4_KV_BITS, Q4_KV_GROUP_SIZE, q4_supports_head_dim};
+#[cfg(test)]
+#[path = "cache/q4_kv_tests.rs"]
+mod q4_kv_tests;
 pub mod ring;
 /// The buffers and scalars a model-state snapshot carries for one attention
 /// cache, quantized modes included (issue #3250).
@@ -348,6 +358,17 @@ pub enum KVCacheMode {
     /// ([`Self::dense_storage_mode`]), so a layer outside the pool (a dense
     /// ring cache, the CLI) keeps f16 storage.
     Fp8E4m3,
+    /// 4-bit storage, group size 32, one FP16 scale and one FP16 zero point
+    /// per group, for both K and V (issue #4134).
+    ///
+    /// The layout `muse-inference` calls `q4_gs32_zpf16`: about 31% of the
+    /// FP16 bytes at head dim 128. Rows are quantized on append; a decode
+    /// step or short verify block attends over them in place
+    /// (`cache/q4_attention.rs`), and a prefill chunk dequantizes the live
+    /// window on fetch in the activation dtype. Only the full-attention layers of the families that opt in
+    /// store it (Muse Glimmer's global layers); the model-level resolver
+    /// substitutes FP16 on every other family. See `cache/q4_kv.rs`.
+    Q4,
 }
 
 impl KVCacheMode {
@@ -399,13 +420,17 @@ impl std::str::FromStr for KVCacheMode {
             // FP8 E4M3 paged pool storage (issue #3666). `fp8` matches vLLM's
             // `--kv-cache-dtype fp8`, which also means E4M3.
             "fp8" | "fp8_e4m3" | "fp8-e4m3" => Ok(Self::Fp8E4m3),
+            // Affine 4-bit, group 32 (issue #4134). `q4_gs32` is
+            // muse-inference's name for the same layout.
+            "q4" | "q4_gs32" | "q4-gs32" => Ok(Self::Q4),
             other => Err(format!(
                 "unknown kv-cache-mode \"{other}\"; expected one of \
                  \"fp16\", \"int8\", \"fp16+turbo4\" (alias \"turbo4-asym\"), \
                  \"turbo4\" (alias \"turbo4-sym\"), \
                  \"turbo4-delegated\" (alias \"fp16+turbo4-delegated\"), \
                  \"fp16+turbo3\" (aliases \"turbo3-asym\" / \"turbo3\"), \
-                 \"fp8\" (alias \"fp8_e4m3\", CUDA paged pool only)"
+                 \"fp8\" (alias \"fp8_e4m3\", CUDA paged pool only), \
+                 \"q4\" (alias \"q4_gs32\", Muse Glimmer global layers only)"
             )),
         }
     }
@@ -421,6 +446,7 @@ impl std::fmt::Display for KVCacheMode {
             Self::Turbo4Delegated => f.write_str("turbo4-delegated"),
             Self::Turbo3Asym => f.write_str("fp16+turbo3"),
             Self::Fp8E4m3 => f.write_str("fp8_e4m3"),
+            Self::Q4 => f.write_str("q4"),
         }
     }
 }
@@ -1134,6 +1160,7 @@ impl KVCache {
             KVCacheMode::Turbo4 => self.update_turbo4_sym(new_keys, new_values),
             KVCacheMode::Turbo4Delegated => self.update_turbo4_delegated(new_keys, new_values),
             KVCacheMode::Turbo3Asym => self.update_turbo3_asym(new_keys, new_values),
+            KVCacheMode::Q4 => self.update_q4(new_keys, new_values),
             KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => self.update_fp16(new_keys, new_values),
         }
     }
@@ -2603,7 +2630,10 @@ impl KVCache {
             }
             // Suppress unused-variable warnings in non-delegated branches.
             let _ = hot_trim;
-        } else if matches!(self.mode, KVCacheMode::Fp16 | KVCacheMode::Int8) {
+        } else if matches!(
+            self.mode,
+            KVCacheMode::Fp16 | KVCacheMode::Int8 | KVCacheMode::Q4
+        ) {
             // Dense modes: the `self.offset -= n` above IS the trim. The
             // buffers (scale sidecars included) keep their step-aligned
             // capacity; every reader slices to `buffer_idx()`
@@ -2882,7 +2912,10 @@ impl KVCache {
         // head. `live_start` must remain `0` for those modes so the Turbo
         // fetch paths that still slice `[0..self.offset]` continue to be
         // correct.
-        if !matches!(self.mode, KVCacheMode::Fp16 | KVCacheMode::Int8) {
+        if !matches!(
+            self.mode,
+            KVCacheMode::Fp16 | KVCacheMode::Int8 | KVCacheMode::Q4
+        ) {
             return 0;
         }
 
@@ -3283,6 +3316,8 @@ impl KVCache {
             return self.live_window_without_write();
         }
 
+        // A Q4 window dequantizes back to the dtype the rows arrived in.
+        let incoming_dtype = ffi::array_dtype(&new_keys);
         self.update(new_keys, new_values);
 
         // After `update`, the live window length equals `buffer_idx()` —
@@ -3291,6 +3326,7 @@ impl KVCache {
         // `self.offset`-based slicing.
         let live_len = self.buffer_idx();
         match self.mode {
+            KVCacheMode::Q4 => self.q4_window(live_len, incoming_dtype),
             KVCacheMode::Int8 => {
                 // Dequantize the filled portion of the INT8 buffers
                 let k_int8 = self.keys.as_ref().unwrap();
@@ -4899,6 +4935,7 @@ impl RotatingKVCache {
             KVCacheMode::Fp16
             | KVCacheMode::Fp8E4m3
             | KVCacheMode::Int8
+            | KVCacheMode::Q4
             | KVCacheMode::Turbo4
             | KVCacheMode::Turbo4Delegated
             | KVCacheMode::Turbo3Asym => incoming_dtype,
@@ -4971,6 +5008,11 @@ impl RotatingKVCache {
                 // back to FP16 so sliding-window models with `--kv-cache-mode
                 // fp16+turbo3` do not panic; a follow-up sub-issue can wire
                 // Turbo3 into the rotating path once dense Turbo3 is validated.
+                self.update_and_fetch_fp16(new_keys, new_values)
+            }
+            KVCacheMode::Q4 => {
+                // Q4 is a full-attention storage (issue #4134): a sliding
+                // window stays FP16, as `stored_mode` reports.
                 self.update_and_fetch_fp16(new_keys, new_values)
             }
         }
@@ -5988,6 +6030,28 @@ impl RotatingKVCache {
             (i64::from(cursor) + i64::from(self.offset) - i64::from(offset))
                 .rem_euclid(i64::from(self.max_size)) as i32
         })
+    }
+
+    /// Re-anchor [`Self::speculative_ring_cursor`] after a multi-row append
+    /// that classic decode also makes as one block: a prompt prefill, not a
+    /// verify block. The unbuffered reference cache stores such a block in
+    /// chronological order, so its next write slot is the block's end while
+    /// the window has room and slot 0 once it is full or oversized, which is
+    /// what [`Self::enable_speculative_buffer`] derives for a cache armed
+    /// after its prefill. A cache armed before its prefill would otherwise
+    /// carry the empty-cache anchor forward as if every prompt row had been
+    /// decoded one at a time (issue #4172). A no-op on an unarmed cache.
+    ///
+    /// Used by: the Muse Glimmer speculative prefill.
+    pub fn reanchor_speculative_ring_after_prefill(&mut self) {
+        if self.speculative_ring_origin.is_some() && self.max_size > 0 {
+            let cursor = if self.offset < self.max_size {
+                self.offset
+            } else {
+                0
+            };
+            self.speculative_ring_origin = Some((self.offset, cursor));
+        }
     }
 
     /// Internal write position in the ring buffer.

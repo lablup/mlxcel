@@ -185,6 +185,7 @@ impl<M: LanguageModel> DirectEngine<M> {
             .engine()
             .decode_graphs()
             .is_some_and(super::DecodeGraphs::armed);
+        let in_flight = matches!(input, StepInput::Device(_));
         let input = match input {
             StepInput::Host(token) if armed => crate::step_inputs::stage_i32(&[token], &[1, 1]),
             StepInput::Host(token) => crate::from_slice_i32(&[token], &[1, 1]),
@@ -198,17 +199,19 @@ impl<M: LanguageModel> DirectEngine<M> {
             input: &input,
         };
         let biases = [&state.sampling.token_bias];
+        // A device-fed step samples the token after the uncommitted one.
+        let keyed = state.keyed_draws(usize::from(in_flight));
         if armed
             && let Some(graph) =
                 self.engine_mut()
-                    .submit_graph_padded(&batch, params, &biases, &[])?
+                    .submit_graph_padded(&batch, params, &biases, &keyed, &[])?
         {
             return Ok(Submitted {
                 tokens: graph.tokens,
                 graph: Some(graph.read),
             });
         }
-        let tokens = self.engine_mut().submit(&batch, params, &biases)?;
+        let tokens = self.engine_mut().submit(&batch, params, &biases, &keyed)?;
         Ok(Submitted {
             tokens,
             graph: None,

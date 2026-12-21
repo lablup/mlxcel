@@ -102,7 +102,11 @@ pub(crate) fn nested_text_config(config: &Value) -> Option<&Value> {
 /// configs carry `time_step_limit: [0.0, Infinity]`), so the text is sanitized
 /// the way the model loaders sanitize it (#2445).
 pub(crate) fn read_config(model_dir: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let text = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
     serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 

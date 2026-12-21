@@ -228,32 +228,34 @@ pub(crate) fn clamp_uniform_acceptance(
 ///
 /// Mirrors upstream `sampler(verify_out.logits)` with the greedy
 /// `sampler = argmax(axis=-1)` on the raw-verify path.
-fn argmax_logits_per_row(logits: &MlxArray, batch_size: i32, seq_len: i32) -> Vec<Vec<i32>> {
+fn argmax_logits_per_row(
+    logits: &MlxArray,
+    batch_size: i32,
+    seq_len: i32,
+    token_bias: &crate::sampling::TokenBiasMap,
+) -> Vec<Vec<i32>> {
     let shape = ffi::array_shape(logits);
     debug_assert_eq!(shape.len(), 3, "expected [B, seq_len, vocab] logits");
     debug_assert_eq!(shape[0], batch_size, "logits batch dim must match B");
     debug_assert_eq!(shape[1], seq_len, "logits seq dim must match block_size");
 
-    // argmax_last_axis reduces over the trailing axis, producing [B, seq_len].
+    // The request's token bias first, as classic decode applies it: a model
+    // that suppresses its multimodal placeholder ids (issue #350; Muse
+    // Glimmer, batched since issue #4132) must not let one win a verify
+    // position. An empty bias is a no-op.
+    let biased;
+    let logits = if token_bias.is_empty() {
+        logits
+    } else {
+        biased = crate::sampling::apply_token_bias(logits, token_bias);
+        &*biased
+    };
+    // argmax_last_axis reduces over the trailing axis, producing [B, seq_len];
+    // one contiguous host copy reads every cell.
     let argmax = ffi::argmax_last_axis(logits);
     ffi::eval(&argmax);
-
-    // Materialize per cell. We pay the O(B * seq_len) scalar-extraction
-    // tax once per round; this dominates only at very small batch sizes
-    // (which is exactly the regime this driver targets). A future
-    // optimization could push the per-cell extraction into a single
-    // contiguous copy, but the data must be evaluated anyway.
-    let mut out: Vec<Vec<i32>> = Vec::with_capacity(batch_size as usize);
-    for b in 0..batch_size {
-        let mut row: Vec<i32> = Vec::with_capacity(seq_len as usize);
-        for s in 0..seq_len {
-            let cell = ffi::slice(&argmax, &[b, s], &[b + 1, s + 1]);
-            let scalar = ffi::reshape(&cell, &[]);
-            row.push(ffi::item_i32(&scalar));
-        }
-        out.push(row);
-    }
-    out
+    let flat = super::materialize_argmax_i32_vec(&argmax, (batch_size * seq_len) as usize);
+    flat.chunks(seq_len as usize).map(<[i32]>::to_vec).collect()
 }
 
 /// Round-loop run output for the batched driver.
@@ -575,6 +577,7 @@ impl DFlashBatchedGenerator {
         // round per the captured-hidden slice contract.
         let mut hidden: UniquePtr<MlxArray> = first_hidden;
         let mut total_emitted: usize = emitted.iter().sum();
+        let mut drafting_stopped = false;
 
         loop {
             // Stop when every row is finished. We do NOT short-circuit on
@@ -617,12 +620,34 @@ impl DFlashBatchedGenerator {
             // Build the per-row bonus slice. For finished rows, we still
             // need a token to seed the verify-forward; reuse the last
             // bonus (it will be discarded on emit).
-            let draft_tokens_per_row = self.drafter.draft_block_batched(
-                &b,
-                Some(hidden.as_ref().expect("hidden must be Some")),
-                bs,
-                &self.sampler,
-            )?;
+            // A non-finite draft (issue #4172) stops drafting for the rest of
+            // this window: every later round verifies `[bonus, bonus, ...]`
+            // at the same width, so each row still emits at least its verify
+            // token per round and the output stays classic decode's.
+            let draft_tokens_per_row = if drafting_stopped {
+                b.iter().map(|&bonus| vec![bonus; bs - 1]).collect()
+            } else {
+                match self.drafter.draft_block_batched(
+                    &b,
+                    Some(hidden.as_ref().expect("hidden must be Some")),
+                    bs,
+                    &self.sampler,
+                ) {
+                    Ok(proposals) => proposals,
+                    Err(DrafterError::NonFiniteDraft { rows }) => {
+                        tracing::warn!(
+                            ?rows,
+                            batch_size,
+                            "DFlash batched drafter produced non-finite draft scores; drafting \
+                             stops for the rest of this window and every row keeps verifying, \
+                             so output stays classic decode's"
+                        );
+                        drafting_stopped = true;
+                        b.iter().map(|&bonus| vec![bonus; bs - 1]).collect()
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             debug_assert_eq!(
                 draft_tokens_per_row.len(),
                 batch_size,
@@ -679,17 +704,28 @@ impl DFlashBatchedGenerator {
                             &[r as i32, 0, 0],
                             &[r as i32 + 1, bs as i32, vocab],
                         );
+                        // Row 0 follows the prompt, the first bonus and
+                        // the row's emitted tokens (#4135).
+                        let base_position = prompt_tokens_per_row
+                            .get(r)
+                            .map(|prompt| prompt.len() + 1 + tokens_out[r].len());
                         super::sampled_verify::sample_verify_rows(
                             &row_logits,
                             &draft_tokens_per_row[r],
                             &self.sampler,
                             history,
+                            base_position,
                         )
                         .0
                     })
                     .collect()
             } else {
-                argmax_logits_per_row(logits, batch_size as i32, bs as i32)
+                argmax_logits_per_row(
+                    logits,
+                    batch_size as i32,
+                    bs as i32,
+                    &self.sampler.token_bias,
+                )
             };
 
             // ---- Walk (per-row) ----
@@ -919,6 +955,29 @@ mod tests {
 
     /// All rows accept the full prefix when the drafter matches the
     /// target position-by-position.
+    /// The verify argmax applies the request's token bias before reducing
+    /// (issues #350 and #4132): a suppressed id that holds the raw maximum
+    /// never wins a position, and every cell is read back in row order.
+    #[test]
+    fn argmax_per_row_applies_the_token_bias() {
+        // [2, 2, 3]: token 2 is the raw maximum everywhere except row 1 pos 1.
+        let logits = ffi::from_slice_f32(
+            &[0.0, 1.0, 5.0, 2.0, 0.0, 5.0, 1.0, 0.0, 5.0, 0.0, 3.0, 1.0],
+            &[2, 2, 3],
+        );
+        let none = crate::sampling::TokenBiasMap::new();
+        assert_eq!(
+            argmax_logits_per_row(&logits, 2, 2, &none),
+            vec![vec![2, 2], vec![2, 1]]
+        );
+        let mut suppress = crate::sampling::TokenBiasMap::new();
+        suppress.suppress_tokens(&[2]);
+        assert_eq!(
+            argmax_logits_per_row(&logits, 2, 2, &suppress),
+            vec![vec![1, 0], vec![0, 1]]
+        );
+    }
+
     #[test]
     fn speculative_walk_batched_full_prefix_each_row() {
         let draft = vec![vec![10, 20, 30], vec![40, 50, 60]];
@@ -1276,6 +1335,10 @@ mod tests {
     struct SyntheticBatchedDrafter {
         propose: Box<SyntheticProposeBatchedFn>,
         sampled_verify: bool,
+        /// 1-based `draft_block_batched` call that reports non-finite
+        /// scores in row 0 (issue #4172), and the calls made so far.
+        nonfinite_on_call: Option<usize>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl SyntheticBatchedDrafter {
@@ -1283,6 +1346,8 @@ mod tests {
             Self {
                 propose: Box::new(propose),
                 sampled_verify: false,
+                nonfinite_on_call: None,
+                calls: Default::default(),
             }
         }
     }
@@ -1337,6 +1402,13 @@ mod tests {
             block_size: usize,
             _sampler: &SamplingConfig,
         ) -> Result<Vec<Vec<i32>>, DrafterError> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if self.nonfinite_on_call == Some(call) {
+                return Err(DrafterError::NonFiniteDraft { rows: vec![0] });
+            }
             let proposals = (self.propose)(last_bonus, block_size);
             debug_assert_eq!(proposals.len(), last_bonus.len());
             for row in &proposals {
@@ -1878,5 +1950,50 @@ mod tests {
         assert!(out.clamped_rounds >= 4, "{}", out.clamped_rounds);
         // Row 0 still emits the target's chain one token per round.
         assert_eq!(&out.tokens[0][..4], &[101, 102, 103, 104]);
+    }
+
+    /// Issue #4172 item 4: a drafter that reports non-finite scores on its
+    /// second call no longer fails the window. Drafting stops, every later
+    /// round verifies the bonus repeated, and each row emits exactly the
+    /// tokens a run whose drafter never proposes anything right emits.
+    #[test]
+    fn a_non_finite_draft_stops_drafting_without_failing_the_window() {
+        let argmax_fn = |_r: i32, _s: i32, prev: i32| prev + 1;
+        let run = |nonfinite_on_call: Option<usize>| {
+            let target = SyntheticTarget::new(5 * 8, argmax_fn);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            // Proposals that are always wrong: one token per round.
+            let mut drafter = SyntheticBatchedDrafter::new(|bonus: &[i32], bs: usize| {
+                bonus.iter().map(|_| vec![900; bs - 1]).collect()
+            });
+            drafter.nonfinite_on_call = nonfinite_on_call;
+            let calls = drafter.calls.clone();
+            let mut r#gen =
+                DFlashBatchedGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+            r#gen.block_size = 4;
+            let first_hidden = ffi::zeros(&[2, 1, 5 * 8], crate::dtype::FLOAT32);
+            let out = r#gen
+                .run_batched(
+                    &target,
+                    &EmbedOnlyLm,
+                    &mut caches,
+                    &[100, 200],
+                    first_hidden,
+                    &[],
+                    10,
+                )
+                .expect("a non-finite draft must not fail the window");
+            (out.tokens, calls.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let (baseline, baseline_calls) = run(None);
+        let (tokens, calls) = run(Some(2));
+        assert_eq!(tokens, baseline);
+        assert_eq!(tokens[0][..3], [101, 102, 103]);
+        assert!(baseline_calls > 2, "{baseline_calls}");
+        assert_eq!(
+            calls, 2,
+            "the drafter is not called after it went non-finite"
+        );
     }
 }

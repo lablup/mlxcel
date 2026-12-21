@@ -311,6 +311,14 @@ impl Glm5NextTextConfig {
     /// `linear_attn_config`, then validate. Every error names its field.
     pub fn resolve(&mut self) -> Result<(), String> {
         let n = self.num_hidden_layers;
+        // The per-layer lists below are sized by `num_hidden_layers` before
+        // `validate` runs, and the estimators call this on an unloaded config
+        // (#3954). The same maximum as `mlxcel-xla`'s `MAX_CONFIG_LAYERS`.
+        if n == 0 || n > 1024 {
+            return Err(format!(
+                "glm5_next: `num_hidden_layers` ({n}) must be between 1 and 1024"
+            ));
+        }
         if self.num_key_value_heads.is_none() {
             self.num_key_value_heads = Some(self.num_attention_heads);
         }

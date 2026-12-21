@@ -843,3 +843,18 @@ fn yarn_truncate_toggle_on_the_plamo3_geometry() {
     let fractional = bits(yarn_table(case, Some(false)));
     assert_ne!(fractional, truncated);
 }
+
+#[test]
+fn scale_rotary_prefix_leaves_pass_through_lanes_unscaled() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let x = mlxcel_core::from_slice_f32(&[1.0; 8], &[1, 1, 1, 8]);
+    let partial = super::scale_rotary_prefix(&x, 4, 2.0);
+    mlxcel_core::eval(&partial);
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(&partial),
+        vec![2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+    );
+    let full = super::scale_rotary_prefix(&x, 8, 2.0);
+    mlxcel_core::eval(&full);
+    assert_eq!(mlxcel_core::utils::array_to_vec_f32(&full), vec![2.0; 8]);
+}

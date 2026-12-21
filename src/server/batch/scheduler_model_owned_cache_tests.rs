@@ -215,6 +215,7 @@ pub(super) fn cache_ctx() -> PromptCacheRequestContext {
         root_prefix_tokens: None,
         snapshot_lineage: Default::default(),
         model_reasoning_effort: None,
+        cache_salt_seed: None,
     }
 }
 
@@ -244,6 +245,7 @@ pub(super) fn options() -> ServerGenerateOptions {
         structured: None,
         grammar: None,
         image_soft_tokens: None,
+        cache_salt_seed: None,
         video_num_frames: None,
         video_min_frames: None,
         pre_rendered_prompt_tokens: None,

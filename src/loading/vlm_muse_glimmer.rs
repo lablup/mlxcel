@@ -37,8 +37,13 @@ use crate::vision::encoders::muse_glimmer_fusion::{
 };
 use crate::vision::muse_glimmer_vlm::MuseGlimmerVlmModel;
 use crate::vision::processors::muse_glimmer::MuseGlimmerImageProcessor;
+use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
 
 use super::{load_vlm_weights_common_filtered, read_sanitized_vlm_config};
+use crate::loading::muse_glimmer_fractional_q4::{
+    convert_fractional_q4_weights, prepare_glimmer_15_config,
+};
+use crate::loading::muse_glimmer_vision_packed::convert_glimmer_15_vision_weights;
 
 pub(crate) const MUSE_GLIMMER_LANGUAGE_ROOT: &str = "model.language_model";
 pub(crate) const MUSE_GLIMMER_LM_HEAD_ROOT: &str = "lm_head";
@@ -71,6 +76,11 @@ pub(crate) fn load_muse_glimmer_text(model_path: &Path) -> Result<MuseGlimmerTex
         None,
         keep_muse_glimmer_text_weight,
     )?)?;
+    let weights = if config.text_config.numerics.is_glimmer_1_5() {
+        convert_fractional_q4_weights(weights)?
+    } else {
+        weights
+    };
     ensure_supported_muse_weight_map(&weights, &config)?;
     let text_model = build_muse_glimmer_text_from_weights(
         &weights,
@@ -101,25 +111,44 @@ pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimm
     }
     let processor = MuseGlimmerImageProcessor::from_model_dir(model_path, &config.vision_config)
         .map_err(anyhow::Error::msg)?;
+    // Glimmer 1.5 declares a video processor; 1.0 has none (issue #4131).
+    let video_processor = MuseGlimmerVideoProcessor::from_model_dir(model_path, &processor)
+        .map_err(anyhow::Error::msg)?;
     let weights = normalize_muse_glimmer_weights(load_vlm_weights_common_filtered(
         model_path,
         None,
         keep_muse_glimmer_weight,
     )?)?;
+    // Glimmer 1.5 (issue #4130): the packed vision tower converts first, so
+    // the text conversion below sees only the text tower's packed modules.
+    let weights = if config.text_config.numerics.is_glimmer_1_5() {
+        convert_fractional_q4_weights(convert_glimmer_15_vision_weights(
+            weights,
+            config.vision_config.num_hidden_layers,
+        )?)?
+    } else {
+        weights
+    };
     ensure_supported_muse_weight_map(&weights, &config)?;
-    build_muse_glimmer_vlm_from_weights(
+    Ok(build_muse_glimmer_vlm_from_weights(
         &weights,
         &config,
         processor,
         crate::loading::read_eos_token_ids(model_path),
-    )
+    )?
+    .with_video_processor(video_processor))
 }
 
 pub(crate) fn parse_muse_glimmer_config(model_path: &Path) -> Result<MuseGlimmerConfig> {
     let (_config_str, mut full_config) = read_sanitized_vlm_config(model_path)?;
+    let numerics = prepare_glimmer_15_config(model_path, &mut full_config)?;
     inherit_muse_text_quantization(&mut full_config).map_err(anyhow::Error::msg)?;
-    serde_json::from_value(full_config)
-        .map_err(|e| anyhow::anyhow!("Failed to parse Muse Glimmer config.json: {}", e))
+    let mut config: MuseGlimmerConfig = serde_json::from_value(full_config)
+        .map_err(|e| anyhow::anyhow!("Failed to parse Muse Glimmer config.json: {}", e))?;
+    if let Some(numerics) = numerics {
+        config.text_config.numerics = numerics;
+    }
+    Ok(config)
 }
 
 pub(crate) fn build_muse_glimmer_vlm_from_weights(
@@ -132,8 +161,12 @@ pub(crate) fn build_muse_glimmer_vlm_from_weights(
     ensure_supported_muse_weight_map(weights, config)?;
     let text_model = build_muse_glimmer_text_from_weights(weights, config, eos_token_ids)?;
     let text = MuseGlimmerTextWrapper::new(text_model);
-    let vision_tower = MuseGlimmerVisionTower::from_weights(weights, &config.vision_config)
-        .map_err(anyhow::Error::msg)?;
+    let vision_tower = if config.text_config.numerics.is_glimmer_1_5() {
+        MuseGlimmerVisionTower::from_packed_weights(weights, &config.vision_config)
+    } else {
+        MuseGlimmerVisionTower::from_weights(weights, &config.vision_config)
+    }
+    .map_err(anyhow::Error::msg)?;
     let vision_fusion =
         MuseGlimmerVisionFusion::from_weights(weights, config).map_err(anyhow::Error::msg)?;
     MuseGlimmerVlmModel::new(text, vision_tower, vision_fusion, processor, config)
@@ -355,10 +388,14 @@ pub(crate) fn ensure_supported_muse_weight_map(
         let Some(suffix) = sidecar_suffix else {
             continue;
         };
+        // Only the Glimmer 1.5 release packs its vision tower (issue #4130).
+        let packed_tower = config.text_config.numerics.is_glimmer_1_5()
+            && crate::loading::muse_glimmer_vision_packed::is_packed_tower_sidecar(key);
         if !key.starts_with(&format!("{MUSE_GLIMMER_LANGUAGE_ROOT}."))
             && !key.starts_with(&format!("{MUSE_GLIMMER_LM_HEAD_ROOT}."))
             && !key.starts_with(&format!("{MUSE_GLIMMER_VISION_ADAPTER_ROOT}."))
             && !key.starts_with(&format!("{MUSE_GLIMMER_VISION_PROJECTION_ROOT}."))
+            && !packed_tower
         {
             return Err(anyhow::anyhow!(
                 "Muse Glimmer supports quantized text and vision-fusion weights only; found unsupported vision-tower sidecar {key}"
@@ -404,3 +441,7 @@ pub(crate) fn ensure_supported_muse_weight_map(
 #[cfg(test)]
 #[path = "vlm_muse_glimmer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "vlm_muse_glimmer_15_parity_tests.rs"]
+mod glimmer_15_parity_tests;

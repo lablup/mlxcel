@@ -86,6 +86,7 @@ impl MtpTarget for ChainTarget {
         verify_input: &[i32],
         _sampler: &SamplingConfig,
         _logprobs_config: &LogprobsConfig,
+        _draw_position: usize,
     ) -> VerifyForwardOutput {
         self.log.borrow_mut().timeline.push('V');
         self.append(verify_input[0]);
@@ -206,6 +207,15 @@ impl Drafter for MissingDrafter {
 /// Run `max_tokens` greedy tokens at `--draft-block-size 4` over a chain
 /// target whose drafted rounds cost 3 ms and classic steps 1 ms.
 fn run_fallback(exact: bool, max_tokens: usize) -> (Vec<i32>, FallbackLog) {
+    run_fallback_with(exact, max_tokens, &SamplingConfig::greedy())
+}
+
+/// [`run_fallback`] under `sampling`.
+fn run_fallback_with(
+    exact: bool,
+    max_tokens: usize,
+    sampling: &SamplingConfig,
+) -> (Vec<i32>, FallbackLog) {
     let log = std::rc::Rc::new(RefCell::new(FallbackLog::default()));
     let target = ChainTarget {
         exact,
@@ -220,7 +230,7 @@ fn run_fallback(exact: bool, max_tokens: usize) -> (Vec<i32>, FallbackLog) {
     let (tokens, _, _) = generator.generate(
         &[1, 2, 3],
         max_tokens,
-        &SamplingConfig::greedy(),
+        sampling,
         &[],
         &AtomicBool::new(false),
         &LogprobsConfig::default(),
@@ -281,6 +291,25 @@ fn the_fallback_engages_under_low_acceptance_and_reprobes() {
 fn the_fallback_stays_off_without_exactness_at_every_width() {
     let (tokens, log) = run_fallback(false, 40);
     assert_eq!(tokens, (100..140).collect::<Vec<_>>());
+    assert!(!log.timeline.contains('C'), "{}", log.timeline);
+    assert!(log.caught_up.is_empty());
+}
+
+/// A keyed request (#4154) never takes classic steps, even where a greedy one
+/// would spend most of its run in them: a classic step returns the target's
+/// argmax, not the keyed draw at that position. The chain target ignores the
+/// sampler, so the emitted chain is the same either way.
+#[test]
+fn a_keyed_request_never_takes_classic_steps() {
+    let keyed = SamplingConfig {
+        seed: Some(7),
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(1.0)
+    };
+    let (tokens, log) = run_fallback_with(true, 400, &keyed);
+    assert_eq!(tokens, (100..500).collect::<Vec<_>>());
     assert!(!log.timeline.contains('C'), "{}", log.timeline);
     assert!(log.caught_up.is_empty());
 }

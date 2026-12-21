@@ -38,6 +38,7 @@
 //! `FirstHiddenRows::EveryPromptRow`, like the LFM2 DSpark drafter.
 
 pub mod attention;
+mod batched;
 pub mod cache;
 pub mod config;
 pub mod drafter;

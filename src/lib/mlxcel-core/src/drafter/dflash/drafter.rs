@@ -897,7 +897,7 @@ impl Drafter for DFlashDrafter {
 /// slice for that position.
 ///
 /// Used by: `DFlashDrafter::draft_block_batched`.
-fn sample_block_per_position_batched(
+pub(crate) fn sample_block_per_position_batched(
     logits: &MlxArray,
     batch_size: usize,
     block_size: usize,
