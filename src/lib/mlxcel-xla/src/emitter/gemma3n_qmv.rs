@@ -23,7 +23,7 @@ use std::path::PathBuf;
 #[cfg(all(feature = "diagnostics", xla_iree_cuda))]
 use std::process::Command;
 
-pub(crate) const GEMMA3N_QMV_ABI_VERSION: u32 = 6;
+pub(crate) const GEMMA3N_QMV_ABI_VERSION: u32 = 7;
 pub(crate) const GEMMA3N_QMV_KERNEL_VERSION: u32 = 8;
 pub(crate) const GEMMA3N_QMV_MIN_SM: u32 = 80;
 
@@ -78,9 +78,9 @@ fn sdpa_vector_export() -> &'static str {
      (index, index, index) {\n\
      \x20     %c1 = arith.constant 1 : index\n\
      \x20     hal.return %query_heads, %c1, %c1 : index, index, index\n\
-     \x20   } attributes {\n\
+     \x20   } <{\n\
      \x20     workgroup_size = [1024 : index, 1 : index, 1 : index]\n\
-     \x20   }\n"
+     \x20   }>\n"
 }
 
 pub(crate) fn executable_source() -> String {
@@ -95,14 +95,14 @@ pub(crate) fn executable_source() -> String {
         let _ = write!(dense, "{byte:02X}");
     }
     format!(
-        "  // {identity}\n  hal.executable.source private @custom_qmv attributes {{\n\
+        "  // {identity}\n  hal.executable.source private @custom_qmv <{{\n\
          \x20   objects = #hal.executable.objects<{{\n\
          \x20     #gemma3n_qmv_target = [#hal.executable.object<{{\n\
          \x20       path = \"gemma3n_qmv_compute80.ptx\",\n\
          \x20       data = dense<\"0x{dense}\"> : vector<{byte_len}xi8>\n\
          \x20     }}>]\n\
          \x20   }}>\n\
-         \x20 }} {{\n\
+         \x20 }}> {{\n\
          \x20   hal.executable.export public @gemma3n_qmv ordinal(0)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -113,9 +113,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 8)>()[%n]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %m, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [32 : index, 8 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_tanh ordinal(1)\n\
          \x20       layout(#hal.pipeline.layout<constants = 1, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -125,9 +125,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_altup_coeff ordinal(2)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -139,9 +139,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_altup_predict ordinal(3)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -152,9 +152,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 16)>()[%hidden]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %rows, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [32 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_geglu_bf16 ordinal(4)\n\
          \x20       layout(#hal.pipeline.layout<constants = 1, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -165,9 +165,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          {sdpa_vector_export}\
          \x20 }}\n",
         identity = artifact_identity(),
@@ -2155,6 +2155,26 @@ mod tests {
         assert!(source.contains("(s0 ceildiv 16)>()[%hidden]"));
         assert!(source.contains("hal.return %x, %rows, %c1"));
         assert!(source.contains("workgroup_size = [32 : index, 1 : index, 1 : index]"));
+    }
+
+    /// Issue #4192: IREE 3.14 parses the inherent `objects` and
+    /// `workgroup_size` attributes only in the `<{...}>` properties form, so
+    /// the emitted source must compile with the pinned `iree-compile`. Skips
+    /// when no pinned compiler is configured.
+    #[cfg(xla_iree_cuda_ptx)]
+    #[test]
+    fn emitted_executable_source_compiles_with_pinned_iree() {
+        if let Some(result) =
+            crate::iree_compile_check::compile_for_cuda("gemma3n-qmv", &probe_mlir(2, 9, 576))
+        {
+            result.unwrap();
+        }
+        let source = executable_source();
+        assert!(
+            !source.contains("attributes {"),
+            "inherent attributes must use the properties form"
+        );
+        assert!(source.contains("hal.executable.source private @custom_qmv <{"));
     }
 
     #[test]
