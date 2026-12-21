@@ -335,11 +335,11 @@ impl TransformerBlock {
         let attn_out = self.post_self_attn_layernorm.forward(&attn_out);
         let h = mlxcel_core::add(x, &attn_out);
 
-        // Post-attention norm
-        let h = self.post_attention_layernorm.forward(&h);
-
-        // MLP
-        let mlp_out = self.mlp.forward(&h);
+        // `post_attention_layernorm` normalizes the MLP input only: the
+        // residual stays the un-normed `h`, as in transformers' Glm4DecoderLayer
+        // and mlx-lm's glm4.py.
+        let mlp_in = self.post_attention_layernorm.forward(&h);
+        let mlp_out = self.mlp.forward(&mlp_in);
         let mlp_out = self.post_mlp_layernorm.forward(&mlp_out);
         mlxcel_core::add(&h, &mlp_out)
     }
@@ -371,8 +371,8 @@ impl TransformerBlock {
         let attn = self.self_attn.o_proj.forward(&attn);
         let attn = self.post_self_attn_layernorm.forward(&attn);
         let h = mlxcel_core::add(x, &attn);
-        let h = self.post_attention_layernorm.forward(&h);
-        let mlp = self.mlp.forward(&h);
+        let mlp_in = self.post_attention_layernorm.forward(&h);
+        let mlp = self.mlp.forward(&mlp_in);
         let mlp = self.post_mlp_layernorm.forward(&mlp);
         mlxcel_core::add(&h, &mlp)
     }
