@@ -11,7 +11,7 @@ Maintainer checklist for cutting a release from `lablup/mlxcel`. Releases are ta
 
 All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 
-1. Bump the versions with `make bump-version VERSION=X.Y.Z`. It sets the root `mlxcel` crate, every version-tracking workspace crate (`mlxcel-core`, `mlxcel-mlx-pin`, `mlxcel-surgery`, `mlxcel-xla`) and the Helm chart's `version` and `appVersion`, then syncs `Cargo.lock`. `make verify-versions` checks the result.
+1. Bump the versions with `make bump-version VERSION=X.Y.Z`. It sets the root `mlxcel` crate, every version-tracking workspace crate (`mlxcel-core`, `mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery`, `mlxcel-xla`) and the Helm chart's `version` and `appVersion`, then syncs `Cargo.lock`. `make verify-versions` checks the result.
 2. Regenerate the recipes registry with a release build: `make recipes-registry` on macOS, `make recipes-registry RELEASE_FEATURES=cuda` on Linux (about 23 minutes on GB10). It writes `recipes/registry/<version>.json` from `mlxcel arch --json` and repoints `recipes/registry/CURRENT`. Compare the family list with the previous snapshot; a family that disappears needs an explanation.
 3. Add the `## [vX.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` above the previous release, and its compare link (`[vX.Y.Z]: https://github.com/lablup/mlxcel/compare/<previous>...vX.Y.Z`) above the previous link at the bottom. Every Known Issues entry cites an open issue.
 4. Update the release pointers. Grep the tree for the previous tag and the previous minor line rather than trusting this list:

@@ -104,11 +104,10 @@ mod molmo_vision_runtime;
 // the loader and the emitter-side checkpoint cross-check.
 #[cfg(any(feature = "iree", test))]
 mod shard_path;
-// Always compiled: the emitter reads its workgroup-shape constants, and the
-// module itself has no IREE dependency. Without the runtime only the tests use it.
-mod hf_json;
-mod llava_text_defaults;
-pub use llava_text_defaults::{
+// HF text-config defaults and the tolerant `config.json` reader live in the
+// backend-neutral spec crate (#4203); re-exported here so existing callers keep
+// their `mlxcel_xla::` paths.
+pub use mlxcel_model_spec::config_defaults::{
     apply_llava_text_config_defaults, is_llava_text_defaults_wrapper, llava_text_field_missing,
 };
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
@@ -438,7 +437,7 @@ pub use gemma3n_audio_weights::{
     Gemma3nAudioCheckpointError, Gemma3nAudioCheckpointTensorSpec, gemma3n_audio_checkpoint_specs,
     validate_gemma3n_audio_checkpoint,
 };
-pub use hf_json::parse_hf_config_json;
+pub use mlxcel_model_spec::config::parse_hf_config_json;
 #[cfg(feature = "iree")]
 pub use prepared::PreparedInputError;
 pub use prepared_deepstack::{DeepStackFeatures, DeepStackInputError, DeepStackPreparedPrefill};

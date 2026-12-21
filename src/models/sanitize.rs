@@ -3358,13 +3358,9 @@ where
     true
 }
 
-/// Sanitize config JSON string by replacing non-standard JSON values.
-pub fn sanitize_config_json(config_str: &str) -> String {
-    config_str
-        .replace("Infinity", "1e38")
-        .replace("-Infinity", "-1e38")
-        .replace("NaN", "0.0")
-}
+/// Sanitize config JSON string by replacing non-standard JSON values. Shared
+/// with the OpenXLA path through the backend-neutral spec crate (#4203).
+pub use mlxcel_model_spec::config::sanitize_config_json;
 
 #[cfg(test)]
 mod tests {

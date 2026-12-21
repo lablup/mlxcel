@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
-    path::{Component, Path},
+    path::Path,
 };
 pub type Schema = HashMap<String, Vec<usize>>;
 fn linear(s: &mut Schema, p: &str, output: usize, input: usize, bias: bool) {
@@ -129,9 +129,7 @@ pub fn validate_headers(path: &Path, c: &Config) -> Result<()> {
     let mut seen = HashSet::new();
     for shard in shards {
         ensure!(
-            Path::new(&shard)
-                .components()
-                .all(|v| matches!(v, Component::Normal(_))),
+            mlxcel_model_spec::shard::is_plain_shard_name(&shard),
             "invalid Objects shard path"
         );
         let mut file = std::fs::File::open(path.join(&shard))?;

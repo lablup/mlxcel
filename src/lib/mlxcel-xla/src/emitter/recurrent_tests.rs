@@ -24,7 +24,6 @@ use super::model::{
     emit_decode, emit_decode_batched, emit_decode_with, emit_prefill, emit_prefill_embeddings,
     emit_prefill_embeddings_deepstack_with, emit_prefill_with,
 };
-use crate::hf_json::quote_non_finite_json;
 use crate::weights::{WeightSpec, weight_specs_q};
 
 /// A two-layer Mamba2 with `n_groups = 2 < num_heads`, written the way HF
@@ -344,19 +343,6 @@ fn attention_config_refuses_a_quoted_non_finite_number() {
     }
     // A string value that merely spells the word is ordinary JSON.
     Config::from_json_str(&dense(r#","note":"Infinity""#)).expect("a string is not a number");
-}
-
-#[test]
-fn quote_non_finite_json_leaves_strings_and_finite_text_alone() {
-    assert_eq!(quote_non_finite_json(r#"{"a": [1, 2]}"#), None);
-    assert_eq!(
-        quote_non_finite_json(r#"{"a": "Infinity", "b": [-Infinity, NaN]}"#).as_deref(),
-        Some(r#"{"a": "Infinity", "b": ["-Infinity", "NaN"]}"#)
-    );
-    assert_eq!(
-        quote_non_finite_json(r#"{"k\"Infinity": Infinity}"#).as_deref(),
-        Some(r#"{"k\"Infinity": "Infinity"}"#)
-    );
 }
 
 /// The checkpoint tensor each Mamba2 graph argument reads, by its loc suffix.
