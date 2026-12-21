@@ -1,3 +1,17 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Fixed-capacity resize for the OpenXLA Qwen-VL vision towers (issue #4192).
 //!
 //! The compiled Qwen2-VL / Qwen2.5-VL and Qwen3-VL vision graphs admit a fixed
@@ -8,8 +22,10 @@
 //! an oversized image is downscaled instead of refused. The MLX path never
 //! sets the cap.
 
+#[cfg(any(feature = "xla-iree", test))]
 use image::DynamicImage;
 
+#[cfg(any(feature = "xla-iree", test))]
 use crate::vision::processors::qwen2_vl::Qwen2VLProcessor;
 
 /// The resize area at which an image yields at most `max_patches` patches.
