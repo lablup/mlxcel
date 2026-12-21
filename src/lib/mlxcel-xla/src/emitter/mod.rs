@@ -84,6 +84,7 @@ pub(crate) mod numeric_ops;
 mod phi4_audio;
 mod plamo2_config;
 pub(crate) mod production_probe_ops;
+mod quant_plan;
 mod quant_scale;
 mod qwen2_5_vl;
 mod qwen2_vl;
@@ -200,6 +201,10 @@ pub(crate) use phi4_audio::{
     Phi4AudioConfig, Phi4AudioDiagnosticSpec, Phi4AudioWeightSpec, emit_phi4_audio,
     emit_phi4_audio_diagnostic_with, emit_phi4_audio_with, phi4_audio_diagnostic_specs,
     phi4_audio_weight_specs, validate_phi4_audio_weight_shapes,
+};
+#[allow(unused_imports)]
+pub(crate) use quant_plan::{
+    XLA_QUANT_MODES, check_global_scale, checkpoint_header, resolve_header_tensor,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -955,10 +960,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let native = Some(("#mlxcel_qmv_target = alias", "  source-block\n"));
         let shape = format!(
             "{}x{}x{}x{}",
@@ -1848,13 +1850,7 @@ mod tests {
                 max_visual_positions: 128,
             })
         );
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 64)));
         assert_eq!(
             cfg.mrope.expect("Qwen3-VL M-RoPE").layout,
             MropeLayout::Interleaved
@@ -2114,10 +2110,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let mlir = emit_decode_with_native(
             &c,
             true,
@@ -2210,10 +2203,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let object = b"object";
         let (hip_alias, hip_source) = crate::native_qmv::module_parts(object, "gfx1151");
         let (cuda_alias, cuda_source) = crate::native_qmv::cuda_module_parts(object);
@@ -2242,10 +2232,7 @@ mod tests {
         let mut c = Config::llama_3_2_1b();
         c.projection_layout = ProjectionLayout::OutIn;
         c.packed_args = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let mlir = emit_decode_ragged_with_native(
             &c,
             8,
