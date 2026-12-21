@@ -447,6 +447,12 @@ pub struct DFlashGenerator {
     /// not capture (issue #3436); handed to [`Drafter::skip_context`] after
     /// the drafter resets.
     first_context_start: usize,
+    /// The verify widths the target's exactness gate measured, when the
+    /// caller supplies them (issue #4172). A round whose width falls outside
+    /// this set (the emission budget narrows the last blocks) would verify
+    /// at an unprobed width, so the loop finishes the remaining tokens with
+    /// classic steps instead. `None` keeps every width, as before.
+    probed_widths: Option<Vec<usize>>,
 }
 
 impl DFlashGenerator {
@@ -476,7 +482,15 @@ impl DFlashGenerator {
             token_history: Vec::new(),
             prompt_len: None,
             first_context_start: 0,
+            probed_widths: None,
         }
+    }
+
+    /// Restrict verify rounds to the widths the exactness gate measured
+    /// (issue #4172); a narrower budget-clamped width finishes with classic
+    /// steps instead of an unprobed verify.
+    pub fn set_probed_widths(&mut self, widths: Vec<usize>) {
+        self.probed_widths = Some(widths);
     }
 
     /// The prompt's token count: the first bonus sits at this position and
@@ -907,9 +921,17 @@ impl DFlashGenerator {
                 (None, Some(controller)) => controller.decide(remaining_plus_one),
                 (None, None) => block_size_cfg.min(remaining_plus_one),
             };
+            // A width the exactness gate never measured (the budget clamp
+            // narrowed the block below the probed widths) must not verify:
+            // classic steps finish the remaining tokens (issue #4172).
+            let unprobed = bs > 1
+                && self
+                    .probed_widths
+                    .as_ref()
+                    .is_some_and(|widths| !widths.contains(&bs));
             // A one-row round is a classic decode step, which only the width
             // policy asks for; otherwise a width of 1 drafts nothing.
-            let classic_step = bs == 1 && width_policy.is_some();
+            let classic_step = (bs == 1 && width_policy.is_some()) || unprobed;
             if bs <= 1 && !classic_step {
                 break;
             }
@@ -919,10 +941,24 @@ impl DFlashGenerator {
             // decode steps back to back, pipelined, up to its next re-try
             // of the drafter. Their hidden rows queue for that draft.
             if classic_step {
-                let steps = width_policy
-                    .as_ref()
-                    .map_or(1, |p| p.classic_run_len())
-                    .min(max_tokens - emitted);
+                if unprobed {
+                    // The fallback consumes the rest of the budget, so this
+                    // fires at most once per run.
+                    tracing::debug!(
+                        width = bs,
+                        probed = ?self.probed_widths,
+                        "DFlash verify width not probed by the exactness gate; \
+                         finishing with classic steps"
+                    );
+                }
+                let steps = if unprobed {
+                    max_tokens - emitted
+                } else {
+                    width_policy
+                        .as_ref()
+                        .map_or(1, |p| p.classic_run_len())
+                        .min(max_tokens - emitted)
+                };
                 let run = super::classic_steps::run_classic_steps(
                     target,
                     caches,
@@ -2477,5 +2513,51 @@ mod tests {
         assert!(out.accept_lens.is_empty());
         assert!(rollback_events.is_empty());
         assert!(verify_lens.is_empty());
+    }
+
+    /// Issue #4172 item 5: with probed widths `{4}`, the budget clamp that
+    /// would narrow the last block to width 3 runs classic steps instead,
+    /// and the emitted tokens stay the target's chain.
+    #[test]
+    fn an_unprobed_budget_width_finishes_with_classic_steps() {
+        let run = |probed: Option<Vec<usize>>| {
+            let target = SyntheticTarget::new(vec![1, 8, 15, 22, 29], 5 * 8, |_s, prev| prev + 1);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            // An oracle drafter: every round accepts all three proposals.
+            let drafter =
+                SyntheticDrafter::new(|bonus, bs| (1..bs as i32).map(|s| bonus + s).collect());
+            let mut r#gen =
+                DFlashGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+            r#gen.block_size = 4;
+            if let Some(widths) = probed {
+                r#gen.set_probed_widths(widths);
+            }
+            let out = r#gen
+                .run(
+                    &target,
+                    &EmbedOnlyLm,
+                    &mut caches,
+                    0,
+                    ffi::zeros(&[1, 1, 5 * 8], crate::dtype::FLOAT32),
+                    &[],
+                    // 1 + 4 + 4 emitted, then 2 tokens of budget: width 3.
+                    11,
+                    &AtomicBool::new(false),
+                    &crate::sampling::LogprobsConfig::default(),
+                )
+                .expect("synthetic round loop must not fail");
+            (out.tokens, target.verify_call_lens())
+        };
+        let (unrestricted, unrestricted_lens) = run(None);
+        assert_eq!(unrestricted_lens.last(), Some(&3), "{unrestricted_lens:?}");
+        let (tokens, lens) = run(Some(vec![4]));
+        assert_eq!(tokens, unrestricted);
+        assert_eq!(tokens, (1..=10).collect::<Vec<i32>>());
+        assert!(
+            lens.iter().all(|&len| len == 4 || len == 1),
+            "no verify at an unprobed width: {lens:?}"
+        );
+        assert_eq!(lens[lens.len() - 2..], [1, 1], "{lens:?}");
     }
 }

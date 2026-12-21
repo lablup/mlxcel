@@ -39,6 +39,14 @@ pub(crate) trait MuseLayerCache {
 
     /// Whether this layer stores Q4 rows (issue #4134).
     fn stores_q4(&self) -> bool;
+
+    /// The next write slot of the M = 1 reference ring a sliding cache armed
+    /// with a speculative buffer stands for, which the row-wise verify
+    /// attention needs to reproduce decode's physical key order past the
+    /// window (issue #4172). `None` for a growing cache or an unarmed ring.
+    fn speculative_ring_cursor(&self) -> Option<i32> {
+        None
+    }
 }
 
 impl MuseLayerCache for MuseCache {
@@ -63,6 +71,13 @@ impl MuseLayerCache for MuseCache {
 
     fn stores_q4(&self) -> bool {
         matches!(self, Self::Standard(cache) if cache.mode == KVCacheMode::Q4)
+    }
+
+    fn speculative_ring_cursor(&self) -> Option<i32> {
+        match self {
+            Self::Standard(_) => None,
+            Self::Rotating(cache) => cache.speculative_ring_cursor(),
+        }
     }
 }
 
@@ -163,6 +178,15 @@ impl MuseCache {
         match self {
             Self::Standard(cache) => cache.update_and_fetch(k, v),
             Self::Rotating(cache) => cache.update_and_fetch(k, v),
+        }
+    }
+
+    /// After a multi-row prefill, anchor an armed sliding cache's ring
+    /// cursor where the unbuffered decode cache's next write lands (issue
+    /// #4172). A no-op on a full layer or an unarmed ring.
+    pub(crate) fn reanchor_speculative_ring_after_prefill(&mut self) {
+        if let Self::Rotating(cache) = self {
+            cache.reanchor_speculative_ring_after_prefill();
         }
     }
 

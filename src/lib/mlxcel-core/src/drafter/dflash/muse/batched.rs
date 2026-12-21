@@ -23,9 +23,11 @@
 //! per-layer context windows stay rectangular `[B, H, S, D]` arrays whose
 //! absolute positions advance together.
 //!
-//! A non-finite draft score is refused for the whole call, which fails the
-//! one execution batch (the window) that drafted it and leaves every other
-//! request alone, as the ExecuTorch batching reference does.
+//! A non-finite draft score is reported as [`DrafterError::NonFiniteDraft`]
+//! naming the rows. Drafts only propose and the target's verify decides the
+//! output, so the batched round loop stops drafting for the rest of that
+//! window and keeps verifying, rather than failing every request in it
+//! (issue #4172).
 
 use crate::drafter::DrafterError;
 use crate::ffi::{self, MlxArray};
@@ -48,34 +50,55 @@ pub(crate) fn block_input_batched(
     ffi::from_slice_i32(&block, &[last_bonus.len() as i32, block_size as i32])
 }
 
-/// Rows of `[B, L, vocab]` draft logits that carry a NaN or an infinity.
+/// Lazy `[B]` int32 flags, 1 where every score of that row of the
+/// `[B, L, vocab]` draft logits is finite. Built without evaluating, so the
+/// flags materialize in the same evaluation as the sampled draft tokens
+/// (issue #4172: one GPU sync per draft round, not two).
 ///
 /// Used by: `MuseAssistantDrafter::draft_block_batched`.
-pub(crate) fn nonfinite_rows(logits: &MlxArray) -> Vec<usize> {
+pub(crate) fn finite_row_flags(logits: &MlxArray) -> UniquePtr<MlxArray> {
     let finite = ffi::isfinite(logits);
     let per_row = ffi::all_axis(&ffi::all_axis(&finite, -1, false), -1, false);
-    let per_row = ffi::astype(&per_row, crate::dtype::INT32);
-    ffi::eval(&per_row);
-    let rows = ffi::array_shape(&per_row)
-        .first()
-        .copied()
-        .unwrap_or(0)
-        .max(0) as usize;
-    crate::drafter::dflash::materialize_argmax_i32_vec(&per_row, rows)
+    ffi::astype(&per_row, crate::dtype::INT32)
+}
+
+/// The rows whose [`finite_row_flags`] entry is 0. `flags` must already be
+/// evaluated (see [`materialize`]); reading it back does not sync again.
+///
+/// Used by: `MuseAssistantDrafter::draft_block_batched`.
+pub(crate) fn nonfinite_rows(flags: &MlxArray) -> Vec<usize> {
+    let rows = ffi::array_shape(flags).first().copied().unwrap_or(0).max(0) as usize;
+    crate::drafter::dflash::materialize_argmax_i32_vec(flags, rows)
         .into_iter()
         .enumerate()
         .filter_map(|(row, ok)| (ok == 0).then_some(row))
         .collect()
 }
 
-/// The error a non-finite draft score fails the execution batch with.
+/// Evaluate `arrays` together, the one GPU sync of a batched draft round.
 ///
 /// Used by: `MuseAssistantDrafter::draft_block_batched`.
-pub(crate) fn nonfinite_error(rows: &[usize], batch: usize) -> DrafterError {
-    DrafterError::DraftFailed {
-        reason: format!(
-            "Muse Glimmer assistant produced non-finite draft scores in rows {rows:?} of a \
-             {batch}-row batched draft; failing this execution batch"
-        ),
+pub(crate) fn materialize(arrays: &[&MlxArray]) {
+    #[cfg(test)]
+    MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    let pointers: Vec<*const MlxArray> = arrays.iter().map(|a| *a as *const MlxArray).collect();
+    // SAFETY: every pointer comes from a live `&MlxArray` borrowed for the
+    // duration of the call; the bridge evaluates them and keeps none.
+    unsafe { ffi::eval_all(&pointers) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`materialize`] calls on this thread: the test hook behind the
+    /// one-evaluation-per-round assertion.
+    pub(crate) static MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The error a non-finite draft score is reported with.
+///
+/// Used by: `MuseAssistantDrafter::draft_block_batched`.
+pub(crate) fn nonfinite_error(rows: &[usize]) -> DrafterError {
+    DrafterError::NonFiniteDraft {
+        rows: rows.to_vec(),
     }
 }

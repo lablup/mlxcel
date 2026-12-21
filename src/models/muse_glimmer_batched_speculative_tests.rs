@@ -55,11 +55,11 @@ fn solo_burst(
     let bs = rounds[0].0.len();
     let mut caches = model.make_speculative_caches();
     model.enable_speculative_buffers(&mut caches, speculative_buffer_size(bs));
-    let _ = model.forward_speculative(&ids(&[prompt]), &mut caches, &[]);
+    let _ = model.forward_speculative(&ids(&[prompt]), &mut caches, &[], false);
     rounds
         .iter()
         .map(|(block, accepted)| {
-            let out = model.forward_speculative(&ids(&[block]), &mut caches, &[]);
+            let out = model.forward_speculative(&ids(&[block]), &mut caches, &[], true);
             model.rollback_speculative_cache(&mut caches, *accepted, block.len() as i32);
             out.logits
         })
@@ -90,14 +90,14 @@ fn stacked_rows_verify_like_their_own_bursts() {
         assert_eq!(mlxcel_core::array_shape(slab)[..2], [2, 6]);
     }
 
-    let first = model.forward_speculative(&ids(&round_one), &mut caches, &[]);
+    let first = model.forward_speculative(&ids(&round_one), &mut caches, &[], true);
     model.rollback_speculative_cache_uniform(&mut caches, &[1, 1], 4);
-    let second = model.forward_speculative(&ids(&round_two), &mut caches, &[]);
+    let second = model.forward_speculative(&ids(&round_two), &mut caches, &[], true);
     assert_eq!(offsets(&caches), vec![12, 12]);
 
     for (r, prompt) in prompts.iter().enumerate() {
         let mut solo_caches = model.make_speculative_caches();
-        let solo_prefill = model.forward_speculative(&ids(&[prompt]), &mut solo_caches, &[]);
+        let solo_prefill = model.forward_speculative(&ids(&[prompt]), &mut solo_caches, &[], false);
         let diff = max_abs_diff(
             &row_logits(&prefill.logits, r as i32, 0),
             &row_logits(&solo_prefill.logits, 0, 5),
@@ -135,7 +135,12 @@ fn uniform_rollback_refuses_a_ragged_accept() {
     let (mut caches, _) = model
         .prefill_rows_for_batched_burst(&prompts, &[], 4)
         .expect("stack");
-    let _ = model.forward_speculative(&ids(&[&[1, 2, 3, 4], &[5, 6, 7, 0]]), &mut caches, &[]);
+    let _ = model.forward_speculative(
+        &ids(&[&[1, 2, 3, 4], &[5, 6, 7, 0]]),
+        &mut caches,
+        &[],
+        false,
+    );
     model.rollback_speculative_cache_uniform(&mut caches, &[0, 2], 4);
 }
 
@@ -152,9 +157,9 @@ fn stacking_refuses_rows_that_do_not_line_up() {
     assert!(err.contains("one length"), "{err}");
 
     let mut short = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&[&[1, 2]]), &mut short, &[]);
+    let _ = model.forward_speculative(&ids(&[&[1, 2]]), &mut short, &[], false);
     let mut long = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&[&[1, 2, 3]]), &mut long, &[]);
+    let _ = model.forward_speculative(&ids(&[&[1, 2, 3]]), &mut long, &[], false);
     let err = stack_row_caches(vec![short, long])
         .err()
         .expect("caches at different offsets must refuse");
@@ -276,12 +281,14 @@ fn position_bytes(logits: &MlxArray) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Real-checkpoint survey (issue #4132): on the loaded Glimmer 1.0 target,
-/// print, at each (rows, width), the B = 1 block-versus-chain verdict, the
-/// batched per-row verdict and whether each row of the B-row block equals
-/// its own one-row block; then require that a width the batched window can
-/// settle on ([`batched_verify_widths`]) is exact at 2 and 4 rows. Run it with and
-/// without `MLXCEL_QMV_WIDE=0` to see the kernel split.
+/// Real-checkpoint survey (issues #4132 and #4172): on the loaded Glimmer
+/// target, print, at each (rows, width), the B = 1 block-versus-chain verdict
+/// (short draws and the past-window draw), the batched per-row verdict and
+/// whether each row of the B-row block equals its own one-row block; then
+/// require every width the batched window can settle on
+/// ([`batched_verify_widths`]) to be exact on all three at 2 and 4 rows.
+/// `qmv_wide` is switched off first, as the exactness gate's retry does on
+/// this host before it serves.
 ///
 /// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored`
 #[test]
@@ -291,6 +298,8 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
     let path = std::env::var("MLXCEL_GLIMMER_CHECKPOINT")
         .unwrap_or_else(|_| "models/muse-glimmer-30b-4bit".to_string());
     let (model, _) = MuseGlimmerTextModel::load(&path).expect("load the Glimmer checkpoint");
+    let qmv_wide = mlxcel_core::qmv_wide_enabled();
+    mlxcel_core::set_qmv_wide(false);
     let vocab = model.vocab_size;
     let exact_at = |batch: usize| -> Vec<usize> {
         let mut widths = Vec::new();
@@ -323,14 +332,14 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
                 let (mut caches, _) = model
                     .prefill_rows_for_batched_burst(std::slice::from_ref(prompt), &[], width)
                     .expect("one-row prefill");
-                let out = model.forward_speculative(&ids(&[block]), &mut caches, &[]);
+                let out = model.forward_speculative(&ids(&[block]), &mut caches, &[], true);
                 alone.extend(position_bytes(&out.logits));
             }
             let (mut caches, _) = model
                 .prefill_rows_for_batched_burst(&prompts, &[], width)
                 .expect("stacked prefill");
             let rows: Vec<&[i32]> = blocks.iter().map(Vec::as_slice).collect();
-            let out = model.forward_speculative(&ids(&rows), &mut caches, &[]);
+            let out = model.forward_speculative(&ids(&rows), &mut caches, &[], true);
             let invariant = compare_block_against_chain(&position_bytes(&out.logits), &alone);
             eprintln!(
                 "rows {batch} width {width}: B=1 vs chain: {} | batched vs chain: {} | batched \
@@ -339,17 +348,26 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
                 batched.reason(),
                 invariant.reason()
             );
-            if single_short.is_equal() && batched.is_equal() {
+            if single_short.is_equal()
+                && single.is_equal()
+                && batched.is_equal()
+                && invariant.is_equal()
+            {
                 widths.push(width);
             }
         }
         widths
     };
-    for batch in [2usize, 4] {
-        let widths = exact_at(batch);
-        assert!(
-            !widths.is_empty(),
-            "no batched width is exact at {batch} rows on this host (try MLXCEL_QMV_WIDE=0)"
+    let results: Vec<(usize, Vec<usize>)> = [2usize, 4]
+        .into_iter()
+        .map(|batch| (batch, exact_at(batch)))
+        .collect();
+    mlxcel_core::set_qmv_wide(qmv_wide);
+    let every = widths_for(MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, None);
+    for (batch, widths) in results {
+        assert_eq!(
+            widths, every,
+            "every batched width must be exact at {batch} rows on this host"
         );
     }
 }

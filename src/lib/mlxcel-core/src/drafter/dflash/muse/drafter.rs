@@ -24,7 +24,9 @@ use crate::generate::{LanguageModel, SamplingConfig};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
-use super::batched::{block_input_batched, nonfinite_error, nonfinite_rows};
+use super::batched::{
+    block_input_batched, finite_row_flags, materialize, nonfinite_error, nonfinite_rows,
+};
 use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
@@ -356,9 +358,39 @@ impl Drafter for MuseAssistantDrafter {
         }
         let block = block_input_batched(last_bonus, self.model.config.mask_token_id, block_size);
         let logits = self.model.forward(&block, target_hidden, &mut self.caches);
-        let bad = nonfinite_rows(&logits);
+        let flags = finite_row_flags(&logits);
+        if sampler.temperature == 0.0 || sampler.top_k == 1 {
+            // Greedy (the serving path): the finiteness flags and the draft
+            // tokens come out of one evaluation, one sync per round.
+            let n = block_size - 1;
+            let shape = ffi::array_shape(&logits);
+            if shape.len() != 3 || shape[0] != batch as i32 || shape[1] != block_size as i32 {
+                return Err(DrafterError::DraftFailed {
+                    reason: format!(
+                        "Muse Glimmer assistant (batched) expected logits shape \
+                         [{batch}, {block_size}, vocab]; got {shape:?}"
+                    ),
+                });
+            }
+            let vocab = shape[2];
+            let proposals = ffi::slice(
+                &logits,
+                &[0, 1, 0],
+                &[batch as i32, block_size as i32, vocab],
+            );
+            let argmax = ffi::argmax_last_axis(&proposals);
+            materialize(&[&flags, &argmax]);
+            let bad = nonfinite_rows(&flags);
+            if !bad.is_empty() {
+                return Err(nonfinite_error(&bad));
+            }
+            let flat = crate::drafter::dflash::materialize_argmax_i32_vec(&argmax, batch * n);
+            return Ok(flat.chunks_exact(n).map(<[i32]>::to_vec).collect());
+        }
+        materialize(&[&flags]);
+        let bad = nonfinite_rows(&flags);
         if !bad.is_empty() {
-            return Err(nonfinite_error(&bad, batch));
+            return Err(nonfinite_error(&bad));
         }
         sample_block_per_position_batched(&logits, batch, block_size, sampler)
     }

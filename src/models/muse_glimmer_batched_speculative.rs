@@ -52,7 +52,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use super::speculative::{VerifyOutput, speculative_buffer_size};
 use super::{MuseCache, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
 use crate::models::speculative_exactness::{
-    BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
+    BlockChainExactness, ProbeKey, cached_exactness_verdict, compare_block_against_chain,
+    mtp_exactness_gate,
 };
 use crate::models::speculative_exactness_draws as draws;
 
@@ -233,7 +234,7 @@ impl MuseGlimmerTextModel {
             let mut caches = self.make_speculative_caches();
             self.enable_speculative_buffers(&mut caches, buffer);
             let input = mlxcel_core::from_slice_i32(prompt, &[1, len as i32]);
-            let out = self.forward_speculative(&input, &mut caches, capture_layer_ids);
+            let out = self.forward_speculative(&input, &mut caches, capture_layer_ids, false);
             let logits = out.logits.as_ref().ok_or("prefill returned no logits")?;
             let shape = mlxcel_core::array_shape(logits);
             let last = mlxcel_core::slice(
@@ -328,10 +329,34 @@ impl MuseGlimmerTextModel {
         })
     }
 
+    /// [`Self::dflash_batched_exactness_allows`] from the verdict cache alone:
+    /// `Some(decision)` once both gates have a memoized verdict (or one of
+    /// them has declined), `None` while either is still unmeasured. Never
+    /// runs a probe, so the request path can ask it on the model worker
+    /// (issue #4172).
+    ///
+    /// Used by: `batched_exact_width_for` at request time.
+    pub fn dflash_batched_exactness_cached(&self, batch: usize, block_size: usize) -> Option<bool> {
+        let single = cached_exactness_verdict(self.single_probe_key(block_size));
+        if single == Some(false) {
+            return Some(false);
+        }
+        let batched = if batch < 2 {
+            Some(true)
+        } else {
+            cached_exactness_verdict(self.batched_probe_key(batch, block_size))
+        };
+        match (single, batched) {
+            (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
     /// The verdict-cache key of the batched probe: the B = 1 key with the
     /// window's row count in the layer count's upper half, so a B-row verdict
     /// never answers for another row count or for B = 1.
-    fn batched_probe_key(&self, batch: usize, block_size: usize) -> ProbeKey {
+    pub(super) fn batched_probe_key(&self, batch: usize, block_size: usize) -> ProbeKey {
         ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.hidden_size as u32,
@@ -394,10 +419,10 @@ impl MuseGlimmerTextModel {
         for (prompt, block) in prompts.iter().zip(&blocks) {
             let mut caches = self.make_muse_caches();
             let input = mlxcel_core::from_slice_i32(prompt, &[1, prompt.len() as i32]);
-            let _ = self.forward_speculative(&input, &mut caches, &[]);
+            let _ = self.forward_speculative(&input, &mut caches, &[], false);
             for token in block {
                 let step = mlxcel_core::from_slice_i32(&[*token], &[1, 1]);
-                let out = self.forward_speculative(&step, &mut caches, &[]);
+                let out = self.forward_speculative(&step, &mut caches, &[], false);
                 let logits = out.logits.as_ref().expect("probe logits");
                 chain_positions.push(position_bytes(logits, 0, 0));
             }
@@ -409,7 +434,7 @@ impl MuseGlimmerTextModel {
         };
         let flat: Vec<i32> = blocks.iter().flatten().copied().collect();
         let input = mlxcel_core::from_slice_i32(&flat, &[batch as i32, block_size as i32]);
-        let out = self.forward_speculative(&input, &mut caches, &[]);
+        let out = self.forward_speculative(&input, &mut caches, &[], true);
         let logits = out.logits.as_ref().expect("probe logits");
         let block_positions: Vec<Vec<u8>> = (0..batch)
             .flat_map(|r| (0..block_size).map(move |i| (r, i)))
@@ -448,6 +473,11 @@ impl MuseGlimmerTextWrapper {
     pub fn dflash_batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
         self.model
             .dflash_batched_exactness_allows(batch, block_size)
+    }
+
+    pub fn dflash_batched_exactness_cached(&self, batch: usize, block_size: usize) -> Option<bool> {
+        self.model
+            .dflash_batched_exactness_cached(batch, block_size)
     }
 }
 

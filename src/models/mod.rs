@@ -414,6 +414,7 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod speculative_verify_attention;
 pub(crate) mod ssm_layer_state;
 #[cfg(test)]
 mod ssm_layer_state_tests;

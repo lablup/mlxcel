@@ -191,6 +191,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "real-checkpoint test in src/models/muse_glimmer_batched_speculative_tests.rs", (
         "MLXCEL_GLIMMER_CHECKPOINT",
     )),
+    ("test-only: stores the global layers in Q4 for the ignored Muse Glimmer "
+     "wide-verify survey in src/models/muse_glimmer_verify_rows_tests.rs", (
+        "MLXCEL_GLIMMER_Q4_KV",
+    )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
         "MLXCEL_FALCON_H1_MODEL",

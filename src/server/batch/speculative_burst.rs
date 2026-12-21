@@ -3310,15 +3310,23 @@ fn run_dflash_burst_batched(
     // per-row batched probe passes (issue #4132); every other family runs at
     // the requested ceiling behind its B = 1 gate.
     let requested_block_size = block_size;
-    let exact_width =
-        super::dflash_target::batched_exact_width_for(ctx.model, seqs.len(), block_size);
+    // Memoized verdicts only (issue #4172): the startup warm measured every
+    // window size the worker can form, and a probe here would stall every
+    // queued request behind its past-window draw.
+    let exact_width = super::dflash_batched_width::batched_exact_width_for(
+        ctx.model,
+        seqs.len(),
+        block_size,
+        super::dflash_batched_width::GateMode::CachedOnly,
+    );
     let Some(block_size) = exact_width else {
         let block_size = requested_block_size;
         let ids: Vec<String> = seqs.iter().map(|seq| seq.seq_id.to_string()).collect();
         tracing::warn!(
             "DFlash batched speculative dispatch declined for seqs [{}]: the \
              block-versus-chain exactness probe did not pass at block_size={block_size} (or at \
-             any narrower width the target offers) on this host, so a verify block would not reproduce classic \
+             any narrower width the target offers) on this host, or this window size has no \
+             verdict from the startup warm, so a verify block would not reproduce classic \
              decode's tokens; falling back to classic decode (see the probe verdict logged \
              above; MLXCEL_MTP_ALLOW_INEXACT=1 engages anyway and forfeits the contract)",
             ids.join(", "),

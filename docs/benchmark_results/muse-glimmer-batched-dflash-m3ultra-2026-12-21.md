@@ -32,7 +32,9 @@ The batched window keeps the temperature-0 contract behind two gates: the B = 1 
 - Width 2 is exact for short prompts at one, two and four rows once `qmv_wide` is off, and each row of the B-row block equals its own one-row block.
 - Past the sliding window (the 2080-token draw) every width differs from the chain at one row.
 
-So by default the window declines on this host, as the B = 1 burst already does, and requests are served by classic decode. The speedups above need `MLXCEL_MTP_ALLOW_INEXACT=1`; the 128-token texts still matched classic decode, but the gate makes no promise for them. Hosts where the B = 1 probe passes (the M5 Max measurement in `docs/supported-models.md`) engage the window under the contract.
+So by default the window declined on this host when this record was taken, as the B = 1 burst did, and requests were served by classic decode. The speedups above need `MLXCEL_MTP_ALLOW_INEXACT=1`; the 128-token texts still matched classic decode, but the gate made no promise for them.
+
+Update (issue #4172): the verify is now exact on this host. Row-wise attention removes the width-3 and width-4 kernel split, a re-anchored ring cursor removes the past-window difference, and 8-row projection chunks keep batched blocks on `qmv`. Every width from 2 to 4 passes both gates at 2, 3 and 4 rows, the long draws included, and the window engages without overrides at width 4. The exact verify needs `qmv_wide` off, which costs most of the speedup measured above: 33.84, 45.64 and 38.89 aggregate tok/s at B = 1, 2 and 4 against 36.43, 42.75 and 46.93 classic. Details are in `muse-glimmer-exact-verify-m3ultra-2026-12-21.md`.
 
 ## Commands
 

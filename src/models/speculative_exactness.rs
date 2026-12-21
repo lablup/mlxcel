@@ -190,6 +190,21 @@ fn verdict_cache() -> &'static Mutex<HashMap<ProbeKey, CachedDecision>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The memoized gate decision for `key`, without running a probe: `None`
+/// when no gate run (or test seed) has recorded one yet. The decision
+/// already folds in the `qmv_wide` retry and `MLXCEL_MTP_ALLOW_INEXACT`,
+/// exactly as [`mtp_exactness_gate`] returned it.
+///
+/// Used by: the request-time batched DFlash width lookup, which must never
+/// probe on the model worker while requests wait (issue #4172).
+pub fn cached_exactness_verdict(key: ProbeKey) -> Option<bool> {
+    verdict_cache()
+        .lock()
+        .ok()?
+        .get(&key)
+        .map(|cached| cached.decision)
+}
+
 /// Record `decision` as the memoized gate outcome for `key`, bypassing the
 /// probe, the `qmv_wide` retry, `MLXCEL_MTP_ALLOW_INEXACT` and the logging,
 /// so a test can make a model's exactness gate answer either way without

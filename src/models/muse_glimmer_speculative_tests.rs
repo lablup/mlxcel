@@ -56,7 +56,7 @@ fn varied(shape: &[i32], seed: usize, scale: f32) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_f32(&values, shape)
 }
 
-fn spec_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
+pub(super) fn spec_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
     let h = config.hidden_size as i32;
     let v = config.vocab_size as i32;
     let inter = config.intermediate_size as i32;
@@ -155,7 +155,7 @@ fn verify_forward_captures_layers_before_final_norm() {
     let model = spec_model(4);
     let mut caches = model.make_speculative_caches();
     let bs = 4;
-    let out = model.forward_speculative(&ids(&[1, 2, 3, 4]), &mut caches, &[0, 1]);
+    let out = model.forward_speculative(&ids(&[1, 2, 3, 4]), &mut caches, &[0, 1], true);
 
     assert_eq!(
         mlxcel_core::array_shape(&out.logits),
@@ -195,14 +195,14 @@ fn rollback_after_partial_accept_rewinds_every_cache() {
     let model = spec_model(4);
     let mut caches = model.make_speculative_caches();
     model.enable_speculative_buffers(&mut caches, speculative_buffer_size(4));
-    let _ = model.forward_speculative(&ids(&[1, 2, 3]), &mut caches, &[]);
-    let out = model.forward_speculative(&ids(&[4, 5, 6, 7]), &mut caches, &[]);
+    let _ = model.forward_speculative(&ids(&[1, 2, 3]), &mut caches, &[], false);
+    let out = model.forward_speculative(&ids(&[4, 5, 6, 7]), &mut caches, &[], true);
     assert_eq!(offsets(&caches), vec![7, 7]);
     model.rollback_speculative_cache(&mut caches, 1, 4);
     assert_eq!(offsets(&caches), vec![5, 5]);
     drop(out);
     // The next block appends onto the committed prefix.
-    let next = model.forward_speculative(&ids(&[0, 1, 2, 3]), &mut caches, &[]);
+    let next = model.forward_speculative(&ids(&[0, 1, 2, 3]), &mut caches, &[], true);
     assert_eq!(
         mlxcel_core::array_shape(&next.logits),
         vec![1, 4, SPEC_VOCAB as i32]
@@ -214,13 +214,13 @@ fn rollback_after_partial_accept_rewinds_every_cache() {
     let mut caches = model.make_speculative_caches();
     model.enable_speculative_buffers(&mut caches, speculative_buffer_size(4));
     let prompt: Vec<i32> = (0..40).map(|i| (i * 3) % SPEC_VOCAB as i32).collect();
-    let _ = model.forward_speculative(&ids(&prompt), &mut caches, &[]);
+    let _ = model.forward_speculative(&ids(&prompt), &mut caches, &[], false);
     assert_eq!(offsets(&caches), vec![40, 40]);
-    let _ = model.forward_speculative(&ids(&[1, 2, 3, 4]), &mut caches, &[]);
+    let _ = model.forward_speculative(&ids(&[1, 2, 3, 4]), &mut caches, &[], true);
     assert_eq!(offsets(&caches), vec![44, 44]);
     model.rollback_speculative_cache(&mut caches, 1, 4);
     assert_eq!(offsets(&caches), vec![42, 42]);
-    let _ = model.forward_speculative(&ids(&[5, 6, 7, 0]), &mut caches, &[]);
+    let _ = model.forward_speculative(&ids(&[5, 6, 7, 0]), &mut caches, &[], true);
     assert_eq!(offsets(&caches), vec![46, 46]);
     // A full accept rolls nothing back.
     model.rollback_speculative_cache(&mut caches, 3, 4);
@@ -243,17 +243,17 @@ fn speculative_block_logits_match_single_token_decode() {
     let block = [7, 0, 5, 2];
 
     let mut chain_caches = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&prompt), &mut chain_caches, &[]);
+    let _ = model.forward_speculative(&ids(&prompt), &mut chain_caches, &[], false);
     let mut chain_rows: Vec<UniquePtr<MlxArray>> = Vec::new();
     for tok in block {
-        let out = model.forward_speculative(&ids(&[tok]), &mut chain_caches, &[]);
+        let out = model.forward_speculative(&ids(&[tok]), &mut chain_caches, &[], false);
         chain_rows.push(out.logits);
     }
 
     let mut block_caches = model.make_speculative_caches();
     model.enable_speculative_buffers(&mut block_caches, speculative_buffer_size(block.len()));
-    let _ = model.forward_speculative(&ids(&prompt), &mut block_caches, &[]);
-    let out = model.forward_speculative(&ids(&block), &mut block_caches, &[]);
+    let _ = model.forward_speculative(&ids(&prompt), &mut block_caches, &[], false);
+    let out = model.forward_speculative(&ids(&block), &mut block_caches, &[], true);
     for (i, chain) in chain_rows.iter().enumerate() {
         let i = i as i32;
         let row = mlxcel_core::slice(&out.logits, &[0, i, 0], &[1, i + 1, SPEC_VOCAB as i32]);
@@ -268,15 +268,15 @@ fn speculative_block_logits_match_single_token_decode() {
     // A second round after a partial rollback still matches the chain.
     model.rollback_speculative_cache(&mut block_caches, 1, block.len() as i32);
     let mut chain_caches = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&prompt), &mut chain_caches, &[]);
-    let _ = model.forward_speculative(&ids(&block[..2]), &mut chain_caches, &[]);
+    let _ = model.forward_speculative(&ids(&prompt), &mut chain_caches, &[], false);
+    let _ = model.forward_speculative(&ids(&block[..2]), &mut chain_caches, &[], false);
     let next = [3, 6, 1];
     let mut chain_rows: Vec<UniquePtr<MlxArray>> = Vec::new();
     for tok in next {
-        let out = model.forward_speculative(&ids(&[tok]), &mut chain_caches, &[]);
+        let out = model.forward_speculative(&ids(&[tok]), &mut chain_caches, &[], false);
         chain_rows.push(out.logits);
     }
-    let out = model.forward_speculative(&ids(&next), &mut block_caches, &[]);
+    let out = model.forward_speculative(&ids(&next), &mut block_caches, &[], true);
     for (i, chain) in chain_rows.iter().enumerate() {
         let i = i as i32;
         let row = mlxcel_core::slice(&out.logits, &[0, i, 0], &[1, i + 1, SPEC_VOCAB as i32]);

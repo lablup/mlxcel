@@ -447,6 +447,13 @@ pub enum DrafterError {
     #[error("drafter draft_block failed: {reason}")]
     DraftFailed { reason: String },
 
+    /// The drafter produced non-finite draft scores in `rows` of a batched
+    /// draft. Drafts only propose and verify decides the output, so the
+    /// batched round loop stops drafting for the rest of the window and
+    /// keeps verifying instead of failing every request in it (issue #4172).
+    #[error("drafter produced non-finite draft scores in rows {rows:?}")]
+    NonFiniteDraft { rows: Vec<usize> },
+
     /// Config-layer error surfaced from
     /// [`Gemma4AssistantConfig::normalize`](crate::drafter::gemma4_assistant::Gemma4AssistantConfig::normalize)
     /// and friends. Wraps a free-form reason string to keep the
