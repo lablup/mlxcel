@@ -263,18 +263,19 @@ fn pooled_keys_are_stored_in_float32() {
 
 /// Issue #3953: the standard Metal gated-delta kernel stores the recurrent
 /// state in the dtype of `q`, so a bf16-activation checkpoint leaves every KDA
-/// layer's `ssm` slot bf16 after prefill and decode. The conv window follows
-/// the activation dtype too. The ops fallback (CUDA, CPU) keeps the state in
-/// float32, so this pins only what the Metal kernel does.
+/// layer's `ssm` slot bf16 after prefill and decode. The ops fallback (CUDA,
+/// CPU) keeps it in float32. The conv window follows the activation dtype on
+/// every backend. These are the widths `kv_arch_glm5_next::fixed_state_bytes`
+/// charges.
 #[test]
-fn kda_state_stays_in_the_activation_dtype_on_metal() {
+fn kda_state_is_stored_at_the_width_the_sizing_charges() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _rt = crate::initialize_runtime();
-    if !mlxcel_core::gated_delta_kernel_available() {
-        // Without the Metal kernel the ops fallback stores the state in
-        // float32 by design; there is nothing to pin here.
-        return;
-    }
+    let ssm_dtype = if mlxcel_core::gated_delta_kernel_available() {
+        dtype::BFLOAT16
+    } else {
+        dtype::FLOAT32
+    };
     let model = load_bf16_model();
     let (prompt, decode) = prompt_tokens();
     let mut state = model.make_layer_state().expect("layer state");
@@ -302,7 +303,7 @@ fn kda_state_stays_in_the_activation_dtype_on_metal() {
         assert_eq!(
             rec.get(super::LINEAR_SLOTS[1])
                 .map(mlxcel_core::array_dtype),
-            Some(dtype::BFLOAT16),
+            Some(ssm_dtype),
             "ssm dtype"
         );
         assert_eq!(

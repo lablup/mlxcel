@@ -104,7 +104,7 @@ fn act_bytes(text: &Value, wrapper: &Value) -> u64 {
 /// norm's tag alone decides. `None` when the norm tag is missing or unknown.
 ///
 /// Applied on every backend. The CUDA build types bfloat16 with float32 as
-/// bfloat16, so on CUDA this can overestimate the activation width — the safe
+/// bfloat16, so on CUDA this can overestimate the activation width, the safe
 /// direction for a memory budget (issue #3953).
 fn activation_dtype_from_tags(norm: Option<&str>, scales: Option<&str>) -> Option<&'static str> {
     let norm = match norm? {
@@ -130,10 +130,14 @@ fn activation_dtype_from_tags(norm: Option<&str>, scales: Option<&str>) -> Optio
 
 /// Read the activation dtype from the checkpoint's shard headers: the final
 /// norm tag plus the sparse attention `kv_a_proj_with_mqa` (or fused
-/// `qkv_a_proj`) scales tag, promoted with MLX rules (issue #3953).
-fn read_activation_dtype(dir: &Path) -> Result<Option<&'static str>, String> {
+/// `qkv_a_proj`) scales tag, promoted with MLX rules (issue #3953). MTP layers
+/// at or past `num_hidden_layers` are skipped, since the loader drops them.
+fn read_activation_dtype(
+    dir: &Path,
+    num_hidden_layers: Option<usize>,
+) -> Result<Option<&'static str>, String> {
     let mut norm = |name: &str| is_final_norm_key(name);
-    let mut scales = |name: &str| is_kv_a_proj_scales_key(name);
+    let mut scales = |name: &str| is_kv_a_proj_scales_key(name, num_hidden_layers);
     let answers = mlxcel_core::weights::dir_tensor_dtype(dir, &mut [&mut norm, &mut scales])?;
     Ok(activation_dtype_from_tags(
         answers[0].as_deref(),
@@ -143,14 +147,16 @@ fn read_activation_dtype(dir: &Path) -> Result<Option<&'static str>, String> {
 
 /// Identity of one model directory's weight files for the header lookup: the
 /// directory, and the name, length and modification time of the index and of
-/// every top-level `*.safetensors` (issue #3953).
+/// every top-level `*.safetensors` (issue #3953), plus the text layer count
+/// that decides which scales are read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeaderKey {
     dir: PathBuf,
+    num_hidden_layers: Option<usize>,
     files: Vec<(String, u64, Option<SystemTime>)>,
 }
 
-fn header_key(dir: &Path) -> HeaderKey {
+fn header_key(dir: &Path, num_hidden_layers: Option<usize>) -> HeaderKey {
     let mut files = Vec::new();
     let mut add = |name: String, path: &Path| {
         let meta = std::fs::metadata(path).ok();
@@ -175,6 +181,7 @@ fn header_key(dir: &Path) -> HeaderKey {
     files.sort_by(|a, b| a.0.cmp(&b.0));
     HeaderKey {
         dir: dir.to_path_buf(),
+        num_hidden_layers,
         files,
     }
 }
@@ -195,9 +202,10 @@ impl ActivationDtypeCache {
     pub(super) fn get(
         &self,
         dir: &Path,
+        num_hidden_layers: Option<usize>,
         read: impl FnOnce() -> Result<Option<&'static str>, String>,
     ) -> Result<Option<&'static str>, String> {
-        let key = header_key(dir);
+        let key = header_key(dir, num_hidden_layers);
         if let Ok(guard) = self.slot.lock()
             && let Some((cached, result)) = guard.as_ref()
             && *cached == key
@@ -230,11 +238,17 @@ pub(super) fn fill_dtype_from_weights(config: &mut Value, model_dir: &Path) {
     if !is_glm5_next(&model_type.to_ascii_lowercase()) {
         return;
     }
+    let text_section = config.get("text_config").unwrap_or(config);
+    let num_hidden_layers = text_section
+        .get("num_hidden_layers")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
     let from_headers = ACTIVATION_DTYPE_CACHE
-        .get(model_dir, || read_activation_dtype(model_dir))
+        .get(model_dir, num_hidden_layers, || {
+            read_activation_dtype(model_dir, num_hidden_layers)
+        })
         .ok()
         .flatten();
-    let text_section = config.get("text_config").unwrap_or(config);
     let dtype =
         from_headers.or_else(|| section_dtype(text_section).or_else(|| section_dtype(config)));
     let Some(dtype) = dtype else {

@@ -388,6 +388,42 @@ fn glm5_next_charges_the_kda_state_at_its_stored_dtype() {
     );
 }
 
+/// The MTP layer (index 45 of GLM-5.3-Flash-4bit, past `num_hidden_layers`)
+/// is dropped by the loader, so its scales must not decide the activation
+/// width. `layers.45` sorts before `layers.7`, so a first-match lookup that
+/// did not skip it would read the MTP tag.
+#[test]
+fn glm5_next_ignores_the_mtp_layer_scales() {
+    let _serial = cache_lock();
+    let dir = model_dir(&silent_config());
+    write_header(
+        dir.path(),
+        "model.safetensors",
+        &[
+            (NORM, "BF16"),
+            (
+                "model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.scales",
+                "F16",
+            ),
+            (
+                "model.language_model.layers.7.self_attn.kv_a_proj_with_mqa.scales",
+                "BF16",
+            ),
+        ],
+    );
+    assert_eq!(total(dir.path(), 2048), BF16_TOTAL_2048);
+
+    let key = "model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.scales";
+    assert!(crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(
+        key, None
+    ));
+    assert!(!crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key, Some(45)));
+    assert!(crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(
+        "model.language_model.layers.44.self_attn.kv_a_proj_with_mqa.scales",
+        Some(45)
+    ));
+}
+
 /// Issue #3953: the one-entry cache reads an unchanged directory once, and
 /// reads again when a shard is rewritten or the directory changes.
 #[test]
@@ -404,7 +440,7 @@ fn glm5_next_dtype_cache_reads_once_per_unchanged_directory() {
         Ok(Some("float32"))
     };
     for _ in 0..7 {
-        assert_eq!(cache.get(dir.path(), read), Ok(Some("float32")));
+        assert_eq!(cache.get(dir.path(), None, read), Ok(Some("float32")));
     }
     assert_eq!(reads.get(), 1, "seven lookups read once");
 
@@ -414,13 +450,13 @@ fn glm5_next_dtype_cache_reads_once_per_unchanged_directory() {
         "model.safetensors",
         &[(NORM, "BF16"), (SCALES, "F16")],
     );
-    assert_eq!(cache.get(dir.path(), read), Ok(Some("float32")));
+    assert_eq!(cache.get(dir.path(), None, read), Ok(Some("float32")));
     assert_eq!(reads.get(), 2, "a rewritten shard reads again");
 
     // A different directory is read again.
     let other = model_dir(&silent_config());
     write_header(other.path(), "model.safetensors", &[(NORM, "BF16")]);
-    assert_eq!(cache.get(other.path(), read), Ok(Some("float32")));
+    assert_eq!(cache.get(other.path(), None, read), Ok(Some("float32")));
     assert_eq!(reads.get(), 3, "a different directory reads again");
 
     // A failed lookup is cached too.
@@ -432,7 +468,7 @@ fn glm5_next_dtype_cache_reads_once_per_unchanged_directory() {
         Err("unreadable".to_string())
     };
     for _ in 0..3 {
-        assert!(cache.get(third.path(), fail).is_err());
+        assert!(cache.get(third.path(), None, fail).is_err());
     }
     assert_eq!(failing.get(), 1, "a failed lookup is cached");
 }
@@ -526,7 +562,7 @@ fn glm5_next_scales_predicate_covers_every_accepted_prefix() {
         "language_model.model.layers.3.self_attn.qkv_a_proj.scales",
     ] {
         assert!(
-            crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key),
+            crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key, None),
             "{key}"
         );
     }
@@ -540,7 +576,7 @@ fn glm5_next_scales_predicate_covers_every_accepted_prefix() {
         "model.norm.weight",
     ] {
         assert!(
-            !crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key),
+            !crate::models::glm5_next::sanitize::is_kv_a_proj_scales_key(key, None),
             "{key}"
         );
     }

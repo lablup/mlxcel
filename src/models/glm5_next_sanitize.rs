@@ -79,8 +79,10 @@ pub(crate) fn is_final_norm_key(key: &str) -> bool {
 ///
 /// The scales dtype and the norm's dtype are the two tags the activation width
 /// is promoted from, so the predicate covers every prefix [`rename_prefix`]
-/// accepts.
-pub(crate) fn is_kv_a_proj_scales_key(key: &str) -> bool {
+/// accepts. With `num_hidden_layers` known, an MTP layer (index at or past
+/// it) is not matched: [`sanitize_weights`] drops those layers, so their
+/// scales never reach the runtime (GLM-5.3-Flash-4bit ships one at index 45).
+pub(crate) fn is_kv_a_proj_scales_key(key: &str, num_hidden_layers: Option<usize>) -> bool {
     let renamed = rename_prefix(key);
     let Some(rest) = renamed.strip_prefix("model.layers.") else {
         return false;
@@ -88,12 +90,18 @@ pub(crate) fn is_kv_a_proj_scales_key(key: &str) -> bool {
     let Some((index, rest)) = rest.split_once('.') else {
         return false;
     };
-    !index.is_empty()
-        && index.bytes().all(|b| b.is_ascii_digit())
-        && matches!(
-            rest,
-            "self_attn.kv_a_proj_with_mqa.scales" | "self_attn.qkv_a_proj.scales"
-        )
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(limit) = num_hidden_layers
+        && index.parse::<usize>().is_ok_and(|layer| layer >= limit)
+    {
+        return false;
+    }
+    matches!(
+        rest,
+        "self_attn.kv_a_proj_with_mqa.scales" | "self_attn.qkv_a_proj.scales"
+    )
 }
 
 fn layer_index(key: &str) -> Option<usize> {

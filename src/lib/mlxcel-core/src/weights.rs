@@ -2269,7 +2269,7 @@ mod header_bound_tests {
         body.resize(MAX_SAFETENSORS_HEADER_BYTES as usize, b' ');
         let len = body.len() as u64;
         write_len_and_body(&file, len, &body);
-        assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
     }
 
     #[test]
@@ -2278,7 +2278,7 @@ mod header_bound_tests {
         let file = dir.path().join("model.safetensors");
         let body = br#"{"a":[0,0,0]}"#;
         write_len_and_body(&file, body.len() as u64, body);
-        assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
     }
 
     #[cfg(unix)]
@@ -2421,7 +2421,7 @@ mod header_memory_probe {
         f.write_all(&body).unwrap();
         drop(f);
         let started = std::time::Instant::now();
-        let result = dir_tensor_dtype(dir.path(), |_| true);
+        let result = dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]);
         println!(
             "len={len} elapsed_ms={} result_is_err={} peak_rss_mib={}",
             started.elapsed().as_millis(),
