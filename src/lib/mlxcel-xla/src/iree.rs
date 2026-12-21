@@ -834,31 +834,22 @@ fn checkpoint_tensor_dtypes(
     model_dir: &Path,
     wanted: &[String],
 ) -> Result<std::collections::HashMap<String, Dtype>, String> {
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
+    let paths = checkpoint_shard_paths(model_dir, &[])?;
+    let maps = crate::checkpoint_shards::map_shards(&paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&paths, &maps)?;
     let mut found: std::collections::HashMap<String, Dtype> = std::collections::HashMap::new();
-    for shard in shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for name in wanted {
-            if found.contains_key(name) {
-                continue;
-            }
-            let wrapped = language_model_tensor_name(name);
-            if let Some(t) = [name.as_str(), wrapped.as_str()]
-                .into_iter()
-                .find_map(|candidate| tensors.tensor(candidate).ok())
-            {
+    for name in wanted {
+        let wrapped = language_model_tensor_name(name);
+        for candidate in [name.as_str(), wrapped.as_str()] {
+            // A per-expert checkpoint stacks into the named bank at upload
+            // (#4191); its dtype is the experts' dtype.
+            let source = match shards.expert_sources(candidate, None)? {
+                Some(sources) => sources[0].clone(),
+                None => candidate.to_string(),
+            };
+            if let Ok(t) = shards.tensor(&source) {
                 found.insert(name.clone(), t.dtype());
+                break;
             }
         }
     }
@@ -2039,64 +2030,71 @@ fn merge_dense_name_scheme(
     }
 }
 
-/// Resolve dense-language weights from either a standalone checkpoint or the
-/// `language_model.*` namespace used by LLaVA wrappers.
-///
-/// A single-file checkpoint defers namespace detection until its safetensors
-/// header is open. A sharded checkpoint scans every shard named by the index
-/// instead of trusting an individual `weight_map` entry: the pinned Youtu-VL
-/// index points `model.embed_tokens.weight` at the wrong shard even though the
-/// tensor itself is present. The scan still rejects missing, duplicate, or
-/// mixed-namespace tensors.
-fn resolve_dense_weight_sources(
-    model_dir: &Path,
-    names: &[String],
-) -> Result<(Vec<PathBuf>, Option<DenseCheckpointNames>), String> {
+/// The shard files a checkpoint's tensors may live in: the single
+/// `model.safetensors` when present, else every shard the index names (or the
+/// directory's shards for a stale index), plus any `extra` shard a family
+/// resolver found its tensors in.
+fn checkpoint_shard_paths(model_dir: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let single = model_dir.join("model.safetensors");
-    if single.exists() {
-        return Ok((vec![single; names.len()], None));
-    }
-    let candidate_shards = checkpoint_candidate_shards(model_dir)?;
-    let mut resolved: Vec<Option<PathBuf>> = vec![None; names.len()];
+    let mut paths = if single.exists() {
+        vec![single]
+    } else {
+        checkpoint_candidate_shards(model_dir)?
+    };
+    paths.extend(extra.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Resolve the checkpoint name of each dense-language weight: a standalone
+/// checkpoint, the `language_model.*` namespace used by LLaVA wrappers, and
+/// the scheme's own wrapper roots (`root`, #4191). A stacked MoE expert bank
+/// also resolves when the checkpoint stores its experts one tensor each.
+///
+/// Every shard is indexed by name instead of trusting an individual
+/// `weight_map` entry: the pinned Youtu-VL index points
+/// `model.embed_tokens.weight` at the wrong shard even though the tensor
+/// itself is present. Missing, duplicate, or mixed-namespace tensors are
+/// still refused, naming the expected tensor.
+fn resolve_dense_checkpoint_names(
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    root: crate::checkpoint_root::CheckpointRoot,
+    experts: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mut resolved: Vec<Option<String>> = vec![None; names.len()];
     let mut scheme = None;
-    for shard in candidate_shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the file is read-only for the lifetime of this header scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for (index, canonical) in names.iter().enumerate() {
-            let wrapped = language_model_tensor_name(canonical);
-            let has_canonical = tensors.tensor(canonical).is_ok();
-            let has_wrapped = tensors.tensor(&wrapped).is_ok();
-            let observed = match (has_canonical, has_wrapped) {
-                (false, false) => continue,
-                (true, false) => DenseCheckpointNames::Canonical,
-                (false, true) => DenseCheckpointNames::LanguageModelPrefixed,
-                (true, true) => {
-                    return Err(format!(
-                        "dense checkpoint {} contains both `{canonical}` and `{wrapped}`",
-                        shard.display()
-                    ));
-                }
-            };
-            if let Some(previous) = &resolved[index] {
+    for (index, expected) in names.iter().enumerate() {
+        let canonical = root.name(expected);
+        let wrapped = language_model_tensor_name(&canonical);
+        let has_canonical = shards.resolves(&canonical, experts)?;
+        let has_wrapped = shards.resolves(&wrapped, experts)?;
+        let (observed, name) = match (has_canonical, has_wrapped) {
+            (false, false) => continue,
+            (true, false) => (DenseCheckpointNames::Canonical, canonical),
+            (false, true) => (DenseCheckpointNames::LanguageModelPrefixed, wrapped),
+            (true, true) => {
                 return Err(format!(
-                    "dense tensor `{canonical}` is duplicated in {} and {}",
-                    previous.display(),
-                    shard.display()
+                    "dense checkpoint contains both `{canonical}` and `{wrapped}`"
                 ));
             }
-            resolved[index] = Some(shard.clone());
-            scheme = merge_dense_name_scheme(scheme, observed)?;
+        };
+        if let Some((first, second)) = shards.duplicate(&name) {
+            return Err(format!(
+                "dense tensor `{name}` is duplicated in {} and {}",
+                first.display(),
+                second.display()
+            ));
         }
+        resolved[index] = Some(name);
+        scheme = merge_dense_name_scheme(scheme, observed)?;
     }
     let missing = resolved
         .iter()
         .zip(names)
-        .filter_map(|(path, name)| path.is_none().then_some(name.as_str()))
+        .filter(|(name, _)| name.is_none())
+        .map(|(_, expected)| root.name(expected))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return Err(format!(
@@ -2105,19 +2103,18 @@ fn resolve_dense_weight_sources(
             missing
                 .iter()
                 .take(8)
-                .copied()
+                .cloned()
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
-    let scheme = scheme.ok_or_else(|| "dense checkpoint has no graph weights".to_string())?;
-    Ok((
-        resolved
-            .into_iter()
-            .map(|path| path.expect("missing paths rejected above"))
-            .collect(),
-        Some(scheme),
-    ))
+    if scheme.is_none() {
+        return Err("dense checkpoint has no graph weights".to_string());
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|name| name.expect("missing names rejected above"))
+        .collect())
 }
 
 fn resolve_molmo2_weight_sources(
@@ -2680,91 +2677,69 @@ where
     }
     let specs = cfg.weight_specs();
     let names: Vec<String> = specs.iter().map(|s| s.tensor_name().to_string()).collect();
-    let (shard_paths, mut dense_name_scheme, gemma3n_name_scheme) = match cfg {
+    // Resolve every graph weight to its checkpoint name first, then read each
+    // tensor and its quantization companions by name from whichever shard
+    // stores it (#4191): companions are not always in their weight's shard.
+    let (family_paths, family_names) = match cfg {
         RuntimeConfig::Gemma3n(_) => {
             let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, &names)?;
-            (paths, None, Some(scheme))
+            let checkpoint = names
+                .iter()
+                .map(|name| checkpoint_tensor_name(Some(scheme), name))
+                .collect::<Result<Vec<_>, _>>()?;
+            (paths, Some(checkpoint))
         }
-        RuntimeConfig::Dense(config) => {
-            if config.weight_scheme == WeightScheme::Molmo2 {
-                (
-                    resolve_molmo2_weight_sources(model_dir, &names)?,
-                    Some(DenseCheckpointNames::LanguageModelPrefixed),
-                    None,
-                )
-            } else {
-                let (paths, scheme) = resolve_dense_weight_sources(model_dir, &names)?;
-                (paths, scheme, None)
-            }
+        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
+            resolve_molmo2_weight_sources(model_dir, &names)?,
+            Some(
+                names
+                    .iter()
+                    .map(|n| language_model_tensor_name(n))
+                    .collect(),
+            ),
+        ),
+        RuntimeConfig::Dense(_) => (Vec::new(), None),
+    };
+    let shard_paths = checkpoint_shard_paths(model_dir, &family_paths)?;
+    let shard_maps = crate::checkpoint_shards::map_shards(&shard_paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&shard_paths, &shard_maps)?;
+    let experts = match cfg {
+        RuntimeConfig::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
+        RuntimeConfig::Gemma3n(_) => None,
+    };
+    let checkpoint_names = match (family_names, cfg) {
+        (Some(names), _) => names,
+        (None, RuntimeConfig::Dense(config)) => {
+            let root =
+                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                    shards.has(n)
+                })?;
+            resolve_dense_checkpoint_names(&shards, &names, root, experts)?
         }
+        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
     };
 
-    // Group weight indices by shard so each shard file is opened/mmap'd once; the
-    // results are placed by index, preserving the emitter's arg order.
-    let mut by_shard: std::collections::BTreeMap<&Path, Vec<usize>> =
+    // Group weight indices by checkpoint tensor so a fused tensor (`qkv_proj`,
+    // `gate_up_proj`, `att_proj`, `ff_proj`) is dequantized once per layer
+    // instead of once per slice, visiting tensors shard by shard. The results
+    // are placed by index, preserving the emitter's arg order.
+    let mut by_tensor: std::collections::BTreeMap<(Option<&Path>, &str), Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (i, p) in shard_paths.iter().enumerate() {
-        by_shard.entry(p.as_path()).or_default().push(i);
+    for (i, checkpoint_name) in checkpoint_names.iter().enumerate() {
+        by_tensor
+            .entry((shards.shard_of(checkpoint_name), checkpoint_name.as_str()))
+            .or_default()
+            .push(i);
     }
-
-    for (shard, idxs) in by_shard {
-        let file = File::open(shard).map_err(|e| format!("open {}: {e}", shard.display()))?;
-        // Safety: the file is read-only for the lifetime of the mmap below.
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap {}: {e}", shard.display()))?;
-        let st = SafeTensors::deserialize(&mmap)
-            .map_err(|e| format!("parse {}: {e}", shard.display()))?;
-        let mut by_tensor: std::collections::BTreeMap<&str, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for &i in &idxs {
-            by_tensor.entry(names[i].as_str()).or_default().push(i);
-        }
-        for (name, tensor_idxs) in by_tensor {
-            let (checkpoint_name, t) = match cfg {
-                RuntimeConfig::Gemma3n(_) => {
-                    let checkpoint_name = checkpoint_tensor_name(gemma3n_name_scheme, name)?;
-                    let tensor = st.tensor(&checkpoint_name).map_err(|error| {
-                        format!(
-                            "resolved weight {checkpoint_name} (canonical {name}) in {}: {error}",
-                            shard.display()
-                        )
-                    })?;
-                    (checkpoint_name, tensor)
-                }
-                RuntimeConfig::Dense(_) => {
-                    let checkpoint_name = match dense_name_scheme {
-                        Some(DenseCheckpointNames::Canonical) => name.to_string(),
-                        Some(DenseCheckpointNames::LanguageModelPrefixed) => {
-                            language_model_tensor_name(name)
-                        }
-                        None => {
-                            if st.tensor(name).is_ok() {
-                                dense_name_scheme = Some(DenseCheckpointNames::Canonical);
-                                name.to_string()
-                            } else {
-                                let wrapped = language_model_tensor_name(name);
-                                st.tensor(&wrapped).map_err(|error| {
-                                    format!(
-                                        "resolved neither canonical weight {name} nor wrapped \
-                                         weight {wrapped} in {}: {error}",
-                                        shard.display()
-                                    )
-                                })?;
-                                dense_name_scheme =
-                                    Some(DenseCheckpointNames::LanguageModelPrefixed);
-                                wrapped
-                            }
-                        }
-                    };
-                    let tensor = st.tensor(&checkpoint_name).map_err(|error| {
-                        format!(
-                            "resolved weight {checkpoint_name} (canonical {name}) in {}: {error}",
-                            shard.display()
-                        )
-                    })?;
-                    (checkpoint_name, tensor)
-                }
-            };
+    {
+        for ((_, checkpoint_name), tensor_idxs) in by_tensor {
+            let name = names[tensor_idxs[0]].as_str();
+            let checkpoint_name = checkpoint_name.to_string();
+            let t = shards
+                .tensor_or_restack(&checkpoint_name, experts)
+                .map_err(|error| {
+                    format!("resolved weight {checkpoint_name} (canonical {name}): {error}")
+                })?;
 
             let needs_widened = tensor_idxs
                 .iter()
@@ -2785,12 +2760,12 @@ where
                     })?;
                     let scales_name = format!("{prefix}.scales");
                     let biases_name = format!("{prefix}.biases");
-                    let scales = st.tensor(&scales_name).map_err(|e| {
-                        format!("{scales_name} (for {name}) in {}: {e}", shard.display())
-                    })?;
-                    let biases = st.tensor(&biases_name).map_err(|e| {
-                        format!("{biases_name} (for {name}) in {}: {e}", shard.display())
-                    })?;
+                    let scales = shards
+                        .tensor_or_restack(&scales_name, experts)
+                        .map_err(|e| format!("{scales_name} (for {name}): {e}"))?;
+                    let biases = shards
+                        .tensor_or_restack(&biases_name, experts)
+                        .map_err(|e| format!("{biases_name} (for {name}): {e}"))?;
                     let sb_dtype = match (scales.dtype(), biases.dtype()) {
                         (Dtype::F16, Dtype::F16) => Dtype::F16,
                         (Dtype::BF16, Dtype::BF16) => Dtype::BF16,
@@ -3077,6 +3052,10 @@ where
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "iree_checkpoint_tests.rs"]
+mod checkpoint_layout_tests;
+
 /// The shape a whole-tensor weight is declared with in the graph. MLX
 /// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph
 /// declares torch's `[C, 1, K]` (issue #3338); both are the same row-major
@@ -3085,11 +3064,19 @@ where
 /// checkpoint checks accept both layouts too. Kimi Linear's short convs are
 /// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
 fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
+    // Qwen3-Next / Qwen3.5 name their gated-delta conv `linear_attn.conv1d`
+    // (#4191). The orientation is the shared shape rule the MLX sanitize reads.
     let depthwise_conv = name.ends_with("mixer.conv1d.weight")
         || name.ends_with("mamba.conv1d.weight")
+        || name.ends_with("linear_attn.conv1d.weight")
         || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
-        [channels, kernel, 1] if depthwise_conv && *kernel > 1 => {
+        [channels, kernel, 1]
+            if depthwise_conv
+                && *kernel > 1
+                && mlxcel_model_spec::layout::depthwise_conv_orientation(shape)
+                    == Some(mlxcel_model_spec::layout::ConvOrientation::Mlx) =>
+        {
             vec![*channels, 1, *kernel]
         }
         // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub

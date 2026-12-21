@@ -96,10 +96,13 @@ upstream MLX.
 `src/lib/mlxcel-model-spec/` holds per-family model facts that need no tensor runtime, so the MLX path and the OpenXLA backend read one copy instead of two (#4203). It depends on `serde_json` only. `mlxcel-core` re-exports what moved there at the old paths (`mlxcel_core::falcon_h1_layout`, `mlxcel_core::hardware::QuantMode`, `mlxcel_core::layers::{SUPPORTED_QUANTIZATION_MODES, validate_quantization_mode, infer_quantization_mode}`), and `mlxcel-xla` re-exports `parse_hf_config_json` and the LLaVA defaults.
 
 - `config`: the two tolerant `config.json` readers, `parse_hf_config_json` (OpenXLA, quotes Python's `Infinity`/`NaN` only when strict parsing fails) and `sanitize_config_json` (MLX, rewrites them to finite numbers). They stay separate because they give a reader different values.
-- `config_defaults`: Hugging Face `LlamaConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
+- `config_defaults`: Hugging Face `LlamaConfig` and `MistralConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
+- `expert_layout`: the per-expert MoE tensor names (`experts.{e}.{gate,up,down}_proj`, Mixtral's `experts.{e}.{w1,w3,w2}`) and the stacked `switch_mlp` name they restack into. The MLX `SwitchLinear` loader stacks them at load; the OpenXLA upload synthesizes the stacked tensor (#4191).
 - `falcon_h1_layout`: the shapes-only Falcon-H1 muP layout classifier.
+- `layout`: `depthwise_conv_orientation` (PyTorch `[C, 1, K]` or MLX `[C, K, 1]`) and the PyTorch-to-MLX conv axes, read by the PLaMo 2 and Gemma 3n sanitizers and by the OpenXLA checkpoint checks and upload.
 - `quant`: MLX quantization mode names and the runtime-free mode checks. Backend capability (`QuantModeSupport`) stays in `mlxcel-core`.
 - `shard`: `is_plain_shard_name`, the rule every `model.safetensors.index.json` reader applies before joining a shard name onto the model directory.
+- `tensor_names`: per-family wrapper roots (Qwen3.5 text under `model.language_model.`, `language_model.model.`, or `model.`; Gemma 3n under `model.` or at the top level). The MLX sanitize rewrites keys with `TensorFamily::to_canonical`; the OpenXLA loader calls `resolve_root` once per checkpoint and rewrites its expected names to that root, so a missing tensor still fails with its exact name (#4191).
 
 ## mlxcelverse: the MLX-side layer
 

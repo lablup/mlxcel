@@ -46,6 +46,33 @@ const LLAMA_DEFAULTS: &[DefaultRow] = &[
     ("tie_word_embeddings", || json!(false)),
 ];
 
+/// The `transformers.MistralConfig` constructor defaults for the same fields
+/// (issue #4191): `llava-v1.6-mistral-7b` declares `text_config.model_type =
+/// "mistral"` and leaves the hidden size, layer count, and head count implicit.
+/// `num_key_value_heads` defaults to 8 here, not to the head count.
+const MISTRAL_DEFAULTS: &[DefaultRow] = &[
+    ("vocab_size", || json!(32_000)),
+    ("hidden_size", || json!(4096)),
+    ("intermediate_size", || json!(14_336)),
+    ("num_hidden_layers", || json!(32)),
+    ("num_attention_heads", || json!(32)),
+    ("num_key_value_heads", || json!(8)),
+    ("max_position_embeddings", || json!(4096 * 32)),
+    ("rms_norm_eps", || json!(1.0e-6)),
+    ("rope_theta", || json!(10_000.0)),
+    ("tie_word_embeddings", || json!(false)),
+];
+
+/// The default table of a declared `text_config.model_type`, or `None` when
+/// no Hugging Face default is known for it.
+fn defaults_for(model_type: &str) -> Option<&'static [DefaultRow]> {
+    match model_type {
+        "llama" => Some(LLAMA_DEFAULTS),
+        "mistral" => Some(MISTRAL_DEFAULTS),
+        _ => None,
+    }
+}
+
 /// Whether `model_type` names a Hugging Face LLaVA wrapper (`LlavaConfig` or
 /// `LlavaNextConfig`) whose `text_config` follows the llama defaults when it
 /// leaves fields implicit. The host preprocessor, the text-graph emitter, and
@@ -57,7 +84,8 @@ pub fn is_llava_text_defaults_wrapper(model_type: Option<&str>) -> bool {
 }
 
 /// Fill the missing architecture fields of a LLaVA `text_config` from the
-/// defaults of its declared `model_type` (an absent `model_type` is `llama`,
+/// defaults of its declared `model_type` (`llama` or `mistral`; an absent
+/// `model_type` is `llama`,
 /// matching the host preprocessor's own fallback). Explicit values are never
 /// overwritten. A model type without a known default table is left untouched,
 /// so a missing field still fails closed at its reader.
@@ -66,10 +94,10 @@ pub fn apply_llava_text_config_defaults(text_config: &mut Map<String, Value>) {
         .get("model_type")
         .and_then(Value::as_str)
         .unwrap_or("llama");
-    if model_type != "llama" {
+    let Some(table) = defaults_for(model_type) else {
         return;
-    }
-    for (name, default) in LLAMA_DEFAULTS {
+    };
+    for (name, default) in table {
         text_config
             .entry((*name).to_string())
             .or_insert_with(default);
@@ -156,6 +184,38 @@ mod tests {
         assert!(is_llava_text_defaults_wrapper(Some("llava_next")));
         assert!(!is_llava_text_defaults_wrapper(Some("qwen2_vl")));
         assert!(!is_llava_text_defaults_wrapper(None));
+    }
+
+    /// `llava-v1.6-mistral-7b-4bit` states these fields and leaves the rest to
+    /// the `MistralConfig` defaults.
+    #[test]
+    fn mistral_declaration_resolves_hf_defaults_and_keeps_stated_values() {
+        let mut text = map(json!({
+            "model_type": "mistral", "intermediate_size": 14336,
+            "max_position_embeddings": 32768, "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-5, "rope_theta": 1_000_000.0, "vocab_size": 32064
+        }));
+        apply_llava_text_config_defaults(&mut text);
+        assert_eq!(text["hidden_size"], json!(4096));
+        assert_eq!(text["num_hidden_layers"], json!(32));
+        assert_eq!(text["num_attention_heads"], json!(32));
+        assert_eq!(text["tie_word_embeddings"], json!(false));
+        assert_eq!(text["rms_norm_eps"], json!(1e-5));
+        assert_eq!(text["rope_theta"], json!(1_000_000.0));
+        assert_eq!(text["vocab_size"], json!(32064));
+        assert_eq!(text["max_position_embeddings"], json!(32768));
+    }
+
+    #[test]
+    fn bare_mistral_declaration_gets_every_mistral_default() {
+        let mut text = map(json!({"model_type": "mistral"}));
+        apply_llava_text_config_defaults(&mut text);
+        assert_eq!(text["num_key_value_heads"], json!(8));
+        assert_eq!(text["intermediate_size"], json!(14_336));
+        assert_eq!(text["rms_norm_eps"], json!(1.0e-6));
+        assert_eq!(text["rope_theta"], json!(10_000.0));
+        assert_eq!(text["vocab_size"], json!(32_000));
+        assert_eq!(text["max_position_embeddings"], json!(131_072));
     }
 
     #[test]

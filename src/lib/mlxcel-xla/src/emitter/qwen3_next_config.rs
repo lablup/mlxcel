@@ -395,4 +395,35 @@ mod tests {
         assert!(c.moe.is_none());
         assert_eq!(c.recurrent_layer_count(), 3);
     }
+
+    /// An mlx-vlm conversion stores the conv as `[C, K, 1]` and has already
+    /// added one to every RMSNorm weight, so its norms are plain `w`; the raw
+    /// Hugging Face export (`[C, 1, K]`) keeps `(1 + w)` (#4191).
+    #[test]
+    fn delta_norm_convention_follows_the_checkpoint_conv_layout() {
+        for (conv, one_plus) in [(vec![64, 1, 4], true), (vec![64, 4, 1], false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shapes: Vec<(String, Vec<usize>)> = (0..3)
+                .map(|li| {
+                    (
+                        format!("model.layers.{li}.linear_attn.conv1d.weight"),
+                        conv.clone(),
+                    )
+                })
+                .collect();
+            crate::emitter::recurrent_tests::write_safetensors(
+                &dir.path().join("model.safetensors"),
+                &shapes,
+            );
+            let mut c = Config::from_json_str(QWEN3_NEXT).expect("qwen3_next parses");
+            crate::emitter::recurrent_checkpoint::adopt_delta_norm_layout(&mut c, dir.path())
+                .expect("adopt");
+            assert_eq!(c.norm_one_plus, one_plus, "conv {conv:?}");
+            assert_eq!(
+                c.qk_norm.map(|q| q.one_plus),
+                Some(one_plus),
+                "conv {conv:?}"
+            );
+        }
+    }
 }

@@ -25,14 +25,22 @@
 //!   non-finite tokens.
 //! - [`config_defaults`]: Hugging Face class defaults for fields a LLaVA
 //!   `text_config` leaves implicit.
+//! - [`expert_layout`]: per-expert MoE tensor names and the stacked
+//!   `switch_mlp` name they restack into.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
+//! - [`layout`]: depthwise conv orientation, from shapes alone.
 //! - [`quant`]: MLX quantization mode names and the runtime-free mode checks.
 //! - [`shard`]: the shard file-name rule for untrusted
 //!   `model.safetensors.index.json` files.
+//! - [`tensor_names`]: per-family tensor-name roots (wrapper prefixes) and
+//!   the once-per-checkpoint root resolution.
 
 pub mod config;
 pub mod config_defaults;
+pub mod expert_layout;
 pub mod falcon_h1_layout;
+pub mod layout;
 pub mod quant;
 pub mod shard;
+pub mod tensor_names;
