@@ -271,6 +271,17 @@ Run 1's cap-0 arm was slower than run 2's cap-2 arm on the same steel-tile cells
 | qwen3-4b-4bit-ladderwarmup.txt | 2 | 34.5 (n=2) | 36.2 (n=2) |
 | qwen3-4b-4bit-ladderwarmup.txt | 4 | 55.0 (n=2) | 56.5 (n=2) |
 
+## M1 Ultra cross-check (2026-12-22)
+
+Measured during the merge review on Apple M1 Ultra (128 GiB, macOS 27.3), main `8cf0d9819` (same MLX pin `6371f1ce`), `--release --features metal,accelerate`, every arm selected through `MLXCEL_DENSE_GEMV_ROWS` on one binary. The host had just booted and was indexing (CPU load 7 to 10); the cells that take the same kernel in every arm agree within 2%, so the comparisons below are not drift.
+
+- **Cap 2 against cap 0, `B = 2`** (probe, ABBA twice, median of 4 per arm): the batched GEMV is faster in all 12 cells, by 1.08x (f16 `lm_large`) to 1.86x (bf16 `up`); `B = 3` and `B = 7` (tile in both arms) agree within 2%. This settles the `B = 2` half of the decision independently of run 1's cap-0 arm.
+- **Cap 6 against cap 2** (probe, ABBA twice): at `B = 3` the per-layer projections run faster on GEMV (bf16 `qkv` 0.090 against 0.132 ms, `up` 0.109 against 0.158, `o_proj` 0.054 against 0.086) while `lm_head` favours the tile (0.883 against 0.792); from `B = 4` the tile wins `lm_head` and `lm_large` by up to 2.6x and the layer projections roughly tie.
+- **Serving ladder, cap 2 against cap 6** (`llama-3.2-1b-instruct`, bf16, 512 prompt / 128 new, `--parallel 4`, ABBA, n=4 per cell): `B = 1` 195.2 / 193.5, `B = 2` 284.2 / 276.9, `B = 3` 272.8 / 310.4, `B = 4` 349.8 / 332.6 aggregate tok/s.
+- **Logit trace** (`examples/logit_trace`, `docs/architecture.md`, 256 teacher-forced positions, `MLXCEL_TRACE_BATCH_ROWS`): against the `B = 1` reference, `B = 4` at cap 6 and `B = 3` at cap 6 are bit-identical; `B = 4` at cap 2 and at cap 0, and `B = 3` at cap 2, disagree at 0 of 256 positions (0 of 101 decided positions), with a largest logit delta of 0.0156 on the reference's choice and perplexity +0.063%.
+
+On M1 Ultra the best cap is 3 (GEMV at `B = 3`, tile from `B = 4`), so cap 2 costs about 12% at `B = 3` there and still gains at `B = 4`. On M1 Pro the tile already wins at `B = 3`. The cap therefore depends on the chip; a per-chip table on top of the default 2 is a follow-up.
+
 ## What changed
 
 
