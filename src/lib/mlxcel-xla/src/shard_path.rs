@@ -24,26 +24,21 @@ use std::path::{Path, PathBuf};
 /// `model_dir`. The index comes from an untrusted checkpoint, so a name must be
 /// a single plain file name: an absolute path, a `..` component or a nested
 /// path would let it point the loader at a file outside the model directory.
-/// This matches `validate_index_shards` in `mlxcel-core`.
+/// The rule is [`mlxcel_model_spec::shard::is_plain_shard_name`], shared with
+/// `validate_index_shards` in `mlxcel-core`.
 pub(crate) fn index_shard_path(
     model_dir: &Path,
     index: &Path,
     file: &str,
 ) -> Result<PathBuf, String> {
-    let relative = Path::new(file);
-    let plain = !file.contains('\0')
-        && matches!(
-            relative.components().collect::<Vec<_>>().as_slice(),
-            [std::path::Component::Normal(_)]
-        );
-    if !plain {
+    if !mlxcel_model_spec::shard::is_plain_shard_name(file) {
         return Err(format!(
             "{} names shard {file:?}; shard names must be plain file names inside the model \
              directory",
             index.display()
         ));
     }
-    Ok(model_dir.join(relative))
+    Ok(model_dir.join(file))
 }
 
 #[cfg(test)]

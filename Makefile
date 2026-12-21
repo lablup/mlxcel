@@ -613,10 +613,11 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #      reproduces only under release LTO or single-unit codegen; use
 #      `cargo test --release --features metal,accelerate` by hand when you
 #      are chasing one.
-#   4. `--workspace`: all five members, not just the root package. The
+#   4. `--workspace`: all six members, not just the root package. The
 #      workspace root IS the `mlxcel` package, so a bare `cargo test` or
 #      `cargo clippy` resolves to `-p mlxcel` and never builds mlxcel-core,
-#      mlxcel-mlx-pin, mlxcel-surgery or mlxcel-xla, let alone their test
+#      mlxcel-mlx-pin, mlxcel-model-spec, mlxcel-surgery or mlxcel-xla, let
+#      alone their test
 #      targets. 1754 tests
 #      were invisible on that basis, mlxcel-core's 1354 of them, and so was
 #      test-only lint debt: six clippy errors sat in mlxcel-xla's lib-test
@@ -637,8 +638,8 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #
 #      What `--workspace` covers is each member at the feature set the root
 #      selects: mlxcel-core resolves to metal + accelerate through the root's
-#      forwarding, while mlxcel-mlx-pin, mlxcel-surgery and mlxcel-xla resolve
-#      to their (empty) defaults. mlxcel-mlx-pin is a leaf with no production
+#      forwarding, while mlxcel-mlx-pin, mlxcel-model-spec, mlxcel-surgery and
+#      mlxcel-xla resolve to their (empty) defaults. mlxcel-mlx-pin is a leaf with no production
 #      role: it hosts the unit tests for the MLX-pin logic in
 #      mlxcel-core/build_support/mlx_pin.rs, and it costs the gate almost
 #      nothing because it does not depend on mlxcel-core and so never triggers

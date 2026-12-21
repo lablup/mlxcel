@@ -46,7 +46,7 @@ use super::mamba1_config::mamba1_from_json;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
-use crate::hf_json::parse_hf_config_json_tracked;
+use mlxcel_model_spec::config::parse_hf_config_json_tracked;
 
 /// How the RoPE inverse-frequency table is computed. Both kinds share the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
@@ -1058,10 +1058,12 @@ impl Config {
                     text.entry(name.to_string()).or_insert(value);
                 }
             }
-            if crate::llava_text_defaults::is_llava_text_defaults_wrapper(wrapper_model_type) {
+            if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(
+                wrapper_model_type,
+            ) {
                 // LLaVA-1.5-7B conversions leave the Llama architecture fields
                 // implicit; resolve the declared model type's HF defaults (#3366).
-                crate::llava_text_defaults::apply_llava_text_config_defaults(&mut text);
+                mlxcel_model_spec::config_defaults::apply_llava_text_config_defaults(&mut text);
             }
             // mlx-community quantized VLMs commonly keep the affine scheme at
             // the wrapper level even though the tensors belong to the nested
