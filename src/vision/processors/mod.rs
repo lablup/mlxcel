@@ -53,6 +53,7 @@ pub mod molmo2;
 pub mod molmo_point;
 pub mod moondream3;
 pub mod muse_glimmer;
+pub mod muse_glimmer_video;
 pub mod nemotron_h_nano_omni;
 pub mod oxr;
 pub mod paddleocr_vl;

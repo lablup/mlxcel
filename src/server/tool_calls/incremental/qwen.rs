@@ -28,8 +28,8 @@
 use std::collections::HashSet;
 
 use super::super::formats::{
-    QWEN3_CODER_MAX_CALLS, QWEN3_CODER_MAX_PARAMS_PER_CALL, coerce_xml_param, decide_qwen_name,
-    kv_param_schema, minimax_m3_function_schema, xml_param_keeps_raw_string,
+    QWEN3_CODER_MAX_CALLS, QWEN3_CODER_MAX_PARAMS_PER_CALL, UntypedPolicy, coerce_xml_param,
+    decide_qwen_name, kv_param_schema, minimax_m3_function_schema, xml_param_keeps_raw_string,
 };
 use super::super::function_tags::{BareDecision, FunctionFamily, decide_bare};
 use super::{
@@ -380,7 +380,11 @@ fn close_value(st: &mut IncrementalToolCallStreamer, state: &mut QwenState, phas
             if overflow {
                 return;
             }
-            let value = coerce_xml_param(buf.trim(), schema.as_ref());
+            let value = coerce_xml_param(
+                buf.trim(),
+                schema.as_ref(),
+                UntypedPolicy::KeepTextExceptContainers,
+            );
             let value = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
             let member = format!("{}{}:{value}", separator(state), json_string(&key));
             st.emit_args(&mut state.ctx, &member);

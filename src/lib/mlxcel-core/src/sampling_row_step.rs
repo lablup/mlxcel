@@ -256,7 +256,9 @@ impl RowSampler {
     /// chain; its error is returned as [`DrawError::Mask`] and nothing is
     /// sampled. A backend read failure is [`DrawError::Eval`].
     /// `want_distribution` attaches the post-chain distribution, drawn in the
-    /// same chain pass so both share one XTC gate.
+    /// same chain pass so both share one XTC gate. `position` is the drawn
+    /// token's absolute position (prompt length plus generated index): a
+    /// seeded, unfiltered config keys its noise by it (#4135).
     ///
     /// The draw is not confirmed to the feedback state yet: call
     /// [`Self::resolve`] once the token is on the host, or
@@ -268,17 +270,18 @@ impl RowSampler {
         history: &[i32],
         mask: Option<&mut dyn LogitMask>,
         want_distribution: bool,
+        position: usize,
     ) -> Result<TokenDraw, DrawError> {
         let Some(mask) = mask else {
             return self
-                .sample(logits, config, history, want_distribution)
+                .sample(logits, config, history, want_distribution, position)
                 .map_err(DrawError::Eval);
         };
         let vocab_size = ffi::array_shape(logits).last().copied().unwrap_or(0) as usize;
         let masked = mask
             .apply(ffi::copy(logits), vocab_size)
             .map_err(DrawError::Mask)?;
-        self.sample(&masked, config, history, want_distribution)
+        self.sample(&masked, config, history, want_distribution, position)
             .map_err(DrawError::Eval)
     }
 
@@ -293,8 +296,9 @@ impl RowSampler {
         logits: &MlxArray,
         config: &SamplingConfig,
         history: &[i32],
+        position: usize,
     ) -> Result<TokenDraw, String> {
-        let draw = self.sample(logits, config, history, false)?;
+        let draw = self.sample(logits, config, history, false, position)?;
         self.accept_drawn();
         Ok(draw)
     }
@@ -328,7 +332,9 @@ impl RowSampler {
         config: &SamplingConfig,
         history: &[i32],
         want_distribution: bool,
+        position: usize,
     ) -> Result<TokenDraw, String> {
+        let keyed = crate::sampling_keyed::KeyedDraw::for_row(config, position);
         if want_distribution {
             let (token, adjusted_logits, distribution) =
                 try_sample_token_with_state_and_distribution(
@@ -336,6 +342,7 @@ impl RowSampler {
                     config,
                     history,
                     &mut self.state,
+                    keyed,
                 )?;
             Ok(TokenDraw {
                 token,
@@ -346,8 +353,13 @@ impl RowSampler {
             // With no state this is `sample_token_optimized` exactly: the
             // chain's lazy creator allocates nothing for a config that needs
             // no state.
-            let (token, adjusted_logits) =
-                try_sample_token_optimized_with_state(logits, config, history, &mut self.state)?;
+            let (token, adjusted_logits) = try_sample_token_optimized_with_state(
+                logits,
+                config,
+                history,
+                &mut self.state,
+                keyed,
+            )?;
             Ok(TokenDraw {
                 token,
                 adjusted_logits,

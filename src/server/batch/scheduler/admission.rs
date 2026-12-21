@@ -435,6 +435,7 @@ impl BatchScheduler {
                 &videos,
                 Some(self.vision_caches.as_ref()),
                 options.image_soft_tokens,
+                options.cache_salt_seed,
                 crate::multimodal::video::VideoFrameKnobs {
                     num_frames: options.video_num_frames,
                     min_frames: options.video_min_frames,
@@ -571,6 +572,7 @@ impl BatchScheduler {
                 &videos,
                 Some(self.vision_caches.as_ref()),
                 options.image_soft_tokens,
+                options.cache_salt_seed,
                 crate::multimodal::video::VideoFrameKnobs {
                     num_frames: options.video_num_frames,
                     min_frames: options.video_min_frames,

@@ -637,3 +637,12 @@ fn final_collapse_is_the_mean_over_the_streams() {
         "a single-stream collapse is within {gap} of the reference"
     );
 }
+
+#[test]
+fn config_refuses_an_unbounded_num_hidden_layers() {
+    let err = resolve_err(|v| v["num_hidden_layers"] = json!(1025));
+    assert!(err.contains("num_hidden_layers"), "{err}");
+    assert!(err.contains("1024"), "{err}");
+    let err = resolve_err(|v| v["num_hidden_layers"] = json!(0));
+    assert!(err.contains("num_hidden_layers"), "{err}");
+}

@@ -174,8 +174,12 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
                 }
             },
         );
-        let (token_arr, adjusted_logits) =
-            mlxcel_core::sampling::sample_token_optimized(&logits, sampler, token_history);
+        let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
+            &logits,
+            sampler,
+            token_history,
+            prompt_tokens.len(),
+        );
         mlxcel_core::eval(&token_arr);
         let first_bonus = mlxcel_core::item_i32(&token_arr);
         let first_bonus_lp =
@@ -218,6 +222,7 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
         verify_input: &[i32],
         sampler: &SamplingConfig,
         logprobs_config: &LogprobsConfig,
+        draw_position: usize,
     ) -> VerifyForwardOutput {
         let (logits, hidden) = {
             let mut state = self.state.borrow_mut();
@@ -231,7 +236,7 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
         } else {
             mlxcel_core::sampling::apply_token_bias(&logits, &sampler.token_bias)
         };
-        let target_tokens = Gemma4MtpTargetAdapter::argmax_per_position(&logits);
+        let target_tokens = Gemma4MtpTargetAdapter::verify_tokens(&logits, sampler, draw_position);
         let target_logprobs =
             Gemma4MtpTargetAdapter::per_position_logprobs(&logits, &target_tokens, logprobs_config);
         VerifyForwardOutput {

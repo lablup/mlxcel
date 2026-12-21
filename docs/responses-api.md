@@ -92,6 +92,7 @@ with client.responses.stream(
 | `temperature`, `top_p`, `top_logprobs` | supported subset | Mapped to chat-completions sampling fields. |
 | `metadata` | supported | Maximum 16 entries. |
 | `prompt_cache_key` | accepted | Forwarded to prompt-cache plumbing. |
+| `cache_salt` | supported | Partitions prompt-prefix reuse by tenant; see [Tenant isolation with `cache_salt`](server-features.md#tenant-isolation-with-cache_salt). Never echoed in the response object. |
 | `user`, `safety_identifier` | accepted | `user` is used when both are present; `safety_identifier` is used as a fallback. |
 | `background` | supported | `true` returns a `queued` response at once and runs the generation as a job; see [Background mode](#background-mode). With `stream: true` the events are streamed and can be resumed. |
 | `truncation` | only `disabled` | Other values, including `auto`, return 400. |

@@ -33,12 +33,16 @@ use crate::models::{MuseGlimmerConfig, MuseGlimmerTextWrapper};
 use super::encoders::muse_glimmer::MuseGlimmerVisionTower;
 use super::encoders::muse_glimmer_fusion::MuseGlimmerVisionFusion;
 use super::processors::muse_glimmer::MuseGlimmerImageProcessor;
+use super::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
 
 pub struct MuseGlimmerVlmModel {
     pub text: MuseGlimmerTextWrapper,
     pub vision_tower: MuseGlimmerVisionTower,
     pub vision_fusion: MuseGlimmerVisionFusion,
     pub image_processor: MuseGlimmerImageProcessor,
+    /// The 1.5 video processor; `None` for checkpoints without one (1.0),
+    /// which refuse video (issue #4131).
+    pub video_processor: Option<MuseGlimmerVideoProcessor>,
     image_token_id: i32,
     video_token_id: i32,
     pad_token_id: i32,
@@ -70,6 +74,7 @@ impl MuseGlimmerVlmModel {
             vision_tower,
             vision_fusion,
             image_processor,
+            video_processor: None,
             image_token_id: config.image_token_id.unwrap_or(DEFAULT_IMAGE_TOKEN_ID),
             video_token_id: config.video_token_id.unwrap_or(DEFAULT_VIDEO_TOKEN_ID),
             pad_token_id: DEFAULT_PAD_TOKEN_ID,
@@ -112,9 +117,15 @@ impl MuseGlimmerVlmModel {
         self.pad_token_id
     }
 
+    /// Attach the checkpoint's video processor (issue #4131).
+    pub fn with_video_processor(mut self, video: Option<MuseGlimmerVideoProcessor>) -> Self {
+        self.video_processor = video;
+        self
+    }
+
     pub fn reject_video_inputs(&self) -> Result<(), String> {
         Err(format!(
-            "Muse Glimmer VLM does not support video inputs yet; token id {} is reserved only for fail-closed prompt validation",
+            "this Muse Glimmer checkpoint declares no video processor; video token id {} is reserved for Glimmer 1.5 video",
             self.video_token_id
         ))
     }
@@ -194,6 +205,10 @@ impl LanguageModel for MuseGlimmerVlmModel {
         LanguageModel::lm_head_module(&self.text)
     }
 
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        LanguageModel::feeds_dflash2_layer_outputs(&self.text)
+    }
+
     fn reset_runtime_state(&self) {
         LanguageModel::reset_runtime_state(&self.text);
     }
@@ -232,6 +247,14 @@ impl LanguageModel for MuseGlimmerVlmModel {
 
     fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
         LanguageModel::trim_state(&self.text, seq, excess)
+    }
+
+    fn set_kv_cache_layer_modes(&self, modes: Vec<mlxcel_core::cache::KVCacheMode>) {
+        LanguageModel::set_kv_cache_layer_modes(&self.text, modes);
+    }
+
+    fn kv_cache_layer_modes(&self) -> Option<Vec<mlxcel_core::cache::KVCacheMode>> {
+        LanguageModel::kv_cache_layer_modes(&self.text)
     }
 
     /// The text model owns the KV caches; forward what it stores (#2790).
@@ -388,6 +411,20 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         )
     }
 
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        SpeculativeTarget::prefill_forward_with_capture_layers(
+            &self.text,
+            verify_input,
+            caches,
+            capture_layer_ids,
+        )
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],
@@ -396,6 +433,18 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         block_size: i32,
     ) {
         SpeculativeTarget::rollback_partial(&self.text, caches, verify_out, accepted, block_size);
+    }
+
+    fn rollback_partial_batched(
+        &self,
+        caches: &mut [Self::Cache],
+        verify_out: &Self::VerifyOut,
+        accepted: &[i32],
+        block_size: i32,
+    ) {
+        SpeculativeTarget::rollback_partial_batched(
+            &self.text, caches, verify_out, accepted, block_size,
+        );
     }
 
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {

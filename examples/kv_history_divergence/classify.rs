@@ -48,11 +48,15 @@ use crate::format::Format;
 /// steps is a delta of one to two times that magnitude: this rejects a row
 /// written with another position's values, not a small error. Finer
 /// write-path errors are left to the layer 0 bound and the position rules.
+/// On Metal (M3 Ultra) the calibration runs reach 147, so the rule admits no
+/// power of two below the shift control (464) and this shared value is kept;
+/// no Metal verdict depends on it (#4143).
 pub const ULP_BOUND: f32 = 256.0;
 
 /// Largest `ulp_span` a rounding-equivalent run may show in layer 0: twice
 /// the largest layer 0 span of the calibration runs (4.0 on GB10, from the
-/// quantized projection's kernel switch at 8 rows).
+/// quantized projection's kernel switch at 8 rows; the same 4.0 on M3 Ultra
+/// Metal, where that switch comes at 18 rows).
 pub const ORIGIN_ULP_BOUND: f32 = 8.0;
 
 /// The reference magnitude `ulp_span` divides by.

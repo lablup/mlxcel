@@ -434,6 +434,11 @@ impl ChatCompactionBackend<'_> {
             extra_body: None,
             prompt_cache_key: None,
             cache_prompt: Some(false),
+            // The resolved salt, so a nested `extra_body.cache_salt` on the
+            // template request is not dropped with its `extra_body` (#4106).
+            // The template already passed request preparation, which refuses
+            // a malformed salt, so the error arm is unreachable.
+            cache_salt: self.template.resolve_cache_salt().ok().flatten(),
             user: None,
             reasoning_effort: Some("none".to_string()),
             extra_body_fields: Default::default(),

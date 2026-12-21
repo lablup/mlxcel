@@ -80,6 +80,9 @@ pub enum KvMode {
     Fp16,
     Int8,
     Turbo4,
+    /// Affine 4-bit group-32 storage on the layers a family opts in
+    /// (`--kv-cache-mode q4`, issue #4134).
+    Q4,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +210,9 @@ const KV_FP16: &[KvMode] = &[KvMode::Fp16];
 /// no Turbo mode (`mla::QUANTIZED_LATENT_FAMILIES`).
 const KV_INT8: &[KvMode] = &[KvMode::Fp16, KvMode::Int8];
 const KV_TURBO: &[KvMode] = &[KvMode::Fp16, KvMode::Int8, KvMode::Turbo4];
+/// Muse Glimmer: Q4 global layers, FP16 sliding layers (issue #4134,
+/// `cache::turbo::Q4_KV_FAMILIES`).
+const KV_Q4: &[KvMode] = &[KvMode::Fp16, KvMode::Q4];
 const NO_DRAFTERS: &[Drafter] = &[];
 const MTP: &[Drafter] = &[Drafter::Mtp];
 const MTP_DFLASH: &[Drafter] = &[Drafter::Mtp, Drafter::Dflash];
@@ -1101,6 +1107,8 @@ impl ModelType {
                 KV_TURBO
             } else if stores_quantized_latent(self) {
                 KV_INT8
+            } else if matches!(self, ModelType::MuseGlimmer | ModelType::MuseGlimmerVLM) {
+                KV_Q4
             } else {
                 KV_FP16
             },
@@ -2115,6 +2123,13 @@ mod tests {
                         "{model_type:?} advertises int8 for {config_key}, but runtime resolves to fp16"
                     );
                 }
+                let (q4, _) = resolve_kv_cache_mode_for_model(KVCacheMode::Q4, config_key);
+                assert_eq!(
+                    family.kv_modes.contains(&KvMode::Q4),
+                    q4 == KVCacheMode::Q4,
+                    "{model_type:?} advertises q4 = {} for {config_key}, runtime resolves to {q4}",
+                    family.kv_modes.contains(&KvMode::Q4)
+                );
                 if family.kv_modes.contains(&KvMode::Turbo4) {
                     let (effective, _) =
                         resolve_kv_cache_mode_for_model(KVCacheMode::Turbo4, config_key);

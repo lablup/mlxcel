@@ -787,7 +787,7 @@ pub(super) async fn generate_prepared_summary(
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
     let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(&chat.params, &state.config, live, false);
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     // A media prompt is bounded by the check after media expansion; a no-op
     // for callers that counted the prompt instead.
     crate::server::model_provider::AdmissionNotification::install_expanded_check(

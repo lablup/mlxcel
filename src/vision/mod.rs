@@ -103,6 +103,7 @@ pub mod molmo_vl;
 pub mod moondream2_vl;
 pub mod moondream3_vl;
 pub mod muse_glimmer_vlm;
+pub(crate) mod muse_glimmer_vlm_video;
 pub mod nemotron_h_nano_omni_vl;
 pub mod oxr_vl;
 pub mod paddleocr_vl;

@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use mlxcel_core::{MlxArray, UniquePtr};
 use sha2::{Digest, Sha256};
 
+use crate::server::prompt_cache::CacheSaltSeed;
+
 /// Default cache capacity when the CLI flag is not provided.
 ///
 /// Matches the upstream mlx-vlm default. A 20-image cache is enough to cover
@@ -67,6 +69,42 @@ impl CacheKey {
     /// Construct a `Hash` key from a raw 32-byte digest.
     pub fn from_hash(digest: [u8; 32]) -> Self {
         Self::Hash(digest)
+    }
+
+    /// Partition this key by a request's `cache_salt` seed (issue #4155).
+    ///
+    /// A cache hit skips the vision tower, so a hit on another tenant's image
+    /// would show up as a shorter time to first token. Under a seed the key
+    /// becomes a digest of the seed and the original key, so the same image
+    /// under two seeds, or under a seed and none, never shares an entry.
+    /// `None` returns the key unchanged: unsalted requests keep byte-identical
+    /// keys and share entries exactly as before.
+    ///
+    /// The digest is domain-separated and the key variant is tagged and
+    /// length-prefixed, so a path key cannot collide with a hash key.
+    #[must_use]
+    pub fn salted(self, seed: Option<CacheSaltSeed>) -> Self {
+        let Some(seed) = seed else {
+            return self;
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"mlxcel:vision-cache:cache-salt:v1");
+        hasher.update(seed.as_bytes());
+        match &self {
+            Self::Path(path) => {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                hasher.update([0u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            Self::Hash(digest) => {
+                hasher.update([1u8]);
+                hasher.update(digest);
+            }
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&hasher.finalize());
+        Self::Hash(out)
     }
 }
 
@@ -344,7 +382,17 @@ impl<V: CloneableFeatures> VisionFeatureCache<V> {
         if self.max_size == 0 {
             return None;
         }
-        let position = self.entries.iter().position(|(k, _)| k == key)?;
+        let position = self.entries.iter().position(|(k, _)| k == key);
+        // One line per lookup so an operator can see whether a repeated image
+        // skipped the vision tower. The key (and so any `cache_salt` seed it
+        // was derived from) is deliberately not printed.
+        tracing::debug!(
+            target: "mlxcel::vision_cache",
+            hit = position.is_some(),
+            entries = self.entries.len(),
+            "vision feature cache lookup"
+        );
+        let position = position?;
         // Remove-then-push keeps LRU order without reshuffling the middle.
         let entry = self.entries.remove(position)?;
         let clone = entry.1.deep_clone();
@@ -620,3 +668,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "feature_cache_salt_tests.rs"]
+mod salt_tests;
