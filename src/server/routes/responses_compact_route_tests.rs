@@ -321,6 +321,14 @@ async fn png_origin() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
 /// counts media on the "worker"; return the image fetches it made and the
 /// prompt of every count-only request it sent.
 async fn compact_two_image_history() -> (usize, Vec<String>, (usize, Vec<Option<usize>>)) {
+    compact_two_image_history_with(true).await
+}
+
+/// `scheduler_admission` false models a worker that cannot run the
+/// expanded-prompt check (a dedicated loop).
+async fn compact_two_image_history_with(
+    scheduler_admission: bool,
+) -> (usize, Vec<String>, (usize, Vec<Option<usize>>)) {
     let _private = crate::server::media_net::allow_private_media_urls_in_tests();
     let (url, hits, server) = png_origin().await;
     let (options_tx, options_rx) = mpsc::channel();
@@ -331,6 +339,9 @@ async fn compact_two_image_history() -> (usize, Vec<String>, (usize, Vec<Option<
         ModelProvider::media_expanding_for_route_tests_with_count_prompts(options_tx, 50, count_tx),
     );
     let batch_metrics = provider.batch_metrics().clone();
+    if !scheduler_admission {
+        batch_metrics.withdraw_prompt_admission_for_tests();
+    }
     let state = AppState::new(
         provider,
         ServerConfig::default(),
@@ -410,6 +421,21 @@ async fn media_compaction_does_not_count_the_summary_prompt_on_the_worker() {
             .iter()
             .all(|prompt| !prompt.contains(SUMMARY_INSTRUCTION)),
         "the summary prompt was counted on the worker: {counted:?}"
+    );
+}
+
+#[tokio::test]
+async fn media_summary_without_scheduler_admission_is_counted_not_checked() {
+    let (_, counted, (_, checks)) = compact_two_image_history_with(false).await;
+    assert!(
+        counted
+            .iter()
+            .any(|prompt| prompt.contains(SUMMARY_INSTRUCTION)),
+        "the summary prompt must be counted on the worker: {counted:?}"
+    );
+    assert!(
+        checks.iter().all(Option::is_none),
+        "no generation may carry an expanded check here: {checks:?}"
     );
 }
 
