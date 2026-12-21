@@ -28,8 +28,11 @@
 //! - [`dense_family`]: norm kind, block layout, query/key norm, RoPE layout
 //!   and tie default of the dense decoder families, plus OLMo's config
 //!   mapping and the NTK-alpha RoPE base.
+//! - [`expert_layout`]: per-expert MoE tensor names and the stacked
+//!   `switch_mlp` name they restack into.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
+//! - [`layout`]: depthwise conv orientation, from shapes alone.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
 //!   checks, the block-float scalar decoders, and the per-tensor quantization
 //!   plan.
@@ -37,11 +40,16 @@
 //!   `model.safetensors.index.json` files.
 //! - [`stop_tokens`]: per-family stop and chat turn-end tokens, resolved
 //!   through the checkpoint tokenizer.
+//! - [`tensor_names`]: per-family tensor-name roots (wrapper prefixes) and
+//!   the once-per-checkpoint root resolution.
 
 pub mod config;
 pub mod config_defaults;
 pub mod dense_family;
+pub mod expert_layout;
 pub mod falcon_h1_layout;
+pub mod layout;
 pub mod quant;
 pub mod shard;
 pub mod stop_tokens;
+pub mod tensor_names;

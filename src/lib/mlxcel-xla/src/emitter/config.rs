@@ -1024,7 +1024,7 @@ impl Config {
 
     /// Build a [`Config`] from a model's `config.json` text.
     ///
-    /// Scope: the dense architectures Llama, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
+    /// Scope: the dense architectures Llama, Mistral, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
     /// SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
     /// StableLM, StarCoder2, Granite, and MiniCPM (RMSNorm / LayerNorm variants,
     /// SwiGLU / GeGLU / dense MLP, GQA/MHA, tied or untied embeddings, optional q/k
@@ -2111,7 +2111,8 @@ impl Config {
     ///
     /// A Falcon-H1 config then adopts the muP contract of its checkpoint
     /// (raw Hugging Face or mlx-lm conversion), read from the `conv1d.weight`
-    /// shapes the recurrent cross-check already loads (#3806).
+    /// shapes the recurrent cross-check already loads (#3806), and a
+    /// gated-delta config the norm convention of its checkpoint (#4191).
     pub fn from_json(model_dir: &std::path::Path) -> Result<Self, String> {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
@@ -2125,6 +2126,8 @@ impl Config {
             super::falcon_h1_config::adopt_checkpoint_layout(&mut config, layout)
                 .map_err(|e| format!("{}: {e}", p.display()))?;
         }
+        // An mlx conversion of a gated-delta model has its norms pre-shifted.
+        super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
     }
 
@@ -2709,6 +2712,45 @@ mod tests {
             assert!(!config.tie_word_embeddings, "{wrapper}");
             assert_eq!(config.vocab, 32064, "{wrapper}");
         }
+    }
+
+    /// llava-v1.6-mistral-7b-4bit's `text_config` (#4191): the stated fields
+    /// win, the rest are the `MistralConfig` defaults.
+    #[test]
+    fn llava_next_mistral_text_config_resolves_mistral_defaults() {
+        let j = serde_json::json!({
+            "model_type": "llava_next",
+            "vision_config": {"model_type": "clip_vision_model"},
+            "text_config": {
+                "model_type": "mistral", "intermediate_size": 14336,
+                "max_position_embeddings": 32768, "num_key_value_heads": 8,
+                "rms_norm_eps": 1e-05, "rope_theta": 1000000.0,
+                "sliding_window": null, "vocab_size": 32064
+            }
+        })
+        .to_string();
+        let config = Config::from_json_str(&j).expect("llava-next mistral parses");
+        assert_eq!(config.hidden, 4096);
+        assert_eq!(config.n_layers, 32);
+        assert_eq!(config.n_q, 32);
+        assert_eq!(config.n_kv, 8);
+        assert_eq!(config.inter, 14336);
+        assert_eq!(config.vocab, 32064);
+        assert_eq!(config.rope_theta, 1_000_000.0);
+        assert!(!config.tie_word_embeddings);
+        assert!(!config.qkv_bias);
+    }
+
+    #[test]
+    fn mistral_with_a_sliding_window_is_refused_by_name() {
+        let j = serde_json::json!({
+            "model_type": "llava_next",
+            "vision_config": {"model_type": "clip_vision_model"},
+            "text_config": {"model_type": "mistral", "sliding_window": 4096}
+        })
+        .to_string();
+        let error = Config::from_json_str(&j).unwrap_err();
+        assert!(error.contains("sliding_window = 4096"), "{error}");
     }
 
     #[test]

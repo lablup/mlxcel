@@ -34,7 +34,7 @@ use crate::auxiliary::{
     AuxiliaryWeightStorage, IreeAuxiliaryModule,
 };
 use crate::emitter::{
-    Gemma3nAudioGraphWeightSpec, Gemma3nConfig, Precision, emit_gemma3n_audio_encode,
+    Gemma3nAudioGraphWeightSpec, Gemma3nConfig, Precision, QuantConfig, emit_gemma3n_audio_encode,
     emit_gemma3n_audio_merge_ple, gemma3n_audio_encoder_weights, gemma3n_audio_merge_weights,
 };
 use crate::iree::{cached_vmfb_path, compile_one_to, iree_compile_bin, target_flags};
@@ -302,8 +302,7 @@ fn decode_weight(
     tensors: &SafeTensors<'_>,
     checkpoint_name: &str,
     spec: &Gemma3nAudioGraphWeightSpec,
-    quant_bits: usize,
-    quant_group: usize,
+    quant: Option<&QuantConfig>,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<Vec<f32>, String> {
     let tensor = tensors
@@ -315,6 +314,13 @@ fn decode_weight(
         Dtype::F16 => (f16_to_f32(tensor.data()), tensor.shape().to_vec()),
         Dtype::F32 => (f32_le_to_f32(tensor.data()), tensor.shape().to_vec()),
         Dtype::U32 => {
+            let &QuantConfig {
+                bits: quant_bits,
+                group_size: quant_group,
+                ..
+            } = quant.ok_or_else(|| {
+                format!("weight {checkpoint_name} is U32 (quantized) but config.json has no `quantization`")
+            })?;
             let prefix = checkpoint_name
                 .strip_suffix(".weight")
                 .ok_or_else(|| format!("quantized tensor {checkpoint_name} is not a weight"))?;
@@ -377,6 +383,18 @@ fn decode_weight(
             ));
         }
     };
+    // A raw Hugging Face export stores the convs in the PyTorch orientation;
+    // move them to the MLX layout the graph declares (#4191).
+    let (values, shape) = if mlxcel_model_spec::layout::torch_conv_shape(&spec.shape)
+        .is_some_and(|t| t == shape)
+        && shape != spec.shape
+    {
+        let axes = mlxcel_model_spec::layout::torch_to_mlx_conv_axes(shape.len())
+            .expect("a conv shape has rank 3 or 4");
+        (permute_f32(&values, &shape, axes), spec.shape.clone())
+    } else {
+        (values, shape)
+    };
     if shape != spec.shape {
         return Err(format!(
             "weight {} has logical shape {shape:?}, expected {:?}",
@@ -385,6 +403,32 @@ fn decode_weight(
     }
     validate_finite_values(&format!("Gemma3n auxiliary weight {}", spec.name), &values)?;
     Ok(values)
+}
+
+/// Row-major `values` of `shape` with its axes permuted by `axes`
+/// (`out.shape[i] = shape[axes[i]]`).
+fn permute_f32(values: &[f32], shape: &[usize], axes: &[usize]) -> Vec<f32> {
+    let rank = shape.len();
+    let out_shape: Vec<usize> = axes.iter().map(|&a| shape[a]).collect();
+    let mut in_strides = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        in_strides[i] = in_strides[i + 1] * shape[i + 1];
+    }
+    let strides: Vec<usize> = axes.iter().map(|&a| in_strides[a]).collect();
+    let mut out = Vec::with_capacity(values.len());
+    let mut index = vec![0usize; rank];
+    for _ in 0..values.len() {
+        let offset: usize = index.iter().zip(&strides).map(|(i, s)| i * s).sum();
+        out.push(values[offset]);
+        for axis in (0..rank).rev() {
+            index[axis] += 1;
+            if index[axis] < out_shape[axis] {
+                break;
+            }
+            index[axis] = 0;
+        }
+    }
+    out
 }
 
 fn validate_finite_values(label: &str, values: &[f32]) -> Result<(), String> {
@@ -406,10 +450,12 @@ fn load_weights(
     text: &Gemma3nConfig,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<Vec<AuxiliaryWeight>, String> {
-    let quant = text
-        .quantization
-        .as_ref()
-        .ok_or_else(|| "Gemma3n audio runtime requires the pinned Q4 config".to_string())?;
+    // A raw Hugging Face export (gemma-3n-e4b-bf16) is unquantized; only an
+    // affine-packed tensor needs the quantization config (#4191).
+    let quant = text.quantization.as_ref();
+    // The audio towers sit under `model.` in the Hugging Face export and at
+    // the top level in mlx-vlm conversions; resolve the root once (#4191).
+    let root = crate::gemma3n_audio_weights::gemma3n_audio_root_of(model_dir)?;
     let mut loaded = (0..specs.len()).map(|_| None).collect::<Vec<_>>();
     for path in safetensor_files(model_dir)? {
         let file =
@@ -420,14 +466,20 @@ fn load_weights(
         let tensors = SafeTensors::deserialize(&mapping)
             .map_err(|error| format!("parse {}: {error}", path.display()))?;
         for (index, spec) in specs.iter().enumerate() {
-            let canonical = tensors.tensor(&spec.name).is_ok();
+            let rooted =
+                if spec.name.starts_with("audio_tower.") || spec.name.starts_with("embed_audio.") {
+                    root.name(&spec.name)
+                } else {
+                    spec.name.clone()
+                };
+            let canonical = tensors.tensor(&rooted).is_ok();
             let alias = checkpoint_alias(&spec.name);
             let repackaged = alias
                 .as_deref()
                 .is_some_and(|name| tensors.tensor(name).is_ok());
             let checkpoint_name = match (canonical, repackaged) {
                 (false, false) => continue,
-                (true, false) => spec.name.clone(),
+                (true, false) => rooted,
                 (false, true) => alias.expect("repackaged presence requires an alias"),
                 (true, true) => {
                     return Err(format!(
@@ -443,14 +495,7 @@ fn load_weights(
                     spec.name
                 ));
             }
-            let values = decode_weight(
-                &tensors,
-                &checkpoint_name,
-                spec,
-                quant.bits,
-                quant.group_size,
-                observer,
-            )?;
+            let values = decode_weight(&tensors, &checkpoint_name, spec, quant, observer)?;
             loaded[index] = Some(AuxiliaryWeight {
                 name: spec.name.clone(),
                 storage: AuxiliaryWeightStorage::Float32(values),

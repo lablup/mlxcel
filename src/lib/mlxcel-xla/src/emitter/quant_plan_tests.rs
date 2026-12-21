@@ -123,18 +123,70 @@ fn header_resolution_enforces_the_global_scale_flag() {
         (format!("{expert}.global_scale"), t("F32", &[64])),
         (format!("{dense}.scales"), t("U8", &[2048, 128])),
     ]);
-    let spec = resolve_header_tensor(quant.plan(), &header, expert, &[64, 1024, 256]).unwrap();
+    let spec =
+        resolve_header_tensor(quant.plan(), &header, expert, &[64, 1024, 256], None).unwrap();
     assert!(spec.global_scale && spec.mode == QuantMode::Nvfp4);
     assert!(
-        !resolve_header_tensor(quant.plan(), &header, dense, &[2048, 256])
+        !resolve_header_tensor(quant.plan(), &header, dense, &[2048, 256], None)
             .unwrap()
             .global_scale
     );
     // An undeclared sidecar is refused, as is a declared one that is missing.
     header.insert(format!("{dense}.global_scale"), t("F32", &[1]));
-    assert!(resolve_header_tensor(quant.plan(), &header, dense, &[2048, 256]).is_err());
+    assert!(resolve_header_tensor(quant.plan(), &header, dense, &[2048, 256], None).is_err());
     header.remove(&format!("{expert}.global_scale"));
-    assert!(resolve_header_tensor(quant.plan(), &header, expert, &[64, 1024, 256]).is_err());
+    assert!(resolve_header_tensor(quant.plan(), &header, expert, &[64, 1024, 256], None).is_err());
+}
+
+/// A stacked expert bank stored one tensor per expert, with its companions in
+/// the same per-expert form, resolves through the header as the loader
+/// restacks it (#4191), and a root-wrapped name resolves through its root.
+#[test]
+fn header_resolution_restacks_per_expert_tensors() {
+    let quant = parse_quantization(&json!({"quantization": {"bits": 4, "group_size": 64}}))
+        .unwrap()
+        .unwrap();
+    let t = |dtype: &str, shape: &[usize]| (dtype.to_string(), shape.to_vec());
+    let mut header = HashMap::new();
+    for e in 0..2 {
+        let p = format!("model.layers.0.mlp.experts.{e}.up_proj");
+        header.insert(format!("{p}.weight"), t("U32", &[1024, 256]));
+        header.insert(format!("{p}.scales"), t("BF16", &[1024, 32]));
+        header.insert(format!("{p}.biases"), t("BF16", &[1024, 32]));
+    }
+    let stacked = "model.layers.0.mlp.switch_mlp.up_proj.weight";
+    let (name, (dtype, shape)) = header_checkpoint_tensor(
+        &header,
+        crate::checkpoint_root::CheckpointRoot::IDENTITY,
+        stacked,
+        Some(2),
+    )
+    .unwrap()
+    .expect("the per-expert tensors restack");
+    assert_eq!((name.as_str(), dtype.as_str()), (stacked, "U32"));
+    assert_eq!(shape, [2, 1024, 256]);
+    let prefix = stacked.strip_suffix(".weight").unwrap();
+    let spec = resolve_header_tensor(quant.plan(), &header, prefix, &shape, Some(2)).unwrap();
+    assert_eq!(
+        (spec.mode, spec.bits, spec.group_size),
+        (QuantMode::Affine, 4, 64)
+    );
+    // A config expert count the checkpoint does not hold is refused by name.
+    assert!(
+        header_checkpoint_tensor(
+            &header,
+            crate::checkpoint_root::CheckpointRoot::IDENTITY,
+            stacked,
+            Some(3),
+        )
+        .is_err()
+    );
+    // Experts that disagree on shape cannot stack.
+    header.insert(
+        "model.layers.0.mlp.experts.1.up_proj.scales".to_string(),
+        t("BF16", &[1024, 16]),
+    );
+    assert!(resolve_header_tensor(quant.plan(), &header, prefix, &shape, Some(2)).is_err());
 }
 
 /// A uniform 3/5/6-bit export must leave the packed paths (the MoE bank takes
