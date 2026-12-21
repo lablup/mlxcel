@@ -47,7 +47,8 @@ pub(super) fn with_family_stop_ids(model_dir: &Path, declared: Vec<i32>) -> Vec<
 /// level nor `text_config` names a family with table entries.
 fn family_model_type(model_dir: &Path) -> Option<String> {
     let content = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    let config: serde_json::Value = super::parse_model_config(&content).ok()?;
+    let config: serde_json::Value =
+        serde_json::from_str(&crate::models::sanitize_config_json(&content)).ok()?;
     [Some(&config), config.get("text_config")]
         .into_iter()
         .flatten()

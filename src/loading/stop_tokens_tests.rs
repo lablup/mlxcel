@@ -43,6 +43,24 @@ fn gemma3_checkpoint_stops_at_end_of_turn() {
     assert_eq!(read_eos_token_ids(dir.path()), vec![1, 0, 106]);
 }
 
+/// A `config.json` with a non-standard float (`NaN`) still resolves the family
+/// turn-end ids: the family lookup parses the sanitized config.
+#[test]
+fn nan_in_config_json_keeps_the_family_stop_ids() {
+    let dir = checkpoint(&[
+        (
+            "config.json",
+            r#"{"model_type": "gemma3_text", "eos_token_id": 1, "logit_scale": NaN, "rope_scale": Infinity}"#,
+        ),
+        (
+            "tokenizer_config.json",
+            r#"{"eos_token": "<eos>", "added_tokens_decoder": {
+                "1": {"content": "<eos>"}, "106": {"content": "<end_of_turn>"}}}"#,
+        ),
+    ]);
+    assert_eq!(read_eos_token_ids(dir.path()), vec![1, 106]);
+}
+
 /// A VLM wrapper whose top-level `model_type` has no table entry falls back
 /// to `text_config.model_type`.
 #[test]
