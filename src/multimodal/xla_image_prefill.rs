@@ -36,17 +36,17 @@
 //! against the shape that was compiled (or pinned with
 //! `MLXCEL_XLA_CONTEXT_CAPACITY`). In particular the Qwen3-VL IREE vision
 //! tower is compiled for packed patch buckets of 16, 64, 256 and 512 patches,
-//! so an image (or a set of images) whose resized grid exceeds 512 patches,
-//! that is more than 128 merged image tokens with the 2x2 merge, is refused by
-//! the preprocessor with "exceeding qualified capacity 512" before any shape is
-//! compiled. Raising that bound needs a larger vision bucket, not a larger
-//! context shape. Youtu-VL's vision buckets top out at 256 patches instead,
-//! and its processor shrinks a larger image until it fits, so one image never
-//! expands past 64 tokens there. The Qwen2-VL and Qwen2.5-VL vision towers are
-//! compiled for packed patch buckets of 16, 64 and 256 patches
-//! (`QWEN2_VL_PATCH_BUCKETS`), so their images (summed across the request) are
-//! refused past 256 patches, 64 merged tokens, with "exceeding qualified
-//! capacity 256". A 224x224 image sits exactly at that cap.
+//! and the Qwen2-VL / Qwen2.5-VL towers for 16, 64 and 256
+//! (`QWEN2_VL_PATCH_BUCKETS`). Their host preprocessors cap the resize area at
+//! the largest bucket (issue #4192), so one image larger than that is
+//! downscaled to fit (at most 128 merged tokens on Qwen3-VL, 64 on Qwen2-VL;
+//! a 448x448 image resizes to 224x224 on Qwen2-VL) and the resize is logged
+//! once per request. Several images whose packed total still exceeds the bucket
+//! are refused by the preprocessor with "exceeding qualified capacity N"
+//! before any shape is compiled; raising that bound needs a larger vision
+//! bucket, not a larger context shape. Youtu-VL's vision buckets top out at
+//! 256 patches, and its processor likewise shrinks a larger image until it
+//! fits, so one image never expands past 64 tokens there.
 
 use image::DynamicImage;
 use mlxcel_core::session::PreparedPrefill;

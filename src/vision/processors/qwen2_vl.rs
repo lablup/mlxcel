@@ -39,6 +39,11 @@ pub struct Qwen2VLProcessor {
     pub video_min_frames: usize,
     pub video_max_frames: usize,
     resize_filter: FilterType,
+    /// Hard ceiling on the resized area, applied after the checkpoint bounds and
+    /// any `--image-min-tokens` / `--image-max-tokens` override. `None` on every
+    /// MLX path; set only by a backend whose vision graph has a fixed patch
+    /// capacity (the OpenXLA Qwen-VL towers, issue #4192).
+    capacity_max_pixels: Option<usize>,
 }
 
 /// Default lower pixel bound the Qwen2-VL processors are constructed with.
@@ -181,6 +186,7 @@ impl Qwen2VLProcessor {
             video_min_frames: DEFAULT_VIDEO_MIN_FRAMES,
             video_max_frames: DEFAULT_VIDEO_MAX_FRAMES,
             resize_filter: FilterType::Lanczos3,
+            capacity_max_pixels: None,
         }
     }
 
@@ -206,6 +212,7 @@ impl Qwen2VLProcessor {
             video_min_frames: DEFAULT_VIDEO_MIN_FRAMES,
             video_max_frames: DEFAULT_VIDEO_MAX_FRAMES,
             resize_filter: FilterType::Lanczos3,
+            capacity_max_pixels: None,
         }
     }
 
@@ -242,6 +249,37 @@ impl Qwen2VLProcessor {
         self
     }
 
+    /// Cap the resized area at `max_pixels` regardless of the checkpoint bounds
+    /// and of an operator token-budget override.
+    ///
+    /// Used by: the OpenXLA Qwen2-VL / Qwen2.5-VL / Qwen3-VL host
+    /// preprocessors, whose compiled vision graphs admit at most a fixed number
+    /// of patches, so an image larger than that is downscaled instead of being
+    /// refused (issue #4192). `smart_resize` then guarantees
+    /// `h * w <= max_pixels`, i.e. at most `max_pixels / patch_size^2` patches.
+    #[must_use]
+    pub fn with_capacity_max_pixels(mut self, max_pixels: usize) -> Self {
+        self.capacity_max_pixels = Some(max_pixels);
+        self
+    }
+
+    /// The capacity ceiling set by [`Self::with_capacity_max_pixels`], if any.
+    #[must_use]
+    pub fn capacity_max_pixels(&self) -> Option<usize> {
+        self.capacity_max_pixels
+    }
+
+    /// The `(height, width)` this processor would resize to without its
+    /// capacity ceiling, when the ceiling changed the result. `None` when no
+    /// ceiling is set or the image already fits it.
+    #[must_use]
+    pub fn capacity_resize(&self, orig_h: u32, orig_w: u32) -> Option<((u32, u32), (u32, u32))> {
+        self.capacity_max_pixels?;
+        let capped = self.smart_resize(orig_h, orig_w);
+        let uncapped = self.smart_resize_with_cap(orig_h, orig_w, None);
+        (capped != uncapped).then_some((uncapped, capped))
+    }
+
     /// The image resampler this processor resizes with.
     #[must_use]
     pub fn resize_filter(&self) -> FilterType {
@@ -271,6 +309,11 @@ impl Qwen2VLProcessor {
     /// Qwen3-Omni, GLM-4V, GLM-4V-MoE, GLM-OCR, ColQwen2.5, Qwen3.8-Flash-Next.
     #[must_use]
     pub(crate) fn effective_pixel_bounds(&self) -> (usize, usize) {
+        Self::cap_pixel_bounds(self.override_pixel_bounds(), self.capacity_max_pixels)
+    }
+
+    /// The checkpoint bounds, or the operator override that replaces them.
+    fn override_pixel_bounds(&self) -> (usize, usize) {
         crate::vision::image_token_overrides::resolve_pixel_bounds(
             self.patch_size,
             self.spatial_merge_size,
@@ -278,11 +321,29 @@ impl Qwen2VLProcessor {
             self.max_pixels,
         )
     }
+
+    /// Clamp both bounds to the capacity ceiling, so neither the checkpoint's
+    /// `max_pixels` nor an override (which replaces the declared bounds) can
+    /// resize past it, and a `min_pixels` above it cannot force an upscale
+    /// past it.
+    fn cap_pixel_bounds(
+        (min_pixels, max_pixels): (usize, usize),
+        cap: Option<usize>,
+    ) -> (usize, usize) {
+        match cap {
+            Some(cap) => (min_pixels.min(cap), max_pixels.min(cap)),
+            None => (min_pixels, max_pixels),
+        }
+    }
     /// Compute target size that satisfies constraints
     /// Returns (height, width) padded to multiples of factor
     pub(crate) fn smart_resize(&self, orig_h: u32, orig_w: u32) -> (u32, u32) {
+        self.smart_resize_with_cap(orig_h, orig_w, self.capacity_max_pixels)
+    }
+
+    fn smart_resize_with_cap(&self, orig_h: u32, orig_w: u32, cap: Option<usize>) -> (u32, u32) {
         let factor = (self.patch_size * self.spatial_merge_size) as u64; // 28
-        let (min_pixels, max_pixels) = self.effective_pixel_bounds();
+        let (min_pixels, max_pixels) = Self::cap_pixel_bounds(self.override_pixel_bounds(), cap);
         let (min_pixels, max_pixels) = (min_pixels as u64, max_pixels as u64);
         let area = |h: u64, w: u64| h.saturating_mul(w);
         // The reference's `round(height / factor) * factor` has no floor: a
@@ -325,7 +386,12 @@ impl Qwen2VLProcessor {
         // short side can clamp to one `factor` with the area still over the
         // cap (after either branch); trim the long side so
         // `max_image_tokens` still holds.
-        if area(h, w) > max_pixels && orig_h.max(orig_w) / orig_h.min(orig_w) > 200.0 {
+        // A capacity ceiling is a hard limit, not the reference's soft cap: a
+        // thin image whose short side snapped up to one `factor` is trimmed on
+        // its long side at any aspect ratio.
+        if area(h, w) > max_pixels
+            && (cap.is_some() || orig_h.max(orig_w) / orig_h.min(orig_w) > 200.0)
+        {
             if h <= w {
                 w = (max_pixels / h / factor).max(1) * factor;
             } else {
@@ -872,5 +938,46 @@ mod tests {
             assert_eq!((rh % 28, rw % 28), (0, 0), "{h}x{w}");
             assert!((rh as usize) * (rw as usize) <= cap, "{h}x{w} -> {rh}x{rw}");
         }
+    }
+
+    /// Issue #4192: the OpenXLA capacity ceiling is applied after the
+    /// `--image-min-tokens` / `--image-max-tokens` override, which replaces
+    /// the declared bounds, so an override larger than the ceiling is still
+    /// capped, and a `min_pixels` above it cannot upscale past it.
+    #[test]
+    fn capacity_cap_holds_against_a_larger_override() {
+        let cap = 256 * 14 * 14;
+        let over = crate::vision::image_token_overrides::ImageTokenOverride::from_bounds(
+            Some(2048),
+            Some(16384),
+        )
+        .expect("both halves requested");
+        let bounds = over.apply(14, 2, DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS);
+        assert!(bounds.0 > cap && bounds.1 > cap, "{bounds:?}");
+        assert_eq!(
+            Qwen2VLProcessor::cap_pixel_bounds(bounds, Some(cap)),
+            (cap, cap)
+        );
+        assert_eq!(Qwen2VLProcessor::cap_pixel_bounds(bounds, None), bounds);
+
+        let capped = Qwen2VLProcessor::new(14, 2, 2)
+            .with_pixel_bounds(bounds.0, bounds.1)
+            .with_capacity_max_pixels(cap);
+        for (h, w) in [(64, 64), (100, 37), (448, 448), (3000, 1000), (50, 9000)] {
+            let (rh, rw) = capped.smart_resize(h, w);
+            assert_eq!((rh % 28, rw % 28), (0, 0), "{h}x{w}");
+            assert!((rh as usize) * (rw as usize) <= cap, "{h}x{w} -> {rh}x{rw}");
+        }
+        assert_eq!(
+            capped.capacity_resize(448, 448),
+            Some(((1288, 1288), (224, 224)))
+        );
+
+        // Without the ceiling (every MLX path) the same bounds resize as before.
+        let uncapped = Qwen2VLProcessor::new(14, 2, 2).with_pixel_bounds(bounds.0, bounds.1);
+        assert_eq!(uncapped.capacity_max_pixels(), None);
+        assert_eq!(uncapped.capacity_resize(448, 448), None);
+        let (rh, rw) = uncapped.smart_resize(448, 448);
+        assert!((rh as usize) * (rw as usize) > cap);
     }
 }
