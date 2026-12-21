@@ -351,7 +351,7 @@ impl MuseLinear {
 
     /// The projection of an input [`Self::prepare_input`] already prepared.
     pub fn forward_prepared(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = self.inner.forward(x);
+        let y = verify_rows::forward_in_row_chunks(&self.inner, x);
         match self.output {
             LinearOutput::Native => y,
             LinearOutput::Bf16 => mlxcel_core::astype(&y, BFLOAT16),
@@ -374,6 +374,10 @@ impl MuseLinear {
         &self.inner
     }
 }
+
+/// Row-chunked projections for verify blocks (issue #4172).
+#[path = "muse_glimmer_verify_products.rs"]
+pub(crate) mod verify_rows;
 
 #[cfg(test)]
 #[path = "muse_glimmer_numerics_tests.rs"]

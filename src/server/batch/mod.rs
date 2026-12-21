@@ -30,6 +30,7 @@ mod active;
 /// DFlash / DSpark target contract shared by the B = 1 and batched DFlash
 /// bursts (issue #1339): `DFlashTargetModel`, its per-family impls and the
 /// generic target drivers.
+pub(crate) mod dflash_batched_width;
 pub(crate) mod dflash_target;
 /// The server side of the shared post-sample finish step (#2168): the
 /// `FinishHooks` over a sequence and the `FinishCause` to `FinishReason` map.

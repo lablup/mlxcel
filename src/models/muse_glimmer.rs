@@ -50,6 +50,7 @@ use super::muse_glimmer_numerics::{MuseLinear, MuseNumerics};
 /// model fields without widening their visibility.
 #[path = "muse_glimmer_speculative.rs"]
 mod speculative;
+pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
 
 /// Batched (B > 1) DFlash target hooks (issue #4132): per-row prefill into
@@ -650,3 +651,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "muse_glimmer_speculative_tests.rs"]
 mod speculative_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_verify_rows_tests.rs"]
+mod verify_rows_tests;

@@ -18,8 +18,15 @@ use super::muse_glimmer_kv_modes::rotary_groups_contiguous;
 use super::muse_glimmer_numerics::{
     MuseLinear, MuseNumerics, fractional_q4_qdq, fractional_q4_qdq_rotary_halves, swiglu_fp32,
 };
+use super::speculative_verify_attention::attend_verify_rows;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// Widest verify block the row-wise attention serves. Every DFlash width the
+/// Glimmer drafters run at (the assistant's 4 rows, DFlash2's default 8 and
+/// operator widths to 16) fits; a wider block is a prompt chunk, never a
+/// verify, and keeps the fused kernel rather than one attention per row.
+const MAX_ROW_WISE_VERIFY: i32 = 32;
 
 pub struct MuseRmsNorm {
     weight: Option<UniquePtr<MlxArray>>,
@@ -148,6 +155,7 @@ impl MuseGlimmerAttention {
         x: &MlxArray,
         cache: &mut C,
         mask: Option<&MlxArray>,
+        verify: bool,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -238,7 +246,7 @@ impl MuseGlimmerAttention {
         let attn_out = match cache.in_place_kv(l).filter(|_| mask.is_none()) {
             Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
             None => {
-                let out = self.fetch_and_attend(&q, k, v, cache, mask);
+                let out = self.fetch_and_attend(&q, k, v, cache, mask, verify);
                 if q4 && l > mlxcel_core::cache::Q4_ATTENTION_MAX_QUERY {
                     // A Q4 prefill chunk attends over a dequantized copy of
                     // the window. Lazily, the copies of every global layer
@@ -263,7 +271,11 @@ impl MuseGlimmerAttention {
 
     /// Append to the cache, fetch its window and run the fused SDPA: causal
     /// (windowed on a sliding layer) without a mask, the masked kernel with
-    /// one.
+    /// one. A speculative verify block (`verify`, more than one row, no
+    /// mask) instead attends row by row through
+    /// [`attend_verify_rows`], each row over exactly the keys, in exactly
+    /// the physical order, its single-token decode step reduces over, so the
+    /// block's logits equal the decode chain's byte for byte (issue #4172).
     fn fetch_and_attend<C: MuseLayerCache>(
         &self,
         q: &MlxArray,
@@ -271,8 +283,25 @@ impl MuseGlimmerAttention {
         v: UniquePtr<MlxArray>,
         cache: &mut C,
         mask: Option<&MlxArray>,
+        verify: bool,
     ) -> UniquePtr<MlxArray> {
+        let ring_cursor = cache.speculative_ring_cursor();
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+        let query_len = mlxcel_core::array_shape(q)[2];
+        if verify
+            && mask.is_none()
+            && (2..=MAX_ROW_WISE_VERIFY).contains(&query_len)
+            && let Some(rows) = attend_verify_rows(
+                q,
+                &cache_k,
+                &cache_v,
+                self.scale,
+                self.sliding_window,
+                ring_cursor,
+            )
+        {
+            return rows;
+        }
         if mask.is_none() {
             mlxcel_core::causal_attention(
                 q,
@@ -454,9 +483,22 @@ impl MuseGlimmerDecoderLayer {
         cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_verify(x, cache, mask, false)
+    }
+
+    /// [`Self::forward`], with `verify` set for a DFlash verify block: the
+    /// attention step then runs each query row as its own decode-shaped
+    /// attention (issue #4172). Prefill and decode pass `false`.
+    pub(crate) fn forward_with_verify<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+        verify: bool,
+    ) -> UniquePtr<MlxArray> {
         let residual = mlxcel_core::copy(x);
         let h = self.input_layernorm.forward(x);
-        let h = self.self_attn.forward(&h, cache, mask);
+        let h = self.self_attn.forward(&h, cache, mask, verify);
         let h = self.post_attention_layernorm.forward(&h);
         let h = mlxcel_core::add(&residual, &h);
 

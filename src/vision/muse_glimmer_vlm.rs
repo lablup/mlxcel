@@ -411,6 +411,20 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         )
     }
 
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        SpeculativeTarget::prefill_forward_with_capture_layers(
+            &self.text,
+            verify_input,
+            caches,
+            capture_layer_ids,
+        )
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],

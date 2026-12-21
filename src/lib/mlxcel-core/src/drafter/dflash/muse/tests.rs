@@ -579,3 +579,21 @@ fn batched_draft_fails_the_batch_on_a_non_finite_score() {
     assert!(text.contains("non-finite"), "{text}");
     assert!(text.contains("[1]"), "{text}");
 }
+
+/// Issue #4172 item 3: a greedy batched draft round evaluates its
+/// finiteness flags and its draft tokens together, one GPU sync per round.
+#[test]
+fn batched_greedy_draft_round_materializes_once() {
+    let target = StubTarget::muse();
+    let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+    drafter.bind(&target).expect("bind");
+    let width = (TARGET_LAYERS * HIDDEN) as i32;
+    let stacked =
+        crate::ops::concatenate(&varied(&[1, 3, width], 5), &varied(&[1, 3, width], 11), 0);
+    let before = super::batched::MATERIALIZATIONS.with(std::cell::Cell::get);
+    drafter
+        .draft_block_batched(&[1, 2], Some(&stacked), 4, &greedy())
+        .expect("batched draft");
+    let after = super::batched::MATERIALIZATIONS.with(std::cell::Cell::get);
+    assert_eq!(after - before, 1, "one evaluation per greedy draft round");
+}

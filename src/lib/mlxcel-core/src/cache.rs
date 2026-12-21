@@ -6032,6 +6032,28 @@ impl RotatingKVCache {
         })
     }
 
+    /// Re-anchor [`Self::speculative_ring_cursor`] after a multi-row append
+    /// that classic decode also makes as one block: a prompt prefill, not a
+    /// verify block. The unbuffered reference cache stores such a block in
+    /// chronological order, so its next write slot is the block's end while
+    /// the window has room and slot 0 once it is full or oversized, which is
+    /// what [`Self::enable_speculative_buffer`] derives for a cache armed
+    /// after its prefill. A cache armed before its prefill would otherwise
+    /// carry the empty-cache anchor forward as if every prompt row had been
+    /// decoded one at a time (issue #4172). A no-op on an unarmed cache.
+    ///
+    /// Used by: the Muse Glimmer speculative prefill.
+    pub fn reanchor_speculative_ring_after_prefill(&mut self) {
+        if self.speculative_ring_origin.is_some() && self.max_size > 0 {
+            let cursor = if self.offset < self.max_size {
+                self.offset
+            } else {
+                0
+            };
+            self.speculative_ring_origin = Some((self.offset, cursor));
+        }
+    }
+
     /// Internal write position in the ring buffer.
     ///
     /// Mirrors Python `mlx_lm.models.cache.RotatingKVCache._idx`. Used by the
