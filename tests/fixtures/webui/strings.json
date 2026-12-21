@@ -4879,6 +4879,12 @@
       "test_id": "settings-startup-kv-cache-mode-values-fp8-e4m3"
     },
     {
+      "key": "settings.startup.kv_cache_mode.values.q4",
+      "en": "4-bit groups of 32 (Muse Glimmer)",
+      "ko": "32개 단위 4비트(Muse Glimmer)",
+      "test_id": "settings-startup-kv-cache-mode-values-q4"
+    },
+    {
       "key": "settings.startup.batch_kv_quant.scheme.values.uniform",
       "en": "Uniform (affine)",
       "ko": "균일(아핀)",
