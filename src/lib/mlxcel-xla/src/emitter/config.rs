@@ -1400,10 +1400,16 @@ impl Config {
                 if model_type == Some("minicpm") {
                     tie_default = false;
                 }
-                // MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`):
-                // some MiniCPM checkpoints ship as `model_type = "llama"` but keep
-                // these fields, so detect them by presence rather than model_type.
-                if let Some(se) = of("scale_emb") {
+                // MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`)
+                // apply to `model_type = "minicpm"` only. The "llama-format"
+                // MiniCPM conversions (`LlamaForCausalLM`, `model_type = "llama"`)
+                // fold the scalars into the weights and keep the fields as
+                // leftovers that Transformers' Llama and the MLX Llama ignore;
+                // applying them again scaled the hidden state twice, and
+                // minicpm-2b-sft-4bit-llama-format-mlx decoded `>` forever (#4190).
+                if model_type == Some("minicpm")
+                    && let Some(se) = of("scale_emb")
+                {
                     embedding_multiplier = Some(se as f32);
                     if let Some(sd) = of("scale_depth") {
                         residual_multiplier = Some((sd / (n_layers as f64).sqrt()) as f32);

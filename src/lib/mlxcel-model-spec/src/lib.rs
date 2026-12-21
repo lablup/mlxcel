@@ -32,9 +32,12 @@
 //!   plan.
 //! - [`shard`]: the shard file-name rule for untrusted
 //!   `model.safetensors.index.json` files.
+//! - [`stop_tokens`]: per-family stop and chat turn-end tokens, resolved
+//!   through the checkpoint tokenizer.
 
 pub mod config;
 pub mod config_defaults;
 pub mod falcon_h1_layout;
 pub mod quant;
 pub mod shard;
+pub mod stop_tokens;

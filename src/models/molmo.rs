@@ -633,8 +633,8 @@ impl LanguageModel for MolmoModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Molmo-7B uses the Qwen2 tokenizer: <|endoftext|>, <|im_end|>.
-        vec![151643, 151645]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("molmo")
     }
 }
 
