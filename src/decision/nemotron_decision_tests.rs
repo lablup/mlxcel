@@ -332,7 +332,6 @@ fn option_question_and_length_limits_are_400s() {
     );
     assert_eq!(short.read_limit, 64);
     assert_eq!(prompter.read_limit, 131_072);
-    assert!(MAX_REQUEST_TOKENS >= 32 * 131_072);
 }
 
 /// The request-level bound stops a request whose reads together exceed
@@ -354,7 +353,10 @@ fn request_token_bound_is_a_400() {
     let message = invalid_message(
         prompter.reads(Some(&state), &validated(&state, &Value::Object(questions))),
     );
-    assert!(message.contains("tokens in total"), "{message}");
+    assert!(
+        message.contains(&format!("more than {MAX_REQUEST_TOKENS} tokens in total")),
+        "{message}"
+    );
 }
 
 /// The shared-contract answers and the reference confidence, from the

@@ -55,6 +55,7 @@ const MARK_END: char = '\u{F0001}';
 /// worker. 2^22 still reads 32 questions over a full state. Not a reference
 /// limit; see `docs/decisions.md`.
 pub(crate) const MAX_REQUEST_TOKENS: usize = 1 << 22;
+const _: () = assert!(MAX_REQUEST_TOKENS >= 32 * 131_072);
 
 fn invalid(message: impl Into<String>) -> DecisionError {
     DecisionError::InvalidInput(message.into())
