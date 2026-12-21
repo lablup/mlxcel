@@ -30,9 +30,8 @@ use super::chat_template::ChatTemplateProcessor;
 use super::chat_template_kwargs::{
     ChatTemplateKwargs, extract_request_kwargs, merge_server_and_request,
 };
-use super::routes::chat::{extract_reasoning_content, is_prompt_primed_open_thinking};
-use super::tool_calls::stream_filter::StreamFilter;
-use super::tool_calls::{ToolCallFormat, parse_tool_calls_with_context};
+use super::routes::chat::{self, is_prompt_primed_open_thinking};
+use super::tool_calls::{ReplyFilterConfig, parse_tool_calls_with_context};
 use super::types::request::{FunctionDefinition, Tool};
 
 const TEMPLATE: &str = include_str!("../../tests/fixtures/nemotron_cascade3/chat_template.jinja");
@@ -282,10 +281,8 @@ fn cascade3_tool_call_format_is_auto_detected() {
         processor.tool_call_parser_name(None).as_deref(),
         Some("mlxcel")
     );
-    assert_eq!(
-        processor.resolve_tool_call_format(Some(ToolCallFormat::Hermes)),
-        Some(ToolCallFormat::Hermes)
-    );
+    assert_eq!(processor.resolve_tool_call_format(None), None);
+    assert_eq!(processor.forced_tool_call_format(), None);
 }
 
 #[derive(Debug, PartialEq)]
@@ -307,26 +304,31 @@ fn calls_of(parsed: &[super::tool_calls::ParsedToolCall]) -> Vec<(String, Value)
         .collect()
 }
 
-/// The non-streamed route: content and calls from the parser, reasoning from
-/// the filter replay.
+/// The non-streamed chat route: `shape_tool_chat_reply`, the function the
+/// route calls for a tools request, with the default `deepseek` reasoning
+/// format.
 fn non_streamed(raw: &str, primed: bool) -> Reply {
     let tools = tools();
-    let parsed = parse_tool_calls_with_context(raw, Some(&tools), primed);
+    let (shaped, parsed) = chat::shape_tool_chat_reply(
+        raw,
+        Some(&tools),
+        primed,
+        false,
+        crate::server::ReasoningFormat::DeepSeek,
+    );
     Reply {
-        content: parsed.content,
-        reasoning: extract_reasoning_content(raw, primed).unwrap_or_default(),
+        content: shaped.content,
+        reasoning: shaped.reasoning_content.unwrap_or_default(),
         calls: calls_of(&parsed.tool_calls),
     }
 }
 
-/// The streaming route, fed in `width`-byte pieces: deltas from the filter,
-/// calls from the end-of-stream parse.
+/// The streaming route, fed in `width`-byte pieces: deltas from the filter
+/// the route builds (`ReplyFilterConfig::stream_filter`, which also reads bare
+/// `<function=` blocks), calls from the end-of-stream parse.
 fn streamed(raw: &str, primed: bool, width: usize) -> Reply {
-    let mut filter = if primed {
-        StreamFilter::new_primed_open_thinking()
-    } else {
-        StreamFilter::new()
-    };
+    let tools = tools();
+    let mut filter = ReplyFilterConfig::new(Some(&tools), primed).stream_filter();
     let (mut content, mut reasoning) = (String::new(), String::new());
     let mut start = 0;
     while start < raw.len() {
@@ -342,7 +344,6 @@ fn streamed(raw: &str, primed: bool, width: usize) -> Reply {
     let out = filter.flush();
     content.push_str(out.content.as_deref().unwrap_or(""));
     reasoning.push_str(out.reasoning.as_deref().unwrap_or(""));
-    let tools = tools();
     let parsed = parse_tool_calls_with_context(raw, Some(&tools), primed);
     Reply {
         content,
@@ -351,21 +352,13 @@ fn streamed(raw: &str, primed: bool, width: usize) -> Reply {
     }
 }
 
+/// Both routes under several chunkings must give the client the same
+/// content, reasoning and calls, byte for byte.
 fn both_paths(raw: &str, primed: bool) -> Reply {
     let reply = non_streamed(raw, primed);
     for width in [1, 5, 17, raw.len().max(1)] {
         let streamed = streamed(raw, primed, width);
-        assert_eq!(
-            streamed.content.trim(),
-            reply.content.trim(),
-            "width {width}"
-        );
-        assert_eq!(
-            streamed.reasoning.trim(),
-            reply.reasoning.trim(),
-            "width {width}"
-        );
-        assert_eq!(streamed.calls, reply.calls, "width {width}");
+        assert_eq!(streamed, reply, "width {width}");
     }
     reply
 }
@@ -385,13 +378,20 @@ fn cascade3_prompt_primed_reply_splits_reasoning_from_content() {
 }
 
 /// An instruct-mode reply (`<think></think>` already closed in the prompt):
-/// no reasoning, and no stray `</think>` in the content.
+/// no reasoning, and a stray `</think>` the model might still write does not
+/// reach the content.
 #[test]
 fn cascade3_instruct_reply_has_clean_content_and_no_reasoning() {
-    let reply = both_paths("17 * 23 = 391.", false);
-    assert_eq!(reply.reasoning, "");
-    assert_eq!(reply.content.trim(), "17 * 23 = 391.");
-    assert!(!reply.content.contains("</think>"));
+    for raw in [
+        "17 * 23 = 391.",
+        "</think>17 * 23 = 391.",
+        "\n</think>\n17 * 23 = 391.",
+    ] {
+        let reply = both_paths(raw, false);
+        assert_eq!(reply.reasoning, "", "{raw:?}");
+        assert_eq!(reply.content, "17 * 23 = 391.", "{raw:?}");
+        assert!(reply.calls.is_empty(), "{raw:?}");
+    }
 }
 
 /// Two calls, the first with two parameters, emitted after the reasoning

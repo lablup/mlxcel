@@ -53,6 +53,11 @@ fn model_dir() -> Option<std::path::PathBuf> {
     if dir.join("config.json").exists() {
         Some(dir)
     } else {
+        assert!(
+            !std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0"),
+            "MLXCEL_REQUIRE_MODELS is set but {} has no config.json",
+            dir.display()
+        );
         eprintln!(
             "Skipping: Cascade-3 checkpoint not found at {}",
             dir.display()
@@ -90,7 +95,8 @@ fn cascade3_eos_set_contains_im_end_and_eos() {
 
 /// Cascade-3 drops Nano's `mamba_ssm_cache_dtype: "float32"`, and the 4-bit
 /// pack ships `A_log` in bf16 where Nano's ships f32. The recurrent state must
-/// still be carried in float32 after a chunked prefill and after a decode step.
+/// still be carried in float32 after a prefill that spans several 128-token
+/// SSD chunks (300 tokens) and after a decode step.
 #[test]
 fn cascade3_ssm_state_is_float32_after_prefill_and_decode() {
     let Some(dir) = model_dir() else { return };
@@ -101,7 +107,7 @@ fn cascade3_ssm_state_is_float32_after_prefill_and_decode() {
     assert_eq!(config.effective_time_step_limit(), (0.0, f32::INFINITY));
     assert_eq!(config.max_position_embeddings, Some(1_048_576));
 
-    // Longer than one 128-token SSD chunk, with a partial tail.
+    // Three 128-token SSD chunks, the last one partial.
     let prompt: Vec<i32> = (0..300).map(|i| 1000 + (i * 37) % 20000).collect();
     let mut caches = model.make_caches();
     let input = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
@@ -158,9 +164,9 @@ fn greedy(
     (tokens, text)
 }
 
-/// Greedy decode through the generic loader the CLI uses: instruct mode
-/// answers directly and stops on `<|im_end|>`; thinking mode reasons, closes
-/// `</think>` and then answers.
+/// Greedy decode through the generic loader the CLI uses, stopping on the
+/// checkpoint's EOS set: instruct mode answers directly and stops before the
+/// cap; thinking mode reasons, closes `</think>`, answers and stops.
 #[test]
 fn cascade3_greedy_chat_is_coherent_in_both_modes() {
     let Some(dir) = model_dir() else { return };
