@@ -15,7 +15,9 @@
 //! Added-token matching for the SentencePiece backend (#1758).
 //!
 //! The checkpoints that ship only `tokenizer.model` (IQuest-Coder, Baichuan-M1,
-//! ERNIE-4.5, InternLM3, TeleChat3) declare slow-only `transformers` tokenizer
+//! ERNIE-4.5, InternLM3, TeleChat3), and the ones whose `tokenizer.model` wins
+//! over a lossy `tokenizer.json` (`SP_CLASSES_PREFERRING_TOKENIZER_MODEL`, the
+//! ERNIE-4.5 0.3B conversion), declare slow-only `transformers` tokenizer
 //! classes, and every `added_tokens_decoder` entry is an `AddedToken` in their
 //! added vocabulary whether or not it is `special`.
 //! `PreTrainedTokenizer.tokenize` splits the input on all of them with a trie
