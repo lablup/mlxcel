@@ -377,7 +377,16 @@ GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), Grani
 - GraniteMoE reuses the dense Granite arm (the four multipliers) and routes with the renormalized softmax top-k. Its fused `input_linear` `[E, 2I, H]` bank is split at upload by `WeightSpec::ExpertRows` with the rows of `mlxcel_model_spec::fused_gate_up`, the same rule the MLX sanitizer uses. XLA refuses every quantized GraniteMoE checkpoint, including `mlx_lm.convert` `switch_mlp` exports, which MLX accepts; supporting those is a follow-up.
 - Qwen3.5-MoE is the Qwen3.5 VLM wrapper over the GatedDeltaNet hybrid with a gated shared expert; an all-MoE text config needs no dense `intermediate_size`.
 
-Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer), DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) and gpt-oss (attention sinks, clamped SwiGLU, #4198) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe}-tiny`.
+Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer) and DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe,gpt-oss}-tiny`.
+
+### gpt-oss (issue #4198)
+
+gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the YaRN tables of #4195 and the per-tensor quantization plan of #4193 (mxfp4 experts beside affine attention, router and embedding overrides). The backend-neutral facts (the SwiGLU `alpha` 1.702, the default `swiglu_limit` 7.0, the tensor names and the `layer_types` schedule) live in `mlxcel_model_spec::gpt_oss`, which the MLX model reads too.
+
+- **Attention sinks** (`Config::attn_sinks`). Each attention layer takes its `self_attn.sinks` `[n_q]` logits, and the shared attention core's softmax adds `exp(sink - m)` to the denominator with `m = max(max_k s_k, sink)`, which is `softmax([scores, sink])` with the sink column dropped. The one helper (`attention_probs`) serves the single-token decode, the ragged decode and prefill; `AttnLayout::sink_logits` maps query head `h = kv * g + j` onto each graph's score layout. The superseded uniform batched decode keeps its own attention and refuses a sink config.
+- **Clamped SwiGLU experts** (`ExpertAct::ClampedSwiGlu { limit, alpha }`, `MoeConfig::expert_bias`). `g = min(gate, limit)`, `u = clamp(up, -limit, limit)`, `out = (g * sigmoid(alpha * g)) * (u + 1)`. `moe::expert_activation` is the single activation of the masked-dense bank, both packed dispatches and the shared expert. The router bias `[E]` is added to the logits, and the stacked `gate_proj` / `up_proj` / `down_proj` biases are added per expert (gathered by expert id on the packed decode, sliced per chunk on packed prefill).
+- Routing is the renormalized softmax top-k (the softmax of the selected biased logits). The layers alternate sliding (window `sliding_window`) and full attention as `layer_types` declares; a schedule other than that alternation, or all full, is refused by name until the per-layer attention table is shared.
+- The packed expert bank runs the affine formula only, so an mxfp4 expert bank (gpt-oss-20b) is dequantized at load to f32, about 71 GiB for the 20B model's 24 layers; an affine bank (gpt-oss-120b-4bit) stays packed. Keeping an mxfp4 bank packed is a follow-up.
 
 ### LLaVA independent reference gate
 

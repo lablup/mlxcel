@@ -363,3 +363,34 @@ fn clamped_swiglu_matches_hand_values() {
         assert!((p[i] - want).abs() <= 1e-6 * want.abs().max(1.0), "{i}");
     }
 }
+
+/// An affine-quantized bank stays packed (gpt-oss-120b-4bit): the expert
+/// biases are gathered by expert id on the decode graphs and sliced per
+/// chunk on prefill, beside the packed weights.
+#[test]
+fn packed_bank_adds_the_expert_biases_in_both_dispatches() {
+    let mut v: serde_json::Value = serde_json::from_str(TINY).unwrap();
+    v["hidden_size"] = 64.into();
+    v["intermediate_size"] = 64.into();
+    v["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
+    let mut c = Config::from_json_str(&v.to_string()).unwrap();
+    assert!(c.supports_packed_experts());
+    c.packed_experts = true;
+    let bias = "tensor<4x64xf32>";
+    let decode = emit_decode(&c, false);
+    let ragged = emit_decode_ragged(&c, 2, false).unwrap();
+    for (kind, g) in [("decode", &decode), ("ragged", &ragged)] {
+        let gathers = g
+            .lines()
+            .filter(|l| l.contains("stablehlo.gather") && l.contains(&format!("({bias}")))
+            .count();
+        // gate, up and down biases (all [4, 64] here) in each of two layers.
+        assert_eq!(gathers, 6, "{kind}: bias rows gathered by expert id");
+    }
+    let prefill = emit_prefill(&c, false);
+    let slices = prefill
+        .lines()
+        .filter(|l| l.contains("stablehlo.slice") && l.contains(&format!("({bias})")))
+        .count();
+    assert!(slices >= 6, "prefill slices the bias per chunk: {slices}");
+}
