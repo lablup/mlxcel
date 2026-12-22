@@ -23,7 +23,12 @@
 //!
 //! Integer and boolean values (Llama 4's position masks and query scale,
 //! issue #4201) are held as f32 too: `i32` values are exact below 2^24, an
-//! `i32` divide truncates, and a predicate is 1.0 or 0.0.
+//! `i32` divide truncates, and a predicate is 1.0 or 0.0. A `convert` keeps the
+//! f32 value, so an f16 or bf16 graph is evaluated without its rounding.
+//!
+//! The contraction, slicing and cache-update ops (issue #4251) cover a whole
+//! dense decode graph: bind its arguments, and its KV cache globals with
+//! [`Eval::bind_global`], and read the logits.
 
 use std::collections::HashMap;
 
@@ -94,6 +99,76 @@ fn list(after: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The integer list after `key` (`contracting_dims = [1] x [2]` has two).
+fn lists(rest: &str, key: &str) -> [Vec<usize>; 2] {
+    let Some((_, after)) = rest.split_once(key) else {
+        return [vec![], vec![]];
+    };
+    let (lhs, rhs) = after.split_once(" x ").expect("two dimension lists");
+    [list(lhs), list(rhs)]
+}
+
+/// The row-major data of a `dense<"0x...">` f32 blob.
+fn blob(hex: &str) -> Vec<f32> {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("a hex byte"))
+        .collect();
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+/// `lhs` times `rhs` over `batch` and `contract`, with `dot_general`'s result
+/// order: the batch axes, then the free axes of `lhs`, then those of `rhs`.
+fn dot_general(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    batch: &[Vec<usize>; 2],
+    contract: &[Vec<usize>; 2],
+    shape: Vec<usize>,
+) -> Tensor {
+    let free = |t: &Tensor, side: usize| -> Vec<usize> {
+        (0..t.shape.len())
+            .filter(|d| !batch[side].contains(d) && !contract[side].contains(d))
+            .collect()
+    };
+    let (lhs_free, rhs_free) = (free(lhs, 0), free(rhs, 1));
+    let (ls, rs) = (strides(&lhs.shape), strides(&rhs.shape));
+    let dims = |t: &Tensor, axes: &[usize]| axes.iter().map(|&a| t.shape[a]).collect::<Vec<_>>();
+    for axes in [batch, contract] {
+        assert_eq!(dims(lhs, &axes[0]), dims(rhs, &axes[1]), "paired axes");
+    }
+    let expected = [
+        dims(lhs, &batch[0]),
+        dims(lhs, &lhs_free),
+        dims(rhs, &rhs_free),
+    ]
+    .concat();
+    assert_eq!(shape, expected, "the result shape of a dot_general");
+    let summed = dims(lhs, &contract[0]);
+    let offset = |idx: &[usize], axes: &[usize], strides: &[usize]| -> usize {
+        idx.iter().zip(axes).map(|(i, &a)| i * strides[a]).sum()
+    };
+    let (nb, nl) = (batch[0].len(), lhs_free.len());
+    let data = (0..shape.iter().product())
+        .map(|flat| {
+            let idx = unravel(flat, &shape);
+            let l = offset(&idx[..nb], &batch[0], &ls) + offset(&idx[nb..nb + nl], &lhs_free, &ls);
+            let r = offset(&idx[..nb], &batch[1], &rs) + offset(&idx[nb + nl..], &rhs_free, &rs);
+            (0..summed.iter().product())
+                .map(|k| {
+                    let k = unravel(k, &summed);
+                    lhs.data[l + offset(&k, &contract[0], &ls)]
+                        * rhs.data[r + offset(&k, &contract[1], &rs)]
+                })
+                .sum()
+        })
+        .collect();
+    Tensor::new(shape, data)
+}
+
 /// Evaluates values of one builder body.
 pub(crate) struct Eval {
     defs: HashMap<String, String>,
@@ -120,6 +195,30 @@ impl Eval {
         Self { defs, values }
     }
 
+    /// Bind the value the body loads from the module global `global`.
+    pub(crate) fn bind_global(&mut self, global: &str, value: Tensor) {
+        let load = format!("util.global.load @{global} ");
+        let name = self
+            .defs
+            .iter()
+            .find(|(_, rhs)| rhs.starts_with(&load))
+            .unwrap_or_else(|| panic!("no load of @{global}"))
+            .0
+            .clone();
+        self.values.insert(name, value);
+    }
+
+    /// The scalar index operands of a dynamic slice, clamped so that `size`
+    /// stays inside `shape`, as StableHLO does.
+    fn starts(&mut self, indices: &[String], shape: &[usize], size: &[usize]) -> Vec<usize> {
+        assert_eq!(indices.len(), shape.len(), "one start per axis");
+        indices
+            .iter()
+            .zip(shape.iter().zip(size))
+            .map(|(name, (&dim, &size))| (self.get(name).data[0].max(0.0) as usize).min(dim - size))
+            .collect()
+    }
+
     /// The value of `name`, evaluating what it depends on.
     pub(crate) fn get(&mut self, name: &str) -> Tensor {
         if let Some(t) = self.values.get(name) {
@@ -138,8 +237,10 @@ impl Eval {
     fn eval(&mut self, rhs: &str) -> Tensor {
         let op = rhs
             .strip_prefix("stablehlo.")
+            .or_else(|| rhs.strip_prefix("\"stablehlo."))
             .unwrap_or_else(|| panic!("unsupported op {rhs}"));
         let (head, rest) = op.split_once([' ', '(']).unwrap_or((op, ""));
+        let head = head.trim_end_matches('"');
         let shape = result_shape(rhs);
         let elt = result_elt(rhs);
         match head {
@@ -201,6 +302,9 @@ impl Eval {
                     .and_then(|(_, r)| r.split_once('>'))
                     .map(|(h, _)| h)
                     .expect("a scalar constant");
+                if let Some(hex) = hex.strip_prefix("\"0x") {
+                    return Tensor::new(shape, blob(hex.trim_end_matches('"')));
+                }
                 let bits = u32::from_str_radix(hex.trim_start_matches("0x"), 16)
                     .unwrap_or_else(|_| panic!("scalar f32 constant only: {rhs}"));
                 Tensor::new(shape, vec![f32::from_bits(bits)])
@@ -249,12 +353,12 @@ impl Eval {
                 }
                 Tensor::new(shape, out)
             }
-            "negate" | "exponential" => {
+            "negate" | "exponential" | "rsqrt" => {
                 let x = self.get(&operands(rest)[0]);
-                let f = if head == "negate" {
-                    |v: f32| -v
-                } else {
-                    f32::exp
+                let f: fn(f32) -> f32 = match head {
+                    "negate" => |v| -v,
+                    "rsqrt" => |v| v.sqrt().recip(),
+                    _ => f32::exp,
                 };
                 Tensor::new(shape, x.data.into_iter().map(f).collect())
             }
@@ -272,6 +376,105 @@ impl Eval {
                     _ => f32::min,
                 };
                 let data = a.data.iter().zip(&b.data).map(|(&x, &y)| f(x, y)).collect();
+                Tensor::new(shape, data)
+            }
+            "transpose" => {
+                let x = self.get(&operands(rest)[0]);
+                let dims = list(rest.split_once("dims =").unwrap().1);
+                let xs = strides(&x.shape);
+                let data = (0..x.data.len())
+                    .map(|flat| {
+                        let idx = unravel(flat, &shape);
+                        x.data[idx
+                            .iter()
+                            .zip(&dims)
+                            .map(|(i, &d)| i * xs[d])
+                            .sum::<usize>()]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "dot_general" => {
+                let ops = operands(rest);
+                let (l, r) = (self.get(&ops[0]), self.get(&ops[1]));
+                let batch = lists(rest, "batching_dims = ");
+                dot_general(&l, &r, &batch, &lists(rest, "contracting_dims = "), shape)
+            }
+            "slice" | "dynamic_slice" => {
+                let ops = operands(rest);
+                let x = self.get(&ops[0]);
+                let starts = if head == "slice" {
+                    let open = rest.find('[').unwrap() + 1;
+                    let close = rest.find(']').unwrap();
+                    rest[open..close]
+                        .split(',')
+                        .map(|range| {
+                            let bounds: Vec<&str> = range.trim().split(':').collect();
+                            assert_eq!(bounds.len(), 2, "unit strides only: {rhs}");
+                            bounds[0].parse().unwrap()
+                        })
+                        .collect()
+                } else {
+                    self.starts(&ops[1..], &x.shape, &shape)
+                };
+                let xs = strides(&x.shape);
+                let data = (0..shape.iter().product())
+                    .map(|flat| {
+                        let idx = unravel(flat, &shape);
+                        let at = idx.iter().zip(&starts).zip(&xs);
+                        x.data[at.map(|((i, s), stride)| (i + s) * stride).sum::<usize>()]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "dynamic_update_slice" => {
+                let ops = operands(rest);
+                let (mut x, update) = (self.get(&ops[0]), self.get(&ops[1]));
+                let starts = self.starts(&ops[2..], &x.shape, &update.shape);
+                let xs = strides(&x.shape);
+                for (flat, &v) in update.data.iter().enumerate() {
+                    let idx = unravel(flat, &update.shape);
+                    let at = idx.iter().zip(&starts).zip(&xs);
+                    x.data[at.map(|((i, s), stride)| (i + s) * stride).sum::<usize>()] = v;
+                }
+                x
+            }
+            "concatenate" => {
+                let ops = operands(rest);
+                assert_eq!(ops.len(), 2, "two operands only: {rhs}");
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let dim: usize = rest
+                    .split_once("dim = ")
+                    .and_then(|(_, r)| r.split_once(' '))
+                    .map(|(d, _)| d.parse().unwrap())
+                    .expect("a concatenation axis");
+                let (sa, sb) = (strides(&a.shape), strides(&b.shape));
+                let data = (0..shape.iter().product())
+                    .map(|flat| {
+                        let mut idx = unravel(flat, &shape);
+                        let (t, s) = if idx[dim] < a.shape[dim] {
+                            (&a, &sa)
+                        } else {
+                            idx[dim] -= a.shape[dim];
+                            (&b, &sb)
+                        };
+                        t.data[idx.iter().zip(s).map(|(i, s)| i * s).sum::<usize>()]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            // The builder's row gather: rows of a matrix by an `[N, 1]` index.
+            "gather" => {
+                assert!(rest.contains("offset_dims = [1], collapsed_slice_dims = [0]"));
+                let ops = operands(rest);
+                let (x, rows) = (self.get(&ops[0]), self.get(&ops[1]));
+                let width = x.shape[1];
+                let data = rows
+                    .data
+                    .iter()
+                    .flat_map(|&row| &x.data[row as usize * width..][..width])
+                    .copied()
+                    .collect();
                 Tensor::new(shape, data)
             }
             other => panic!("unsupported op {other}: {rhs}"),

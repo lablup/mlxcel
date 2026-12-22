@@ -64,8 +64,9 @@ use crate::emitter::{
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    gemma3n_qmv_artifact_identity, gemma3n_qmv_is_available, gemma3n_weight_specs, quant_in_graph,
-    resolve_pinned_precision_with_override, resolve_quant_scale_dtype,
+    gemma3n_qmv_artifact_identity, gemma3n_qmv_is_available, gemma3n_weight_specs,
+    mla_absorb_requested, quant_in_graph, resolve_pinned_precision_with_override,
+    resolve_quant_scale_dtype,
 };
 #[cfg(feature = "diagnostics")]
 use crate::emitter::{
@@ -982,7 +983,12 @@ impl RuntimeConfig {
                 .map(Self::Gemma3n)
                 .map_err(|error| format!("{}: {error}", path.display()));
         }
-        let config = Config::from_json(model_dir)?;
+        let mut config = Config::from_json(model_dir)?;
+        // Both engines load through here, so their decode graphs agree on the
+        // MLA form (issue #4251).
+        if let Some(mla) = config.mla.as_mut() {
+            mla.absorb_decode = mla_absorb_requested();
+        }
         // Issue #3339: refuse a Mamba2 grouping whose gated-norm reference is
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
@@ -2465,6 +2471,25 @@ mod checkpoint_name_tests {
                 Precision::F32
             );
         }
+    }
+
+    /// The runtime config is where the switch reaches the decode graphs of both
+    /// engines (issue #4251); a parsed config alone expands.
+    #[test]
+    fn the_runtime_config_applies_the_mla_absorb_switch() {
+        let json = include_str!("../assets/deepseek-v3-tiny/config.json");
+        let parsed = Config::from_json_str(json).unwrap();
+        assert!(!parsed.mla.unwrap().absorb_decode);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), json).unwrap();
+        let RuntimeConfig::Dense(config) = RuntimeConfig::from_json(dir.path(), 8).unwrap() else {
+            panic!("a dense config");
+        };
+        assert_eq!(
+            config.mla.unwrap().absorb_decode,
+            mla_absorb_requested(),
+            "the loader applies the switch"
+        );
     }
 
     #[test]
