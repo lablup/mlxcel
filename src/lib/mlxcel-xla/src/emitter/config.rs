@@ -1288,7 +1288,7 @@ impl Config {
 
     /// The family reader's result with its dimensions checked, before the
     /// checks that depend on the checkpoint's tensor layout.
-    fn read_checked(s: &str) -> Result<Self, String> {
+    pub(crate) fn read_checked(s: &str) -> Result<Self, String> {
         let config = Self::read_json_str(s)?;
         config.validate_dimensions()?;
         Ok(config)

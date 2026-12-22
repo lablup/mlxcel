@@ -313,17 +313,29 @@ fn readers_refuse_unsupported_routing_and_schedules_by_field() {
 
 /// Writes a header-only safetensors file holding `names` (each an f32 `[1, 4]`).
 fn write_checkpoint(dir: &std::path::Path, names: &[String]) {
+    let tensors: Vec<_> = names
+        .iter()
+        .map(|name| (name.clone(), "F32", vec![1, 4]))
+        .collect();
+    write_tensors(dir, &tensors);
+}
+
+/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) {
     let mut header = serde_json::Map::new();
-    for (i, name) in names.iter().enumerate() {
+    let mut end = 0;
+    for (name, dtype, shape) in tensors {
+        let start = end;
+        end += shape.iter().product::<usize>() * if *dtype == "BF16" { 2 } else { 4 };
         header.insert(
             name.clone(),
-            serde_json::json!({"dtype": "F32", "shape": [1, 4], "data_offsets": [i * 16, i * 16 + 16]}),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
         );
     }
     let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&header);
-    bytes.resize(bytes.len() + names.len() * 16, 0);
+    bytes.resize(bytes.len() + end, 0);
     std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
 }
 
@@ -405,7 +417,10 @@ fn granitemoe_bank_layouts_it_cannot_read_are_refused() {
     let original = granite_from_dir(GRANITE, &fused).expect("the original release parses");
     assert_eq!(weight_specs(&original), weight_specs(&parse(GRANITE)));
     let error = granite_from_dir(&quantized_granite(), &fused).expect_err("quantized fused");
-    for needle in ["input_linear", "switch_mlp bank is supported"] {
+    for needle in [
+        "input_linear",
+        "stacked switch_mlp expert bank was not found",
+    ] {
         assert!(error.contains(needle), "{needle:?} in {error}");
     }
 
@@ -417,6 +432,52 @@ fn granitemoe_bank_layouts_it_cannot_read_are_refused() {
     let partial = granite_bank_names(0..n_layers, &GRANITE_SWITCH[..3]);
     let error = granite_from_dir(GRANITE, &partial).expect_err("no down_proj");
     assert!(error.contains("layer 0 ships neither"), "{error}");
+    let partial = granite_bank_names(0..n_layers, &GRANITE_FUSED[..2]);
+    let error = granite_from_dir(GRANITE, &partial).expect_err("no output_linear");
+    assert!(error.contains("output_linear"), "{error}");
+}
+
+/// The default 4-bit `mlx_lm.convert` export keeps `down_proj` at 8 bits. Its
+/// packed tensors are resolved through the adopted names, so a missing
+/// companion of the stacked bank is refused while the config is read.
+#[test]
+fn granitemoe_checks_the_packed_tensors_of_a_mixed_width_export() {
+    let mut v: serde_json::Value = serde_json::from_str(GRANITE).unwrap();
+    v["intermediate_size"] = serde_json::json!(8);
+    v["quantization"] = serde_json::json!({"bits": 4, "group_size": 8});
+    let mut tensors = Vec::new();
+    for li in 0..2 {
+        let bank = format!("model.layers.{li}.block_sparse_moe.switch_mlp");
+        v["quantization"][format!("{bank}.down_proj")] =
+            serde_json::json!({"bits": 8, "group_size": 8});
+        // [E, out, in * bits / 32] with E = 4 and out = in = 8.
+        for (proj, words) in [("gate_proj", 1), ("up_proj", 1), ("down_proj", 2)] {
+            tensors.push((format!("{bank}.{proj}.weight"), "U32", vec![4, 8, words]));
+            tensors.push((format!("{bank}.{proj}.scales"), "BF16", vec![4, 8, 1]));
+            tensors.push((format!("{bank}.{proj}.biases"), "BF16", vec![4, 8, 1]));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), v.to_string()).unwrap();
+    write_tensors(dir.path(), &tensors);
+    let c = Config::from_json(dir.path()).expect("a mixed-width export parses");
+    assert_eq!(c.moe.unwrap().names.bank, ExpertBank::Stacked("switch_mlp"));
+
+    let missing = "model.layers.1.block_sparse_moe.switch_mlp.down_proj.scales";
+    tensors.retain(|(name, _, _)| name != missing);
+    write_tensors(dir.path(), &tensors);
+    let error = Config::from_json(dir.path()).expect_err("missing scales");
+    assert!(error.contains(missing), "{error}");
+}
+
+/// The recurrent-state query reads config text alone, and answers for a
+/// quantized GraniteMoE config although the bank layout is unknown there.
+#[test]
+fn recurrent_state_query_answers_for_a_quantized_granitemoe_config() {
+    assert_eq!(
+        crate::config_json_has_recurrent_state(&quantized_granite()),
+        Ok(false)
+    );
 }
 
 /// The checkpoint decides whether ERNIE routes on the corrected scores: a

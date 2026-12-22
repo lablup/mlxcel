@@ -583,13 +583,9 @@ pub(super) fn adopt_granitemoe_bank(
     if !matches!(moe.names.bank, ExpertBank::FusedGateUp { .. }) {
         return Ok(());
     }
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(header) = super::quant_plan::checkpoint_header_if_present(model_dir)? else {
         return Ok(());
-    }
-    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
-    let header = super::quant_plan::checkpoint_header(files)?;
+    };
     let mut adopted: Option<GraniteMoeBank> = None;
     for li in 0..n_layers {
         let prefix = format!("model.layers.{li}.{}", moe.weight_prefix);
@@ -601,6 +597,14 @@ pub(super) fn adopt_granitemoe_bank(
                 model_dir.display()
             )
         })?;
+        let down = format!("{prefix}.{GRANITEMOE_DOWN}.weight");
+        if bank == GraniteMoeBank::FusedGateUp && !header.contains_key(&down) {
+            return Err(format!(
+                "{}: GraniteMoE layer {li} ships `{prefix}.{GRANITEMOE_GATE_UP}.weight` \
+                 without its `{down}`",
+                model_dir.display()
+            ));
+        }
         if adopted.is_some_and(|first| first != bank) {
             return Err(format!(
                 "{}: GraniteMoE layers mix the fused {GRANITEMOE_GATE_UP} and the stacked \
@@ -616,17 +620,17 @@ pub(super) fn adopt_granitemoe_bank(
     Ok(())
 }
 
-/// Refuse a quantized checkpoint whose expert bank is the fused gate/up
-/// tensor: a packed fused bank cannot be split into gate and up. Runs once the
+/// Refuse a quantized config whose expert bank is read as the fused gate/up
+/// tensor, which cannot be split into gate and up once packed. Runs once the
 /// bank layout is final, so for a model directory after
 /// [`adopt_granitemoe_bank`].
 pub(super) fn refuse_quantized_fused_bank(config: &Config) -> Result<(), String> {
     match config.moe.as_ref().map(|moe| moe.names.bank) {
         Some(ExpertBank::FusedGateUp { gate_up, .. }) if config.quantization.is_some() => {
             Err(format!(
-                "granitemoe: a quantized fused {gate_up} gate/up expert bank cannot be split \
-                 into gate and up; use an mlx_lm.convert export, whose stacked \
-                 {GRANITEMOE_SWITCH_MLP} bank is supported, or the unquantized checkpoint"
+                "granitemoe: a quantized checkpoint is supported only as an mlx_lm.convert \
+                 export, whose stacked {GRANITEMOE_SWITCH_MLP} expert bank was not found; a \
+                 quantized fused {gate_up} gate/up bank cannot be split into gate and up"
             ))
         }
         _ => Ok(()),
@@ -650,13 +654,9 @@ pub(super) fn adopt_ernie_correction_bias(
     if moe.scoring != MoeScoring::SoftmaxCorrected {
         return Ok(());
     }
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(header) = super::quant_plan::checkpoint_header_if_present(model_dir)? else {
         return Ok(());
-    }
-    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
-    let header = super::quant_plan::checkpoint_header(files)?;
+    };
     let moe_layers: Vec<usize> = (0..n_layers)
         .filter(|&li| {
             moe.layer_mask

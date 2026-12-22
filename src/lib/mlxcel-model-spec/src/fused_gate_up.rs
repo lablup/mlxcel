@@ -28,7 +28,6 @@
 //! the OpenXLA loader slices the same rows at upload. Both read the split rule
 //! here, so the gate half cannot be taken from one end on one backend and the
 //! other end on the other.
-
 //!
 //! An `mlx_lm.convert` export stores the split bank instead, as the stacked
 //! `switch_mlp.{gate,up,down}_proj` tensors ([`granitemoe_bank`], issue #4252).
