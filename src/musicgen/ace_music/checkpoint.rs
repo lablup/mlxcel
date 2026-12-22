@@ -214,11 +214,22 @@ fn usable(root: &Path) -> String {
 }
 
 /// The weight files the Qwen 3.5 loader reads from `dir`: the index's shards,
-/// else any safetensors file, else the name to ask for.
+/// else any safetensors file, else the name to ask for. A shard name that is
+/// not a plain filename (a path separator, an absolute path or `.`) is
+/// refused before any path probe reaches outside `dir` (#4206).
 fn weight_files(dir: &Path) -> Result<Vec<String>> {
     if let Some(shards) =
         mlxcel_core::weights::parse_shard_index(dir).map_err(anyhow::Error::msg)?
     {
+        if let Some(bad) = shards
+            .iter()
+            .find(|shard| !mlxcel_model_spec::shard::is_plain_shard_name(shard))
+        {
+            bail!(
+                "the weight index of {} names {bad:?}, which is not a plain shard filename",
+                dir.display()
+            );
+        }
         return Ok(shards);
     }
     let single = "model.safetensors".to_string();

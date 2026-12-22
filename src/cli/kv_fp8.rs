@@ -243,6 +243,7 @@ pub fn read_checkpoint_kv_scales(
         for (name, file) in index.get("weight_map")?.as_object()? {
             if scale_side(name).is_some()
                 && let Some(file) = file.as_str()
+                && mlxcel_model_spec::shard::is_plain_shard_name(file)
             {
                 names.insert(name.clone(), file.to_string());
             }
