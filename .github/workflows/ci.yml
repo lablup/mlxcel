@@ -126,6 +126,7 @@ jobs:
       cpu_link: ${{ steps.filter.outputs.cpu_link }}
       overlay_host: ${{ steps.filter.outputs.overlay_host }}
       webui_contract: ${{ steps.filter.outputs.webui_contract }}
+      qwen4_quantizer: ${{ steps.filter.outputs.qwen4_quantizer }}
       workflows: ${{ steps.filter.outputs.workflows }}
       webui_bundle: ${{ steps.filter.outputs.webui_bundle }}
       webui_installed: ${{ steps.filter.outputs.webui_installed }}
@@ -338,6 +339,13 @@ jobs:
               - 'docs/webui/**'
               - 'tests/fixtures/webui/**'
               - 'scripts/ci/*webui*'
+            # The Qwen4 MoE quantizer, its test suite and the pinned
+            # requirements the suite installs (#3861). Nothing else in the
+            # tree can move the suite's verdict, so a Rust or model change
+            # does not pay for it.
+            qwen4_quantizer:
+              - 'scripts/quantize_qwen4_moe*.py'
+              - 'scripts/ci/qwen4_quantizer*'
             # The workflow files themselves. Deliberately NOT folded into the
             # filters above: those gate what gets compiled, and a workflow edit
             # compiles nothing. What a workflow edit needs is the lint job and
@@ -934,6 +942,31 @@ jobs:
         run: python3 scripts/ci/check_llama_compat_manifest.py --check-issues-open
       - name: Validator negative coverage
         run: bash scripts/ci/check_llama_compat_manifest_test.sh
+
+  qwen4-quantizer:
+    name: Qwen4 quantizer
+    needs: changes
+    # The quantizer's 9-test suite lives in scripts/ and is not named
+    # test_*.py, so the stdlib-only `python-tooling` discover step never sees
+    # it. It needs `mlx` for mx.quantize/dequantize, so it cannot join that
+    # job; PyPI publishes manylinux x86_64 and aarch64 wheels (cp311-cp315)
+    # and the suite touches only mx.quantize, mx.dequantize and safetensors
+    # I/O, all of which the CPU backend provides. It is path-filtered to the
+    # quantizer, its test and the pinned requirements it installs, so no Rust
+    # or model change pays for it, and runs on a hosted Linux runner because
+    # it needs neither a GPU nor the self-hosted runners (issue #3861).
+    if: needs.changes.outputs.qwen4_quantizer == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned mlx CPU wheel
+        run: python3 -m pip install -r scripts/ci/qwen4_quantizer_requirements.txt
+      - name: Run the Qwen4 quantizer suite
+        run: python3 scripts/quantize_qwen4_moe_test.py -v
 
   webui-bundle:
     name: WebUI bundle
