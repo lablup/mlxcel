@@ -286,6 +286,77 @@ fn a_mismatched_tensor_is_refused_before_anything_is_uploaded() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A raw packed upload also refuses a float weight before its oversized
+/// `.biases`, which sorts first, is uploaded.
+#[test]
+fn a_float_weight_on_the_packed_path_is_refused_before_its_companions_upload() {
+    let mut c = tiny_quantized_llama();
+    c.packed_args = true;
+    let dir = temp_dir("packed-float-weight");
+    let path = dir.join("model.safetensors");
+    let mut tensors = tiny_tensors(&c, F16_HALF);
+    write_shard(&path, &tensors);
+    assert_eq!(upload_count(&dir, &c), (Ok(()), weight_specs(&c).len()));
+
+    let stem = "model.layers.0.mlp.down_proj";
+    for (name, dtype, shape, data) in &mut tensors {
+        if *name == format!("{stem}.weight") {
+            (*dtype, *shape, *data) = ("BF16", vec![32, 32], vec![0; 2048]);
+        } else if *name == format!("{stem}.biases") {
+            (*shape, *data) = (vec![128, 1], vec![0; 256]);
+        }
+    }
+    write_shard(&path, &tensors);
+    let (result, uploaded) = upload_count(&dir, &c);
+    let error = result.unwrap_err();
+    assert!(error.contains("dtype BF16, expected U32"), "{error}");
+    assert_eq!(uploaded, 0);
+    // The packing decision refuses it too, so an engine dequantizes at load.
+    let cfg = RuntimeConfig::Dense(Box::new(c));
+    let error = quant_load::packed_parts_match_top_level(&dir, &cfg).unwrap_err();
+    assert!(error.contains("not an MLX-packed U32"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A bank stored one tensor per expert is checked at its stacked shape before
+/// it is restacked.
+#[test]
+fn a_mismatched_per_expert_bank_is_refused_before_it_is_restacked() {
+    let c = Config::from_json_str(include_str!("../assets/qwen2-moe-tiny/config.json")).unwrap();
+    let experts = c.moe.as_ref().unwrap().n_experts;
+    let dir = temp_dir("per-expert-mismatch");
+    let path = dir.join("model.safetensors");
+    let write = |widen: usize| {
+        let mut tensors: Vec<RawTensor> = Vec::new();
+        for (spec, mut shape) in crate::emitter::graph_weight_shapes(&c).unwrap() {
+            let name = spec.tensor_name();
+            let zeros = |shape: &[usize]| vec![0; 4 * shape.iter().product::<usize>()];
+            let Some((root, part)) = name.split_once("switch_mlp.") else {
+                tensors.push((name.to_string(), "F32", shape.clone(), zeros(&shape)));
+                continue;
+            };
+            assert_eq!(shape.remove(0), experts);
+            shape[1] *= widen;
+            for e in 0..experts {
+                let name = format!("{root}experts.{e}.{part}");
+                tensors.push((name, "F32", shape.clone(), zeros(&shape)));
+            }
+        }
+        write_shard(&path, &tensors);
+    };
+    write(1);
+    assert_eq!(upload_count(&dir, &c), (Ok(()), weight_specs(&c).len()));
+    write(2);
+    let (result, uploaded) = upload_count(&dir, &c);
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("switch_mlp") && error.contains("config.json implies"),
+        "{error}"
+    );
+    assert_eq!(uploaded, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The model check keeps every weight as f32, so a config whose total exceeds
 /// host memory is refused before the checkpoint is opened (issue #4272).
 #[test]
@@ -306,7 +377,7 @@ fn the_model_check_refuses_weights_that_exceed_host_memory() {
             .iter()
             .map(|(_, shape)| 4 * shape.iter().product::<usize>() as u128)
             .sum();
-        // The limit is exactly what the load keeps.
+        // The limit is exactly what an f32 load keeps.
         assert!(load_host_weights_with_host(&dir, &c, false, Some(bytes)).is_ok());
         assert!(load_host_weights_with_host(&dir, &c, false, Some(bytes - 1)).is_err());
     }

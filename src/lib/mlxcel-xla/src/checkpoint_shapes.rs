@@ -279,6 +279,11 @@ pub(crate) fn unpacked_shape(
         .last_mut()
         .ok_or_else(|| format!("packed tensor {name} is a scalar"))?;
     *last = match spec.mode {
+        // The packed in-graph path runs 1-bit planes, which `affine_in_dim`
+        // refuses because no load-time decoder reads them.
+        QuantMode::Affine if spec.bits == 1 => last
+            .checked_mul(32)
+            .ok_or_else(|| format!("{name}: packed width {last} overflows"))?,
         QuantMode::Affine => affine_in_dim(*last, spec.bits).map_err(|e| format!("{name}: {e}"))?,
         QuantMode::Mxfp4 | QuantMode::Nvfp4 => last
             .checked_mul(8)

@@ -200,7 +200,7 @@ fn a_packed_tensor_is_compared_at_its_unpacked_shape() {
     let h = config.hidden;
     let prefix = "model.layers.0.self_attn.q_proj";
     let name = format!("{prefix}.weight");
-    for bits in [2, 3, 4, 6, 8] {
+    for bits in [1, 2, 3, 4, 6, 8] {
         let mut header = matching_header(&expected);
         pack(&mut header, prefix, bits, 64, &AFFINE);
         check(&expected, Some(&quant), &header, None).unwrap_or_else(|e| panic!("{bits}: {e}"));
@@ -450,8 +450,8 @@ fn rwkv7_shift_vectors_pass_in_their_stored_shape() {
 #[test]
 fn f32_bytes_sums_every_spec_and_saturates() {
     let spec = |shape: Vec<usize>| (WeightSpec::Whole("w".into()), shape);
-    assert_eq!(f32_bytes(&vec![spec(vec![2, 3]), spec(vec![5])]), 44);
-    assert_eq!(f32_bytes(&vec![spec(vec![usize::MAX; 3])]), u128::MAX);
+    assert_eq!(f32_bytes(&[spec(vec![2, 3]), spec(vec![5])]), 44);
+    assert_eq!(f32_bytes(&[spec(vec![usize::MAX; 3])]), u128::MAX);
 }
 
 /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch

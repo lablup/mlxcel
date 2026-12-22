@@ -2736,6 +2736,16 @@ fn check_checkpoint_shapes(
         .zip(checkpoint_names.iter().map(String::as_str))
         .collect();
     let experts = cfg.experts();
+    // A raw packed upload copies the companions whatever the weight's dtype,
+    // and the shape check reads companions of `U32` weights only.
+    for spec in cfg.weight_specs() {
+        if let Some((name, QuantPart::Packed)) = spec.quant_raw_part()
+            && let Some((dtype, _)) = shards.header_or_restack(resolved[name], experts)?
+            && dtype != Dtype::U32
+        {
+            return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
+        }
+    }
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
