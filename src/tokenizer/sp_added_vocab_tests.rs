@@ -16,7 +16,8 @@
 
 use super::*;
 use crate::tokenizer::{
-    MlxcelTokenizer, SentencePieceTokenizer, load_tokenizer, parse_special_tokens,
+    MlxcelTokenizer, SP_CLASSES_PREFERRING_TOKENIZER_MODEL, SentencePieceTokenizer, load_tokenizer,
+    parse_special_tokens,
 };
 use sentencepiece::SentencePieceProcessor;
 
@@ -414,19 +415,21 @@ fn decoding_skips_ids_outside_the_vocabulary() {
 }
 
 // ---------------------------------------------------------------------------
-// ERNIE-4.5: `tokenizer.model` wins over a lossy `tokenizer.json` (#4246).
+// ERNIE-4.5 and InternLM3: `tokenizer.model` wins over a lossy
+// `tokenizer.json` (#4246, #4264).
 // ---------------------------------------------------------------------------
 
 const ERNIE_BOS: &str = "<|begin_of_sentence|>";
 
-/// A directory laid out like a re-saved `ERNIE-4.5-0.3B-PT-4bit`: the SentencePiece model
-/// holds [`ERNIE_BOS`] as an ordinary piece, `tokenizer_config.json` declares
-/// that same id as an added token, and the converted `tokenizer.json` neither
-/// maps spaces to `U+2581` nor lists the token. Returns the token's id.
-fn ernie_like_checkpoint(dir: &std::path::Path, tokenizer_class: &str) -> u32 {
+/// A directory laid out like a re-saved slow-only checkpoint: the SentencePiece
+/// model holds `added_token` as an ordinary piece, `tokenizer_config.json`
+/// declares that same id as an added token and has no `add_bos_token`, and the
+/// converted `tokenizer.json` neither maps spaces to `U+2581` nor lists the
+/// token. Returns the token's id.
+fn resaved_sp_checkpoint(dir: &std::path::Path, tokenizer_class: &str, added_token: &str) -> u32 {
     let mut pieces: Vec<String> = CHARS.chars().map(String::from).collect();
-    pieces.push(ERNIE_BOS.to_string());
-    let bos = pieces.len() as u32 + 2;
+    pieces.push(added_token.to_string());
+    let added_id = pieces.len() as u32 + 2;
     std::fs::write(dir.join("tokenizer.model"), char_model_proto(&pieces)).unwrap();
 
     let mut vocab = serde_json::Map::new();
@@ -451,16 +454,16 @@ fn ernie_like_checkpoint(dir: &std::path::Path, tokenizer_class: &str) -> u32 {
 
     let config = serde_json::json!({
         "tokenizer_class": tokenizer_class,
-        "added_tokens_decoder": {bos.to_string(): {"content": ERNIE_BOS, "special": true}}
+        "added_tokens_decoder": {added_id.to_string(): {"content": added_token, "special": true}}
     });
     std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
-    bos
+    added_id
 }
 
 #[test]
 fn an_ernie_checkpoint_loads_tokenizer_model_over_its_lossy_tokenizer_json() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let bos = ernie_like_checkpoint(dir.path(), "Ernie4_5_Tokenizer");
+    let bos = resaved_sp_checkpoint(dir.path(), "Ernie4_5_Tokenizer", ERNIE_BOS);
     let tok = load_tokenizer(dir.path()).expect("load");
     assert!(matches!(tok, MlxcelTokenizer::SentencePiece(_)));
 
@@ -476,20 +479,55 @@ fn an_ernie_checkpoint_loads_tokenizer_model_over_its_lossy_tokenizer_json() {
     assert_eq!(tok.decode(&ids, true).unwrap(), "a b");
 }
 
+/// A re-saved InternLM3 directory also lost `add_bos_token`, which its
+/// tokenizer's constructor defaults to true, so the absent key means a BOS and
+/// only an explicit `false` turns it off.
+#[test]
+fn an_internlm3_checkpoint_loads_tokenizer_model_and_keeps_its_bos() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let im_start = resaved_sp_checkpoint(dir.path(), "InternLM3Tokenizer", "<|im_start|>");
+    let text = "<|im_start|>a b";
+    let bare = vec![im_start, char_id('a'), char_id('\u{2581}'), char_id('b')];
+    let with_bos = [&[1][..], &bare].concat();
+
+    let tok = load_tokenizer(dir.path()).expect("load");
+    assert!(matches!(tok, MlxcelTokenizer::SentencePiece(_)));
+    assert_eq!(tok.encode(text, false).unwrap(), bare);
+    assert_eq!(tok.encode(text, true).unwrap(), with_bos);
+    assert_eq!(tok.decode(&bare, false).unwrap(), text);
+
+    // The published layout, with no `tokenizer.json`, gives the same ids.
+    std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
+    let tok = load_tokenizer(dir.path()).expect("load");
+    assert_eq!(tok.encode(text, true).unwrap(), with_bos);
+
+    let config_path = dir.path().join("tokenizer_config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    for (add_bos, expected) in [(false, &bare), (true, &with_bos)] {
+        config["add_bos_token"] = add_bos.into();
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let tok = load_tokenizer(dir.path()).expect("load");
+        assert_eq!(&tok.encode(text, true).unwrap(), expected, "{add_bos}");
+    }
+}
+
 /// The preference is limited to the listed classes and needs the SentencePiece
 /// file: every other checkpoint keeps loading its `tokenizer.json`.
 #[test]
 fn other_classes_and_json_only_checkpoints_keep_tokenizer_json() {
     let dir = tempfile::tempdir().expect("temp dir");
-    ernie_like_checkpoint(dir.path(), "LlamaTokenizer");
+    resaved_sp_checkpoint(dir.path(), "LlamaTokenizer", ERNIE_BOS);
     let tok = load_tokenizer(dir.path()).expect("load");
     assert!(matches!(tok, MlxcelTokenizer::HuggingFace(_)));
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    ernie_like_checkpoint(dir.path(), "Ernie4_5_Tokenizer");
-    std::fs::remove_file(dir.path().join("tokenizer.model")).unwrap();
-    let tok = load_tokenizer(dir.path()).expect("load");
-    assert!(matches!(tok, MlxcelTokenizer::HuggingFace(_)));
+    for class in SP_CLASSES_PREFERRING_TOKENIZER_MODEL {
+        let dir = tempfile::tempdir().expect("temp dir");
+        resaved_sp_checkpoint(dir.path(), class, ERNIE_BOS);
+        std::fs::remove_file(dir.path().join("tokenizer.model")).unwrap();
+        let tok = load_tokenizer(dir.path()).expect("load");
+        assert!(matches!(tok, MlxcelTokenizer::HuggingFace(_)), "{class}");
+    }
 }
 
 /// The published ERNIE-4.5 checkpoints against ids from their own slow
@@ -544,5 +582,52 @@ fn ernie_checkpoints_encode_like_their_slow_tokenizer() {
             let partial = tok.decode(&[253, 172, 165][..held], false).unwrap();
             assert!(partial.ends_with('\u{FFFD}'), "{dir}: {partial:?}");
         }
+    }
+}
+
+/// The published InternLM3 checkpoint against ids from its own slow
+/// `InternLM3Tokenizer` (transformers 4.57.6 and 5.12.1, `add_special_tokens`
+/// on). SentencePiece run directly on `tokenizer.model` gives the same ids for
+/// the text between added tokens.
+#[test]
+fn internlm3_encodes_like_its_slow_tokenizer() {
+    const CASES: [(&str, &[u32]); 6] = [
+        (
+            "Hello world, how are you?",
+            &[1, 4393, 4326, 27980, 1440, 599, 548, 28039],
+        ),
+        ("a   b    c", &[1, 27960, 260, 27979, 261, 27968]),
+        ("<|im_start|>", &[1, 128132]),
+        ("a <|im_start|> b", &[1, 27960, 27956, 128132, 304]),
+        // The emoji has no piece and goes through four byte-fallback ids.
+        (
+            "Hello \u{1f600} world",
+            &[1, 4393, 27956, 243, 162, 155, 131, 4326],
+        ),
+        (
+            "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
+            &[
+                1, 128132, 556, 27965, 2623, 332, 272, 10011, 331, 18805, 28039, 128131, 27965,
+                128132, 33314, 5000, 27965,
+            ],
+        ),
+    ];
+    let model_dir = std::path::Path::new("models/internlm3-8b-instruct-4bit");
+    if !model_dir.join("tokenizer.model").exists() {
+        crate::test_support::pinned_checkpoint::skip_or_fail_pinned_checkpoint(
+            "internlm3_encodes_like_its_slow_tokenizer",
+            &format!(
+                "InternLM3 checkpoint not present at {}",
+                model_dir.display()
+            ),
+        );
+        return;
+    }
+    let tok = load_tokenizer(model_dir).expect("load InternLM3 tokenizer");
+    for (text, expected) in CASES {
+        assert_eq!(tok.encode(text, true).unwrap(), expected, "{text:?}");
+        let bare = tok.encode(text, false).unwrap();
+        assert_eq!(bare, expected[1..], "{text:?}");
+        assert_eq!(tok.decode(&bare, false).unwrap(), text);
     }
 }
