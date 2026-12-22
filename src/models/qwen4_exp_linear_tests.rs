@@ -63,8 +63,9 @@ fn quantized_verify_rows_match_single_row_calls_off_metal() {
     if mlxcel_core::metal_is_available() {
         return;
     }
-    let cuda =
-        mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Cuda;
+    // The 8-row boundary below was measured on compute capability 12.1; 10.x
+    // routes up to 64 affine rows through `affine_qmv_tc` instead.
+    let sm_121 = mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1));
     let linear = quantized_linear(256, 256);
     assert!(matches!(linear, UnifiedLinear::Quantized { .. }));
     for rows in [2, 7, 8, 9, 15, 16, 33] {
@@ -102,7 +103,7 @@ fn quantized_verify_rows_match_single_row_calls_off_metal() {
         );
         // Why the row groups exist: measured on GB10 (sm_121), one call keeps
         // every row's bytes through 7 rows and changes all of them from 8.
-        if rows >= 8 && cuda {
+        if rows >= 8 && sm_121 {
             assert!(
                 differing > 0,
                 "{rows} rows in one call now match single-row calls; the CUDA qmv window moved"

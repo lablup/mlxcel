@@ -1012,9 +1012,10 @@ fn precise_chain_parity_block_matches_precise_single_steps_bit_exactly_on_ops_pa
         // Measured on GB10 (CUDA, sm_121): the chunked scan's float32 state
         // differs from the chain at every width (max |dstate| 3.7e-9 at
         // T = 3 up to 2.2e-8 at T = 8), while its bf16 output rounds to the
-        // chain's bytes at T = 2..=8 and differs only at T = 32 (9.3e-10).
-        // So the state is asserted at every width and the output only where
-        // it was measured to differ; the state is what the next block reads.
+        // chain's bytes at T = 2..=8 and differs only at T = 32 (max 9.3e-10).
+        // The state is what the next block reads, so it is asserted at every
+        // width; the output difference is printed, not asserted, since where
+        // the bf16 rounding of the output first differs is backend-specific.
         let (y_precise, s_precise) = block.precise_block();
         let (dy, ds) = (
             max_abs_diff(&y_precise, &y_ref),
@@ -1025,12 +1026,6 @@ fn precise_chain_parity_block_matches_precise_single_steps_bit_exactly_on_ops_pa
             ds > 0.0,
             "T = {t}: gated_delta_update_precise on the block now leaves the chain's state bit for bit"
         );
-        if t == CHAIN_PARITY_SEQUENTIAL_MAX_T as i32 {
-            assert!(
-                dy > 0.0,
-                "T = {t}: gated_delta_update_precise on the block now gives the chain's output bit for bit"
-            );
-        }
     }
 }
 
