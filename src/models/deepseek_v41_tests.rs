@@ -151,7 +151,7 @@ fn the_nested_text_config_is_merged_before_validation() {
 /// win over flat ones (issue #4245).
 #[test]
 fn nested_text_config_rope_parameters_are_lifted() {
-    let args: ModelArgs = serde_json::from_value(json!({
+    let args: ModelArgs = serde_json::from_value(serde_json::json!({
         "model_type": "deepseek_v41",
         "text_config": {
             "rope_theta": 500000.0,
