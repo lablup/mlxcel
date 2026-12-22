@@ -48,7 +48,7 @@ pub(super) fn emit_attention(
     let q = if c.qk_norm_after_rope {
         q
     } else {
-        apply_q_norm(b, c, k, lw, q)
+        apply_q_norm(b, c, k, lw, li, q)
     };
     let q = if c.layer_uses_rope(li) {
         layout.rope_one(b, c, li, &q, c.n_q)
@@ -56,7 +56,7 @@ pub(super) fn emit_attention(
         q
     };
     let q = if c.qk_norm_after_rope {
-        apply_q_norm(b, c, k, lw, q)
+        apply_q_norm(b, c, k, lw, li, q)
     } else {
         q
     };
@@ -71,11 +71,15 @@ pub(super) fn emit_attention(
     (hn, attn_out)
 }
 
-/// The query half of the arch's q/k norm; a no-op without `qk_norm`.
-fn apply_q_norm(b: &mut Builder, c: &Config, k: &Consts, lw: &LayerW, q: Val) -> Val {
-    let Some(qn) = c.qk_norm else {
+/// The query half of layer `li`'s q/k norm, under the same per-layer rules as
+/// an owning layer's `apply_qk_norm`; a no-op when the layer has none.
+fn apply_q_norm(b: &mut Builder, c: &Config, k: &Consts, lw: &LayerW, li: usize, q: Val) -> Val {
+    let Some(qn) = c.layer_qk_norm(li) else {
         return q;
     };
+    if qn.weightless {
+        return last_axis_rms(b, &q, k);
+    }
     let qw = lw
         .q_norm
         .as_ref()

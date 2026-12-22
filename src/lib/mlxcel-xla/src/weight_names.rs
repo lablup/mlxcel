@@ -315,6 +315,15 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
         // GraniteMoeHybrid (issue #4200): standard HF names; the Mamba2 mixer
         // under `mamba.*` is named by `weights::push_ssm_layer_specs`.
         WeightScheme::GraniteMoeHybrid => scheme_names(WeightScheme::Llama),
+        // Llama 4 text (#4201): a dense layer's MLP is `feed_forward`, as is
+        // the MoE block (`moe_families::llama4`). A `llama4` wrapper's
+        // `language_model.` prefix is resolved by the loader.
+        WeightScheme::Llama4 => SchemeNames {
+            down: "feed_forward.down_proj.weight",
+            gate: "feed_forward.gate_proj.weight",
+            up: "feed_forward.up_proj.weight",
+            ..scheme_names(WeightScheme::Llama)
+        },
         WeightScheme::NemotronH => SchemeNames {
             down: "mixer.down_proj.weight",
             up: "mixer.up_proj.weight",
@@ -538,6 +547,8 @@ mod tests {
         c.qk_norm = Some(QkNorm {
             per_head: true,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         });
         let names = weight_names(&c);
         let idx = |n: &str| names.iter().position(|x| x == n).unwrap();
@@ -578,6 +589,8 @@ mod tests {
         c.qk_norm = Some(QkNorm {
             per_head: false,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         });
         let names = weight_names(&c);
         assert!(

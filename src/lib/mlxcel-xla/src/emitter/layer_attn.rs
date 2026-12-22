@@ -26,11 +26,16 @@
 //! full heads with their own KV-head count) stores a table in
 //! [`Config::layer_attn_table`].
 //!
+//! Llama 4 (#4201) stores a table for its schedule rather than its shapes:
+//! RoPE layers attend in chunks ([`AttnKind::Chunked`]) and NoPE layers
+//! attend to the full context without RoPE.
+//!
 //! The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]`
-//! tensor. With a stored table a cache row is `[1, max(n_kv * head_dim)]`
-//! (the MLA precedent) and each layer reads and writes its own
-//! `n_kv * head_dim` prefix of it, so the runtime's cache contract does not
-//! change.
+//! tensor. A table whose rows differ in shape stores a cache row as
+//! `[1, max(n_kv * head_dim)]` (the MLA precedent) and each layer reads and
+//! writes its own `n_kv * head_dim` prefix of it, so the runtime's cache
+//! contract does not change. A table whose rows all have the global shape
+//! (Llama 4) keeps the standard `[n_kv, head_dim]` row.
 //!
 //! A row with `kv_source` (Gemma 4 E2B / E4B, #4234) projects only its query
 //! and reads the donor layer's keys and values from the cache. Such a layer
@@ -40,11 +45,26 @@
 
 use super::config::Config;
 
-/// Whether a layer attends to every earlier key or to a trailing window.
+/// Which earlier keys a layer attends to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnKind {
+    /// Every key at or before the query.
     Full,
+    /// The trailing `window` keys: key `s` iff `pos - s < window`.
     Sliding,
+    /// The query's own block of `window` positions (Llama 4
+    /// `chunked_attention`): key `s` iff `s <= pos` and
+    /// `s / window == pos / window`.
+    Chunked,
+}
+
+/// The key mask a graph builds once for its windowed layers: one config has
+/// sliding layers or chunked layers, never both
+/// ([`Config::validate_layer_attn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnWindow {
+    Sliding(usize),
+    Chunked(usize),
 }
 
 /// Which baked RoPE table a layer rotates with. `Global` is the config's
@@ -60,7 +80,8 @@ pub enum RopeTableId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerAttn {
     pub kind: AttnKind,
-    /// The sliding window (`None` on a full-attention layer).
+    /// The sliding window or attention chunk (`None` on a full-attention
+    /// layer).
     pub window: Option<usize>,
     pub head_dim: usize,
     pub n_kv: usize,
@@ -116,7 +137,7 @@ impl Config {
             head_dim: self.head_dim,
             n_kv: self.n_kv,
             k_eq_v: false,
-            rope: self.layer_uses_rope(li).then(|| {
+            rope: self.derived_rope_gate(li).then(|| {
                 if self.local_rope_layer(li) {
                     RopeTableId::Local
                 } else {
@@ -125,6 +146,34 @@ impl Config {
             }),
             rotary_width: self.rotary_width(),
             kv_source: None,
+        }
+    }
+
+    /// Whether layer `li` reads the windowed key mask: a sliding or chunked
+    /// layer. Keyed on [`Config::is_sliding_layer`] for a family without a
+    /// table, so its plamo2 / RecurrentGemma rules apply unchanged.
+    #[must_use]
+    pub fn is_windowed_layer(&self, li: usize) -> bool {
+        match &self.layer_attn_table {
+            Some(table) => table.get(li).is_some_and(|row| row.kind != AttnKind::Full),
+            None => self.is_sliding_layer(li),
+        }
+    }
+
+    /// The windowed key mask the config's graphs build: the sliding window,
+    /// or the attention chunk of a table with chunked rows. `None` when no
+    /// layer is windowed (the mask is then not emitted at all).
+    #[must_use]
+    pub fn attn_window(&self) -> Option<AttnWindow> {
+        let chunk = self.layer_attn_table.as_ref().and_then(|table| {
+            table
+                .iter()
+                .find(|row| row.kind == AttnKind::Chunked)
+                .and_then(|row| row.window)
+        });
+        match chunk {
+            Some(chunk) => Some(AttnWindow::Chunked(chunk)),
+            None => self.sliding_window.map(AttnWindow::Sliding),
         }
     }
 
@@ -140,21 +189,38 @@ impl Config {
         self.n_q.checked_div(self.layer_attn(li).n_kv).unwrap_or(0)
     }
 
+    /// Whether the stored table has a row whose KV shape differs from the
+    /// global `[n_kv, head_dim]` (Gemma 4), which flattens the cache row. A
+    /// table of global-shaped rows (Llama 4) keeps the standard row.
+    #[must_use]
+    pub fn table_flattens_cache(&self) -> bool {
+        self.layer_attn_table.as_ref().is_some_and(|table| {
+            table
+                .iter()
+                .any(|row| (row.n_kv, row.head_dim) != (self.n_kv, self.head_dim))
+        })
+    }
+
     /// The `(heads, width)` slice of a cache row layer `li` reads and
-    /// writes: the whole `[n_kv, head_dim]` row of a uniform family, the
-    /// `[1, n_kv * head_dim]` prefix of the widest row under a stored table.
+    /// writes: the whole `[n_kv, head_dim]` row of a family with one KV
+    /// shape, the `[1, n_kv * head_dim]` prefix of the widest row under a
+    /// shape-heterogeneous table.
     #[must_use]
     pub fn kv_row_dims(&self, li: usize) -> (usize, usize) {
         let row = self.layer_attn(li);
-        if self.layer_attn_table.is_some() {
+        if self.table_flattens_cache() {
             (1, row.kv_width())
         } else {
             (row.n_kv, row.head_dim)
         }
     }
 
-    /// The widest `n_kv * head_dim` of a stored table: its cache row width.
+    /// The widest `n_kv * head_dim` of a shape-heterogeneous table: its
+    /// cache row width.
     pub(super) fn table_cache_width(&self) -> Option<usize> {
+        if !self.table_flattens_cache() {
+            return None;
+        }
         self.layer_attn_table
             .as_ref()
             .map(|table| table.iter().map(LayerAttn::kv_width).max().unwrap_or(0))
@@ -222,16 +288,44 @@ impl Config {
                     row.rotary_width, row.head_dim
                 ));
             }
-            if (row.kind == AttnKind::Sliding) != row.window.is_some() {
+            if (row.kind == AttnKind::Full) == row.window.is_some() {
                 return Err(format!(
-                    "layer {li}: a sliding layer needs a window and a full layer has none"
+                    "layer {li}: a sliding or chunked layer needs a window and a full layer \
+                     has none"
                 ));
             }
-            if row.window.is_some() && row.window != self.sliding_window {
+            if row.kind == AttnKind::Sliding && row.window != self.sliding_window {
                 return Err(format!(
                     "layer {li}: window {:?} differs from the config's sliding_window {:?}",
                     row.window, self.sliding_window
                 ));
+            }
+            if row.kind == AttnKind::Chunked {
+                // One chunk mask per graph: every chunked row shares the
+                // config's chunk, and no table mixes chunked and sliding rows.
+                let chunk = self.attn_window();
+                if chunk != row.window.map(AttnWindow::Chunked) {
+                    return Err(format!(
+                        "layer {li}: chunk {:?} differs from the config's attention chunk \
+                         {chunk:?}",
+                        row.window
+                    ));
+                }
+                if table.iter().any(|other| other.kind == AttnKind::Sliding) {
+                    return Err(
+                        "a per-layer attention table cannot mix sliding and chunked layers"
+                            .to_string(),
+                    );
+                }
+                if row
+                    .window
+                    .is_some_and(|w| w == 0 || i32::try_from(w).is_err())
+                {
+                    return Err(format!(
+                        "layer {li}: attention chunk {:?} must be a positive i32",
+                        row.window
+                    ));
+                }
             }
             if row.rope == Some(RopeTableId::Local) && self.rope_local_base.is_none() {
                 return Err(format!(

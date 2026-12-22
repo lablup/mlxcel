@@ -180,6 +180,19 @@ pub const HUNYUAN_V1_DENSE: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// Llama 4 text decoder (#4201): interleaved RoPE (Hugging Face rotates
+/// complex pairs), a per-head query/key norm after the rotation (weightless,
+/// on RoPE layers only; see [`crate::llama4`]), untied.
+pub const LLAMA4: DenseFamilyFacts = DenseFamilyFacts {
+    qk_norm: Some(QkNormFacts {
+        per_head: true,
+        after_rope: true,
+    }),
+    rope_layout: RopeLayout::Interleaved,
+    tie_default: false,
+    ..LLAMA
+};
+
 /// OLMo (the original `hf_olmo` layout): LayerNorm without parameters.
 pub const OLMO: DenseFamilyFacts = DenseFamilyFacts {
     norm: NormKind::NonParametricLayerNorm,

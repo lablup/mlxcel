@@ -180,6 +180,26 @@ def _selftest() -> None:
     w = dequantize_block_float(packed, np.array([[128]], dtype=np.uint8), "mxfp4", None)
     assert np.all(w[0, :16] == 12.0) and np.all(w[0, 16:] == -1.0), f"mxfp4 mismatch: {w}"
 
+    # Llama 4 (issue #4201): the split MLX bank re-fuses so HF's
+    # ``bmm(x, gate_up_proj).chunk(2)`` gives back gate then up.
+    e, i, h = 2, 3, 4
+    gate = np.arange(e * i * h, dtype=np.float32).reshape(e, i, h)
+    up = -gate
+    down = np.arange(e * h * i, dtype=np.float32).reshape(e, h, i)
+    t = {
+        "model.layers.0.feed_forward.experts.gate_proj.weight": gate,
+        "model.layers.0.feed_forward.experts.up_proj.weight": up,
+        "model.layers.0.feed_forward.experts.down_proj.weight": down,
+    }
+    _fuse_llama4_experts(t)
+    x = np.ones((e, 1, h), dtype=np.float32)
+    g_hf, u_hf = np.split(x @ t["model.layers.0.feed_forward.experts.gate_up_proj"], 2, axis=-1)
+    assert np.array_equal(g_hf[:, 0], np.einsum("eih,eh->ei", gate, x[:, 0])), "llama4 gate"
+    assert np.array_equal(u_hf[:, 0], np.einsum("eih,eh->ei", up, x[:, 0])), "llama4 up"
+    assert t["model.layers.0.feed_forward.experts.down_proj"].shape == (e, i, h), "llama4 down"
+    assert _llama4_tensor_name("language_model.model.norm.weight") == "model.norm.weight"
+    assert _llama4_tensor_name("vision_model.patch_embedding.linear.weight") is None
+
 
 def read_quantization(model_dir: str) -> dict | None:
     """Return ``{"bits", "group_size"}`` if ``config.json`` marks an MLX-quantized
@@ -321,6 +341,59 @@ def _fuse_gpt_oss_experts(tensors: dict[str, np.ndarray]) -> None:
         tensors[f"{base}down_proj_bias"] = tensors.pop(f"{base}down_proj.bias")
 
 
+_LLAMA4_TYPES = ("llama4", "llama4_text")
+
+
+def _llama4_tensor_name(name: str) -> str | None:
+    """The Llama 4 text-decoder name of an MLX checkpoint tensor, or ``None``
+    for the vision tower and projector (issue #4201).
+
+    A ``llama4`` wrapper conversion stores the decoder under
+    ``language_model.``; a text-only (or truncated) one has no prefix.
+    """
+    if name.startswith("language_model."):
+        return name[len("language_model.") :]
+    if name.startswith(("vision_model.", "multi_modal_projector.")):
+        return None
+    return name
+
+
+def _fuse_llama4_experts(tensors: dict[str, np.ndarray]) -> None:
+    """Re-fuse an MLX Llama 4 expert bank into the HF layout (issue #4201).
+
+    MLX splits HF's ``feed_forward.experts.gate_up_proj`` ``[E, H, 2I]``
+    (gate in the first ``I`` columns, up in the last, ``gate_up.chunk(2)``)
+    into ``gate_proj`` / ``up_proj`` ``[E, I, H]`` and stores ``down_proj``
+    as ``[E, H, I]``; HF's ``down_proj`` is ``[E, I, H]``.
+    """
+    for name in [n for n in tensors if n.endswith(".feed_forward.experts.gate_proj.weight")]:
+        base = name[: -len("gate_proj.weight")]
+        gate = tensors.pop(f"{base}gate_proj.weight")
+        up = tensors.pop(f"{base}up_proj.weight")
+        down = tensors.pop(f"{base}down_proj.weight")
+        fused = np.concatenate([np.transpose(gate, (0, 2, 1)), np.transpose(up, (0, 2, 1))], axis=2)
+        tensors[f"{base}gate_up_proj"] = np.ascontiguousarray(fused)
+        tensors[f"{base}down_proj"] = np.ascontiguousarray(np.transpose(down, (0, 2, 1)))
+
+
+def _llama4_text_config(cfg: dict) -> dict:
+    """A ``llama4`` wrapper config as the ``llama4_text`` config HF's
+    ``Llama4ForCausalLM`` loads (a text-only config passes through)."""
+    if cfg.get("model_type") == "llama4":
+        text = dict(cfg["text_config"])
+        for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            text.setdefault(key, cfg.get(key))
+    else:
+        text = dict(cfg)
+    text["model_type"] = "llama4_text"
+    text["architectures"] = ["Llama4ForCausalLM"]
+    # Released configs write `attn_temperature_tuning: 4`; transformers 5
+    # validates the field as a bool and reads it for truthiness.
+    if "attn_temperature_tuning" in text:
+        text["attn_temperature_tuning"] = bool(text["attn_temperature_tuning"])
+    return text
+
+
 def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
@@ -333,6 +406,7 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
         model_type = json.load(f).get("model_type", "")
     remapped = model_type in _REMAPPED_FAMILIES
     gpt_oss = model_type == "gpt_oss"
+    llama4 = model_type in _LLAMA4_TYPES
     tensors: dict[str, np.ndarray] = {}
     for path, names in _shard_files(model_dir):
         nameset = set(names)
@@ -345,6 +419,11 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
             for name in names:
                 if name.endswith((".scales", ".biases", ".global_scale")):
                     continue  # consumed with the paired .weight
+                out_name = name
+                if llama4:
+                    out_name = _llama4_tensor_name(name)
+                    if out_name is None:
+                        continue  # the vision tower is not part of the oracle
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
                 if base is not None and f"{base}.scales" in nameset:
                     packed = fnp.get_tensor(name).astype(np.uint32)
@@ -394,24 +473,28 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                     w = w.reshape(*lead, -1)
                     # gpt-oss and the remapped families keep their stacked
                     # bank; it is re-fused below.
-                    keep = remapped or gpt_oss
+                    keep = remapped or gpt_oss or llama4
                     stem = _stacked_expert_stem(name) if w.ndim == 3 and not keep else None
                     if stem is not None:
                         # The HF reference reads one tensor per expert.
                         for e in range(w.shape[0]):
                             tensors[name.replace(stem, f".experts.{e}.")] = w[e]
                     else:
-                        tensors[name] = w
+                        tensors[out_name] = w
                 else:
-                    tensors[name] = fpt.get_tensor(name).float().numpy()
+                    tensors[out_name] = fpt.get_tensor(name).float().numpy()
     if remapped:
         _remap_for_hf(model_type, tensors)
     if gpt_oss:
         _fuse_gpt_oss_experts(tensors)
+    if llama4:
+        _fuse_llama4_experts(tensors)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
 
     with open(os.path.join(model_dir, "config.json")) as f:
         cfg = json.load(f)
+    if llama4:
+        cfg = _llama4_text_config(cfg)
     cfg.pop("quantization", None)
     cfg.pop("quantization_config", None)
     with open(os.path.join(out_dir, "config.json"), "w") as f:

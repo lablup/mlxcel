@@ -20,6 +20,10 @@
 //! without an IREE runtime. Values are evaluated on demand from the result
 //! they feed, so ops outside the subset (the RoPE tables a `Consts` emits)
 //! are never parsed unless a checked value depends on them.
+//!
+//! Integer and boolean values (Llama 4's position masks and query scale,
+//! issue #4201) are held as f32 too: `i32` values are exact below 2^24, an
+//! `i32` divide truncates, and a predicate is 1.0 or 0.0.
 
 use std::collections::HashMap;
 
@@ -63,6 +67,13 @@ fn result_shape(line: &str) -> Vec<usize> {
         .iter()
         .map(|d| d.parse().expect("a static dim"))
         .collect()
+}
+
+/// The element type of the last `tensor<...>` type on a line.
+fn result_elt(line: &str) -> String {
+    let start = line.rfind("tensor<").expect("a result type") + "tensor<".len();
+    let inner = &line[start..line[start..].find('>').unwrap() + start];
+    inner.rsplit('x').next().unwrap().to_string()
 }
 
 /// The `%name` operands after the op name, in order.
@@ -130,7 +141,60 @@ impl Eval {
             .unwrap_or_else(|| panic!("unsupported op {rhs}"));
         let (head, rest) = op.split_once([' ', '(']).unwrap_or((op, ""));
         let shape = result_shape(rhs);
+        let elt = result_elt(rhs);
         match head {
+            "constant" if elt == "i32" => {
+                let v: i32 = rest
+                    .split_once("dense<")
+                    .and_then(|(_, r)| r.split_once('>'))
+                    .map(|(v, _)| v.trim().parse().expect("an i32 constant"))
+                    .expect("a scalar constant");
+                Tensor::new(shape, vec![v as f32])
+            }
+            "iota" => {
+                assert_eq!(shape.len(), 1, "1-D iota only: {rhs}");
+                Tensor::new(shape.clone(), (0..shape[0]).map(|i| i as f32).collect())
+            }
+            "convert" => {
+                let x = self.get(&operands(rest)[0]);
+                Tensor::new(shape, x.data)
+            }
+            "log_plus_one" => {
+                let x = self.get(&operands(rest)[0]);
+                Tensor::new(shape, x.data.into_iter().map(f32::ln_1p).collect())
+            }
+            "compare" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let dir = rest.trim_start().split(',').next().unwrap().trim();
+                let f: fn(f32, f32) -> bool = match dir {
+                    "LT" => |a, b| a < b,
+                    "LE" => |a, b| a <= b,
+                    "GT" => |a, b| a > b,
+                    "GE" => |a, b| a >= b,
+                    "EQ" => |a, b| a == b,
+                    "NE" => |a, b| a != b,
+                    other => panic!("unsupported comparison {other}"),
+                };
+                let data = a
+                    .data
+                    .iter()
+                    .zip(&b.data)
+                    .map(|(&x, &y)| if f(x, y) { 1.0 } else { 0.0 })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "select" => {
+                let ops = operands(rest);
+                let (p, a, b) = (self.get(&ops[0]), self.get(&ops[1]), self.get(&ops[2]));
+                let data = p
+                    .data
+                    .iter()
+                    .zip(a.data.iter().zip(&b.data))
+                    .map(|(&p, (&x, &y))| if p != 0.0 { x } else { y })
+                    .collect();
+                Tensor::new(shape, data)
+            }
             "constant" => {
                 let hex = rest
                     .split_once("dense<")
@@ -202,6 +266,7 @@ impl Eval {
                     "add" => |a, b| a + b,
                     "subtract" => |a, b| a - b,
                     "multiply" => |a, b| a * b,
+                    "divide" if elt == "i32" => |a, b| (a / b).trunc(),
                     "divide" => |a, b| a / b,
                     "maximum" => f32::max,
                     _ => f32::min,
