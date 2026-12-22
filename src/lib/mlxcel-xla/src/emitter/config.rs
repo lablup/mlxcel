@@ -338,12 +338,33 @@ pub enum MoeScoring {
 }
 
 /// The routed and shared experts' feed-forward activation and tensor schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExpertAct {
     /// `down(silu(gate(x)) * up(x))`, with gate/up/down projections.
     SwiGlu,
     /// `down(relu(up(x))^2)`, with only up/down projections.
     Relu2,
+    /// gpt-oss (issue #4198): `g = min(gate(x), limit)`,
+    /// `u = clamp(up(x), -limit, limit)`, then
+    /// `down((g * sigmoid(alpha * g)) * (u + 1))`, with gate/up/down
+    /// projections. The constants and the scalar reference are
+    /// [`mlxcel_model_spec::gpt_oss`].
+    ClampedSwiGlu { limit: f32, alpha: f32 },
+}
+
+impl ExpertAct {
+    /// Whether the experts have a gate projection (every gated form).
+    #[must_use]
+    pub fn has_gate(self) -> bool {
+        !matches!(self, Self::Relu2)
+    }
+
+    /// The projections per expert: gate, up and down for a gated form, up
+    /// and down for relu2.
+    #[must_use]
+    pub fn projections(self) -> usize {
+        if self.has_gate() { 3 } else { 2 }
+    }
 }
 
 /// Mixture-of-Experts FFN parameters (issues #500 / #3345). Existing families
@@ -385,6 +406,12 @@ pub struct MoeConfig {
     /// The router, expert-bank, shared-expert and correction-bias names under
     /// `weight_prefix` (issue #4196). Read by the weight loader only.
     pub names: MoeTensorNames,
+    /// The router and every routed expert projection carry a bias (gpt-oss,
+    /// issue #4198): `router.bias` `[E]` is added to the router logits, and
+    /// the stacked `gate_proj.bias` / `up_proj.bias` `[E, I]` and
+    /// `down_proj.bias` `[E, H]` to each expert's projections. `false` for
+    /// every other family, whose graphs then carry no bias op.
+    pub expert_bias: bool,
 }
 
 /// Selective state-space mixer family.
@@ -936,6 +963,11 @@ pub struct Config {
     /// gate that multiplies the attention output before `o_proj` (Qwen3-Next /
     /// Qwen3.5 `attn_output_gate`, issue #3353).
     pub q_gate: bool,
+    /// Every attention layer carries learned per-head sink logits that join
+    /// the softmax denominator and are dropped before the value product
+    /// (gpt-oss `self_attn.sinks`, issue #4198). `false` for every other
+    /// family, whose graphs then emit the plain softmax.
+    pub attn_sinks: bool,
     /// The mixer of each layer (`len == n_layers`); `[Attention; n_layers]` for
     /// every attention-only family. Read through [`Config::layer_mixer`].
     pub layer_mixers: Vec<MixerKind>,
@@ -1066,6 +1098,7 @@ impl Config {
             delta: None,
             delta_fused_proj: false,
             q_gate: false,
+            attn_sinks: false,
             layer_mixers: vec![MixerKind::Attention; 16],
             rglru: None,
             layer_attn_table: None,
@@ -1461,6 +1494,7 @@ impl Config {
         let mut logit_div: Option<f32> = None;
         let mut fused_qkv = false;
         let mut fused_gate_up = false;
+        let mut attn_sinks = false;
         let mut mla: Option<MlaConfig> = None;
         // The per-layer attention table and block extras of a heterogeneous
         // family (Gemma 4, #4199); set only through a dense family row.
@@ -1821,10 +1855,17 @@ impl Config {
                     .to_string());
             }
             Some("gpt_oss") => {
-                return Err("gpt-oss uses attention sinks and a clamped, alpha-scaled \
-                            gated-SwiGLU expert activation, neither in the shared \
-                            attention core nor the MoE FFN primitive yet (#4198)"
-                    .to_string());
+                // gpt-oss (issue #4198): per-head attention sinks, q/k/v and
+                // o_proj biases (`attention_bias`, true in every release),
+                // untied, and the `layer_types` sliding / full schedule. The
+                // clamped SwiGLU experts are the MoE reader's.
+                let ab = ob("attention_bias").unwrap_or(true);
+                qkv_bias = ab;
+                attn_o_bias = ab;
+                attn_sinks = true;
+                tie_default = false;
+                (sliding_window, sliding_pattern) =
+                    super::moe_families::gpt_oss_attention_schedule(v, n_layers)?;
             }
             other => {
                 // The table families are listed from the table itself, so a
@@ -1833,7 +1874,7 @@ impl Config {
                     "the OpenXLA emitter supports the dense architectures {}, Qwen2, \
                      Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Phi3, Phi4MM, Molmo, and Molmo2, plus \
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
-                     ERNIE-4.5-MoE, and GraniteMoE mixture-of-experts architectures; \
+                     ERNIE-4.5-MoE, GraniteMoE, and gpt-oss mixture-of-experts architectures; \
                      config.json model_type = {other:?} (other MoE / MLA / \
                      novel-activation variants are follow-ups)",
                     super::dense_family::supported_labels()
@@ -2006,6 +2047,7 @@ impl Config {
                 layer_mask: None,
                 weight_prefix: "block_sparse_moe",
                 names: MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
             }),
             Some("qwen2_moe") => Some(MoeConfig {
                 n_experts: u("num_experts")?,
@@ -2027,6 +2069,7 @@ impl Config {
                 layer_mask: None,
                 weight_prefix: "mlp",
                 names: MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
             }),
             Some("qwen3_moe") => {
                 // The shipped Qwen3-MoE checkpoints are all-MoE (`decoder_sparse_step`
@@ -2062,6 +2105,7 @@ impl Config {
                     layer_mask: None,
                     weight_prefix: "mlp",
                     names: MoeTensorNames::SWITCH_MLP,
+                    expert_bias: false,
                 })
             }
             Some("olmoe") => Some(MoeConfig {
@@ -2082,6 +2126,7 @@ impl Config {
                 layer_mask: None,
                 weight_prefix: "mlp",
                 names: MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
             }),
             Some("glm4_moe" | "dots1") => Some(super::moe_families::deepseek_sigmoid_moe(
                 v,
@@ -2093,8 +2138,17 @@ impl Config {
             )?),
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
             Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
+            Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
             _ => None,
         };
+        // The stacked expert biases (`MoeConfig::expert_bias`) are read and
+        // added per expert of a stacked bank only.
+        if let Some(m) = &moe
+            && m.expert_bias
+            && !matches!(m.names.bank, super::moe_families::ExpertBank::Stacked(_))
+        {
+            return Err("MoE expert biases need a stacked expert bank".to_string());
+        }
         // Tied (share `embed` for the head) vs untied (separate `lm_head.weight`).
         // HF `PretrainedConfig` defaults this to `true`, but some arches default
         // untied (`tie_default`); an explicit config field always wins.
@@ -2209,6 +2263,7 @@ impl Config {
             delta: None,
             delta_fused_proj: false,
             q_gate: false,
+            attn_sinks,
             layer_mixers: vec![MixerKind::Attention; n_layers],
             rglru: None,
             layer_attn_table,
@@ -2496,10 +2551,7 @@ impl Config {
         let Some(m) = self.moe.as_ref() else {
             return 0;
         };
-        let projections: u128 = match m.expert_act {
-            ExpertAct::SwiGlu => 3,
-            ExpertAct::Relu2 => 2,
-        };
+        let projections = m.expert_act.projections() as u128;
         let hidden = self.hidden as u128;
         // Saturating, so an absurd config reads as too big and is refused.
         let routed = (m.n_experts as u128).saturating_mul(m.intermediate as u128);

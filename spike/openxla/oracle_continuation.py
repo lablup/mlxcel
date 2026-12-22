@@ -226,6 +226,34 @@ def _stacked_expert_stem(name: str) -> str | None:
     return None
 
 
+def _fuse_gpt_oss_experts(tensors: dict[str, np.ndarray]) -> None:
+    """Re-fuse an MLX gpt-oss expert bank into the HF layout (issue #4198).
+
+    The MLX conversion splits HF's ``mlp.experts.gate_up_proj`` ``[E, H, 2I]``
+    (gate in the even columns, up in the odd ones) into ``gate_proj`` /
+    ``up_proj`` ``[E, I, H]`` and stores ``down_proj`` as ``[E, H, I]``; HF's
+    ``down_proj`` is ``[E, I, H]``. The biases follow the same interleave.
+    """
+    for name in [n for n in tensors if n.endswith(".mlp.experts.gate_proj.weight")]:
+        base = name[: -len("gate_proj.weight")]
+        gate = tensors.pop(f"{base}gate_proj.weight")
+        up = tensors.pop(f"{base}up_proj.weight")
+        down = tensors.pop(f"{base}down_proj.weight")
+        gate_b = tensors.pop(f"{base}gate_proj.bias")
+        up_b = tensors.pop(f"{base}up_proj.bias")
+        e, i, h = gate.shape
+        fused = np.empty((e, h, 2 * i), dtype=np.float32)
+        fused[:, :, 0::2] = np.transpose(gate, (0, 2, 1))
+        fused[:, :, 1::2] = np.transpose(up, (0, 2, 1))
+        fused_b = np.empty((e, 2 * i), dtype=np.float32)
+        fused_b[:, 0::2] = gate_b
+        fused_b[:, 1::2] = up_b
+        tensors[f"{base}gate_up_proj"] = fused
+        tensors[f"{base}gate_up_proj_bias"] = fused_b
+        tensors[f"{base}down_proj"] = np.ascontiguousarray(np.transpose(down, (0, 2, 1)))
+        tensors[f"{base}down_proj_bias"] = tensors.pop(f"{base}down_proj.bias")
+
+
 def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
@@ -234,6 +262,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     from safetensors.numpy import save_file
 
     os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(model_dir, "config.json")) as f:
+        gpt_oss = json.load(f).get("model_type") == "gpt_oss"
     tensors: dict[str, np.ndarray] = {}
     for path, names in _shard_files(model_dir):
         nameset = set(names)
@@ -293,7 +323,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                                 flat, sc, mode, None if gs is None else float(gs[0])
                             )
                     w = w.reshape(*lead, -1)
-                    stem = _stacked_expert_stem(name) if w.ndim == 3 else None
+                    # gpt-oss keeps its stacked bank; it is re-fused below.
+                    stem = _stacked_expert_stem(name) if w.ndim == 3 and not gpt_oss else None
                     if stem is not None:
                         # The HF reference reads one tensor per expert.
                         for e in range(w.shape[0]):
@@ -302,6 +333,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                         tensors[name] = w
                 else:
                     tensors[name] = fpt.get_tensor(name).float().numpy()
+    if gpt_oss:
+        _fuse_gpt_oss_experts(tensors)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
 
     with open(os.path.join(model_dir, "config.json")) as f:

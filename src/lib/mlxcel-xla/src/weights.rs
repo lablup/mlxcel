@@ -751,6 +751,14 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             };
             out.push(WeightSpec::Whole(name));
         }
+        // gpt-oss per-head attention sinks (issue #4198), after the o_proj bias
+        // as `take_layer_weights` declares them.
+        if has_attn && cfg.attn_sinks {
+            out.push(WeightSpec::Whole(format!(
+                "{p}{}",
+                mlxcel_model_spec::gpt_oss::SINKS
+            )));
+        }
         if has_ffn && cfg.mlp_bias {
             if cfg.rglru.is_some() {
                 // RecurrentGemma's MLP lives under `mlp_block`.
@@ -838,12 +846,18 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 )));
             }
             match (m.expert_act, names.bank) {
-                (ExpertAct::SwiGlu, ExpertBank::Stacked(bank)) => {
+                (
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertBank::Stacked(bank),
+                ) => {
                     expert(&mut out, format!("{p}{mp}.{bank}.gate_proj.weight"));
                     expert(&mut out, format!("{p}{mp}.{bank}.up_proj.weight"));
                     expert(&mut out, format!("{p}{mp}.{bank}.down_proj.weight"));
                 }
-                (ExpertAct::SwiGlu, ExpertBank::FusedGateUp { gate_up, down }) => {
+                (
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertBank::FusedGateUp { gate_up, down },
+                ) => {
                     // The reader refuses a packed fused bank, so this is f32.
                     let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
                     let fused = format!("{p}{mp}.{gate_up}.weight");
@@ -870,7 +884,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 } else {
                     "shared_expert"
                 });
-                if m.expert_act == ExpertAct::SwiGlu {
+                if m.expert_act.has_gate() {
                     expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
                 }
                 expert(&mut out, format!("{p}{mp}.{stem}.up_proj.weight"));
@@ -879,6 +893,22 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     out.push(WeightSpec::Whole(format!(
                         "{p}{mp}.shared_expert_gate.weight"
                     )));
+                }
+            }
+            // gpt-oss router and stacked expert biases (issue #4198), last,
+            // as `take_moe_weights` declares them.
+            if m.expert_bias {
+                let router = names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
+                out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.bias")));
+                // `Config::from_json_str` refuses expert biases on any other bank.
+                if let ExpertBank::Stacked(bank) = names.bank {
+                    if m.expert_act.has_gate() {
+                        out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.gate_proj.bias")));
+                    }
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.up_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.down_proj.bias")));
                 }
             }
         }

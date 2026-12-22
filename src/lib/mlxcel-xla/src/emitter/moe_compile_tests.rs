@@ -34,7 +34,7 @@ use super::{
 /// The tiny softmax-routed MoE fixtures, each with whether its expert bank
 /// stays packed. The sigmoid-routed GLM-4.5 / dots.llm1 fixtures (#4196)
 /// decode with aggressive fusion, which this check does not model.
-const FIXTURES: [(&str, &str, bool); 7] = [
+const FIXTURES: [(&str, &str, bool); 9] = [
     (
         "qwen2-moe-tiny",
         include_str!("../../assets/qwen2-moe-tiny/config.json"),
@@ -69,6 +69,16 @@ const FIXTURES: [(&str, &str, bool); 7] = [
         "qwen3-5-moe-tiny",
         include_str!("../../assets/qwen3-5-moe-tiny/config.json"),
         false,
+    ),
+    (
+        "gpt-oss-tiny",
+        include_str!("../../assets/gpt-oss-tiny/config.json"),
+        false,
+    ),
+    (
+        "gpt-oss-packed-tiny",
+        include_str!("../../assets/gpt-oss-packed-tiny/config.json"),
+        true,
     ),
 ];
 
