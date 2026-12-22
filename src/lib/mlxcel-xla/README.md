@@ -400,6 +400,8 @@ On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on
 - Prefill graphs run the masked-dense combine over the bank in chunks of `MLXCEL_XLA_MOE_PREFILL_CHUNK` experts (default: a 512 MiB f32 transient budget per chunk), slicing and dequantizing one chunk at a time, so no graph materializes the whole dequantized bank.
 - The grouped sigmoid router's first-index argmax reduces the non-negative reversed rank `E - i` with a `maximum`. The pinned IREE CUDA compiler pads a signed i32 `minimum` or `maximum` reduction with the unsigned identity once a row reaches 32 lanes, so the previous `minimum` against an `i32::MAX` sentinel returned `-1` for every router with 32 or more experts.
 
+When the bank ends up as f32 (a non-affine quantization such as mxfp4, an unquantized checkpoint, `MLXCEL_XLA_QUANT_EXPERTS=dequant`, Metal, or a bank the packed path cannot serve), `iree_packed_experts::refuse_unfittable_f32_bank` compares `Config::dequantized_expert_bank_bytes` with the host's physical memory (`MemTotal`, so Linux only) and refuses the load by name before any graph is compiled or weight is read (#4243). Every load path goes through that one function; a new reason to materialize the bank as f32 is a new `F32BankReason`.
+
 Measurements and the 30B gate are in `spike/openxla/FINDINGS_ssm.md` (#3585).
 
 ### MoE family readers (issue #4196)

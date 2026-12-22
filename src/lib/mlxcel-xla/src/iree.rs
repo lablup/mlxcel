@@ -1034,14 +1034,6 @@ impl RuntimeConfig {
         }
     }
 
-    /// Whether the checkpoint's MoE expert bank can stay packed (issue #3585).
-    fn supports_packed_experts(&self) -> bool {
-        match self {
-            Self::Dense(config) => config.supports_packed_experts(),
-            Self::Gemma3n(_) => false,
-        }
-    }
-
     /// Keep the MoE expert bank packed (issue #3585); see
     /// `iree_packed_experts::resolve_packed_experts`.
     fn set_packed_experts(&mut self, packed: bool) {
