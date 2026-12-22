@@ -400,7 +400,7 @@ fn compile(compiler: &std::ffi::OsStr, device: &str, stem: &str, artifact: &str,
     let input = std::env::temp_dir().join(format!("{stem}-{artifact}.mlir"));
     let output = std::env::temp_dir().join(format!("{stem}-{artifact}.vmfb"));
     std::fs::write(&input, mlir).unwrap();
-    let mut command = std::process::Command::new(compiler);
+    let mut command = crate::tool_process::tool_command(compiler);
     command.arg("--iree-input-type=stablehlo");
     match device {
         "local" => {

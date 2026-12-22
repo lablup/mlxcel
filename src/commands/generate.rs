@@ -1424,9 +1424,8 @@ fn tokenize_prompt(
     // template that embeds <bos>), skip add_special_tokens to avoid double-BOS.
     // Matches mlx-lm generate.py behaviour; the rule lives on the tokenizer so
     // the server paths tokenize identically.
-    let add_special = !tokenizer.prompt_carries_bos(prompt);
     let prompt_token_ids = tokenizer
-        .encode(prompt, add_special)
+        .encode_prompt(prompt)
         .map_err(|e| anyhow::anyhow!("Tokenization failed: {}", e))?;
     Ok(prompt_token_ids.iter().map(|&x| x as i32).collect())
 }

@@ -115,6 +115,17 @@ pub use mlxcel_model_spec::config_defaults::{
 };
 #[cfg(test)]
 mod iree_compile_check;
+// Judges a token divergence from a reference by its logit margin (#4248).
+mod divergence;
+pub use divergence::{
+    DEFAULT_NEAR_TIE_MARGIN, Divergence, EXIT_NEEDS_ANALYSIS, NearTieRule, REPORTED_CANDIDATES,
+    ReferenceStream, Verdict, follow_reference, gate_exit_code, judge_divergence, judge_stream,
+    longest_decode_run, same_top_two, top_candidates, uninformative_reference,
+};
+// Starts `iree-compile` so it dies with this process and holds none of its
+// descriptors, such as the `gpu-lock` flock (#4248).
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod tool_process;
 // Qualified Qwen-VL vision capacities, readable without the IREE runtime (#4192).
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod vision_capacity;
@@ -224,7 +235,10 @@ pub use batch::XlaBucketSet;
 ))]
 pub use batch::XlaPreparedPrefillLogits;
 #[cfg(feature = "iree")]
-pub use batch::{EngineEvent, FinishReason, XlaAdmissionError, XlaBatchEngine, XlaReferenceEngine};
+pub use batch::{
+    EngineEvent, FinishReason, XlaAdmissionError, XlaBatchEngine, XlaReferenceEngine,
+    XlaTeacherForcedLogits,
+};
 #[cfg(feature = "diagnostics")]
 pub use batch::{
     Gemma3nAllLayerDiagnosticRun, Gemma3nCanonicalDiagnosticRun, Gemma3nPrefixDecodeDiagnosticRun,

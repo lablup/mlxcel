@@ -183,7 +183,6 @@ mod tests {
             Config, Precision, ProjectionLayout, emit_decode_with_native,
             target_flags_with_rocm_target,
         };
-        use std::process::Command;
 
         let compiler =
             std::env::var("MLXCEL_XLA_IREE_COMPILE").expect("set MLXCEL_XLA_IREE_COMPILE");
@@ -210,7 +209,7 @@ mod tests {
         let dumped = dir.join("configurations");
         std::fs::create_dir_all(&dumped).expect("create the dump directory");
 
-        let mut cmd = Command::new(&compiler);
+        let mut cmd = crate::tool_process::tool_command(&compiler);
         cmd.arg("--iree-input-type=stablehlo");
         for flag in
             target_flags_with_rocm_target("hip", Some(&rocm_target)).expect("hip target flags")
