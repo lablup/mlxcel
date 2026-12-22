@@ -716,6 +716,84 @@ fn malformed_expert_tensors_are_refused_by_name() {
     );
 }
 
+/// Scale tensors the triplet layout check alone would let through are load
+/// errors naming the expert: an E4M3 or integer tensor scale (the repack
+/// casts it numerically), a tensor scale that is zero or non-finite, and an
+/// expert shipped as a ready-made plane whose block scales differ in dtype
+/// from the repacked experts' (the stack would promote them silently).
+#[test]
+fn expert_scales_are_checked_before_stacking() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (config, _) = resolved(&full_config(Some(quantization_config(1))));
+    let sanitize_error = |weights: WeightMap| {
+        sanitize_weights_with(weights, &config, options(plan()))
+            .err()
+            .expect("the malformed checkpoint must be refused")
+    };
+
+    // A tensor scale stored as raw E4M3 bytes.
+    let (mut weights, _) = moe_checkpoint();
+    weights.insert(
+        format!("{LAYER}.experts.2.up_proj.weight_scale_2"),
+        bytes(&[0x38], &[1]),
+    );
+    let error = sanitize_error(weights);
+    assert!(
+        error.contains("model.layers.0.mlp.experts.2.up_proj")
+            && error.contains("weight_scale_2 has dtype"),
+        "{error}"
+    );
+
+    // Zero and non-finite tensor scales.
+    for bad in [0.0, f32::NAN, f32::INFINITY, -1.0e-3] {
+        let (mut weights, _) = moe_checkpoint();
+        weights.insert(
+            format!("{LAYER}.experts.3.down_proj.weight_scale_2"),
+            mlxcel_core::from_slice_f32(&[bad], &[]),
+        );
+        let error = sanitize_error(weights);
+        assert!(
+            error.contains("model.layers.0.mlp.experts.3.down_proj")
+                && error.contains("finite and positive"),
+            "{bad}: {error}"
+        );
+    }
+
+    // One expert shipped as an already converted plane with float16 block
+    // scales: same shapes as the repacked experts, different dtype.
+    let (mut weights, _) = moe_checkpoint();
+    let module = format!("{LAYER}.experts.1.gate_proj");
+    for leaf in ["weight_scale", "weight_scale_2", "input_scale"] {
+        weights.remove(&format!("{module}.{leaf}"));
+    }
+    weights.insert(
+        format!("{module}.weight"),
+        mlxcel_core::astype(
+            &dense(&vec![0.0; ROUTED * HIDDEN / 8], &[ROUTED, HIDDEN / 8]),
+            dtype::UINT32,
+        ),
+    );
+    weights.insert(
+        format!("{module}.scales"),
+        mlxcel_core::astype(
+            &dense(&vec![1.0; ROUTED * HIDDEN / 16], &[ROUTED, HIDDEN / 16]),
+            dtype::FLOAT16,
+        ),
+    );
+    weights.insert(
+        format!("{module}.global_scale"),
+        mlxcel_core::from_slice_f32(&[1.0e-3], &[1]),
+    );
+    let error = sanitize_error(weights);
+    assert!(
+        error.contains("model.layers.0.mlp.experts.1.gate_proj.scales")
+            && error.contains("has dtype"),
+        "{error}"
+    );
+}
+
 /// A per-expert tensor left after stacking is refused by name.
 #[test]
 fn leftover_per_expert_tensors_are_refused() {

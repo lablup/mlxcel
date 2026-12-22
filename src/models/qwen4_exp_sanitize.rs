@@ -390,7 +390,10 @@ fn stack_per_expert(
 }
 
 /// Remove `{prefix}.experts.{e}.{projection}.{suffix}` for every expert:
-/// each must be present and shaped like expert 0's.
+/// each must be present and match expert 0's shape and dtype. The stack
+/// would otherwise promote a mixed set silently (a `float16` block-scale
+/// plane among `uint8` ones loads as wrong scales, or fails at the first
+/// token inside a non-fallible FFI call).
 pub(super) fn take_expert_parts(
     weights: &mut WeightMap,
     prefix: &str,
@@ -406,11 +409,18 @@ pub(super) fn take_expert_parts(
             .remove(&key)
             .ok_or_else(|| format!("Qwen4-Exp checkpoint is missing {key}"))?;
         let shape = mlxcel_core::array_shape(&part);
+        let part_dtype = mlxcel_core::array_dtype(&part);
         match &first_shape {
-            None => first_shape = Some(shape),
-            Some(first) if *first != shape => {
+            None => first_shape = Some((shape, part_dtype)),
+            Some((first, _)) if *first != shape => {
                 return Err(format!(
                     "{key} has shape {shape:?}, but expert 0 has {first:?}: \
+                     the experts cannot be stacked"
+                ));
+            }
+            Some((_, first_dtype)) if *first_dtype != part_dtype => {
+                return Err(format!(
+                    "{key} has dtype {part_dtype}, but expert 0 has {first_dtype}: \
                      the experts cannot be stacked"
                 ));
             }

@@ -374,6 +374,17 @@ fn check_triplet_layout(text: &WeightMap, module: &str) -> Result<(), String> {
                     "its weight_scale_2 has {} elements, not one per-tensor scale",
                     mlxcel_core::array_size(scale2)
                 ))
+            } else if !matches!(
+                mlxcel_core::array_dtype(scale2),
+                dtype::FLOAT16 | dtype::BFLOAT16 | dtype::FLOAT32
+            ) {
+                // The repack casts the tensor scale numerically, so E4M3 bytes
+                // (the `uint8` MLX hands an F8 tensor back as) or an integer
+                // would be read as the values 0..255.
+                Some(format!(
+                    "its weight_scale_2 has dtype {}, not a float",
+                    mlxcel_core::array_dtype(scale2)
+                ))
             } else {
                 None
             }
@@ -485,14 +496,53 @@ pub(super) fn stack_expert_global_scale(
         return Ok(());
     }
     let parts = super::sanitize::take_expert_parts(weights, prefix, projection, LEAF, num_experts)?;
-    let pointers: Vec<*const mlxcel_core::MlxArray> = parts
-        .iter()
-        .map(|part| {
-            part.as_ref().expect("a weight map holds no null array") as *const mlxcel_core::MlxArray
-        })
-        .collect();
+    let mut pointers: Vec<*const mlxcel_core::MlxArray> = Vec::with_capacity(parts.len());
+    for (expert, part) in parts.iter().enumerate() {
+        let part = part.as_ref().ok_or_else(|| {
+            format!("Internal error: {prefix}.experts.{expert}.{projection}.{LEAF} is a null array")
+        })?;
+        pointers.push(part as *const mlxcel_core::MlxArray);
+    }
     let (leaf, stacked) = crate::models::switch_layers::stack_expert_leaf(LEAF, &pointers);
+    drop(parts);
+    check_expert_global_scales(&stacked, prefix, projection, num_experts)?;
     weights.insert(format!("{prefix}.switch_mlp.{projection}.{leaf}"), stacked);
+    Ok(())
+}
+
+/// Refuse a stacked tensor-scale vector that is not one finite, positive
+/// scale per expert. The triplet checks cover only the experts that ship a
+/// `weight_scale_2`; a `global_scale` the checkpoint already carries (or a
+/// tensor scale of zero, infinity or NaN) would otherwise scale that
+/// expert's output to nothing or to non-finite values with no load error.
+/// One host read of `num_experts` floats per projection.
+fn check_expert_global_scales(
+    stacked: &mlxcel_core::MlxArray,
+    prefix: &str,
+    projection: &str,
+    num_experts: usize,
+) -> Result<(), String> {
+    let values = mlxcel_core::astype(stacked, dtype::FLOAT32);
+    mlxcel_core::eval(&values);
+    let scales: Vec<f32> = mlxcel_core::array_to_raw_bytes(&values)
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .collect();
+    if scales.len() != num_experts {
+        return Err(format!(
+            "Qwen4-Exp ModelOpt NVFP4 experts {prefix}.experts.*.{projection} carry {} tensor              scales for {num_experts} experts; each expert needs exactly one",
+            scales.len()
+        ));
+    }
+    if let Some((expert, scale)) = scales
+        .iter()
+        .enumerate()
+        .find(|(_, scale)| !(scale.is_finite() && **scale > 0.0))
+    {
+        return Err(format!(
+            "Qwen4-Exp ModelOpt NVFP4 expert {prefix}.experts.{expert}.{projection} has tensor              scale {scale}; it must be finite and positive"
+        ));
+    }
     Ok(())
 }
 
