@@ -363,10 +363,6 @@ void Device::clear_encoders() {
   encoders_->clear();
 }
 
-CommandEncoder* Device::find_encoder(Stream s) {
-  return encoders_->find(s);
-}
-
 CommandEncoder::CommandEncoder(Device& d)
     : device_(d),
       stream_(d),
@@ -461,13 +457,18 @@ std::string describe_device_error(hipError_t status, const char* where) {
 }
 
 void CommandEncoder::set_device_error(hipError_t status, const char* where) {
-  mark_faulted();
   // Keep the earliest error, as the Metal completion handler does.
   if (error_.valid()) {
     return;
   }
-  error_.set_message(
-      std::make_shared<std::string>(describe_device_error(status, where)));
+  set_error(std::make_shared<std::string>(describe_device_error(status, where)));
+}
+
+void CommandEncoder::set_error(std::shared_ptr<std::string> message) {
+  faulted_.store(true, std::memory_order_release);
+  if (!error_.valid()) {
+    error_.set_message(std::move(message));
+  }
 }
 
 void CommandEncoder::check_launch(const char* primitive) {
@@ -539,11 +540,12 @@ Device* find_device(int index) {
 } // namespace
 
 Error& record_stream_error(Stream s, hipError_t status, const char* where) {
+  auto message =
+      std::make_shared<std::string>(describe_device_error(status, where));
   if (s.device.type == mlx::core::Device::gpu) {
     if (Device* d = find_device(s.device.index)) {
-      if (auto* encoder = d->find_encoder(s)) {
-        encoder->set_device_error(status, where);
-        return encoder->error();
+      if (Error* error = d->encoders().record_error(s, message)) {
+        return *error;
       }
     }
   }
@@ -551,8 +553,7 @@ Error& record_stream_error(Stream s, hipError_t status, const char* where) {
   // must outlive every event that could point at it.
   static Error* fallback = new Error();
   if (!fallback->valid()) {
-    fallback->set_message(
-        std::make_shared<std::string>(describe_device_error(status, where)));
+    fallback->set_message(std::move(message));
   }
   return *fallback;
 }
@@ -980,16 +981,6 @@ void CommandEncoder::decode_capture_destroy() {
   }
 }
 
-void CommandEncoder::reset_for_reuse() {
-  // A captured decode step belongs to the thread that recorded it.
-  decode_capture_destroy();
-  decode_key_.clear();
-  pending_decode_key_.clear();
-  prefill_key_.clear();
-  pending_prefill_key_.clear();
-  bytes_in_graph_ = 0;
-}
-
 void CommandEncoder::commit() {
   if (!temporaries_.empty()) {
     add_completed_handler([temporaries = std::move(temporaries_)]() {});
@@ -1208,6 +1199,49 @@ void CommandEncoder::synchronize() {
   graph_node_args_prev_.clear();
   if (use_hip_graphs())
     flush_graph_deferred_frees();
+}
+
+CommandEncoder::Drain CommandEncoder::drain_for_reuse(
+    std::chrono::steady_clock::time_point deadline) {
+  using namespace std::chrono_literals;
+  // The handler runs after every kernel and earlier handler of the stream, so
+  // waiting for it covers both. On kBusy it stays queued and wakes nobody.
+  auto p = std::make_shared<std::promise<void>>();
+  std::future<void> handlers = p->get_future();
+  add_completed_handler([p = std::move(p)]() { p->set_value(); });
+  commit();
+  for (auto pause = 50us;; pause = std::min(pause * 2, 1000us)) {
+    if (faulted()) {
+      return Drain::kFailed;
+    }
+    const bool handled =
+        handlers.wait_for(pause) == std::future_status::ready;
+    const hipError_t status = hipStreamQuery(stream_);
+    // A poll of a busy stream leaves hipErrorNotReady pending, which the
+    // caller's next check_launch() would report as its own launch failure.
+    (void)hipGetLastError();
+    if (status == hipSuccess && handled) {
+      break;
+    }
+    if (status != hipSuccess && status != hipErrorNotReady) {
+      set_device_error(status, "reusing the stream of an exited thread");
+      return Drain::kFailed;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return Drain::kBusy;
+    }
+  }
+  release_inflight();
+  graph_node_args_.clear();
+  graph_node_args_prev_.clear();
+  // A captured decode step belongs to the thread that recorded it.
+  decode_capture_destroy();
+  decode_key_.clear();
+  pending_decode_key_.clear();
+  prefill_key_.clear();
+  pending_prefill_key_.clear();
+  bytes_in_graph_ = 0;
+  return Drain::kDone;
 }
 
 namespace {

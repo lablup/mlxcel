@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -263,15 +264,18 @@ class CommandEncoder {
   bool faulted() const {
     return faulted_.load(std::memory_order_acquire);
   }
-  void mark_faulted() {
-    faulted_.store(true, std::memory_order_release);
-  }
+  // Record |message| as this stream's failure, keeping an earlier one.
+  void set_error(std::shared_ptr<std::string> message);
 
-  // Drop the state tied to the stream this encoder served, before it serves
-  // another. Call after synchronize(), which leaves no open batch, temporaries
-  // or in-flight batches. The HIP stream, Worker, spare events and hipBLASLt
-  // seat and workspace (keyed by the HIP stream) carry over.
-  void reset_for_reuse();
+  // Get this encoder ready to serve another stream: commit what is open, wait
+  // until |deadline| for the kernels and completion handlers, and drop the
+  // state tied to the old stream. The HIP stream, Worker, spare events and
+  // hipBLASLt seat and workspace (keyed by the HIP stream) carry over.
+  // Unlike synchronize() it never blocks past the deadline and never throws
+  // the stream's error, which stays set for the events that point at it.
+  // kBusy leaves the encoder fit to go on serving its old stream.
+  enum class Drain { kDone, kBusy, kFailed };
+  Drain drain_for_reuse(std::chrono::steady_clock::time_point deadline);
 
   // Read and clear the calling thread's pending HIP error after |primitive|
   // launched its kernels, and throw it as that primitive's launch failure.
@@ -454,10 +458,6 @@ class Device {
   EncoderRegistry& encoders() {
     return *encoders_;
   }
-
-  // The encoder for |s| if one exists, without binding the device or creating
-  // one. For the error path, which must not make a HIP call that can fail.
-  CommandEncoder* find_encoder(Stream s);
 
   int hip_device() const {
     return device_;

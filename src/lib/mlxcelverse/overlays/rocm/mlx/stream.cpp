@@ -74,8 +74,11 @@ Stream new_stream(Device d) {
   auto& [streams, mtx] = all_streams();
   std::unique_lock lock(mtx);
   int index = streams.size();
-  auto& s = streams.emplace_back(index, d);
+  Stream s = streams.emplace_back(index, d);
   if (d == Device::gpu) {
+    // Outside the lock, which every new stream, CPU ones included, and
+    // get_streams() take: opening may wait for an exited thread's GPU work.
+    lock.unlock();
     gpu::new_stream(s);
   } else {
     cpu::new_stream(s);
@@ -87,8 +90,9 @@ Stream new_thread_unsafe_stream(Device d) {
   auto& [streams, mtx] = all_streams();
   std::unique_lock lock(mtx);
   int index = streams.size();
-  auto& s = streams.emplace_back(index, d);
+  Stream s = streams.emplace_back(index, d);
   if (d == Device::gpu) {
+    lock.unlock();
     gpu::new_thread_unsafe_stream(s);
   } else {
     cpu::new_thread_unsafe_stream(s);
@@ -107,8 +111,10 @@ Stream stream_from_thread_local_stream(ThreadLocalStream tls) {
   static thread_local std::map<ThreadLocalStream, Stream> streams;
   auto it = streams.find(tls);
   if (it == streams.end()) {
-    it = streams.emplace(tls, new_stream(tls.device)).first;
-    rocm::adopt_thread_stream(it->second);
+    // Owned before the emplace, which can throw.
+    Stream s = new_stream(tls.device);
+    rocm::adopt_thread_stream(s);
+    it = streams.emplace(tls, s).first;
   }
   return it->second;
 }

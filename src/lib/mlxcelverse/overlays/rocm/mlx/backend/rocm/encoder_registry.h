@@ -4,10 +4,12 @@
 
 #include "mlx/backend/rocm/device.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace mlx::core::rocm {
@@ -52,12 +54,16 @@ struct EncoderSlot {
 // stream its inputs were queued on, in order. Taking it waits for its work and
 // completion handlers first and holds off a lookup of the old index meanwhile,
 // so work on that index can only continue elsewhere once the old work is done.
+// That wait is bounded (kDrainBudget): if the old work outlasts it, the encoder
+// keeps its index and the new stream gets a new encoder.
 //
 // Encoders have no internal locking and get() returns a reference, so an
 // encoder must not be taken from under another thread. A thread that uses a
 // stream it does not own borrows the slot until end_borrow(), which
 // gpu::finalize and gpu::synchronize call; a borrowed slot is not taken.
-// Streams made with new_stream() are never retired and need no borrow.
+// Streams made with new_stream() are not retired when their creator exits and
+// need no borrow. (After clear() any stream's encoder is made on demand and is
+// free again after each eval, as below.)
 class EncoderRegistry {
  public:
   explicit EncoderRegistry(Device& device) : device_(device) {}
@@ -71,11 +77,13 @@ class EncoderRegistry {
   CommandEncoder& get(Stream s);
   // Give a new stream its encoder: a retired one if there is one.
   void open(Stream s);
-  // Make the calling thread the owner of |s|, retiring it at thread exit.
-  void adopt(Stream s);
-  // The encoder of |s| if there is one. Not a borrow: for the error path,
-  // which only touches the encoder's Error.
-  CommandEncoder* find(Stream s);
+  // Make the calling thread the owner of |s|, retiring it at thread exit. If
+  // the thread cannot own it, it is retired at once. Does not throw.
+  void adopt(Stream s) noexcept;
+  // Record |message| as the failure of |s| and return its encoder's Error, or
+  // null if |s| has no encoder. Done under the mutex, so the encoder cannot be
+  // given to another stream in between. Makes no HIP call.
+  Error* record_error(Stream s, std::shared_ptr<std::string> message);
   // Destroy every encoder, retired ones included. No other thread may be
   // using one.
   void clear();
@@ -93,11 +101,18 @@ class EncoderRegistry {
  private:
   using SlotPtr = std::shared_ptr<EncoderSlot>;
 
-  SlotPtr find_or_open(
+  // The reference is to the map's element, valid while |lock| is held.
+  const SlotPtr& find_or_open(
       int index,
       bool retired,
       std::unique_lock<std::mutex>& lock);
-  SlotPtr pick_retired();
+  // Both release |lock| while they talk to the runtime.
+  SlotPtr pick_retired(std::unique_lock<std::mutex>& lock);
+  CommandEncoder::Drain drain(
+      EncoderSlot& slot,
+      std::chrono::steady_clock::time_point deadline,
+      std::unique_lock<std::mutex>& lock);
+  bool takeable(const EncoderSlot& slot) const;
   void borrow(const SlotPtr& slot);
 
   Device& device_;

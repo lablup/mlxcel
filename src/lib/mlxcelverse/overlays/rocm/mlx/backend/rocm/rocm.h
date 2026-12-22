@@ -165,7 +165,7 @@ MLX_API EncoderStats encoder_stats();
 
 // Makes the calling thread the owner of a GPU stream MLX created for it
 // implicitly, so the stream's encoder is freed for reuse when the thread
-// exits. A no-op on the main thread, for a CPU stream and without ROCm.
+// exits. A no-op for a CPU stream and without ROCm.
 void adopt_thread_stream(Stream s);
 
 // Read-only host pointer to an evaluated array's bytes, the counterpart of

@@ -33,7 +33,7 @@
 # overlay-sha256: 9f5490b128aac1e7ca64eae9f0c90b46b0486680da1ad656661d5248e0eb703f mlx/io/safetensors.cpp
 # overlay-sha256: dcc9f2b30357d6237f74a4d14333ea3bba989b9ce981cc3c2c9ecc6ca0401fa6 mlx/ops.cpp
 # overlay-sha256: 01723b4317d4edb04cd20c3b1cc4140e63080410fe37ba640b85b2b82a7b3686 mlx/primitives.cpp
-# overlay-sha256: ac56c2282db7729de7bc16c0384c5795caad09b25df09f47606c08a3bf1a51e8 mlx/stream.cpp
+# overlay-sha256: be2d688fe3663c1a86c4bbb89bdc4c1c0c5ff25b0118f5f430eaa68d61969ca0 mlx/stream.cpp
 # note CMakeLists.txt: LOCAL_FIXES.md item 83 -- upstream ml-explore/mlx#5002/ml-explore/mlx#5003 Windows GGUF and DLL-install changes; no local fix, recorded because the residual is compared byte-for-byte.
 # note mlx/allocator.h: LOCAL_FIXES.md item 47 (owned ROCm asynchronous Data allocation friendship).
 # note mlx/backend/common/compiled.cpp: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's negative_strides tracking and the fork's constant-input skipping.
@@ -45,7 +45,7 @@
 # note mlx/fast_primitives.h: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's compile_options and the fork's output_input_aliases on fast::CustomKernel.
 # note mlx/io/safetensors.cpp: LOCAL_FIXES.md items 1 and 49: resolves the pin/fork conflict (empty-tensor guard + ROCm staged_write) and schedules load_safetensors on the GPU stream when rocm::is_available().
 # note mlx/ops.cpp: LOCAL_FIXES.md item 70: fp_dequantize builds fast::Quantize for NVFP4 without a global scale on a GPU stream (MLX_ROCM_NVFP4_GPU_DEQUANTIZE=0 restores the CPU route).
-# note mlx/stream.cpp: LOCAL_FIXES.md item 92: the implicit per-thread streams tell the ROCm backend which thread owns them, so their command encoders are reused after it exits.
+# note mlx/stream.cpp: LOCAL_FIXES.md item 92: the implicit per-thread streams tell the ROCm backend which thread owns them, so their command encoders are reused after it exits, and a GPU stream is opened after the stream-list lock is released.
 
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
@@ -508,11 +508,39 @@
    }
    return s.value();
  }
-@@ -106,6 +108,7 @@
+@@ -72,8 +74,11 @@
+   auto& [streams, mtx] = all_streams();
+   std::unique_lock lock(mtx);
+   int index = streams.size();
+-  auto& s = streams.emplace_back(index, d);
++  Stream s = streams.emplace_back(index, d);
+   if (d == Device::gpu) {
++    // Outside the lock, which every new stream, CPU ones included, and
++    // get_streams() take: opening may wait for an exited thread's GPU work.
++    lock.unlock();
+     gpu::new_stream(s);
+   } else {
+     cpu::new_stream(s);
+@@ -85,8 +90,9 @@
+   auto& [streams, mtx] = all_streams();
+   std::unique_lock lock(mtx);
+   int index = streams.size();
+-  auto& s = streams.emplace_back(index, d);
++  Stream s = streams.emplace_back(index, d);
+   if (d == Device::gpu) {
++    lock.unlock();
+     gpu::new_thread_unsafe_stream(s);
+   } else {
+     cpu::new_thread_unsafe_stream(s);
+@@ -105,7 +111,10 @@
+   static thread_local std::map<ThreadLocalStream, Stream> streams;
    auto it = streams.find(tls);
    if (it == streams.end()) {
-     it = streams.emplace(tls, new_stream(tls.device)).first;
-+    rocm::adopt_thread_stream(it->second);
+-    it = streams.emplace(tls, new_stream(tls.device)).first;
++    // Owned before the emplace, which can throw.
++    Stream s = new_stream(tls.device);
++    rocm::adopt_thread_stream(s);
++    it = streams.emplace(tls, s).first;
    }
    return it->second;
  }

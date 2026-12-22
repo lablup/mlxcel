@@ -2,7 +2,6 @@
 
 #include "mlx/backend/rocm/encoder_registry.h"
 #include "mlx/backend/rocm/rocm.h"
-#include "mlx/utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,50 +59,62 @@ ThreadEncoders& thread_encoders() {
   return state;
 }
 
-// Wait for |encoder|'s work and handlers and clear what belongs to its old
-// stream. False if it failed: it is then marked faulted and stays allocated,
-// since events may point at its Error, but is never picked again.
-bool drain(CommandEncoder& encoder) {
-  try {
-    encoder.synchronize();
-    encoder.reset_for_reuse();
-  } catch (...) {
-    encoder.mark_faulted();
-  }
-  // Polling a busy stream leaves hipErrorNotReady pending, which the caller's
-  // next check_launch() would report as its own launch failure.
-  (void)hipGetLastError();
-  return !encoder.faulted();
-}
+// How long a stream that needs an encoder waits for the work an exited thread
+// left on one before it makes another. Giving up costs one more encoder, not
+// an error, so this is short and does not follow MLX_ROCM_GPU_WATCHDOG_SECS,
+// whose whole seconds bound waits that have no alternative. It is long enough
+// for a decode step or a prefill batch to finish, which keeps the count at the
+// peak number of threads in normal use, and it limits growth behind a stuck
+// kernel to ten encoders a second.
+constexpr auto kDrainBudget = std::chrono::milliseconds(100);
 
 } // namespace
 
 CommandEncoder& EncoderRegistry::get(Stream s) {
   std::unique_lock lock(mtx_);
-  auto slot = find_or_open(s.index, /*retired=*/true, lock);
+  auto& slot = find_or_open(s.index, /*retired=*/true, lock);
   borrow(slot);
   return *slot->encoder;
 }
 
 void EncoderRegistry::open(Stream s) {
   std::unique_lock lock(mtx_);
-  find_or_open(s.index, /*retired=*/false, lock);
+  // The stream is already listed, so another thread may have found it and
+  // opened it on demand; it is an ordinary stream all the same.
+  find_or_open(s.index, /*retired=*/false, lock)->retired = false;
 }
 
-void EncoderRegistry::adopt(Stream s) {
+void EncoderRegistry::adopt(Stream s) noexcept {
   std::lock_guard lock(mtx_);
   auto it = slots_.find(s.index);
   if (it == slots_.end()) {
     return;
   }
-  thread_encoders().owned.push_back(it->second);
-  it->second->owner = &t_identity;
+  auto& slot = it->second;
+  if (!t_exited) {
+    try {
+      thread_encoders().owned.push_back(slot);
+      slot->owner = &t_identity;
+      return;
+    } catch (...) {
+    }
+  }
+  // Nothing will retire it later.
+  slot->retired = true;
+  slot->retired_at = ++retire_count_;
 }
 
-CommandEncoder* EncoderRegistry::find(Stream s) {
+Error* EncoderRegistry::record_error(
+    Stream s,
+    std::shared_ptr<std::string> message) {
   std::lock_guard lock(mtx_);
   auto it = slots_.find(s.index);
-  return it == slots_.end() ? nullptr : it->second->encoder.get();
+  if (it == slots_.end()) {
+    return nullptr;
+  }
+  auto& encoder = *it->second->encoder;
+  encoder.set_error(std::move(message));
+  return &encoder.error();
 }
 
 void EncoderRegistry::clear() {
@@ -131,10 +142,8 @@ void EncoderRegistry::clear() {
 
 uint64_t EncoderRegistry::idle() {
   std::lock_guard lock(mtx_);
-  return std::count_if(slots_.begin(), slots_.end(), [](const auto& entry) {
-    const auto& slot = *entry.second;
-    return slot.retired && slot.borrowers == 0 && !slot.draining &&
-        !slot.encoder->faulted();
+  return std::count_if(slots_.begin(), slots_.end(), [this](const auto& entry) {
+    return takeable(*entry.second);
   });
 }
 
@@ -151,10 +160,18 @@ void EncoderRegistry::end_borrow(EncoderSlot& slot) {
   slot.retired_at = ++retire_count_;
 }
 
-EncoderRegistry::SlotPtr EncoderRegistry::find_or_open(
+bool EncoderRegistry::takeable(const EncoderSlot& slot) const {
+  return slot.retired && slot.borrowers == 0 && !slot.draining &&
+      slot.encoder && !slot.encoder->faulted();
+}
+
+const EncoderRegistry::SlotPtr& EncoderRegistry::find_or_open(
     int index,
     bool retired,
     std::unique_lock<std::mutex>& lock) {
+  // Set once an encoder could not be taken in time: make one instead of
+  // spending the budget again.
+  bool give_up = false;
   for (;;) {
     if (auto it = slots_.find(index); it != slots_.end()) {
       if (!it->second->draining) {
@@ -166,60 +183,92 @@ EncoderRegistry::SlotPtr EncoderRegistry::find_or_open(
       continue;
     }
 
-    auto slot = pick_retired();
+    auto slot = give_up ? nullptr : pick_retired(lock);
+    if (slots_.count(index) != 0 || (slot && !takeable(*slot))) {
+      continue; // changed while the lock was released
+    }
     if (!slot) {
       slot = std::make_shared<EncoderSlot>();
       slot->registry = this;
       slot->index = index;
       slot->retired = retired;
       slot->encoder = std::make_unique<CommandEncoder>(device_);
-      slots_.emplace(index, slot);
+      auto it = slots_.emplace(index, std::move(slot)).first;
       g_counters.created.fetch_add(1, std::memory_order_relaxed);
-      return slot;
+      return it->second;
     }
 
-    slot->draining = true;
-    lock.unlock();
-    const bool usable = drain(*slot->encoder);
-    lock.lock();
-    slot->draining = false;
-    drained_.notify_all();
-    if (!usable || slots_.count(index) != 0) {
-      // Failed (the next pick skips it), or another thread gave |index| an
-      // encoder meanwhile, in which case this one stays retired.
+    const auto result =
+        drain(*slot, std::chrono::steady_clock::now() + kDrainBudget, lock);
+    if (result == CommandEncoder::Drain::kBusy) {
+      // Slow, not failed: it keeps its index, and a lookup that waited for it
+      // carries on behind the old work.
+      give_up = true;
+    }
+    if (result != CommandEncoder::Drain::kDone || slots_.count(index) != 0) {
       continue;
     }
     auto node = slots_.extract(slot->index);
     node.key() = index;
     slot->index = index;
     slot->retired = retired;
-    slots_.insert(std::move(node));
     g_counters.reused.fetch_add(1, std::memory_order_relaxed);
-    return slot;
+    return slots_.insert(std::move(node)).position->second;
   }
 }
 
-// A retired encoder nobody uses, preferably one whose work is done, else the
-// one retired longest ago: waiting for it, rather than making another, is what
-// bounds the count when threads exit with work in flight.
-EncoderRegistry::SlotPtr EncoderRegistry::pick_retired() {
-  SlotPtr busy;
+CommandEncoder::Drain EncoderRegistry::drain(
+    EncoderSlot& slot,
+    std::chrono::steady_clock::time_point deadline,
+    std::unique_lock<std::mutex>& lock) {
+  slot.draining = true;
+  lock.unlock();
+  auto result = CommandEncoder::Drain::kBusy;
+  try {
+    result = slot.encoder->drain_for_reuse(deadline);
+  } catch (...) {
+    // Out of host memory, say. Nothing is known to be wrong with the stream.
+  }
+  lock.lock();
+  slot.draining = false;
+  drained_.notify_all();
+  return result;
+}
+
+// A retired encoder nobody uses whose work is done, else the one retired
+// longest ago. The streams are queried with the lock released, so
+// the caller re-checks takeable().
+EncoderRegistry::SlotPtr EncoderRegistry::pick_retired(
+    std::unique_lock<std::mutex>& lock) {
+  std::vector<SlotPtr> candidates;
   for (auto& [index, slot] : slots_) {
-    if (!slot->retired || slot->borrowers > 0 || slot->draining ||
-        slot->encoder->faulted()) {
-      continue;
+    if (takeable(*slot)) {
+      candidates.push_back(slot);
     }
+  }
+  if (candidates.empty()) {
+    return nullptr;
+  }
+  std::sort(
+      candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+        return a->retired_at < b->retired_at;
+      });
+  lock.unlock();
+  SlotPtr busy;
+  SlotPtr idle;
+  for (auto& slot : candidates) {
     const hipError_t status = hipStreamQuery(slot->encoder->stream());
     if (status == hipSuccess) {
-      return slot;
+      idle = slot;
+      break;
     }
     (void)hipGetLastError();
-    if (status == hipErrorNotReady &&
-        (!busy || slot->retired_at < busy->retired_at)) {
+    if (!busy && status == hipErrorNotReady) {
       busy = slot;
     }
   }
-  return busy;
+  lock.lock();
+  return idle ? idle : busy;
 }
 
 void EncoderRegistry::borrow(const SlotPtr& slot) {
@@ -245,27 +294,24 @@ void end_encoder_borrow(Stream s) {
   if (t_borrowed == 0) {
     return;
   }
+  // Every match, not the first: after clear() the list can hold the cleared
+  // slot of this index next to its successor.
   auto& borrowed = thread_encoders().borrowed;
-  auto it = std::find_if(borrowed.begin(), borrowed.end(), [&](auto& slot) {
-    return slot->index == s.index &&
-        slot->registry->hip_device() == s.device.index;
+  std::erase_if(borrowed, [&](auto& slot) {
+    if (slot->index != s.index ||
+        slot->registry->hip_device() != s.device.index) {
+      return false;
+    }
+    slot->registry->end_borrow(*slot);
+    return true;
   });
-  if (it == borrowed.end()) {
-    return;
-  }
-  auto slot = std::move(*it);
-  borrowed.erase(it);
   t_borrowed = borrowed.size();
-  slot->registry->end_borrow(*slot);
 }
 
 void adopt_thread_stream(Stream s) {
-  // The main thread's streams live as long as the process, as before.
-  if (s.device.type != mlx::core::Device::gpu || is_main_thread() ||
-      t_exited) {
-    return;
+  if (s.device.type == mlx::core::Device::gpu) {
+    device(s.device).encoders().adopt(s);
   }
-  device(s.device).encoders().adopt(s);
 }
 
 EncoderStats encoder_stats() {
