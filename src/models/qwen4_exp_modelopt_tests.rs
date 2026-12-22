@@ -431,6 +431,12 @@ fn a_plain_nvfp4_declaration_needs_its_exclusions() {
     let error = detect(&plain(json!(without_attention))).expect_err("self_attn is not excluded");
     assert!(error.contains("`self_attn`"), "{error}");
 
+    // Another block size is refused before the exclusion list is read.
+    let mut wide = plain(ignore.clone());
+    wide["quantization_config"]["group_size"] = json!(32);
+    let error = detect(&wide).expect_err("group size 32");
+    assert!(error.contains("group_size 32"), "{error}");
+
     // A tower the config describes must be excluded too.
     let mut with_vision = plain(ignore);
     with_vision["vision_config"] = json!({"depth": 2});
@@ -477,6 +483,19 @@ fn the_nvfp4_default_is_merged_and_the_shards_read_mxfp8() {
     explicit["quantization"] = json!({"group_size": 32, "bits": 8});
     let source = text_config_source(&explicit, plan.unwrap()).expect("merge");
     assert_eq!(source["quantization"]["bits"], json!(8));
+}
+
+/// A declaration that quantizes only the n-gram table is refused: a
+/// ModelOpt pack must name at least one NVFP4 layer.
+#[test]
+fn a_table_only_declaration_is_refused() {
+    let full = full_config(Some(json!({
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {TABLE: {"quant_algo": "FP8"}},
+    })));
+    let error = detect(&full).expect_err("no NVFP4 layer");
+    assert!(error.contains("no NVFP4 layer"), "{error}");
 }
 
 /// The embedded MTP head derives its config from `config.json` itself: the
@@ -693,6 +712,49 @@ fn malformed_expert_tensors_are_refused_by_name() {
         "{error}"
     );
 
+    // Packed codes in another dtype or shape, and block scales that are
+    // neither E4M3 bytes nor a float.
+    for (leaf, replacement, word) in [
+        (
+            "weight",
+            dense(&[0.0; 16 * 64], &[16, 64]),
+            "not packed uint8 E2M1 codes",
+        ),
+        (
+            "weight",
+            bytes(&[0; 16 * 60], &[16, 60]),
+            "not [out, in / 2]",
+        ),
+        (
+            "weight_scale",
+            mlxcel_core::astype(
+                &dense(&[1.0; ROUTED * HIDDEN / 16], &[ROUTED, HIDDEN / 16]),
+                dtype::INT32,
+            ),
+            "not E4M3 bytes or a float",
+        ),
+    ] {
+        let (mut weights, _) = moe_checkpoint();
+        weights.insert(format!("{LAYER}.experts.1.gate_proj.{leaf}"), replacement);
+        let error = sanitize_error(weights);
+        assert!(
+            error.contains("model.layers.0.mlp.experts.1.gate_proj") && error.contains(word),
+            "{leaf}: {error}"
+        );
+    }
+
+    // A well-formed triplet of another size than expert 0's.
+    let (mut weights, _) = moe_checkpoint();
+    let mut rng = Rng(11);
+    Triplet::random(&mut rng, ROUTED / 2, HIDDEN, 1.0e-3)
+        .insert(&mut weights, &format!("{LAYER}.experts.2.gate_proj"));
+    let error = sanitize_error(weights);
+    assert!(
+        error.contains("model.layers.0.mlp.experts.2.gate_proj")
+            && error.contains("cannot be stacked"),
+        "{error}"
+    );
+
     // Affine per-expert planes under a ModelOpt declaration: no tensor scale
     // to stack, and no native NVFP4 plane to run.
     let mut weights = WeightMap::new();
@@ -759,6 +821,21 @@ fn expert_scales_are_checked_before_stacking() {
                 && error.contains("finite and positive"),
             "{bad}: {error}"
         );
+        assert!(!error.contains("  "), "one sentence: {error:?}");
+    }
+
+    // A stacked vector that is not one scale per expert.
+    for count in [EXPERTS - 1, EXPERTS + 1] {
+        let stacked = dense(&vec![1.0e-3; count], &[count]);
+        let error = check_expert_global_scales(&stacked, LAYER, "up_proj", EXPERTS)
+            .expect_err("the vector length differs from num_experts");
+        assert!(
+            error.contains(&format!(
+                "carry {count} tensor scales for {EXPERTS} experts"
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("  "), "one sentence: {error:?}");
     }
 
     // One expert shipped as an already converted plane with float16 block

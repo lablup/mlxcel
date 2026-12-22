@@ -530,7 +530,8 @@ fn check_expert_global_scales(
         .collect();
     if scales.len() != num_experts {
         return Err(format!(
-            "Qwen4-Exp ModelOpt NVFP4 experts {prefix}.experts.*.{projection} carry {} tensor              scales for {num_experts} experts; each expert needs exactly one",
+            "Qwen4-Exp ModelOpt NVFP4 experts {prefix}.experts.*.{projection} carry {} tensor \
+             scales for {num_experts} experts; each expert needs exactly one",
             scales.len()
         ));
     }
@@ -540,7 +541,8 @@ fn check_expert_global_scales(
         .find(|(_, scale)| !(scale.is_finite() && **scale > 0.0))
     {
         return Err(format!(
-            "Qwen4-Exp ModelOpt NVFP4 expert {prefix}.experts.{expert}.{projection} has tensor              scale {scale}; it must be finite and positive"
+            "Qwen4-Exp ModelOpt NVFP4 expert {prefix}.experts.{expert}.{projection} has tensor \
+             scale {scale}; it must be finite and positive"
         ));
     }
     Ok(())
