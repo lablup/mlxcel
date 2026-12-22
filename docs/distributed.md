@@ -855,7 +855,9 @@ serving node; see [`responses-api.md`](responses-api.md#serving-roles).
 A prefill or decode node generates only for its role transport. Its HTTP port
 serves `/health`, `/metrics` and the other endpoints that need no generation;
 a generation request on any API route gets an immediate HTTP 503 whose message
-names the node's role and says to use the router:
+names the node's role and says to use the router. This holds from the moment
+the port opens, so a request that arrives while the model still loads is not
+queued:
 
 ```json
 {"error":{"message":"This server is a disaggregated decode node (--node-role decode) and does not generate over HTTP; send the request to the cluster's router (--node-role router).","type":"server_error"}}
@@ -864,9 +866,15 @@ names the node's role and says to use the router:
 `/v1/messages` answers the same message as a 503 `api_error` in the Anthropic
 envelope. The startup warmup is skipped on these nodes with an info log line,
 so the first request routed to a node pays the warmup cost; `--no-warmup` is
-not needed. A role node that logs `falling back to the single-node scheduler
-loop` because a required flag is missing serves HTTP generation and warms up
-like a single node.
+not needed. Like a single node started with `--no-warmup`, a role node opens its
+HTTP port while the model loads, and `/health` answers 503 until the load is
+done. The role transport opens after that, once the node has hashed the
+checkpoint, so probe `--serving-bind` (or the router's `/router/stats`) to learn
+when handoffs work.
+
+A role node that logs `falling back to the single-node scheduler loop` because a
+required flag is missing serves HTTP generation and warms up like a single node.
+So does one with `--no-batch`, which has no role loop.
 
 ### Stopping a role node
 
@@ -878,18 +886,29 @@ decode node exits within a few seconds. With work in progress:
 - **Decode**: new handoffs, and handoffs whose KV has not arrived, are refused
   at once, so the router gets an error instead of a timeout. Active streams
   keep decoding for up to `--shutdown-timeout` seconds (default `30`, `0` ends
-  them at once), capped at 90 seconds so the exit stays inside the 120-second
-  limit on the model worker's shutdown. A stream still active then ends with an
-  error result.
-- **Prefill**: the request being prefilled is finished and handed off, or its
-  handoff failure is reported to the router. `--shutdown-timeout` does not
-  shorten this; the handoff has its own limits (10 seconds to reach the decode
-  node, then 55 seconds for the transfer). Requests received but not started
-  get an error result.
+  them at once), capped at 90. A stream still active then ends with an error
+  result.
+- **Prefill**: the prompt being computed gets up to `--shutdown-timeout` seconds,
+  capped at 30, and then ends with an error result. A prompt that finishes in
+  time is handed off, or its handoff failure is reported to the router.
+  `--shutdown-timeout` does not shorten the handoff, which has its own limits (10
+  seconds to reach the decode node, then 55 seconds for the transfer). Requests
+  received but not started get an error result at once.
+
+The two caps keep the exit inside the 120-second limit on the model worker's
+shutdown, past which the node exits `1` and the router waits out its own timeout
+for the request. A prompt can only end between two chunks of
+`--prefill-chunk-size` tokens (default `2048`). With chunking off
+(`--prefill-chunk-size 0`), or a model that prefills in one pass, the prompt runs
+to its end however long that takes, so a very long one can still reach that
+limit.
 
 To take a node out without failing requests, stop sending it traffic first: the
-router does not retry a request that a stopping node refused. Give the
-supervisor a grace period above the longer of the two bounds.
+router does not retry a request that a stopping node refused. Set the
+supervisor's grace period above `--shutdown-timeout` (after the cap) plus 15
+seconds for a decode node. A prefill node needs another 65 seconds to cover a
+handoff to a decode node that has stopped responding, plus the time of two
+prefill chunks.
 
 ### Optional NIXL host handoff
 

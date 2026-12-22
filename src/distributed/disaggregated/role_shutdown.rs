@@ -15,8 +15,8 @@
 //! How the networked role loops stop (#4263).
 //!
 //! A role loop used to end only when its transport closed, which nothing does
-//! on shutdown. [`RoleShutdown`] tells it when to stop and how long a decode
-//! node may keep its active streams. This module also answers the work a
+//! on shutdown. [`RoleShutdown`] tells it when to stop and how long it may keep
+//! working on what it has started. This module also answers the work a
 //! stopping node will not do, so the peer that sent it fails the request at
 //! once instead of waiting for its own timeout.
 
@@ -39,13 +39,14 @@ const SWEEP_FRAMES: usize = 1024;
 /// Upper bound on delivering one set of answers.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
-/// When a networked role loop stops, and how long a decode node may keep
-/// decoding its active streams after that.
+/// When a networked role loop stops, and how long it may keep working after
+/// that: a decode node on its active streams, a prefill node on the prompt it is
+/// computing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RoleShutdown {
     pub(crate) stop: CancellationToken,
-    /// Zero ends the active streams at once. A prefill node does not use it:
-    /// it finishes the request in progress, whose handoff has its own bounds.
+    /// Zero ends that work at once. It does not cover the handoff of a finished
+    /// prompt, which has its own bounds.
     pub(crate) drain: Duration,
 }
 

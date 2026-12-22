@@ -101,7 +101,7 @@ impl InProcessServer {
         if startup.warmup {
             // `start_server`'s decision: the same family skips, and a failed
             // warmup is logged, not fatal.
-            run_startup_warmup(&model_path, &config, &provider);
+            run_startup_warmup(&model_path, &provider);
         }
         let media_support = detect_model_media_support(&model_path);
         let state = install_media_startup_inputs(

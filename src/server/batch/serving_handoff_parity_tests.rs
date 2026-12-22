@@ -321,7 +321,7 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
         .expect("allocate handoff prefill sequence");
     let (prefill_seq, _pfx_rx) = make_request(prefill_id, &seq_tokenizer);
     let (wire, _) = sched
-        .prefill_request_for_handoff(prefill_seq)
+        .prefill_request_for_handoff(prefill_seq, &mut || false)
         .expect("prefill-role extract")
         .expect("prefill produced a handoff frame (not an immediate EOS)");
     let delivered = ship_over_coordinators(&wire);
@@ -458,7 +458,7 @@ fn serving_handoff_parity_chunked_prefill_matches_single_node_qwen3() {
         .expect("allocate handoff prefill sequence");
     let (prefill_seq, _pfx_rx) = make_request(prefill_id, &seq_tokenizer);
     let (wire, _) = sched
-        .prefill_request_for_handoff(prefill_seq)
+        .prefill_request_for_handoff(prefill_seq, &mut || false)
         .expect("chunked prefill-role extract")
         .expect("chunked prefill produced a handoff frame (not an immediate EOS)");
     let delivered = ship_over_coordinators(&wire);
@@ -911,6 +911,7 @@ fn serving_handoff_parity_stops_on_config_eos_minicpm() {
             false,
             prefill_tx,
             Arc::new(AtomicBool::new(false)),
+            &mut || false,
         )
         .expect("prefill-role extract")
         .expect("the first token is not EOS, so there is a frame to hand off");
@@ -985,7 +986,10 @@ fn check_networked_decode(bad_frame: bool) {
     let mut scheduler = build_paged_scheduler(model, tokenizer, crate::read_eos_token_ids(&dir));
     let id = scheduler.allocate_sequence_state().unwrap();
     let (seq, _rx) = make_request(id, &crate::tokenizer::load_tokenizer(&dir).unwrap());
-    let (wire, _) = scheduler.prefill_request_for_handoff(seq).unwrap().unwrap();
+    let (wire, _) = scheduler
+        .prefill_request_for_handoff(seq, &mut || false)
+        .unwrap()
+        .unwrap();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1160,6 +1164,7 @@ fn serving_handoff_preserves_sampler_feedback_qwen3() {
                 false,
                 tx,
                 Arc::new(AtomicBool::new(false)),
+                &mut || false,
             )
             .unwrap()
             .unwrap();

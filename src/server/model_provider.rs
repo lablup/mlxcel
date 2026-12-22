@@ -2028,6 +2028,21 @@ impl ModelProvider {
             nld_diffusion,
         };
 
+        // Refuse HTTP generation from the first request on (#4263): the
+        // listener opens while the model loads, and a request queued then would
+        // wait out the load, a streaming one behind a 200. The single-stream
+        // workers have no role loop and generate under every `--node-role`.
+        if !single_stream_queue_admission.load(Ordering::Acquire)
+            && let Ok(Some(role_loop)) = super::serving_role::role_loop(
+                sched_config.serving_mode,
+                sched_config.serving_bind,
+                &sched_config.decode_peers,
+                sched_config.cluster_auth.as_ref(),
+            )
+        {
+            batch_metrics.publish_serving_role(Some(role_loop.role));
+        }
+
         let request_memory_admission = uses_request_memory_admission(&model_path, &sched_config);
         let worker_handle = model_worker::spawn_model_worker_with_batch_config(
             model_path,
@@ -2236,9 +2251,17 @@ impl ModelProvider {
         }
     }
 
-    /// Fail while a disaggregated role loop owns the scheduler thread (#4263).
-    fn ensure_generates_over_http(&self) -> Result<()> {
-        match self.batch_metrics.serving_role() {
+    /// The disaggregated role this node serves instead of HTTP generation.
+    pub(crate) fn serving_role(&self) -> Option<super::serving_role::ServingRole> {
+        self.batch_metrics.serving_role()
+    }
+
+    /// Fail on a node that only serves its disaggregated role (#4263).
+    ///
+    /// Every generation request passes this check. A route calls it itself only
+    /// when it has work to skip or a response to commit before that.
+    pub(crate) fn ensure_generates_over_http(&self) -> Result<()> {
+        match self.serving_role() {
             Some(role) => Err(super::serving_role::ServingRoleError(role).into()),
             None => Ok(()),
         }

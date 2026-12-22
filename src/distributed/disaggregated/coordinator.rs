@@ -346,6 +346,7 @@ impl ServingCoordinator {
                 false,
                 req.response_tx,
                 req.cancelled,
+                &mut || false,
             )?;
             if let Some((bytes, _)) = frame {
                 self.send_handoff(&bytes)
@@ -414,15 +415,17 @@ impl ServingCoordinator {
     /// the whole stream and is marked done.
     ///
     /// The loop returns when the transport's inbound channel closes, or at
-    /// `stop` (#4263): the request in progress is finished first, its handoff
-    /// included, and every request received but not started is answered with an
-    /// error result. A non-request control frame is logged and skipped. The future is `!Send`
+    /// `shutdown.stop` (#4263). The prompt being computed then gets up to
+    /// `shutdown.drain`: one that finishes in time is handed off as usual, one
+    /// that does not ends between two chunks with an error result. Every request
+    /// received but not started is answered with an error result too. A
+    /// non-request control frame is logged and skipped. The future is `!Send`
     /// (the scheduler holds the per-process MLX pool), so a caller drives it on a
     /// current-thread runtime ([`serve_prefill_role_networked_blocking`]).
     pub(crate) async fn run_prefill_role_networked(
         &self,
         scheduler: &mut BatchScheduler,
-        stop: &CancellationToken,
+        shutdown: &RoleShutdown,
     ) -> Result<()> {
         // The whole node serves one model, so its handoff eligibility is fixed:
         // model-owned paged families (gemma3 / gemma4 / llama4 / qwen3_5 /
@@ -447,15 +450,15 @@ impl ServingCoordinator {
             );
         }
         let mut inbox = native_handoff::Inbox::new();
-        // Read `stop` only between requests: once P has sent the first token,
-        // abandoning the handoff would leave the router waiting for a
-        // continuation nobody owns.
-        while !stop.is_cancelled() {
+        // Besides the prompt itself, read `stop` only between requests: once P
+        // has sent the first token, abandoning the handoff would leave the
+        // router waiting for a continuation nobody owns.
+        while !shutdown.stop.is_cancelled() {
             let next = match inbox.pop_front() {
                 Some(frame) => Ok(frame),
                 None => tokio::select! {
                     biased;
-                    () = stop.cancelled() => break,
+                    () = shutdown.stop.cancelled() => break,
                     next = self.transport.recv() => next,
                 },
             };
@@ -552,6 +555,15 @@ impl ServingCoordinator {
             let reasoning_budget = request.sampling.reasoning_budget;
             let thinking_enter_block_on_start = request.sampling.thinking_enter_block_on_start;
             let sampling = sampling_from_serializable(&request.sampling);
+            // The prefill holds this thread, so the stop is seen between two
+            // chunks and the drain starts at most one chunk late.
+            let mut drain_until = None;
+            let mut give_up = || {
+                shutdown.stop.is_cancelled() && {
+                    let now = std::time::Instant::now();
+                    now >= *drain_until.get_or_insert(now + shutdown.drain)
+                }
+            };
             let frame = match scheduler.prefill_text_request_for_handoff(
                 request.prompt_tokens,
                 sampling,
@@ -560,6 +572,7 @@ impl ServingCoordinator {
                 thinking_enter_block_on_start,
                 token_tx,
                 Arc::new(AtomicBool::new(false)),
+                &mut give_up,
             ) {
                 Ok(frame) => frame,
                 // A per-request prefill/extract failure must not tear down the
@@ -1213,8 +1226,11 @@ impl ServingCoordinator {
             let mut i = 0;
             while i < streams.len() {
                 // Stalled receivers cost up to 3 s each; do not let them add
-                // up past the drain bound.
-                if drain_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                // up past the drain bound, or put off the stop that starts it.
+                if drain_until.map_or_else(
+                    || shutdown.stop.is_cancelled(),
+                    |until| tokio::time::Instant::now() >= until,
+                ) {
                     break;
                 }
                 let (id, stream) = &mut streams[i];
@@ -1525,7 +1541,7 @@ pub(crate) fn disaggregated_role_transport_config(
 
 /// Drive the prefill serving role over a real network transport on a fresh
 /// current-thread runtime, returning when the transport closes (#126 B3b2a) or
-/// `stop` is cancelled (#4263).
+/// once `shutdown` has run its course (#4263).
 ///
 /// The live counterpart of [`serve_prefill_role_blocking`]: instead of an
 /// in-process request channel, prefill requests arrive as
@@ -1547,12 +1563,12 @@ pub(crate) fn serve_prefill_role_networked_blocking(
     decode_peers: Vec<SocketAddr>,
     scheduler: &mut BatchScheduler,
     checkpoint: native_handoff::Checkpoint<'_>,
-    stop: &CancellationToken,
+    shutdown: &RoleShutdown,
     ready: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
     // A signal latched during the model load: do not hash the checkpoint or
     // announce a listener that closes again.
-    if stop.is_cancelled() {
+    if shutdown.stop.is_cancelled() {
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1592,7 +1608,7 @@ pub(crate) fn serve_prefill_role_networked_blocking(
                 .with_decode_allowlist(allowlist);
         coordinator.native = endpoint;
         coordinator
-            .run_prefill_role_networked(scheduler, stop)
+            .run_prefill_role_networked(scheduler, shutdown)
             .await
     })
 }

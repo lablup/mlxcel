@@ -1614,7 +1614,7 @@ fn run_disaggregated_serving_role(
         RoleShutdown, disaggregated_role_transport_config, serve_decode_role_networked_blocking,
         serve_prefill_role_networked_blocking,
     };
-    use crate::server::serving_role::{MAX_ROLE_DRAIN, RequestPump, ServingRole, role_loop};
+    use crate::server::serving_role::{RequestPump, ServingRole, role_loop};
 
     let role_loop = match role_loop(
         config.serving_mode,
@@ -1635,7 +1635,7 @@ fn run_disaggregated_serving_role(
     let bind = disaggregated_role_transport_config(role_loop.bind, role_loop.cluster_auth);
     let shutdown = RoleShutdown {
         stop: crate::server::shutdown::child_token(),
-        drain: crate::server::shutdown::drain().min(MAX_ROLE_DRAIN),
+        drain: role_loop.role.drain(crate::server::shutdown::drain()),
     };
     let _pump = RequestPump::start(
         role_loop.role,
@@ -1659,7 +1659,7 @@ fn run_disaggregated_serving_role(
                 config.decode_peers.clone(),
                 scheduler,
                 checkpoint,
-                &shutdown.stop,
+                &shutdown,
                 None,
             )
         }

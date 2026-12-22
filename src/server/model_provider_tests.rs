@@ -1129,8 +1129,8 @@ fn a_role_node_refuses_generation_and_hears_the_shutdown() {
     let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
     let worker = std::thread::spawn(move || {
         let stop = tokio_util::sync::CancellationToken::new();
-        // The pump publishes into metrics of its own, so the provider does not
-        // know the role yet: the request below is one sent just before.
+        // This provider was built without the role, so it queues the request
+        // below and the pump has to answer it.
         let _pump = RequestPump::start(
             ServingRole::Decode,
             request_rx,

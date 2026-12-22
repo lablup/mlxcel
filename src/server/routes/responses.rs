@@ -140,6 +140,13 @@ pub async fn create_response(
         return err.into_response();
     }
 
+    // A disaggregated role node generates nothing here (#4263). Say so before
+    // the MCP setup, which may contact servers, and before the tool loop, which
+    // commits its SSE response ahead of the first model turn.
+    if let Err(err) = state.model_provider.ensure_generates_over_http() {
+        return super::generation_error_to_response(err).into_response();
+    }
+
     // Server-side MCP tool loop (issue #1457): resolve the request's `mcp`
     // tools and approval answers first, so everything about them that is a
     // 400 is answered before any model or tool work. `None` when the request

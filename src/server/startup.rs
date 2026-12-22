@@ -2455,12 +2455,8 @@ pub(crate) fn startup_warmup_skip_reason(
 /// node runs a disaggregated role loop, which generates nothing over the
 /// request channel the warmup uses (#4263). A failed warmup is logged and never
 /// fatal: the first real request pays the cost instead.
-pub(crate) fn run_startup_warmup(
-    model_path: &Path,
-    config: &ServerConfig,
-    model_provider: &ModelProvider,
-) {
-    if let Some(role) = crate::server::serving_role::configured_role(config) {
+pub(crate) fn run_startup_warmup(model_path: &Path, model_provider: &ModelProvider) {
+    if let Some(role) = model_provider.serving_role() {
         tracing::info!(
             "Skipping text warmup on a disaggregated {} node; its first request warms the model",
             role.name()
@@ -4740,7 +4736,7 @@ async fn serve_with_side_model_workers(
     // Warmup generates a chat token, and image-only has no chat worker to run
     // it on (#2825).
     if startup.warmup && !no_chat {
-        run_startup_warmup(&startup.model_path, &config, model_provider.as_ref());
+        run_startup_warmup(&startup.model_path, model_provider.as_ref());
     }
 
     // Warn if operator requested a distinct /metrics port — not yet wired.

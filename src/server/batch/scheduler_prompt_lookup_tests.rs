@@ -55,6 +55,15 @@ pub(super) fn cycle_llama() -> crate::models::Llama3Model {
 
 /// A paged scheduler over [`cycle_llama`], for the role-loop tests (#4263).
 pub(crate) fn cycle_llama_scheduler_for_tests() -> BatchScheduler {
+    chunked_cycle_llama_scheduler_for_tests(512).0
+}
+
+/// [`cycle_llama_scheduler_for_tests`] with its prefill chunk size, and the
+/// counters that show how far a prefill has come.
+pub(crate) fn chunked_cycle_llama_scheduler_for_tests(
+    prefill_chunk_size: usize,
+) -> (BatchScheduler, Arc<BatchObservability>) {
+    let observability = Arc::new(BatchObservability::new());
     let sched = BatchScheduler::with_config(
         LoadedModel::Llama(cycle_llama()),
         MlxcelTokenizer::stub_all_byte_fallback(),
@@ -63,15 +72,15 @@ pub(crate) fn cycle_llama_scheduler_for_tests() -> BatchScheduler {
         4,
         8,
         Arc::new(BatchMetrics::new()),
-        Arc::new(BatchObservability::new()),
-        512,
+        Arc::clone(&observability),
+        prefill_chunk_size,
         false,
         PreemptionPolicy::default(),
         1,
         DecodeStorageBackend::Paged,
     );
     install_thread_local_default_stream(sched.generation_stream.as_ref());
-    sched
+    (sched, observability)
 }
 
 /// A dense Llama whose greedy continuation of token `t` is `next(t)`.

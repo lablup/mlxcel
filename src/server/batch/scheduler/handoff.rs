@@ -278,11 +278,17 @@ impl BatchScheduler {
     /// is never touched. Speculative burst is bypassed (it would complete the
     /// request locally, defeating the handoff).
     ///
+    /// `give_up` is polled between two chunks. Once it returns `true` the prompt
+    /// ends there with an error on its channel, and the result is `Ok(None)`: a
+    /// prefill node that is stopping uses it to bound the prompt in progress
+    /// (#4263). A single-pass prefill has no such point.
+    ///
     /// [`finish_prefill`]: Self::finish_prefill
     #[allow(dead_code)]
     pub(crate) fn prefill_request_for_handoff(
         &mut self,
         mut seq: SequenceInfo,
+        give_up: &mut dyn FnMut() -> bool,
     ) -> anyhow::Result<Option<PrefillHandoff>> {
         // The serving-role intake is strictly sequential, so a chunked prefill
         // left in progress would be a wiring bug; refuse rather than clobber it.
@@ -311,11 +317,25 @@ impl BatchScheduler {
         self.ensure_lora_applied(None);
         self.run_planned_prefill(seq);
         while self.chunked_prefill_seq.is_some() {
+            if give_up()
+                && let Some(seq) = self.chunked_prefill_seq.take()
+            {
+                tracing::warn!(
+                    "Prefill of sequence {seq_id} ended at {} of {} tokens: the node is stopping",
+                    seq.prefill_offset,
+                    seq.prompt_tokens.len()
+                );
+                self.abort_sequence(
+                    seq,
+                    "the prefill node is shutting down and ended this prompt at its drain bound",
+                );
+                break;
+            }
             self.continue_chunked_prefill();
         }
         // Lift the just-prefilled sequence back out before any local decode runs.
-        // If it finished at prefill (immediate EOS) it is already finalized and
-        // released, so there is nothing to hand off.
+        // If it finished at prefill (immediate EOS) or was given up it is already
+        // finalized and released, so there is nothing to hand off.
         let Some(seq) = self.active_batch.remove(seq_id) else {
             return Ok(None);
         };
@@ -346,7 +366,8 @@ impl BatchScheduler {
     /// and extract. `response_tx` carries the first sampled token's text back to
     /// the caller, which is the prefill node's half of the streamed output (the
     /// decode node emits the continuation, mirroring the router's first-token +
-    /// decode-token merge). `cancelled` is the client's cancellation flag.
+    /// decode-token merge). `cancelled` is the client's cancellation flag, and
+    /// `give_up` ends the prompt between two chunks, as described there.
     /// Returns `Ok(None)` when the request hit EOS at the first token, in which
     /// case there is nothing to hand off.
     ///
@@ -364,6 +385,7 @@ impl BatchScheduler {
         thinking_enter_block_on_start: bool,
         response_tx: mpsc::Sender<GenerateEvent>,
         cancelled: Arc<AtomicBool>,
+        give_up: &mut dyn FnMut() -> bool,
     ) -> anyhow::Result<Option<PrefillHandoff>> {
         // Reject model-owned paged families up front, before any allocation or
         // prefill work: the pool-block handoff only supports pool-backed dense
@@ -455,7 +477,7 @@ impl BatchScheduler {
             thinking,
             structured: None,
         };
-        self.prefill_request_for_handoff(seq)
+        self.prefill_request_for_handoff(seq, give_up)
     }
 
     /// Decode role (#126 B2b): reconstruct a handed-off sequence onto a fresh pool

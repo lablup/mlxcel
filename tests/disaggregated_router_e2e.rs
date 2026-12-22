@@ -2830,3 +2830,129 @@ async fn disaggregated_decode_node_drains_its_stream_on_sigterm() {
         decode = spawn_decode("30");
     }
 }
+
+/// SIGTERM while a prefill node computes a long prompt (#4263): the prompt
+/// ends at `--shutdown-timeout` with an error the router passes on, instead of
+/// holding the node until it is done.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_prefill_node_ends_a_long_prompt_on_sigterm() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let ports = reserve_ports(6);
+    let [prefill_http, decode_http, router_http] = [0, 1, 2].map(|i| ports[i].to_string());
+    let [prefill_addr, decode_addr, router_addr] =
+        [3, 4, 5].map(|i| format!("127.0.0.1:{}", ports[i]));
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let roles = ClusterRoles::new();
+    let node = |http: &str, role: &str, addr: &str, extra: &[&str]| {
+        let mut args = vec![
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            http,
+            "--node-role",
+            role,
+            "--serving-bind",
+            addr,
+        ];
+        args.extend(extra);
+        roles.spawn(&args)
+    };
+    let paged = ["--decode-storage-backend", "paged"];
+    let _decode = node(&decode_http, "decode", &decode_addr, &paged);
+    let prefill = node(
+        &prefill_http,
+        "prefill",
+        &prefill_addr,
+        &[
+            paged[0],
+            paged[1],
+            "--decode-peers",
+            &decode_addr,
+            "--shutdown-timeout",
+            "1",
+            // Many short chunks: the prompt can only end between two of them.
+            "--prefill-chunk-size",
+            "512",
+            "--metrics",
+        ],
+    );
+    let _router = node(
+        &router_http,
+        "router",
+        &router_addr,
+        &[
+            "--prefill-peers",
+            &prefill_addr,
+            "--decode-peers",
+            &decode_addr,
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(240);
+    assert!(
+        wait_for_router_peers_online(&router_http, deadline).await,
+        "the cluster never came up"
+    );
+
+    let request = tokio::spawn({
+        let url = format!("http://127.0.0.1:{router_http}/v1/completions");
+        async move {
+            let response = mlxcel::http_tls::client()
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": "qwen3", "prompt": "word ".repeat(24_000),
+                    "max_tokens": 4, "temperature": 0.0
+                }))
+                .send()
+                .await
+                .expect("POST /v1/completions");
+            let status = response.status();
+            (status, response.text().await.expect("read the reply"))
+        }
+    });
+    // The first chunk is through, so the node is inside the prompt.
+    let metrics = format!("http://127.0.0.1:{prefill_http}/metrics");
+    let chunks = async || {
+        let body = mlxcel::http_tls::client()
+            .get(&metrics)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        body.lines()
+            .find_map(|line| line.strip_prefix("mlxcel_batch_prefill_chunks_total "))?
+            .trim()
+            .parse::<f64>()
+            .ok()
+    };
+    while !chunks().await.is_some_and(|n| n >= 1.0) {
+        assert!(!request.is_finished(), "the prompt ended before the signal");
+        assert!(Instant::now() < deadline, "the prefill never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, elapsed) = terminate(prefill).await;
+    assert_eq!(status.code(), Some(0), "prefill exit status: {status}");
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+        "exit about 1 s after the signal: {elapsed:?}"
+    );
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the router answers once the node has refused the prompt")
+        .unwrap();
+    assert!(
+        !status.is_success() && reply.contains("shutting down"),
+        "{status} {reply}"
+    );
+}

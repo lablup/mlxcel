@@ -184,13 +184,15 @@ impl BatchMetrics {
         }
     }
 
-    /// Record the role loop that owns the scheduler thread, or that none does.
+    /// Record the role loop that owns the scheduler thread, or will once the
+    /// model has loaded, or that none does.
     pub(crate) fn publish_serving_role(&self, role: Option<ServingRole>) {
         self.serving_role
             .store(role.map_or(0, |role| role as u8 + 1), Ordering::Release);
     }
 
-    /// The role whose loop is running, during which HTTP generation is refused.
+    /// The role this node serves, or is about to serve once its model has
+    /// loaded. HTTP generation is refused while it is set.
     pub(crate) fn serving_role(&self) -> Option<ServingRole> {
         match self.serving_role.load(Ordering::Acquire) {
             0 => None,

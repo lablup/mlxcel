@@ -30,19 +30,27 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::ServerConfig;
 use super::model_provider::{GenerateEvent, ModelRequest};
 use super::state::BatchMetrics;
 use crate::distributed::ClusterAuth;
 use crate::distributed::disaggregated::ServingMode;
 
-/// Upper bound on a decode node's drain, whatever `--shutdown-timeout` says.
+/// Upper bounds on a role node's drain, whatever `--shutdown-timeout` says.
 ///
 /// The process joins the worker for at most [`super::WORKER_EXIT_TIMEOUT`]
-/// (120 s) and exits 1 past it. The rest of that budget covers the last decode
-/// tick, the error frames and the model teardown.
-pub(crate) const MAX_ROLE_DRAIN: Duration = Duration::from_secs(90);
-const _: () = assert!(MAX_ROLE_DRAIN.as_secs() + 20 <= super::WORKER_EXIT_TIMEOUT.as_secs());
+/// (120 s) and exits 1 past it. On a decode node the rest of that budget
+/// covers the last decode tick, the error frames and the model teardown.
+const MAX_DECODE_DRAIN: Duration = Duration::from_secs(90);
+/// A prompt that finishes just inside a prefill node's drain is still handed
+/// off, for up to 78 s: the first token (3 s), the decode node's answer (10 s),
+/// the transfer (55 s), its cancellation and error result (4 s), and the
+/// answers to the queued requests (6 s).
+const MAX_PREFILL_DRAIN: Duration = Duration::from_secs(30);
+const _: () = {
+    let budget = super::WORKER_EXIT_TIMEOUT.as_secs();
+    assert!(MAX_DECODE_DRAIN.as_secs() + 20 <= budget);
+    assert!(MAX_PREFILL_DRAIN.as_secs() + 78 + 10 <= budget);
+};
 
 /// How often an idle pump checks whether its role loop has ended.
 const PUMP_POLL: Duration = Duration::from_millis(100);
@@ -61,6 +69,15 @@ impl ServingRole {
             Self::Prefill => "prefill",
             Self::Decode => "decode",
         }
+    }
+
+    /// How long this role may keep working after the stop, given the process's
+    /// `--shutdown-timeout`.
+    pub(crate) fn drain(self, shutdown_timeout: Duration) -> Duration {
+        shutdown_timeout.min(match self {
+            Self::Prefill => MAX_PREFILL_DRAIN,
+            Self::Decode => MAX_DECODE_DRAIN,
+        })
     }
 }
 
@@ -100,8 +117,8 @@ pub(crate) struct RoleLoop {
 /// (`Hybrid`, `Router`); `Err` says why a prefill or decode node is
 /// misconfigured, in which case it serves HTTP like a single node.
 ///
-/// Used by: the model worker, and the startup warmup, which must reach the
-/// same answer without waiting for the worker.
+/// Used by: the model worker, and the provider, which must reach the same
+/// answer before the worker has loaded the model.
 pub(crate) fn role_loop(
     mode: ServingMode,
     serving_bind: Option<SocketAddr>,
@@ -138,31 +155,14 @@ pub(crate) fn role_loop(
     }))
 }
 
-/// The role whose loop this configuration starts, if any. The `--no-batch`
-/// worker has no role loop and serves HTTP under every `--node-role`.
-pub(crate) fn configured_role(config: &ServerConfig) -> Option<ServingRole> {
-    if config.no_batch {
-        return None;
-    }
-    role_loop(
-        config.serving_mode,
-        config.serving_bind,
-        &config.decode_peers,
-        config.cluster_auth.as_ref(),
-    )
-    .ok()
-    .flatten()
-    .map(|role_loop| role_loop.role)
-}
-
 /// Reads the worker's request channel while a role loop owns the scheduler
 /// thread, on a thread of its own that never touches MLX.
 ///
 /// `Shutdown` or a closed channel cancels the loop's stop token, a generation
-/// request is refused at once, and a prompt-cache warm-up is dropped. While
-/// the pump lives, the role is published in [`BatchMetrics`], so the provider
-/// refuses a request before it is queued; the pump answers one that was sent
-/// just before. Dropping the pump withdraws the role and joins the thread.
+/// request is refused at once, and a prompt-cache warm-up is dropped. The
+/// provider published the role in [`BatchMetrics`] before the worker started,
+/// so it refuses a request before it is queued. Dropping the pump withdraws the
+/// role, answers the requests sent since, and joins the thread.
 pub(crate) struct RequestPump {
     metrics: Arc<BatchMetrics>,
     done: Arc<AtomicBool>,
@@ -176,7 +176,6 @@ impl RequestPump {
         stop: CancellationToken,
         metrics: Arc<BatchMetrics>,
     ) -> Self {
-        metrics.publish_serving_role(Some(role));
         let done = Arc::new(AtomicBool::new(false));
         let loop_ended = Arc::clone(&done);
         let thread = std::thread::spawn(move || {
