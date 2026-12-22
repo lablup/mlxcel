@@ -23,7 +23,9 @@
 //!
 //! Integer and boolean values (Llama 4's position masks and query scale,
 //! issue #4201) are held as f32 too: `i32` values are exact below 2^24, an
-//! `i32` divide truncates, and a predicate is 1.0 or 0.0.
+//! `i32` divide truncates, and a predicate is 1.0 or 0.0. A `ui32` value (an
+//! MLX packed weight word, issue #4250) uses all 32 bits, so it is held as its
+//! bit pattern ([`Tensor::from_u32`]) until a `convert` reads it as a number.
 
 use std::collections::HashMap;
 
@@ -38,6 +40,11 @@ impl Tensor {
     pub(crate) fn new(shape: Vec<usize>, data: Vec<f32>) -> Self {
         assert_eq!(shape.iter().product::<usize>(), data.len(), "{shape:?}");
         Self { shape, data }
+    }
+
+    /// A `ui32` tensor, each word held as its bit pattern.
+    pub(crate) fn from_u32(shape: Vec<usize>, words: &[u32]) -> Self {
+        Self::new(shape, words.iter().map(|&w| f32::from_bits(w)).collect())
     }
 }
 
@@ -94,6 +101,58 @@ fn list(after: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The `[..] x [..]` dimension pair after `key`, empty when absent.
+fn dim_pair(rest: &str, key: &str) -> (Vec<usize>, Vec<usize>) {
+    match rest.split_once(key) {
+        None => (Vec::new(), Vec::new()),
+        Some((_, after)) => (list(after), list(after.split_once(" x ").unwrap().1)),
+    }
+}
+
+/// The row-major element offsets of `shape` over its dimensions `dims`, visited
+/// in the order `dims` lists them.
+fn offsets(shape: &[usize], dims: &[usize]) -> Vec<usize> {
+    let all = strides(shape);
+    let sizes: Vec<usize> = dims.iter().map(|&d| shape[d]).collect();
+    (0..sizes.iter().product())
+        .map(|flat| {
+            let idx = unravel(flat, &sizes);
+            idx.iter().zip(dims).map(|(i, &d)| i * all[d]).sum()
+        })
+        .collect()
+}
+
+/// `stablehlo.dot_general`: batch, then lhs free, then rhs free dimensions.
+fn dot_general(a: &Tensor, b: &Tensor, rest: &str, shape: Vec<usize>) -> Tensor {
+    let (ab, bb) = dim_pair(rest, "batching_dims = ");
+    let (ac, bc) = dim_pair(rest, "contracting_dims = ");
+    let free = |t: &Tensor, batch: &[usize], contract: &[usize]| -> Vec<usize> {
+        (0..t.shape.len())
+            .filter(|d| !batch.contains(d) && !contract.contains(d))
+            .collect()
+    };
+    let (a_free, b_free) = (
+        offsets(&a.shape, &free(a, &ab, &ac)),
+        offsets(&b.shape, &free(b, &bb, &bc)),
+    );
+    let (a_sum, b_sum) = (offsets(&a.shape, &ac), offsets(&b.shape, &bc));
+    let mut data = Vec::with_capacity(shape.iter().product());
+    for (ba, bb) in offsets(&a.shape, &ab).iter().zip(offsets(&b.shape, &bb)) {
+        for fa in &a_free {
+            for fb in &b_free {
+                data.push(
+                    a_sum
+                        .iter()
+                        .zip(&b_sum)
+                        .map(|(ka, kb)| a.data[ba + fa + ka] * b.data[bb + fb + kb])
+                        .sum(),
+                );
+            }
+        }
+    }
+    Tensor::new(shape, data)
+}
+
 /// Evaluates values of one builder body.
 pub(crate) struct Eval {
     defs: HashMap<String, String>,
@@ -135,7 +194,33 @@ impl Eval {
         t
     }
 
+    /// The start indices of a dynamic slice, clamped so `sizes` stays in range.
+    fn starts(&mut self, names: &[String], shape: &[usize], sizes: &[usize]) -> Vec<usize> {
+        names
+            .iter()
+            .zip(shape.iter().zip(sizes))
+            .map(|(name, (&dim, &size))| (self.get(name).data[0].max(0.0) as usize).min(dim - size))
+            .collect()
+    }
+
     fn eval(&mut self, rhs: &str) -> Tensor {
+        // The one generic-form op: a row gather by a one-element index vector.
+        if let Some(rest) = rhs.strip_prefix("\"stablehlo.gather\"") {
+            let ops = operands(rest);
+            let (x, ids) = (self.get(&ops[0]), self.get(&ops[1]));
+            let [rows, cols] = x.shape[..] else {
+                panic!("a row gather reads a matrix: {rhs}")
+            };
+            let data = ids
+                .data
+                .iter()
+                .flat_map(|&id| {
+                    let row = (id.max(0.0) as usize).min(rows - 1);
+                    x.data[row * cols..(row + 1) * cols].to_vec()
+                })
+                .collect();
+            return Tensor::new(result_shape(rhs), data);
+        }
         let op = rhs
             .strip_prefix("stablehlo.")
             .unwrap_or_else(|| panic!("unsupported op {rhs}"));
@@ -143,6 +228,141 @@ impl Eval {
         let shape = result_shape(rhs);
         let elt = result_elt(rhs);
         match head {
+            "constant" if elt == "ui32" => {
+                let text = rest
+                    .split_once("dense<")
+                    .and_then(|(_, r)| r.split_once('>'))
+                    .map(|(v, _)| v.trim_matches(['[', ']']))
+                    .expect("a ui32 constant");
+                let words: Vec<u32> = text.split(", ").map(|v| v.parse().unwrap()).collect();
+                let n = shape.iter().product();
+                let words = if words.len() == 1 {
+                    vec![words[0]; n]
+                } else {
+                    words
+                };
+                Tensor::from_u32(shape, &words)
+            }
+            "constant" if rest.contains("dense<\"0x") => {
+                let hex = rest.split('"').nth(1).unwrap().trim_start_matches("0x");
+                let data = hex
+                    .as_bytes()
+                    .chunks_exact(8)
+                    .map(|word| {
+                        let word = std::str::from_utf8(word).unwrap();
+                        f32::from_bits(u32::from_str_radix(word, 16).unwrap().swap_bytes())
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "shift_right_logical" | "and" | "or" if elt == "ui32" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let words: Vec<u32> = a
+                    .data
+                    .iter()
+                    .zip(&b.data)
+                    .map(|(x, y)| (x.to_bits(), y.to_bits()))
+                    .map(|(x, y)| match head {
+                        "and" => x & y,
+                        "or" => x | y,
+                        _ => x.checked_shr(y).unwrap_or(0),
+                    })
+                    .collect();
+                Tensor::from_u32(shape, &words)
+            }
+            "and" | "or" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let f: fn(f32, f32) -> f32 = if head == "and" { f32::min } else { f32::max };
+                let data = a.data.iter().zip(&b.data).map(|(&x, &y)| f(x, y)).collect();
+                Tensor::new(shape, data)
+            }
+            "convert" if rest.contains("ui32>) ->") => {
+                let x = self.get(&operands(rest)[0]);
+                Tensor::new(shape, x.data.iter().map(|v| v.to_bits() as f32).collect())
+            }
+            "dot_general" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                dot_general(&a, &b, rest, shape)
+            }
+            "transpose" => {
+                let x = self.get(&operands(rest)[0]);
+                let dims = list(rest.split_once("dims =").unwrap().1);
+                let data = offsets(&x.shape, &dims)
+                    .iter()
+                    .map(|&i| x.data[i])
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "slice" => {
+                let x = self.get(&operands(rest)[0]);
+                let ranges: Vec<Vec<usize>> = rest
+                    .split_once('[')
+                    .and_then(|(_, r)| r.split_once(']'))
+                    .map(|(r, _)| r.split(", "))
+                    .unwrap()
+                    .map(|r| r.split(':').map(|v| v.parse().unwrap()).collect())
+                    .collect();
+                let xs = strides(&x.shape);
+                let data = (0..shape.iter().product())
+                    .map(|flat| {
+                        let idx = unravel(flat, &shape);
+                        let at: usize = (0..idx.len())
+                            .map(|d| {
+                                let step = ranges[d].get(2).copied().unwrap_or(1);
+                                (ranges[d][0] + idx[d] * step) * xs[d]
+                            })
+                            .sum();
+                        x.data[at]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "concatenate" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let dim = rest.split_once("dim = ").unwrap().1;
+                let dim: usize = dim.split(' ').next().unwrap().parse().unwrap();
+                let (a_row, b_row) = (
+                    a.shape[dim..].iter().product::<usize>(),
+                    b.shape[dim..].iter().product::<usize>(),
+                );
+                let data = a
+                    .data
+                    .chunks(a_row)
+                    .zip(b.data.chunks(b_row))
+                    .flat_map(|(x, y)| x.iter().chain(y).copied())
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "dynamic_slice" => {
+                let ops = operands(rest);
+                let x = self.get(&ops[0]);
+                let starts = self.starts(&ops[1..], &x.shape, &shape);
+                let xs = strides(&x.shape);
+                let data = (0..shape.iter().product())
+                    .map(|flat| {
+                        let idx = unravel(flat, &shape);
+                        let at: usize = (0..idx.len()).map(|d| (starts[d] + idx[d]) * xs[d]).sum();
+                        x.data[at]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "dynamic_update_slice" => {
+                let ops = operands(rest);
+                let (mut x, update) = (self.get(&ops[0]), self.get(&ops[1]));
+                let starts = self.starts(&ops[2..], &x.shape, &update.shape);
+                let xs = strides(&x.shape);
+                for (flat, &value) in update.data.iter().enumerate() {
+                    let idx = unravel(flat, &update.shape);
+                    let at: usize = (0..idx.len()).map(|d| (starts[d] + idx[d]) * xs[d]).sum();
+                    x.data[at] = value;
+                }
+                x
+            }
             "constant" if elt == "i32" => {
                 let v: i32 = rest
                     .split_once("dense<")
@@ -249,12 +469,13 @@ impl Eval {
                 }
                 Tensor::new(shape, out)
             }
-            "negate" | "exponential" => {
+            "negate" | "exponential" | "tanh" | "rsqrt" => {
                 let x = self.get(&operands(rest)[0]);
-                let f = if head == "negate" {
-                    |v: f32| -v
-                } else {
-                    f32::exp
+                let f: fn(f32) -> f32 = match head {
+                    "negate" => |v| -v,
+                    "tanh" => f32::tanh,
+                    "rsqrt" => |v| v.sqrt().recip(),
+                    _ => f32::exp,
                 };
                 Tensor::new(shape, x.data.into_iter().map(f).collect())
             }

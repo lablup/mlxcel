@@ -664,12 +664,16 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
     // Model-level per-layer input embedding tensors (Gemma 4 E2B / E4B,
     // #4234), after the head and before the layers, as `take_model_weights`
     // (`emitter/model_ple.rs`) declares them: the token table whole like
-    // `embed`, the projection as a projection, its norm whole.
+    // `embed` or as its raw affine triple (issue #4250), the projection as a
+    // projection, its norm whole.
     if cfg.per_layer_input.is_some() {
         let root = s.layer_stem.strip_suffix("layers.").unwrap_or("");
-        out.push(WeightSpec::Whole(format!(
-            "{root}embed_tokens_per_layer.weight"
-        )));
+        let table = format!("{root}embed_tokens_per_layer.weight");
+        if cfg.packed_ple_table().is_some() {
+            push_proj(&mut out, table, true);
+        } else {
+            out.push(WeightSpec::Whole(table));
+        }
         push_proj(
             &mut out,
             format!("{root}per_layer_model_projection.weight"),

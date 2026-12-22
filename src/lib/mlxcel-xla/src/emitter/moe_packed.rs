@@ -14,7 +14,7 @@
 
 //! Packed MLX affine-quantized MoE expert bank (issue #3585).
 //!
-//! The loader keeps an expert bank's packed `U32` weight and its f16 / bf16
+//! The loader keeps an expert bank's packed `U32` weight and its f16, bf16 or f32
 //! `scales` / `biases` resident instead of dequantizing the bank to f32 at load
 //! (about 8x the device memory at 4 bits). Each routed bank arrives flattened to
 //! `[E, out * in_packed]` (packed) and `[E, out * n_groups]` (scales / biases),
@@ -55,16 +55,17 @@ pub(crate) const PREFILL_CHUNK_ENV: &str = "MLXCEL_XLA_MOE_PREFILL_CHUNK";
 pub(crate) const PREFILL_CHUNK_BYTES: usize = 512 << 20;
 
 /// One MLX affine-quantized projection kept packed on device: a routed bank
-/// (`experts = Some(E)`, args flattened to `[E, out * cols]`) or a shared-expert
-/// projection (`experts = None`, args `[out, cols]`).
+/// (`experts = Some(E)`, args flattened to `[E, out * cols]`) or one plain
+/// `[out, in]` matrix (`experts = None`, args `[out, cols]`): a shared-expert
+/// projection, or the per-layer token embedding table (issue #4250).
 pub(crate) struct PackedProj {
     /// The packed `ui32` weight.
     pub packed: Val,
-    /// The per-group scales (f16 or bf16).
+    /// The per-group scales (f16, bf16 or f32).
     pub scales: Val,
-    /// The per-group biases (f16 or bf16).
+    /// The per-group biases (f16, bf16 or f32).
     pub biases: Val,
-    /// Experts in a routed bank; `None` for a shared-expert projection.
+    /// Experts in a routed bank; `None` for a plain matrix.
     pub experts: Option<usize>,
     /// Output rows per expert.
     pub out: usize,
@@ -117,6 +118,15 @@ impl PackedProj {
         let m = idx.ty.shape[0];
         let rows = [&self.packed, &self.scales, &self.biases].map(|t| b.gather_rows_nd(t, idx));
         self.dequant_rows(b, rows, m)
+    }
+
+    /// The rows `idx` (`[M, 1]` i32) of a plain matrix as `[M, in]` f32: only
+    /// the gathered rows are dequantized.
+    pub(crate) fn gather_matrix_rows(&self, b: &mut Builder, idx: &Val) -> Val {
+        debug_assert!(self.experts.is_none(), "a routed bank gathers experts");
+        let [packed, scales, biases] =
+            [&self.packed, &self.scales, &self.biases].map(|t| b.gather_rows_nd(t, idx));
+        b.dequant_affine(&packed, &scales, &biases, self.bits, self.group_size)
     }
 
     /// Experts `[e0, e1)` of the bank as `[e1 - e0, out, in]` f32 weights.
