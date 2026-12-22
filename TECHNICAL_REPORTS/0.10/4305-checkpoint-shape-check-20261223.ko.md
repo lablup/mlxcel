@@ -99,7 +99,7 @@ Gemma 3n audio tower는 loader가 따로 있어 upload의 검사를 거치지 �
 
 PR 본문에 기록된 내용입니다.
 
-- 로컬 model 저장소의 header sweep은 352개 디렉터리 중 165개 검사, 187개 건너뜀, 거부 0개입니다. 건너뛴 것은 config reader나 name resolver가 자체적으로 거부한 경우(대부분 이 backend가 읽지 않는 architecture)와, 마지막 shard가 없는 디렉터리 5개입니다.
+- 로컬 model 저장소의 header sweep은 352개 디렉터리 중 165개 검사, 187개 건너뜀, 거부 0개입니다. 건너뛴 것은 config reader나 name resolver가 자체적으로 거부한 경우(대부분 이 backend가 읽지 않는 architecture)와, `model.safetensors.index.json`이 실제로 없는 shard 이름을 가리키는 디렉터리 5개(`molmo2-4b`, Qwen3-VL 8B와 32B의 4-bit 변환본)입니다. 변환 과정에서 shard는 새로 쓰고 index는 원본 것을 남겨 둔 경우로, tensor 파일은 온전합니다. 이 PR 이전에도 이 backend는 이 디렉터리들을 열지 못했습니다.
 - GB10(OpenXLA CUDA)에서 gpt-oss-20b mxfp4, Llama 4 Scout, DeepSeek-V2-Lite, LFM2-8B-A1B, Granite 4.0 H Tiny, Gemma 4 E2B, Gemma 3n E2B가 모두 프랑스의 수도는 Paris라고 답했습니다. Granite는 `mlxcel-server`를 통해서도 같았습니다.
 - main을 마지막으로 merge하기 전에 Gemma 3n E2B가 audio tower를 load해 audio prompt에 답했고, SSM model check를 mamba2-130m에서 실행했습니다. 둘 다 그 merge 뒤에는 다시 실행하지 않았습니다. audio prompt는 test tone이었으므로 load가 되는 것만 보여 주며 품질은 보여 주지 않습니다.
 - config의 `intermediate_size`를 절반으로 줄인 Llama 3.2 1B는 거부합니다. `checkpoint tensor model.layers.0.mlp.down_proj.weight has shape [2048, 8192] (stored [2048, 1024] as 4-bit U32), config.json implies [2048, 4096]`

@@ -99,7 +99,7 @@ The Gemma 3n audio tower has its own loader, so it does not go through the uploa
 
 As recorded in the PR body.
 
-- Header sweep of the local model store, 352 directories: 165 checked, 187 skipped, 0 refused. The skips are the config readers' or name resolvers' own refusals (mostly architectures this backend does not read), plus five directories whose last shard is missing.
+- Header sweep of the local model store, 352 directories: 165 checked, 187 skipped, 0 refused. The skips are the config readers' or name resolvers' own refusals (mostly architectures this backend does not read), plus five directories (`molmo2-4b` and the 8B and 32B Qwen3-VL 4-bit conversions) whose `model.safetensors.index.json` names shard files that are not there: the conversion rewrote the shards and kept the source index. Their tensor files are complete; this backend already could not open them before this PR.
 - On GB10 (OpenXLA CUDA), gpt-oss-20b mxfp4, Llama 4 Scout, DeepSeek-V2-Lite, LFM2-8B-A1B, Granite 4.0 H Tiny, Gemma 4 E2B and Gemma 3n E2B each answer that the capital of France is Paris. Granite also does through `mlxcel-server`.
 - Before the last merge of main, Gemma 3n E2B loaded its audio tower and answered an audio prompt, and the SSM model check ran on mamba2-130m. Neither was repeated after that merge. The audio prompt was a test tone, so it shows loading, not quality.
 - Llama 3.2 1B with `intermediate_size` halved in its config is refused: `checkpoint tensor model.layers.0.mlp.down_proj.weight has shape [2048, 8192] (stored [2048, 1024] as 4-bit U32), config.json implies [2048, 4096]`.
