@@ -71,8 +71,9 @@ impl AttentionResidual {
         // M = L * S, and the mix runs L batches where a decode step runs one.
         // Metal picks the kernel for such a product by its row count on every
         // Apple generation: on 13 and 14 (M1, M2) the matmul overlay sends at
-        // most 6 rows through per-row GEMV and more through the steel GEMM
-        // tile (issue #3468); on 15 and later upstream `gemv_wide` takes 2 to
+        // most 2 rows through per-row GEMV and more through the steel GEMM
+        // tile (issue #3468; the cap is `MLXCEL_DENSE_GEMV_ROWS`, 2 since
+        // #3774); on 15 and later upstream `gemv_wide` takes 2 to
         // 12 float32 rows since the MLX pin reached ml-explore/mlx#4977
         // (#3685), with a per-lane K share set by the row count (issue
         // #3797). Either way a verify block parts from the chain, so inside
