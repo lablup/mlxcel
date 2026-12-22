@@ -275,6 +275,42 @@ fn refused_moe_configs_fail_fast_by_name() {
     }
 }
 
+/// Each reader refuses a router variant, a schedule or a routed-expert shape
+/// the shared primitives do not compute, naming the field.
+#[test]
+fn readers_refuse_unsupported_routing_and_schedules_by_field() {
+    use serde_json::json;
+    let cases = [
+        (GLM, "scoring_func", json!("softmax"), "scoring_func"),
+        (GLM, "topk_method", json!("greedy"), "topk_method"),
+        (GLM, "num_experts_per_tok", json!(9), "experts-per-token"),
+        (
+            GLM,
+            "moe_intermediate_size",
+            json!(null),
+            "moe_intermediate_size",
+        ),
+        (GLM, "n_group", json!(3), "grouped routing"),
+        (GLM, "topk_group", json!(3), "grouped routing"),
+        (GLM, "n_group", json!(8), "at least 2 experts"),
+        (GLM, "routed_scaling_factor", json!("2"), "must be a number"),
+        (GLM, "norm_topk_prob", json!(1), "must be a boolean"),
+        (DOTS1, "moe_layer_freq", json!(2), "moe_layer_freq"),
+        (ERNIE, "moe_gate_act", json!("sigmoid"), "moe_gate_act"),
+        (ERNIE, "moe_layer_interval", json!(0), "moe_layer_interval"),
+        (ERNIE, "moe_layer_start_index", json!(3), "no MoE layer"),
+    ];
+    for (config, key, value, needle) in cases {
+        let mut v: serde_json::Value = serde_json::from_str(config).unwrap();
+        v[key] = value.clone();
+        let error = Config::from_json_str(&v.to_string()).expect_err(key);
+        assert!(
+            error.contains(needle),
+            "{key}={value}: {needle:?} in {error}"
+        );
+    }
+}
+
 /// Writes a header-only safetensors file holding `names` (each an f32 `[1, 4]`).
 fn write_checkpoint(dir: &std::path::Path, names: &[String]) {
     let mut header = serde_json::Map::new();
