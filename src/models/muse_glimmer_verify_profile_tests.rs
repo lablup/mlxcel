@@ -109,7 +109,7 @@ fn real_checkpoint_profile_of_the_verify_step() {
                             .collect()
                     })
                     .collect();
-                let mut caches = prefill_rows(&model, &prompts, width.max(2));
+                let mut caches = prefill_rows(model, &prompts, width.max(2));
                 let flat: Vec<i32> = (0..rows * width)
                     .map(|i| ((i * 13 + 3) % vocab) as i32)
                     .collect();

@@ -134,7 +134,7 @@ where
                 first_bonus: first[0],
                 first_hidden: hidden,
                 max_tokens: row.max_tokens,
-                cancel: &*row.cancel,
+                cancel: &row.cancel,
             }
         })
         .collect();
