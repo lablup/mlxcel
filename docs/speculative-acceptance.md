@@ -34,6 +34,17 @@ temperature; emit the argmax on mismatch. **Not lossless** at `temperature > 0`:
 the served stream is the target's greedy stream, not a sample from `p`. Its
 acceptance probability is `q(argmax p)`.
 
+The MTP verify loop excepts its seeded, unfiltered requests (#4167, #4154): a
+request that carries a `seed` and samples with no truncation filter draws the
+target token at every verify position with the keyed Gumbel noise plain decode
+uses at that absolute position (`mlxcel_core::sampling_keyed`), so the emitted
+stream is exactly plain keyed decode and is lossless at `temperature > 0` for
+any verify width. **An unseeded request, or a seeded request with a filter,
+still takes the per-position argmax at every verify position**: the prefill
+bonus is sampled as usual and the continuation after that token is the
+target's greedy stream, whatever the temperature. `docs/CONTINUOUS_BATCHING.md`
+carries the full scope of the keyed draw.
+
 The Muse Glimmer assistant drafter (#1343) runs on the same DFlash round loop
 under this rule, with no dispatch difference from the Qwen 3.5 DFlash drafter:
 its proposals are sampled per masked slot under the request's sampler and
@@ -90,18 +101,20 @@ acceptance-optimal rule: see the next section.
 | `PromptLookupDrafter` on the engine's token-only loop (`mlxcel generate --prompt-lookup`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `PromptLookupDrafter` in the server scheduler (`--draft-kind prompt-lookup`, the same `Engine::verify_round`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
-| Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**) |
+| Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**); a seeded, unfiltered request draws keyed (#4167, lossless) |
 | DFlash round loop (Qwen 3.5 DFlash drafter) | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
 | DFlash round loop (Speculators or OpenBMB DSpark drafter on a dense Qwen3 or Llama target, #3261) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Inkling 2 bundled DSpark drafter, #3374) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Muse Glimmer assistant drafter) | argmax (lossless here, probe-gated) | argmax-against-argmax (**biased**) |
 
-"Classic decode" on this page means plain non-speculative decoding. The MTP and DFlash verify paths select the target token with
-`argmax_per_position` / `argmax_logits_to_array` regardless of the sampler, and
-their drafters return token ids without the distribution they were drawn from
-(`Drafter::draft_block` returns `Vec<i32>`). Making them lossless requires
-widening both the drafter interface and `MtpTarget::verify_forward`'s output.
+"Classic decode" on this page means plain non-speculative decoding. Outside the
+seeded, unfiltered keyed scope above, the MTP and DFlash verify paths select
+the target token with `argmax_per_position` / `argmax_logits_to_array`
+regardless of the sampler, and their drafters return token ids without the
+distribution they were drawn from (`Drafter::draft_block` returns `Vec<i32>`).
+Making those requests lossless requires widening both the drafter interface
+and `MtpTarget::verify_forward`'s output.
 
 Prompt lookup proposes deterministically, so its `q` is one-hot on the drafted
 token `d`. The two acceptance probabilities then coincide at `p(d)`

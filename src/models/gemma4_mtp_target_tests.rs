@@ -146,6 +146,80 @@ fn argmax_per_position_returns_one_id_per_position() {
     assert_eq!(argmax, vec![2, 0, 3]);
 }
 
+/// Issue #4169 item 3 (behavior pin): outside the keyed scope a
+/// `temperature > 0` request takes the per-position argmax at every verify
+/// position, so the continuation after the prefill bonus is the target's
+/// greedy stream. Only a seeded, unfiltered request draws keyed (#4154,
+/// #4167), at each position's own absolute position.
+///
+/// `docs/speculative-acceptance.md` states both halves. A change that makes
+/// the unseeded or filtered branch sample instead of taking the argmax must
+/// fail here, and so must one that drops the keyed draw from the seeded
+/// branch.
+#[test]
+fn verify_tokens_takes_the_argmax_outside_the_keyed_scope() {
+    let _runtime = crate::initialize_runtime();
+    // Row 0 is a near tie (id 2 at 0.9, id 0 at 0.85) so a sampled draw over
+    // this row has a real chance of disagreeing with the argmax; rows 1 and
+    // 2 have clear winners.
+    let data: Vec<f32> = vec![
+        0.85, 0.1, 0.9, 0.2, // row 0 -> id 2
+        1.2, 0.3, 0.2, 0.1, // row 1 -> id 0
+        0.05, 0.2, 0.4, 0.8, // row 2 -> id 3
+    ];
+    let logits = mlxcel_core::from_slice_f32(&data, &[1, 3, 4]);
+    let logits = logits.as_ref().unwrap();
+    let argmax = Gemma4MtpTargetAdapter::argmax_per_position(logits);
+    assert_eq!(argmax, vec![2, 0, 3]);
+
+    let unseeded = SamplingConfig::with_temperature(1.5);
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &unseeded, 7),
+        argmax,
+        "an unseeded temperature > 0 request takes the argmax at every verify position"
+    );
+
+    let filtered = SamplingConfig {
+        seed: Some(11),
+        top_k: 3,
+        ..SamplingConfig::with_temperature(1.5)
+    };
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &filtered, 7),
+        argmax,
+        "a seeded request with a truncation filter takes the argmax"
+    );
+
+    let seeded = SamplingConfig {
+        seed: Some(11),
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(1.5)
+    };
+    let keyed = mlxcel_core::sampling_keyed::keyed_block_tokens(logits, &seeded, &[7])
+        .expect("a seeded, unfiltered sampler is the keyed scope")
+        .pop()
+        .expect("one row");
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &seeded, 7),
+        keyed,
+        "a seeded, unfiltered request takes the keyed draw at position 7"
+    );
+
+    // The keyed branch must be observably not-argmax, or the two argmax
+    // assertions above would pass for a plain-sampling branch too. Row 0's
+    // near tie (`temperature = 1.5`) gives the keyed draw a real chance of
+    // disagreeing, so some position in this range must.
+    let keyed_disagrees = (7..31)
+        .any(|position| Gemma4MtpTargetAdapter::verify_tokens(logits, &seeded, position) != argmax);
+    assert!(
+        keyed_disagrees,
+        "the keyed draw disagrees with the argmax somewhere, so the argmax \
+         assertions pin a real difference"
+    );
+}
+
 /// Issue #518: `prefill_and_seed` with an adopted prompt-cache offset forwards
 /// ONLY the suffix and reuses the cached KV for the prefix, producing the
 /// SAME first bonus and `kv_offset` as a cold full-prompt prefill.
