@@ -63,6 +63,21 @@ fn every_model_type_has_one_row() {
     assert!(lookup(None).is_none());
 }
 
+/// GraniteMoE (#4196) is not a dense family, but its block is the Granite row.
+#[test]
+fn granitemoe_takes_the_granite_block() {
+    assert!(lookup(Some("granitemoe")).is_none());
+    assert_eq!(
+        block_lookup(Some("granitemoe")).map(|row| row.label),
+        Some("Granite")
+    );
+    assert_eq!(
+        block_lookup(Some("llama")).map(|row| row.label),
+        Some("Llama")
+    );
+    assert!(block_lookup(Some("qwen3_moe")).is_none());
+}
+
 /// A spec-crate row and the table row for the same family agree: the emitter
 /// reads the shared facts instead of holding a second copy.
 #[test]
@@ -93,6 +108,10 @@ fn unsupported_family_message_lists_the_table() {
         "HunYuan",
         "OLMo",
         "GLM-4",
+        "GLM-4.5",
+        "dots.llm1",
+        "ERNIE-4.5-MoE",
+        "GraniteMoE",
     ] {
         assert!(err.contains(label), "names {label}: {err}");
     }

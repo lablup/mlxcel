@@ -378,6 +378,18 @@ pub(super) fn lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
         .find(|family| family.model_types.contains(&model_type))
 }
 
+/// The row whose attention block `model_type` uses. A table family is its own
+/// row; GraniteMoE (#4196) is the Granite block (biases and the four scalar
+/// multipliers) with the MoE FFN that [`super::moe_families`] builds in place
+/// of the dense MLP, so it resolves through the Granite row without being a
+/// dense family itself.
+pub(super) fn block_lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
+    match model_type {
+        Some("granitemoe") => lookup(Some("granite")),
+        other => lookup(other),
+    }
+}
+
 /// The table's family names, for the unsupported-family message.
 pub(super) fn supported_labels() -> String {
     FAMILIES

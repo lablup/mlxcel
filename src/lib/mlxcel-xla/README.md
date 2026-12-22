@@ -270,7 +270,7 @@ A checkpoint that nests a family's tensors under another root resolves once per 
 
 ### Dense families (issue #4194)
 
-A dense decoder that differs from Llama only in configuration is one row of the table in `src/emitter/dense_family.rs`, keyed by the `config.json` `model_type`. The backend-neutral facts of each row (norm kind, block layout, query/key norm, RoPE layout and base, tie default) come from `mlxcel_model_spec::dense_family`, which the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read too. The rows cover `llama`, `mistral`, `minicpm`, `seed_oss`, `mimo`, `internlm3`, `exaone`, `granite`, `cohere`, `cohere2`, `stablelm`, `starcoder2`, `ernie4_5`, `exaone4`, `hunyuan_v1_dense`, `olmo` and `glm4`.
+A dense decoder that differs from Llama only in configuration is one row of the table in `src/emitter/dense_family.rs`, keyed by the `config.json` `model_type`. The backend-neutral facts of each row (norm kind, block layout, query/key norm, RoPE layout and base, tie default) come from `mlxcel_model_spec::dense_family`, which the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read too. The rows cover `llama`, `mistral`, `minicpm`, `seed_oss`, `mimo`, `internlm3`, `exaone`, `granite`, `cohere`, `cohere2`, `stablelm`, `starcoder2`, `ernie4_5`, `exaone4`, `hunyuan_v1_dense`, `olmo` and `glm4`. GraniteMoE (`granitemoe`) is not a row, but it takes its attention block from the `granite` row and its MoE FFN from `src/emitter/moe_families.rs`.
 
 A row refuses at load, naming the field, any variant the graph cannot reproduce. For the `mistral`, `ernie4_5`, `exaone4` and `olmo` rows this includes a non-null Mistral `sliding_window` (v0.1; v0.2 and later write `null`), ERNIE 4.5 `use_bias = true`, EXAONE 4 hybrid attention (`sliding_window_pattern`, or a `layer_types` entry other than `full_attention`) and the OLMo options listed in `src/emitter/dense_family_readers.rs` (for example `clip_qkv` or grouped key/value heads).
 
@@ -373,6 +373,17 @@ On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on
 - The grouped sigmoid router's first-index argmax reduces the non-negative reversed rank `E - i` with a `maximum`. The pinned IREE CUDA compiler pads a signed i32 `minimum` or `maximum` reduction with the unsigned identity once a row reaches 32 lanes, so the previous `minimum` against an `i32::MAX` sentinel returned `-1` for every router with 32 or more experts.
 
 Measurements and the 30B gate are in `spike/openxla/FINDINGS_ssm.md` (#3585).
+
+### MoE family readers (issue #4196)
+
+GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), GraniteMoE (`granitemoe`) and Qwen3.5-MoE (`qwen3_5_moe`) are config readers on the shared MoE FFN, packed expert bank and router; none carries routing math of its own. `emitter/moe_families.rs` maps each family's fields onto `MoeConfig`, and `MoeTensorNames` records where its router, bank, shared experts and correction bias live, which is all `weights::weight_specs` reads.
+
+- GLM-4.5 and dots.llm1 use the grouped sigmoid router with `e_score_correction_bias` (selection only), `routed_scaling_factor`, `n_shared_experts` ungated shared experts and `first_k_dense_replace` leading dense layers. GLM-4.5 adds a q/k/v bias and half-split partial RoPE (`partial_rotary_factor`, as HF `Glm4MoeAttention`); dots.llm1 the per-head q/k RMSNorm and the stacked `mlp.experts.*` bank. MTP layers past `num_hidden_layers` are not loaded.
+- ERNIE-4.5-MoE uses interleaved RoPE (`rope_interleaved`) and the one routing primitive this issue added, `MoeScoring::SoftmaxCorrected`: the `[1, E]` `moe_statics.e_score_correction_bias` is added to the softmax scores for selection only, and the picks are weighted by their uncorrected scores divided by `max(sum, 1e-12)`. `moe_layer_start_index` / `moe_layer_interval` / `moe_layer_end_index` become the leading-dense prefix or an exact layer mask. The mlx-community conversions drop `moe_statics`; `Config::from_json` then routes on the plain softmax router, which is what the MLX loader's zero bias computes.
+- GraniteMoE reuses the dense Granite arm (the four multipliers) and routes with the renormalized softmax top-k. Its fused `input_linear` `[E, 2I, H]` bank is split at upload by `WeightSpec::ExpertRows` with the rows of `mlxcel_model_spec::fused_gate_up`, the same rule the MLX sanitizer uses. XLA refuses every quantized GraniteMoE checkpoint, including `mlx_lm.convert` `switch_mlp` exports, which MLX accepts; supporting those is a follow-up.
+- Qwen3.5-MoE is the Qwen3.5 VLM wrapper over the GatedDeltaNet hybrid with a gated shared expert; an all-MoE text config needs no dense `intermediate_size`.
+
+Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer), DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) and gpt-oss (attention sinks, clamped SwiGLU, #4198) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe}-tiny`.
 
 ### LLaVA independent reference gate
 
