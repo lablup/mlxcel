@@ -685,6 +685,26 @@ fn head_weight<'a>(embed: &'a Val, lm_head: &'a Option<Val>) -> &'a Val {
     lm_head.as_ref().unwrap_or(embed)
 }
 
+/// Take a block or final norm weight (`[hidden]`). A non-parametric LayerNorm
+/// (`Config::norm_weightless`, OLMo, #4194) has no such tensor, so no argument is
+/// declared and the norm multiplies by a constant one; `weights::weight_specs`
+/// skips the same tensors. Every other config declares the argument exactly as
+/// before, byte-identical.
+fn take_norm_weight(
+    b: &mut Builder,
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    c: &Config,
+    loc: String,
+) -> Val {
+    if c.norm_weightless {
+        let one = b.const_f32(1.0);
+        b.broadcast(&one, &[], vec![c.hidden])
+    } else {
+        take_arg(decls, idx, Ty::f32(vec![c.hidden]), loc)
+    }
+}
+
 /// Take the final-norm affine bias `params['final_norm_bias']` (`[H]`) for a
 /// LayerNorm arch (`norm_bias`, StableLM/StarCoder2), or `None` for an RMSNorm
 /// arch (which emits no such arg, keeping its graph byte-identical). Taken right
@@ -758,8 +778,8 @@ fn take_layer_weights(
     // input_layernorm: present unless the reordered (OLMo) post-norm drops it.
     let in_ln = c
         .has_input_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("in_ln")));
-    let post_ln = has_post.then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("post_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("in_ln")));
+    let post_ln = has_post.then(|| take_norm_weight(b, decls, idx, c, p("post_ln")));
     let up = (has_ffn && !moe_layer).then(|| take_weight(b, decls, idx, c, inter, h, p("up")));
     let (wk, wo, wq, wv, mla) = if !has_attn {
         (None, None, None, None, None)
@@ -847,10 +867,10 @@ fn take_layer_weights(
     // Feed-forward norms. Gemma2/3 add pre AND post; OLMo2/3 add post only.
     let pre_ff_ln = c
         .has_pre_ff_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("pre_ff_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("pre_ff_ln")));
     let post_ff_ln = c
         .has_post_ff_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("post_ff_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("post_ff_ln")));
     // #498 optional handles, appended after the feed-forward norms in the canonical
     // order `weight_specs` (`weights.rs`) mirrors: the LayerNorm affine biases (in_ln
     // then, when present, post_ln), the o_proj bias, then the MLP biases (down, gate,
@@ -1153,12 +1173,7 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -3412,13 +3427,24 @@ fn emit_attention(
     // OLMo2/3 norm the whole flat projection; both before RoPE, applied once here so
     // they reach the single / ragged / prefill paths together. A config without
     // `qk_norm` emits nothing, so every existing graph is unchanged.
-    let (q, kk) = apply_qk_norm(b, c, k, lw, q, kk);
+    // HunYuan dense norms after the rotation instead (`qk_norm_after_rope`).
+    let (q, kk) = if c.qk_norm_after_rope {
+        (q, kk)
+    } else {
+        apply_qk_norm(b, c, k, lw, q, kk)
+    };
     // RoPE, unless this layer skips it: a SmolLM3 NoPE-masked layer, or a Cohere2
     // full-attention (rope_on_sliding_only) layer. On the layer's own RoPE base
     // (dual-RoPE local/global for Gemma3 / OLMo3), with the arch's rotation
     // convention and width (interleaved / partial for Cohere / StableLM).
     let (q, kk) = if c.layer_uses_rope(li) {
         layout.rope_qk(b, c, li, &q, &kk)
+    } else {
+        (q, kk)
+    };
+    // The normed key is what the cache stores, as in the MLX model.
+    let (q, kk) = if c.qk_norm_after_rope {
+        apply_qk_norm(b, c, k, lw, q, kk)
     } else {
         (q, kk)
     };
@@ -3912,12 +3938,7 @@ fn build_batched_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -4302,12 +4323,7 @@ fn build_ragged_arg_schema(b: &mut Builder, c: &Config, bsz: usize) -> (Vec<ArgD
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -4668,12 +4684,7 @@ fn build_prefill_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);

@@ -268,6 +268,12 @@ Checkpoints that store MoE experts one tensor each (stock Mixtral `experts.{e}.{
 
 A checkpoint that nests a family's tensors under another root resolves once per checkpoint (`src/checkpoint_root.rs`, rules in `mlxcel_model_spec::tensor_names`): Qwen3.5 text under `model.language_model.`, `language_model.model.` (mlx-vlm) or bare `model.`, and Gemma 3n audio under `model.` or at the top level. A checkpoint under none of the known roots, or under two, fails naming the probe tensor.
 
+### Dense families (issue #4194)
+
+A dense decoder that differs from Llama only in configuration is one row of the table in `src/emitter/dense_family.rs`, keyed by the `config.json` `model_type`. The backend-neutral facts of each row (norm kind, block layout, query/key norm, RoPE layout and base, tie default) come from `mlxcel_model_spec::dense_family`, which the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read too. The rows cover `llama`, `mistral`, `minicpm`, `seed_oss`, `mimo`, `internlm3`, `exaone`, `granite`, `cohere`, `cohere2`, `stablelm`, `starcoder2`, `ernie4_5`, `exaone4`, `hunyuan_v1_dense`, `olmo` and `glm4`. GraniteMoE (`granitemoe`) is not a row, but it takes its attention block from the `granite` row and its MoE FFN from `src/emitter/moe_families.rs`.
+
+A row refuses at load, naming the field, any variant the graph cannot reproduce. For the `mistral`, `ernie4_5`, `exaone4` and `olmo` rows this includes a non-null Mistral `sliding_window` (v0.1; v0.2 and later write `null`), ERNIE 4.5 `use_bias = true`, EXAONE 4 hybrid attention (`sliding_window_pattern`, or a `layer_types` entry other than `full_attention`) and the OLMo options listed in `src/emitter/dense_family_readers.rs` (for example `clip_qkv` or grouped key/value heads).
+
 ### Prefill from embeddings
 
 The emitter exposes a second, non-overloaded StableHLO module named
@@ -586,8 +592,8 @@ form. It is the `src/validation.rs` module, run as a normal test:
 cargo test -p mlxcel-xla --lib validation
 ```
 
-`validation::REGISTERED` lists the fixtures (currently `llama-3.2-1b`, whose
-goldens live in `assets/llama-3.2-1b/`). The check honors `MLXCEL_XLA_PRECISION`:
+`validation::REGISTERED` lists the fixtures, each with its goldens in
+`assets/<arch>/` (the dense families included). The check honors `MLXCEL_XLA_PRECISION`:
 the goldens are the default `f32` graphs, so a byte-exact run under `f16` / `bf16`
 is rejected with a clear message instead of a confusing diff.
 
@@ -623,7 +629,11 @@ MLXCEL_XLA_PRECISION=f16 MLXCEL_XLA_DEVICE=metal cargo run --release \
 
 ### Adding a family is turnkey
 
-1. Emit correctly: extend `Config::from_json` and the emitter for the
+1. Emit correctly: a dense family that differs from Llama only in configuration
+   is a facts row in `mlxcel_model_spec::dense_family` plus a table row in
+   `src/emitter/dense_family.rs`, with a reader in
+   `src/emitter/dense_family_readers.rs` only for fields no other family has.
+   Anything else extends `Config::from_json` and the emitter for the
    architecture (the structural invariant tests in `emitter/mod.rs` cover the new
    switches: RoPE kind, q/k/v bias, tied / untied head, soft-caps).
 2. Prove it: `scripts/xla/validate_arch.sh --model <checkpoint>` must report a
@@ -787,6 +797,7 @@ upstream fused quantized-matmul, rather than forcing an int8-beats-f16 win in-tr
 | `src/iree.rs` | (feature `iree`) FFI to the shim; `IreeLlama` (single-seq) and `IreeRaggedLlama` (batched) load weights, compile + run the graphs. |
 | `src/checkpoint_shards.rs` | (feature `iree`) `Shards`: every shard mapped once and indexed by tensor name, with per-expert restacking (#4191). |
 | `src/checkpoint_root.rs` | `CheckpointRoot`: the per-family wrapper root a checkpoint uses, resolved once with the shared `mlxcel_model_spec::tensor_names` rule (#4191). |
+| `src/emitter/dense_family.rs` | (issue #4194) The declarative dense family table, one row per `model_type` family; `dense_family_readers.rs` holds the family-specific config readers. |
 | `src/batch.rs` | (feature `iree`) `XlaBatchEngine`: the continuous-batching engine (slots + queue + admit/decode/evict) and `XlaReferenceEngine` (single-seq reference for validation). The backend-neutral `Scheduler` bookkeeping is unit-tested without IREE. |
 | `src/validation.rs` | (issue #496) Reusable per-architecture structural harness: the `ArchFixture` registry + `check_arch` byte-exact golden gate + `emit_graphs` freeze primitive. Pure Rust; runs under `cargo test`. The execution tier lives in `scripts/xla/validate_arch.sh` + `spike/openxla/oracle_continuation.py`. |
 | `csrc/xla_iree.c` | C shim over the IREE runtime C API (one session, resident weights, threaded KV; single-seq `prefill`/`decode` plus the ragged `prefill_slot`/`decode_ragged` with a device-side per-slot KV write). |
