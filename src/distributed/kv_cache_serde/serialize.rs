@@ -17,35 +17,46 @@
 //! # Wire Format (little-endian)
 //!
 //! ```text
-//! [version: u8]           // Cache serialization version (2 current, 1 legacy)
+//! [version: u8]           // Cache serialization version (3 current; 2 and 1 legacy)
 //! [cache_type: u8]        // Standard=0, Rotating=1, Chunked=2
 //! [num_layers: u32 LE]    // Number of cache layers
 //! [metadata_len: u32 LE]  // JSON metadata length
-//! [metadata: bytes]       // JSON-encoded SerializableCacheState (includes tensor data,
-//!                         // backend metadata, and optional paged sequence state)
+//! [metadata: bytes]       // JSON-encoded SerializableCacheState (backend metadata,
+//!                         // optional paged sequence state, and every tensor's shape
+//!                         // and dtype with its `data` empty)
 //! For each layer:
 //!   [has_data: u8]        // 0 = empty layer, 1 = has key/value tensors
+//! [tensor_count: u32 LE]  // Tensors of the state: each dense entry's keys and then
+//!                         // its values, then each paged block's
+//! For each tensor:
+//!   [len: u64 LE]         // Bytes of the tensor
+//!   [data: bytes]
 //! ```
+//!
+//! Versions 1 and 2 end after the presence flags and carry each tensor's bytes
+//! inside the JSON, as an array of numbers: several bytes of text for each byte
+//! of tensor, which made the handoff of a long prompt both slow and larger than
+//! a transport frame.
 //!
 //! Used by: disaggregated serving pipeline (prefill -> decode handoff)
 
 use anyhow::{Context, Result};
 
 use super::types::{
-    CACHE_FORMAT_VERSION_V2, CacheMetadata, CacheType, RawTensorData, SerializableCacheEntry,
+    CACHE_FORMAT_VERSION_V3, CacheMetadata, CacheType, RawTensorData, SerializableCacheEntry,
     SerializableCacheState, SerializablePagedBlock, SerializablePagedSequenceState,
     SerializableSequenceBackend,
 };
 
 /// Current cache serialization format version.
-pub const CACHE_FORMAT_VERSION: u8 = CACHE_FORMAT_VERSION_V2;
+pub const CACHE_FORMAT_VERSION: u8 = CACHE_FORMAT_VERSION_V3;
 
 /// Serialize a `SerializableCacheState` into the binary wire format.
 ///
 /// Returns the complete byte buffer ready for network transfer.
 pub fn serialize_cache_state(state: &SerializableCacheState) -> Result<Vec<u8>> {
-    let metadata_json =
-        serde_json::to_vec(state).context("failed to serialize cache state metadata to JSON")?;
+    let metadata_json = super::types::detached::without_tensor_bytes(|| serde_json::to_vec(state))
+        .context("failed to serialize cache state metadata to JSON")?;
 
     let metadata_len = u32::try_from(metadata_json.len())
         .map_err(|_| anyhow::anyhow!("metadata JSON exceeds u32 length"))?;
@@ -53,8 +64,13 @@ pub fn serialize_cache_state(state: &SerializableCacheState) -> Result<Vec<u8>> 
     let num_layers = u32::try_from(state.entries.len())
         .map_err(|_| anyhow::anyhow!("num_layers exceeds u32"))?;
 
+    let tensor_count = u32::try_from(state.tensors().count())
+        .map_err(|_| anyhow::anyhow!("tensor count exceeds u32"))?;
+    let tensor_bytes: usize = state.tensors().map(|tensor| 8 + tensor.data.len()).sum();
+
     // Header (10 bytes) + metadata + per-layer presence flags (1 byte each)
-    let estimated_size = 10 + metadata_json.len() + state.entries.len();
+    // + the tensors' count and bytes.
+    let estimated_size = 10 + metadata_json.len() + state.entries.len() + 4 + tensor_bytes;
     let mut buf = Vec::with_capacity(estimated_size);
 
     // Write header
@@ -65,16 +81,19 @@ pub fn serialize_cache_state(state: &SerializableCacheState) -> Result<Vec<u8>> 
     buf.extend_from_slice(&metadata_json);
 
     // Write per-layer presence flags.
-    // The actual tensor data is carried inside the JSON metadata
-    // (via SerializableCacheState -> RawTensorData), so no separate
-    // binary tensor frames are needed. The flags are retained for
-    // forward-compatible framing.
     for entry in &state.entries {
         if entry.keys.is_some() && entry.values.is_some() {
             buf.push(1); // has_data
         } else {
             buf.push(0); // empty layer
         }
+    }
+
+    // The tensors' bytes, in `SerializableCacheState::tensors` order.
+    buf.extend_from_slice(&tensor_count.to_le_bytes());
+    for tensor in state.tensors() {
+        buf.extend_from_slice(&(tensor.data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&tensor.data);
     }
 
     Ok(buf)

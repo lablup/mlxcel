@@ -8,6 +8,23 @@ compat/llama-server/b10621/
 
 The manifest is the authority. This page explains how to read it, how it is enforced, and how to regenerate it. Epic #1431 tracks the work of widening the boundary; issue #1443 introduced the manifest.
 
+## Contents
+
+- [Frozen reference](#frozen-reference)
+- [Reading the manifest](#reading-the-manifest)
+- [Migrating: what changed to reach b10621](#migrating-what-changed-to-reach-b10621)
+- [Sharding](#sharding)
+- [Enforcement](#enforcement)
+- [Model sources](#model-sources)
+- [GGML runtime, placement, and memory options](#ggml-runtime-placement-and-memory-options)
+- [Chat templates, reasoning, and output parsing](#chat-templates-reasoning-and-output-parsing)
+- [Multimodal projectors and request media](#multimodal-projectors-and-request-media)
+- [Audio transcription](#audio-transcription)
+- [Regeneration](#regeneration)
+- [RoPE and YaRN runtime overrides](#rope-and-yarn-runtime-overrides)
+- [Prompt caching and continuous batching](#prompt-caching-and-continuous-batching)
+- [Logging, introspection, and built-in presets](#logging-introspection-and-built-in-presets)
+
 ## Frozen reference
 
 | Item | Value |

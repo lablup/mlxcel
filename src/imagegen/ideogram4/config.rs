@@ -144,6 +144,7 @@ impl Ideogram4TransformerConfig {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        let text = crate::models::sanitize_config_json(&text);
         let value: Value = serde_json::from_str(&text)
             .with_context(|| format!("cannot parse {}", path.display()))?;
         Self::from_json(&value).with_context(|| format!("invalid {}", path.display()))

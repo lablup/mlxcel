@@ -199,6 +199,7 @@ impl OmoikaneModel {
         let dir = dir.as_ref();
         let json = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("Cannot read Omoikane config.json: {e}"))?;
+        let json = crate::models::sanitize_config_json(&json);
         let args: ModelArgs = serde_json::from_str(&json)
             .map_err(|e| format!("Invalid Omoikane config.json: {e}"))?;
         args.validate()?;

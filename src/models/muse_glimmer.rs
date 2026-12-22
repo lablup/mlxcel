@@ -77,6 +77,16 @@ pub struct MuseGlimmerTextModel {
     /// `--kv-cache-mode q4` (issue #4134).
     kv_modes: MuseKvModes,
     numerics: MuseNumerics,
+    /// Whether the speculative forwards (verify blocks and the one-row steps
+    /// of a burst and of the exactness probes) run the row-invariant
+    /// quantized kernel (issue #4185). Armed by the DFlash exactness gate.
+    /// Classic decode keeps MLX's one-row `qmv` unless
+    /// `MLXCEL_GLIMMER_ROW_INVARIANT=always`, which arms the target at load
+    /// and routes its classic forwards too.
+    row_invariant_products: std::cell::Cell<bool>,
+    /// Decode-chain logits the exactness probes already computed, shared by
+    /// every width and window size the startup warm measures (issue #4185).
+    probe_chains: speculative::ProbeChains,
 }
 
 impl MuseGlimmerTextModel {
@@ -102,6 +112,13 @@ impl MuseGlimmerTextModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        // Classic decode keeps MLX's one-row `qmv` unless the operator asked
+        // every forward to match the speculative ones (issue #4185).
+        let _row_invariant = super::muse_glimmer_numerics::verify_rows::RowInvariantScope::enter(
+            self.row_invariant_products.get()
+                && speculative::RowInvariantMode::from_env()
+                    == speculative::RowInvariantMode::Always,
+        );
         let mut h = match input_embeddings {
             Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
             None => self
@@ -237,6 +254,11 @@ impl MuseGlimmerTextModel {
                 config.numerics.kv_fq4_group_for_layer(false),
             ),
             numerics,
+            row_invariant_products: std::cell::Cell::new(
+                speculative::RowInvariantMode::from_env() == speculative::RowInvariantMode::Always
+                    && mlxcel_core::row_invariant::quantized_available(),
+            ),
+            probe_chains: Default::default(),
         })
     }
 
@@ -244,6 +266,7 @@ impl MuseGlimmerTextModel {
         let model_dir = model_dir.as_ref();
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let mut config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         let numerics = crate::loading::muse_glimmer_fractional_q4::prepare_glimmer_15_config(
@@ -655,3 +678,7 @@ mod speculative_tests;
 #[cfg(test)]
 #[path = "muse_glimmer_verify_rows_tests.rs"]
 mod verify_rows_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_verify_profile_tests.rs"]
+mod verify_profile_tests;

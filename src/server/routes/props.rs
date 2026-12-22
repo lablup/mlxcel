@@ -144,6 +144,13 @@ fn read_model_json(state: &AppState, name: &str) -> Option<serde_json::Value> {
         return None;
     }
     let raw = std::fs::read_to_string(state.model_path.join(name)).ok()?;
+    // Only `config.json` carries Python's bare `Infinity` (#4207). The rewrite
+    // also reaches string literals, so a tokenizer config stays as written.
+    let raw = if name == "config.json" {
+        crate::models::sanitize_config_json(&raw)
+    } else {
+        raw
+    };
     serde_json::from_str(&raw).ok()
 }
 

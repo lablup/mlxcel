@@ -421,8 +421,9 @@ const MAX_VOCAB_SIZE: usize = 1 << 24;
 
 /// Parse and screen a K2-Horizon `config.json`.
 pub fn parse_config(config_str: &str) -> Result<K2HorizonConfig, String> {
-    let config: K2HorizonConfig = serde_json::from_str(config_str)
-        .map_err(|e| format!("Failed to parse K2-Horizon config.json: {e}"))?;
+    let config: K2HorizonConfig =
+        serde_json::from_str(&crate::models::sanitize_config_json(config_str))
+            .map_err(|e| format!("Failed to parse K2-Horizon config.json: {e}"))?;
     config.validate()?;
     Ok(config)
 }

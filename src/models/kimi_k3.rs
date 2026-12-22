@@ -377,7 +377,7 @@ pub struct KimiK3Config {
 impl KimiK3Config {
     /// Parse and validate a top-level `config.json`.
     pub fn from_json_str(config_str: &str) -> Result<Self, String> {
-        let config: Self = serde_json::from_str(config_str)
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(config_str))
             .map_err(|e| format!("Failed to parse kimi_k3 config.json: {e}"))?;
         config.text_config.validate()?;
         Ok(config)

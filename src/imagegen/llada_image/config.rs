@@ -64,7 +64,8 @@ pub const REQUIRED_COMPONENTS: [&str; 5] = [
 fn read_json(path: &Path) -> Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
+    serde_json::from_str(&crate::models::sanitize_config_json(&text))
+        .with_context(|| format!("cannot parse {}", path.display()))
 }
 
 fn read_config<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -138,8 +139,8 @@ impl Default for TransformerConfig {
 
 impl TransformerConfig {
     pub fn from_json(text: &str) -> Result<Self> {
-        let config: Self =
-            serde_json::from_str(text).context("invalid LLaDA-Image transformer config.json")?;
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(text))
+            .context("invalid LLaDA-Image transformer config.json")?;
         config.validate()?;
         Ok(config)
     }

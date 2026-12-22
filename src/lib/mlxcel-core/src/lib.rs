@@ -1049,6 +1049,22 @@ mod ffi {
             output_dtype: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Whether the row-invariant affine quantized product can run (Metal,
+        /// GPU generation 15 and later). Used by: `row_invariant::quantized_available`.
+        fn row_invariant_qmv_available() -> bool;
+
+        /// Row-invariant affine quantized `x [.., K] @ w^T` (#4185): see
+        /// `row_invariant::quantized`. `-> Result` as above.
+        /// Used by: `row_invariant::quantized`.
+        fn row_invariant_qmv(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
         /// one-row gemv dispatch in place).
         /// Used by: `gemv_rows::available`.
@@ -5524,6 +5540,11 @@ pub use mlxcel_model_spec::{gemma4_layout, gemma4_per_layer};
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
 pub use mlxcel_model_spec::falcon_h1_layout;
+
+// Tolerant HF `config.json` reader: rewrites Python's bare `Infinity` / `NaN`
+// so strict JSON accepts the document (#4207). Re-exported so crates that
+// depend on `mlxcel-core` (e.g. `mlxcel-surgery`) share the one sanitizer.
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make

@@ -128,6 +128,7 @@ pub(crate) const DEFAULT_MAX_PROMPT_TOKENS: usize = 32_768;
 fn read_max_prompt_tokens(model_dir: &Path) -> usize {
     std::fs::read_to_string(model_dir.join("config.json"))
         .ok()
+        .map(|raw| crate::models::sanitize_config_json(&raw))
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .as_ref()
         .and_then(max_prompt_tokens_from_config)

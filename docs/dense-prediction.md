@@ -133,7 +133,7 @@ The instance writer requires every mask row to be referenced exactly once by an 
 
 ## Depth Pro 2 metric depth
 
-Depth Pro 2 (`depth_pro_2`) predicts metric depth for a still image or a video clip. It is ported from mlx-vlm's `depth_pro_2` (Blaizzy/mlx-vlm#2777), which follows Apple's reference code; the checkpoints are the `nativ-community/DepthPro2-S`, `-B`, `-L` and `-H` MLX conversions, which bundle Apple's focal-length estimator (`fov: true`) and store F32 weights. The network is a DINOv3 ViT (S, B and L with GELU MLPs, H+ with SwiGLU) whose cross-frame blocks attend jointly over the frames of a clip, a DPT decoder, and a head that returns focal-normalized inverse depth at the input resolution.
+Depth Pro 2 (`depth_pro_2`) predicts metric depth for a still image or a video clip. It is ported from mlx-vlm's `depth_pro_2` (Neywa-Labs/mlx-vlm#2777), which follows Apple's reference code; the checkpoints are the `nativ-community/DepthPro2-S`, `-B`, `-L` and `-H` MLX conversions, which bundle Apple's focal-length estimator (`fov: true`) and store F32 weights. The network is a DINOv3 ViT (S, B and L with GELU MLPs, H+ with SwiGLU) whose cross-frame blocks attend jointly over the frames of a clip, a DPT decoder, and a head that returns focal-normalized inverse depth at the input resolution.
 
 ```bash
 mlxcel predict --model models/DepthPro2-S --image photo.jpg --output outputs/photo

@@ -122,6 +122,7 @@ pub fn resolve_encoder_config(model_dir: &Path, config: &Value) -> Result<Value>
     }
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = crate::models::sanitize_config_json(&raw);
     serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 

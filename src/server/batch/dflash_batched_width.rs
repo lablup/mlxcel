@@ -141,6 +141,19 @@ pub(crate) fn warm_batched_dflash_gates(
     }
 }
 
+/// Drop the probe chains the startup warm memoized on a Muse Glimmer target
+/// (issue #4185) once every verdict it serves from is cached. A no-op on any
+/// other model.
+///
+/// Used by: `BatchScheduler::with_speculative_dispatch`.
+pub(crate) fn release_probe_chains(model: &LoadedModel) {
+    match model {
+        LoadedModel::MuseGlimmer(m) => m.release_probe_chains(),
+        LoadedModel::MuseGlimmerVLM(m) => m.text.release_probe_chains(),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 #[path = "dflash_batched_width_tests.rs"]
 mod tests;
