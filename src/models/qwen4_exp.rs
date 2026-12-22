@@ -1240,7 +1240,8 @@ impl Qwen4ExpModel {
     /// last position's logits (`[B, 1, vocab]`) and the pre-mixer streams of
     /// every position. Not speculative; clears the log.
     ///
-    /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
+    /// Used by: the prefill parity and snapshot tests.
+    #[cfg(test)]
     pub(crate) fn forward_prefill_with_streams_for_sequence(
         &self,
         input_ids: &MlxArray,
@@ -1248,16 +1249,53 @@ impl Qwen4ExpModel {
         state: Option<&mut [LayerState]>,
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        self.forward_prefill_split_with_streams_for_sequence(
+            input_ids,
+            seq_id,
+            state,
+            0,
+            mlxcel_core::prefill_plan::PrefillSplits::NONE,
+            chunk,
+        )
+    }
+
+    /// [`Self::forward_prefill_with_streams_for_sequence`] for the prompt
+    /// suffix `input_ids` that starts at prompt position `adopted`, also cut
+    /// at `splits` (absolute prompt positions): the classic scheduler's
+    /// snapshot boundaries, so an MTP prefill runs the pieces classic serving
+    /// runs. Off Metal each piece is its own GatedDeltaNet chunked scan, so a
+    /// different cut changes the state and, at temperature 0, can change the
+    /// tokens (#4228).
+    ///
+    /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
+    pub(crate) fn forward_prefill_split_with_streams_for_sequence(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
+        adopted: usize,
+        splits: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         self.with_rollback_log(seq_id, RollbackLog::clear);
         let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(self, false);
-        let plan = mlxcel_core::prefill_plan::PrefillPlan::new(ids_shape[1] as usize, chunk, caps);
+        let plan = mlxcel_core::prefill_plan::PrefillPlan::with_prefix(
+            adopted + ids_shape[1] as usize,
+            adopted,
+            splits,
+            chunk,
+            caps,
+        );
         let pieces = plan.pieces();
         self.with_layer_state(state, |caches| {
             let mut logits = None;
             let mut all_streams: Option<UniquePtr<MlxArray>> = None;
             for (index, piece) in pieces.iter().enumerate() {
-                let (start, stop) = (piece.range.start as i32, piece.range.end as i32);
+                let (start, stop) = (
+                    (piece.range.start - adopted) as i32,
+                    (piece.range.end - adopted) as i32,
+                );
                 let ids = mlxcel_core::slice(input_ids, &[0, start], &[ids_shape[0], stop]);
                 trace::record("prefill piece", &ids);
                 let positions = self.resolve_positions(

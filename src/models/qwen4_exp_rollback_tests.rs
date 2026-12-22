@@ -886,6 +886,83 @@ fn mtp_prefill_follows_the_classic_chunk_plan() {
     model.release_sequence_state_by_id(seq);
 }
 
+/// An MTP prefill is also cut at the classic scheduler's snapshot boundaries
+/// (#4228): after an adopted prefix, a suffix split at a boundary runs as the
+/// pieces classic serving runs, and the last logits match those classic
+/// forwards byte for byte. Off Metal each piece is its own GatedDeltaNet
+/// chunked scan, so on GB10 a server MTP prefill that ignored the boundary
+/// changed a temperature-0 reply; the one-piece difference on this fixture is
+/// printed, not asserted.
+#[test]
+fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    let (adopted, boundary) = (10usize, 23usize);
+    let bytes = |array: &MlxArray| {
+        mlxcel_core::eval(array);
+        mlxcel_core::array_to_raw_bytes(array)
+    };
+    let split_prefill = |seq: u64, splits: &[usize]| {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let _ = model.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt[..adopted]),
+            Some(seq),
+            Some(&mut state),
+            0,
+        );
+        super::trace::start();
+        let (logits, streams) = model.forward_prefill_split_with_streams_for_sequence(
+            &ids(&prompt[adopted..]),
+            Some(seq),
+            Some(&mut state),
+            adopted,
+            splits,
+            0,
+        );
+        let pieces = super::trace::take()
+            .iter()
+            .filter(|(label, _)| label == "prefill piece")
+            .count();
+        assert_eq!(
+            mlxcel_core::array_shape(&streams)[1],
+            (prompt.len() - adopted) as i32
+        );
+        model.release_sequence_state_by_id(seq);
+        (bytes(&logits), pieces)
+    };
+
+    // A boundary inside the adopted prefix does not cut the suffix.
+    let (whole, pieces) = split_prefill(41, &[5]);
+    assert_eq!(pieces, 1, "a boundary before the adopted prefix");
+    let (split, pieces) = split_prefill(42, &[boundary]);
+    assert_eq!(pieces, 2, "a boundary inside the suffix");
+
+    let mut caches = model.make_internal_caches();
+    let mut hidden = None;
+    for range in [0..adopted, adopted..boundary, boundary..prompt.len()] {
+        hidden = Some(model.forward_hidden(&ids(&prompt[range]), None, &mut caches, None));
+    }
+    let hidden = hidden.expect("a prompt");
+    let shape = mlxcel_core::array_shape(&hidden);
+    let last = shape[1] - 1;
+    let classic_last = model.logits(&mlxcel_core::slice(
+        &hidden,
+        &[0, last, 0],
+        &[1, last + 1, shape[2]],
+    ));
+    assert_eq!(
+        split,
+        bytes(&classic_last),
+        "split prefill vs classic pieces"
+    );
+    eprintln!(
+        "one-piece suffix prefill leaves the split prefill's logits: {}",
+        whole == split
+    );
+}
+
 /// The adapter prefills in the chunk the server configures, not the process
 /// default: the classic decode it must match byte for byte follows the
 /// server's `prefill_chunk_size`, and `0` is a single call.
@@ -911,6 +988,36 @@ fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
             .count();
         assert_eq!(pieces, expected_pieces, "chunk {chunk}");
         assert_eq!(output.kv_offset, prompt.len(), "chunk {chunk}");
+        model.release_sequence_state_by_id(seq);
+    }
+}
+
+/// The adapter hands the scheduler's snapshot boundaries to the prefill
+/// (#4228): with one boundary inside a single-chunk prompt it runs two
+/// pieces, as classic serving does.
+#[test]
+fn mtp_adapter_prefill_cuts_at_the_scheduler_boundary() {
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    for (seq, boundary, expected_pieces) in [(24, None, 1), (25, Some(23), 2)] {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
+            .with_prefill_chunk_size(0)
+            .with_prefill_boundary(boundary);
+        super::trace::start();
+        let (_, output, _) = adapter.prefill_and_seed(
+            &prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+        );
+        let pieces = super::trace::take()
+            .iter()
+            .filter(|(label, _)| label == "prefill piece")
+            .count();
+        assert_eq!(pieces, expected_pieces, "boundary {boundary:?}");
+        assert_eq!(output.kv_offset, prompt.len(), "boundary {boundary:?}");
         model.release_sequence_state_by_id(seq);
     }
 }

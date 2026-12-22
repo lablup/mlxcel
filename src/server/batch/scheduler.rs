@@ -443,7 +443,8 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(prefill_chunk);
+                    .with_prefill_chunk_size(prefill_chunk)
+                    .with_prefill_boundary(prefill_boundary);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
