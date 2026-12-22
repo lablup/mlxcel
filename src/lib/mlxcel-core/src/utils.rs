@@ -1596,7 +1596,7 @@ pub fn softplus(x: &MlxArray) -> UniquePtr<MlxArray> {
 ///
 /// Used by: GPT-NeoX (`gpt_neox.rs`) and the Youtu-VL merger
 /// (`youtu_vl_merger.rs`). Calls spelled `mlxcel_core::gelu_approx` use the
-/// crate-root FFI function. See `docs/gelu-call-sites.md` for the upstream
+/// crate-root FFI function. See `docs/notes/gelu-call-sites.md` for the upstream
 /// formulas. Find the calls to this wrapper with
 /// `grep -rln '\butils::gelu_approx(' src --include='*.rs' | grep -v 'tests\.rs$'`.
 #[inline]

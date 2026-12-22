@@ -7,7 +7,7 @@ Issue #2362. Correctness evidence for `longcat_flash_sparse` against mlx-vlm, th
 - **Host:** Mac Studio M3 Ultra, 512 GB, macOS 27.2.1, shared with other jobs (load average 21 to 30); every GPU run held `/Users/devops/Development/.mlxcel-gpu.lock`. These are quality runs, so load does not enter the numbers.
 - **Checkpoints:** `mlx-community/LongCat-Flash-Lite-Sparse-4bit` (`models/longcat-flash-lite-sparse-4bit`; 14 layers, two MLA sub-blocks each, LSA with `index_topk` 2048, `index_init_tokens` 16, `index_local_tokens` 1024) and `longcat-flash-lite-4bit` (the ngram variant, for the regression check).
 - **Corpus:** `docs/architecture.md` followed by `docs/benchmarks.md` at `a3e38aec` (36,276 tokens with the checkpoint's tokenizer).
-- **Reference:** mlx-vlm 0.8.0 at `d998a620` (vendored `references/mlx-vlm`), mlx 0.32.4, through `scripts/longcat_sparse_oracle_trace.py`.
+- **Reference:** [Neywa-Labs/mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) 0.8.0 at `d998a620`, mlx 0.32.4, through `scripts/longcat_sparse_oracle_trace.py`.
 - **Candidate:** `examples/logit_trace` built from the PR branch (release, `metal,accelerate`), after the review fixes (float32 indexer scores, one shared prefill mask per layer).
 - **Metric:** `scripts/compare_logit_traces.py --decided 2`: top-1 disagreements on positions where the reference's top two are at least 2 logits apart.
 
@@ -67,8 +67,8 @@ The PR splits `LongcatFlashMLA::forward` into `project` and `attend_window` and 
 ```bash
 S=scratch; M=models/longcat-flash-lite-sparse-4bit
 cat docs/architecture.md docs/benchmarks.md > $S/corpus.txt
-PYTHONPATH=references/mlx-vlm python scripts/longcat_sparse_oracle_trace.py $M $S/corpus.txt 64 52 8 3072 > ref.tsv
-PYTHONPATH=references/mlx-vlm python scripts/longcat_sparse_oracle_trace.py $M $S/corpus.txt 64 52 8 3072 --ngram-fusion > ref-ngram.tsv
+PYTHONPATH=<mlx-vlm-checkout> python scripts/longcat_sparse_oracle_trace.py $M $S/corpus.txt 64 52 8 3072 > ref.tsv
+PYTHONPATH=<mlx-vlm-checkout> python scripts/longcat_sparse_oracle_trace.py $M $S/corpus.txt 64 52 8 3072 --ngram-fusion > ref-ngram.tsv
 ./target/release/examples/logit_trace $M $S/corpus.txt 64 52 8 3072 > multi.tsv
 MLXCEL_TRACE_BATCH_ROWS=1 MLXCEL_LOGIT_TRACE_SCALAR_REFERENCE=1 ./target/release/examples/logit_trace $M $S/corpus.txt 64 4 8 3072 > dec-fp16.tsv
 MLXCEL_TRACE_KV_CACHE_MODE=int8 MLXCEL_TRACE_BATCH_ROWS=1 MLXCEL_LOGIT_TRACE_SCALAR_REFERENCE=1 ./target/release/examples/logit_trace $M $S/corpus.txt 64 4 8 3072 > dec-int8.tsv

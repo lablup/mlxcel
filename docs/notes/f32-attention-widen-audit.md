@@ -6,14 +6,14 @@ The useful half is the negative one. Of the eight upstream files the two-literal
 
 ## What the search looks for
 
-GitHub code search, or `git grep` in a local clone, for the literals `queries.astype(mx.float32)` and `keys.astype(mx.float32)`, scoped to `ml-explore/mlx-lm` and `Blaizzy/mlx-vlm`.
+GitHub code search, or `git grep` in a local clone, for the literals `queries.astype(mx.float32)` and `keys.astype(mx.float32)`, scoped to `ml-explore/mlx-lm` and `Neywa-Labs/mlx-vlm`.
 
 ```bash
 git -C mlx-lm  grep -nF -e "queries.astype(mx.float32)" -e "keys.astype(mx.float32)" origin/main -- '*.py'
 git -C mlx-vlm grep -nF -e "queries.astype(mx.float32)" -e "keys.astype(mx.float32)" origin/main -- '*.py'
 ```
 
-**Re-run 2026-09-14**, against `ml-explore/mlx-lm` at `dcbcf78` and `Blaizzy/mlx-vlm` at `45d6e125`, both dated 2026-09-12. Upstream moves, so a later reader should re-run rather than trust the table.
+**Re-run 2026-09-14**, against `ml-explore/mlx-lm` at `dcbcf78` and `Neywa-Labs/mlx-vlm` at `45d6e125`, both dated 2026-09-12. Upstream moves, so a later reader should re-run rather than trust the table.
 
 The literals are a starting point and not the verdict. Three distinct things match them.
 
@@ -27,14 +27,14 @@ The literals are a starting point and not the verdict. Three distinct things mat
 
 | Upstream site | Upstream widens | Class | mlxcel | Verdict |
 |---|---|---|---|---|
-| [mlx-lm `phi.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/phi.py), [mlx-vlm `phi/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/phi/language.py) | queries | overflow | `src/models/phi.rs:199` | matches, no change |
-| [mlx-lm `stablelm.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/stablelm.py), [mlx-vlm `stablelm/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/stablelm/language.py) | queries and keys | overflow | `src/models/stablelm.rs:197-198` | matches, no change |
-| [mlx-lm `phixtral.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/phixtral.py), [mlx-vlm `phixtral/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/phixtral/language.py) | queries | overflow | `src/models/phixtral.rs:507` | over-widened keys and values; **narrowed to match** |
-| [mlx-vlm `paligemma/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/paligemma/language.py) | queries and keys, only when `model_type != "gemma"` | overflow, but see below | none; text attention is `src/models/gemma.rs:181` and `src/models/gemma2.rs:194` | no widen needed, measured |
-| [mlx-vlm `minimax_m3_vl/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/minimax_m3_vl/language.py) (four copies) | indexer queries and keys | block selection | `src/models/minimax_m3_indexer.rs:219`, unwidened | unverified, checkpoint absent |
-| [mlx-vlm `qwen4_exp/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/qwen4_exp/language.py) | pooled keys and query | block selection | no port | nothing to do |
-| [mlx-vlm `nemotron_labs_diffusion/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/nemotron_labs_diffusion/language.py) | queries and keys | overflow | no port at the audit; since ported, the `native` block-diffusion sampler widens both in `src/models/nemotron_labs_diffusion/forward.rs` (`eager_attention`), as upstream does for that sampler only; the other samplers, self-speculative decoding and the autoregressive path take MLX's SDPA as upstream's do | nothing to do |
-| [mlx-vlm `muse_glimmer/language.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/muse_glimmer/language.py) | not this guard | neither | not applicable | nothing to do |
+| [mlx-lm `phi.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/phi.py), [mlx-vlm `phi/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/phi/language.py) | queries | overflow | `src/models/phi.rs:199` | matches, no change |
+| [mlx-lm `stablelm.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/stablelm.py), [mlx-vlm `stablelm/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/stablelm/language.py) | queries and keys | overflow | `src/models/stablelm.rs:197-198` | matches, no change |
+| [mlx-lm `phixtral.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/phixtral.py), [mlx-vlm `phixtral/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/phixtral/language.py) | queries | overflow | `src/models/phixtral.rs:507` | over-widened keys and values; **narrowed to match** |
+| [mlx-vlm `paligemma/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/paligemma/language.py) | queries and keys, only when `model_type != "gemma"` | overflow, but see below | none; text attention is `src/models/gemma.rs:181` and `src/models/gemma2.rs:194` | no widen needed, measured |
+| [mlx-vlm `minimax_m3_vl/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/minimax_m3_vl/language.py) (four copies) | indexer queries and keys | block selection | `src/models/minimax_m3_indexer.rs:219`, unwidened | unverified, checkpoint absent |
+| [mlx-vlm `qwen4_exp/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/qwen4_exp/language.py) | pooled keys and query | block selection | no port | nothing to do |
+| [mlx-vlm `nemotron_labs_diffusion/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/nemotron_labs_diffusion/language.py) | queries and keys | overflow | no port at the audit; since ported, the `native` block-diffusion sampler widens both in `src/models/nemotron_labs_diffusion/forward.rs` (`eager_attention`), as upstream does for that sampler only; the other samplers, self-speculative decoding and the autoregressive path take MLX's SDPA as upstream's do | nothing to do |
+| [mlx-vlm `muse_glimmer/language.py`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/muse_glimmer/language.py) | not this guard | neither | not applicable | nothing to do |
 
 Every checkpoint named below ships f16, so the 65504 ceiling is the live question for each. None of them is bf16, which carries float32's exponent range and would make a widen a precision argument rather than a range one.
 
@@ -90,7 +90,7 @@ Run on the same refs, that gives four more mlxcel families, three of which match
 
 | Family | Upstream | mlxcel | Verdict |
 |---|---|---|---|
-| DeepSeek-V4 HiSA indexer | widens `q` and `pooled`, [`hisa_kernel.py:42-43`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/deepseek_v4/hisa_kernel.py) | `src/models/deepseek_v4_indexer.rs:222-223` widens both | matches, no change |
+| DeepSeek-V4 HiSA indexer | widens `q` and `pooled`, [`hisa_kernel.py:42-43`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/deepseek_v4/hisa_kernel.py) | `src/models/deepseek_v4_indexer.rs:222-223` widens both | matches, no change |
 | DeepSeek-V3.2 indexer | no widen; its one f32 cast is a MoE router sigmoid, [`deepseek_v32.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/deepseek_v32.py) | `src/models/deepseek_v32_indexer.rs`, no widen | matches, no change |
 | GLM-MoE-DSA | no f32 cast at all, [`glm_moe_dsa.py`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/glm_moe_dsa.py) | `src/models/glm_moe_dsa.rs`, no widen | matches, no change |
 | MiniMax-M3 indexer | widens | `src/models/minimax_m3_indexer.rs:219`, no widen | the one gap; see above |

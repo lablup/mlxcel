@@ -4,6 +4,23 @@ This page documents how benchmark claims should be recorded for `mlxcel`. It is
 intentionally conservative: do not publish aggregate speedup numbers without the
 raw per-model rows and the exact software/hardware versions used to produce them.
 
+## Contents
+
+- [What to record](#what-to-record)
+- [How decode tok/s is counted](#how-decode-toks-is-counted)
+- [Result retention and release consolidation](#result-retention-and-release-consolidation)
+- [Current result snapshot](#current-result-snapshot)
+- [Comparing two CSVs](#comparing-two-csvs)
+- [Serving claims in CUDA performance PRs (issue #3663)](#serving-claims-in-cuda-performance-prs-issue-3663)
+- [Suggested benchmark commands](#suggested-benchmark-commands)
+- [Fused decode kernels: the measure-then-keep gate (issue #905)](#fused-decode-kernels-the-measure-then-keep-gate-issue-905)
+- [Fused tanh-GELU f32: the same measure-then-keep gate](#fused-tanh-gelu-f32-the-same-measure-then-keep-gate)
+- [Comparing implementations behind one fused kernel (issue #2834)](#comparing-implementations-behind-one-fused-kernel-issue-2834)
+- [Warm vs cold last-level cache (issue #906)](#warm-vs-cold-last-level-cache-issue-906)
+- [Speculative decoding (MTP)](#speculative-decoding-mtp)
+- [Recommended output layout](#recommended-output-layout)
+- [Caveats](#caveats)
+
 ## What to record
 
 For every benchmark run, include:
@@ -47,7 +64,7 @@ opts out for a bisect.
 
 The server's `/metrics` histogram `mlxcel_request_decode_tok_s` uses the same rule (issue #2938). Each finished request carries its decode-window duration (`generation_only_ms`, measured from the first token to the finish) and the tokens produced inside it (`decode_window_tokens`), and the histogram observes `decode_tok_per_sec(decode_window_tokens, generation_only_ms)`. The batch scheduler's first token comes out of prefill, so a request of N tokens contributes N-1 window tokens, the same figure `timings.predicted_per_second` reports on the native `/completion` response. A request whose window holds no tokens (a single-token completion) records no rate. Florence-2 and Nemotron-Parse run their encoder pass and decode loop in one model-owned call, so they report whole wall time with no window count, and the histogram skips them rather than recording a wall-time rate. The llama-server `llamacpp:tokens_predicted_total` and `llamacpp:tokens_predicted_seconds_total` counters keep upstream's accumulation of every completion token over `generation_only_ms`.
 
-The server's `predicted_per_second` follows the same rule, as llama-server does (see `src/server/types/native_completion.rs`). mlx-lm and mlx-vlm do not: their `generation_tps` restarts the clock after the first token but counts all N tokens ([mlx-lm `stream_generate`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/generate.py), [mlx-vlm `stream_generate`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/generate/dispatch.py)), so for the same run they read N/(N-1) higher. `scripts/bench_mlxlm.py` converts their value to `(N - 1) / window` before writing the CSV, which keeps the "vs mlx-lm" columns comparing like with like. Convert a number taken straight from `mlx_lm.generate --verbose` or `mlx_lm.benchmark` the same way before setting it next to an mlxcel row.
+The server's `predicted_per_second` follows the same rule, as llama-server does (see `src/server/types/native_completion.rs`). mlx-lm and mlx-vlm do not: their `generation_tps` restarts the clock after the first token but counts all N tokens ([mlx-lm `stream_generate`](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/generate.py), [mlx-vlm `stream_generate`](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/generate/dispatch.py)), so for the same run they read N/(N-1) higher. `scripts/bench_mlxlm.py` converts their value to `(N - 1) / window` before writing the CSV, which keeps the "vs mlx-lm" columns comparing like with like. Convert a number taken straight from `mlx_lm.generate --verbose` or `mlx_lm.benchmark` the same way before setting it next to an mlxcel row.
 
 Rows recorded before 2026-11-10 used N for every path except the speculative engine, which already used N-1. Their `decode_ms` is unaffected, so an old rate can be restated as `(generated_tokens - 1) / decode_ms`. The CSVs under `benchmarks/` and `docs/benchmark_results/` are kept as recorded.
 
@@ -74,12 +91,15 @@ between documents. The current benchmark reports are:
 - [Few-row quantized matmul for batched decode on M1 Ultra, 2026-10-30](benchmark_results/versions/v0.8.0.md#few-row-qmm-batched-decode-m1ultra-2026-10-30): Llama 3.1 8B 4-bit 8-row decode step 56.5 ms to 39 ms, B=8/B=1 serving ratio 1.35x to 1.95x.
 
 That combined report is the cross-hardware surface, but it is older than the
-per-host tables it summarizes. The newest full sweeps are M5 Max on mlxcel 0.6.0
-(text, VLM, speculative and batched serving) and GB10 on 0.8.1 (text, VLM,
-embeddings and rerank, and image generation and editing); M1 Ultra is still at
-0.4.0-rc.1, so cross-host ratios currently mix versions. Take per-host numbers
-from the per-hardware tables and the combined report only for the comparison
-shape, until the remaining host is re-measured.
+per-host tables it summarizes. The newest full sweeps in
+[`benchmark_results/model_tests.md`](benchmark_results/model_tests.md) are
+M5 Max and M1 Ultra on mlxcel 0.7.0-beta.1 (fixed pp512/tg128 text and VLM
+sweeps plus embeddings, with speculative and batched serving on M5 Max), and
+GB10 (CUDA) and Strix Halo `gfx1151` (ROCm) on mlxcel 0.8.1 (text, VLM,
+embeddings/rerank, and image generation/editing on GB10; 44-model text and
+batch ladder on Strix Halo), so cross-host ratios currently mix versions. Take
+per-host numbers from the per-hardware tables and the combined report only for
+the comparison shape, until the hosts are re-measured on the same release.
 
 Use those tables for release notes, README updates, or capacity planning. This
 page should stay focused on methodology, required metadata, and caveats.

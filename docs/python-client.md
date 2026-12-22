@@ -36,7 +36,7 @@ On macOS arm64 or Linux, the first managed-mode use with no installed binary dow
 import mlxcel
 
 # No mlxcel on PATH: prints a download line, then runs.
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     print(llm.generate("hello"))
 ```
 
@@ -131,7 +131,7 @@ Pass a model and the client spawns `mlxcel serve`, waits until the server report
 ```python
 import mlxcel
 
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     text = llm.generate("def fib(n):", max_tokens=128, temperature=0.7)
     print(text)
 
@@ -152,7 +152,7 @@ The last group (`ctx_size=`, `n_predict=`, `alias=`, `warmup=`, `extra_args=`) t
 
 ```python
 with mlxcel.LLM(
-    "mlx-community/Qwen3-4B-4bit",
+    "mlx-community/gemma-4-E2B-it-qat-4bit",
     ctx_size=8192,
     warmup=False,
     extra_args=["--parallel", "1"],
@@ -179,10 +179,10 @@ Start a matching server with the CLI:
 
 ```bash
 # TCP
-mlxcel serve -m mlx-community/Qwen3-4B-4bit --host 127.0.0.1 --port 8080
+mlxcel serve -m mlx-community/gemma-4-E2B-it-qat-4bit --host 127.0.0.1 --port 8080
 
 # Unix domain socket: a --host ending in .sock selects socket mode
-mlxcel serve -m mlx-community/Qwen3-4B-4bit --host /tmp/mlxcel.sock
+mlxcel serve -m mlx-community/gemma-4-E2B-it-qat-4bit --host /tmp/mlxcel.sock
 ```
 
 Passing a model together with `base_url=` or `transport=` raises `MlxcelError`, because the mode would be ambiguous. `socket=` is the exception: alongside a model it is the bind path for the spawned server (see the recipe below), and without a model it is a connect target.
@@ -197,7 +197,7 @@ import os, pathlib, mlxcel
 runtime_dir = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
 runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit", socket=str(runtime_dir / "mlxcel.sock")) as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit", socket=str(runtime_dir / "mlxcel.sock")) as llm:
     print(llm.generate("hello"))
 ```
 
@@ -210,7 +210,7 @@ The default is the same short name under `/tmp` on macOS too: `$TMPDIR` there re
 `stream` and `chat_stream` yield text deltas as they arrive.
 
 ```python
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     for delta in llm.stream("Write a haiku about autumn"):
         print(delta, end="", flush=True)
 
@@ -296,7 +296,7 @@ import asyncio
 import mlxcel
 
 async def main():
-    async with mlxcel.AsyncLLM("mlx-community/Qwen3-4B-4bit") as llm:
+    async with mlxcel.AsyncLLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
         print(await llm.generate("def fib(n):", max_tokens=128))
         async for delta in llm.stream("Write a haiku"):
             print(delta, end="", flush=True)
