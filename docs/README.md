@@ -61,6 +61,7 @@ Current GitHub-facing docs:
 45. [Sharing prompt prefixes with Mooncake Store](mooncake-store.md) - optional ADR 0011 external prefix adapter for sharing immutable KV chunks across local server processes.
 46. [Nemotron-H request memory admission](request-memory-admission.md) - Metal text-only Nemotron-H memory admission checks and single-row clamp behavior.
 47. [Model catalog](model-catalog.md) (`model-catalog.tsv`) - inventory of checkpoints in the benchmark store and their verification evidence.
+48. [OpenXLA / IREE backend](openxla-backend.md) - opt-in StableHLO compiler backend (`--features xla-backend` / `xla-iree`), target builds (`local-task`, `cuda`, `hip`, `metal`), model coverage and `MLXCEL_XLA_*` runtime switches.
 
 ## Audits and investigation notes
 

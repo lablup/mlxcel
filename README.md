@@ -6,7 +6,7 @@
 
 [Website](https://www.mlxcel.ai) · [Model Recipes](https://www.mlxcel.ai/en/recipes/) ([한국어](https://www.mlxcel.ai/ko/recipes/)) · [Manual](https://www.mlxcel.ai/en/manual/) ([한국어](https://www.mlxcel.ai/ko/manual/))
 
-mlxcel runs language and multimodal models locally from the command line or as an API server. It supports text generation, embeddings, reranking, images, music and speech on Apple Silicon, NVIDIA CUDA and AMD ROCm. Model and backend support varies by [checkpoint](docs/supported-models.md).
+mlxcel runs language and multimodal models locally from the command line or as an API server. It supports text generation, embeddings, reranking, images, music and speech across Apple Silicon (Metal), NVIDIA CUDA, AMD ROCm and an opt-in [OpenXLA / IREE](docs/openxla-backend.md) compiler backend. Model and backend support varies by [checkpoint](docs/supported-models.md).
 
 ## Why mlxcel
 
@@ -267,6 +267,16 @@ Native Windows builds with NVIDIA CUDA are experimental and single-node: run `ca
 
 Native Windows builds with AMD ROCm are supported since 0.8 and single-node: run `cargo build --release --features rocm` from the x64 Visual Studio developer prompt with `ROCM_PATH` pointing at a ROCm 10.x SDK. See [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the SDK layout and the validated configuration.
 
+OpenXLA / IREE builds (opt-in StableHLO compiler backend for CPU, CUDA, ROCm/HIP and Metal) prepare a pinned IREE runtime and build with `--features xla-iree`:
+
+```bash
+make iree
+cargo build --release --features xla-iree
+MLXCEL_BACKEND=xla ./target/release/mlxcel generate -m gemma-4-E2B-it-qat-4bit -p "Hello" -n 64
+```
+
+See [OpenXLA / IREE backend](docs/openxla-backend.md) and [OpenXLA / StableHLO backend](docs/installation.md#openxla--stablehlo-backend-xla-backend-xla-iree) for target setup, environment variables and model coverage.
+
 A plain Linux build has no GPU feature and runs on the CPU, which is not a validated release target and is much slower. See [Installation](docs/installation.md) for the complete prerequisite, CUDA and ROCm architecture, runtime-header and packaging matrix, and [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) for the ROCm build and validated configuration.
 
 ## Performance
@@ -356,6 +366,7 @@ The full hosted [Manual](https://www.mlxcel.ai/en/manual/) ([한국어](https://
 - [Tuning profiles](docs/tuning-profiles.md)
 - [Speculative-decoding acceptance](docs/speculative-acceptance.md) and [Adaptive MTP policy API](docs/mtp-policy-api.md)
 - [Benchmarks and methodology](docs/benchmarks.md)
+- [OpenXLA / IREE backend](docs/openxla-backend.md)
 - [Architecture overview](docs/architecture.md)
 - [Adding a new model](docs/adding-models.md)
 

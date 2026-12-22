@@ -18,6 +18,7 @@ static binaries: platform GPU/runtime libraries are still required.
 | Linux CPU-only | not a release target | none | May compile in limited configurations, but it is not a useful or validated inference target for this project. |
 | Windows with NVIDIA CUDA | experimental | `cuda` | Source build only, single node (no tensor or pipeline parallelism). Validated natively on `aarch64-pc-windows-msvc` (NVIDIA RTX Spark N1X); the build glue also covers `x86_64-pc-windows-msvc`. See [Windows with NVIDIA CUDA](#windows-with-nvidia-cuda-experimental). |
 | Windows with AMD ROCm | supported (since 0.8) | `rocm` | Source build only, single node. Validated natively on `x86_64-pc-windows-msvc` with a Radeon 8060S (`gfx1151`) and ROCm 10.1.0; runs without the ROCm `bin` directory on `PATH` or `ROCM_PATH` set. See [Windows with AMD ROCm](#windows-with-amd-rocm). |
+| OpenXLA / IREE (CPU, CUDA, ROCm/HIP, Metal) | opt-in alpha | `xla-iree` (`xla-backend` for seam-only) | StableHLO compiler backend with IREE runtime (`MLXCEL_BACKEND=xla`); source build with `IREE_DIST` or `make iree`. See [OpenXLA / IREE backend](openxla-backend.md) and [OpenXLA / StableHLO backend](#openxla--stablehlo-backend-xla-backend-xla-iree). |
 
 ## Cargo feature flags
 
