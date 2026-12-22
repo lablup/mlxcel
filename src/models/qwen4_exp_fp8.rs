@@ -50,6 +50,7 @@ use crate::models::fp8_block::{
     merge_quantization_block, qwen_fp8_block_quantization, requantize_block_fp8_pair,
 };
 use crate::models::fp8_ct::quantize_reconstructed_fp8_to_mxfp8;
+use crate::models::switch_layers::INV_GLOBAL_SCALE_LEAF;
 
 /// Diagnostic switch that leaves the n-gram table's `weight_scale` out.
 ///
@@ -101,6 +102,28 @@ pub fn skip_ngram_scale_override(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Say what [`SKIP_NGRAM_SCALE_ENV`] did on this load. The switch is scoped
+/// to an FP8 table whose scale [`convert_ngram_tables`] consumes: the
+/// ModelOpt pack's (issue #4163) or the vendor build's. A dense or affine
+/// table keeps its scale, and with `ple_storage` a non-unit scale is still
+/// refused by the layout pass.
+pub(crate) fn warn_skipped_ngram_scale(modelopt_table: bool, vendor_table: bool) {
+    if modelopt_table {
+        tracing::warn!(
+            "{SKIP_NGRAM_SCALE_ENV}: the ModelOpt FP8 n-gram table loads without its weight_scale"
+        );
+    } else if vendor_table {
+        tracing::warn!(
+            "{SKIP_NGRAM_SCALE_ENV}: the FP8 n-gram table loads without its weight_scale"
+        );
+    } else {
+        tracing::warn!(
+            "{SKIP_NGRAM_SCALE_ENV} has no effect: it applies only to a vendor or ModelOpt FP8 \
+             n-gram table loaded from the checkpoint shards"
+        );
+    }
+}
+
 /// Requantize the block-FP8 experts of one projection under `prefix`
 /// (`{prefix}.experts.{e}.{projection}`) to `mxfp8` pairs.
 ///
@@ -146,9 +169,11 @@ pub(crate) fn requantize_expert_projection(
 }
 
 /// Realize the stacked plane of one projection so its per-expert sources are
-/// released before the next projection is reconstructed.
+/// released before the next projection is reconstructed. `inv_global_scale`
+/// is the per-expert tensor scale of a ModelOpt NVFP4 plane (issue #4163);
+/// the vendor FP8 planes carry none.
 pub(crate) fn realize_stacked(weights: &WeightMap, prefix: &str, projection: &str) {
-    for suffix in ["weight", "scales"] {
+    for suffix in ["weight", "scales", INV_GLOBAL_SCALE_LEAF] {
         if let Some(plane) = weights.get(&format!("{prefix}.switch_mlp.{projection}.{suffix}")) {
             mlxcel_core::eval(plane);
         }

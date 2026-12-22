@@ -5749,6 +5749,21 @@ rust::Vec<uint64_t> rocm_hipblaslt_handle_stats() {
     return out;
 }
 
+rust::Vec<uint64_t> rocm_encoder_stats() {
+    rust::Vec<uint64_t> out;
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto s = mlx::core::rocm::encoder_stats();
+    for (uint64_t v : {s.created, s.destroyed, s.reused, s.idle}) {
+        out.push_back(v);
+    }
+#else
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(0);
+    }
+#endif
+    return out;
+}
+
 void clear_streams_for_test() {
     mlx::core::clear_streams();
 }

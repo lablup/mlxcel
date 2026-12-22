@@ -830,6 +830,14 @@ impl QuantizationTable {
         }
     }
 
+    /// Load `module` at `pair`, whatever the config declares for it. Used
+    /// for tensors the loader converted itself: the n-gram shards a ModelOpt
+    /// pack's FP8 table becomes are `mxfp8` under an NVFP4 default (issue
+    /// #4163).
+    pub fn set(&mut self, module: &str, pair: (i32, i32)) {
+        self.overrides.insert(module.to_string(), pair);
+    }
+
     pub fn for_module(&self, prefix: &str) -> (i32, i32) {
         self.overrides
             .get(prefix)
