@@ -912,7 +912,7 @@ mod moe_families;
 #[cfg(test)]
 use moe_families::MOE_FAMILY_FIXTURES;
 pub(crate) use moe_families::{
-    DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
+    DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY, GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
 };
 
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
@@ -952,6 +952,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
+    &GPT_OSS_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`

@@ -469,7 +469,7 @@ impl Config {
                     vector(&format!("{mp}gate.e_score_correction_bias"), moe.n_experts)?;
                 }
                 match moe.expert_act {
-                    ExpertAct::SwiGlu => {
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } => {
                         for projection in ["gate_proj", "up_proj"] {
                             stacked_proj(
                                 &format!("{mp}switch_mlp.{projection}.weight"),
@@ -506,7 +506,7 @@ impl Config {
                     } else {
                         "shared_expert"
                     };
-                    if moe.expert_act == ExpertAct::SwiGlu {
+                    if moe.expert_act.has_gate() {
                         proj(
                             &format!("{mp}{stem}.gate_proj.weight"),
                             shared.intermediate,

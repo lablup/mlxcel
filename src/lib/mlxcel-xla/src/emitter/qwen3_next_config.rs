@@ -263,6 +263,7 @@ pub(super) fn from_json(
             layer_mask: Some(moe_layer_mask.clone()),
             weight_prefix: "mlp",
             names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
         })
     } else {
         None
