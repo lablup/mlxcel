@@ -2173,6 +2173,14 @@ impl Config {
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
             _ => None,
         };
+        // The stacked expert biases (`MoeConfig::expert_bias`) are read and
+        // added per expert of a stacked bank only.
+        if let Some(m) = &moe
+            && m.expert_bias
+            && !matches!(m.names.bank, super::moe_families::ExpertBank::Stacked(_))
+        {
+            return Err("MoE expert biases need a stacked expert bank".to_string());
+        }
         // Tied (share `embed` for the head) vs untied (separate `lm_head.weight`).
         // HF `PretrainedConfig` defaults this to `true`, but some arches default
         // untied (`tie_default`); an explicit config field always wins.

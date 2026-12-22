@@ -67,7 +67,7 @@ fn result_shape(line: &str) -> Vec<usize> {
 
 /// The `%name` operands after the op name, in order.
 fn operands(rest: &str) -> Vec<String> {
-    rest.split(|c: char| c == ',' || c == ' ' || c == '(' || c == ')')
+    rest.split([',', ' ', '(', ')'])
         .filter(|t| t.starts_with('%'))
         .map(str::to_string)
         .collect()

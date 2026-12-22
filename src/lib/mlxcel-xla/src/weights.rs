@@ -887,14 +887,14 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     .router
                     .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
                 out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.bias")));
-                let ExpertBank::Stacked(bank) = names.bank else {
-                    unreachable!("the expert biases are read for a stacked bank only")
-                };
-                if m.expert_act.has_gate() {
-                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.gate_proj.bias")));
+                // `Config::from_json_str` refuses expert biases on any other bank.
+                if let ExpertBank::Stacked(bank) = names.bank {
+                    if m.expert_act.has_gate() {
+                        out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.gate_proj.bias")));
+                    }
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.up_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.down_proj.bias")));
                 }
-                out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.up_proj.bias")));
-                out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.down_proj.bias")));
             }
         }
         if cfg.layer_mixer(i).is_recurrent() {

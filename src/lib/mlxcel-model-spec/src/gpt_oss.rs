@@ -67,6 +67,20 @@ pub enum AttentionKind {
     Full,
 }
 
+/// The default schedule the reference implementation assumes when a config
+/// declares no `layer_types`: even layers sliding, odd layers full.
+pub fn default_layer_types(n_layers: usize) -> Vec<AttentionKind> {
+    (0..n_layers)
+        .map(|i| {
+            if i % 2 == 0 {
+                AttentionKind::Sliding
+            } else {
+                AttentionKind::Full
+            }
+        })
+        .collect()
+}
+
 /// The attention kind of every layer: the declared `layer_types` when
 /// present, otherwise the alternating default (even layers sliding, odd
 /// layers full), which is what the reference implementation assumes.
@@ -79,15 +93,7 @@ pub fn layer_types<S: AsRef<str>>(
     n_layers: usize,
 ) -> Result<Vec<AttentionKind>, String> {
     let Some(declared) = declared else {
-        return Ok((0..n_layers)
-            .map(|i| {
-                if i % 2 == 0 {
-                    AttentionKind::Sliding
-                } else {
-                    AttentionKind::Full
-                }
-            })
-            .collect());
+        return Ok(default_layer_types(n_layers));
     };
     if declared.len() != n_layers {
         return Err(format!(

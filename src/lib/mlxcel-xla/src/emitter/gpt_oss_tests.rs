@@ -26,6 +26,8 @@ use super::{emit_decode, emit_decode_batched, emit_decode_ragged, emit_prefill};
 use crate::weights::weight_specs;
 
 const TINY: &str = include_str!("../../assets/gpt-oss-tiny/config.json");
+/// The same model at packable widths with an affine 4-bit bank.
+const PACKED_TINY: &str = include_str!("../../assets/gpt-oss-packed-tiny/config.json");
 
 fn tiny() -> Config {
     Config::from_json_str(TINY).unwrap_or_else(|e| panic!("gpt-oss-tiny parses: {e}"))
@@ -281,9 +283,9 @@ fn sink_softmax_reads_each_heads_sink_in_every_layout() {
         );
         let p = ev.get(&out.name).data;
         for row in 0..2 {
-            for h in 0..nq {
+            for (h, &sink) in sinks.iter().enumerate().take(nq) {
                 let at = (row * nq + h) * 3;
-                let want = reference(&data[at..at + 3], sinks[h]);
+                let want = reference(&data[at..at + 3], sink);
                 for j in 0..3 {
                     close(p[at + j], want[j], &format!("ragged row {row} head {h}"));
                 }
@@ -369,11 +371,7 @@ fn clamped_swiglu_matches_hand_values() {
 /// chunk on prefill, beside the packed weights.
 #[test]
 fn packed_bank_adds_the_expert_biases_in_both_dispatches() {
-    let mut v: serde_json::Value = serde_json::from_str(TINY).unwrap();
-    v["hidden_size"] = 64.into();
-    v["intermediate_size"] = 64.into();
-    v["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
-    let mut c = Config::from_json_str(&v.to_string()).unwrap();
+    let mut c = Config::from_json_str(PACKED_TINY).unwrap();
     assert!(c.supports_packed_experts());
     c.packed_experts = true;
     let bias = "tensor<4x64xf32>";

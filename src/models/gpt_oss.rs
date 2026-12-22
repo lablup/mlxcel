@@ -261,9 +261,7 @@ impl ModelArgs {
     /// pattern the shared gpt-oss spec defines (issue #4198).
     pub fn layer_types_list(&self) -> Vec<String> {
         self.layer_types.clone().unwrap_or_else(|| {
-            let kinds =
-                mlxcel_model_spec::gpt_oss::layer_types::<&str>(None, self.num_hidden_layers)
-                    .expect("the default layer_types always fits the layer count");
+            let kinds = mlxcel_model_spec::gpt_oss::default_layer_types(self.num_hidden_layers);
             mlxcel_model_spec::gpt_oss::layer_type_names(&kinds)
         })
     }
