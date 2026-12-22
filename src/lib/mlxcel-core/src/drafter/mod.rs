@@ -1571,6 +1571,27 @@ pub fn draft_step_profiling_enabled() -> bool {
     })
 }
 
+/// One live row of a [`Drafter::draft_rows`] call.
+pub struct RowDraftInput<'a> {
+    /// The row's index in the window [`Drafter::begin_rows`] opened.
+    pub row: usize,
+    pub last_bonus: i32,
+    /// Committed rows left out just before `hidden`, because the newest
+    /// [`Drafter::context_window`] rows make them invisible. Nonzero only when
+    /// `hidden` holds at least that many rows.
+    pub skipped: usize,
+    /// `[1, S, dim]` target hidden rows committed since the row's last draft.
+    pub hidden: &'a MlxArray,
+}
+
+/// What [`Drafter::draft_rows`] proposes, unevaluated.
+pub struct RowDrafts {
+    /// `[rows, block_size - 1]` int32 proposals.
+    pub tokens: UniquePtr<MlxArray>,
+    /// `[rows]` int32 flags, 0 where a row's draft scores were not finite.
+    pub finite: UniquePtr<MlxArray>,
+}
+
 pub trait Drafter {
     /// Bind the drafter to its target for embed and LM-head resolution.
     ///
@@ -1974,6 +1995,36 @@ pub trait Drafter {
     /// burst instead of failing the window at the first draft.
     fn drafts_batched(&self) -> bool {
         true
+    }
+
+    /// Whether [`Self::draft_rows`] serves a window whose rows hold separate
+    /// contexts (issue #4260), which the round loop over per-row target
+    /// caches (`dflash::round_loop_rows`) needs.
+    fn drafts_rows(&self) -> bool {
+        false
+    }
+
+    /// Start a window of `rows` rows with empty contexts. Called after
+    /// [`Self::reset`]; the next `reset` ends it.
+    fn begin_rows(&mut self, _rows: usize) {}
+
+    /// Draft `block_size - 1` tokens for each of `rows`, which are the rows of
+    /// the window still running, in ascending order. Each brings the hidden
+    /// rows it committed since its previous draft, so the counts differ. The
+    /// default refuses; see [`Self::drafts_rows`].
+    fn draft_rows(
+        &mut self,
+        rows: &[RowDraftInput<'_>],
+        _block_size: usize,
+        _sampler: &crate::generate::SamplingConfig,
+    ) -> Result<RowDrafts, DrafterError> {
+        Err(DrafterError::DraftFailed {
+            reason: format!(
+                "draft_rows not implemented for kind = {:?} ({} rows)",
+                self.kind(),
+                rows.len()
+            ),
+        })
     }
 
     /// Produce a draft block of proposal tokens.

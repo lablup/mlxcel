@@ -123,7 +123,7 @@ pub(super) fn spec_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
     w
 }
 
-pub(super) fn spec_model(window: usize) -> MuseGlimmerTextModel {
+pub(crate) fn spec_model(window: usize) -> MuseGlimmerTextModel {
     let config = spec_config(window);
     let weights = spec_weights(&config);
     MuseGlimmerTextModel::from_weights(

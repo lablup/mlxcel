@@ -14,48 +14,26 @@
 
 use super::*;
 
-fn verdicts(table: &[(usize, Option<bool>)]) -> impl FnMut(usize) -> Option<bool> + '_ {
-    move |width| {
-        table
-            .iter()
-            .find(|(w, _)| *w == width)
-            .and_then(|(_, v)| *v)
-    }
+/// Every row count offers exactly the widths that passed there: a failed or
+/// unmeasured width is dropped, and no other width is, because the round loop
+/// never narrows to one outside the list (issue #4260).
+#[test]
+fn each_row_count_offers_the_widths_that_passed_there() {
+    let widths = exact_widths(4, 16, |rows, width| match (rows, width) {
+        (2, 3) => Some(false),
+        (3, 4) => None,
+        (4, _) => Some(false),
+        _ => Some(true),
+    });
+    assert_eq!(widths[0], Vec::<usize>::new());
+    assert_eq!(widths[1], probed_verify_widths(16));
+    assert_eq!(widths[2], vec![4, 2]);
+    assert_eq!(widths[3], vec![3, 2]);
+    assert_eq!(widths[4], Vec::<usize>::new());
 }
 
-/// Issue #4172 item 5: a width the round loop can narrow to that failed its
-/// probe caps the window below it, even when the ceiling passed.
+/// Issue #4172 item 2: with nothing memoized no row count may draft.
 #[test]
-fn a_failed_narrower_width_caps_the_window() {
-    let table = [(4, Some(true)), (3, Some(false)), (2, Some(true))];
-    assert_eq!(widest_exact_width(&[4, 3, 2], verdicts(&table)), Some(2));
-}
-
-#[test]
-fn every_width_passing_keeps_the_ceiling() {
-    let table = [(4, Some(true)), (3, Some(true)), (2, Some(true))];
-    assert_eq!(widest_exact_width(&[4, 3, 2], verdicts(&table)), Some(4));
-    // A single override width still needs every narrower width to pass.
-    let table = [
-        (2, Some(true)),
-        (3, Some(true)),
-        (4, Some(true)),
-        (5, Some(false)),
-    ];
-    assert_eq!(widest_exact_width(&[5], verdicts(&table)), None);
-}
-
-#[test]
-fn a_failed_two_row_block_declines_the_window() {
-    let table = [(4, Some(true)), (3, Some(true)), (2, Some(false))];
-    assert_eq!(widest_exact_width(&[4, 3, 2], verdicts(&table)), None);
-}
-
-/// Issue #4172 item 2: an unmeasured width (no memoized verdict) declines
-/// like a failure instead of being probed.
-#[test]
-fn an_unmeasured_width_declines() {
-    let table = [(4, Some(true)), (3, None), (2, Some(true))];
-    assert_eq!(widest_exact_width(&[4, 3, 2], verdicts(&table)), Some(2));
-    assert_eq!(widest_exact_width(&[4, 3, 2], |_| None), None);
+fn unmeasured_widths_decline() {
+    assert!(exact_widths(4, 16, |_, _| None).iter().all(Vec::is_empty));
 }

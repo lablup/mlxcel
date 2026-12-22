@@ -157,14 +157,51 @@ impl MuseGlimmerAttention {
         mask: Option<&MlxArray>,
         verify: bool,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(x);
-        let b = shape[0];
-        let l = shape[1];
-        let offset = cache.offset();
-
         // Q, K, V and the output gate read one input; 1.5 quantizes it once.
         let prepared = self.q_proj.prepare_input(x);
         let x = prepared.as_deref().unwrap_or(x);
+        let (q, k, v) = self.project(x);
+        let attn_out = self.attend(q, k, v, cache, mask, verify);
+        self.project_output(&attn_out, x)
+    }
+
+    /// [`Self::forward`] for a verify block whose rows hold separate caches
+    /// (issue #4260): the projections run once over all rows, and row `r` is
+    /// placed, appended and attended on `caches[r]` alone, by the same calls a
+    /// `[1, L]` verify of that row makes.
+    fn forward_rows<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        caches: &mut [&mut C],
+    ) -> UniquePtr<MlxArray> {
+        let prepared = self.q_proj.prepare_input(x);
+        let x = prepared.as_deref().unwrap_or(x);
+        let (q, k, v) = self.project(x);
+        let attended: Vec<UniquePtr<MlxArray>> = caches
+            .iter_mut()
+            .enumerate()
+            .map(|(r, cache)| {
+                let r = r as i32;
+                let row = |array: &MlxArray| mlxcel_core::utils::slice_axis(array, 0, r, r + 1);
+                self.attend(row(&q), row(&k), row(&v), *cache, None, true)
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = attended.iter().map(|a| &**a).collect();
+        self.project_output(&mlxcel_core::concatenate_many(&refs, 0), x)
+    }
+
+    /// `[B, heads, L, head_dim]` normed Q, K and V of the prepared `[B, L,
+    /// hidden]` input, before RoPE.
+    fn project(
+        &self,
+        x: &MlxArray,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
         let q = self.q_proj.forward_prepared(x);
         let k = self.k_proj.forward_prepared(x);
         let v = self.v_proj.forward_prepared(x);
@@ -187,7 +224,22 @@ impl MuseGlimmerAttention {
         let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        (q, k, v)
+    }
 
+    /// Place Q and K at the cache's offset, append K and V and attend.
+    /// Returns `[B, heads, L, head_dim]`.
+    fn attend<C: MuseLayerCache>(
+        &self,
+        q: UniquePtr<MlxArray>,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+        verify: bool,
+    ) -> UniquePtr<MlxArray> {
+        let l = mlxcel_core::array_shape(&q)[2];
+        let offset = cache.offset();
         let (q, k) = match (self.rope_theta, self.rope_freqs.as_ref()) {
             (None, _) => (q, k),
             (Some(_), Some(freqs)) => {
@@ -243,7 +295,7 @@ impl MuseGlimmerAttention {
             (None, _) => (q, k, v),
         };
         let q4 = cache.stores_q4();
-        let attn_out = match cache.in_place_kv(l).filter(|_| mask.is_none()) {
+        match cache.in_place_kv(l).filter(|_| mask.is_none()) {
             Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
             None => {
                 let out = self.fetch_and_attend(&q, k, v, cache, mask, verify);
@@ -258,9 +310,14 @@ impl MuseGlimmerAttention {
                 }
                 out
             }
-        };
+        }
+    }
 
-        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
+    /// Gate the attention output by the prepared input `x` and project it.
+    fn project_output(&self, attn_out: &MlxArray, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
         let gate = self.gate_proj.forward_prepared(x);
         let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
         let gate = mlxcel_core::sigmoid(&gate);
@@ -500,9 +557,27 @@ impl MuseGlimmerDecoderLayer {
         mask: Option<&MlxArray>,
         verify: bool,
     ) -> UniquePtr<MlxArray> {
+        self.forward_around(x, |h| self.self_attn.forward(h, cache, mask, verify))
+    }
+
+    /// The verify block of [`Self::forward_with_verify`] over rows that hold
+    /// separate caches (issue #4260).
+    pub(crate) fn forward_verify_rows<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        caches: &mut [&mut C],
+    ) -> UniquePtr<MlxArray> {
+        self.forward_around(x, |h| self.self_attn.forward_rows(h, caches))
+    }
+
+    fn forward_around(
+        &self,
+        x: &MlxArray,
+        attention: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let residual = mlxcel_core::copy(x);
         let h = self.input_layernorm.forward(x);
-        let h = self.self_attn.forward(&h, cache, mask, verify);
+        let h = attention(&h);
         let h = self.post_attention_layernorm.forward(&h);
         let h = mlxcel_core::add(&residual, &h);
 

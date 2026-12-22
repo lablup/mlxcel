@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Batched Muse Glimmer DFlash target tests (issue #4132) on the synthetic
+//! Muse Glimmer row-window target tests (issues #4132 and #4260) on the synthetic
 //! two-layer decoder of `muse_glimmer_speculative_tests` (one sliding layer
 //! with a four-row window, one full layer).
 
@@ -41,8 +41,28 @@ fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
     mlxcel_core::item_f32(&mlxcel_core::max_all(&mlxcel_core::abs(&diff)))
 }
 
-fn offsets(caches: &[MuseCache]) -> Vec<i32> {
-    caches.iter().map(MuseCache::offset).collect()
+/// Each prompt prefilled alone on caches armed as its B = 1 burst arms them.
+pub(in crate::models::muse_glimmer) fn prefill_rows(
+    model: &MuseGlimmerTextModel,
+    prompts: &[Vec<i32>],
+    block_size: usize,
+) -> Vec<Vec<MuseCache>> {
+    prompts
+        .iter()
+        .map(|prompt| {
+            let mut caches = model.make_speculative_caches();
+            model.enable_speculative_buffers(&mut caches, speculative_buffer_size(block_size));
+            let out = model.forward_speculative(&ids(&[prompt]), &mut caches, &[], false);
+            mlxcel_core::eval(&out.logits);
+            caches
+        })
+        .collect()
+}
+
+pub(in crate::models::muse_glimmer) fn as_rows(
+    caches: &mut [Vec<MuseCache>],
+) -> Vec<&mut [MuseCache]> {
+    caches.iter_mut().map(Vec::as_mut_slice).collect()
 }
 
 /// One row's own B = 1 burst: armed caches, `[1, L]` prefill, then the given
@@ -53,9 +73,7 @@ fn solo_burst(
     rounds: &[(&[i32], i32)],
 ) -> Vec<UniquePtr<MlxArray>> {
     let bs = rounds[0].0.len();
-    let mut caches = model.make_speculative_caches();
-    model.enable_speculative_buffers(&mut caches, speculative_buffer_size(bs));
-    let _ = model.forward_speculative(&ids(&[prompt]), &mut caches, &[], false);
+    let mut caches = prefill_rows(model, &[prompt.to_vec()], bs).remove(0);
     rounds
         .iter()
         .map(|(block, accepted)| {
@@ -66,53 +84,52 @@ fn solo_burst(
         .collect()
 }
 
-/// Two rows past the sliding window, prefilled alone and stacked, verify two
-/// rounds (the first partially accepted and rewound uniformly) and every row
-/// reads what its own B = 1 burst reads: same first logits, same captured
-/// hidden width, same verify logits in both rounds.
+/// Rows of different prompt lengths, one inside the sliding window and one
+/// past it, verify two rounds with different accepts in one forward each, and
+/// every row reads what its own B = 1 burst reads.
 #[test]
-fn stacked_rows_verify_like_their_own_bursts() {
+fn ragged_rows_verify_like_their_own_bursts() {
     let _guard = mlx_test_guard();
     let model = spec_model(WINDOW);
-    let prompts = vec![vec![1, 2, 3, 4, 5, 6], vec![6, 0, 2, 7, 3, 1]];
-    let round_one: [&[i32]; 2] = [&[7, 0, 5, 2], &[3, 3, 1, 4]];
-    let round_two: [&[i32]; 2] = [&[3, 6, 1, 0], &[2, 5, 7, 6]];
+    let prompts = vec![vec![1, 2, 3], vec![6, 0, 2, 7, 3, 1, 5], vec![4]];
+    let round_one: [&[i32]; 3] = [&[7, 0, 5, 2], &[3, 3, 1, 4], &[2, 6, 6, 1]];
+    let round_two: [&[i32]; 3] = [&[3, 6, 1, 0], &[2, 5, 7, 6], &[1, 1, 0, 4]];
+    let accepted = [1, 3, 0];
 
-    let (mut caches, prefill) = model
-        .prefill_rows_for_batched_burst(&prompts, &[0, 1], 4)
-        .expect("equal-length rows stack");
+    let mut caches = prefill_rows(&model, &prompts, 4);
+    let first = model.forward_speculative_rows(&ids(&round_one), &mut as_rows(&mut caches), &[0]);
     assert_eq!(
-        mlxcel_core::array_shape(&prefill.logits),
-        vec![2, 1, SPEC_VOCAB as i32]
+        mlxcel_core::array_shape(&first.logits),
+        vec![3, 4, SPEC_VOCAB as i32]
     );
-    assert_eq!(prefill.hidden_states.len(), 2);
-    for slab in &prefill.hidden_states {
-        assert_eq!(mlxcel_core::array_shape(slab)[..2], [2, 6]);
+    assert_eq!(
+        mlxcel_core::array_shape(&first.hidden_states[0])[..2],
+        [3, 4]
+    );
+    for (row, &accepted) in caches.iter_mut().zip(&accepted) {
+        model.rollback_speculative_cache(row, accepted, 4);
     }
-
-    let first = model.forward_speculative(&ids(&round_one), &mut caches, &[], true);
-    model.rollback_speculative_cache_uniform(&mut caches, &[1, 1], 4);
-    let second = model.forward_speculative(&ids(&round_two), &mut caches, &[], true);
-    assert_eq!(offsets(&caches), vec![12, 12]);
+    let second = model.forward_speculative_rows(&ids(&round_two), &mut as_rows(&mut caches), &[]);
 
     for (r, prompt) in prompts.iter().enumerate() {
-        let mut solo_caches = model.make_speculative_caches();
-        let solo_prefill = model.forward_speculative(&ids(&[prompt]), &mut solo_caches, &[], false);
-        let diff = max_abs_diff(
-            &row_logits(&prefill.logits, r as i32, 0),
-            &row_logits(&solo_prefill.logits, 0, 5),
+        assert_eq!(
+            caches[r][0].offset(),
+            prompt.len() as i32 + accepted[r] + 5,
+            "row {r}"
         );
-        assert!(diff < 1e-4, "row {r} first logits diverged: {diff}");
-
-        let solo = solo_burst(&model, prompt, &[(round_one[r], 1), (round_two[r], 3)]);
-        for (round, (batched, single)) in [&first.logits, &second.logits]
+        let solo = solo_burst(
+            &model,
+            prompt,
+            &[(round_one[r], accepted[r]), (round_two[r], 3)],
+        );
+        for (round, (window, single)) in [&first.logits, &second.logits]
             .into_iter()
             .zip(&solo)
             .enumerate()
         {
             for pos in 0..4 {
                 let diff = max_abs_diff(
-                    &row_logits(batched, r as i32, pos),
+                    &row_logits(window, r as i32, pos),
                     &row_logits(single, 0, pos),
                 );
                 assert!(
@@ -124,46 +141,36 @@ fn stacked_rows_verify_like_their_own_bursts() {
     }
 }
 
-/// A ragged accept cannot be represented by one rotating write index, so the
-/// uniform rollback refuses it instead of leaving a row with rejected rows.
+/// The window's classic step, shared or row by row, is each row's own step,
+/// and both advance every row's cache by one.
 #[test]
-#[should_panic(expected = "one accept count for every row")]
-fn uniform_rollback_refuses_a_ragged_accept() {
+fn a_window_classic_step_is_each_rows_own_step() {
     let _guard = mlx_test_guard();
     let model = spec_model(WINDOW);
-    let prompts = vec![vec![1, 2, 3], vec![4, 5, 6]];
-    let (mut caches, _) = model
-        .prefill_rows_for_batched_burst(&prompts, &[], 4)
-        .expect("stack");
-    let _ = model.forward_speculative(
-        &ids(&[&[1, 2, 3, 4], &[5, 6, 7, 0]]),
-        &mut caches,
-        &[],
-        false,
-    );
-    model.rollback_speculative_cache_uniform(&mut caches, &[0, 2], 4);
-}
-
-/// Rows of different lengths are refused before any forward, and caches at
-/// different offsets are refused by the stacker.
-#[test]
-fn stacking_refuses_rows_that_do_not_line_up() {
-    let _guard = mlx_test_guard();
-    let model = spec_model(WINDOW);
-    let err = model
-        .prefill_rows_for_batched_burst(&[vec![1, 2, 3], vec![1, 2]], &[], 4)
-        .err()
-        .expect("unequal prompt lengths must refuse");
-    assert!(err.contains("one length"), "{err}");
-
-    let mut short = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&[&[1, 2]]), &mut short, &[], false);
-    let mut long = model.make_speculative_caches();
-    let _ = model.forward_speculative(&ids(&[&[1, 2, 3]]), &mut long, &[], false);
-    let err = stack_row_caches(vec![short, long])
-        .err()
-        .expect("caches at different offsets must refuse");
-    assert!(err.contains("different offsets"), "{err}");
+    let prompts = vec![vec![1, 2, 3], vec![6, 0, 2, 7, 3, 1, 5]];
+    let tokens: [&[i32]; 2] = [&[7], &[2]];
+    // `reproducible` with no memoized (2, 1) verdict steps row by row; without
+    // the requirement the rows share the forward.
+    for reproducible in [true, false] {
+        let mut caches = prefill_rows(&model, &prompts, 4);
+        let out = model.forward_classic_step_rows(
+            &ids(&tokens),
+            &mut as_rows(&mut caches),
+            &[0, 1],
+            reproducible,
+        );
+        assert_eq!(out.hidden_states.len(), 2);
+        assert_eq!(mlxcel_core::array_shape(&out.hidden_states[1])[..2], [2, 1]);
+        for (r, prompt) in prompts.iter().enumerate() {
+            assert_eq!(caches[r][0].offset(), prompt.len() as i32 + 1);
+            let solo = solo_burst(&model, prompt, &[(tokens[r], 0)]);
+            let diff = max_abs_diff(
+                &row_logits(&out.logits, r as i32, 0),
+                &row_logits(&solo[0], 0, 0),
+            );
+            assert!(diff < 1e-4, "row {r} diverged: {diff}");
+        }
+    }
 }
 
 /// A kept logits row must not pin the slab it was cut from: a plain slice
@@ -220,8 +227,8 @@ fn owned_copy_releases_the_parent_slab() {
     );
 }
 
-/// The batched probe runs on the synthetic model, and declines to run below
-/// two rows or below width 2.
+/// The window probe runs on the synthetic model, the shared classic step
+/// included, and declines to run below two rows or on an empty block.
 #[test]
 fn batched_probe_runs_on_the_synthetic_model() {
     let _guard = mlx_test_guard();
@@ -239,6 +246,11 @@ fn batched_probe_runs_on_the_synthetic_model() {
         BlockChainExactness::NotRun(_)
     ));
     assert!(matches!(
+        model.probe_batched_block_chain_exactness_at(2, 0, &[8]),
+        BlockChainExactness::NotRun(_)
+    ));
+    // The classic step the rows share is a width of its own (issue #4260).
+    assert!(!matches!(
         model.probe_batched_block_chain_exactness_at(2, 1, &[8]),
         BlockChainExactness::NotRun(_)
     ));
@@ -285,7 +297,7 @@ fn position_bytes(logits: &MlxArray) -> Vec<Vec<u8>> {
 /// target, print, at each (rows, width), the B = 1 block-versus-chain verdict
 /// (short draws and the past-window draw), the batched per-row verdict and
 /// whether each row of the B-row block equals its own one-row block; then
-/// require every width the batched window can settle on
+/// require every width the window can draft at
 /// ([`batched_verify_widths`]) to be exact on all three at 2 and 4 rows.
 /// `qmv_wide` is set as serving leaves it
 /// (`verify_rows_tests::serving_qmv_wide`).
@@ -331,17 +343,13 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
                 .collect();
             let mut alone = Vec::new();
             for (prompt, block) in prompts.iter().zip(&blocks) {
-                let (mut caches, _) = model
-                    .prefill_rows_for_batched_burst(std::slice::from_ref(prompt), &[], width)
-                    .expect("one-row prefill");
-                let out = model.forward_speculative(&ids(&[block]), &mut caches, &[], true);
+                let mut caches = prefill_rows(&model, std::slice::from_ref(prompt), 16);
+                let out = model.forward_speculative(&ids(&[block]), &mut caches[0], &[], true);
                 alone.extend(position_bytes(&out.logits));
             }
-            let (mut caches, _) = model
-                .prefill_rows_for_batched_burst(&prompts, &[], width)
-                .expect("stacked prefill");
+            let mut caches = prefill_rows(&model, &prompts, 16);
             let rows: Vec<&[i32]> = blocks.iter().map(Vec::as_slice).collect();
-            let out = model.forward_speculative(&ids(&rows), &mut caches, &[], true);
+            let out = model.forward_speculative_rows(&ids(&rows), &mut as_rows(&mut caches), &[]);
             let invariant = compare_block_against_chain(&position_bytes(&out.logits), &alone);
             eprintln!(
                 "rows {batch} width {width}: B=1 vs chain: {} | batched vs chain: {} | batched \

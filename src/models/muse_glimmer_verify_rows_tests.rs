@@ -18,6 +18,7 @@
 //! verify a block byte for byte like the single-token decode chain, before
 //! and after its sliding ring wraps.
 
+use super::batched_speculative::tests::{as_rows, prefill_rows};
 use super::speculative_tests::spec_weights;
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
@@ -345,9 +346,7 @@ fn real_checkpoint_cost_of_the_exact_verify() {
                         .collect()
                 })
                 .collect();
-            let (mut caches, _) = model
-                .prefill_rows_for_batched_burst(&prompts, &[], width)
-                .expect("prefill");
+            let mut caches = prefill_rows(model, &prompts, width);
             let flat: Vec<i32> = (0..rows * width)
                 .map(|i| ((i * 13 + 3) % vocab) as i32)
                 .collect();
@@ -355,14 +354,23 @@ fn real_checkpoint_cost_of_the_exact_verify() {
             let mut times = Vec::new();
             for _ in 0..12 {
                 let started = std::time::Instant::now();
-                let out = model.forward_speculative(&input, &mut caches, &[], verify);
-                mlxcel_core::eval(&out.logits);
+                // The fused kernels have no window form: rows run in turn.
+                if verify {
+                    let out =
+                        model.forward_speculative_rows(&input, &mut as_rows(&mut caches), &[]);
+                    mlxcel_core::eval(&out.logits);
+                } else {
+                    for (r, row) in caches.iter_mut().enumerate() {
+                        let r = r as i32;
+                        let block = mlxcel_core::utils::slice_axis(&input, 0, r, r + 1);
+                        let out = model.forward_speculative(&block, row, &[], false);
+                        mlxcel_core::eval(&out.logits);
+                    }
+                }
                 times.push(started.elapsed().as_secs_f64() * 1000.0);
-                model.rollback_speculative_cache_uniform(
-                    &mut caches,
-                    &vec![-1; rows],
-                    width as i32,
-                );
+                for row in &mut caches {
+                    model.rollback_speculative_cache(row, -1, width as i32);
+                }
             }
             times.sort_by(f64::total_cmp);
             medians.push(times[times.len() / 2]);
