@@ -18,6 +18,7 @@
 use super::config::{Config, MixerKind, MoeScoring, WeightScheme};
 use super::model::{emit_decode, emit_decode_ragged, emit_prefill};
 use super::recurrent_tests::write_safetensors;
+use super::ssm_short_conv::{MAX_SHORT_CONV_KERNEL, ShortConvConfig};
 use crate::weights::{QuantPart, WeightSpec, weight_specs_q};
 
 const LFM2: &str = include_str!("../../assets/lfm2-tiny/config.json");
@@ -292,6 +293,32 @@ fn unsupported_variants_are_refused_with_a_reason() {
     });
     let error = Config::from_json_str(&mismatched).expect_err("granite layer count");
     assert!(error.contains("layer_types"), "{error}");
+}
+
+/// The conv dimensions are bounded and their widths checked (issue #4244).
+#[test]
+fn short_conv_dimensions_are_bounded() {
+    let sc = |kernel: usize, channels: usize| ShortConvConfig {
+        kernel,
+        channels,
+        bias: false,
+    };
+    sc(3, 2048).validate().expect("LFM2");
+    sc(MAX_SHORT_CONV_KERNEL, 2048)
+        .validate()
+        .expect("at the bound");
+    let error = sc(1 << 20, 2048).validate().unwrap_err();
+    assert!(error.contains("conv_L_cache = 1048576"), "{error}");
+    let error = sc(3, usize::MAX / 2).validate().unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+    // 3 * channels fits here, the 63-row carried state does not.
+    let error = sc(64, usize::MAX / 8).validate().unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+    let error = Config::from_json_str(&edit(LFM2, |o| {
+        o.insert("conv_L_cache".into(), (1 << 20).into());
+    }))
+    .unwrap_err();
+    assert!(error.contains("conv_L_cache"), "{error}");
 }
 
 /// The tensors of the tiny Granite hybrid: two Mamba2 layers around a NoPE

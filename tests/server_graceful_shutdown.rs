@@ -37,7 +37,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use common::{repo_binary_path, repo_model_dir_any};
+use common::{TestClusterSecretFile, repo_binary_path, repo_model_dir_any};
 
 /// Any small Qwen3 text checkpoint; the first one found is used.
 const MODELS: &[&str] = &["qwen3-0.6b-4bit", "qwen3-1.7b-4bit"];
@@ -368,6 +368,148 @@ fn sigint_stops_an_idle_server_with_exit_code_zero() {
     assert_exit_code(&exited, 0);
     assert_logged(&exited, "shutdown signal received: SIGINT");
     assert_logged(&exited, "model worker exited before process exit");
+}
+
+/// Start a disaggregated role node. Default flags unless `extra` says
+/// otherwise, so the startup warmup is on.
+fn role_server(
+    model_dir: &Path,
+    role: &str,
+    secret: &TestClusterSecretFile,
+    extra: &[&str],
+) -> Server {
+    let port = free_port();
+    let mut args: Vec<String> = [
+        "-m",
+        &path_arg(model_dir),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--decode-storage-backend",
+        "paged",
+        "--node-role",
+        role,
+        "--serving-bind",
+        &format!("127.0.0.1:{}", free_port()),
+        "--cluster-secret-file",
+        secret.path_arg(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if role == "prefill" {
+        // Nothing listens there: an idle prefill node never connects.
+        args.extend([
+            "--decode-peers".into(),
+            format!("127.0.0.1:{}", free_port()),
+        ]);
+    }
+    args.extend(extra.iter().map(|s| s.to_string()));
+    Server::spawn(
+        "mlxcel-server",
+        &args,
+        Endpoint::Tcp(format!("127.0.0.1:{port}")),
+    )
+}
+
+fn assert_idle_role_exit(exited: &Exited) {
+    assert_exit_code(exited, 0);
+    assert_logged(exited, "model worker exited before process exit");
+    assert!(
+        exited.elapsed < Duration::from_secs(5),
+        "an idle role node must exit within a few seconds: {:?}",
+        exited.elapsed
+    );
+}
+
+/// Every generation route of a role node answers 503 at once, a streaming
+/// request before its SSE headers (#4263).
+fn assert_refuses_generation(server: &Server, role: &str) {
+    let chat = r#""messages":[{"role":"user","content":"hi"}],"max_tokens":4"#;
+    for (path, body) in [
+        ("/v1/chat/completions", format!(r#"{{"model":"m",{chat}}}"#)),
+        (
+            "/v1/chat/completions",
+            format!(r#"{{"model":"m","stream":true,{chat}}}"#),
+        ),
+        ("/v1/messages", format!(r#"{{"model":"m",{chat}}}"#)),
+        (
+            "/v1/messages",
+            format!(r#"{{"model":"m","stream":true,{chat}}}"#),
+        ),
+        (
+            "/v1/completions",
+            r#"{"model":"m","prompt":"hi","max_tokens":4}"#.into(),
+        ),
+        (
+            "/v1/completions",
+            r#"{"model":"m","prompt":"hi","max_tokens":4,"stream":true}"#.into(),
+        ),
+        ("/completion", r#"{"prompt":"hi","n_predict":4}"#.into()),
+        (
+            "/completion",
+            r#"{"prompt":"hi","n_predict":4,"stream":true}"#.into(),
+        ),
+        ("/v1/responses", r#"{"model":"m","input":"hi"}"#.into()),
+        (
+            "/v1/responses",
+            r#"{"model":"m","input":"hi","stream":true}"#.into(),
+        ),
+    ] {
+        let sent = Instant::now();
+        let reply = server
+            .request(&format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .expect("the HTTP listener answers");
+        assert!(
+            reply.starts_with("HTTP/1.1 503")
+                && reply.contains(&format!("--node-role {role}"))
+                && reply.contains("router"),
+            "{path} {body}\n{reply}"
+        );
+        assert!(
+            sent.elapsed() < Duration::from_secs(5),
+            "{path} was not answered at once: {:?}",
+            sent.elapsed()
+        );
+    }
+}
+
+#[test]
+fn role_nodes_open_http_refuse_generation_and_stop_on_either_signal() {
+    let Some(model_dir) = skip_without_model() else {
+        return;
+    };
+    let secret = TestClusterSecretFile::new();
+    for (role, signal, extra) in [
+        ("prefill", libc::SIGTERM, &[][..]),
+        ("decode", libc::SIGINT, &[][..]),
+        ("prefill", libc::SIGINT, &["--no-warmup"][..]),
+        ("decode", libc::SIGTERM, &["--no-warmup"][..]),
+    ] {
+        // `spawn` returns once `/health` answers 200.
+        let server = role_server(&model_dir, role, &secret, extra);
+        assert_refuses_generation(&server, role);
+        assert_idle_role_exit(&server.stop_with(signal));
+    }
+}
+
+/// A decode node whose model cannot take a handoff runs a loop of its own that
+/// only rejects probes; it stops the same way.
+#[test]
+fn a_decode_node_with_an_unsupported_model_stops_on_sigterm() {
+    let model_dir = repo_model_dir_any(&["gemma-3-1b-it-4bit"]);
+    if !model_dir.exists() {
+        eprintln!("Skipping test: gemma-3-1b-it-4bit not found");
+        return;
+    }
+    let secret = TestClusterSecretFile::new();
+    let server = role_server(&model_dir, "decode", &secret, &[]);
+    assert_refuses_generation(&server, "decode");
+    assert_idle_role_exit(&server.stop_with(libc::SIGTERM));
 }
 
 #[test]

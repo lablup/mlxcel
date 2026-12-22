@@ -403,3 +403,32 @@ fn dequantized_expert_bank_bytes_matches_the_dots1_bank() {
     );
     assert_eq!(dense.dequantized_expert_bank_bytes(), 0);
 }
+
+/// The counts are bounded above as well (issue #4244), and every shipping
+/// bank stays within the bounds.
+#[test]
+fn check_counts_bounds_the_bank_and_the_top_k() {
+    use super::moe_families::check_counts;
+    for (n_experts, top_k) in [(32, 4), (128, 6), (384, 8)] {
+        check_counts("x", n_experts, top_k, 64).expect("a shipping shape");
+    }
+    let error = check_counts("x", 1 << 20, 8, 64).unwrap_err();
+    assert!(error.contains("n_routed_experts 1048576"), "{error}");
+    let error = check_counts("x", 128, 65, 64).unwrap_err();
+    assert!(error.contains("num_experts_per_tok 65"), "{error}");
+}
+
+/// Kimi-Linear's shared width used to fall back to one expert's width when
+/// the product overflowed; it is refused like every other family's.
+#[test]
+fn kimi_linear_refuses_an_overflowing_shared_width() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../assets/kimi_linear/config.json")).unwrap();
+    v["num_shared_experts"] = serde_json::json!(4);
+    v["moe_intermediate_size"] = serde_json::json!(usize::MAX / 2 + 1);
+    let error = Config::from_json_str(&v.to_string()).unwrap_err();
+    assert!(
+        error.contains("num_shared_experts 4") && error.contains("overflows"),
+        "{error}"
+    );
+}

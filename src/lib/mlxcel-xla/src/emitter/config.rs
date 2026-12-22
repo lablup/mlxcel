@@ -218,6 +218,12 @@ pub struct MlaConfig {
     /// `true` the DeepSeek-style references' fixed
     /// [`LATENT_NORM_EPS`](mlxcel_model_spec::mla::LATENT_NORM_EPS).
     pub fixed_latent_eps: bool,
+    /// Whether the decode graphs attend over the cached latent instead of
+    /// expanding it to per-head keys and values (issue #4251). The loader sets
+    /// it from `MLXCEL_XLA_MLA_ABSORB`
+    /// ([`mla_absorb_requested`](super::mla_config::mla_absorb_requested)); off
+    /// for every parsed config, so the committed goldens stay byte-identical.
+    pub absorb_decode: bool,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
@@ -231,6 +237,52 @@ impl MlaConfig {
 
     pub fn cache_dim(self) -> usize {
         self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    /// Refuse a zero width, and any width whose sum or per-head product over
+    /// `n_q` query heads the emitter and the loader could not form exactly
+    /// (issue #4244). Call it before [`Self::q_head_dim`] or
+    /// [`Self::cache_dim`], which add unchecked.
+    pub fn validate(self, n_q: usize) -> Result<(), String> {
+        let (rank, nope, rope, v) = (
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.v_head_dim,
+        );
+        for (name, value) in [
+            ("num_attention_heads", n_q),
+            ("q_lora_rank", self.q_lora_rank.unwrap_or(1)),
+            ("kv_lora_rank", rank),
+            ("qk_nope_head_dim", nope),
+            ("qk_rope_head_dim", rope),
+            ("v_head_dim", v),
+        ] {
+            if value == 0 {
+                return Err(format!("MLA `{name}` must be positive, got 0"));
+            }
+        }
+        // The bound `mlxcel_core::mla::MlaGeometry::check` puts on the latent.
+        if i32::try_from(rank).is_err() {
+            return Err(format!("MLA `kv_lora_rank` {rank} does not fit an i32"));
+        }
+        if rank.checked_add(rope).is_none() {
+            return Err(format!(
+                "MLA cache width kv_lora_rank {rank} + qk_rope_head_dim {rope} overflows"
+            ));
+        }
+        for (names, a, b) in [
+            ("qk_nope_head_dim + qk_rope_head_dim", nope, rope),
+            ("qk_nope_head_dim + v_head_dim", nope, v),
+        ] {
+            if a.checked_add(b).and_then(|w| w.checked_mul(n_q)).is_none() {
+                return Err(format!(
+                    "MLA num_attention_heads {n_q} * ({names} = {a} + {b}) overflows"
+                ));
+            }
+        }
+        // `n_q * v_head_dim` is below the second product, which has passed.
+        Ok(())
     }
 }
 
@@ -995,11 +1047,18 @@ pub struct Config {
     pub packed_args: bool,
     /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
-    /// loader (`builder::packed_experts_requested`, on by default for a quantized
+    /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].
     pub packed_experts: bool,
+    /// Whether `embed_tokens_per_layer` keeps the checkpoint's packed affine
+    /// tensors resident, so a graph dequantizes only the rows its tokens gather
+    /// (issue #4250). Set by the loader (`iree_packed_ple`, on for a quantized
+    /// per-layer-input checkpoint off Metal); off for every parsed config, so
+    /// the committed goldens stay byte-identical. Read only through
+    /// [`Config::packed_ple_table`].
+    pub packed_ple: bool,
     /// Whether the LM head is also declared packed (issue #2891): the checkpoint
     /// stores it 4-bit, so the native decode graph reads it through the GEMV and
     /// prefill dequantizes the same tensors in the graph. Set by the loader after
@@ -1007,7 +1066,7 @@ pub struct Config {
     pub native_head: bool,
     /// Element type of the packed `scales` / `biases` args (issue #603). The
     /// loader resolves it from the safetensors header when it turns on
-    /// `packed_args`, and reads it again for the upload dtype, so the declared
+    /// `packed_args`, `packed_ple` or `packed_experts`, and reads it again for the upload dtype, so the declared
     /// arg and the uploaded buffer share one source. f16 everywhere else.
     pub quant_scale_dtype: super::QuantScaleDtype,
     /// The selective state-space mixer parameters (`Some` for a model with a
@@ -1185,6 +1244,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -1220,7 +1280,17 @@ impl Config {
     /// unsupported activation, an o_proj / MLP bias on an arch with no emit for it,
     /// a `rope_scaling` scheme the emitter does not implement (see
     /// [`rope_config`](super::rope_config)), or MiniCPM3's MLA attention.
+    ///
+    /// Every family reader's result passes [`Config::validate_dimensions`]
+    /// (issue #4244).
     pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let config = Self::read_json_str(s)?;
+        config.validate_dimensions()?;
+        Ok(config)
+    }
+
+    /// Dispatch to the family reader, without the shared dimension checks.
+    fn read_json_str(s: &str) -> Result<Self, String> {
         // HF writes Python's bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`); quote it only when the strict parse fails, so
         // every other config is parsed from its unchanged text.
@@ -2363,7 +2433,7 @@ impl Config {
             intermediate
         };
 
-        let config = Config {
+        Ok(Config {
             context_capacity: crate::DEFAULT_CONTEXT_CAPACITY,
             hidden,
             inter: intermediate,
@@ -2419,6 +2489,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2438,10 +2509,7 @@ impl Config {
             layer_mlp_widths,
             short_conv: None,
             attn_temperature,
-        };
-        config.validate_layer_attn()?;
-        config.validate_layer_extras()?;
-        Ok(config)
+        })
     }
 
     /// Read and parse a model's `config.json` from its directory.
@@ -2507,9 +2575,6 @@ impl Config {
             && self.ssm.is_none()
             && self.rglru.is_none()
             && self.delta.is_none()
-            // A per-layer table (#4199) has K=V layers with no value
-            // projection, which the fused q/k/v dispatch does not cover.
-            && self.layer_attn_table.is_none()
             && self.short_conv.is_none()
     }
 
@@ -2523,6 +2588,16 @@ impl Config {
             .as_ref()
             .is_some_and(QuantConfig::is_affine)
             && self.moe.is_some()
+    }
+
+    /// The quantization of `embed_tokens_per_layer` when the table stays packed,
+    /// `None` when it is an f32 table (issue #4250). The single decision both
+    /// the emitter (`model_ple.rs`) and the loader (`weights::weight_specs`)
+    /// read, independent of the projection and expert-bank gates.
+    pub(crate) fn packed_ple_table(&self) -> Option<&QuantConfig> {
+        self.quantization
+            .as_ref()
+            .filter(|quant| self.packed_ple && quant.is_affine() && self.per_layer_input.is_some())
     }
 
     /// The single expert-bank packing decision both the emitter

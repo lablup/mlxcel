@@ -110,6 +110,7 @@ pub(super) fn parse_mla(v: &Value, family: &str) -> Result<Option<MlaConfig>, St
         q_lora_rank: positive(v, family, "q_lora_rank")?,
         kv_layout: KvLayout::Fused,
         fixed_latent_eps: true,
+        absorb_decode: false,
         kv_lora_rank,
         qk_nope_head_dim: dim("qk_nope_head_dim")?,
         qk_rope_head_dim: dim("qk_rope_head_dim")?,
@@ -147,6 +148,10 @@ pub(super) fn mla_attention(
         MlaRope::Interleaved => true,
         MlaRope::HalfSplit => false,
     };
+    // Checked before the first sum of the dimensions (issue #4244).
+    let n_q = positive(v, family, "num_attention_heads")?
+        .ok_or_else(|| format!("{family} MLA config.json missing integer `num_attention_heads`"))?;
+    mla.validate(n_q).map_err(|e| format!("{family} {e}"))?;
     let head_dim = mla.q_head_dim();
     let scaling = field(v, "rope_scaling");
     let number = |key: &str| scaling.and_then(|s| field(s, key)).and_then(Value::as_f64);
@@ -225,6 +230,31 @@ pub(super) fn adopt_kv_layout(
         mla.kv_layout = layout;
     }
     Ok(())
+}
+
+/// Environment switch for the absorbed MLA decode (issue #4251). It takes the
+/// spellings of the MLX path's `MLXCEL_MLA_ABSORBED`: an on or off spelling
+/// forces the form, and an unset or unrecognized value keeps
+/// [`MLA_ABSORB_DEFAULT`].
+pub const MLA_ABSORB_ENV: &str = "MLXCEL_XLA_MLA_ABSORB";
+
+/// Whether an unset [`MLA_ABSORB_ENV`] absorbs. On: the absorbed decode
+/// measured faster than the expanded one on GB10 with DeepSeek-V2-Lite,
+/// GLM-4.7-Flash and MiniCPM3-4B, at a 256 and a 2048 capacity (issue #4251).
+pub(super) const MLA_ABSORB_DEFAULT: bool = true;
+
+/// [`mla_absorb_requested`] with the raw [`MLA_ABSORB_ENV`] value passed in, so
+/// unit tests cover every branch without mutating the process env.
+pub(super) fn mla_absorb_with_override(raw: Option<&str>) -> bool {
+    mlxcel_core::mla::AbsorbedMode::parse(raw).resolve(MLA_ABSORB_DEFAULT)
+}
+
+/// Whether the loader selects the absorbed MLA decode graphs
+/// ([`MlaConfig::absorb_decode`]), from [`MLA_ABSORB_ENV`].
+#[must_use]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+pub fn mla_absorb_requested() -> bool {
+    mla_absorb_with_override(std::env::var(MLA_ABSORB_ENV).ok().as_deref())
 }
 
 #[cfg(test)]

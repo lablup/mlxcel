@@ -8,6 +8,8 @@ use super::config::{
     QuantConfig, RopeScaling, SSM_DEFAULT_CHUNK_SIZE, SharedExpertConfig, SsmConfig, SsmKind,
     WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
+use super::moe_families::check_counts;
 use super::recurrent_config::json_f32;
 use serde_json::Value;
 
@@ -109,13 +111,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         "attention_head_dim",
         Some(uint("head_dim", Some(hidden / n_q))?),
     )?;
-    if head_dim == 0
-        || !n_q.is_multiple_of(n_kv)
-        || n_q.checked_mul(head_dim).is_none()
-        || n_kv.checked_mul(head_dim).is_none()
-    {
-        return Err("nemotron_h invalid attention dimensions".into());
-    }
+    check_attention_dims("nemotron_h", n_q, n_kv, head_dim)?;
     let n_heads = uint("mamba_num_heads", None)?;
     let ssm_head_dim = uint("mamba_head_dim", None)?;
     let n_groups = uint("n_groups", Some(1))?;
@@ -160,11 +156,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         let intermediate = uint("moe_intermediate_size", Some(inter))?;
         let n_group = uint("n_group", Some(1))?;
         let topk_group = uint("topk_group", Some(n_group))?;
-        if n_experts == 0 || top_k == 0 || top_k > n_experts || intermediate == 0 {
-            return Err(format!(
-                "nemotron_h MoE requires positive expert dimensions with num_experts_per_tok <= n_routed_experts; got experts={n_experts}, top_k={top_k}, intermediate={intermediate}"
-            ));
-        }
+        check_counts("nemotron_h", n_experts, top_k, intermediate)?;
         if n_group == 0 || !n_experts.is_multiple_of(n_group) {
             return Err(format!(
                 "nemotron_h MoE n_routed_experts={n_experts} must be divisible by positive n_group={n_group}"
@@ -354,9 +346,12 @@ pub(super) fn granite_hybrid_from_json(
             return Err(format!("granitemoehybrid `{name}` must be positive"));
         }
     }
-    if !hidden.is_multiple_of(n_q) || !n_q.is_multiple_of(n_kv) {
-        return Err("granitemoehybrid invalid attention dimensions".into());
+    if !hidden.is_multiple_of(n_q) {
+        return Err(format!(
+            "granitemoehybrid hidden_size {hidden} must be a multiple of num_attention_heads {n_q}"
+        ));
     }
+    check_attention_dims("granitemoehybrid", n_q, n_kv, hidden / n_q)?;
     let moe = super::moe_families_hybrid::granite_hybrid_moe(v)?;
     // A dense config runs the `shared_mlp` (split into `mlp` by the MLX
     // sanitize) at `shared_intermediate_size`.

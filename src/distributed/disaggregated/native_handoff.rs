@@ -340,6 +340,20 @@ impl Reservations {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Cancel every grant whose KV has not been imported, and return the peer
+    /// and attempt each one owes a rejection (#4263). A payload that still
+    /// arrives for one of them is rejected by [`Self::import`].
+    pub fn cancel_reserved(&mut self) -> Vec<(String, u128)> {
+        self.entries
+            .values_mut()
+            .filter(|e| e.phase == Phase::Reserved)
+            .map(|e| {
+                e.phase = Phase::Cancelled;
+                (e.peer.clone(), e.offer.attempt)
+            })
+            .collect()
+    }
+
     // Called synchronously with the scheduler's import operation. Only mark a
     // successful restore as Imported. Duplicate deliveries return the prior
     // status without allocating another sequence. The caller must roll back

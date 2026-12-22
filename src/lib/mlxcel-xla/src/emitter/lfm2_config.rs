@@ -31,6 +31,7 @@ use serde_json::Value;
 use super::config::{
     Config, MixerKind, NormStyle, QkNorm, QuantConfig, RopeScaling, WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
 use super::ssm_short_conv::ShortConvConfig;
 
 pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<Config, String> {
@@ -80,12 +81,12 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             return Err(format!("{family} `{name}` must be positive"));
         }
     }
-    if !hidden.is_multiple_of(n_q) || !n_q.is_multiple_of(n_kv) {
+    if !hidden.is_multiple_of(n_q) {
         return Err(format!(
-            "{family} hidden_size {hidden} must split into num_attention_heads {n_q}, \
-             which must be a multiple of num_key_value_heads {n_kv}"
+            "{family} hidden_size {hidden} must be a multiple of num_attention_heads {n_q}"
         ));
     }
+    check_attention_dims(family, n_q, n_kv, hidden / n_q)?;
     if get("rope_scaling").is_some() {
         return Err(format!(
             "{family} rope_scaling is not supported (every LFM2 release uses plain RoPE)"

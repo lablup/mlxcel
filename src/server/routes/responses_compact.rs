@@ -63,7 +63,7 @@ use crate::server::{AppState, LiveSettings};
 
 /// POST /v1/responses/compact and POST /responses/compact
 pub async fn compact_response(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     match compact(&state, body).await {

@@ -47,6 +47,7 @@
 
 mod builder;
 mod config;
+mod config_bounds;
 mod delta;
 mod delta_chunk;
 mod delta_model;
@@ -136,6 +137,8 @@ mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
 #[cfg(test)]
+mod mla_absorb_tests;
+#[cfg(test)]
 mod moe_compile_tests;
 #[cfg(test)]
 mod moe_families_tests;
@@ -143,6 +146,8 @@ mod moe_families_tests;
 mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
+#[cfg(test)]
+mod packed_layer_tests;
 #[cfg(test)]
 mod plamo2_tests;
 #[cfg(test)]
@@ -217,6 +222,8 @@ pub use gemma3n_qmv::{
 #[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
 #[allow(unused_imports)]
+pub(crate) use mla_config::mla_absorb_requested;
+#[allow(unused_imports)]
 pub(crate) use phi4_audio::{
     Phi4AudioConfig, Phi4AudioDiagnosticSpec, Phi4AudioWeightSpec, emit_phi4_audio,
     emit_phi4_audio_diagnostic_with, emit_phi4_audio_with, phi4_audio_diagnostic_specs,
@@ -277,9 +284,9 @@ pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 #[allow(unused_imports)]
 pub(crate) use builder::{
     PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
-    packed_experts_requested, precision_env_override, quant_in_graph,
-    resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
-    target_flags_with_rocm_target,
+    packed_experts_default, packed_experts_with_override, packed_runs_on, precision_env_override,
+    quant_in_graph, resolve_pinned_precision_with_override, resolve_precision,
+    resolve_precision_checked, target_flags_with_rocm_target,
 };
 /// Test support only (issue #3060): toggle the single-sequence decode scalar ABI
 /// per thread so the device gate can compile and run both the scalar and the

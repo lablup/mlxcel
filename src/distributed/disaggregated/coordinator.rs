@@ -30,6 +30,7 @@ use std::sync::mpsc;
 
 use anyhow::{Context, Result};
 use mlxcel_core::generate::SamplingConfig;
+use tokio_util::sync::CancellationToken;
 
 use super::handoff_impl::{recv_handoff_payload, send_handoff_payload};
 use super::native_handoff::{self, Control, Phase, Reservations, Ticket};
@@ -42,6 +43,11 @@ use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
 use crate::server::model_provider::GenerateEvent;
+
+#[path = "role_shutdown.rs"]
+mod role_shutdown;
+pub(crate) use role_shutdown::RoleShutdown;
+use role_shutdown::{end_stream, refuse_incomplete_handoff, refuse_native_handoff, refuse_prefill};
 
 /// Set to `true` the first time the no-allowlist warning is emitted so
 /// subsequent requests in the same process do not flood the log.
@@ -340,6 +346,7 @@ impl ServingCoordinator {
                 false,
                 req.response_tx,
                 req.cancelled,
+                &mut || false,
             )?;
             if let Some((bytes, _)) = frame {
                 self.send_handoff(&bytes)
@@ -407,13 +414,18 @@ impl ServingCoordinator {
     /// at prefill (immediate EOS) produces no handoff: its first-token result is
     /// the whole stream and is marked done.
     ///
-    /// The loop returns when the transport's inbound channel closes (shutdown).
-    /// A non-request control frame is logged and skipped. The future is `!Send`
+    /// The loop returns when the transport's inbound channel closes, or at
+    /// `shutdown.stop` (#4263). The prompt being computed then gets up to
+    /// `shutdown.drain`: one that finishes in time is handed off as usual, one
+    /// that does not ends between two chunks with an error result. Every request
+    /// received but not started is answered with an error result too. A
+    /// non-request control frame is logged and skipped. The future is `!Send`
     /// (the scheduler holds the per-process MLX pool), so a caller drives it on a
     /// current-thread runtime ([`serve_prefill_role_networked_blocking`]).
     pub(crate) async fn run_prefill_role_networked(
         &self,
         scheduler: &mut BatchScheduler,
+        shutdown: &RoleShutdown,
     ) -> Result<()> {
         // The whole node serves one model, so its handoff eligibility is fixed:
         // model-owned paged families (gemma3 / gemma4 / llama4 / qwen3_5 /
@@ -438,19 +450,26 @@ impl ServingCoordinator {
             );
         }
         let mut inbox = native_handoff::Inbox::new();
-        loop {
+        // Besides the prompt itself, read `stop` only between requests: once P
+        // has sent the first token, abandoning the handoff would leave the
+        // router waiting for a continuation nobody owns.
+        while !shutdown.stop.is_cancelled() {
             let next = match inbox.pop_front() {
                 Some(frame) => Ok(frame),
-                None => self.transport.recv().await,
+                None => tokio::select! {
+                    biased;
+                    () = shutdown.stop.cancelled() => break,
+                    next = self.transport.recv() => next,
+                },
             };
             let (router, message) = match next {
                 Ok((from, message)) => {
                     tracing::debug!(%from, "prefill role: received a transport frame");
                     (from, message)
                 }
-                // Inbound channel closed: the node is shutting down. A graceful
-                // return rather than a hard error.
-                Err(_) => break,
+                // Inbound channel closed. A graceful return rather than a hard
+                // error, and no peer is left to answer.
+                Err(_) => return Ok(()),
             };
             let (operation, payload) = match control_parts(message) {
                 Ok(parts) => parts,
@@ -481,7 +500,9 @@ impl ServingCoordinator {
                 }
             };
 
-            if self.native.is_some() && request.reply_to != router {
+            // Also on a node that only rejects: every answer goes to the peer
+            // that asked, never to an address its frame names.
+            if request.reply_to != router {
                 tracing::warn!("prefill role: return listener differs from authenticated router");
                 continue;
             }
@@ -536,6 +557,15 @@ impl ServingCoordinator {
             let reasoning_budget = request.sampling.reasoning_budget;
             let thinking_enter_block_on_start = request.sampling.thinking_enter_block_on_start;
             let sampling = sampling_from_serializable(&request.sampling);
+            // The prefill holds this thread, so the stop is seen between two
+            // chunks and the drain starts at most one chunk late.
+            let mut drain_until = None;
+            let mut give_up = || {
+                shutdown.stop.is_cancelled() && {
+                    let now = std::time::Instant::now();
+                    now >= *drain_until.get_or_insert(now + shutdown.drain)
+                }
+            };
             let frame = match scheduler.prefill_text_request_for_handoff(
                 request.prompt_tokens,
                 sampling,
@@ -544,6 +574,7 @@ impl ServingCoordinator {
                 thinking_enter_block_on_start,
                 token_tx,
                 Arc::new(AtomicBool::new(false)),
+                &mut give_up,
             ) {
                 Ok(frame) => frame,
                 // A per-request prefill/extract failure must not tear down the
@@ -767,6 +798,9 @@ impl ServingCoordinator {
                 }
             }
         }
+        tracing::info!("prefill role: stopping; refusing the requests not started");
+        self.refuse_received(Vec::new(), inbox, refuse_prefill)
+            .await;
         Ok(())
     }
 
@@ -832,14 +866,26 @@ impl ServingCoordinator {
 
     // Do not drop an unsupported D into the standalone metadata/KV path:
     // that path cannot answer probes and would stall P until its timeout.
-    async fn reject_unsupported_handoffs(&self) -> Result<()> {
-        while let Ok((peer, frame)) = self.transport.recv().await {
+    async fn reject_unsupported_handoffs(&self, stop: &CancellationToken) -> Result<()> {
+        loop {
+            let received = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                received = self.transport.recv() => received,
+            };
+            let Ok((peer, frame)) = received else {
+                return Ok(());
+            };
             if let Ok(Control::Probe(attempt) | Control::BulkProbe(attempt, ..)) =
                 Control::decode(frame)
             {
                 self.native_reply(&peer, Control::Reject(attempt)).await;
             }
         }
+        self.refuse_received(Vec::new(), native_handoff::Inbox::new(), |peer, frame| {
+            refuse_native_handoff(peer, &frame)
+        })
+        .await;
         Ok(())
     }
 
@@ -1012,11 +1058,20 @@ impl ServingCoordinator {
     /// Wait for a handoff when idle; otherwise admit ready handoffs up to the
     /// batch limit, yielding to the transport between decode ticks (#3851).
     /// Closing the input stops admissions but does not truncate active streams.
+    ///
+    /// `shutdown.stop` (#4263) also stops admissions: every new handoff, and
+    /// every grant whose KV has not arrived, is refused at once. Active streams
+    /// keep decoding for up to `shutdown.drain`; one still active then ends
+    /// with an error result. The loop then returns, so an idle node returns
+    /// immediately.
     pub(crate) async fn run_decode_role_networked(
         &self,
         scheduler: &mut BatchScheduler,
+        shutdown: &RoleShutdown,
     ) -> Result<()> {
         let mut streams: Vec<(_, DecodeStream)> = Vec::new();
+        // Set at the stop: when the streams still active are ended.
+        let mut drain_until: Option<tokio::time::Instant> = None;
         let mut leases = self.native.map(Reservations::live);
         let mut sweep = tokio::time::interval(std::time::Duration::from_secs(1));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1024,6 +1079,26 @@ impl ServingCoordinator {
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
         loop {
+            if drain_until
+                .is_some_and(|until| streams.is_empty() || tokio::time::Instant::now() >= until)
+            {
+                if !streams.is_empty() {
+                    tracing::warn!(
+                        "decode role: ending {} stream(s) still active at the drain bound",
+                        streams.len()
+                    );
+                }
+                let mut ended = Vec::new();
+                for (id, stream) in streams {
+                    scheduler.cancel_handoff(id);
+                    ended.extend(end_stream(stream.request_id, stream.reply_to));
+                }
+                self.refuse_received(ended, native_handoff::Inbox::new(), |peer, frame| {
+                    self.refuse_handoff(peer, &frame)
+                })
+                .await;
+                return intake_result.unwrap_or(Ok(()));
+            }
             if streams.is_empty()
                 && let Some(result) = intake_result.take()
             {
@@ -1031,6 +1106,35 @@ impl ServingCoordinator {
             }
             tokio::select! {
                 biased;
+                () = shutdown.stop.cancelled(), if drain_until.is_none() => {
+                    drain_until = Some(tokio::time::Instant::now() + shutdown.drain);
+                    tracing::info!(
+                        "decode role: stopping; draining {} stream(s) for up to {} s",
+                        streams.len(),
+                        shutdown.drain.as_secs()
+                    );
+                    let refused = if let Some(leases) = &mut leases {
+                        leases
+                            .cancel_reserved()
+                            .into_iter()
+                            .filter_map(|(peer, attempt)| {
+                                Some((peer, Control::Reject(attempt).encode().ok()?))
+                            })
+                            .collect()
+                    } else {
+                        // Dropping the pinned intake releases its lock and the
+                        // frame wait; the fresh future is never polled.
+                        incoming.set(self.next_decode_handoff());
+                        let mut intake = self.intake.lock().await;
+                        intake
+                            .pending
+                            .drain()
+                            .filter_map(|(_, (_, meta))| refuse_incomplete_handoff(meta))
+                            .collect()
+                    };
+                    self.send_answers(refused).await;
+                    continue;
+                }
                 _ = sweep.tick(), if leases.is_some() => {
                     if let Some(r) = &mut leases {
                         r.expire(std::time::Instant::now());
@@ -1057,17 +1161,22 @@ impl ServingCoordinator {
                     }
                     if streams.is_empty() { continue; }
                 }
-                // Keep receiving cancellations even at the batch limit.
-                packet = self.transport.recv(), if leases.is_some() && intake_result.is_none() => {
+                // Keep receiving cancellations even at the batch limit, and
+                // during the drain, where both paths refuse new handoffs.
+                packet = self.transport.recv(), if (leases.is_some() || drain_until.is_some()) && intake_result.is_none() => {
                     let Ok((peer, frame)) = packet else {
                         intake_result = Some(Ok(()));
                         continue;
                     };
-                    let leases = leases.as_mut().expect("native branch");
-                    self.handle_native_frame(scheduler, leases, &mut streams, peer, frame, false).await;
+                    let refused = drain_until.and_then(|_| self.refuse_handoff(&peer, &frame));
+                    if let Some(answer) = refused {
+                        self.send_answers(vec![answer]).await;
+                    } else if let Some(leases) = &mut leases {
+                        self.handle_native_frame(scheduler, leases, &mut streams, peer, frame, false).await;
+                    }
                     if streams.is_empty() { continue; }
                 }
-                handoff = &mut incoming, if leases.is_none() && intake_result.is_none() && scheduler.can_admit_handoff() => {
+                handoff = &mut incoming, if leases.is_none() && drain_until.is_none() && intake_result.is_none() && scheduler.can_admit_handoff() => {
                     let (meta, bytes) = match handoff {
                         Ok(Some(pair)) => pair,
                         // A broken frame ends intake, but earlier requests still
@@ -1118,6 +1227,14 @@ impl ServingCoordinator {
             scheduler.decode_handoff_step();
             let mut i = 0;
             while i < streams.len() {
+                // Stalled receivers cost up to 3 s each; do not let them add
+                // up past the drain bound, or put off the stop that starts it.
+                if drain_until.map_or_else(
+                    || shutdown.stop.is_cancelled(),
+                    |until| tokio::time::Instant::now() >= until,
+                ) {
+                    break;
+                }
                 let (id, stream) = &mut streams[i];
                 match stream.flush(&*self.transport).await {
                     Ok(false) => {
@@ -1424,8 +1541,24 @@ pub(crate) fn disaggregated_role_transport_config(
     }
 }
 
+/// Drive a networked role loop on a current-thread runtime of its own.
+///
+/// Dropping a runtime waits for its blocking pool, where a peer can leave a name
+/// lookup that takes longer to fail than the worker has to exit: `reply_to` and
+/// `decode_target` may hold host names. The loop is done, so do not wait.
+fn block_on_role_loop(role_loop: impl Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("serving role: build current-thread runtime")?;
+    let result = runtime.block_on(role_loop);
+    runtime.shutdown_background();
+    result
+}
+
 /// Drive the prefill serving role over a real network transport on a fresh
-/// current-thread runtime, returning when the transport closes (#126 B3b2a).
+/// current-thread runtime, returning when the transport closes (#126 B3b2a) or
+/// once `shutdown` has run its course (#4263).
 ///
 /// The live counterpart of [`serve_prefill_role_blocking`]: instead of an
 /// in-process request channel, prefill requests arrive as
@@ -1447,13 +1580,15 @@ pub(crate) fn serve_prefill_role_networked_blocking(
     decode_peers: Vec<SocketAddr>,
     scheduler: &mut BatchScheduler,
     checkpoint: native_handoff::Checkpoint<'_>,
+    shutdown: &RoleShutdown,
     ready: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("serve prefill role: build current-thread runtime")?;
-    runtime.block_on(async move {
+    // A signal latched during the model load: do not hash the checkpoint or
+    // announce a listener that closes again.
+    if shutdown.stop.is_cancelled() {
+        return Ok(());
+    }
+    block_on_role_loop(async move {
         let endpoint = if scheduler.handoff_supported() {
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,
@@ -1485,7 +1620,9 @@ pub(crate) fn serve_prefill_role_networked_blocking(
             ServingCoordinator::new(ServingMode::PrefillOnly, Box::new(transport), static_peer)
                 .with_decode_allowlist(allowlist);
         coordinator.native = endpoint;
-        coordinator.run_prefill_role_networked(scheduler).await
+        coordinator
+            .run_prefill_role_networked(scheduler, shutdown)
+            .await
     })
 }
 
@@ -1495,17 +1632,19 @@ pub(crate) fn serve_prefill_role_networked_blocking(
 /// Bind the native decode listener. Each grant belongs to its sending
 /// prefill peer and carries the return listener for the continuation.
 /// Unsupported models stay reachable but reject negotiation before KV.
+/// Returns when the transport closes or once `shutdown` has run its course.
 pub(crate) fn serve_decode_role_networked_blocking(
     bind: TcpTransportConfig,
     scheduler: &mut BatchScheduler,
     checkpoint: native_handoff::Checkpoint<'_>,
+    shutdown: &RoleShutdown,
     ready: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("serve decode role: build current-thread runtime")?;
-    runtime.block_on(async move {
+    // See `serve_prefill_role_networked_blocking`.
+    if shutdown.stop.is_cancelled() {
+        return Ok(());
+    }
+    block_on_role_loop(async move {
         let endpoint = if scheduler.handoff_supported() {
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,
@@ -1524,13 +1663,21 @@ pub(crate) fn serve_decode_role_networked_blocking(
         let mut coordinator =
             ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), String::new());
         if endpoint.is_none() {
-            return coordinator.reject_unsupported_handoffs().await;
+            return coordinator
+                .reject_unsupported_handoffs(&shutdown.stop)
+                .await;
         }
         coordinator.native = endpoint;
-        coordinator.run_decode_role_networked(scheduler).await
+        coordinator
+            .run_decode_role_networked(scheduler, shutdown)
+            .await
     })
 }
 
 #[cfg(test)]
 #[path = "coordinator_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "role_shutdown_tests.rs"]
+mod role_shutdown_tests;

@@ -518,8 +518,9 @@ async fn unsupported_decode_rejects_each_probe_without_legacy_fallback() {
             assert!(matches!(Control::decode(msg), Ok(Control::Reject(id)) if id == attempt));
         }
     };
+    let never = Default::default();
     tokio::select! {
-        result = decode.reject_unsupported_handoffs() => panic!("unexpected exit: {result:?}"),
+        result = decode.reject_unsupported_handoffs(&never) => panic!("unexpected exit: {result:?}"),
         result = tokio::time::timeout(Duration::from_secs(5), probes) => result.unwrap(),
     }
 }
