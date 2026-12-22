@@ -179,25 +179,32 @@ impl Config {
         !self.parallel_block && self.layer_has_ffn(li) && self.layer_mixer(li) != MixerKind::None
     }
 
-    /// Number of attention rows in the KV cache, excluding SSM and FFN blocks.
+    /// Whether layer `li` writes a KV cache slab: an attention layer that
+    /// projects its own K/V. A KV-shared layer (Gemma 4 E2B / E4B, #4234)
+    /// reads its donor's slab and owns none.
+    fn owns_kv_slab(&self, li: usize) -> bool {
+        self.layer_mixer(li).has_attention() && self.kv_source(li).is_none()
+    }
+
+    /// Number of slabs in the KV cache: the attention layers that own their
+    /// K/V, excluding SSM and FFN blocks and KV-shared layers.
     #[must_use]
     pub fn attn_layer_count(&self) -> usize {
         (0..self.n_layers)
-            .filter(|&li| self.layer_mixer(li).has_attention())
+            .filter(|&li| self.owns_kv_slab(li))
             .count()
     }
 
-    /// Compact KV row for an attention layer; attention-only models keep `li`.
+    /// The KV cache slab an attention layer reads: its own compact row, or
+    /// its donor's for a KV-shared layer. Attention-only models without
+    /// sharing keep `li`.
     #[must_use]
     pub fn attn_layer_index(&self, li: usize) -> Option<usize> {
         if li >= self.n_layers || !self.layer_mixer(li).has_attention() {
             return None;
         }
-        Some(
-            (0..li)
-                .filter(|&i| self.layer_mixer(i).has_attention())
-                .count(),
-        )
+        let owner = self.kv_source(li).unwrap_or(li);
+        Some((0..owner).filter(|&i| self.owns_kv_slab(i)).count())
     }
 
     /// Number of layers that carry recurrent state.

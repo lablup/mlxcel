@@ -92,6 +92,7 @@ mod nemotron_h_config;
 pub(crate) mod numeric_ops;
 mod phi4_audio;
 mod plamo2_config;
+mod ple;
 pub(crate) mod production_probe_ops;
 mod quant_plan;
 mod quant_scale;

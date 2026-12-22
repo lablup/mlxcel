@@ -166,6 +166,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_FREEZE_DENSE_FAMILIES",
         "MLXCEL_FREEZE_MLA_FAMILIES",
         "MLXCEL_FREEZE_HYBRID_FAMILIES",
+        "MLXCEL_FREEZE_GEMMA3N",
     )),
     ("fixture-authoring: makes a #[cfg(test)] test in "
      "mlxcel-xla/src/emitter/nemotron_h_tests.rs rewrite the committed "

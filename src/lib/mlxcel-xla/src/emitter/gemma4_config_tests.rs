@@ -13,17 +13,23 @@
 // limitations under the License.
 
 //! Gemma 4 text decoder config (#4199): the wrapper unwrap, the per-layer
-//! table read from the shared layout, the block extras, and the layouts the
-//! emitter still refuses by name.
+//! table read from the shared layout, the block extras, the layouts the
+//! emitter still refuses by name, and the E2B / E4B KV sharing, per-layer
+//! input embeddings and per-layer MLP width (#4234).
 
 use serde_json::{Value, json};
 
 use crate::emitter::config::{Config, ExpertAct, MoeScoring, NormStyle, QkNorm, RopeScaling};
 use crate::emitter::layer_attn::{AttnKind, RopeTableId};
+use crate::emitter::ple::PerLayerInput;
 use crate::emitter::rope::{inv_freq, rope_tables, rope_tables_local};
-use crate::emitter::{emit_decode, emit_decode_ragged, emit_prefill};
+use crate::emitter::{
+    emit_decode, emit_decode_batched, emit_decode_ragged, emit_prefill, emit_prefill_embeddings,
+};
+use crate::weights::weight_specs;
 
 const TINY: &str = include_str!("../../assets/gemma4/config.json");
+const E2B_TINY: &str = include_str!("../../assets/gemma4-e2b-tiny/config.json");
 
 /// The released 31B text config, trimmed to the keys the reader uses.
 fn gemma4_31b() -> Value {
@@ -206,16 +212,6 @@ fn layouts_not_served_yet_are_refused_by_name() {
         "{err}"
     );
 
-    let mut shared = gemma4_31b();
-    shared["text_config"]["num_kv_shared_layers"] = json!(20);
-    let err = refusal(&shared);
-    assert!(err.contains("num_kv_shared_layers = 20"), "{err}");
-
-    let mut ple = gemma4_31b();
-    ple["text_config"]["hidden_size_per_layer_input"] = json!(256);
-    let err = refusal(&ple);
-    assert!(err.contains("hidden_size_per_layer_input = 256"), "{err}");
-
     let mut activation = gemma4_31b();
     activation["text_config"]["hidden_activation"] = json!("relu");
     assert!(refusal(&activation).contains("hidden_activation"));
@@ -376,4 +372,263 @@ fn malformed_moe_fields_are_refused_by_name() {
             "{key} is refused by name: {err}"
         );
     }
+}
+
+/// The released E2B / E4B text configs (#4234), trimmed to the keys the
+/// reader uses: a full-attention layer closes every `period` layers.
+fn gemma4_edge(
+    hidden: usize,
+    layers: usize,
+    period: usize,
+    kv_heads: usize,
+    kv_shared: usize,
+    intermediate: usize,
+    double_wide: bool,
+) -> Value {
+    let layer_types: Vec<&str> = (0..layers)
+        .map(|li| {
+            if li % period == period - 1 {
+                "full_attention"
+            } else {
+                "sliding_attention"
+            }
+        })
+        .collect();
+    json!({
+        "model_type": "gemma4",
+        "eos_token_id": [1, 106, 50],
+        "tie_word_embeddings": true,
+        "text_config": {
+            "model_type": "gemma4_text",
+            "attention_k_eq_v": false,
+            "enable_moe_block": false,
+            "final_logit_softcapping": 30.0,
+            "global_head_dim": 512,
+            "head_dim": 256,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": hidden,
+            "hidden_size_per_layer_input": 256,
+            "intermediate_size": intermediate,
+            "layer_types": layer_types,
+            "num_attention_heads": 8,
+            "num_global_key_value_heads": null,
+            "num_hidden_layers": layers,
+            "num_key_value_heads": kv_heads,
+            "num_kv_shared_layers": kv_shared,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "full_attention": {"partial_rotary_factor": 0.25,
+                    "rope_theta": 1000000.0, "rope_type": "proportional"},
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+            },
+            "sliding_window": 512,
+            "tie_word_embeddings": true,
+            "use_double_wide_mlp": double_wide,
+            "vocab_size": 262144,
+            "vocab_size_per_layer_input": 262144
+        }
+    })
+}
+
+fn gemma4_e2b() -> Value {
+    gemma4_edge(1536, 35, 5, 1, 20, 6144, true)
+}
+
+fn gemma4_e4b() -> Value {
+    gemma4_edge(2560, 42, 6, 2, 18, 10240, false)
+}
+
+/// The tensor names the loader reads for `c`, in graph order.
+fn weight_names(c: &Config) -> Vec<String> {
+    weight_specs(c)
+        .iter()
+        .map(|spec| spec.tensor_name().to_string())
+        .collect()
+}
+
+/// E2B: layers 15 to 34 read the K/V of the last unshared layer of their own
+/// type (sliding 13, full 14), have a double-wide MLP and no key or value
+/// tensors, and the cache has one slab per unshared layer.
+#[test]
+fn e2b_shares_kv_over_the_last_twenty_layers() {
+    let c = parse(&gemma4_e2b());
+    assert_eq!((c.hidden, c.n_layers, c.n_q), (1536, 35, 8));
+    let table = c.layer_attn_table.as_ref().expect("stored table");
+    for (li, row) in table.iter().enumerate() {
+        let full = li % 5 == 4;
+        assert_eq!(row.kind == AttnKind::Full, full, "layer {li}");
+        assert_eq!(
+            (row.head_dim, row.n_kv),
+            (if full { 512 } else { 256 }, 1),
+            "layer {li}"
+        );
+        assert!(!row.k_eq_v, "layer {li}");
+        let source = (li >= 15).then_some(if full { 14 } else { 13 });
+        assert_eq!(row.kv_source, source, "layer {li}");
+        assert_eq!(c.kv_source(li), source, "layer {li}");
+        assert_eq!(
+            c.layer_inter(li),
+            if li >= 15 { 12288 } else { 6144 },
+            "layer {li}"
+        );
+        // An unshared layer owns the slab of its index; a shared layer reads
+        // its donor's.
+        assert_eq!(c.attn_layer_index(li), Some(source.unwrap_or(li)));
+    }
+    assert_eq!(c.attn_layer_count(), 15);
+    assert_eq!((c.cache_heads(), c.cache_dim()), (1, 512));
+    assert_eq!(
+        c.per_layer_input,
+        Some(PerLayerInput {
+            width: 256,
+            vocab: 262144
+        })
+    );
+
+    let names = weight_names(&c);
+    let has = |needle: &str| names.iter().any(|name| name == needle);
+    assert!(has("model.embed_tokens_per_layer.weight"));
+    assert!(has("model.per_layer_model_projection.weight"));
+    assert!(has("model.per_layer_projection_norm.weight"));
+    for li in 0..35 {
+        let p = format!("model.layers.{li}.");
+        for tensor in [
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.k_norm.weight",
+        ] {
+            assert_eq!(has(&format!("{p}{tensor}")), li < 15, "{p}{tensor}");
+        }
+        for tensor in [
+            "self_attn.q_proj.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.o_proj.weight",
+            "per_layer_input_gate.weight",
+            "per_layer_projection.weight",
+            "post_per_layer_input_norm.weight",
+            "layer_scalar",
+        ] {
+            assert!(has(&format!("{p}{tensor}")), "{p}{tensor}");
+        }
+    }
+}
+
+/// E4B: the first shared layer is 24 (sliding donor 22, full donor 23) and
+/// every layer keeps the 10240-wide MLP.
+#[test]
+fn e4b_shares_kv_from_layer_24_at_one_mlp_width() {
+    let c = parse(&gemma4_e4b());
+    assert_eq!((c.hidden, c.n_layers), (2560, 42));
+    let table = c.layer_attn_table.as_ref().expect("stored table");
+    assert_eq!(
+        table.iter().position(|row| row.kv_source.is_some()),
+        Some(24)
+    );
+    for (li, row) in table.iter().enumerate() {
+        let full = li % 6 == 5;
+        let source = (li >= 24).then_some(if full { 23 } else { 22 });
+        assert_eq!(row.kv_source, source, "layer {li}");
+        assert_eq!((row.head_dim, row.n_kv), (if full { 512 } else { 256 }, 2));
+        assert_eq!(c.layer_inter(li), 10240, "layer {li}");
+    }
+    assert!(c.layer_mlp_widths.is_none(), "one width needs no table");
+    assert_eq!(c.attn_layer_count(), 24);
+    // Sliding rows are 2 * 256 wide, full rows 2 * 512.
+    assert_eq!(c.cache_dim(), 1024);
+    let names = weight_names(&c);
+    assert!(names.contains(&"model.layers.23.self_attn.k_proj.weight".to_string()));
+    assert!(!names.contains(&"model.layers.24.self_attn.k_proj.weight".to_string()));
+}
+
+/// A KV-sharing or per-layer-input config the reader cannot build fails with
+/// the field that is wrong.
+#[test]
+fn malformed_edge_layouts_fail_with_a_named_reason() {
+    let mut all_shared = gemma4_e2b();
+    all_shared["text_config"]["num_kv_shared_layers"] = json!(35);
+    let err = refusal(&all_shared);
+    assert!(
+        err.contains("num_kv_shared_layers = 35") && err.contains("owns its K/V"),
+        "{err}"
+    );
+
+    // Only layers 0 to 3 stay unshared, all sliding: a shared full layer
+    // has nothing to read.
+    let mut no_donor = gemma4_e2b();
+    no_donor["text_config"]["num_kv_shared_layers"] = json!(31);
+    let err = refusal(&no_donor);
+    assert!(
+        err.contains("KV-shared layer 4") && err.contains("full_attention"),
+        "{err}"
+    );
+
+    let mut no_vocab = gemma4_e2b();
+    no_vocab["text_config"]
+        .as_object_mut()
+        .expect("text_config")
+        .remove("vocab_size_per_layer_input");
+    let err = refusal(&no_vocab);
+    assert!(
+        err.contains("hidden_size_per_layer_input = 256")
+            && err.contains("vocab_size_per_layer_input"),
+        "{err}"
+    );
+}
+
+/// Every shared-core graph of the tiny E2B fixture reads the donor's slab:
+/// two cache slabs for four layers, one cache write pair per unshared
+/// layer, no key or value tensor on the shared layers, and the per-layer
+/// input embedding weights on every layer.
+#[test]
+fn every_graph_kind_shares_kv_and_gates_the_per_layer_input() {
+    let c = Config::from_json_str(E2B_TINY).expect("fixture parses");
+    assert_eq!(c.attn_layer_count(), 2);
+    assert_eq!(c.layer_mlp_widths.as_deref(), Some(&[16, 16, 32, 32][..]));
+    let graphs = [
+        (emit_prefill(&c, false), "tensor<2x256x1x8xf32>"),
+        (emit_decode(&c, false), "tensor<2x256x1x8xf32>"),
+        (
+            emit_decode_ragged(&c, 2, false).expect("ragged decode emits"),
+            "tensor<2x2x256x1x8xf32>",
+        ),
+    ];
+    for (mlir, cache_ty) in &graphs {
+        assert!(mlir.contains(cache_ty), "cache is {cache_ty}");
+        for li in 0..4 {
+            for key in ["wk", "wv", "k_norm"] {
+                assert_eq!(
+                    mlir.contains(&format!("params['layers'][{li}]['{key}']")),
+                    li < 2,
+                    "layer {li} {key}"
+                );
+            }
+            for key in [
+                "wq",
+                "q_norm",
+                "wo",
+                "ple_gate",
+                "ple_projection",
+                "ple_norm",
+            ] {
+                assert!(
+                    mlir.contains(&format!("params['layers'][{li}]['{key}']")),
+                    "layer {li} {key}"
+                );
+            }
+        }
+        assert!(mlir.contains("tensor<12x24xf32> loc(\"params['ple_embed']\")"));
+        assert!(mlir.contains("tensor<8x32xf32> loc(\"params['layers'][3]['down']\")"));
+    }
+    // K and V of two unshared layers: four writes in prefill and in the
+    // single decode, and four per row in the ragged decode.
+    let writes = |mlir: &str| mlir.matches("stablehlo.dynamic_update_slice").count();
+    assert_eq!(writes(&graphs[0].0), 4);
+    assert_eq!(writes(&graphs[1].0), 4);
+    assert_eq!(writes(&graphs[2].0), 8);
+
+    // The per-layer embeddings come from token ids, which the embeddings
+    // entry does not receive, and the superseded uniform-B graph has neither.
+    let err = emit_prefill_embeddings(&c, false).expect_err("refused");
+    assert!(err.contains("per-layer input embeddings"), "{err}");
+    assert!(emit_decode_batched(&c, 2, false).is_err());
 }

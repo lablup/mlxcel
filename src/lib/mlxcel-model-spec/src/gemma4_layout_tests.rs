@@ -217,3 +217,18 @@ fn proportional_pairs_follow_the_full_head_size() {
     assert_eq!(default_rope_dims(256, 1.0), 256);
     assert_eq!(default_rope_dims(256, 0.25), 64);
 }
+
+#[test]
+fn an_overflowing_double_wide_mlp_is_refused_by_layer() {
+    let mut config = shared_e2b();
+    config["intermediate_size"] = json!(usize::MAX);
+    config["use_double_wide_mlp"] = json!(true);
+    let text = Gemma4TextGeometry::from_text_config(&config).unwrap();
+    let geometry = text.geometry();
+    assert_eq!(geometry.mlp_intermediate_size(0), Ok(usize::MAX));
+    let error = geometry.table().unwrap_err();
+    assert!(
+        error.contains("layer 15: double-wide `intermediate_size"),
+        "{error}"
+    );
+}

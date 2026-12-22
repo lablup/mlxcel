@@ -204,6 +204,7 @@ pub(super) fn take_layer_weights(
         delta: None,
         kda: delta_w,
         layer_scalar: None,
+        ple: None,
     }
 }
 

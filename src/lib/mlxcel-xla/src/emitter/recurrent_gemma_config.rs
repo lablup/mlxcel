@@ -307,6 +307,8 @@ pub(super) fn recurrent_gemma_from_json(
         layer_attn_table: None,
         value_norm: false,
         layer_scalar: false,
+        per_layer_input: None,
+        layer_mlp_widths: None,
         layer_mixers,
         ..Config::llama_3_2_1b()
     })

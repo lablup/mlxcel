@@ -599,6 +599,11 @@ dense_fixture!(GLM4, "glm4", true);
 // layers (4-wide heads, 2 KV heads, plain local RoPE) alternate with full
 // layers (8-wide heads, 1 KV head, K=V, proportional RoPE).
 dense_fixture!(GEMMA4, "gemma4", true);
+// Gemma 4 E2B / E4B (#4234): the same table with a KV-shared tail. Layers 2
+// and 3 read the K/V of layers 0 (sliding) and 1 (full), so the cache has two
+// slabs for four layers; the shared layers' MLP is double wide; every layer
+// gates a per-layer input embedding into its output.
+dense_fixture!(GEMMA4_E2B_TINY, "gemma4-e2b-tiny", true);
 
 /// The families [`tests::freeze_dense_family_goldens`] authors.
 #[cfg(test)]
@@ -610,6 +615,7 @@ const DENSE_FAMILY_FIXTURES: &[&ArchFixture] = &[
     &OLMO,
     &GLM4,
     &GEMMA4,
+    &GEMMA4_E2B_TINY,
 ];
 
 /// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
@@ -954,6 +960,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &OLMO,
     &GLM4,
     &GEMMA4,
+    &GEMMA4_E2B_TINY,
     &QWEN2_MOE_TINY,
     &QWEN3_MOE_TINY,
     &OLMOE_TINY,

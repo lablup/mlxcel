@@ -33,6 +33,7 @@
 use serde_json::Value;
 
 use crate::gemma4_per_layer::gemma4_global_attention_from_per_layer_config;
+use crate::kv_sharing::{first_kv_shared_layer, kv_donor};
 
 /// `layer_types` entry of a sliding-window layer.
 pub const SLIDING_ATTENTION: &str = "sliding_attention";
@@ -183,9 +184,7 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
     /// checkpoint shares none).
     #[must_use]
     pub fn first_kv_shared_layer_idx(&self) -> usize {
-        self.layer_types
-            .len()
-            .saturating_sub(self.num_kv_shared_layers)
+        first_kv_shared_layer(self.layer_types.len(), self.num_kv_shared_layers)
     }
 
     #[must_use]
@@ -231,9 +230,9 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
     /// The last layer of `layer`'s type before the KV-shared tail.
     fn last_unshared_of_type(&self, layer: usize) -> Option<usize> {
         let layer_type = self.layer_type(layer);
-        self.layer_types[..self.first_kv_shared_layer_idx()]
-            .iter()
-            .rposition(|candidate| candidate.as_ref() == layer_type)
+        kv_donor(self.first_kv_shared_layer_idx(), |candidate| {
+            self.layer_type(candidate) == layer_type
+        })
     }
 
     /// The layer whose K/V a KV-shared layer reads: the last layer of its
@@ -269,13 +268,18 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
         self.is_sliding_layer(layer).then_some(self.sliding_window)
     }
 
-    /// `use_double_wide_mlp` doubles the MLP of the KV-shared layers.
-    #[must_use]
-    pub fn mlp_intermediate_size(&self, layer: usize) -> usize {
+    /// `use_double_wide_mlp` doubles the MLP of the KV-shared layers. An
+    /// error when the doubled width does not fit a `usize`.
+    pub fn mlp_intermediate_size(&self, layer: usize) -> Result<usize, String> {
         if self.use_double_wide_mlp && self.is_kv_shared_layer(layer) {
-            self.intermediate_size * 2
+            self.intermediate_size.checked_mul(2).ok_or_else(|| {
+                format!(
+                    "Gemma4 layer {layer}: double-wide `intermediate_size = {}` overflows",
+                    self.intermediate_size
+                )
+            })
         } else {
-            self.intermediate_size
+            Ok(self.intermediate_size)
         }
     }
 
@@ -306,7 +310,7 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
             kv_shared: self.is_kv_shared_layer(layer),
             kv_source: self.kv_shared_source(layer)?,
             stores_shared_kv: self.stores_shared_kv(layer),
-            mlp_intermediate: self.mlp_intermediate_size(layer),
+            mlp_intermediate: self.mlp_intermediate_size(layer)?,
         })
     }
 

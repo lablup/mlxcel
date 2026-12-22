@@ -57,6 +57,10 @@ mod rwkv7;
 use recurrent::RecurrentLayers;
 #[path = "kimi_linear_emit.rs"]
 mod kimi;
+#[path = "model_kv_share.rs"]
+mod kv_share;
+#[path = "model_ple.rs"]
+mod ple_core;
 
 /// Canonical finite additive-attention value for a disallowed prefill edge.
 ///
@@ -315,6 +319,9 @@ struct LayerW {
     /// The `[1]` scalar a `layer_scalar` arch (Gemma 4, #4199) multiplies the
     /// layer output by; `None` for every other family.
     layer_scalar: Option<Val>,
+    /// The per-layer input embedding gate (Gemma 4 E2B / E4B, #4234); `None`
+    /// for every config without `Config::per_layer_input`.
+    ple: Option<ple_core::PleLayerW>,
 }
 
 struct MlaLayerW {
@@ -374,6 +381,8 @@ struct Args {
     final_norm_bias: Option<Val>,
     /// Untied LM head (`None` when tied; the tail then reuses `embed`).
     lm_head: Option<Val>,
+    /// The model-level per-layer input embedding weights (#4234).
+    ple: Option<ple_core::PleModelW>,
     layers: Vec<LayerW>,
     adapter_mode: Option<Val>,
     token: Val,
@@ -757,10 +766,15 @@ fn take_layer_weights(
         return kimi::take_layer_weights(b, decls, idx, c, li);
     }
     let h = c.hidden;
-    let inter = c.inter;
+    // The layer's own MLP width (#4234): `c.inter` on every layer of a
+    // uniform family.
+    let inter = c.layer_inter(li);
     // The layer's own attention shape (#4199): identical on every layer of a
     // uniform family, per layer under a stored table.
     let la = c.layer_attn(li);
+    // A KV-shared layer (#4234) reads its donor's cached K/V: it has no key
+    // or value projection, no key norm and no k/v bias.
+    let owns_kv = la.kv_source.is_none();
     let kv = la.kv_width();
     // `qd` is the attention output width (`o_proj` input). A `q_gate` arch's
     // `q_proj` is twice as wide because each head also emits its output gate.
@@ -864,20 +878,20 @@ fn take_layer_weights(
             }),
         )
     } else {
-        let wk = take_weight(b, decls, idx, c, kv, h, p("wk"));
+        let wk = owns_kv.then(|| take_weight(b, decls, idx, c, kv, h, p("wk")));
         // o_proj maps `[n_q*head_dim]` -> `[hidden]`, so its weight is `[h, qd]`.
         let wo = take_weight(b, decls, idx, c, h, qd, p("wo"));
         let wq = take_weight(b, decls, idx, c, q_proj_width, h, p("wq"));
         // A K=V layer has no value projection: its value is the key
         // projection (Gemma 4 full-attention layers, #4199).
-        let wv = (!la.k_eq_v).then(|| take_weight(b, decls, idx, c, kv, h, p("wv")));
-        (Some(wk), Some(wo), Some(wq), wv, None)
+        let wv = (owns_kv && !la.k_eq_v).then(|| take_weight(b, decls, idx, c, kv, h, p("wv")));
+        (wk, Some(wo), Some(wq), wv, None)
     };
     let (bk, bq, bv) = if has_attn && c.qkv_bias {
-        let bk = take_arg(decls, idx, Ty::f32(vec![kv]), p("bk"));
+        let bk = owns_kv.then(|| take_arg(decls, idx, Ty::f32(vec![kv]), p("bk")));
         let bq = take_arg(decls, idx, Ty::f32(vec![q_proj_width]), p("bq"));
-        let bv = take_arg(decls, idx, Ty::f32(vec![kv]), p("bv"));
-        (Some(bk), Some(bq), Some(bv))
+        let bv = owns_kv.then(|| take_arg(decls, idx, Ty::f32(vec![kv]), p("bv")));
+        (bk, Some(bq), bv)
     } else {
         (None, None, None)
     };
@@ -895,8 +909,8 @@ fn take_layer_weights(
                 (vec![qd], vec![kv])
             };
             let qn_w = take_arg(decls, idx, Ty::f32(qsz), p("q_norm"));
-            let kn_w = take_arg(decls, idx, Ty::f32(ksz), p("k_norm"));
-            (Some(qn_w), Some(kn_w))
+            let kn_w = owns_kv.then(|| take_arg(decls, idx, Ty::f32(ksz), p("k_norm")));
+            (Some(qn_w), kn_w)
         }
         None => (None, None),
     };
@@ -934,6 +948,9 @@ fn take_layer_weights(
     let layer_scalar = c
         .layer_scalar
         .then(|| take_arg(decls, idx, Ty::f32(vec![1]), p("layer_scalar")));
+    // The per-layer input embedding gate (#4234), after the layer scalar,
+    // where `weight_specs` lists it.
+    let ple = ple_core::take_layer_weights(b, decls, idx, c, li);
     // MoE expert bank (issue #500): router, stacked experts, optional shared expert,
     // appended after the attention weights / biases / FF norms on a MoE layer, in the
     // same order `weight_specs` (`weights.rs`) lists them so the args line up.
@@ -1030,6 +1047,7 @@ fn take_layer_weights(
             .then(|| delta_model::take_delta_mixer_weights(b, decls, idx, c, li)),
         kda: None,
         layer_scalar,
+        ple,
     };
     plamo2::offset_layer_norms(b, c, lw)
 }
@@ -1243,6 +1261,9 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
+    // Model-level per-layer input embedding weights (#4234), after the head
+    // and before the layers, where `weight_specs` lists them.
+    let ple = ple_core::take_model_weights(b, &mut decls, &mut idx, c);
 
     let mut layers = Vec::with_capacity(c.n_layers);
     for li in 0..c.n_layers {
@@ -1313,6 +1334,7 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
             final_norm,
             final_norm_bias,
             lm_head,
+            ple,
             layers,
             adapter_mode,
             token,
@@ -1633,21 +1655,24 @@ fn apply_qk_norm(
         .k_norm
         .as_ref()
         .expect("qk_norm arch has a k_norm weight");
+    let q = qk_norm_one(b, k, qn, &q, qw);
+    let kk = qk_norm_one(b, k, qn, &kk, kw);
+    (q, kk)
+}
+
+/// The q/k RMSNorm of one projection `x` (`[.., heads, d]`) with weight `w`:
+/// per head over `d`, or flat over the folded `[.., heads*d]`. Shared by the
+/// q and k halves of [`apply_qk_norm`] and by a KV-shared layer, which norms
+/// only its query (#4234).
+fn qk_norm_one(b: &mut Builder, k: &Consts, qn: super::config::QkNorm, x: &Val, w: &Val) -> Val {
     if qn.per_head {
-        let q = last_axis_rms_norm(b, &q, qw, k, qn.one_plus);
-        let kk = last_axis_rms_norm(b, &kk, kw, k, qn.one_plus);
-        (q, kk)
+        last_axis_rms_norm(b, x, w, k, qn.one_plus)
     } else {
         // Flat: fold heads into the feature axis, norm, unfold back to head layout.
-        let q_shape = q.ty.shape.clone();
-        let k_shape = kk.ty.shape.clone();
-        let q_folded = fold_heads(b, &q);
-        let q_normed = last_axis_rms_norm(b, &q_folded, qw, k, qn.one_plus);
-        let q = b.reshape(&q_normed, q_shape);
-        let k_folded = fold_heads(b, &kk);
-        let k_normed = last_axis_rms_norm(b, &k_folded, kw, k, qn.one_plus);
-        let kk = b.reshape(&k_normed, k_shape);
-        (q, kk)
+        let shape = x.ty.shape.clone();
+        let folded = fold_heads(b, x);
+        let normed = last_axis_rms_norm(b, &folded, w, k, qn.one_plus);
+        b.reshape(&normed, shape)
     }
 }
 
@@ -2502,6 +2527,20 @@ impl AttnLayout {
         (q, kk, vv, None)
     }
 
+    /// The projection of a KV-shared layer (#4234): its query only, in head
+    /// layout. The keys and values come from the donor layer's cache slab.
+    fn project_q(&self, b: &mut Builder, c: &Config, la: &LayerAttn, hn: &Val, lw: &LayerW) -> Val {
+        let wq = lw.wq.as_ref().expect("ordinary q projection");
+        let q = self.linear(b, hn, wq);
+        let q = self.add_bias(b, q, lw.bq.as_ref());
+        let shape = match self {
+            AttnLayout::Single { .. } => vec![c.n_q, la.head_dim],
+            AttnLayout::Ragged { bsz, .. } => vec![*bsz, c.n_q, la.head_dim],
+            AttnLayout::Prefill { lp, .. } => vec![*lp, c.n_q, la.head_dim],
+        };
+        b.reshape(&q, shape)
+    }
+
     /// The `[N, ...]` (seq) q/k/v projection shared by ragged decode and prefill.
     #[allow(clippy::too_many_arguments)]
     fn project_qkv_seq(
@@ -2616,8 +2655,17 @@ impl AttnLayout {
     /// layer and the global table on a full layer; single-RoPE configs always use
     /// the global table (byte-identical to before). `li` is unused for the latter.
     fn rope_qk(&self, b: &mut Builder, c: &Config, li: usize, q: &Val, kk: &Val) -> (Val, Val) {
+        let nkv = c.layer_attn(li).n_kv;
+        let q = self.rope_one(b, c, li, q, c.n_q);
+        let kk = self.rope_one(b, c, li, kk, nkv);
+        (q, kk)
+    }
+
+    /// Layer `li`'s RoPE on one head-shaped projection of `heads` heads: the
+    /// q or k half of [`Self::rope_qk`], and the whole rotation of a
+    /// KV-shared layer, whose cached key is already rotated (#4234).
+    fn rope_one(&self, b: &mut Builder, c: &Config, li: usize, x: &Val, heads: usize) -> Val {
         let la = &c.layer_attn(li);
-        let (nq, nkv) = (c.n_q, la.n_kv);
         let local = c.local_rope_layer(li);
         match self {
             AttnLayout::Single {
@@ -2628,9 +2676,7 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope(b, c, la, q, cos, sin, nq);
-                let kk = apply_rope(b, c, la, kk, cos, sin, nkv);
-                (q, kk)
+                apply_rope(b, c, la, x, cos, sin, heads)
             }
             AttnLayout::Ragged {
                 bsz,
@@ -2641,9 +2687,7 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope_seq(b, c, la, q, cos, sin, *bsz, nq);
-                let kk = apply_rope_seq(b, c, la, kk, cos, sin, *bsz, nkv);
-                (q, kk)
+                apply_rope_seq(b, c, la, x, cos, sin, *bsz, heads)
             }
             AttnLayout::Prefill {
                 lp,
@@ -2654,9 +2698,7 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope_seq(b, c, la, q, cos, sin, *lp, nq);
-                let kk = apply_rope_seq(b, c, la, kk, cos, sin, *lp, nkv);
-                (q, kk)
+                apply_rope_seq(b, c, la, x, cos, sin, *lp, heads)
             }
         }
     }
@@ -2676,6 +2718,26 @@ impl AttnLayout {
         kcache: &mut Val,
         vcache: &mut Val,
     ) -> (Val, Val) {
+        self.write_kv(b, k, c, li, kk, vv, kcache, vcache);
+        match self {
+            AttnLayout::Prefill { .. } => (kk.clone(), vv.clone()),
+            _ => self.read_kv(b, c, li, kcache, vcache),
+        }
+    }
+
+    /// Write layer `li`'s new K/V into its cache slab.
+    #[allow(clippy::too_many_arguments)]
+    fn write_kv(
+        &self,
+        b: &mut Builder,
+        k: &Consts,
+        c: &Config,
+        li: usize,
+        kk: &Val,
+        vv: &Val,
+        kcache: &mut Val,
+        vcache: &mut Val,
+    ) {
         // The layer's `(heads, width)` slice of a cache row and its own head
         // layout (#4199). A uniform family's slice is the whole `[n_kv,
         // head_dim]` row, so `(ch, cw) == (nkv, d)` and the reshapes below
@@ -2687,7 +2749,6 @@ impl AttnLayout {
             .expect("attention layer has a KV row");
         let d = la.head_dim;
         let nkv = la.n_kv;
-        let seq = c.context_capacity;
         match self {
             AttnLayout::Single { cache_len, .. } => {
                 // Issue #2886: the cache global is stored in the contraction
@@ -2707,11 +2768,6 @@ impl AttnLayout {
                     &v_upd,
                     &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
                 );
-                let kl = b.slice(&*kcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
-                let kl = b.reshape(&kl, vec![seq, nkv, d]);
-                let vl = b.slice(&*vcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
-                let vl = b.reshape(&vl, vec![seq, nkv, d]);
-                (kl, vl)
             }
             AttnLayout::Ragged {
                 bsz, pos, row_idx, ..
@@ -2738,17 +2794,6 @@ impl AttnLayout {
                         &[&row_idx[r], &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
                     );
                 }
-                let kl = b.slice(
-                    &*kcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
-                );
-                let kl = b.reshape(&kl, vec![*bsz, seq, nkv, d]);
-                let vl = b.slice(
-                    &*vcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
-                );
-                let vl = b.reshape(&vl, vec![*bsz, seq, nkv, d]);
-                (kl, vl)
             }
             AttnLayout::Prefill { lp, .. } => {
                 let k_upd = b.reshape(kk, vec![1, *lp, ch, cw]);
@@ -2763,7 +2808,60 @@ impl AttnLayout {
                     &v_upd,
                     &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
                 );
-                (kk.clone(), vv.clone())
+            }
+        }
+    }
+
+    /// The (K, V) slab layer `li` scores against, read from the cache in the
+    /// layer's own head layout: its own slab after [`Self::write_kv`], or its
+    /// donor's for a KV-shared layer (#4234). The donor has a lower index, so
+    /// its write of the current step is already in `kcache` / `vcache`.
+    fn read_kv(
+        &self,
+        b: &mut Builder,
+        c: &Config,
+        li: usize,
+        kcache: &Val,
+        vcache: &Val,
+    ) -> (Val, Val) {
+        let la = c.layer_attn(li);
+        let (ch, cw) = c.kv_row_dims(li);
+        let li = c
+            .attn_layer_index(li)
+            .expect("attention layer has a KV row");
+        let d = la.head_dim;
+        let nkv = la.n_kv;
+        let seq = c.context_capacity;
+        match self {
+            AttnLayout::Single { .. } => {
+                let kl = b.slice(kcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
+                let kl = b.reshape(&kl, vec![seq, nkv, d]);
+                let vl = b.slice(vcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
+                let vl = b.reshape(&vl, vec![seq, nkv, d]);
+                (kl, vl)
+            }
+            AttnLayout::Ragged { bsz, .. } => {
+                let kl = b.slice(
+                    kcache,
+                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
+                );
+                let kl = b.reshape(&kl, vec![*bsz, seq, nkv, d]);
+                let vl = b.slice(
+                    vcache,
+                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
+                );
+                let vl = b.reshape(&vl, vec![*bsz, seq, nkv, d]);
+                (kl, vl)
+            }
+            // Prefill scores against the block it has just written; only a
+            // KV-shared layer reads one back, in the `[Lp, nkv, d]` layout
+            // the freshly projected block has.
+            AttnLayout::Prefill { lp, .. } => {
+                let kl = b.slice(kcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
+                let kl = b.reshape(&kl, vec![*lp, nkv, d]);
+                let vl = b.slice(vcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
+                let vl = b.reshape(&vl, vec![*lp, nkv, d]);
+                (kl, vl)
             }
         }
     }
@@ -3703,6 +3801,9 @@ fn emit_attention(
     if c.mla.is_some() {
         return emit_mla_attention(b, c, k, lw, li, x, layout, kcache, vcache);
     }
+    if c.kv_source(li).is_some() {
+        return kv_share::emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+    }
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     let attn_in = c
         .falcon_h1
@@ -3820,6 +3921,7 @@ fn emit_transformer_layer(
     kcache: &mut Val,
     vcache: &mut Val,
     state: &mut RecurrentLayers,
+    ple: Option<&Val>,
 ) -> Val {
     if c.is_ffn_free_ssm_layer(li) {
         return recurrent::emit_recurrent_block(b, c, k, lw, li, x, layout, state);
@@ -3898,6 +4000,15 @@ fn emit_transformer_layer(
         let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         let down = scale_residual(b, c, down);
         let out = b.add(&x1, &down);
+        // Gemma 4 E2B / E4B gate the layer's slice of the per-layer input
+        // embeddings into the stream here, after the FFN residual and
+        // before the layer scalar (#4234).
+        let out = match (&lw.ple, ple) {
+            (Some(weights), Some(dense)) => {
+                ple_core::emit_layer_gate(b, c, k, weights, dense, li, &out)
+            }
+            _ => out,
+        };
         // Gemma 4 multiplies the whole layer output, residual included, by
         // its learned scalar (#4199).
         match &lw.layer_scalar {
@@ -4163,6 +4274,11 @@ fn emit_decode_impl(
     let emb_row = b.dynamic_slice(&a.embed, &[&a.token, &k.c0], vec![1, h]);
     let emb = b.reshape(&emb_row, vec![h]);
     let mut x = scale_embedding(&mut b, c, emb, vec![h]);
+    // The per-layer input embeddings of this token (#4234), `[1, layers, width]`.
+    let ple = a
+        .ple
+        .as_ref()
+        .map(|w| ple_core::emit_input_head(&mut b, c, &k, w, &a.token, &x, 1));
 
     // An attention-free config reads no RoPE vector and no key mask; its
     // `Single` layout carries unread scalar placeholders instead.
@@ -4233,6 +4349,7 @@ fn emit_decode_impl(
             &mut kcache,
             &mut vcache,
             &mut state,
+            ple.as_ref(),
         );
     }
 
@@ -4477,6 +4594,13 @@ pub fn emit_decode_batched_with(
                 .to_string(),
         );
     }
+    if c.per_layer_input.is_some() {
+        return Err(
+            "the OpenXLA uniform batched decode graph has no per-layer input \
+             embeddings; use the ragged decode graph"
+                .to_string(),
+        );
+    }
     Ok(emit_decode_batched_impl(c, bsz, sample, precision))
 }
 
@@ -4717,6 +4841,8 @@ struct RaggedArgs {
     final_norm: Val,
     final_norm_bias: Option<Val>,
     lm_head: Option<Val>,
+    /// The model-level per-layer input embedding weights (#4234).
+    ple: Option<ple_core::PleModelW>,
     layers: Vec<LayerW>,
     adapter_mode: Option<Val>,
     token: Val,     // [B] i32
@@ -4747,6 +4873,9 @@ fn build_ragged_arg_schema(b: &mut Builder, c: &Config, bsz: usize) -> (Vec<ArgD
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
+    // Model-level per-layer input embedding weights (#4234), after the head
+    // and before the layers, where `weight_specs` lists them.
+    let ple = ple_core::take_model_weights(b, &mut decls, &mut idx, c);
 
     let mut layers = Vec::with_capacity(c.n_layers);
     for li in 0..c.n_layers {
@@ -4807,6 +4936,7 @@ fn build_ragged_arg_schema(b: &mut Builder, c: &Config, bsz: usize) -> (Vec<ArgD
             final_norm,
             final_norm_bias,
             lm_head,
+            ple,
             layers,
             adapter_mode,
             token,
@@ -4884,6 +5014,11 @@ fn emit_decode_ragged_impl(
     let tok_idx = b.reshape(&a.token, vec![bsz, 1]);
     let emb = b.gather(&a.embed, &tok_idx); // [B, H]
     let mut x = scale_embedding(&mut b, c, emb, vec![bsz, h]);
+    // Each row's per-layer input embeddings (#4234), `[B, layers, width]`.
+    let ple = a
+        .ple
+        .as_ref()
+        .map(|w| ple_core::emit_input_head(&mut b, c, &k, w, &a.token, &x, bsz));
 
     // each row's rope vectors come from its own position: gather [B,d] by pos[B]
     // An attention-free config reads no RoPE vector and no key mask; its
@@ -4954,6 +5089,7 @@ fn emit_decode_ragged_impl(
             &mut kcache,
             &mut vcache,
             &mut state,
+            ple.as_ref(),
         );
     }
 
@@ -5061,6 +5197,8 @@ struct PrefillArgs {
     final_norm: Val,
     final_norm_bias: Option<Val>,
     lm_head: Option<Val>,
+    /// The model-level per-layer input embedding weights (#4234).
+    ple: Option<ple_core::PleModelW>,
     layers: Vec<LayerW>,
     adapter_mode: Option<Val>,
     input: PrefillInput,
@@ -5090,6 +5228,9 @@ fn build_prefill_arg_schema(
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
+    // Model-level per-layer input embedding weights (#4234), after the head
+    // and before the layers, where `weight_specs` lists them.
+    let ple = ple_core::take_model_weights(b, &mut decls, &mut idx, c);
 
     let mut layers = Vec::with_capacity(c.n_layers);
     for li in 0..c.n_layers {
@@ -5206,6 +5347,7 @@ fn build_prefill_arg_schema(
             final_norm,
             final_norm_bias,
             lm_head,
+            ple,
             layers,
             adapter_mode,
             input,
@@ -5401,6 +5543,7 @@ pub(crate) fn emit_prefill_embeddings_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("embeddings prefill")?;
+    c.reject_per_layer_input("embeddings prefill")?;
     Ok(emit_prefill_module(
         c,
         sample,
@@ -5421,6 +5564,7 @@ pub(crate) fn emit_prefill_embeddings_deepstack_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("DeepStack embeddings prefill")?;
+    c.reject_per_layer_input("DeepStack embeddings prefill")?;
     c.deepstack
         .as_ref()
         .expect("DeepStack prefill requires a declared schema")
@@ -5444,6 +5588,7 @@ pub(crate) fn emit_prefill_embeddings_deepstack_diagnostics_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("DeepStack diagnostics prefill")?;
+    c.reject_per_layer_input("DeepStack diagnostics prefill")?;
     c.deepstack
         .as_ref()
         .expect("DeepStack diagnostics require a declared schema")
@@ -5608,6 +5753,15 @@ fn emit_prefill_module(
         PrefillInput::Embeddings { hidden, .. } => hidden.clone(),
         PrefillInput::DeepStack(deepstack) => deepstack.hidden.clone(),
     };
+    // The prompt's per-layer input embeddings (#4234), `[Lp, layers, width]`.
+    // They are a function of the token ids, so only the token entry has
+    // them; the embeddings entries refuse a per-layer-input config.
+    let ple = match (&a.ple, &a.input) {
+        (Some(w), PrefillInput::Tokens(tokens)) => {
+            Some(ple_core::emit_input_head(&mut b, c, &k, w, tokens, &x, lp))
+        }
+        _ => None,
+    };
 
     // --- shared position preparation ---
     // An attention-free config reads neither RoPE nor a mask; its `Prefill`
@@ -5688,6 +5842,7 @@ fn emit_prefill_module(
             &mut kcache,
             &mut vcache,
             &mut state,
+            ple.as_ref(),
         );
         if let (Some(schema), PrefillInput::DeepStack(deepstack)) = (&c.deepstack, &a.input) {
             x = apply_deepstack_after_layer(

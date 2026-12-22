@@ -30,12 +30,18 @@
 //! RoPE layers attend in chunks ([`AttnKind::Chunked`]) and NoPE layers
 //! attend to the full context without RoPE.
 //!
-//! The KV cache stays one `[layers, capacity, cache_heads, cache_dim]`
+//! The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]`
 //! tensor. A table whose rows differ in shape stores a cache row as
 //! `[1, max(n_kv * head_dim)]` (the MLA precedent) and each layer reads and
 //! writes its own `n_kv * head_dim` prefix of it, so the runtime's cache
 //! contract does not change. A table whose rows all have the global shape
 //! (Llama 4) keeps the standard `[n_kv, head_dim]` row.
+//!
+//! A row with `kv_source` (Gemma 4 E2B / E4B, #4234) projects only its query
+//! and reads the donor layer's keys and values from the cache. Such a layer
+//! owns no cache slab: [`Config::attn_layer_index`] maps it to its donor's
+//! slab and [`Config::attn_layer_count`] counts only the layers that write
+//! one, so the slab axis is shorter than the layer count.
 
 use super::config::Config;
 
@@ -93,6 +99,11 @@ pub struct LayerAttn {
 /// families use at most 512; the cap only stops a malformed config from
 /// overflowing the cache-row and RoPE-table arithmetic.
 pub const MAX_LAYER_HEAD_DIM: usize = 1 << 14;
+
+/// The widest `n_layers * hidden_size_per_layer_input` a config may declare
+/// (#4234). E4B uses 42 * 256; the cap only stops a malformed config from
+/// asking for an absurd embedding table.
+pub const MAX_PER_LAYER_INPUT_WIDTH: usize = 1 << 20;
 
 impl LayerAttn {
     /// Elements of one position's K (or V) row: `n_kv * head_dim`.
@@ -336,23 +347,107 @@ impl Config {
                     donor.kv_source.is_none()
                         && donor.head_dim == row.head_dim
                         && donor.n_kv == row.n_kv
+                        && donor.kind == row.kind
+                        && donor.rope == row.rope
                 });
                 if !compatible {
                     return Err(format!(
                         "layer {li} shares K/V with layer {source}, which is not an earlier \
-                         layer of the same shape that owns its K/V"
+                         layer of the same shape, attention kind and RoPE table that owns its K/V"
                     ));
                 }
-                // The descriptor can name a donor, but no graph reads one yet: a
-                // row with a source would still project its own K/V. Refuse it
-                // until cross-layer K/V sharing is emitted (#4234).
+                // The query-only attention of a shared layer is the plain
+                // q projection, q norm and RoPE.
+                if self.q_gate
+                    || self.mla.is_some()
+                    || self.phi4_lora.is_some()
+                    || self.falcon_h1.is_some()
+                    || self.plamo2.is_some()
+                {
+                    return Err(format!(
+                        "layer {li} shares K/V with layer {source}, which this family's \
+                         attention block does not support"
+                    ));
+                }
+                // A shared layer projects only its query: it has no value to
+                // alias and no key to rotate.
+                if row.k_eq_v {
+                    return Err(format!(
+                        "layer {li} shares K/V with layer {source} and cannot also alias \
+                         its own key projection as the value"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the per-layer input embedding sizes and the per-layer MLP
+    /// widths (#4234) against the layer count. A config with neither has
+    /// nothing to check.
+    pub(crate) fn validate_layer_extras(&self) -> Result<(), String> {
+        if let Some(widths) = &self.layer_mlp_widths {
+            if widths.len() != self.n_layers {
                 return Err(format!(
-                    "layer {li} shares K/V with layer {source}, but the OpenXLA emitter does \
-                     not emit cross-layer K/V sharing yet (#4234)"
+                    "per-layer MLP widths have {} entries for {} layers",
+                    widths.len(),
+                    self.n_layers
+                ));
+            }
+            if let Some(li) = widths.iter().position(|&width| width == 0) {
+                return Err(format!("layer {li}: the MLP width is zero"));
+            }
+        }
+        if let Some(ple) = self.per_layer_input {
+            // Untrusted config: the table is `[vocab, n_layers * width]` and
+            // the graphs index it with i32 token ids.
+            let table_width = self.n_layers.checked_mul(ple.width);
+            let in_range = ple.width > 0
+                && ple.vocab > 0
+                && i32::try_from(ple.vocab).is_ok()
+                && table_width.is_some_and(|width| width <= MAX_PER_LAYER_INPUT_WIDTH);
+            if !in_range {
+                return Err(format!(
+                    "per-layer input embeddings of width {} over {} layers with a {}-row \
+                     table are out of range",
+                    ple.width, self.n_layers, ple.vocab
                 ));
             }
         }
         Ok(())
+    }
+
+    /// `Err` when this config has per-layer input embeddings and `graph` has
+    /// no input for them (#4234): they are a function of the token ids, which
+    /// an embeddings entry does not receive.
+    pub(crate) fn reject_per_layer_input(&self, graph: &str) -> Result<(), String> {
+        if self.per_layer_input.is_some() {
+            return Err(format!(
+                "the OpenXLA {graph} graph does not support per-layer input embeddings \
+                 (Gemma 4 E2B / E4B); only the token prefill and the decode graphs build them"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The layer whose K/V layer `li` reads instead of projecting its own
+    /// (#4234); `None` for a layer that owns its K/V.
+    #[must_use]
+    pub fn kv_source(&self, li: usize) -> Option<usize> {
+        self.layer_attn_table
+            .as_ref()
+            .and_then(|table| table.get(li))
+            .and_then(|row| row.kv_source)
+    }
+
+    /// Layer `li`'s MLP width: its entry of [`Config::layer_mlp_widths`], or
+    /// the global `inter` every layer of a uniform family shares.
+    #[must_use]
+    pub fn layer_inter(&self, li: usize) -> usize {
+        self.layer_mlp_widths
+            .as_ref()
+            .and_then(|widths| widths.get(li).copied())
+            .unwrap_or(self.inter)
     }
 }
 

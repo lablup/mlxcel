@@ -19,8 +19,8 @@ use super::gemma3n::Gemma3nConfig;
 use super::gemma3n_emit::token_input_head;
 use super::gemma3n_emit_ops::{
     Constants, altup_correct, altup_predict, attention_decode, bf16_scalar, constants, geglu,
-    linear_bf16, linear_seq_bf16, mean_planes_bf16, normalize_to, rms_last_bf16, round_bf16,
-    sparse_gelu,
+    linear_bf16, linear_seq_bf16, mean_planes_bf16, normalize_to, ple_layer_gate, rms_last_bf16,
+    round_bf16, sparse_gelu,
 };
 use super::gemma3n_qmv;
 use super::gemma3n_schema::{Decl, Input, Weights, build_schema, take};
@@ -272,15 +272,7 @@ fn decode_row(
             corrected_active = b.multiply(&corrected_active, &scale);
             corrected_active = round_bf16(b, &corrected_active);
         }
-        let ple = b.slice(
-            &dense_ple,
-            &[(0, 1), (layer, layer + 1), (0, c.hidden_per_layer_input)],
-        );
-        let ple = b.reshape(&ple, vec![1, c.hidden_per_layer_input]);
-        let gate = linear_seq_bf16(b, &corrected_active, &lw.ple_gate);
-        let injected = geglu(b, &gate, &ple);
-        let injected = linear_seq_bf16(b, &injected, &lw.ple_projection);
-        let injected = rms_last_bf16(b, &injected, Some(&lw.ple_norm), &k.eps, &k.zero);
+        let injected = ple_layer_gate(b, k, &dense_ple, layer, &corrected_active, lw);
         for (plane, value) in planes.iter_mut().enumerate() {
             if plane != c.altup_active_idx {
                 *value = b.add(value, &injected);

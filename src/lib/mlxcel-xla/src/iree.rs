@@ -1147,6 +1147,19 @@ impl RuntimeConfig {
         matches!(self, Self::Dense(config) if config.supports_f16_resident())
     }
 
+    /// The shim's embeddings-entry kind: 0 the ordinary
+    /// `prefill_embeddings.main`, 1 Gemma3n's `prefill_embeddings_ple.main`
+    /// with its dense PLE argument, 2 no embeddings entry because the graphs
+    /// build their per-layer input embeddings from the token ids (Gemma 4
+    /// E2B / E4B, issue #4234).
+    fn prefill_embeddings_kind(&self) -> c_int {
+        match self {
+            Self::Dense(config) if config.per_layer_input.is_some() => 2,
+            Self::Dense(_) => 0,
+            Self::Gemma3n(_) => 1,
+        }
+    }
+
     fn dense_ple_shape(&self) -> Option<[usize; 3]> {
         match self {
             Self::Dense(_) => None,
@@ -1751,12 +1764,24 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// reads only top-k, so it also moves GLM-4.5 (top-8) and Kimi-Linear (top-8
 /// sigmoid) ragged decodes to the defaults; Nemotron-H and dots.llm1 (top-6)
 /// keep the flag.
+///
+/// issue #4234: a decode with per-layer input embeddings (Gemma 4 E2B / E4B)
+/// stays on the defaults, for the reason Gemma3n does. The scaled input
+/// embedding feeds both the first layer's RMSNorm and the per-layer
+/// projection, and aggressive fusion pulls that multi-use producer into the
+/// RMSNorm reduction dispatch as a second, unreduced result, which the CUDA
+/// `VectorDistribute` pipeline cannot distribute (`'func.func' op failed to
+/// distribute` on the `[1536]` reduction of gemma-4-e2b, single-row and
+/// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
+/// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
+/// own config.
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
         RuntimeConfig::Dense(config)
             if config.multi_row_decode_needs_default_fusion(decode_rows) => {}
+        RuntimeConfig::Dense(config) if config.per_layer_input.is_some() => {}
         RuntimeConfig::Dense(_) => decode_flags.push(AGGRESSIVE_FUSION_FLAG.to_string()),
         RuntimeConfig::Gemma3n(_) => {}
     }
@@ -1901,11 +1926,14 @@ fn compile_vmfbs(
             // Issue #3339 (carry-over from #3338): the embeddings prefill has no
             // recurrent-state contract and refuses a recurrent config, so a
             // recurrent bundle is the token prefill plus the decode only.
-            let prefill_embeddings = if config.has_recurrent_state() {
-                None
-            } else {
-                Some(emit_prefill_embeddings_with(config, true, precision)?)
-            };
+            // A per-layer-input config (Gemma 4 E2B / E4B, #4234) has none
+            // either: its per-layer embeddings come from the token ids.
+            let prefill_embeddings =
+                if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                    None
+                } else {
+                    Some(emit_prefill_embeddings_with(config, true, precision)?)
+                };
             (
                 emit_prefill_with(config, true, precision),
                 prefill_embeddings,
@@ -3330,7 +3358,7 @@ fn create_ctx_with_diagnostics(
             ffi.context_capacity,
             ffi.hidden,
             cfg.position_mode().ffi_code(),
-            i32::from(cfg.dense_ple_shape().is_some()),
+            cfg.prefill_embeddings_kind(),
             ffi.dense_ple_layers,
             ffi.dense_ple_hidden,
             ffi.model_layers,
@@ -4235,11 +4263,13 @@ impl IreeRaggedLlama {
                     )?;
                     // A recurrent bundle has no embeddings prefill (its graph
                     // has no state contract), as on the single-sequence path.
-                    let prefill_embeddings = if config.has_recurrent_state() {
-                        None
-                    } else {
-                        Some(emit_prefill_embeddings_with(config, false, precision)?)
-                    };
+                    // Neither has a per-layer-input config (#4234).
+                    let prefill_embeddings =
+                        if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                            None
+                        } else {
+                            Some(emit_prefill_embeddings_with(config, false, precision)?)
+                        };
                     (
                         emit_prefill_with(config, false, precision),
                         prefill_embeddings,
