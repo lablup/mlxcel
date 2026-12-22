@@ -47,7 +47,7 @@ The startup log names the profile, its source and every value it set.
 
 ## What a profile may set
 
-Only the registered knobs (`KNOBS` in `src/lib/mlxcel-core/src/autotune/catalog.rs`), each only to one of its allowed values, and only where it applies (a CUDA knob on CUDA, an NVFP4 knob on an NVFP4 checkpoint). A profile can come from a file you did not write, so anything else is logged and skipped: it cannot set `LD_PRELOAD`, a cache path, or an out-of-range value. A variable you set yourself always wins over the profile.
+Only the registered knobs (`KNOBS` in `src/lib/mlxcel-core/src/autotune/catalog.rs`), each only to one of its allowed values, and only where it applies (a CUDA knob on CUDA, an NVFP4 knob on an NVFP4 checkpoint, a Glimmer knob on a Glimmer checkpoint on Apple silicon). A profile can come from a file you did not write, so anything else is logged and skipped: it cannot set `LD_PRELOAD`, a cache path, or an out-of-range value. A variable you set yourself always wins over the profile.
 
 | Knob | Values | Scope |
 |---|---|---|
@@ -61,6 +61,7 @@ Only the registered knobs (`KNOBS` in `src/lib/mlxcel-core/src/autotune/catalog.
 | `MLXCEL_QUANT_ROWS_MIN` | 0, 64, 128, 256 | CUDA sm_100, NVFP4 |
 | `MLXCEL_PAGED_SPLIT_LPT` | 8, 16, 32 | CUDA, changes arithmetic |
 | `MLXCEL_PAGED_RING_NARROW` | 0, 1 | CUDA, changes arithmetic |
+| `MLXCEL_GLIMMER_ROW_INVARIANT` | 0, always | Apple silicon, `muse_glimmer` checkpoints, changes arithmetic; only matters with a drafter (`--serve-arg=--model-draft ...`), see [`speculative-acceptance.md`](speculative-acceptance.md#muse-glimmer-choosing-the-verify-kernel-mlxcel_glimmer_row_invariant) |
 
 Each knob is documented in [`environment-variables.md`](environment-variables.md). Adding a knob means adding its registry entry (the `every_knob_is_documented` test requires a row there).
 

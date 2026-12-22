@@ -180,3 +180,198 @@ fn a_tiny_row_or_weight_does_not_break_the_kernel_build() {
         }
     }
 }
+
+/// A 4-bit affine projection of `n x k` built from `array` weights.
+fn quantized_layer(n: i32, k: i32, group: i32, dt: i32) -> UnifiedLinear {
+    let q = crate::quantize_weights(&array(n, k, 13, dt), group, 4);
+    let mut weights = crate::weights::WeightMap::new();
+    weights.insert("p.weight".to_string(), crate::quantized_weights_w(&q));
+    weights.insert("p.scales".to_string(), crate::quantized_weights_scales(&q));
+    weights.insert("p.biases".to_string(), crate::quantized_weights_biases(&q));
+    UnifiedLinear::from_weights(&weights, "p", group, 4).expect("quantized layer")
+}
+
+/// Issue #4185: every row of a row-invariant quantized product equals its
+/// one-row product byte for byte at every row count, across one and several
+/// `qmv_wide` tiles, with MLX's `qmv_wide` left on; the values are the
+/// layer's own product.
+#[test]
+fn quantized_rows_match_their_one_row_products() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    for (n, k, group, dt) in [
+        (64, 512, 64, BFLOAT16),
+        (520, 1024, 128, BFLOAT16),
+        (96, 768, 32, FLOAT32),
+    ] {
+        let layer = quantized_layer(n, k, group, dt);
+        let x = array(33, k, 5, dt);
+        let alone: Vec<Vec<u8>> = (0..33)
+            .map(|r| {
+                let row = crate::contiguous(&crate::utils::slice_axis(&x, 0, r, r + 1), false);
+                bytes(&quantized(&layer, &row).expect("one-row product"))
+            })
+            .collect();
+        for rows in [2, 3, 8, 9, 16, 33] {
+            let block = crate::contiguous(&crate::utils::slice_axis(&x, 0, 0, rows), false);
+            let full = quantized(&layer, &block).expect("block product");
+            for r in 0..rows {
+                let row = crate::utils::slice_axis(&full, 0, r, r + 1);
+                assert_eq!(
+                    bytes(&row),
+                    alone[r as usize],
+                    "n {n} k {k} rows {rows} row {r}"
+                );
+            }
+            let reference = array_to_vec_f32(&crate::astype(&layer.forward(&block), FLOAT32));
+            let got = array_to_vec_f32(&crate::astype(&full, FLOAT32));
+            let tol = if dt == FLOAT32 { 1e-3 } else { 5e-2 };
+            for (g, r) in got.iter().zip(&reference) {
+                assert!((g - r).abs() <= tol * (1.0 + r.abs()), "{g} vs {r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quantized_declines_layers_it_does_not_take() {
+    let dense = UnifiedLinear::Regular(crate::layers::Linear::new(array(8, 64, 1, FLOAT32), None));
+    assert!(
+        quantized(&dense, &array(1, 64, 2, FLOAT32)).is_none(),
+        "dense"
+    );
+    if !quantized_available() {
+        return;
+    }
+    let layer = quantized_layer(64, 512, 64, BFLOAT16);
+    assert!(
+        quantized(&layer, &array(1, 512, 2, FLOAT32)).is_none(),
+        "x dtype differs from the scales"
+    );
+}
+
+/// The affine planes of `layer`, rebuilt from `weight`, `scales` and
+/// `biases` (copies of the layer's own unless replaced) under `group` and
+/// `bits`, so a test can hand the kernel a checkpoint whose planes disagree.
+fn quantized_parts(
+    layer: &UnifiedLinear,
+    edit: impl FnOnce(&mut crate::layers::QuantizedWeight),
+) -> UnifiedLinear {
+    let UnifiedLinear::Quantized { weight, .. } = layer else {
+        panic!("a quantized layer");
+    };
+    let mut parts = crate::layers::QuantizedWeight {
+        weight: crate::copy(&weight.weight),
+        scales: crate::copy(&weight.scales),
+        biases: weight.biases.as_ref().map(|b| crate::copy(b)),
+        group_size: weight.group_size,
+        bits: weight.bits,
+        mode: weight.mode.clone(),
+        global_scale: None,
+        runtime_loras: Vec::new(),
+    };
+    edit(&mut parts);
+    UnifiedLinear::Quantized {
+        weight: parts,
+        bias: None,
+    }
+}
+
+/// Planes a checkpoint can get wrong (a leading axis short by a row, a
+/// packed width or group count that does not match the declared bits or
+/// group size, a weight that is not `uint32`) are refused when the product
+/// is built, before any GPU read, and so is an input with no K axis.
+#[test]
+fn quantized_refuses_planes_that_disagree() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    let layer = quantized_layer(64, 512, 64, BFLOAT16);
+    let x = array(4, 512, 2, BFLOAT16);
+    assert!(quantized(&layer, &x).is_some(), "the well-formed layer");
+    let short = |a: &MlxArray| {
+        let shape = crate::array_shape(a);
+        crate::slice(a, &[0, 0], &[shape[0] - 1, shape[1]])
+    };
+    let cases: Vec<(&str, UnifiedLinear)> = vec![
+        (
+            "scales short a row",
+            quantized_parts(&layer, |p| p.scales = short(&p.scales)),
+        ),
+        (
+            "biases short a row",
+            quantized_parts(&layer, |p| p.biases = p.biases.as_ref().map(|b| short(b))),
+        ),
+        (
+            "weight short a row",
+            quantized_parts(&layer, |p| p.weight = short(&p.weight)),
+        ),
+        (
+            "bits wider than the packing",
+            quantized_parts(&layer, |p| p.bits = 8),
+        ),
+        (
+            "bits narrower than the packing",
+            quantized_parts(&layer, |p| p.bits = 2),
+        ),
+        (
+            "group size off the scales",
+            quantized_parts(&layer, |p| p.group_size = 32),
+        ),
+        ("seven bits", quantized_parts(&layer, |p| p.bits = 7)),
+        (
+            "weight not uint32",
+            quantized_parts(&layer, |p| p.weight = crate::astype(&p.weight, FLOAT32)),
+        ),
+    ];
+    for (what, bad) in &cases {
+        assert!(quantized(bad, &x).is_none(), "{what}");
+    }
+    assert!(
+        quantized(&layer, &array(4, 448, 2, BFLOAT16)).is_none(),
+        "x's K differs from the weight's"
+    );
+    let scalar = crate::reshape(&array(1, 1, 2, BFLOAT16), &[]);
+    assert!(quantized(&layer, &scalar).is_none(), "a scalar input");
+}
+
+/// An empty block yields an empty result, and strided views of the input
+/// and of the planes give the bytes of their contiguous copies.
+#[test]
+fn quantized_takes_empty_and_strided_inputs() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    for (n, k, group) in [(64, 512, 64), (520, 1024, 128)] {
+        let layer = quantized_layer(n, k, group, BFLOAT16);
+        let empty = crate::zeros(&[0, k], BFLOAT16);
+        let y = quantized(&layer, &empty).expect("empty block");
+        crate::eval(&y);
+        assert_eq!(crate::array_shape(&y), vec![0, n]);
+
+        let x = array(6, k, 3, BFLOAT16);
+        let expected = bytes(&quantized(&layer, &x).expect("contiguous"));
+        let strided = crate::transpose(&crate::contiguous(&crate::transpose(&x), false));
+        assert_eq!(
+            bytes(&quantized(&layer, &strided).expect("strided x")),
+            expected,
+            "n {n}: strided x"
+        );
+        let strided_planes = quantized_parts(&layer, |p| {
+            let flip =
+                |a: &MlxArray| crate::transpose(&crate::contiguous(&crate::transpose(a), false));
+            p.scales = flip(&p.scales);
+            p.biases = p.biases.as_ref().map(|b| flip(b));
+            p.weight = flip(&p.weight);
+        });
+        assert_eq!(
+            bytes(&quantized(&strided_planes, &x).expect("strided planes")),
+            expected,
+            "n {n}: strided planes"
+        );
+    }
+}
