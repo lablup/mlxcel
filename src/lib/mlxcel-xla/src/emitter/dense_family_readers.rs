@@ -62,19 +62,31 @@ pub(super) fn mistral(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> 
 /// minicpm-2b-sft-4bit-llama-format-mlx decoded `>` forever (#4190).
 pub(super) fn minicpm(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> Result<(), String> {
     llama(input, settings)?;
-    if let Some(scale_emb) = input.number("scale_emb") {
-        settings.embedding_multiplier = Some(scale_emb as f32);
-        if let Some(scale_depth) = input.number("scale_depth") {
-            settings.residual_multiplier =
-                Some((scale_depth / (input.n_layers as f64).sqrt()) as f32);
-        }
-        if let Some(dim_model_base) = input.number("dim_model_base") {
-            // Dividing the pre-head hidden by hidden/dim_model_base is a
-            // logit divide (the LM head is bias-free).
-            settings.logit_div = Some((input.hidden as f64 / dim_model_base) as f32);
-        }
-    }
+    (
+        settings.embedding_multiplier,
+        settings.residual_multiplier,
+        settings.logit_div,
+    ) = minicpm_scalars(input);
     Ok(())
+}
+
+/// The MiniCPM scalars, shared by the MiniCPM row and the MiniCPM3 MLA reader
+/// (#4197): the `scale_emb` embedding multiplier, the `scale_depth /
+/// sqrt(n_layers)` residual multiplier and the `hidden / dim_model_base`
+/// logit divide. Nothing is set without `scale_emb`.
+pub(super) fn minicpm_scalars(input: &FamilyInput<'_>) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let Some(scale_emb) = input.number("scale_emb") else {
+        return (None, None, None);
+    };
+    let residual = input
+        .number("scale_depth")
+        .map(|scale_depth| (scale_depth / (input.n_layers as f64).sqrt()) as f32);
+    // Dividing the pre-head hidden by hidden/dim_model_base is a logit divide
+    // (the LM head is bias-free).
+    let logit_div = input
+        .number("dim_model_base")
+        .map(|dim_model_base| (input.hidden as f64 / dim_model_base) as f32);
+    (Some(scale_emb as f32), residual, logit_div)
 }
 
 /// Granite: the Llama shape plus four scalar multipliers.

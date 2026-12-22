@@ -60,7 +60,7 @@ fn kimi_linear_schedule_state_and_moe() {
     assert_eq!(state[1].dims, [3, 3, 192]);
 
     let mla = c.mla.expect("MLA config");
-    assert_eq!(mla.q_lora_rank, 0, "Kimi MLA projects q directly");
+    assert_eq!(mla.q_lora_rank, None, "Kimi MLA projects q directly");
     assert_eq!(c.head_dim, mla.q_head_dim(), "scale is q_head_dim^-0.5");
     let moe = c.moe.as_ref().unwrap();
     assert_eq!((moe.n_experts, moe.top_k, moe.intermediate), (8, 2, 16));

@@ -81,6 +81,17 @@ moe_family_fixture!(QWEN3_5_MOE_TINY, "qwen3-5-moe-tiny");
 // with router and expert biases.
 moe_family_fixture!(GPT_OSS_TINY, "gpt-oss-tiny");
 
+// DeepSeek-V3 (issue #4197): MLA attention (q LoRA, YaRN with the mscale
+// softmax correction, interleaved RoPE) on every layer, a leading dense
+// layer, then grouped sigmoid routing with a correction bias and a shared
+// expert. Too large to prove on a real checkpoint here; its family readers
+// share the MLA and routing primitives GLM-4.7-Flash proves.
+moe_family_fixture!(DEEPSEEK_V3_TINY, "deepseek-v3-tiny");
+
+/// The MLA family fixtures (issue #4197), frozen by `freeze_mla_family_goldens`.
+#[cfg(test)]
+pub(crate) static MLA_FAMILY_FIXTURES: [&ArchFixture; 1] = [&DEEPSEEK_V3_TINY];
+
 /// The family fixtures, in the order [`super::REGISTERED`] lists them.
 #[cfg(test)]
 pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 6] = [
