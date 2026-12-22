@@ -1206,6 +1206,44 @@ fn version_3_frame_carries_tensor_bytes_outside_the_metadata() {
     );
 }
 
+/// The tail of a version 3 frame comes from a peer, so a count, a length or a
+/// metadata section that disagrees with it is an error, never an allocation of
+/// the claimed size or a silently accepted tensor.
+#[test]
+fn version_3_reader_refuses_a_forged_tail() {
+    let mut payload = coherent_paged_payload();
+    payload.metadata.num_layers = payload.entries.len();
+    let bytes = serialize_cache_state(&payload).unwrap();
+    let metadata_len = u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize;
+    let tail = 10 + metadata_len + payload.entries.len();
+    let refusal = |frame: &[u8]| deserialize_cache_state(frame).unwrap_err().to_string();
+
+    let mut count = bytes.clone();
+    count[tail..tail + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let error = refusal(&count);
+    assert!(error.contains("tensor count mismatch"), "{error}");
+
+    let mut len = bytes.clone();
+    len[tail + 4..tail + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+    let error = refusal(&len);
+    assert!(error.contains("too short for a tensor's bytes"), "{error}");
+
+    // More layers in the header than the frame has presence flags for.
+    let mut layers = bytes.clone();
+    layers[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
+    let error = refusal(&layers);
+    assert!(error.contains("layer presence flags"), "{error}");
+
+    // Tensor bytes left inside the metadata, as version 2 wrote them.
+    let json = serde_json::to_vec(&payload).unwrap();
+    let mut inline = bytes[..6].to_vec();
+    inline.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    inline.extend_from_slice(&json);
+    inline.extend_from_slice(&bytes[10 + metadata_len..]);
+    let error = refusal(&inline);
+    assert!(error.contains("inside its metadata"), "{error}");
+}
+
 #[test]
 fn deserialize_cache_state_rejects_forged_metadata_length() {
     // Header claims a metadata length far beyond the frame cap.

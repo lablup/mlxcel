@@ -29,9 +29,9 @@ use mlxcel_core::cache::{
 
 /// Legacy cache serialization format version.
 pub const CACHE_FORMAT_VERSION_V1: u8 = 1;
-/// Current cache serialization format version.
+/// Version 2: adds the paged sequence state; tensor bytes ride inside the JSON.
 pub const CACHE_FORMAT_VERSION_V2: u8 = 2;
-/// Version 3: tensor bytes follow the metadata as raw bytes instead of riding
+/// Version 3 (current): tensor bytes follow the metadata as raw bytes instead of riding
 /// inside its JSON as arrays of numbers.
 pub const CACHE_FORMAT_VERSION_V3: u8 = 3;
 
@@ -503,9 +503,8 @@ pub struct SerializableCacheState {
     /// Transferred paged pool block CONTENTS for a pool-backed cross-node
     /// handoff (#125). Empty for dense / metadata-only payloads (kept
     /// wire-compatible via `serde(default)` + `skip_serializing_if`), populated
-    /// when a true pool-backed sequence is serialized. The tensor bytes ride
-    /// inside this JSON metadata frame, same as the dense `entries`; a compact
-    /// binary framing is deferred to #126.
+    /// when a true pool-backed sequence is serialized. The tensor bytes follow
+    /// the JSON metadata of a version 3 frame, same as the dense `entries`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paged_blocks: Vec<SerializablePagedBlock>,
 }
@@ -605,8 +604,9 @@ pub fn validate_raw_tensor(tensor: &RawTensorData) -> anyhow::Result<()> {
 /// The live disaggregated decode path derives tight values from the model and
 /// serving config; the [`Default`] values are generous backstops sized for
 /// in-process and test round-trips, not a security boundary on their own. The
-/// frame cap is the JSON-bloated wire size (the tensor bytes ride inside the
-/// metadata frame as number arrays, roughly 4x their raw size).
+/// frame cap is the wire size: about the tensors' raw size for a version 3
+/// frame, roughly 4x that for the older versions, whose tensor bytes ride
+/// inside the JSON metadata as number arrays.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheIngestLimits {
     /// Maximum accepted wire frame size in bytes (whole buffer + metadata len).
@@ -621,7 +621,7 @@ impl Default for CacheIngestLimits {
     fn default() -> Self {
         Self {
             // 16 GiB: rejects absurd payloads while leaving headroom for a
-            // large model / long context handoff under the bloated JSON framing.
+            // large model / long context handoff, older JSON-framed versions included.
             max_frame_bytes: 16 << 30,
             // 1,048,576 per-layer blocks: far above any realistic single-sequence
             // block table; the decode pool's block budget is the real bound.
