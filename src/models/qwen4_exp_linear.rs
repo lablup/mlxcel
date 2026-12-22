@@ -51,20 +51,25 @@ pub(super) fn decode_equivalent_projection(
     in_row_chunks(x, 1, |rows| linear.forward(rows))
 }
 
-/// `linear` over the rows of a speculative verify block: a quantized
-/// projection in the row groups of [`quantized_rows_decode_equivalent`],
-/// anything else in one call as before. Unlike
-/// [`decode_equivalent_projection`] a dense matrix is not split per row, so
-/// a projection that used to take one call keeps it on Metal and for dense
-/// weights everywhere (issue #4228).
+/// `linear` over the rows of a speculative verify block, off Metal in the
+/// calls that keep single-row decode's arithmetic: a quantized projection in
+/// the row groups of [`quantized_rows_decode_equivalent`], a dense one row at
+/// a time (`gemm` over several rows reduces in another order than decode's
+/// `gemv`; the ModelOpt NVFP4 pack keeps every projection but the routed
+/// experts dense). On Metal every projection keeps its single call, which the
+/// exactness probe measures there (issue #4228).
 ///
 /// Used by: the GatedDeltaNet input and output projections and the PLE key
 /// and value projections of a verify block.
 pub(super) fn verify_rows_projection(linear: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    if shape.len() < 2 || shape[shape.len() - 2] <= 1 || mlxcel_core::metal_is_available() {
+        return linear.forward(x);
+    }
     if matches!(linear, UnifiedLinear::Quantized { .. }) {
         quantized_rows_decode_equivalent(x, |rows| linear.forward(rows))
     } else {
-        linear.forward(x)
+        in_row_chunks(x, 1, |rows| linear.forward(rows))
     }
 }
 

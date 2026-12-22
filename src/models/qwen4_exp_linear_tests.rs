@@ -110,3 +110,30 @@ fn quantized_verify_rows_match_single_row_calls_off_metal() {
         }
     }
 }
+
+/// Off Metal a dense verify projection runs one row at a time, so every row
+/// gets decode's `gemv` bytes (the ModelOpt NVFP4 pack keeps the GatedDeltaNet
+/// and PLE projections dense; issue #4228).
+#[test]
+fn dense_verify_rows_match_single_row_calls_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let mut weights = WeightMap::new();
+    weights.insert("proj.weight".to_string(), synth(&[96, 128], 0.9));
+    let linear = UnifiedLinear::from_weights(&weights, "proj", 64, 4).expect("dense linear");
+    assert!(matches!(linear, UnifiedLinear::Regular(_)));
+    for rows in [2, 4, 8] {
+        let x = synth(&[1, rows, 128], rows as f32 + 0.5);
+        let out = verify_rows_projection(&linear, &x);
+        assert_eq!(mlxcel_core::array_shape(&out), vec![1, rows, 96]);
+        for row in 0..rows {
+            let x_row = mlxcel_core::slice(&x, &[0, row, 0], &[1, row + 1, 128]);
+            assert!(
+                row_bytes(&out, row) == row_bytes(&linear.forward(&x_row), 0),
+                "{rows} rows, row {row} differs from its single-row call"
+            );
+        }
+    }
+}
