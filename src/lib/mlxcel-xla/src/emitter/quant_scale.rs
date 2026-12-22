@@ -16,8 +16,8 @@
 //! dequant path (issue #603).
 //!
 //! `config.json` does not record whether a checkpoint stores its affine
-//! metadata as f16 or bf16 (mlx-lm writes bf16 for Qwen3, Gemma3-27B and
-//! Qwen3-MoE), so the loader reads it from the safetensors header and stores
+//! metadata as f16, bf16 or f32 (mlx-lm writes bf16 for Qwen3, Gemma3-27B and
+//! Qwen3-MoE, and f32 for LFM2-MoE), so the loader reads it from the safetensors header and stores
 //! the result in [`Config::quant_scale_dtype`](super::Config). That one field
 //! decides both the emitted argument type (`take_weight`, `take_lm_head`) and
 //! the uploaded buffer's dtype code, so the graph and its buffers cannot drift.
@@ -30,6 +30,8 @@ pub enum QuantScaleDtype {
     F16,
     /// bfloat16, which mlx-lm stores for some families.
     Bf16,
+    /// f32, which the LFM2 / LFM2-MoE conversions store (issue #4250).
+    F32,
 }
 
 impl QuantScaleDtype {
@@ -39,6 +41,7 @@ impl QuantScaleDtype {
         match self {
             Self::F16 => "f16",
             Self::Bf16 => "bf16",
+            Self::F32 => "f32",
         }
     }
 
@@ -49,17 +52,18 @@ impl QuantScaleDtype {
         match self {
             Self::F16 => 1,
             Self::Bf16 => 3,
+            Self::F32 => 0,
         }
     }
 }
 
 /// Resolve the single scale dtype of the packed path from the dtype of every
 /// `scales` / `biases` tensor it uploads. Each entry is the tensor name and its
-/// dtype, `None` when the dtype is neither f16 nor bf16 (named in the error by
-/// `raw`). An empty list keeps the f16 default, so an unquantized checkpoint is
+/// dtype, `None` when the dtype is none of f16, bf16 and f32 (named in the error
+/// by `raw`). An empty list keeps the f16 default, so an unquantized checkpoint is
 /// unaffected.
 ///
-/// A checkpoint mixing f16 and bf16 metadata is rejected: the emitter declares
+/// A checkpoint mixing metadata dtypes is rejected: the emitter declares
 /// one element type for every packed projection, and a per-tensor type would
 /// fork the compiled graph for a layout no known converter writes. The caller
 /// falls back to the dequant-at-load path with a warning.
@@ -71,7 +75,7 @@ where
     for (name, dtype, raw) in parts {
         let Some(dtype) = dtype else {
             return Err(format!(
-                "{name} is {raw}; the packed path accepts F16 or BF16 scales/biases"
+                "{name} is {raw}; the packed path accepts F16, BF16 or F32 scales/biases"
             ));
         };
         match first {
@@ -101,6 +105,25 @@ mod tests {
         assert_eq!(resolve_quant_scale_dtype(parts), Ok(QuantScaleDtype::Bf16));
     }
 
+    /// LFM2-MoE stores f32 metadata (issue #4250). It packs like the narrow
+    /// forms, and still may not mix with them.
+    #[test]
+    fn uniform_f32_metadata_resolves_f32() {
+        let parts = [
+            ("a.scales", Some(QuantScaleDtype::F32), "F32"),
+            ("a.biases", Some(QuantScaleDtype::F32), "F32"),
+        ];
+        assert_eq!(resolve_quant_scale_dtype(parts), Ok(QuantScaleDtype::F32));
+        for narrow in [QuantScaleDtype::F16, QuantScaleDtype::Bf16] {
+            let mixed = [parts[0], ("b.scales", Some(narrow), "narrow")];
+            let error = resolve_quant_scale_dtype(mixed).unwrap_err();
+            assert!(
+                error.contains("a.scales is F32") && error.contains("b.scales"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn empty_and_f16_metadata_keep_the_f16_default() {
         assert_eq!(resolve_quant_scale_dtype([]), Ok(QuantScaleDtype::F16));
@@ -123,9 +146,9 @@ mod tests {
 
     #[test]
     fn unsupported_metadata_dtype_is_rejected() {
-        let parts = [("a.scales", None, "F32")];
+        let parts = [("a.scales", None, "F64")];
         let error = resolve_quant_scale_dtype(parts).unwrap_err();
-        assert!(error.contains("a.scales is F32"), "{error}");
+        assert!(error.contains("a.scales is F64"), "{error}");
     }
 
     /// The packed graph declares the scales/biases with the config's dtype and
@@ -147,6 +170,20 @@ mod tests {
                     .contains("tensor<8192x32xf16> loc(\"params['layers'][0]['gate'].scales\")"),
                 "the default packed graph keeps f16 metadata"
             );
+            // f32 metadata needs no widening convert, so it is not a pure rename.
+            c.quant_scale_dtype = QuantScaleDtype::F32;
+            for f32_graph in [
+                emit_decode_with(&c, true, Precision::F32),
+                emit_prefill_with(&c, true, Precision::F32),
+            ] {
+                assert!(
+                    f32_graph.contains(
+                        "tensor<8192x32xf32> loc(\"params['layers'][0]['gate'].scales\")"
+                    ),
+                    "f32 metadata is declared f32"
+                );
+                assert!(!f32_graph.contains("xf16>"), "no f16 type remains");
+            }
             c.quant_scale_dtype = QuantScaleDtype::Bf16;
             let bf16_decode = emit_decode_with(&c, true, Precision::F32);
             let bf16_prefill = emit_prefill_with(&c, true, Precision::F32);
@@ -166,17 +203,24 @@ mod tests {
     #[test]
     fn weight_dtype_codes_match_the_c_shim() {
         let shim = include_str!("../../csrc/xla_iree.c");
-        let case = |code: i32, elt: &str| {
-            let needle = format!("case {code}:\n      elt = {elt};\n      esize = 2;");
+        let case = |code: i32, elt: &str, size: usize| {
+            let needle = format!("case {code}:\n      elt = {elt};\n      esize = {size};");
             assert!(shim.contains(&needle), "xla_iree.c lacks `{needle}`");
         };
         case(
             QuantScaleDtype::F16.weight_dtype_code(),
             "IREE_HAL_ELEMENT_TYPE_FLOAT_16",
+            2,
         );
         case(
             QuantScaleDtype::Bf16.weight_dtype_code(),
             "IREE_HAL_ELEMENT_TYPE_BFLOAT_16",
+            2,
+        );
+        case(
+            QuantScaleDtype::F32.weight_dtype_code(),
+            "IREE_HAL_ELEMENT_TYPE_FLOAT_32",
+            4,
         );
     }
 }

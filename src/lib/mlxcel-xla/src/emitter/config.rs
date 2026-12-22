@@ -1052,6 +1052,13 @@ pub struct Config {
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].
     pub packed_experts: bool,
+    /// Whether `embed_tokens_per_layer` keeps the checkpoint's packed affine
+    /// tensors resident, so a graph dequantizes only the rows its tokens gather
+    /// (issue #4250). Set by the loader (`iree_packed_ple`, on for a quantized
+    /// per-layer-input checkpoint off Metal); off for every parsed config, so
+    /// the committed goldens stay byte-identical. Read only through
+    /// [`Config::packed_ple_table`].
+    pub packed_ple: bool,
     /// Whether the LM head is also declared packed (issue #2891): the checkpoint
     /// stores it 4-bit, so the native decode graph reads it through the GEMV and
     /// prefill dequantizes the same tensors in the graph. Set by the loader after
@@ -1059,7 +1066,7 @@ pub struct Config {
     pub native_head: bool,
     /// Element type of the packed `scales` / `biases` args (issue #603). The
     /// loader resolves it from the safetensors header when it turns on
-    /// `packed_args`, and reads it again for the upload dtype, so the declared
+    /// `packed_args`, `packed_ple` or `packed_experts`, and reads it again for the upload dtype, so the declared
     /// arg and the uploaded buffer share one source. f16 everywhere else.
     pub quant_scale_dtype: super::QuantScaleDtype,
     /// The selective state-space mixer parameters (`Some` for a model with a
@@ -1237,6 +1244,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2481,6 +2489,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2566,9 +2575,6 @@ impl Config {
             && self.ssm.is_none()
             && self.rglru.is_none()
             && self.delta.is_none()
-            // A per-layer table (#4199) has K=V layers with no value
-            // projection, which the fused q/k/v dispatch does not cover.
-            && self.layer_attn_table.is_none()
             && self.short_conv.is_none()
     }
 
@@ -2582,6 +2588,16 @@ impl Config {
             .as_ref()
             .is_some_and(QuantConfig::is_affine)
             && self.moe.is_some()
+    }
+
+    /// The quantization of `embed_tokens_per_layer` when the table stays packed,
+    /// `None` when it is an f32 table (issue #4250). The single decision both
+    /// the emitter (`model_ple.rs`) and the loader (`weights::weight_specs`)
+    /// read, independent of the projection and expert-bank gates.
+    pub(crate) fn packed_ple_table(&self) -> Option<&QuantConfig> {
+        self.quantization
+            .as_ref()
+            .filter(|quant| self.packed_ple && quant.is_affine() && self.per_layer_input.is_some())
     }
 
     /// The single expert-bank packing decision both the emitter
