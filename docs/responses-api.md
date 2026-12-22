@@ -1,9 +1,11 @@
 # OpenAI Responses API subset (`/v1/responses`)
 
-`mlxcel serve` and `mlxcel-server` expose a Phase-1 subset of OpenAI's
-Responses API. Basic `client.responses.create(...)` and streaming flows can be
-used with the OpenAI Python SDK when `base_url` points at the mlxcel server, but
-this is not a full implementation of every OpenAI Responses feature.
+`mlxcel serve` and `mlxcel-server` expose a substantial subset of OpenAI's
+Responses API — synchronous and streaming `client.responses.create(...)`,
+background jobs with replayable SSE streams, conversation compaction
+(`/v1/responses/compact` and automatic compaction), `input_items`/`input_tokens`,
+and a server-side MCP tool loop — when `base_url` points at the mlxcel server,
+though it is not a full implementation of every OpenAI Responses feature.
 
 Implementation source map:
 

@@ -74,12 +74,15 @@ between documents. The current benchmark reports are:
 - [Few-row quantized matmul for batched decode on M1 Ultra, 2026-10-30](benchmark_results/versions/v0.8.0.md#few-row-qmm-batched-decode-m1ultra-2026-10-30): Llama 3.1 8B 4-bit 8-row decode step 56.5 ms to 39 ms, B=8/B=1 serving ratio 1.35x to 1.95x.
 
 That combined report is the cross-hardware surface, but it is older than the
-per-host tables it summarizes. The newest full sweeps are M5 Max on mlxcel 0.6.0
-(text, VLM, speculative and batched serving) and GB10 on 0.8.1 (text, VLM,
-embeddings and rerank, and image generation and editing); M1 Ultra is still at
-0.4.0-rc.1, so cross-host ratios currently mix versions. Take per-host numbers
-from the per-hardware tables and the combined report only for the comparison
-shape, until the remaining host is re-measured.
+per-host tables it summarizes. The newest full sweeps in
+[`benchmark_results/model_tests.md`](benchmark_results/model_tests.md) are
+M5 Max and M1 Ultra on mlxcel 0.7.0-beta.1 (fixed pp512/tg128 text and VLM
+sweeps plus embeddings, with speculative and batched serving on M5 Max), and
+GB10 (CUDA) and Strix Halo `gfx1151` (ROCm) on mlxcel 0.8.1 (text, VLM,
+embeddings/rerank, and image generation/editing on GB10; 44-model text and
+batch ladder on Strix Halo), so cross-host ratios currently mix versions. Take
+per-host numbers from the per-hardware tables and the combined report only for
+the comparison shape, until the hosts are re-measured on the same release.
 
 Use those tables for release notes, README updates, or capacity planning. This
 page should stay focused on methodology, required metadata, and caveats.

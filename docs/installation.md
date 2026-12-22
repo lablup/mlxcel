@@ -1748,7 +1748,7 @@ Measured on GB10 (2026-10, lablup/mlxcel#2108): about 2.5 minutes cold, includin
 changes what they cover rather than only how fast they run. The workspace root
 in this repository is itself the `mlxcel` package, so a bare `cargo test` or
 `cargo clippy` here resolves to `-p mlxcel` and never builds `mlxcel-core`,
-`mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
+`mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
 left 1754 tests unrun, 1354 of them in `mlxcel-core`, the crate holding the MLX
 `cxx` bridge, `layers.rs`, the KV cache and the quantization loaders. The lint
 half of the hole is easier to miss: `--all-targets` without `--workspace` does

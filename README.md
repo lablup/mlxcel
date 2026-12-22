@@ -4,21 +4,23 @@
 [![Latest Release](https://img.shields.io/github/v/release/lablup/mlxcel)](https://github.com/lablup/mlxcel/releases/latest)
 [![CI](https://github.com/lablup/mlxcel/actions/workflows/ci.yml/badge.svg)](https://github.com/lablup/mlxcel/actions/workflows/ci.yml)
 
+[Website](https://www.mlxcel.ai) · [Model Recipes](https://www.mlxcel.ai/en/recipes/) ([한국어](https://www.mlxcel.ai/ko/recipes/)) · [Manual](https://www.mlxcel.ai/en/manual/) ([한국어](https://www.mlxcel.ai/ko/manual/))
+
 mlxcel runs language and multimodal models locally from the command line or as an API server. It supports text generation, embeddings, reranking, images, music and speech on Apple Silicon, NVIDIA CUDA and AMD ROCm. Model and backend support varies by [checkpoint](docs/supported-models.md).
 
 ## Why mlxcel
 
 - Load MLX SafeTensors checkpoints directly from Hugging Face, without converting them.
 - Run native Rust binaries backed by MLX C++, with no Python interpreter in the request path.
-- Serve concurrent requests with continuous batching and prompt caching enabled by default.
+- Serve concurrent requests with continuous batching and [prompt caching](docs/prompt-cache.md) enabled by default.
 - Reuse existing server configurations with [llama-server flags and environment variables](docs/llama-server-compat.md).
-- Apply reproducible weight edits at load time with a YAML file and `--surgery`.
+- Apply reproducible weight edits at load time with a YAML file and [`--surgery`](docs/model-surgery.md).
 
-[What's new on main](CHANGELOG.md#current-main-highlights)
+See [CHANGELOG.md](CHANGELOG.md#current-main-highlights) for what's new on `main` and in released versions.
 
 ## Quick start
 
-### Install with Homebrew
+### Install on macOS
 
 The Homebrew formula installs the latest released `mlxcel` and `mlxcel-server` binaries on macOS Apple Silicon:
 
@@ -27,27 +29,31 @@ brew tap lablup/tap
 brew install lablup/tap/mlxcel
 ```
 
+Prebuilt `mlxcel-macos-aarch64.zip` archives are also attached to the [latest release](https://github.com/lablup/mlxcel/releases/latest).
+
 ### Install on Linux
 
-Linux binaries are not published to the Homebrew tap. Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source).
+Linux binaries are not published to the Homebrew tap. Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source):
 
-- **NVIDIA:** Choose the `mlxcel-linux-*-cuda13` archive for your CPU architecture.
+- **NVIDIA:** Download `mlxcel-linux-*-cuda13.zip` for the CLI or `mlxcel-server-linux-*-cuda13.zip` for the server (both `x86_64` and `aarch64` are published).
 - **AMD (x86_64):** Download `mlxcel-linux-x86_64-rocm.zip` for the CLI or `mlxcel-server-linux-x86_64-rocm.zip` for the server. Both require a [ROCm 10 runtime with hipRTC headers](docs/installation.md#runtime-bundle), OpenBLAS and OpenSSL 3.
 
 On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13` and the Helm chart `oci://ghcr.io/lablup/charts/mlxcel`; see [Docker](docs/docker.md) and [Kubernetes](docs/kubernetes.md).
+
+On Windows (AMD ROCm supported since 0.8; NVIDIA CUDA experimental), [build from source](#build-from-source). Platform downloads and hardware-matched launch commands are also available at [mlxcel.ai](https://www.mlxcel.ai).
 
 ### Run a model
 
 Pass a model name to `mlxcel run`. It downloads the model on first use and starts an interactive chat:
 
 ```bash
-mlxcel run Qwen3.5-0.8B-4bit
+mlxcel run gemma-4-E2B-it-qat-4bit
 ```
 
 Add `-p` for a single reply, and `-n` to limit its length:
 
 ```bash
-mlxcel run Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
+mlxcel run gemma-4-E2B-it-qat-4bit -p "Hello, world!" -n 100
 ```
 
 A model can be a name from [mlx-community](https://huggingface.co/mlx-community), a Hugging Face `owner/name` ID or a local directory. It must be an MLX SafeTensors checkpoint, not a GGUF file; see [Choosing a checkpoint](docs/choosing-a-checkpoint.md) if you only find GGUF.
@@ -55,17 +61,17 @@ A model can be a name from [mlx-community](https://huggingface.co/mlx-community)
 To check whether a model fits in memory before loading it:
 
 ```bash
-mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
+mlxcel inspect -m gemma-4-E2B-it-qat-4bit --max-tokens 32768
 ```
 
-See [Running models from the command line](docs/cli.md) for chat commands, `mlxcel generate`, reasoning output, speculative decoding and JSON memory estimates.
+See [Running models from the command line](docs/cli.md) for chat commands, `mlxcel generate`, reasoning output, speculative decoding and JSON memory estimates, and [Vision-language models](docs/vision-language-models.md) for image, video and audio inputs.
 
 ### Start a server
 
 Start an OpenAI-compatible server with one model:
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit --port 8080
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --port 8080
 ```
 
 Then send a chat request from another terminal:
@@ -73,7 +79,7 @@ Then send a chat request from another terminal:
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen3.5-0.8B-4bit","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"gemma-4-E2B-it-qat-4bit","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 To serve several models, pass a directory of checkpoints instead of `-m`. Each request selects a model by name, and `--models-max` limits how many stay loaded:
@@ -82,7 +88,7 @@ To serve several models, pass a directory of checkpoints instead of `-m`. Each r
 mlxcel-server --models-dir /srv/models --models-max 4 --port 8080
 ```
 
-`mlxcel serve` starts the same server. Before exposing it to a network, set up [API keys, CORS and HTTPS](docs/server-features.md#transport-and-access-control). See [Server features](docs/server-features.md) for routes, multi-model routing, LoRA adapters and context sizing.
+`mlxcel serve` starts the same server. Before exposing it to a network, set up [API keys, CORS and HTTPS](docs/server-features.md#transport-and-access-control). See [Server features](docs/server-features.md) for routes, multi-model routing, LoRA adapters and context sizing, and [Anthropic Messages API](docs/anthropic-messages.md) for `/v1/messages`.
 
 ### Use the WebUI or desktop app
 
@@ -97,6 +103,8 @@ Open `http://127.0.0.1:8080/webui/` and sign in with the session key printed in 
 The key gives full control over the server's models, so keep it private. See the [WebUI guide](docs/webui/user-guide.md) ([한국어](docs/webui/user-guide.ko.md)) to use your own model directory, run it as a service or allow remote access.
 
 For a desktop app with a much wider range of features, use [AI:GO](https://go.backend.ai). Beyond local chat and model management, it can run a multi-model router and AI agents.
+
+## More workloads
 
 ### Embed and rerank
 
@@ -113,17 +121,29 @@ mlxcel rerank -m BAAI/bge-reranker-v2-m3 \
 
 # Serve an embedding model alone, or a reranker beside a chat model.
 mlxcel-server -m sentence-transformers/all-MiniLM-L6-v2 --port 8080
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --reranker-model mlx-community/Qwen3-Reranker-0.6B-4bit --port 8080
 ```
 
-See [Embeddings and reranking](docs/embeddings.md) for multimodal inputs, supported families, pooling, request schemas, and side-model serving.
+See [Embeddings and reranking](docs/embeddings.md) for multimodal inputs, supported families, pooling, request schemas and side-model serving.
 
-Typed decision models (named `choice`, `score`, `bool` and `multi_label` questions answered with calibrated probabilities) are served with `--decision-model` on `POST /v1/decisions` and run offline with `mlxcel decide`; see [Typed decisions](docs/decisions.md). Ported families: LiquidAI d1-3B, Decider-2b (`decider2`), Clef / Clef-Flash (`clef`), Laya (`laya`), LiquidAI d1-omni (`d1_omni`), LiquidAI d1-2B and d1-Omni-2B on LFM3, and NVIDIA Nemotron 3.5 Decision (`nemotron_decision`).
+### Typed decisions
 
-### Tag and redact entities
+Decision models answer named `choice`, `score`, `bool` and `multi_label` questions with calibrated probabilities instead of free-form text.
 
-`mlxcel tag` runs a BIO / BIOES token classifier (BERT or XLM-RoBERTa `ForTokenClassification`) and prints the tagged spans with character offsets plus a redacted copy of the text.
+```bash
+mlxcel decide -m LiquidAI/d1-3B-MLX-8bit \
+  --state "I was charged twice, please refund one." \
+  --questions '{"refund": {"type": "bool", "instructions": "Is the customer asking for a refund?"}}'
+
+mlxcel-server --decision-model LiquidAI/d1-3B-MLX-8bit --port 8080
+```
+
+See [Typed decisions](docs/decisions.md) for `POST /v1/decisions`, supported decision families, validation rules and multimodal inputs.
+
+### Tag and extract entities
+
+`mlxcel tag` runs a BIO / BIOES token classifier and prints tagged character spans plus a redacted copy of the text; `mlxcel extract` runs span extractors that take labels per request.
 
 ```bash
 mlxcel tag -m nativ-community/rampart-mlx-fp16 --keep CITY,STATE,ZIP_CODE \
@@ -131,27 +151,33 @@ mlxcel tag -m nativ-community/rampart-mlx-fp16 --keep CITY,STATE,ZIP_CODE \
 # "redacted_text": "I'm <GIVEN_NAME> <SURNAME>, <BUILDING_NUMBER> <STREET_NAME>, Los Angeles CA 90012, <EMAIL>"
 ```
 
-See [Token classification and span extraction](docs/token-classification.md) for the pipeline, the output schema, and `mlxcel extract` for span extractors that take labels per request.
+See [Token classification and span extraction](docs/token-classification.md) for supported families, pipelines and output schemas.
 
 ### Transcribe and synthesize audio
 
 An audio-capable chat checkpoint serves transcription, a Whisper checkpoint serves transcription and translation, and a Kokoro checkpoint serves text-to-speech.
 
 ```bash
-mlxcel-server -m models/whisper-base --port 8080
-
+# Speech-to-text with Whisper (or an audio-capable chat checkpoint).
+mlxcel-server -m mlx-community/whisper-tiny-4bit --port 8080
 curl http://localhost:8080/v1/audio/transcriptions \
-  -F file=@recording.wav -F model=whisper-base
+  -F file=@recording.wav -F model=whisper-tiny-4bit
+
+# Text-to-speech with Kokoro-82M.
+mlxcel-server -m hexgrad/Kokoro-82M --port 8080
+curl -s http://localhost:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"kokoro","input":"Hello world"}' --output speech.wav
 ```
 
-A Nemotron VoiceChat checkpoint adds the full-duplex `/v1/realtime` WebSocket. See [Audio API](docs/audio-api.md) for accepted containers, model layout, request formats, streaming, and limits, and [Nemotron VoiceChat](docs/nemotron-voicechat.md#realtime-websocket-v1realtime) for the realtime protocol and its example clients.
+A Nemotron VoiceChat checkpoint adds the full-duplex `/v1/realtime` WebSocket. See [Audio API](docs/audio-api.md) for accepted containers, model layout, request formats, streaming and limits, and [Nemotron VoiceChat](docs/nemotron-voicechat.md#realtime-websocket-v1realtime) for the realtime protocol and example clients.
 
 ### Generate and edit images
 
 `mlxcel generate-image` runs a Diffusers-layout checkpoint for text-to-image generation and editing, and both server entry points serve the same models at `POST /v1/images/generations` and `POST /v1/images/edits` behind `--image-model`.
 
 ```bash
-# Generate, or edit a reference image.
+# Generate or edit a reference image using a local checkpoint directory.
 mlxcel generate-image -m models/flux2-klein -p "a watercolor fox" -o fox.png
 mlxcel generate-image -m models/flux2-klein --task edit --image fox.png -p "make it night"
 
@@ -159,7 +185,7 @@ mlxcel generate-image -m models/flux2-klein --task edit --image fox.png -p "make
 mlxcel-server --image-model models/flux2-klein --port 8080
 ```
 
-See [Image generation](docs/image-generation.md) for the registered families, per-family step and guidance defaults, the request schema, and the image-only mode.
+See [Image generation](docs/image-generation.md) for the registered families, per-family step and guidance defaults, the request schema and image-only mode.
 
 ### Generate music
 
@@ -172,46 +198,49 @@ mlxcel generate-music -m mlx-community/ACE-Music-V1-Flash-8bit \
 mlxcel-server --music-model mlx-community/ACE-Music-V1-Flash-8bit --port 8080
 ```
 
-See [Music generation](docs/music-generation.md) for the options, the request schema, and the license of the weights.
+See [Music generation](docs/music-generation.md) for the options, request schema and weight license.
 
 ### Manage downloaded models
 
 ```bash
-mlxcel list                  # name, size, and modified time
+mlxcel download mlx-community/gemma-4-E2B-it-qat-4bit
+
+mlxcel list                  # name, size and modified time
 mlxcel list --sort size      # largest first
 mlxcel list --json           # stable machine-readable array
 mlxcel list -q               # repository ids only
 mlxcel list -v               # include absolute paths
 
-mlxcel rm mlx-community/Qwen3.5-0.8B-4bit
-mlxcel rm mlx-community/Qwen3.5-0.8B-4bit --yes
+mlxcel rm mlx-community/gemma-4-E2B-it-qat-4bit
+mlxcel rm mlx-community/gemma-4-E2B-it-qat-4bit --yes
 ```
 
-Models are stored under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. `mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only HuggingFace cache is reported but not removed.
+Models are stored under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. `mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only Hugging Face cache is reported but not removed.
 
 ### Other CLI tools
 
 ```bash
-# Object or document-layout detection.
+# Object or document-layout detection (local checkpoint directories).
 mlxcel detect -m models/rt-detr-v2 -i image.jpg --format json
 mlxcel detect -m models/PP-DocLayoutV3 -i page.png --format json
+
+# Dense vision prediction (depth, matting, segmentation, 3D reconstruction).
+mlxcel predict -m models/depth-pro-2 -i photo.jpg -o out/
 
 # Inspect the hardware-specific kernel tuning matrix without profiling it.
 mlxcel tune --dry-run
 
-# Split the GLM-4.7-Flash MTP block out of the raw checkpoint into a 4-bit
-# drafter, then pair it with a glm4_moe_lite target.
-mlxcel split-mtp -m models/glm-4.7-flash-bf16 -o models/glm-4.7-flash-mtp-4bit --q-bits 4
-mlxcel generate -m models/glm-4.7-flash-4bit --draft-model models/glm-4.7-flash-mtp-4bit -p "Hello"
+# Apply load-time weight surgery from a YAML pipeline.
+mlxcel generate -m gemma-4-E2B-it-qat-4bit --surgery ./surgery.yaml -p "Hello"
 ```
 
-`mlxcel tune` can profile supported kernel tactics into the local autotune cache; set `MLXCEL_AUTOTUNE=cache` to consume recorded winners. Use `mlxcel --help` or a subcommand's `--help` for the complete flag surface.
+See [Dense prediction](docs/dense-prediction.md) for `mlxcel predict`, [Tuning profiles](docs/tuning-profiles.md) for `mlxcel tune` (including `--serving`, `--kernels` and `MLXCEL_AUTOTUNE=cache`), [Runtime model surgery](docs/model-surgery.md) for `--surgery` and [Language bias](docs/lang-bias.md) for `--lang-bias`. Use `mlxcel --help` or a subcommand's `--help` for the complete flag surface.
 
-### Build from source
+## Build from source
 
 Apple Silicon is the primary target. Linux/CUDA is supported as a secondary target. For AMD GPUs, Linux users can download prebuilt x86_64 ROCm archives tested on `gfx1151` or build from source. Windows ROCm requires a source build. Native Windows with NVIDIA CUDA is experimental. An opt-in OpenXLA/IREE backend is available as an alpha development path.
 
-Apple Silicon prerequisites are Rust, Xcode Command Line Tools, CMake, and the Metal toolchain component:
+Apple Silicon prerequisites are Rust, Xcode Command Line Tools, CMake and the Metal toolchain component:
 
 ```bash
 xcodebuild -downloadComponent MetalToolchain
@@ -228,7 +257,7 @@ cargo build --release --features cuda
 
 A CUDA container image for `linux/amd64` and `linux/arm64` builds from [`docker/Dockerfile.cuda`](docker/Dockerfile.cuda); see [Running mlxcel in Docker](docs/docker.md). Its runtime target carries NVIDIA CUDA and cuDNN libraries and the CUDA headers the kernel JIT reads, taken from NVIDIA's apt repository and distributed under the CUDA EULA and the cuDNN license as described in [NOTICE](NOTICE); they are not under mlxcel's Apache-2.0 license.
 
-Linux/AMD builds are supported and need a ROCm installation with its HIP, rocBLAS, rocWMMA, hipBLASLt, and hipRTC CMake packages:
+Linux/AMD builds are supported and need a ROCm installation with its HIP, rocBLAS, rocWMMA, hipBLASLt and hipRTC CMake packages:
 
 ```bash
 cargo build --release --features rocm
@@ -238,7 +267,7 @@ Native Windows builds with NVIDIA CUDA are experimental and single-node: run `ca
 
 Native Windows builds with AMD ROCm are supported since 0.8 and single-node: run `cargo build --release --features rocm` from the x64 Visual Studio developer prompt with `ROCM_PATH` pointing at a ROCm 10.x SDK. See [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the SDK layout and the validated configuration.
 
-A plain Linux build has no GPU feature and runs on the CPU, which is not a validated release target and is much slower. See [Installation](docs/installation.md) for the complete prerequisite, CUDA and ROCm architecture, runtime-header, and packaging matrix, and [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) for the ROCm build and validated configuration.
+A plain Linux build has no GPU feature and runs on the CPU, which is not a validated release target and is much slower. See [Installation](docs/installation.md) for the complete prerequisite, CUDA and ROCm architecture, runtime-header and packaging matrix, and [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) for the ROCm build and validated configuration.
 
 ## Performance
 
@@ -261,61 +290,86 @@ mlxcel arch
 mlxcel arch --json
 ```
 
-for the architecture catalog compiled into the current binary. The `--json` form emits the stable recipes registry snapshot used by downstream site builds and automation, including standalone runtime families such as detector-only checkpoints. [Supported models](docs/supported-models.md) maintains the family table, quantization support, distributed coverage, checkpoint qualifications, and known caveats.
+for the architecture catalog compiled into the current binary. The `--json` form emits the stable recipes registry snapshot used by downstream site builds and automation, including standalone runtime families such as detector-only checkpoints.
+
+- Browse ready-to-run model commands, memory fit and throughput rankings by hardware profile, and verified recipes at [mlxcel.ai/en/recipes](https://www.mlxcel.ai/en/recipes/) ([한국어](https://www.mlxcel.ai/ko/recipes/)).
+- See [Supported models](docs/supported-models.md) for the maintained family table, quantization support, distributed coverage, checkpoint qualifications and known caveats.
 
 ## Python
 
-The pure-Python `mlxcel` client manages a local `mlxcel serve` process or connects to an existing server, discovers the served model id, and exposes the underlying OpenAI client for the full API surface.
+The pure-Python `mlxcel` client manages a local `mlxcel serve` process or connects to an existing server, discovers the served model id and exposes the underlying OpenAI client for the full API surface.
 
 ```python
 import mlxcel
 
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     print(llm.generate("def fib(n):", max_tokens=128))
     for delta in llm.stream("Write a haiku about autumn"):
         print(delta, end="", flush=True)
 ```
 
-Install with `pip install ./python`. See [Python client](docs/python-client.md) for managed and connect modes, async use, streaming, structured output, and troubleshooting.
+Install from a repository checkout with `pip install ./python`. See [Python client](docs/python-client.md) ([한국어](docs/python-client.ko.md)) for engine provisioning, managed and connect modes, async use, streaming, structured output and troubleshooting.
 
 ## Documentation
 
-- [Server features and route map](docs/server-features.md)
-- [Bundled WebUI](docs/webui/README.md)
-- [llama-server b10621 compatibility boundary](docs/llama-server-compat.md)
+The full hosted [Manual](https://www.mlxcel.ai/en/manual/) ([한국어](https://www.mlxcel.ai/ko/manual/)), [Model Recipes](https://www.mlxcel.ai/en/recipes/) ([한국어](https://www.mlxcel.ai/ko/recipes/)) and release downloads live at [mlxcel.ai](https://www.mlxcel.ai). Standalone Markdown guides in this repository:
+
+### Getting started and CLI
+
 - [Installation and build prerequisites](docs/installation.md)
-- [Running mlxcel in Docker](docs/docker.md) and [on Kubernetes](docs/kubernetes.md)
-- [Environment variables](docs/environment-variables.md)
+- [Choosing a checkpoint](docs/choosing-a-checkpoint.md)
 - [Running models from the command line](docs/cli.md)
-- [Supported models](docs/supported-models.md)
-- [Architecture overview](docs/architecture.md)
-- [Continuous batching and disaggregated serving](docs/CONTINUOUS_BATCHING.md)
-- [Tensor and pipeline parallelism](docs/distributed.md)
+- [Bundled WebUI](docs/webui/README.md) ([user guide](docs/webui/user-guide.md), [한국어](docs/webui/user-guide.ko.md))
+- [Python client](docs/python-client.md) ([한국어](docs/python-client.ko.md))
+- [Environment variables](docs/environment-variables.md)
+
+### Serving, APIs and deployment
+
+- [Server features and route map](docs/server-features.md)
+- [Anthropic Messages API](docs/anthropic-messages.md)
 - [OpenAI Responses API](docs/responses-api.md)
+- [llama-server b10621 compatibility boundary](docs/llama-server-compat.md)
+- [Running mlxcel in Docker](docs/docker.md) ([한국어](docs/docker.ko.md)) and [on Kubernetes](docs/kubernetes.md) ([한국어](docs/kubernetes.ko.md))
+- [Continuous batching and disaggregated serving](docs/CONTINUOUS_BATCHING.md)
+- [Prompt cache: design and operator guide](docs/prompt-cache.md)
+- [Tensor and pipeline parallelism](docs/distributed.md)
+
+### Workloads and models
+
+- [Supported models](docs/supported-models.md)
+- [Vision-language models](docs/vision-language-models.md)
 - [Embeddings and reranking](docs/embeddings.md)
+- [Typed decisions](docs/decisions.md)
+- [Token classification and span extraction](docs/token-classification.md)
+- [Audio API](docs/audio-api.md) and [Nemotron VoiceChat (full-duplex speech)](docs/nemotron-voicechat.md)
 - [Image generation](docs/image-generation.md)
 - [Music generation](docs/music-generation.md)
 - [Dense prediction maps and keypoints](docs/dense-prediction.md)
-- [Audio API](docs/audio-api.md)
-- [Nemotron VoiceChat (full-duplex speech)](docs/nemotron-voicechat.md)
+- [Block-diffusion generation](docs/block-diffusion.md)
+
+### Customization, performance and internals
+
+- [Runtime model surgery (`--surgery`)](docs/model-surgery.md)
+- [LoRA adapters](docs/lora.md)
+- [Language bias (`--lang-bias`)](docs/lang-bias.md)
 - [TurboQuant KV cache](docs/turbo-kv-cache.md)
-- [Speculative-decoding acceptance](docs/speculative-acceptance.md)
-- [Adaptive MTP policy API](docs/mtp-policy-api.md)
+- [Tuning profiles](docs/tuning-profiles.md)
+- [Speculative-decoding acceptance](docs/speculative-acceptance.md) and [Adaptive MTP policy API](docs/mtp-policy-api.md)
 - [Benchmarks and methodology](docs/benchmarks.md)
-- [Python client](docs/python-client.md)
+- [Architecture overview](docs/architecture.md)
 - [Adding a new model](docs/adding-models.md)
 
-The [documentation index](docs/README.md) lists design notes, benchmark records, and specialized implementation guides that do not need to live in this README.
+The [documentation index](docs/README.md) lists design notes, benchmark records and specialized implementation guides that do not need to live in this README.
 
 ## Contributing
 
-Issues and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the contributor workflow, local quality gates, and commit conventions. For larger changes, open an issue first so the scope and validation plan can be discussed.
+Issues and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the contributor workflow, local quality gates and commit conventions. For larger changes, open an issue first so the scope and validation plan can be discussed.
 
 For security vulnerabilities, see [`SECURITY.md`](SECURITY.md); do not file them as public issues.
 
 ## Contributors
 
-mlxcel is built by the people who file issues, send pull requests, and re-run the benchmarks on their own hardware. Thank you.
+mlxcel is built by the people who file issues, send pull requests and re-run the benchmarks on their own hardware. Thank you.
 
 <a href="https://github.com/lablup/mlxcel/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=lablup/mlxcel" alt="Contributors to lablup/mlxcel" />
@@ -331,12 +385,12 @@ Apache License 2.0 unless otherwise noted. See [LICENSE](LICENSE). Third-party a
 
 - [MLX](https://github.com/ml-explore/mlx), Copyright © 2023 Apple Inc., licensed under the MIT License, provides the runtime and source adapted for mlxcel's fused xIELU `expm1f` routine. See [NOTICE](NOTICE).
 - [NripeshN/mlx](https://github.com/NripeshN/mlx), whose `rocm-support` branch is the AMD GPU (ROCm/HIP) MLX backend vendored as the ROCm part of mlxcelverse, under the MIT License. See [NOTICE](NOTICE).
-- [mlx-lm](https://github.com/ml-explore/mlx-lm), [mlx-vlm](https://github.com/Blaizzy/mlx-vlm), and [mlx-audio](https://github.com/Blaizzy/mlx-audio), whose model coverage and behavior mlxcel ports and mirrors. See [NOTICE](NOTICE).
+- [mlx-lm](https://github.com/ml-explore/mlx-lm), [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) and [mlx-audio](https://github.com/Blaizzy/mlx-audio), whose model coverage and behavior mlxcel ports and mirrors. See [NOTICE](NOTICE).
 - [MLX Community](https://huggingface.co/mlx-community), pre-converted MLX checkpoints.
 - [turboquant_plus](https://github.com/TheTom/turboquant_plus), whose TurboQuant KV-cache algorithms are ported under Apache-2.0. See [NOTICE](NOTICE).
 - [backend.ai-go](https://github.com/lablup/backend.ai-go), source of the WebUI theme tokens (Apache-2.0). See [NOTICE](NOTICE).
 - [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3), whose tiktoken pre-tokenization pattern and XTML chat grammar are reimplemented in Rust under the Kimi K3 License. See [NOTICE](NOTICE).
 - [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), whose tiktoken pre-tokenization pattern, 276-slot control-token block and chat template are reimplemented or bundled in Rust under the Apache License 2.0, Copyright 2026 Alibaba Cloud. See [NOTICE](NOTICE).
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer), whose paged-attention, split-KV, cascade state-merge, and sampling designs inform mlxcel's serving kernels.
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer), whose paged-attention, split-KV, cascade state-merge and sampling designs inform mlxcel's serving kernels.
 - [CCCL](https://github.com/NVIDIA/cccl) (Apache-2.0 with LLVM exceptions) and [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), whose headers the Linux CUDA archives and container image bundle for the runtime kernel JIT. See [NOTICE](NOTICE).
 - [IREE](https://github.com/iree-org/iree) and [StableHLO](https://github.com/openxla/stablehlo), the runtime and graph format behind the alpha OpenXLA backend: mlxcel emits StableHLO, `iree-compile` lowers it, and the IREE runtime executes it under the opt-in `xla-iree` build. See [NOTICE](NOTICE).
