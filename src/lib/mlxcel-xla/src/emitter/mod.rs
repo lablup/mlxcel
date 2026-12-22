@@ -216,6 +216,8 @@ pub use gemma3n_qmv::{
     run_sdpa_vector_context_diagnostic_probe as run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
 #[allow(unused_imports)]
+pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
+#[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
 #[allow(unused_imports)]
 pub(crate) use phi4_audio::{
@@ -225,8 +227,8 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    resolve_header_tensor,
+    HeaderEntry, XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
+    header_tensor, parse_quantization, resolve_header_tensor,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -296,7 +298,7 @@ pub(crate) use model::{
     emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
     emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    emit_ssm_probe, emit_ssm_probe_with, graph_weight_shapes, mrope_axis_selector,
     validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]

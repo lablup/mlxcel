@@ -55,6 +55,11 @@ mod cache_dir;
 mod checkpoint_root;
 #[cfg(feature = "iree")]
 mod checkpoint_shards;
+// The tensor-shape check the loader runs before it widens anything (#4272).
+// Pure Rust, so its tests run without an IREE distribution.
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod checkpoint_shapes;
 mod context;
 #[cfg(any(feature = "diagnostics", test))]
 mod diagnostic_flags;

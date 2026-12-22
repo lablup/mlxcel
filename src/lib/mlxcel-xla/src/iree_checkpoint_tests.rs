@@ -237,3 +237,153 @@ fn dtype_probe_follows_the_resolved_checkpoint_root() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Load `dir` as `c` through the upload, counting the weights that reach it.
+fn upload_count(dir: &Path, c: &Config) -> (Result<(), String>, usize) {
+    let mut uploaded = 0;
+    let result = upload_weights_with_sink(
+        dir,
+        &RuntimeConfig::Dense(Box::new(c.clone())),
+        false,
+        c.projection_layout,
+        |_, _, _, _, _| {
+            uploaded += 1;
+            Ok(())
+        },
+    );
+    (result, uploaded)
+}
+
+/// A tensor whose header disagrees with the config is refused before any
+/// tensor is read: the bad one is visited last, and nothing was uploaded
+/// (issue #4272).
+#[test]
+fn a_mismatched_tensor_is_refused_before_anything_is_uploaded() {
+    let c = tiny_quantized_llama();
+    let dir = temp_dir("shape-mismatch");
+    let path = dir.join("model.safetensors");
+    let mut tensors = tiny_tensors(&c, F16_HALF);
+    write_shard(&path, &tensors);
+    let weights = weight_specs(&c).len();
+    assert_eq!(upload_count(&dir, &c), (Ok(()), weights));
+
+    let last = tensors.iter().map(|(name, ..)| name).max().unwrap().clone();
+    assert_eq!(last, "model.norm.weight");
+    let bad = tensors.iter_mut().find(|(name, ..)| *name == last).unwrap();
+    bad.2 = vec![2 * c.hidden];
+    bad.3 = 1.0f32.to_le_bytes().repeat(2 * c.hidden);
+    write_shard(&path, &tensors);
+    assert_eq!(
+        upload_count(&dir, &c),
+        (
+            Err(
+                "checkpoint tensor model.norm.weight has shape [64], config.json implies [32]"
+                    .to_string()
+            ),
+            0
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The model check keeps every weight as f32, so a config whose total exceeds
+/// host memory is refused before the checkpoint is opened (issue #4272).
+#[test]
+fn the_model_check_refuses_weights_that_exceed_host_memory() {
+    let mut c = tiny_quantized_llama();
+    let missing = Path::new("/nonexistent/model-check");
+    let error = load_host_weights_with_host(missing, &c, false, Some(16)).err();
+    let error = error.expect("a 16-byte host cannot hold the weights");
+    assert!(error.contains("every weight as f32"), "{error}");
+    assert!(!error.contains("nonexistent"), "{error}");
+
+    let dir = temp_dir("model-check-host");
+    write_shard(&dir.join("model.safetensors"), &tiny_tensors(&c, F16_HALF));
+    for layout in [ProjectionLayout::OutIn, ProjectionLayout::InOut] {
+        c.projection_layout = layout;
+        let loaded = load_host_weights_with_host(&dir, &c, false, None).unwrap();
+        let bytes: u128 = loaded
+            .iter()
+            .map(|(_, shape)| 4 * shape.iter().product::<usize>() as u128)
+            .sum();
+        // The limit is exactly what the load keeps.
+        assert!(load_host_weights_with_host(&dir, &c, false, Some(bytes)).is_ok());
+        assert!(load_host_weights_with_host(&dir, &c, false, Some(bytes - 1)).is_err());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What the sweep found for one checkpoint directory.
+enum Swept {
+    Checked,
+    Skipped(String),
+    Refused(String),
+}
+
+/// Read the config of `dir`, resolve its names and check its shapes, as the
+/// upload does, from headers alone.
+fn sweep_one(dir: &Path) -> Swept {
+    let resolved = || -> Result<Result<(), String>, String> {
+        let cfg = RuntimeConfig::from_json(dir, 512)?;
+        let names: Vec<String> = cfg
+            .weight_specs()
+            .iter()
+            .map(|spec| spec.tensor_name().to_string())
+            .collect();
+        let (paths, family) = language_shard_paths(dir, &cfg, &names)?;
+        let maps = map_shards(&paths)?;
+        let shards = Shards::new(&paths, &maps)?;
+        let checkpoint = resolve_checkpoint_names(&cfg, &shards, &names, family)?;
+        Ok(check_checkpoint_shapes(&cfg, &shards, &names, &checkpoint))
+    };
+    match resolved() {
+        Ok(Ok(())) => Swept::Checked,
+        Ok(Err(error)) => Swept::Refused(error),
+        Err(reason) => Swept::Skipped(reason),
+    }
+}
+
+/// Run the check over every checkpoint directory under
+/// `MLXCEL_XLA_SHAPE_SWEEP_DIR` and refuse none (issue #4272).
+#[test]
+#[ignore = "needs a directory of real checkpoints in MLXCEL_XLA_SHAPE_SWEEP_DIR"]
+fn shape_sweep_refuses_no_real_checkpoint() {
+    let root = std::env::var_os("MLXCEL_XLA_SHAPE_SWEEP_DIR")
+        .map(PathBuf::from)
+        .expect("MLXCEL_XLA_SHAPE_SWEEP_DIR names a directory of checkpoints");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("config.json").is_file())
+        .collect();
+    dirs.sort();
+    let (mut checked, mut skipped, mut refused) = (0, 0, Vec::new());
+    for dir in &dirs {
+        let name = dir.file_name().unwrap().to_string_lossy();
+        match sweep_one(dir) {
+            Swept::Checked => {
+                checked += 1;
+                println!("checked {name}");
+            }
+            Swept::Skipped(reason) => {
+                skipped += 1;
+                println!("skipped {name}: {reason}");
+            }
+            Swept::Refused(error) => {
+                println!("refused {name}: {error}");
+                refused.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    println!(
+        "{} directories: {checked} checked, {skipped} skipped, {} refused",
+        dirs.len(),
+        refused.len()
+    );
+    assert!(
+        checked > 0,
+        "no checkpoint under {} was checked",
+        root.display()
+    );
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}

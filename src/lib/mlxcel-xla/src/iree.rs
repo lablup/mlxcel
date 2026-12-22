@@ -58,8 +58,8 @@ use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, Gemma3nWeightSpec, LlavaVisionConfig, Precision,
-    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, Precision, ProjectionLayout,
+    QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
     check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
@@ -90,6 +90,7 @@ use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3
 // and the #500 MoE expert bank (the stacked `switch_mlp` weights, dequantized with
 // `dequantize_affine_stacked`, called per tensor spec from `iree_quant_load`).
 // Both are pure-Rust and unit-tested without `iree`.
+use crate::checkpoint_shapes::whole_graph_shape;
 use crate::weights::{
     QuantPart, WeightSpec, bf16_to_f32, f16_to_f32, f32_le_to_f32, pack_f16, slice_rows,
     transpose_projection, weight_specs,
@@ -1116,11 +1117,25 @@ impl RuntimeConfig {
             Self::Dense(config) => weight_specs(config),
             Self::Gemma3n(config) => gemma3n_weight_specs(config)
                 .into_iter()
-                .map(|spec| match spec {
-                    Gemma3nWeightSpec::Tensor(name) => WeightSpec::Whole(name),
-                    Gemma3nWeightSpec::Projection(name) => WeightSpec::Proj(name),
-                })
+                .map(Into::into)
                 .collect(),
+        }
+    }
+
+    /// Every weight the loader reads with its logical checkpoint shape, from
+    /// the graph's argument declarations (issue #4272).
+    fn graph_weight_shapes(&self) -> Result<Vec<(WeightSpec, Vec<usize>)>, String> {
+        match self {
+            Self::Dense(config) => crate::emitter::graph_weight_shapes(config),
+            Self::Gemma3n(config) => crate::emitter::gemma3n_graph_weight_shapes(config),
+        }
+    }
+
+    /// The routed expert count a per-expert checkpoint must match.
+    fn experts(&self) -> Option<usize> {
+        match self {
+            Self::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
+            Self::Gemma3n(_) => None,
         }
     }
 
@@ -2651,6 +2666,88 @@ mod checkpoint_name_tests {
     }
 }
 
+/// The shard files `cfg`'s language weights `names` are read from, and their
+/// checkpoint names when the family has its own resolver (Gemma3n, Molmo2).
+fn language_shard_paths(
+    model_dir: &Path,
+    cfg: &RuntimeConfig,
+    names: &[String],
+) -> Result<(Vec<PathBuf>, Option<Vec<String>>), String> {
+    let (family_paths, family_names) = match cfg {
+        RuntimeConfig::Gemma3n(_) => {
+            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, names)?;
+            let checkpoint = names
+                .iter()
+                .map(|name| checkpoint_tensor_name(Some(scheme), name))
+                .collect::<Result<Vec<_>, _>>()?;
+            (paths, Some(checkpoint))
+        }
+        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
+            resolve_molmo2_weight_sources(model_dir, names)?,
+            Some(
+                names
+                    .iter()
+                    .map(|n| language_model_tensor_name(n))
+                    .collect(),
+            ),
+        ),
+        RuntimeConfig::Dense(_) => (Vec::new(), None),
+    };
+    Ok((
+        checkpoint_shard_paths(model_dir, &family_paths)?,
+        family_names,
+    ))
+}
+
+/// The checkpoint name of each of `cfg`'s language weights `names`:
+/// `family_names` when [`language_shard_paths`] resolved them, else the dense
+/// resolution over `shards`.
+fn resolve_checkpoint_names(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    family_names: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    match (family_names, cfg) {
+        (Some(names), _) => Ok(names),
+        (None, RuntimeConfig::Dense(config)) => {
+            let root =
+                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                    shards.has(n)
+                })?;
+            resolve_dense_checkpoint_names(shards, names, root, cfg.experts())
+        }
+        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
+    }
+}
+
+/// Compare the header shape of every language weight with the shape `cfg`'s
+/// graph declares for it ([`crate::checkpoint_shapes`], issue #4272).
+/// `checkpoint_names` holds the resolved name of each of `names`.
+fn check_checkpoint_shapes(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    checkpoint_names: &[String],
+) -> Result<(), String> {
+    let resolved: std::collections::HashMap<&str, &str> = names
+        .iter()
+        .map(String::as_str)
+        .zip(checkpoint_names.iter().map(String::as_str))
+        .collect();
+    let experts = cfg.experts();
+    crate::checkpoint_shapes::check_weight_shapes(
+        &cfg.graph_weight_shapes()?,
+        cfg.quantization().as_ref(),
+        &resolved,
+        &|name| {
+            Ok(shards
+                .header_or_restack(name, experts)?
+                .map(|(dtype, shape)| (format!("{dtype:?}"), shape)))
+        },
+    )
+}
+
 /// Load the weights bf16 -> f32 in the emitter's arg order, returning the owned
 /// f32 buffers (kept alive until the shim copies them) plus the flat (ptr, rank,
 /// dims) arrays the C ABI takes. `cfg` fixes the layer count and weight order.
@@ -2705,44 +2802,14 @@ where
     // Resolve every graph weight to its checkpoint name first, then read each
     // tensor and its quantization companions by name from whichever shard
     // stores it (#4191): companions are not always in their weight's shard.
-    let (family_paths, family_names) = match cfg {
-        RuntimeConfig::Gemma3n(_) => {
-            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, &names)?;
-            let checkpoint = names
-                .iter()
-                .map(|name| checkpoint_tensor_name(Some(scheme), name))
-                .collect::<Result<Vec<_>, _>>()?;
-            (paths, Some(checkpoint))
-        }
-        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
-            resolve_molmo2_weight_sources(model_dir, &names)?,
-            Some(
-                names
-                    .iter()
-                    .map(|n| language_model_tensor_name(n))
-                    .collect(),
-            ),
-        ),
-        RuntimeConfig::Dense(_) => (Vec::new(), None),
-    };
-    let shard_paths = checkpoint_shard_paths(model_dir, &family_paths)?;
+    let (shard_paths, family_names) = language_shard_paths(model_dir, cfg, &names)?;
     let shard_maps = crate::checkpoint_shards::map_shards(&shard_paths)?;
     let shards = crate::checkpoint_shards::Shards::new(&shard_paths, &shard_maps)?;
-    let experts = match cfg {
-        RuntimeConfig::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
-        RuntimeConfig::Gemma3n(_) => None,
-    };
-    let checkpoint_names = match (family_names, cfg) {
-        (Some(names), _) => names,
-        (None, RuntimeConfig::Dense(config)) => {
-            let root =
-                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
-                    shards.has(n)
-                })?;
-            resolve_dense_checkpoint_names(&shards, &names, root, experts)?
-        }
-        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
-    };
+    let experts = cfg.experts();
+    let checkpoint_names = resolve_checkpoint_names(cfg, &shards, &names, family_names)?;
+    // Headers only: a tensor whose shape disagrees with the config is refused
+    // before any tensor is restacked, widened or uploaded (#4272).
+    check_checkpoint_shapes(cfg, &shards, &names, &checkpoint_names)?;
 
     // Group weight indices by checkpoint tensor so a fused tensor (`qkv_proj`,
     // `gate_up_proj`, `att_proj`, `ff_proj`) is dequantized once per layer
@@ -3058,47 +3125,6 @@ where
 #[path = "iree_checkpoint_tests.rs"]
 mod checkpoint_layout_tests;
 
-/// The shape a whole-tensor weight is declared with in the graph. MLX
-/// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph
-/// declares torch's `[C, 1, K]` (issue #3338); both are the same row-major
-/// bytes, so only the dims change. Falcon-H1 and Jamba name the same conv
-/// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806); their
-/// checkpoint checks accept both layouts too. Kimi Linear's short convs are
-/// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
-fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
-    // Qwen3-Next / Qwen3.5 name their gated-delta conv `linear_attn.conv1d`
-    // (#4191). The orientation is the shared shape rule the MLX sanitize reads.
-    let depthwise_conv = name.ends_with("mixer.conv1d.weight")
-        || name.ends_with("mamba.conv1d.weight")
-        || name.ends_with("linear_attn.conv1d.weight")
-        // LFM2's short conv (issue #4200). The leading `.` keeps Kimi
-        // Linear's `q_conv.conv.weight` (declared `[C, K, 1]`) out.
-        || name.ends_with(".conv.conv.weight")
-        || name.ends_with("temporal_block.conv_1d.weight");
-    match shape {
-        [channels, kernel, 1]
-            if depthwise_conv
-                && *kernel > 1
-                && mlxcel_model_spec::layout::depthwise_conv_orientation(shape)
-                    == Some(mlxcel_model_spec::layout::ConvOrientation::Mlx) =>
-        {
-            vec![*channels, 1, *kernel]
-        }
-        // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
-        // export (issue #3355) while the graph declares a rank-1 `[hidden]`;
-        // the rows are the same contiguous bytes.
-        [1, 1, width]
-            if name.starts_with("model.layers.")
-                && name.rsplit_once(".attn.").is_some_and(|(_, t)| {
-                    matches!(t, "x_r" | "x_w" | "x_k" | "x_v" | "x_a" | "x_g")
-                }) =>
-        {
-            vec![*width]
-        }
-        _ => shape.to_vec(),
-    }
-}
-
 /// One host weight read by [`load_host_weights`].
 pub(crate) enum HostWeight {
     F32(Vec<f32>),
@@ -3110,13 +3136,41 @@ pub(crate) enum HostWeight {
 /// order, with their graph shapes, through the same loader the runtime uploads
 /// from: the config's projection layout, and f16 projections when
 /// `resident_f16` (the runtime's rule for an f16 graph). The SSM model check
-/// (issue #3338) feeds these to the auxiliary module.
+/// (issue #3338) feeds these to the auxiliary module. All of them stay in host
+/// memory at once, so a config whose weights exceed it as f32 is refused first.
 pub(crate) fn load_host_weights(
     model_dir: &Path,
     cfg: &Config,
     resident_f16: bool,
 ) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
+    load_host_weights_with_host(
+        model_dir,
+        cfg,
+        resident_f16,
+        packed_experts::host_total_memory_bytes(),
+    )
+}
+
+/// [`load_host_weights`] with the host's physical memory passed in (`None` when
+/// unknown, which keeps loading), so unit tests cover the refusal.
+fn load_host_weights_with_host(
+    model_dir: &Path,
+    cfg: &Config,
+    resident_f16: bool,
+    host_bytes: Option<u128>,
+) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
     let runtime = RuntimeConfig::Dense(Box::new(cfg.clone()));
+    let shapes = runtime.graph_weight_shapes()?;
+    // An `InOut` graph reads a tied embedding (the first weight) a second time,
+    // as its transposed head.
+    let tied_head = cfg.tie_word_embeddings && cfg.projection_layout == ProjectionLayout::InOut;
+    let head = &shapes[..usize::from(tied_head)];
+    packed_experts::refuse_unfittable_f32_bank(
+        &packed_experts::F32BankReason::ModelCheck,
+        crate::checkpoint_shapes::f32_bytes(&shapes)
+            .saturating_add(crate::checkpoint_shapes::f32_bytes(head)),
+        host_bytes,
+    )?;
     let mut slots: Vec<Option<(HostWeight, Vec<usize>)>> =
         (0..runtime.weight_specs().len()).map(|_| None).collect();
     upload_weights_with_sink(
@@ -5265,44 +5319,6 @@ impl Drop for IreeRaggedLlama {
             // Safety: ctx was produced by create_ctx and not freed yet.
             unsafe { xla_llama_free(self.ctx) };
             self.ctx = std::ptr::null_mut();
-        }
-    }
-}
-
-#[cfg(test)]
-mod whole_graph_shape_tests {
-    use super::whole_graph_shape;
-
-    /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
-    /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
-    /// accepts it: Mamba2 / Nemotron-H `mixer.conv1d`, Falcon-H1 / Jamba
-    /// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806;
-    /// before, a Falcon-H1 mlx-lm conversion failed the prefill's `1792x1x4`
-    /// input assertion, and the RecurrentGemma name was not remapped either),
-    /// and the Qwen3-Next / Qwen3.5 gated-delta `linear_attn.conv1d`, whose
-    /// checkpoint check accepts the MLX layout since #4191.
-    #[test]
-    fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
-        for name in [
-            "backbone.layers.0.mixer.conv1d.weight",
-            "model.layers.3.mamba.conv1d.weight",
-            "model.layers.1.temporal_block.conv_1d.weight",
-            "model.layers.0.linear_attn.conv1d.weight",
-            "model.layers.0.conv.conv.weight",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
-            assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
-            // K = 1 is already both layouts.
-            assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
-        }
-        // Other tensors keep their checkpoint dims: a projection, and Kimi
-        // Linear's short conv, whose graph declares the MLX `[C, K, 1]` itself.
-        for name in [
-            "model.layers.0.mamba.in_proj.weight",
-            "model.layers.0.self_attn.q_conv.conv.weight",
-            "model.layers.1.temporal_block.conv_1d.bias",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 4, 1], "{name}");
         }
     }
 }
