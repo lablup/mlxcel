@@ -842,7 +842,8 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
             vlm.text_model.mtp_exactness_allows(block_size)
         }
         // Qwen3.8-Flash-Next (`qwen4_exp`, #2880) paired with the native
-        // `qwen4_exp_mtp` head: Metal plus the measured block-vs-chain probe.
+        // `qwen4_exp_mtp` head: the measured block-vs-chain probe on every
+        // backend (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         // Inkling (issue #1549): admitted unconditionally before, which on
         // Apple GPU generation 15+ served temperature-0 streams that differed
@@ -1343,15 +1344,8 @@ fn run_mtp_burst(
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
         // Qwen3.8-Flash-Next (#2880) pairs with the native `qwen4_exp_mtp`
         // head; the wrapper exposes the text backbone's embed_tokens and
-        // lm_head. Metal-only for the same kind of reason as Qwen 3.5.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            tracing::warn!(
-                "MTP speculative dispatch declined: Qwen4-Exp MTP requires the Metal \
-                 backend (its temperature-0 exactness rests on the Metal precise \
-                 gated-delta kernel); falling back to classic decode"
-            );
-            return Err(BurstOutcome::DeclineToClassic);
-        }
+        // lm_head. Every backend: the block-vs-chain probe below gates it per
+        // block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,

@@ -2398,14 +2398,9 @@ fn run_prompt_lookup(
     // has to be byte-identical to the chain for the same reason an MTP block
     // does, and the same gate decides it (the widest block a round can run):
     // on GPU generation 15+ the probe fails under `qmv_wide` and passes once
-    // the gate switches it off for the process.
-    if matches!(model, mlxcel::LoadedModel::Qwen4ExpVLM(_)) && !mlxcel_core::metal_is_available() {
-        anyhow::bail!(
-            "--prompt-lookup requires the Metal backend on Qwen4-Exp: its temperature-0 \
-             exactness rests on the Metal precise gated-delta kernel, whose block and chain \
-             arithmetic agree; the ops fallback's does not."
-        );
-    }
+    // the gate switches it off for the process. On CUDA the verify block and
+    // the rollback replay take the chain-parity gated-delta route (#4228), so
+    // the probe decides there too.
     if let mlxcel::LoadedModel::Qwen4ExpVLM(vlm) = model
         && !vlm.text_model.mtp_exactness_allows(config.max_draft + 1)
     {
@@ -2799,11 +2794,9 @@ fn run_offline_mtp(
     }
 
     // Qwen3.8-Flash-Next (`qwen4_exp`, #2880): the same single call the
-    // server's `mtp_capable_target` makes. Metal is a precondition of its
-    // exactness too (the float32-state gated-delta kernel), and the measured
-    // block-vs-chain probe decides the rest.
+    // server's `mtp_capable_target` makes. The measured block-vs-chain probe
+    // decides on every backend (#4228).
     if let LoadedModel::Qwen4ExpVLM(vlm) = model
-        && mlxcel_core::metal_is_available()
         && !vlm.text_model.mtp_exactness_allows(block_size)
     {
         return Err(anyhow!(
@@ -2935,17 +2928,8 @@ fn run_offline_mtp(
         }
         LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => qwen as &dyn LanguageModel,
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
-        // Qwen3.8-Flash-Next (#2880): Metal-only for the same kind of reason
-        // as Qwen 3.5, the float32-state gated-delta kernel that makes a
-        // verify block agree with the single-token chain.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            return Err(anyhow!(
-                "Qwen4-Exp MTP speculative decoding requires the Metal backend: its \
-                 temperature-0 exactness rests on the Metal precise gated-delta kernel, \
-                 whose block and chain arithmetic agree; the ops fallback's does not. Omit \
-                 --draft-model to run classic decode."
-            ));
-        }
+        // Qwen3.8-Flash-Next (#2880): every backend; the block-vs-chain probe
+        // in `run_offline_mtp` gates it per block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,

@@ -23,12 +23,26 @@ use mlxcel_core::utils::silu;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 
-use crate::models::gated_delta::{GatedDeltaCache, gated_delta_update_precise};
+use crate::models::gated_delta::{
+    GatedDeltaCache, GatedDeltaOptions, gated_delta_update_chain_parity_with_options,
+    gated_delta_update_precise,
+};
 
 use super::config::ResolvedQwen4ExpConfig;
 use super::norm::GatedOutputNorm;
 use super::rollback::GdnBlockCapture;
 use super::shapes;
+
+/// Options for the speculative verify and rollback-replay recurrence: the
+/// float32 state policy of [`gated_delta_update_precise`] on the chain-parity
+/// route. The defaults give the same `beta = sigmoid(b)` and unbounded gate
+/// as the precise entry, so Metal (where the precise kernel wins first) is
+/// unchanged.
+const PRECISE_CHAIN_PARITY: GatedDeltaOptions = GatedDeltaOptions {
+    preserve_precision: true,
+    lower_bound: None,
+    beta_scale: 1.0,
+};
 
 /// `x * rsqrt(sum(x^2) + 1e-6)` over the last axis, rounding to the input
 /// dtype after every op as upstream does.
@@ -332,17 +346,39 @@ impl Qwen4ExpGatedDeltaNet {
                 conv_input: mlxcel_core::copy(&conv_input),
             });
         }
-        let (out, new_state) = gated_delta_update_precise(
-            &q,
-            &k,
-            &v,
-            &a,
-            &b_proj,
-            &self.a_log,
-            &self.dt_bias,
-            state.as_deref(),
-            None,
-        );
+        // A decode-equivalent (speculative verify) block must equal the
+        // single-token chain bit for bit. The precise Metal kernel already
+        // gives a block the per-step rounding of single steps; on the ops
+        // fallback only the chain-parity route runs a block of at most
+        // `CHAIN_PARITY_SEQUENTIAL_MAX_T` rows as those same precise single
+        // steps instead of the chunked scan (issue #4228). Prefill keeps the
+        // precise entry and its chunked scan.
+        let (out, new_state) = if decode_equivalent {
+            gated_delta_update_chain_parity_with_options(
+                &q,
+                &k,
+                &v,
+                &a,
+                &b_proj,
+                &self.a_log,
+                &self.dt_bias,
+                state.as_deref(),
+                None,
+                PRECISE_CHAIN_PARITY,
+            )
+        } else {
+            gated_delta_update_precise(
+                &q,
+                &k,
+                &v,
+                &a,
+                &b_proj,
+                &self.a_log,
+                &self.dt_bias,
+                state.as_deref(),
+                None,
+            )
+        };
         super::trace::record("gdn y", &out);
         if let Some(c) = cache {
             c.state_cache = Some(new_state);
@@ -359,11 +395,11 @@ impl Qwen4ExpGatedDeltaNet {
     /// describes, dropping `trim = appended - keep` positions (issue #2880).
     ///
     /// The recurrence is replayed from the captured initial state over the
-    /// accepted rows through the same `gated_delta_update_precise` the
-    /// forward ran, so the replayed state is the state a forward of exactly
-    /// those rows would have left (the float32 state makes a `T = keep` block
-    /// and `keep` single steps agree on Metal, which the MTP exactness probe
-    /// measures per checkpoint). The convolution window is the `kernel - 1`
+    /// accepted rows through the same chain-parity route the verify forward
+    /// ran, so the replayed state is the state `keep` single steps would have
+    /// left (the float32 state and the chain-parity route make a `T = keep`
+    /// block and `keep` single steps agree on Metal and on the ops fallback,
+    /// which the MTP exactness probe measures per checkpoint). The convolution window is the `kernel - 1`
     /// rows of the captured input that end at the last kept position.
     pub(crate) fn rollback(
         &self,
@@ -385,7 +421,7 @@ impl Qwen4ExpGatedDeltaNet {
                 stop[1] = keep;
                 mlxcel_core::slice(x, &vec![0; shape.len()], &stop)
             };
-            let (_, state) = gated_delta_update_precise(
+            let (_, state) = gated_delta_update_chain_parity_with_options(
                 &rows(&capture.q),
                 &rows(&capture.k),
                 &rows(&capture.v),
@@ -395,6 +431,7 @@ impl Qwen4ExpGatedDeltaNet {
                 &self.dt_bias,
                 capture.init_state.as_deref(),
                 None,
+                PRECISE_CHAIN_PARITY,
             );
             Some(state)
         };

@@ -1348,24 +1348,23 @@ impl Qwen4ExpModel {
 
     /// Whether MTP may engage on this checkpoint at `block_size`.
     ///
-    /// Metal first: the GatedDeltaNet state is float32 end to end, so the
-    /// precise Metal kernel gives a `T = K` block the same per-step rounding
-    /// as `K` single steps, while the ops fallback runs a block through the
-    /// chunked scan and a step through the fused single step, which do not
-    /// agree bit for bit. Then [`Self::probe_block_chain_exactness`] measures
-    /// everything else in the forward (the `M = 1` versus `M = K` kernel
-    /// dispatch of every quantized projection), memoized per (model, width)
-    /// through [`mtp_exactness_gate`], which also owns the decline log and
-    /// the `MLXCEL_MTP_ALLOW_INEXACT` override.
+    /// The GatedDeltaNet state is float32 end to end. On Metal the precise
+    /// kernel gives a `T = K` block the same per-step rounding as `K` single
+    /// steps; on the ops fallback (CUDA, CPU) the verify block and the
+    /// rollback replay take the chain-parity route, which runs a block of at
+    /// most `CHAIN_PARITY_SEQUENTIAL_MAX_T` rows as those same precise single
+    /// steps (a wider block takes the chunked scan, and the probe declines
+    /// that width without measuring). [`Self::probe_block_chain_exactness`] measures the whole forward
+    /// on every backend (the `M = 1` versus `M = K` kernel dispatch of every
+    /// quantized projection included), memoized per (model, width) through
+    /// [`mtp_exactness_gate`], which also owns the decline log and the
+    /// `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
     /// `run_offline_mtp` gate, and the server DFlash target
     /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`), whose
     /// verify block is this forward plus side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
-        if !mlxcel_core::metal_is_available() {
-            return false;
-        }
         let key = ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.config.raw.hidden_size as u32,
@@ -1393,6 +1392,18 @@ impl Qwen4ExpModel {
     ) -> BlockChainExactness {
         if block_size < 2 {
             return BlockChainExactness::NotRun("block width below 2 drafts nothing");
+        }
+        if !mlxcel_core::gated_delta_kernel_available()
+            && block_size > crate::models::gated_delta::CHAIN_PARITY_SEQUENTIAL_MAX_T
+        {
+            // Off Metal a block this wide runs the GatedDeltaNet chunked scan,
+            // which is not bit-identical to the single-step chain (#4228).
+            // Decline by dispatch rather than hope the synthetic draws expose
+            // a float32-ulp state difference through the bf16 logits.
+            return BlockChainExactness::NotRun(
+                "a verify block wider than the GatedDeltaNet chain-parity limit runs the \
+                 chunked scan off Metal",
+            );
         }
         let vocab = self.config.raw.vocab_size;
         if vocab < 3 {
