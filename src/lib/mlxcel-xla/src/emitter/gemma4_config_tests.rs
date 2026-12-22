@@ -163,8 +163,8 @@ fn wrapper_quantization_reaches_the_decoder() {
     let c = parse(&config);
     assert!(c.quantization.is_some(), "root quantization is read");
     assert!(
-        !c.supports_packed_quant(),
-        "a K=V layer has no value projection for the packed dispatch"
+        c.supports_packed_quant(),
+        "a K=V layer reads its packed key projection as the value"
     );
 }
 

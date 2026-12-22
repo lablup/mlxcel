@@ -16,6 +16,7 @@
 
 use super::builder::{Builder, Val};
 use super::gemma3n::Gemma3nConfig;
+use super::moe::StoredWeight;
 use super::ple::{self, PleGateWeights, PleHeadDims, PleHeadWeights, PleOps};
 use super::rope::{plain_inv_freq_with_base, rope_tables_from_inv};
 use crate::weights::round_bf16_f32;
@@ -401,7 +402,7 @@ pub(super) fn dense_ple_input_head(
         tokens,
         embeddings,
         &PleHeadWeights {
-            token_table: token_ple_weight,
+            token_table: &StoredWeight::Dense(token_ple_weight.clone()),
             projection: projection_weight,
             projection_norm: projection_norm_weight,
         },
