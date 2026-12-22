@@ -225,6 +225,96 @@ fn gemma3n_cuda_decode_compiles() {
     }
 }
 
+/// issue #4234: a decode with per-layer input embeddings drops aggressive
+/// fusion at every row count; the dense Gemma 4 table without them keeps it.
+#[test]
+fn per_layer_input_decode_drops_aggressive_fusion() {
+    let runtime = |text: &str| {
+        RuntimeConfig::Dense(Box::new(
+            Config::from_json_str(text)
+                .unwrap()
+                .with_context_capacity(16)
+                .unwrap(),
+        ))
+    };
+    let e2b = runtime(include_str!("../assets/gemma4-e2b-tiny/config.json"));
+    let dense = runtime(include_str!("../assets/gemma4/config.json"));
+    let flags = target_flags("cuda").unwrap();
+    for rows in [1, 4] {
+        let decode = decode_compile_flags(&e2b, rows, &flags);
+        assert!(!has_aggressive_fusion(&decode), "{rows} rows: {decode:?}");
+        let decode = decode_compile_flags(&dense, rows, &flags);
+        assert!(has_aggressive_fusion(&decode), "{rows} rows: {decode:?}");
+    }
+}
+
+/// The Gemma 4 E2B checkpoint, from `GEMMA4_E2B_MODEL_DIR` or the
+/// repository's `models` link farm.
+fn gemma4_e2b_model_dir() -> PathBuf {
+    std::env::var_os("GEMMA4_E2B_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/gemma-4-e2b-it-4bit")
+        })
+}
+
+/// issue #4234: the production Gemma 4 E2B decode graphs (KV-shared layers
+/// and per-layer input embeddings), compiled for CUDA with the production
+/// flag set, must compile, single-row and ragged. The failure needs the
+/// checkpoint's real widths; the tiny fixture compiles either way.
+#[test]
+fn gemma4_e2b_cuda_decode_compiles() {
+    let model_dir = gemma4_e2b_model_dir();
+    if !model_dir.join("config.json").is_file() {
+        eprintln!(
+            "skipped: no Gemma 4 E2B checkpoint at {}",
+            model_dir.display()
+        );
+        return;
+    }
+    let Some(compiler) = cuda_iree_compile() else {
+        eprintln!("skipped: no CUDA device or CUDA-capable iree-compile");
+        return;
+    };
+    let context_capacity = 256;
+    let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let RuntimeConfig::Dense(config) = &cfg else {
+        panic!("{} is not a dense checkpoint", model_dir.display());
+    };
+    assert!(config.per_layer_input.is_some(), "an E2B / E4B checkpoint");
+    let precision = effective_precision("cuda", &cfg).unwrap();
+    let dir = std::env::temp_dir().join(format!("mlxcel-gemma4-e2b-decode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flags = bundle_compile_flags("cuda", &cfg, false, &dir).unwrap();
+    let graphs = [
+        (1, crate::emitter::emit_decode_with(config, true, precision)),
+        (
+            2,
+            crate::emitter::emit_decode_ragged_with(config, 2, false, precision).unwrap(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (rows, mlir) in &graphs {
+        let decode_flags = decode_compile_flags(&cfg, *rows, &flags);
+        let tag = format!("decode-b{rows}");
+        if let Err(error) = compile_one_to(
+            &compiler,
+            mlir,
+            &decode_flags,
+            &dir,
+            &tag,
+            context_capacity,
+            &dir.join(format!("{tag}.vmfb")),
+        ) {
+            let head: String = error.lines().take(3).collect::<Vec<_>>().join("\n");
+            let head: String = head.chars().take(600).collect();
+            failures.push(format!("{rows} rows with {decode_flags:?}:\n{head}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// issue #3763: the spec attached for a hip compile follows the flags' own
 /// `--iree-rocm-target`: gfx11 gets the prefill projection variant, other
 /// targets the base spec, and flags with no target are an error.
