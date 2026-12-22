@@ -100,7 +100,7 @@ short-conv step은 test 0개로 통과할 수 없도록 `--include-ignored`를 �
 |---|---|
 | head `5997eacdb`의 `xla-compile` | 성공. lib test 839개 통과, 30개 ignored, short-conv test 통과. log에 `moe_f16_graphs_compile`, `gemma3n_cuda_decode_compiles`, `gemma4_e2b_cuda_decode_compiles`가 `ok`로 표시됨 |
 | compiler 없음 (local, PR 본문 기준) | 공유 helper를 쓰는 test 5개가 모두 "no iree-compile at ..."으로 실패 |
-| Negative experiment | 계획: scratch PR #4268(머지하지 않음)이 이 PR 위에서 Kimi Linear `.conv.conv.weight` 규칙을 깨고 `changes`와 `xla-compile` job만 실행합니다. 보고서 작성 시점에는 아직 queue에 있었으며, 결과는 PR 본문에 기록합니다 |
+| Negative experiment | Scratch PR #4268(머지하지 않고 닫음)에서 이 PR 위에 Kimi Linear `.conv.conv.weight` 규칙을 깨뜨렸습니다. 의도한 대로 `xla-compile` job이 `whole_graph_shape_tests`에서 실패했습니다 |
 
 ## 5. 학습 포인트
 

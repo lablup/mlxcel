@@ -100,7 +100,7 @@ The new `xla_tests` filter covers the OpenXLA crate (without its Markdown) and t
 |---|---|
 | `xla-compile` on head `5997eacdb` | Green; 839 lib tests passed, 30 ignored; short-conv test passed; the log lists `moe_f16_graphs_compile`, `gemma3n_cuda_decode_compiles` and `gemma4_e2b_cuda_decode_compiles` as `ok` |
 | Missing compiler (local, from the PR body) | All five tests on the shared helper fail with "no iree-compile at ..." |
-| Negative experiment | Planned: scratch PR #4268 (never merged) breaks the Kimi Linear `.conv.conv.weight` rule on top of this PR and runs only the `changes` and `xla-compile` jobs. It was still queued when this report was written; the result is recorded in the PR body |
+| Negative experiment | Scratch PR #4268 (closed, never merged) broke the Kimi Linear `.conv.conv.weight` rule on top of this PR. The `xla-compile` job failed in `whole_graph_shape_tests`, as intended |
 
 ## 5. Learning Points
 
