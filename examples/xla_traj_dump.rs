@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Dump the OpenXLA/IREE engine's greedy argmax trajectory (no EOS stop) as an
-//! oracle JSON `{"prompt_ids":[...], "ref_token_ids":[...]}`, at the ambient
+//! oracle JSON `{"oracle_kind":"xla", "prompt_ids":[...], "ref_token_ids":[...]}`, at the ambient
 //! `MLXCEL_XLA_PRECISION`.
 //!
 //! This lets the #515 token-exactness gate (`xla_oracle_check`) use the XLA
@@ -36,6 +36,8 @@
 
 use std::path::PathBuf;
 
+use mlxcel::server::chat_front::load_model_chat_template;
+use mlxcel::server::chat_template::ChatMessage;
 use mlxcel_xla::XlaReferenceEngine;
 
 fn arg(flag: &str, default: &str) -> String {
@@ -57,20 +59,35 @@ fn main() {
             a
         }
     };
-    let prompt = arg("--prompt", "The capital of France is");
+    let mut prompt = arg("--prompt", "The capital of France is");
+    let chat_prompt = arg("--chat-prompt", "");
     let n: usize = arg("--max-new", "40")
         .parse()
         .expect("--max-new is an integer");
     let out = PathBuf::from(arg("--out", "/tmp/xla_oracle.json"));
 
-    // Raw prompt tokenization with special tokens (BOS), matching the HF oracle
-    // (`oracle_continuation.py`: `tok(prompt).input_ids`), NOT the chat template.
-    let tokenizer = tokenizers::Tokenizer::from_file(model.join("tokenizer.json"))
-        .expect("load tokenizer.json");
-    let enc = tokenizer
-        .encode(prompt.as_str(), true)
-        .expect("encode prompt");
-    let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+    // BOS as `mlxcel generate` adds it, and `--chat-prompt` in place of
+    // `--prompt` when the checkpoint has a chat template: the rules
+    // `oracle_continuation.py` mirrors (issue #4248).
+    let tokenizer = mlxcel::tokenizer::load_tokenizer(&model).expect("load the tokenizer");
+    if !chat_prompt.is_empty()
+        && let Some(processor) = load_model_chat_template(&model, &tokenizer)
+        && !processor.is_generic_default()
+    {
+        let message = ChatMessage {
+            role: "user".to_string(),
+            content: chat_prompt,
+        };
+        prompt = processor
+            .apply(&[message], None)
+            .expect("render the chat template");
+    }
+    let prompt_ids: Vec<i32> = tokenizer
+        .encode_prompt(&prompt)
+        .expect("encode prompt")
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
     assert!(!prompt_ids.is_empty(), "prompt tokenized to zero tokens");
 
     let mut eng = XlaReferenceEngine::load(&model, &device).expect("load reference engine");
@@ -79,6 +96,8 @@ fn main() {
     let traj = eng.generate(&prompt_ids, n, &[]).expect("greedy generate");
 
     let json = serde_json::json!({
+        // Not an independent reference; `validate_arch.sh` reports it as such.
+        "oracle_kind": "xla",
         "prompt_text": prompt,
         "prompt_ids": prompt_ids,
         "ref_token_ids": traj,

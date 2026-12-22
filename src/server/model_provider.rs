@@ -3291,8 +3291,7 @@ pub(crate) fn tokenize_prompt_for_generation_with_ordered_media(
     } else {
         std::borrow::Cow::Borrowed(prompt)
     };
-    let add_special = !tokenizer.prompt_carries_bos(&plain_prompt);
-    let ids = tokenizer.encode(&plain_prompt, add_special)?;
+    let ids = tokenizer.encode_prompt(&plain_prompt)?;
     Ok(ids.iter().map(|&x| x as i32).collect())
 }
 

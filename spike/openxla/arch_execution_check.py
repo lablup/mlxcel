@@ -264,7 +264,7 @@ def main() -> int:
             f"group_size={quant['group_size']}) -> {dequant_dir}",
             flush=True,
         )
-        oc.dequant_checkpoint(args.model, dequant_dir, quant["bits"], quant["group_size"])
+        oc.dequant_checkpoint(args.model, dequant_dir, quant)
     # Use the in-tree architecture class, not the checkpoint's bundled custom code:
     # strip `auto_map` from the temp dequant config (safe only on the copy we made).
     if dequant_dir != args.model:

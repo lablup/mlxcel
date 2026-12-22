@@ -22,8 +22,6 @@
 //! oracle for comparison.
 
 #[cfg(feature = "iree")]
-use std::process::Command;
-#[cfg(feature = "iree")]
 use std::time::Instant;
 
 #[cfg(feature = "iree")]
@@ -252,7 +250,7 @@ fn decode_f32(bytes: &[u8]) -> Vec<f32> {
 
 #[cfg(feature = "iree")]
 fn compiler_version(compiler: &std::path::Path) -> Result<String, String> {
-    let out = Command::new(compiler)
+    let out = crate::tool_process::tool_command(compiler)
         .arg("--version")
         .output()
         .map_err(|error| format!("run {} --version: {error}", compiler.display()))?;

@@ -540,6 +540,19 @@ fn e4b_shares_kv_from_layer_24_at_one_mlp_width() {
     assert!(!names.contains(&"model.layers.24.self_attn.k_proj.weight".to_string()));
 }
 
+/// issue #4248: the KV readback names one cache row per layer. A shared layer
+/// takes its donor's row: E2B's layer 20 (sliding) reads row 13 and layer 19
+/// (full) row 14, both below the 15 rows the cache holds.
+#[test]
+fn a_shared_layer_reads_its_donor_cache_row() {
+    let c = parse(&gemma4_e2b());
+    let rows = c.kv_layer_rows().expect("every layer is attention");
+    assert_eq!(rows.len(), 35);
+    assert_eq!(rows[..15], (0..15).collect::<Vec<_>>()[..]);
+    assert_eq!((rows[20], rows[19]), (13, 14));
+    assert!(rows.iter().all(|&row| row < c.attn_layer_count()));
+}
+
 /// A KV-sharing or per-layer-input config the reader cannot build fails with
 /// the field that is wrong.
 #[test]

@@ -171,7 +171,6 @@ fn tuning_spec_matches_the_mid_size_prefill_projections() {
 /// every `matmul_256x` projection from the executable dump.
 fn compile_batched_prefill(rocm_target: &str) -> Vec<(String, String)> {
     use crate::emitter::{Config, Precision, emit_prefill_with, target_flags_with_rocm_target};
-    use std::process::Command;
 
     let compiler = std::env::var("MLXCEL_XLA_IREE_COMPILE").expect("set MLXCEL_XLA_IREE_COMPILE");
     let dir = std::env::temp_dir().join(format!(
@@ -189,7 +188,7 @@ fn compile_batched_prefill(rocm_target: &str) -> Vec<(String, String)> {
     let dumped = dir.join("configurations");
     std::fs::create_dir_all(&dumped).expect("create the dump directory");
 
-    let mut cmd = Command::new(&compiler);
+    let mut cmd = crate::tool_process::tool_command(&compiler);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in target_flags_with_rocm_target("hip", Some(rocm_target)).expect("hip target flags") {
         cmd.arg(flag);

@@ -2360,6 +2360,7 @@ name = "mlxcel-xla"
 version = "0.10.0-beta.2"
 dependencies = [
  "cc",
+ "libc",
  "memmap2",
  "mlxcel-core",
  "mlxcel-model-spec",

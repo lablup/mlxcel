@@ -133,6 +133,16 @@ impl MlxcelTokenizer {
             .is_some_and(|bos| !bos.is_empty() && prompt.starts_with(bos.as_str()))
     }
 
+    /// Encode a whole prompt the way serving does: with the special tokens the
+    /// tokenizer adds, unless [`Self::prompt_carries_bos`] says the text
+    /// already spells the BOS out.
+    ///
+    /// The OpenXLA gate tooling uses it too, so that a gate prompt gets the
+    /// same ids as `mlxcel generate` (issue #4248).
+    pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
+        self.encode(prompt, !self.prompt_carries_bos(prompt))
+    }
+
     /// Create an empty tokenizer that returns identity results.
     ///
     /// Used by image-only serving (`--image-model` with no `-m`), where no
@@ -3705,6 +3715,18 @@ mod tests {
         let raw_ids = tok.encode(raw, !tok.prompt_carries_bos(raw)).unwrap();
         assert_eq!(raw_ids.first(), Some(&bos_id));
         assert_eq!(raw_ids.iter().filter(|&&id| id == bos_id).count(), 1);
+    }
+
+    /// `encode_prompt` is the one call every prompt site makes (issue #4248):
+    /// one BOS whether or not the text spells it.
+    #[test]
+    fn encode_prompt_yields_one_bos_for_raw_and_rendered_prompts() {
+        let bos = "<bos>";
+        let tok = mlxcel_with_bos_template(bos);
+        let bos_id = tok.bos_token_id().expect("template prepends the bos");
+        let raw = tok.encode_prompt("a").unwrap();
+        assert_eq!(raw.first(), Some(&bos_id));
+        assert_eq!(tok.encode_prompt("<bos>a").unwrap(), raw);
     }
 
     #[test]

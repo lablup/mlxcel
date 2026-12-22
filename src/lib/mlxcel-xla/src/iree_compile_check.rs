@@ -22,7 +22,6 @@
 //! check that catches it.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 /// The `iree-compile` the runtime would use: `MLXCEL_XLA_IREE_COMPILE` at run
 /// time, else the one baked at build time. `None` when neither is set.
@@ -49,7 +48,7 @@ pub(crate) fn compile_for_cuda(tag: &str, mlir: &str) -> Option<Result<(), Strin
     let result = (|| {
         std::fs::write(&mlir_path, mlir)
             .map_err(|error| format!("write {}: {error}", mlir_path.display()))?;
-        let output = Command::new(&compiler)
+        let output = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")

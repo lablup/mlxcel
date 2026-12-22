@@ -51,7 +51,6 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use memmap2::Mmap;
 use mlxcel_core::session::PreparedPrefill;
@@ -522,8 +521,18 @@ unsafe extern "C" {
         attention_bias: *const XlaTensorDesc,
         real_len: c_int,
         vocab: c_int,
+        kv_layer_rows: *const c_int,
         kv_width: c_int,
         out_logits: *mut f32,
+        out_kv: *mut f32,
+    ) -> c_int;
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    fn xla_llama_read_slot_kv(
+        c: *mut XlaCtx,
+        slot: c_int,
+        kv_layer_rows: *const c_int,
+        real_len: c_int,
+        kv_width: c_int,
         out_kv: *mut f32,
     ) -> c_int;
     fn xla_llama_prefill_embeddings_ple(
@@ -1112,6 +1121,23 @@ impl RuntimeConfig {
         }
     }
 
+    /// The KV cache row each decoder layer reads, in layer order: its own, or
+    /// its donor's for a KV-shared layer (issue #4248).
+    ///
+    /// # Errors
+    ///
+    /// Names the first layer that reads no K/V, such as an SSM block.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    fn kv_layer_rows(&self) -> Result<Vec<c_int>, String> {
+        let rows = match self {
+            Self::Dense(config) => config.kv_layer_rows()?,
+            Self::Gemma3n(config) => config.layer_to_cache()?,
+        };
+        rows.into_iter()
+            .map(|row| checked_ffi_int(row, "KV cache row"))
+            .collect()
+    }
+
     fn quantization(&self) -> Option<QuantConfig> {
         match self {
             Self::Dense(config) => config.quantization.clone(),
@@ -1624,7 +1650,7 @@ pub(crate) fn compile_one_to<S: AsRef<str>>(
     // Atomic and owner-only: the compiler reads this file back, so it must not
     // be written through an entry planted at its name (#3248).
     crate::cache_dir::write_private_atomic(&mlir_path, mlir.as_bytes())?;
-    let mut cmd = Command::new(iree_compile);
+    let mut cmd = crate::tool_process::tool_command(iree_compile);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in flags {
         cmd.arg(flag.as_ref());
@@ -4063,8 +4089,9 @@ pub struct IreeRaggedLlama {
     #[cfg(feature = "test-support")]
     n_weights: usize,
     has_adapter_modes: bool,
-    #[cfg(feature = "diagnostics")]
-    model_layers: usize,
+    /// The KV cache row each layer reads, or why the model has no such map.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
     position_mode: PreparedPositionMode,
     deepstack_schema: Option<DeepStackConfig>,
@@ -4383,8 +4410,8 @@ impl IreeRaggedLlama {
             #[cfg(feature = "test-support")]
             n_weights: cfg.weight_specs().len(),
             has_adapter_modes: cfg.has_adapter_modes(),
-            #[cfg(feature = "diagnostics")]
-            model_layers: cfg.n_layers(),
+            #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+            kv_layer_rows: cfg.kv_layer_rows(),
             dense_ple_shape: cfg.dense_ple_shape(),
             position_mode: cfg.position_mode(),
             deepstack_schema: cfg.deepstack().cloned(),
@@ -4626,12 +4653,6 @@ impl IreeRaggedLlama {
         self.hidden_size
     }
 
-    #[cfg(feature = "diagnostics")]
-    #[must_use]
-    pub fn model_layers(&self) -> usize {
-        self.model_layers
-    }
-
     pub(crate) const fn position_mode(&self) -> PreparedPositionMode {
         self.position_mode
     }
@@ -4866,13 +4887,10 @@ impl IreeRaggedLlama {
         let slot = checked_ffi_int(slot, "slot")?;
         let vocab = checked_ffi_int(self.vocab, "vocab_size")?;
         let kv_width_ffi = checked_ffi_int(kv_width, "diagnostic KV width")?;
-        let layers = self.model_layers();
-        let kv_len = layers
-            .checked_mul(2)
-            .and_then(|value| value.checked_mul(kv_width))
-            .ok_or_else(|| "diagnostic KV output length overflows".to_string())?;
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        let layers = kv_layer_rows.len();
         let mut logits = vec![0.0; self.vocab];
-        let mut kv = vec![0.0; kv_len];
+        let mut kv = vec![0.0; selected_kv_len(layers, kv_width)?];
         // Safety: descriptors and output buffers outlive the call. The C shim
         // validates their exact runtime dimensions before any readback and uses
         // the same production prefill call before extracting selected KV rows.
@@ -4887,6 +4905,7 @@ impl IreeRaggedLlama {
                 &attention_bias,
                 real_len,
                 vocab,
+                kv_layer_rows.as_ptr(),
                 kv_width_ffi,
                 logits.as_mut_ptr(),
                 kv.as_mut_ptr(),
@@ -4903,6 +4922,57 @@ impl IreeRaggedLlama {
             layers,
             kv_width,
         })
+    }
+
+    /// The K/V every decoder layer reads at 0-based `position` of prefilled
+    /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    ///
+    /// Test support (issue #4248): it works after any slot prefill, including
+    /// the token prefill of a bundle without an embeddings entry.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a slot without a prefill, a position outside the context, a
+    /// width wider than a cache row, and a model with KV-free layers.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    pub fn read_slot_kv(
+        &mut self,
+        slot: usize,
+        position: usize,
+        kv_width: usize,
+    ) -> Result<Vec<f32>, String> {
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        if position >= self.context_capacity {
+            return Err(format!(
+                "KV position {position} is outside context_capacity={}",
+                self.context_capacity
+            ));
+        }
+        if kv_width == 0 {
+            return Err("diagnostic KV width must be greater than zero".to_string());
+        }
+        let mut kv = vec![0.0; selected_kv_len(kv_layer_rows.len(), kv_width)?];
+        let slot = checked_ffi_int(slot, "slot")?;
+        let real_len = checked_ffi_int(position + 1, "KV position")?;
+        let kv_width = checked_ffi_int(kv_width, "diagnostic KV width")?;
+        // Safety: `kv_layer_rows` has one entry per decoder layer and `kv` two
+        // rows of `kv_width` per layer; the shim checks the slot, every cache
+        // row and the width against the resident cache before it reads.
+        let rc = unsafe {
+            xla_llama_read_slot_kv(
+                self.ctx,
+                slot,
+                kv_layer_rows.as_ptr(),
+                real_len,
+                kv_width,
+                kv.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("xla_llama_read_slot_kv failed (status {rc})"));
+        }
+        Ok(kv)
     }
 
     /// Seed one batch slot through the sparse DeepStack prefill entry.
@@ -5275,6 +5345,15 @@ impl Drop for IreeRaggedLlama {
             self.ctx = std::ptr::null_mut();
         }
     }
+}
+
+/// Length of a `[layers, 2 (K,V), kv_width]` diagnostic readback.
+#[cfg(any(feature = "test-support", feature = "diagnostics"))]
+fn selected_kv_len(layers: usize, kv_width: usize) -> Result<usize, String> {
+    layers
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(kv_width))
+        .ok_or_else(|| "diagnostic KV output length overflows".to_string())
 }
 
 #[cfg(test)]

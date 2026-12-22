@@ -170,7 +170,7 @@ fn cuda_iree_compile() -> Option<PathBuf> {
         return None;
     }
     let compiler = iree_compile_bin().ok().filter(|path| path.exists())?;
-    let out = Command::new(&compiler)
+    let out = crate::tool_process::tool_command(&compiler)
         .arg("--iree-hal-list-target-backends")
         .output()
         .ok()?;

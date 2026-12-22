@@ -62,6 +62,11 @@ sha2 = { version = "0.11", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1" }
 
+# `tool_process` binds a started `iree-compile` to this process's lifetime
+# (issue #4248).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 cc = "1"
 # Digest of the linked IREE runtime archive, baked for the operator numeric

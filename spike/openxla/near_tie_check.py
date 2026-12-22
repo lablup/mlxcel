@@ -9,7 +9,7 @@ different prefix. The stream passes when it is token-exact, or when the oracle's
 top-1 minus top-2 logit gap at the first divergent position is below
 ``--tolerance`` (default 0.01).
 
-The oracle JSON must come from ``oracle_continuation.py --top2``. The stream is
+The oracle JSON must come from ``oracle_continuation.py``. The stream is
 given as token ids (``--ids 1,2,3`` or ``--ids-json FILE [--ids-key KEY]``) or
 as generated text (``--text`` / ``--text-file``, which needs ``--model`` for the
 tokenizer and is matched against the decoded oracle prefix token by token).
@@ -21,7 +21,7 @@ the banner lines, the echoed prompt and the trailing statistics are dropped.
 
 Usage:
     spike/openxla/.venv/bin/python spike/openxla/oracle_continuation.py \\
-        --model models/hf/mamba2-130m --out oracle.json --top2
+        --model models/hf/mamba2-130m --out oracle.json
     spike/openxla/.venv/bin/python spike/openxla/near_tie_check.py \\
         --oracle oracle.json --model models/hf/mamba2-130m --text-file out.txt
 
@@ -114,7 +114,7 @@ def judge(oracle: dict, index: int | None, tolerance: float) -> tuple[int, str]:
         return EXIT_EXACT, "TOKEN-EXACT"
     gaps = oracle.get("ref_top2_gaps")
     if gaps is None:
-        return EXIT_USAGE, "oracle has no ref_top2_gaps; regenerate it with --top2"
+        return EXIT_USAGE, "oracle has no ref_top2_gaps; regenerate it with oracle_continuation.py"
     ids = oracle.get("ref_top2_ids")
     ref_ids = oracle["ref_token_ids"]
     if (
@@ -125,7 +125,7 @@ def judge(oracle: dict, index: int | None, tolerance: float) -> tuple[int, str]:
     ):
         return EXIT_USAGE, (
             f"malformed oracle: ref_top2_gaps/ref_top2_ids must match ref_token_ids "
-            f"in length ({len(ref_ids)}); regenerate it with --top2"
+            f"in length ({len(ref_ids)}); regenerate it with oracle_continuation.py"
         )
     try:
         gap = float(gaps[index])
@@ -143,7 +143,7 @@ def judge(oracle: dict, index: int | None, tolerance: float) -> tuple[int, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--oracle", required=True, help="oracle JSON written with --top2")
+    ap.add_argument("--oracle", required=True, help="oracle JSON of oracle_continuation.py")
     ap.add_argument("--ids", help="comma-separated generated token ids")
     ap.add_argument("--ids-json", help="JSON file holding the generated ids")
     ap.add_argument("--ids-key", default=None, help="key of the id array in --ids-json")

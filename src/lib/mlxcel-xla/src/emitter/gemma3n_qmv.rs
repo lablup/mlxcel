@@ -20,8 +20,6 @@
 use std::fmt::Write as _;
 #[cfg(all(feature = "diagnostics", xla_iree_cuda))]
 use std::path::PathBuf;
-#[cfg(all(feature = "diagnostics", xla_iree_cuda))]
-use std::process::Command;
 
 pub(crate) const GEMMA3N_QMV_ABI_VERSION: u32 = 7;
 pub(crate) const GEMMA3N_QMV_KERNEL_VERSION: u32 = 8;
@@ -231,7 +229,7 @@ fn run_cuda_stablehlo_probe(
             )
             .map_err(|error| format!("write {}: {error}", path.display()))?;
         }
-        let compiled = Command::new(&compiler)
+        let compiled = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -246,7 +244,7 @@ fn run_cuda_stablehlo_probe(
                 String::from_utf8_lossy(&compiled.stderr)
             ));
         }
-        let mut command = Command::new(&runner);
+        let mut command = crate::tool_process::tool_command(&runner);
         command
             .arg("--device=cuda")
             .arg(format!("--module={}", vmfb_path.display()))
@@ -1880,8 +1878,6 @@ mod tests {
     use crate::weights::round_bf16_f32;
     #[cfg(xla_iree_cuda_ptx)]
     use std::path::PathBuf;
-    #[cfg(xla_iree_cuda_ptx)]
-    use std::process::Command;
 
     fn reference_qmv(input: &[f32], weight: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
         assert_eq!(input.len(), m * k);
@@ -2094,7 +2090,7 @@ mod tests {
         let mlir_path = std::env::temp_dir().join(format!("{stem}.mlir"));
         let vmfb_path = std::env::temp_dir().join(format!("{stem}.vmfb"));
         std::fs::write(&mlir_path, sdpa_dynamic_position_probe_mlir()).unwrap();
-        let compiled = Command::new(&compiler)
+        let compiled = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -2264,7 +2260,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let compile = Command::new(&compiler)
+        let compile = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -2278,7 +2274,7 @@ mod tests {
             "iree-compile failed:\n{}",
             String::from_utf8_lossy(&compile.stderr)
         );
-        let run = Command::new(&runner)
+        let run = crate::tool_process::tool_command(&runner)
             .arg("--device=cuda")
             .arg(format!("--module={}", vmfb_path.display()))
             .arg("--function=main")

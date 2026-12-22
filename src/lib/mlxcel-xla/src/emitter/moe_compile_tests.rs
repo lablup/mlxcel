@@ -24,7 +24,6 @@
 //! runtime, so it runs without the `iree` feature.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::{
     Config, Precision, emit_decode_ragged_with_native, emit_decode_with_native, emit_prefill_with,
@@ -96,7 +95,7 @@ fn cuda_capable(compiler: &Path) -> bool {
     if !Path::new("/proc/driver/nvidia/version").exists() {
         return false;
     }
-    Command::new(compiler)
+    crate::tool_process::tool_command(compiler)
         .arg("--iree-hal-list-target-backends")
         .output()
         .is_ok_and(|out| {
@@ -119,7 +118,7 @@ fn fixture_config(json: &str, packed: bool) -> Config {
 fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> Result<(), String> {
     let input = dir.join(format!("{tag}.mlir"));
     std::fs::write(&input, mlir).expect("write the graph");
-    let mut cmd = Command::new(compiler);
+    let mut cmd = crate::tool_process::tool_command(compiler);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in target_flags_with_rocm_target(device, None).expect("target flags") {
         cmd.arg(flag);

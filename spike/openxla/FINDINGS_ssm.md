@@ -347,7 +347,7 @@ The five prompts are the #3340 set: "The capital of France is", "In computer sci
 
 There is one f16 divergence from the oracle, and it is a near-tie. On "In computer science, a linked list is" the single-sequence f16 stream (`mlxcel generate` and `xla_oracle_check`) leaves the oracle at token 14: the oracle picks id 187 (a newline) and the stream picks the runner-up id 380, where the oracle's top-2 logit gap is 0.004593, below the 0.01 tolerance. The batched f16 stream for the same prompt (server) follows the oracle for all 24 tokens, which is why that one server stream differs from its CLI stream. This is the same prompt and the same batched versus single-sequence f16 rounding that #3340 recorded on `hip`; at f32 both paths are exact. The smallest top-2 gaps of the other four oracles over 40 tokens are 0.047, 0.057, 0.100 and 0.034, and no f16 stream diverged on them.
 
-The gap comes from `oracle_continuation.py --top2`, which writes `ref_top2_ids` and `ref_top2_gaps` into the oracle JSON. `near_tie_check.py` applies the rule to a stream (only the first divergence counts), and `xla_oracle_check` prints the gap at its first divergence while keeping its strict exit status.
+The gap comes from `oracle_continuation.py`, which writes `ref_top2_ids` and `ref_top2_gaps` into the oracle JSON. `near_tie_check.py` applies the rule to a stream (only the first divergence counts), and `xla_oracle_check` judges a divergence by its own logit margin and exits 3 for a near-tie (issue #4248).
 
 Reproduce (after `eval "$(scripts/iree/setup-macos.sh --env)"`):
 
