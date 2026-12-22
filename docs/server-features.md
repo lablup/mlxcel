@@ -693,6 +693,22 @@ when migrating an existing llama-server command. TLS is enabled by supplying
 both `--ssl-cert-file` and `--ssl-key-file`. A `--host` ending in `.sock` starts
 a Unix-domain-socket listener, and `--api-prefix` nests all routes below a path.
 
+```bash
+# API keys from a list or file; both sources are combined.
+mlxcel-server -m Qwen3.5-0.8B-4bit --api-key alice-key,bob-key
+mlxcel-server -m Qwen3.5-0.8B-4bit --api-key-file /etc/mlxcel/api-keys
+
+# Restrict browser CORS, or serve HTTPS.
+mlxcel-server -m Qwen3.5-0.8B-4bit \
+  --allowed-origins https://app.example.com,https://admin.example.com
+mlxcel-server -m Qwen3.5-0.8B-4bit \
+  --ssl-cert-file cert.pem --ssl-key-file key.pem
+
+# Serve below a path prefix or on a Unix domain socket.
+mlxcel-server -m Qwen3.5-0.8B-4bit --api-prefix /llama
+mlxcel-server -m Qwen3.5-0.8B-4bit --host /run/mlxcel.sock
+```
+
 A graceful shutdown removes the server's own socket file (only if the path is
 still a socket). A server that was killed (SIGKILL, a crash) leaves it behind, so
 a start on the same path replaces a socket nobody listens on any more. It does not replace a socket

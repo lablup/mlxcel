@@ -62,44 +62,27 @@ See [Running models from the command line](docs/cli.md) for chat commands, `mlxc
 
 ### Start a server
 
-`mlxcel-server` and `mlxcel serve` start the same server. Their server flag surfaces are kept aligned; `mlxcel serve` additionally has the one-shot preflight flags `--estimate-memory` and `--force`.
+Start an OpenAI-compatible server with one model:
 
 ```bash
 mlxcel-server -m Qwen3.5-0.8B-4bit --port 8080
+```
 
+Then send a chat request from another terminal:
+
+```bash
 curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Qwen3.5-0.8B-4bit","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Common deployment controls work on both server entry points:
+To serve several models, pass a directory of checkpoints instead of `-m`. Each request selects a model by name, and `--models-max` limits how many stay loaded:
 
 ```bash
-# API keys from a list or file; both sources are combined.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key alice-key,bob-key
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key-file /etc/mlxcel/api-keys
-
-# Restrict browser CORS, or serve HTTPS.
-mlxcel-server -m Qwen3.5-0.8B-4bit \
-  --allowed-origins https://app.example.com,https://admin.example.com
-mlxcel-server -m Qwen3.5-0.8B-4bit \
-  --ssl-cert-file cert.pem --ssl-key-file key.pem
-
-# Serve below a path prefix or on a Unix domain socket.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-prefix /llama
-mlxcel-server -m Qwen3.5-0.8B-4bit --host /run/mlxcel.sock
+mlxcel-server --models-dir /srv/models --models-max 4 --port 8080
 ```
 
-Downloaded models normally live at `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. On `generate`, `run`, `inspect`, `download`, `list`, and `rm`, use `--models-dir` to override that store. On the two server entry points, the store override is `--model-store-root`; `--models-dir` now selects multi-model router discovery and cannot be combined with `-m`.
-
-```bash
-# Router mode: discover direct checkpoint subdirectories under /srv/models,
-# use the global store as another source, and keep at most four models loaded.
-mlxcel-server --models-dir /srv/models \
-  --model-store-root /var/lib/mlxcel/models --models-max 4
-```
-
-Router management, live LoRA, native routes, runtime settings, context sizing, idle sleep, and compatibility migration details are in [Server features](docs/server-features.md).
+`mlxcel serve` starts the same server. Before exposing it to a network, set up [API keys, CORS and HTTPS](docs/server-features.md#transport-and-access-control). See [Server features](docs/server-features.md) for routes, multi-model routing, LoRA adapters and context sizing.
 
 ### Use the bundled WebUI
 
@@ -207,7 +190,7 @@ mlxcel rm mlx-community/Qwen3.5-0.8B-4bit
 mlxcel rm mlx-community/Qwen3.5-0.8B-4bit --yes
 ```
 
-`mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only HuggingFace cache is reported but not removed.
+Models are stored under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. `mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only HuggingFace cache is reported but not removed.
 
 ### Other CLI tools
 
