@@ -313,7 +313,7 @@ fn a_float_weight_on_the_packed_path_is_refused_before_its_companions_upload() {
     assert_eq!(uploaded, 0);
     // The packing decision refuses it too, so an engine dequantizes at load.
     let cfg = RuntimeConfig::Dense(Box::new(c));
-    let error = quant_load::packed_parts_match_top_level(&dir, &cfg).unwrap_err();
+    let error = packed_experts::packed_parts_scale_dtype(&dir, &cfg).unwrap_err();
     assert!(error.contains("not an MLX-packed U32"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

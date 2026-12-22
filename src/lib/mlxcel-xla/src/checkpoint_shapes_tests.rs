@@ -146,18 +146,22 @@ fn every_asset_config_yields_one_shape_per_spec_and_tiling_bands() {
 /// The packing and layout decisions do not change the expected shapes.
 #[test]
 fn expected_shapes_are_logical_whatever_the_packing_decision() {
-    let (config, expected) = dense("qwen2-moe-packed-tiny");
-    let mut packed = config.clone();
-    packed.packed_experts = true;
-    packed.packed_args = true;
-    packed.native_head = true;
-    packed.projection_layout = crate::emitter::ProjectionLayout::InOut;
-    assert!(
-        crate::weights::weight_specs(&packed)
-            .iter()
-            .any(|spec| spec.quant_raw_part().is_some())
-    );
-    assert_eq!(graph_weight_shapes(&packed).unwrap(), expected);
+    for name in ["qwen2-moe-packed-tiny", "gemma4-e2b"] {
+        let (config, expected) = dense(name);
+        let mut packed = config.clone();
+        packed.packed_experts = true;
+        packed.packed_ple = true;
+        packed.packed_args = true;
+        packed.native_head = true;
+        packed.projection_layout = crate::emitter::ProjectionLayout::InOut;
+        assert!(
+            crate::weights::weight_specs(&packed)
+                .iter()
+                .any(|spec| spec.quant_raw_part().is_some()),
+            "{name}"
+        );
+        assert_eq!(graph_weight_shapes(&packed).unwrap(), expected, "{name}");
+    }
 }
 
 #[test]

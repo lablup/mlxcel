@@ -1370,6 +1370,7 @@ pub(crate) fn graph_weight_shapes(
     logical.projection_layout = ProjectionLayout::OutIn;
     logical.packed_args = false;
     logical.packed_experts = false;
+    logical.packed_ple = false;
     logical.native_head = false;
     let mut b = Builder::new().with_projection_layout(ProjectionLayout::OutIn);
     let (decls, _) = build_arg_schema(&mut b, &logical, false);

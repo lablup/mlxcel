@@ -325,14 +325,11 @@ pub(super) fn packed_parts_match_top_level(
         RuntimeConfig::Gemma3n(_) => (crate::checkpoint_root::CheckpointRoot::IDENTITY, None),
     };
     for name in &packed {
-        let Some((checkpoint, (dtype, shape))) =
+        let Some((checkpoint, (_, shape))) =
             crate::emitter::header_checkpoint_tensor(&header, root, name, experts)?
         else {
             continue;
         };
-        if dtype != "U32" {
-            return Err(format!("{checkpoint} is {dtype}, not an MLX-packed U32"));
-        }
         let Some(prefix) = checkpoint.strip_suffix(".weight") else {
             continue;
         };
