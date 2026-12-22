@@ -867,10 +867,9 @@ impl SentencePieceTokenizer {
     /// Map of byte-fallback token id to the byte it stands for.
     ///
     /// Built once, lazily, by asking the processor for each `<0xXX>` spelling.
-    /// It exists because the crate's `decode_piece_ids` **panics** when the
-    /// decoded bytes are not valid UTF-8, which is exactly what a lone
-    /// byte-fallback token produces, so `piece_bytes` must answer those ids
-    /// without going through a decode.
+    /// It exists because `decode_piece_ids` renders a lone byte-fallback token
+    /// that is not valid UTF-8 as U+FFFD, which loses the byte, so
+    /// `piece_bytes` must answer those ids without going through a decode.
     fn byte_fallback_ids(&self) -> &HashMap<u32, u8> {
         self.byte_fallback_ids.get_or_init(|| {
             let mut map = HashMap::new();
@@ -969,9 +968,13 @@ impl SentencePieceTokenizer {
                     regular_ids.clear();
                 }
                 result.push_str(content);
-            } else {
+            } else if (id as usize) < self.processor.len() {
                 regular_ids.push(id);
             }
+            // Any other id is a padded logit row with no vocabulary entry
+            // (ERNIE-4.5 has 2120). It has no text, and passing it on would
+            // fail the whole decode and blank the rest of a streamed reply, so
+            // it is dropped as the `tokenizers` backend does.
         }
 
         // Flush remaining regular IDs
@@ -1014,6 +1017,46 @@ struct SentencePieceConfig {
 /// `Xing4_0Tokenizer` (`tokenization_xing4_0.py`, issue #2356) prepends
 /// `<_start>`; the released Xing4.0 configs do not spell the key out.
 const SP_CLASSES_DEFAULTING_TO_BOS: &[&str] = &["Xing4_0Tokenizer"];
+
+/// Slow-only tokenizer classes whose `tokenizer.model` is loaded even when a
+/// `tokenizer.json` sits next to it.
+///
+/// `Ernie4_5_Tokenizer` (`tokenization_ernie4_5.py`) runs the SentencePiece
+/// model directly, so `tokenizer.model` defines the checkpoint's ids. The
+/// published `mlx-community/ERNIE-4.5-0.3B-PT-4bit` has no `tokenizer.json`,
+/// but re-saving it can write a lossy one next to the model (issue #4246): its
+/// normalizer never maps a space to `U+2581`, its `added_tokens` omit
+/// `<|begin_of_sentence|>`, and it carries about half of the merges of Baidu's
+/// own fast tokenizer, so repairing the first two in memory still encodes
+/// "Hello" as `H` + `ello`.
+///
+/// Add a class only after comparing its `tokenizer.json` with its slow
+/// tokenizer: every listed class changes backend, and the SentencePiece
+/// backend does not serve structured outputs or `--lang-bias`.
+const SP_CLASSES_PREFERRING_TOKENIZER_MODEL: &[&str] = &["Ernie4_5_Tokenizer"];
+
+/// Whether `model_path` must load `tokenizer.model` in preference to
+/// `tokenizer.json`; see [`SP_CLASSES_PREFERRING_TOKENIZER_MODEL`].
+fn prefers_sentencepiece_model(model_path: &Path) -> bool {
+    model_path.join("tokenizer.model").exists()
+        && read_tokenizer_class(model_path)
+            .is_some_and(|class| SP_CLASSES_PREFERRING_TOKENIZER_MODEL.contains(&class.as_str()))
+}
+
+/// Load `tokenizer.model` with the added tokens and prefix settings that
+/// `tokenizer_config.json` declares.
+fn load_sentencepiece_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
+    let config = parse_special_tokens(model_path);
+    let processor =
+        open_sentencepiece_processor(&model_path.join("tokenizer.model"), config.add_prefix_space)?;
+    let bos_id = processor.bos_id();
+    Ok(MlxcelTokenizer::SentencePiece(SentencePieceTokenizer::new(
+        processor,
+        config.added_tokens,
+        bos_id,
+        config.add_bos,
+    )))
+}
 
 /// Read the SentencePiece-relevant parts of `tokenizer_config.json`: the
 /// added tokens, `add_bos_token` and `add_prefix_space`.
@@ -1565,6 +1608,12 @@ fn slow_bpe_tokenizer_class(model_path: &Path) -> Option<String> {
     if !model_path.join("vocab.json").exists() || !model_path.join("merges.txt").exists() {
         return None;
     }
+    read_tokenizer_class(model_path)
+}
+
+/// The `tokenizer_class` of `tokenizer_config.json`, or `None` when the file
+/// or the key is missing or unreadable.
+fn read_tokenizer_class(model_path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
     let config = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     config
@@ -2513,6 +2562,20 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
         return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
     }
 
+    // A slow-only class whose `tokenizer.json` can only be a conversion loads
+    // the SentencePiece model instead (issue #4246).
+    if prefers_sentencepiece_model(model_path) {
+        if model_path.join("tokenizer.json").exists() {
+            tracing::info!(
+                model = %model_path.display(),
+                "loading tokenizer.model and ignoring tokenizer.json, which is a lossy \
+                 conversion for this tokenizer_class; structured outputs and --lang-bias are \
+                 not available"
+            );
+        }
+        return load_sentencepiece_tokenizer(model_path);
+    }
+
     // Try HuggingFace tokenizer.json first
     let tokenizer_json_path = model_path.join("tokenizer.json");
     if tokenizer_json_path.exists() {
@@ -2544,17 +2607,8 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
     }
 
     // Fall back to SentencePiece tokenizer.model
-    let tokenizer_model_path = model_path.join("tokenizer.model");
-    if tokenizer_model_path.exists() {
-        let config = parse_special_tokens(model_path);
-        let processor =
-            open_sentencepiece_processor(&tokenizer_model_path, config.add_prefix_space)?;
-
-        let bos_id = processor.bos_id();
-
-        let sp_tokenizer =
-            SentencePieceTokenizer::new(processor, config.added_tokens, bos_id, config.add_bos);
-        return Ok(MlxcelTokenizer::SentencePiece(sp_tokenizer));
+    if model_path.join("tokenizer.model").exists() {
+        return load_sentencepiece_tokenizer(model_path);
     }
 
     // A Whisper MLX export ships the openai/whisper rank file

@@ -281,7 +281,7 @@ pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 #[allow(unused_imports)]
 pub(crate) use builder::{
     PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
-    packed_experts_requested, precision_env_override, quant_in_graph,
+    packed_experts_default, packed_experts_with_override, precision_env_override, quant_in_graph,
     resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
     target_flags_with_rocm_target,
 };

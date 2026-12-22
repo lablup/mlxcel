@@ -151,10 +151,12 @@ pub fn packed_experts_default(device: &str) -> bool {
     device != "metal"
 }
 
-/// [`packed_experts_requested`] with the raw [`PACKED_EXPERTS_ENV`] value passed
-/// in, so unit tests cover every branch without mutating the process env. An
+/// Whether the loader should try to keep a quantized MoE expert bank packed on
+/// `device` (issue #3585), given the raw [`PACKED_EXPERTS_ENV`] value. An
 /// explicit `packed` never overrides the Metal exclusion; an unrecognised value
-/// keeps the device default.
+/// keeps the device default. The loader still falls back to the dequant-at-load
+/// bank when the checkpoint's expert tensors are not all packed with one
+/// metadata dtype.
 #[must_use]
 pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
     match raw.map(str::trim) {
@@ -162,16 +164,6 @@ pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
         Some("dequant") => false,
         _ => packed_experts_default(device),
     }
-}
-
-/// Whether the loader should try to keep a quantized MoE expert bank packed on
-/// `device` (issue #3585), from [`PACKED_EXPERTS_ENV`]. The loader still falls
-/// back to the dequant-at-load bank when the checkpoint's expert tensors are not
-/// all packed with one metadata dtype.
-#[must_use]
-pub fn packed_experts_requested(device: &str) -> bool {
-    let raw = std::env::var(PACKED_EXPERTS_ENV).ok();
-    packed_experts_with_override(device, raw.as_deref())
 }
 
 /// The default contraction precision for a HAL device when `MLXCEL_XLA_PRECISION`
