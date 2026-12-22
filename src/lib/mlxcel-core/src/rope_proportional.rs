@@ -74,8 +74,12 @@ pub fn compute_proportional_rope_freqs(
         "compute_proportional_rope_freqs: factor must be finite and positive, got {factor}"
     );
 
-    let rope_angles = ((partial_rotary_factor as f64) * (head_dim as f64) / 2.0).floor() as i32;
-    let rope_angles = rope_angles.clamp(0, head_dim / 2);
+    // The rotated pair count is the shared rule the OpenXLA proportional RoPE
+    // table uses too (#4199).
+    let rope_angles = mlxcel_model_spec::gemma4_layout::proportional_rope_pairs(
+        head_dim as usize,
+        partial_rotary_factor as f64,
+    ) as i32;
     if rope_angles <= 0 {
         return None;
     }

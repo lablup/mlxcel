@@ -97,6 +97,7 @@ upstream MLX.
 
 - `config`: the two tolerant `config.json` readers, `parse_hf_config_json` (OpenXLA, quotes Python's `Infinity`/`NaN` only when strict parsing fails) and `sanitize_config_json` (MLX, rewrites them to finite numbers). They stay separate because they give a reader different values.
 - `config_defaults`: Hugging Face `LlamaConfig` and `MistralConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
+- `dense_family`: the architecture facts of the dense decoder families (norm kind, block layout, query/key norm, RoPE layout and base rule, tie default), OLMo's config mapping and the NTK-alpha RoPE base. The OpenXLA dense family table (`mlxcel-xla`, `emitter/dense_family.rs`) reads one facts row per family, and the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read the same values (#4194).
 - `expert_layout`: the per-expert MoE tensor names (`experts.{e}.{gate,up,down}_proj`, Mixtral's `experts.{e}.{w1,w3,w2}`) and the stacked `switch_mlp` name they restack into. The MLX `SwitchLinear` loader stacks them at load; the OpenXLA upload synthesizes the stacked tensor (#4191).
 - `falcon_h1_layout`: the shapes-only Falcon-H1 muP layout classifier.
 - `layout`: `depthwise_conv_orientation` (PyTorch `[C, 1, K]` or MLX `[C, K, 1]`) and the PyTorch-to-MLX conv axes, read by the PLaMo 2 and Gemma 3n sanitizers and by the OpenXLA checkpoint checks and upload.

@@ -636,3 +636,60 @@ fn cohere_linear_rope_scaling_reaches_every_layer() {
         _ => panic!("cohere layer did not hold the linear rope scaling"),
     }
 }
+
+/// GLM-4's `post_attention_layernorm` normalizes the MLP input only; the
+/// residual around the MLP is the un-normed `h` (transformers'
+/// `Glm4DecoderLayer`). A block that replaced the residual with the normed
+/// stream decoded `isisis...` on glm-4-9b-0414 (#4194).
+#[test]
+fn glm4_block_keeps_the_unnormed_residual_around_the_mlp() {
+    use mlxcel_core::layers::KVCache;
+    use mlxcel_core::utils::array_to_vec_f32;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_glm4_model();
+    let block = &model.layers[0];
+    let data: Vec<f32> = (0..3 * HIDDEN)
+        .map(|i| (i as f32 * 0.37).sin() * 2.5)
+        .collect();
+    let x = mlxcel_core::from_slice_f32(&data, &[1, 3, HIDDEN]);
+
+    let mut cache = KVCache::new();
+    let actual = block.forward(&x, &mut cache, None);
+
+    let mut reference_cache = KVCache::new();
+    let attn = block.self_attn.forward(
+        &block.input_layernorm.forward(&x),
+        &mut reference_cache,
+        None,
+    );
+    let h = mlxcel_core::add(&x, &block.post_self_attn_layernorm.forward(&attn));
+    let mlp = block
+        .mlp
+        .forward(&block.post_attention_layernorm.forward(&h));
+    let expected = mlxcel_core::add(&h, &block.post_mlp_layernorm.forward(&mlp));
+    let replaced = mlxcel_core::add(
+        &block.post_attention_layernorm.forward(&h),
+        &block.post_mlp_layernorm.forward(&mlp),
+    );
+
+    let (actual, expected, replaced) = (
+        array_to_vec_f32(&actual),
+        array_to_vec_f32(&expected),
+        array_to_vec_f32(&replaced),
+    );
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max)
+    };
+    assert!(
+        max_diff(&actual, &expected) < 1e-4,
+        "GLM-4 block diverges from h + post_mlp_norm(mlp(post_attn_norm(h)))"
+    );
+    assert!(
+        max_diff(&replaced, &expected) > 1e-2,
+        "fixture cannot tell the normed residual from the un-normed one"
+    );
+}

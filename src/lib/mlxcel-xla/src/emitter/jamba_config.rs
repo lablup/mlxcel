@@ -145,6 +145,9 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             first_k_dense: 0,
             layer_mask: Some(expert),
             weight_prefix: "feed_forward",
+            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None

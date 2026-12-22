@@ -237,6 +237,9 @@ fn prefill_chunk_budget() {
         first_k_dense: 0,
         layer_mask: None,
         weight_prefix: "mixer",
+        names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+        expert_bias: false,
+        parallel_dense: false,
     };
     // Nemotron-3-Nano-30B-A3B: 128 relu2 experts, I = 1856, H = 2688, lp = 256.
     let nano = moe(128, 1856, ExpertAct::Relu2);
