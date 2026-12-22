@@ -26,6 +26,9 @@
 //! configs use.
 
 use super::config::{LongRopeShort, RopeScaling};
+use mlxcel_model_spec::dense_family::{
+    NTK_ALPHA_SCALING_TYPE, RopeBase, ntk_alpha_applies, ntk_alpha_rope_base,
+};
 use serde_json::Value;
 
 /// The config values outside the block that a scheme reads.
@@ -92,6 +95,50 @@ pub(crate) fn rope_scaling_from_json(
              rope_scaling.rope_type = {other:?} is not supported"
         )),
     }
+}
+
+/// The RoPE base a family rotates with (#4194).
+///
+/// [`RopeBase::Theta`] is `rope_theta` as written. [`RopeBase::NtkAlpha`]
+/// (HunYuan dense) stretches it once by a fixed `alpha` when the block's type
+/// is `dynamic`: `theta * alpha^(d / (d - 2))` with `d` the rotated width,
+/// through the arithmetic the MLX model uses
+/// (`mlxcel_model_spec::dense_family::ntk_alpha_rope_base`). transformers
+/// applies the stretch only for a non-zero `alpha`, so an absent, `null` or
+/// zero `alpha` leaves the base unchanged; [`rope_scaling_from_json`] serves
+/// the same `dynamic` block as plain RoPE on the stretched base.
+pub(crate) fn rope_base_from_json(
+    rule: RopeBase,
+    scaling: Option<&Value>,
+    theta: f64,
+    rotary_width: usize,
+) -> Result<f64, String> {
+    let scaling = match (rule, scaling) {
+        (RopeBase::NtkAlpha, Some(scaling)) if !scaling.is_null() => scaling,
+        _ => return Ok(theta),
+    };
+    let rope_type = scaling
+        .get("rope_type")
+        .or_else(|| scaling.get("type"))
+        .and_then(Value::as_str);
+    if rope_type != Some(NTK_ALPHA_SCALING_TYPE) {
+        return Ok(theta);
+    }
+    const SCHEME: &str = NTK_ALPHA_SCALING_TYPE;
+    let alpha = match optional_number(scaling, SCHEME, "alpha")? {
+        Some(alpha) if ntk_alpha_applies(rope_type, Some(alpha as f32)) => {
+            positive(SCHEME, "alpha", alpha)?
+        }
+        _ => return Ok(theta),
+    };
+    if rotary_width <= 2 {
+        return Err(format!(
+            "config.json rope_scaling ({SCHEME}) `alpha` needs a rotated width above 2, \
+             got {rotary_width}"
+        ));
+    }
+    let base = ntk_alpha_rope_base(theta as f32, alpha as f32, rotary_width);
+    positive(SCHEME, "alpha-scaled rope_theta", f64::from(base))
 }
 
 fn llama3_from_json(scaling: &Value) -> Result<RopeScaling, String> {

@@ -190,6 +190,49 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             pre_ff_norm: "unused.pre_ff_norm.weight",
             post_ff_norm: "unused.post_ff_norm.weight",
         },
+        // OLMo (`hf_olmo`, #4194): `model.transformer.blocks.{i}` with a fused
+        // `att_proj` (q, k, v rows) and a fused `ff_proj` (up rows, then gate
+        // rows, `weights::fused_gate_up`). Its LayerNorm has no parameters, so
+        // no norm tensor is read (`Config::norm_weightless`), and it has no
+        // biases or q/k norms.
+        WeightScheme::Olmo => SchemeNames {
+            embed: "model.transformer.wte.weight",
+            final_norm: "unused.final_norm.weight",
+            lm_head: "model.transformer.ff_out.weight",
+            layer_stem: "model.transformer.blocks.",
+            down: "ff_out.weight",
+            gate: "ff_proj.weight",
+            input_layernorm: "unused.input_layernorm.weight",
+            post_attention_layernorm: "unused.post_attention_layernorm.weight",
+            up: "ff_proj.weight",
+            k_proj: "att_proj.weight",
+            o_proj: "attn_out.weight",
+            q_proj: "att_proj.weight",
+            v_proj: "att_proj.weight",
+            k_bias: "unused.k_proj.bias",
+            q_bias: "unused.q_proj.bias",
+            v_bias: "unused.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
+        // HunYuan dense v1 (#4194): the Llama layout with its own q/k norm names.
+        WeightScheme::Hunyuan => SchemeNames {
+            q_norm: "self_attn.query_layernorm.weight",
+            k_norm: "self_attn.key_layernorm.weight",
+            ..scheme_names(WeightScheme::Llama)
+        },
+        // GLM-4 (#4194): the four sandwich norms in the emitter's Gemma-style
+        // slots. `post_self_attn_layernorm` normalizes the attention output,
+        // `post_attention_layernorm` the MLP input and `post_mlp_layernorm` the
+        // MLP output.
+        WeightScheme::Glm4 => SchemeNames {
+            post_attention_layernorm: "post_self_attn_layernorm.weight",
+            pre_ff_norm: "post_attention_layernorm.weight",
+            post_ff_norm: "post_mlp_layernorm.weight",
+            ..scheme_names(WeightScheme::Llama)
+        },
         // Jamba shares Falcon-H1's outer names; its MoE router is `router`.
         WeightScheme::FalconH1 | WeightScheme::Jamba => SchemeNames {
             final_norm: "model.final_layernorm.weight",

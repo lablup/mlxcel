@@ -227,6 +227,16 @@ pub enum WeightScheme {
     /// ExaOne 3.x GPT-2-style names (`transformer.h.{i}...`, gated MLP `c_fc_0` /
     /// `c_fc_1` / `c_proj`, `out_proj` attention output).
     Exaone,
+    /// OLMo (`hf_olmo`) names under `model.transformer`: fused `att_proj` QKV
+    /// and fused `ff_proj` up/gate per block, and no norm tensors (#4194).
+    Olmo,
+    /// HunYuan dense v1: the Llama names with the q/k norms called
+    /// `query_layernorm` / `key_layernorm` (#4194).
+    Hunyuan,
+    /// GLM-4: the Llama names with the sandwich norms called
+    /// `post_self_attn_layernorm` (attention output), `post_attention_layernorm`
+    /// (MLP input) and `post_mlp_layernorm` (MLP output) (#4194).
+    Glm4,
     /// Molmo2's OLMo-style names under a VLM `language_model.*` namespace.
     Molmo2,
     /// Molmo v1's OLMo-style decoder layout under `language_model.model`, with
@@ -829,6 +839,14 @@ pub struct Config {
     /// full-attention layers position-free (Cohere2 NoPE on its every-`pattern`-th
     /// full layer). `false` applies RoPE on every layer (Llama family, Cohere v1).
     pub rope_on_sliding_only: bool,
+    /// Apply the q/k norm after the RoPE rotation instead of before it (HunYuan
+    /// dense, #4194). `false` keeps the norm before RoPE (Qwen3, Gemma3, OLMo2/3,
+    /// EXAONE 4), byte-identical.
+    pub qk_norm_after_rope: bool,
+    /// The block and final norms have no learned weight (OLMo's non-parametric
+    /// LayerNorm, #4194): the graph takes no norm argument and the loader reads
+    /// no norm tensor. `false` for every family with norm tensors.
+    pub norm_weightless: bool,
     /// Attention score scale override: the raw multiplier applied to the scores
     /// (Granite `attention_multiplier`, which replaces `head_dim^-0.5`). `None`
     /// uses [`Config::scale`]'s default. See [`Config::scale`].
@@ -1008,6 +1026,8 @@ impl Config {
             rope_interleaved: false,
             rotary_dim: None,
             rope_on_sliding_only: false,
+            qk_norm_after_rope: false,
+            norm_weightless: false,
             attention_multiplier: None,
             embedding_multiplier: None,
             residual_multiplier: None,
@@ -1161,30 +1181,24 @@ impl Config {
 
         let model_type = v.get("model_type").and_then(serde_json::Value::as_str);
 
-        // ExaOne 3.x keeps GPT-2-style tensor names; every other supported family
-        // uses the standard HF Llama layout. Loader-only (see [`WeightScheme`]), so
-        // it never changes the emitted graph.
-        let weight_scheme = match model_type {
-            Some("exaone") => WeightScheme::Exaone,
-            Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
-            Some("molmo") => WeightScheme::Molmo,
-            Some("kimi_linear") => WeightScheme::KimiLinear,
-            _ => WeightScheme::Llama,
-        };
+        // A dense family that differs from Llama only in configuration is a row
+        // of the descriptor table (#4194). GraniteMoE takes the Granite row for
+        // its block; its MoE FFN is read further down.
+        let family = super::dense_family::block_lookup(model_type);
 
-        // Interleaved (GPT-J-style) RoPE reaches the supported families only through
-        // the validated Cohere path. ERNIE-4.5 (`rotate_half` over `x[..., 0::2]` /
-        // `x[..., 1::2]`) looks like a plain-RoPE Llama in config.json but is such an
-        // arch, and it is not a validated target here, so it is rejected rather than
-        // mis-emitted (a half-split emit is close but wrong).
-        if model_type == Some("ernie4_5") {
-            return Err(
-                "the OpenXLA emitter uses half-split RoPE; ERNIE-4.5 (model_type \
-                 ernie4_5) uses interleaved (GPT-J-style) RoPE, which is a follow-up \
-                 (an interleaved-RoPE emit variant or a load-time q/k permutation)"
-                    .to_string(),
-            );
-        }
+        // The checkpoint tensor naming: the family row's scheme, else the
+        // standard HF Llama layout. Loader-only (see [`WeightScheme`]), so it
+        // never changes the emitted graph.
+        let weight_scheme = if let Some(family) = family {
+            family.weight_scheme
+        } else {
+            match model_type {
+                Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
+                Some("molmo") => WeightScheme::Molmo,
+                Some("kimi_linear") => WeightScheme::KimiLinear,
+                _ => WeightScheme::Llama,
+            }
+        };
 
         // Qwen4-MoE (issue #4196) wraps the Qwen3.5 hybrid but adds mixers the
         // emitter does not have; refuse it by name before any field is read.
@@ -1269,7 +1283,12 @@ impl Config {
         // Flat keys that are present win. Only the dense reader below sees the
         // lifted copy; the family readers above parse their own blocks.
         let lifted = {
-            let mut lifted = v.clone();
+            // A family with its own field names (OLMo) is rewritten into the
+            // Hugging Face Llama names first.
+            let mut lifted = match family.and_then(|f| f.canonicalize) {
+                Some(canonicalize) => canonicalize(&v)?,
+                None => v.clone(),
+            };
             mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
             lifted
         };
@@ -1406,6 +1425,9 @@ impl Config {
         let mut rope_interleaved = false;
         let mut rotary_dim: Option<usize> = None;
         let mut rope_on_sliding_only = false;
+        let mut qk_norm_after_rope = false;
+        let mut norm_weightless = false;
+        let mut rope_base = mlxcel_model_spec::dense_family::RopeBase::Theta;
         let mut attention_multiplier: Option<f64> = None;
         let mut embedding_multiplier: Option<f32> = None;
         let mut residual_multiplier: Option<f32> = None;
@@ -1430,56 +1452,44 @@ impl Config {
             (prf < 1.0).then_some((head_dim as f64 * prf) as usize)
         };
 
+        // A table family resolves every per-family value from its row.
+        if let Some(family) = family {
+            let settings = family.settings(&super::dense_family::FamilyInput {
+                config: v,
+                hidden,
+                head_dim,
+                n_layers,
+            })?;
+            qkv_bias = settings.qkv_bias;
+            attn_o_bias = settings.attn_o_bias;
+            mlp_bias = settings.mlp_bias;
+            tie_default = settings.tie_default;
+            norm_style = settings.norm_style;
+            layernorm = settings.layernorm;
+            norm_bias = settings.norm_bias;
+            norm_weightless = settings.norm_weightless;
+            parallel_block = settings.parallel_block;
+            qk_norm = settings.qk_norm;
+            qk_norm_after_rope = settings.qk_norm_after_rope;
+            rope_interleaved = settings.rope_interleaved;
+            rotary_dim = settings.rotary_dim;
+            rope_on_sliding_only = settings.rope_on_sliding_only;
+            rope_base = settings.rope_base;
+            dense_mlp = settings.dense_mlp;
+            fused_qkv = settings.fused_qkv;
+            fused_gate_up = settings.fused_gate_up;
+            sliding_window = settings.sliding_window;
+            sliding_pattern = settings.sliding_pattern;
+            attention_multiplier = settings.attention_multiplier;
+            embedding_multiplier = settings.embedding_multiplier;
+            residual_multiplier = settings.residual_multiplier;
+            logit_mul = settings.logit_mul;
+            logit_div = settings.logit_div;
+        }
+
         match model_type {
-            Some("llama") | Some("minicpm") => {
-                // A `llama` checkpoint with attention bias would need the Qwen2 bias
-                // emit, untested here; reject rather than emit an unvalidated graph.
-                if ob("attention_bias") == Some(true) {
-                    return Err(
-                        "the OpenXLA emitter does not support a `llama` checkpoint with \
-                         attention_bias = true (only the bias-bearing dense arches carry a \
-                         q/k/v bias here)"
-                            .to_string(),
-                    );
-                }
-                if model_type == Some("minicpm") {
-                    tie_default = false;
-                }
-                // MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`)
-                // apply to `model_type = "minicpm"` only. The "llama-format"
-                // MiniCPM conversions (`LlamaForCausalLM`, `model_type = "llama"`)
-                // fold the scalars into the weights and keep the fields as
-                // leftovers that Transformers' Llama and the MLX Llama ignore;
-                // applying them again scaled the hidden state twice, and
-                // minicpm-2b-sft-4bit-llama-format-mlx decoded `>` forever (#4190).
-                if model_type == Some("minicpm")
-                    && let Some(se) = of("scale_emb")
-                {
-                    embedding_multiplier = Some(se as f32);
-                    if let Some(sd) = of("scale_depth") {
-                        residual_multiplier = Some((sd / (n_layers as f64).sqrt()) as f32);
-                    }
-                    if let Some(dmb) = of("dim_model_base") {
-                        // Dividing the pre-head hidden by hidden/dim_model_base is a
-                        // logit divide (the LM head is bias-free).
-                        logit_div = Some((hidden as f64 / dmb) as f32);
-                    }
-                }
-            }
-            // Mistral is the Llama forward (no bias, plain RoPE) with GQA; it is
-            // the text model of llava-v1.6-mistral (#4191). A set
-            // `sliding_window` would need a banded mask the uniform Llama graph
-            // does not emit, so it is refused rather than served globally.
-            Some("mistral") => {
-                if let Some(window) = ou("sliding_window") {
-                    return Err(format!(
-                        "the OpenXLA emitter does not support a `mistral` checkpoint with \
-                         sliding_window = {window}: its banded attention mask is not emitted \
-                         for the uniform Llama-style graph (only sliding_window = null is \
-                         served)"
-                    ));
-                }
-            }
+            // Resolved from the dense family table above.
+            _ if family.is_some() => {}
             Some("qwen2") | Some("qwen2_vl") | Some("qwen2_5_vl") => {
                 // Qwen2-VL keeps the Qwen2 language configuration at the wrapper
                 // root (unlike LLaVA's nested `text_config`). Its language graph
@@ -1629,58 +1639,6 @@ impl Config {
                 }
                 rope_local_base = of("rope_local_base_freq");
             }
-            // issue #499 dense pack: each maps to a proven Llama / Qwen2 forward with
-            // a config / naming delta and no new emit.
-            Some("seed_oss") | Some("mimo") | Some("internlm3") => {
-                // Bias-bearing dense forwards: Seed-OSS / MiMo expose the q/k/v bias
-                // as `attention_bias`, InternLM3 as `qkv_bias`. MiMo's config
-                // `sliding_window` is deliberately not read (served globally, as for
-                // Qwen2); the rope block serves Seed-OSS `default` / InternLM3
-                // `dynamic` as plain RoPE.
-                qkv_bias = ob("attention_bias") == Some(true) || ob("qkv_bias") == Some(true);
-            }
-            Some("exaone") => {
-                // ExaOne 3.x: llama3-RoPE Llama with GPT-2-style tensor names (see
-                // `weight_scheme`) and the `num_layers` / `layer_norm_epsilon`
-                // alternate config field names read elsewhere.
-            }
-            // issue #498 dense pack: the parallel-block and norm-variant families.
-            Some("cohere") => {
-                // LayerNorm (bias-free), parallel block, interleaved RoPE, tied,
-                // final logit multiply. `attention_bias` (default false) applies to
-                // q/k/v and o_proj alike.
-                layernorm = true;
-                parallel_block = true;
-                rope_interleaved = true;
-                let ab = ob("attention_bias").unwrap_or(false);
-                qkv_bias = ab;
-                attn_o_bias = ab;
-                if ob("use_qk_norm") == Some(true) {
-                    return Err(
-                        "the OpenXLA emitter does not yet support Cohere `use_qk_norm = true` \
-                         (per-head q/k LayerNorm is a follow-up)"
-                            .to_string(),
-                    );
-                }
-                logit_mul = Some(of("logit_scale").unwrap_or(0.0625) as f32);
-            }
-            Some("cohere2") => {
-                layernorm = true;
-                parallel_block = true;
-                rope_interleaved = true;
-                rope_on_sliding_only = true;
-                let ab = ob("attention_bias").unwrap_or(false);
-                qkv_bias = ab;
-                attn_o_bias = ab;
-                sliding_pattern = ou("sliding_window_pattern").unwrap_or(4).max(1);
-                mlxcel_core::cache::cache_window(
-                    "Cohere2",
-                    ou("sliding_window").unwrap_or(4096),
-                    n_layers > 0 && sliding_pattern > 1,
-                )?;
-                sliding_window = Some(ou("sliding_window").unwrap_or(4096));
-                logit_mul = Some(of("logit_scale").unwrap_or(0.0625) as f32);
-            }
             Some("phi3" | "phi4mm") => {
                 // Fused qkv_proj / gate_up_proj (split at load); RMSNorm; untied.
                 fused_qkv = true;
@@ -1731,45 +1689,6 @@ impl Config {
                 tie_default = false;
                 fused_qkv = true;
                 fused_gate_up = true;
-            }
-            Some("stablelm") => {
-                // LayerNorm with bias, partial RoPE, optional q/k/v bias, untied.
-                layernorm = true;
-                norm_bias = true;
-                tie_default = false;
-                qkv_bias = ob("use_qkv_bias").unwrap_or(false);
-                rotary_dim = partial_rotary(0.25);
-                if ob("qk_layernorm") == Some(true) {
-                    return Err("the OpenXLA emitter does not yet support StableLM \
-                         `qk_layernorm = true` (per-head q/k LayerNorm is a follow-up)"
-                        .to_string());
-                }
-                if ob("use_parallel_residual") == Some(true) {
-                    parallel_block = true;
-                }
-            }
-            Some("starcoder2") => {
-                // LayerNorm with bias, biases on q/k/v/o and the dense (non-gated)
-                // GELU MLP, tied.
-                layernorm = true;
-                norm_bias = true;
-                dense_mlp = true;
-                let ub = ob("use_bias").unwrap_or(true);
-                qkv_bias = ub;
-                attn_o_bias = ub;
-                mlp_bias = ub;
-            }
-            Some("granite") | Some("granitemoe") => {
-                // Llama shape + four scalar multipliers. GraniteMoE (#4196) is
-                // the same block with the MoE FFN built below.
-                let ab = ob("attention_bias").unwrap_or(false);
-                qkv_bias = ab;
-                attn_o_bias = ab;
-                mlp_bias = ob("mlp_bias").unwrap_or(false);
-                attention_multiplier = of("attention_multiplier");
-                embedding_multiplier = of("embedding_multiplier").map(|x| x as f32);
-                residual_multiplier = of("residual_multiplier").map(|x| x as f32);
-                logit_div = of("logits_scaling").map(|x| x as f32);
             }
             Some("minicpm3") => {
                 return Err(
@@ -1870,14 +1789,16 @@ impl Config {
                     .to_string());
             }
             other => {
+                // The table families are listed from the table itself, so a
+                // new row shows up here without editing this message.
                 return Err(format!(
-                    "the OpenXLA emitter supports the dense architectures Llama, Mistral, Qwen2, \
-                     Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, \
-                     Cohere, Cohere2, Phi3, Phi4MM, Molmo, Molmo2, StableLM, StarCoder2, Granite, and MiniCPM, plus \
+                    "the OpenXLA emitter supports the dense architectures {}, Qwen2, \
+                     Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Phi3, Phi4MM, Molmo, and Molmo2, plus \
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
                      ERNIE-4.5-MoE, and GraniteMoE mixture-of-experts architectures; \
                      config.json model_type = {other:?} (other MoE / MLA / \
-                     novel-activation variants are follow-ups)"
+                     novel-activation variants are follow-ups)",
+                    super::dense_family::supported_labels()
                 ));
             }
         }
@@ -1930,6 +1851,15 @@ impl Config {
                 original_max_position_embeddings: ou("original_max_position_embeddings"),
                 phi4mm: is_phi4mm,
             },
+        )?;
+
+        // The RoPE base: `rope_theta`, stretched once by a fixed NTK alpha for a
+        // family whose facts say so (HunYuan dense, #4194).
+        let rope_theta = super::rope_config::rope_base_from_json(
+            rope_base,
+            rope_scaling,
+            f("rope_theta")?,
+            rotary_dim.unwrap_or(head_dim),
         )?;
 
         let mrope = match rope_scaling.and_then(|scaling| scaling.get("mrope_section")) {
@@ -2185,7 +2115,7 @@ impl Config {
             n_kv: u("num_key_value_heads")?,
             head_dim,
             eps,
-            rope_theta: f("rope_theta")?,
+            rope_theta,
             vocab: u("vocab_size")?,
             rope,
             qkv_bias,
@@ -2219,6 +2149,8 @@ impl Config {
             rope_interleaved,
             rotary_dim,
             rope_on_sliding_only,
+            qk_norm_after_rope,
+            norm_weightless,
             attention_multiplier,
             embedding_multiplier,
             residual_multiplier,
@@ -2347,7 +2279,11 @@ impl Config {
     /// one); the packed in-graph path (`supports_packed_quant`) takes precedence
     /// when its env opt-in is set, since it keeps the weights ui32-resident instead.
     pub(crate) fn supports_f16_resident(&self) -> bool {
-        ((!self.fused_qkv && !self.fused_gate_up) || self.weight_scheme == WeightScheme::Molmo)
+        ((!self.fused_qkv && !self.fused_gate_up)
+            || matches!(
+                self.weight_scheme,
+                WeightScheme::Molmo | WeightScheme::Olmo | WeightScheme::Glm4
+            ))
             && self.mla.is_none()
     }
 
@@ -2618,21 +2554,17 @@ mod tests {
         assert!(config.embeddings_prefill_uses_authoritative_mask);
     }
 
-    /// ERNIE-4.5 is rejected with a message naming its interleaved (GPT-J-style)
-    /// RoPE: it looks like a plain-RoPE Llama in config.json but its `rotate_half`
-    /// rotates the (2i, 2i+1) pairs, not the (i, i+d/2) halves the Llama emit uses,
-    /// so a half-split emit would be wrong. Deferred (it is not a validated target).
+    /// ERNIE-4.5 is Llama with interleaved RoPE (`traditional = true` in the MLX
+    /// model): it rotates the (2i, 2i+1) pairs, not the (i, i+d/2) halves. The
+    /// dense family table serves it with the interleaved emit (#4194).
     #[test]
-    fn rejects_ernie4_5_interleaved_rope() {
+    fn parses_ernie4_5_with_interleaved_rope() {
         let j = r#"{"model_type":"ernie4_5","hidden_size":1024,"intermediate_size":3072,
             "num_hidden_layers":18,"num_attention_heads":16,"num_key_value_heads":2,
             "head_dim":128,"rms_norm_eps":1e-5,"rope_theta":500000,"vocab_size":103424,
             "tie_word_embeddings":true,"hidden_act":"silu","use_bias":false}"#;
-        let err = Config::from_json_str(j).expect_err("ernie4_5 is deferred");
-        assert!(
-            err.contains("interleaved"),
-            "names the interleaved-RoPE reason: {err}"
-        );
+        let c = Config::from_json_str(j).expect("ernie4_5 parses");
+        assert!(c.rope_interleaved, "ernie4_5 rotates adjacent pairs");
     }
 
     /// Seed-OSS parses to a Qwen2-style bias forward: `attention_bias = true` turns

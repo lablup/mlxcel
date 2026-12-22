@@ -68,6 +68,46 @@ fn canonical_ids_match_the_former_mlx_overrides() {
     }
 }
 
+/// The ids the MLX `eos_token_ids` overrides of the dense families added in
+/// #4194 returned before they read the table.
+#[test]
+fn canonical_ids_match_the_former_dense_family_overrides() {
+    let cases: &[(&str, &[i32])] = &[
+        ("ernie4_5", &[2]),
+        ("exaone4", &[361]),
+        ("hunyuan_v1_dense", &[120020]),
+        ("olmo", &[50279]),
+        ("glm4", &[2, 151329, 151336, 151338]),
+        ("mistral", &[2]),
+    ];
+    for (model_type, expected) in cases {
+        assert_eq!(
+            canonical_stop_ids(model_type),
+            expected.to_vec(),
+            "model_type {model_type}"
+        );
+    }
+}
+
+/// ERNIE 4.5's turn end comes from the tokenizer, and GLM-4's legacy id 2 is
+/// never applied through a lookup.
+#[test]
+fn dense_family_turn_ends_resolve_through_the_tokenizer() {
+    let ernie = vocab(&[("</s>", 2), ("<|end_of_sentence|>", 100272)]);
+    assert_eq!(resolve_stop_ids(&[2], "ernie4_5", &ernie), vec![2, 100272]);
+    let glm4 = vocab(&[
+        ("<|endoftext|>", 151329),
+        ("<|user|>", 151336),
+        ("<|observation|>", 151338),
+    ]);
+    assert_eq!(
+        resolve_stop_ids(&[151329], "glm4", &glm4),
+        vec![151329, 151336, 151338]
+    );
+    let exaone4 = vocab(&[("[|endofturn|]", 361)]);
+    assert_eq!(resolve_stop_ids(&[], "exaone4", &exaone4), vec![361]);
+}
+
 /// StableLM and Falcon-Mamba have no reference id for `<|im_end|>`, and
 /// unknown families have no tokens, so neither gains a canonical id.
 #[test]
