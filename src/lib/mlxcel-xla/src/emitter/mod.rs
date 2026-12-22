@@ -136,6 +136,8 @@ mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
 #[cfg(test)]
+mod mla_absorb_tests;
+#[cfg(test)]
 mod moe_compile_tests;
 #[cfg(test)]
 mod moe_families_tests;
@@ -216,6 +218,8 @@ pub use gemma3n_qmv::{
 };
 #[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
+#[allow(unused_imports)]
+pub(crate) use mla_config::{MLA_ABSORB_ENV, mla_absorb_requested};
 #[allow(unused_imports)]
 pub(crate) use phi4_audio::{
     Phi4AudioConfig, Phi4AudioDiagnosticSpec, Phi4AudioWeightSpec, emit_phi4_audio,

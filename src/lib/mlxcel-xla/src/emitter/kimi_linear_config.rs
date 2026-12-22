@@ -160,6 +160,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         q_lora_rank: None,
         kv_layout: mlxcel_model_spec::mla::KvLayout::Split,
         fixed_latent_eps: false,
+        absorb_decode: false,
         kv_lora_rank,
         qk_nope_head_dim: qk_nope,
         qk_rope_head_dim: qk_rope,

@@ -218,6 +218,12 @@ pub struct MlaConfig {
     /// `true` the DeepSeek-style references' fixed
     /// [`LATENT_NORM_EPS`](mlxcel_model_spec::mla::LATENT_NORM_EPS).
     pub fixed_latent_eps: bool,
+    /// Whether the decode graphs attend over the cached latent instead of
+    /// expanding it to per-head keys and values (issue #4251). The loader sets
+    /// it from `MLXCEL_XLA_MLA_ABSORB`
+    /// ([`mla_absorb_requested`](super::mla_config::mla_absorb_requested)); off
+    /// for every parsed config, so the committed goldens stay byte-identical.
+    pub absorb_decode: bool,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
