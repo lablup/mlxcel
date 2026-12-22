@@ -156,6 +156,25 @@ impl DeltaConfig {
         {
             return Err("delta state shape overflows usize".to_string());
         }
+        // The widths `conv_dim` and `conv_state_dims` form unchecked.
+        let conv_dim = match self.gate {
+            DeltaGate::Scalar => self
+                .n_k_heads
+                .checked_mul(self.head_k_dim)
+                .and_then(|key| key.checked_mul(2))
+                .zip(self.n_v_heads.checked_mul(self.head_v_dim))
+                .and_then(|(keys, value)| keys.checked_add(value)),
+            DeltaGate::PerChannel => self
+                .n_v_heads
+                .checked_mul(self.head_k_dim)
+                .and_then(|width| width.checked_mul(3)),
+        };
+        if conv_dim
+            .and_then(|width| width.checked_mul(self.conv_kernel))
+            .is_none()
+        {
+            return Err("delta short conv width overflows usize".to_string());
+        }
         Ok(())
     }
 
