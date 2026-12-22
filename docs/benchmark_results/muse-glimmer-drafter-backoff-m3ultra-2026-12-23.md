@@ -30,6 +30,19 @@ The mixed-length "before" column used 8 chat prompts of the same kind on the sam
 
 At B = 4 most of the gain is the shared classic step, not drafting. Glimmer's classic decode runs one forward per request, so four rows read every weight four times. A window reads it once, exactly, because the row-invariant product gives row r the bits of its own one-row product. With 4 rows the policy mixes both: a mixed-length window of four 256-token requests took 27 to 59 drafted rounds and 139 to 190 classic steps, a sampled one 14 to 29 drafted rounds and 202 to 222 classic steps. At B = 2 it drafts almost every round (102 to 118 drafted, 5 to 7 classic).
 
+Median time of one exact forward from a 512-token prefill (`real_checkpoint_profile_of_the_verify_step`). "Stacked" is the #4185 window, which kept all rows in one cache of equal length:
+
+| Rows x width | Stacked (#4185) | Separate caches |
+|---|---|---|
+| 1 x 1 | 33.23 ms | 33.22 ms |
+| 1 x 4 | 35.57 ms | 36.05 ms |
+| 2 x 4 | 35.85 ms | 43.29 ms |
+| 4 x 1 | not measured | 35.56 ms |
+| 4 x 4 | 57.90 ms | 74.04 ms |
+| 4 x 8 | 108.62 ms | 128.58 ms |
+
+Separate caches make a drafted window forward 18 to 28% slower, because each row runs its own attention. Per-row accepts and the shared classic step more than pay for it: equal-length prompts, the case the stacked window was built for, went from 58.26 to 72.87 tok/s at B = 2 and from 66.82 to 107.92 at B = 4.
+
 With the policy off (`MLXCEL_DFLASH_ADAPTIVE_WIDTH=0`) the same server measured 41.55 (B = 1) and 95.29 (B = 4) tok/s on the equal-length prompts, and 49.50 and 96.71 on the mixed-length ones.
 
 The first classic run of a burst is three steps, and timing it from the first read-back gave 17 ms for a step of about 29 ms, because the pipelined second step was already under way. That first version dropped a drafter that pays and ran the equal-length B = 1 case at 30.98 tok/s. The policy now divides the whole run's time by its steps.
