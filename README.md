@@ -38,47 +38,27 @@ On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.i
 
 ### Run a model
 
-Use an MLX SafeTensors checkpoint directory or its Hugging Face repo ID, not a GGUF file.
-Look for a matching export from [mlx-community](https://huggingface.co/mlx-community) or the model publisher.
-If you find only GGUF quantizations, start from the original SafeTensors weights and convert them with MLX-LM for supported text models. See [Choosing a checkpoint](docs/choosing-a-checkpoint.md) for an example and a memory check.
-
-`mlxcel run` resolves the model, downloads it on first use, reuses it afterward, and starts an interactive chat REPL. A bare model name resolves under `mlx-community` by default.
+Pass a model name to `mlxcel run`. It downloads the model on first use and starts an interactive chat:
 
 ```bash
-# Interactive chat.
 mlxcel run Qwen3.5-0.8B-4bit
-
-# One-shot generation, then exit.
-mlxcel run Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
-
-# With no model argument, use mlx-community/gemma-4-e2b-it-4bit.
-mlxcel run
 ```
 
-`generate`, `serve`, and `inspect` accept the same model forms through `-m`: an existing local path, a HuggingFace `owner/name` repository id, or a bare name. `MLXCEL_DEFAULT_ORG` changes the bare-name organization.
-
-Thinking-capable checkpoints may generate reasoning before the final answer. `run` and `generate` hide reasoning from terminal output by default; pass `--show-reasoning` to display it without the raw marker tokens.
-
-`run` and its chat REPL are clients of the server engine: they start the `mlxcel-server` model worker in-process (one slot, no HTTP listener) and send each turn through the same `/v1/chat/completions` request path, so `mlxcel run -p` and the server give the same output for the same request. Sampling flags map onto the server options of the same name (`--temp`, `--top-k`, `--repeat-last-n`, `--frequency-penalty`, `--dry-sequence-breaker`, `--stop`, ...); with none given, the base sampler stays greedy unless `generation_config.json` sets one. `--draft-model` (with `--draft-kind dflash|mtp` when the drafter does not say) runs speculative decoding through the server's DFlash and MTP paths. In the REPL, `/clear` starts a new conversation, `/image <path>` attaches an image to the next message, and Ctrl-C stops the reply being generated without leaving the chat (a second Ctrl-C quits). The whole conversation is re-sent every turn, so `/image` and `--image` refuse an image once the conversation would hold more than the server's per-request image cap (16 by default); `/clear` starts over.
-
-With no `-n/--max-tokens`, generation continues until EOS or the effective context limit. Pass `-n N` to set a cap.
+Add `-p` for a single reply, and `-n` to limit its length:
 
 ```bash
-mlxcel generate -m Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
-
-# Read-only memory estimate before loading.
-mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
-
-# Emit the same estimate as machine-readable bytes for recipe builders or schedulers.
-mlxcel inspect --json -m Qwen3.5-0.8B-4bit --max-tokens 32768 | python3 -m json.tool
-
-# Abort before generation if the estimated model and KV cache do not fit.
-mlxcel generate -m Qwen3.5-0.8B-4bit -p "Hello" -n 32768 --estimate-memory
+mlxcel run Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
 ```
 
-`generate` is the raw-completion client of the same batch-native engine (`mlxcel_core::engine::DirectEngine`): no server worker or HTTP request path in between, the rendered prompt goes straight through the engine's prefill and decode, so it decodes with the same sampler, finish step and lookahead pipeline as the server's single-sequence row (`MLXCEL_FORCE_SYNC` turns the pipeline off). `--prompt-lookup` runs drafter-free speculative decoding on that engine for any model. `--draft-model` takes an MTP drafter, a DFlash drafter on a target with an offline round loop, or an ordinary smaller checkpoint that shares the target's tokenizer, which drafts from its own KV caches on the same engine loop (`--draft-kind full-model`, auto-detected); `mlxcel-server` serves the same pairing.
+A model can be a name from [mlx-community](https://huggingface.co/mlx-community), a Hugging Face `owner/name` ID or a local directory. It must be an MLX SafeTensors checkpoint, not a GGUF file; see [Choosing a checkpoint](docs/choosing-a-checkpoint.md) if you only find GGUF.
 
-`mlxcel inspect --json` prints a single JSON object with byte-exact `weights_bytes`, `kv_bytes_total`, `activation_bytes`, `backend_inflight_bytes` (ROCm builds only, else 0), `headroom_bytes`, `budget_bytes`, `total_bytes`, `fits`, input flags, and per-token FP16/INT8 KV rates when the model config exposes KV geometry. TurboQuant per-token sizing is reported as `null` until the estimator models those widths directly.
+To check whether a model fits in memory before loading it:
+
+```bash
+mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
+```
+
+See [Running models from the command line](docs/cli.md) for chat commands, `mlxcel generate`, reasoning output, speculative decoding and JSON memory estimates.
 
 ### Start a server
 
@@ -330,6 +310,7 @@ Install with `pip install ./python`. See [Python client](docs/python-client.md) 
 - [Installation and build prerequisites](docs/installation.md)
 - [Running mlxcel in Docker](docs/docker.md) and [on Kubernetes](docs/kubernetes.md)
 - [Environment variables](docs/environment-variables.md)
+- [Running models from the command line](docs/cli.md)
 - [Supported models](docs/supported-models.md)
 - [Architecture overview](docs/architecture.md)
 - [Continuous batching and disaggregated serving](docs/CONTINUOUS_BATCHING.md)
