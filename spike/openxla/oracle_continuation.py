@@ -180,6 +180,26 @@ def _selftest() -> None:
     w = dequantize_block_float(packed, np.array([[128]], dtype=np.uint8), "mxfp4", None)
     assert np.all(w[0, :16] == 12.0) and np.all(w[0, 16:] == -1.0), f"mxfp4 mismatch: {w}"
 
+    # Llama 4 (issue #4201): the split MLX bank re-fuses so HF's
+    # ``bmm(x, gate_up_proj).chunk(2)`` gives back gate then up.
+    e, i, h = 2, 3, 4
+    gate = np.arange(e * i * h, dtype=np.float32).reshape(e, i, h)
+    up = -gate
+    down = np.arange(e * h * i, dtype=np.float32).reshape(e, h, i)
+    t = {
+        "model.layers.0.feed_forward.experts.gate_proj.weight": gate,
+        "model.layers.0.feed_forward.experts.up_proj.weight": up,
+        "model.layers.0.feed_forward.experts.down_proj.weight": down,
+    }
+    _fuse_llama4_experts(t)
+    x = np.ones((e, 1, h), dtype=np.float32)
+    g_hf, u_hf = np.split(x @ t["model.layers.0.feed_forward.experts.gate_up_proj"], 2, axis=-1)
+    assert np.array_equal(g_hf[:, 0], np.einsum("eih,eh->ei", gate, x[:, 0])), "llama4 gate"
+    assert np.array_equal(u_hf[:, 0], np.einsum("eih,eh->ei", up, x[:, 0])), "llama4 up"
+    assert t["model.layers.0.feed_forward.experts.down_proj"].shape == (e, i, h), "llama4 down"
+    assert _llama4_tensor_name("language_model.model.norm.weight") == "model.norm.weight"
+    assert _llama4_tensor_name("vision_model.patch_embedding.linear.weight") is None
+
 
 def read_quantization(model_dir: str) -> dict | None:
     """Return ``{"bits", "group_size"}`` if ``config.json`` marks an MLX-quantized
@@ -212,13 +232,181 @@ def _shard_files(model_dir: str) -> list[tuple[str, list[str]]]:
     raise FileNotFoundError(f"no model.safetensors or index.json in {model_dir}")
 
 
+def _stacked_expert_stem(name: str) -> str | None:
+    """The stacked-bank infix of a 3-D expert tensor name, or ``None``.
+
+    mlx-lm stacks experts under ``switch_mlp``; dots.llm1 conversions keep the
+    stacked bank under ``experts`` (``mlp.experts.gate_proj.weight``).
+    """
+    if ".switch_mlp." in name:
+        return ".switch_mlp."
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        if f".experts.{proj}." in name:
+            return ".experts."
+    return None
+
+
+# Families whose HF module tree differs from the mlx-lm layout beyond the
+# per-expert split (issue #4200); ``_remap_for_hf`` rewrites them whole.
+_REMAPPED_FAMILIES = ("lfm2", "lfm2_moe", "granitemoehybrid")
+
+
+def _torch_depthwise(w: np.ndarray) -> np.ndarray:
+    """An mlx-lm ``[C, K, 1]`` depthwise conv weight as torch's ``[C, 1, K]``."""
+    if w.ndim == 3 and w.shape[2] == 1 and w.shape[1] != 1:
+        return np.ascontiguousarray(w.transpose(0, 2, 1))
+    return w
+
+
+def _remap_for_hf(model_type: str, tensors: dict[str, np.ndarray]) -> None:
+    """Rewrite an mlx-lm LFM2 / LFM2-MoE / GraniteMoeHybrid tensor dict into
+    the names and layouts the transformers modules load (issue #4200).
+
+    The depthwise convs go back to torch's ``[C, 1, K]``. LFM2-MoE's dense
+    SwiGLU returns to ``w1`` / ``w3`` / ``w2`` and its stacked ``switch_mlp``
+    to the fused ``experts.gate_up_proj`` / ``experts.down_proj`` parameters.
+    GraniteMoeHybrid's split dense MLP returns to the fused ``shared_mlp``
+    ``input_linear`` (gate rows, then up rows) / ``output_linear``, and its
+    stacked bank to ``block_sparse_moe.input_linear`` / ``output_linear``.
+    """
+
+    def fuse(gate: str, up: str, down: str, gate_up_to: str, down_to: str, axis: int) -> None:
+        for name in [n for n in tensors if n.endswith(gate)]:
+            stem = name[: -len(gate)]
+            g = tensors.pop(name)
+            u = tensors.pop(stem + up)
+            tensors[stem + gate_up_to] = np.ascontiguousarray(np.concatenate([g, u], axis=axis))
+            tensors[stem + down_to] = tensors.pop(stem + down)
+
+    conv = ".mamba.conv1d.weight" if model_type == "granitemoehybrid" else ".conv.conv.weight"
+    for name in [n for n in tensors if n.endswith(conv)]:
+        tensors[name] = _torch_depthwise(tensors[name])
+    if model_type == "lfm2_moe":
+        fuse(
+            ".feed_forward.switch_mlp.gate_proj.weight",
+            ".feed_forward.switch_mlp.up_proj.weight",
+            ".feed_forward.switch_mlp.down_proj.weight",
+            ".feed_forward.experts.gate_up_proj",
+            ".feed_forward.experts.down_proj",
+            axis=1,
+        )
+        for mlx, hf in (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")):
+            suffix = f".feed_forward.{mlx}.weight"
+            for name in [n for n in tensors if n.endswith(suffix)]:
+                tensors[name[: -len(suffix)] + f".feed_forward.{hf}.weight"] = tensors.pop(name)
+    elif model_type == "granitemoehybrid":
+        fuse(
+            ".mlp.gate_proj.weight",
+            ".mlp.up_proj.weight",
+            ".mlp.down_proj.weight",
+            ".shared_mlp.input_linear.weight",
+            ".shared_mlp.output_linear.weight",
+            axis=0,
+        )
+        fuse(
+            ".block_sparse_moe.switch_mlp.gate_proj.weight",
+            ".block_sparse_moe.switch_mlp.up_proj.weight",
+            ".block_sparse_moe.switch_mlp.down_proj.weight",
+            ".block_sparse_moe.input_linear.weight",
+            ".block_sparse_moe.output_linear.weight",
+            axis=1,
+        )
+
+
+def _fuse_gpt_oss_experts(tensors: dict[str, np.ndarray]) -> None:
+    """Re-fuse an MLX gpt-oss expert bank into the HF layout (issue #4198).
+
+    The MLX conversion splits HF's ``mlp.experts.gate_up_proj`` ``[E, H, 2I]``
+    (gate in the even columns, up in the odd ones) into ``gate_proj`` /
+    ``up_proj`` ``[E, I, H]`` and stores ``down_proj`` as ``[E, H, I]``; HF's
+    ``down_proj`` is ``[E, I, H]``. The biases follow the same interleave.
+    """
+    for name in [n for n in tensors if n.endswith(".mlp.experts.gate_proj.weight")]:
+        base = name[: -len("gate_proj.weight")]
+        gate = tensors.pop(f"{base}gate_proj.weight")
+        up = tensors.pop(f"{base}up_proj.weight")
+        down = tensors.pop(f"{base}down_proj.weight")
+        gate_b = tensors.pop(f"{base}gate_proj.bias")
+        up_b = tensors.pop(f"{base}up_proj.bias")
+        e, i, h = gate.shape
+        fused = np.empty((e, h, 2 * i), dtype=np.float32)
+        fused[:, :, 0::2] = np.transpose(gate, (0, 2, 1))
+        fused[:, :, 1::2] = np.transpose(up, (0, 2, 1))
+        fused_b = np.empty((e, 2 * i), dtype=np.float32)
+        fused_b[:, 0::2] = gate_b
+        fused_b[:, 1::2] = up_b
+        tensors[f"{base}gate_up_proj"] = fused
+        tensors[f"{base}gate_up_proj_bias"] = fused_b
+        tensors[f"{base}down_proj"] = np.ascontiguousarray(np.transpose(down, (0, 2, 1)))
+        tensors[f"{base}down_proj_bias"] = tensors.pop(f"{base}down_proj.bias")
+
+
+_LLAMA4_TYPES = ("llama4", "llama4_text")
+
+
+def _llama4_tensor_name(name: str) -> str | None:
+    """The Llama 4 text-decoder name of an MLX checkpoint tensor, or ``None``
+    for the vision tower and projector (issue #4201).
+
+    A ``llama4`` wrapper conversion stores the decoder under
+    ``language_model.``; a text-only (or truncated) one has no prefix.
+    """
+    if name.startswith("language_model."):
+        return name[len("language_model.") :]
+    if name.startswith(("vision_model.", "multi_modal_projector.")):
+        return None
+    return name
+
+
+def _fuse_llama4_experts(tensors: dict[str, np.ndarray]) -> None:
+    """Re-fuse an MLX Llama 4 expert bank into the HF layout (issue #4201).
+
+    MLX splits HF's ``feed_forward.experts.gate_up_proj`` ``[E, H, 2I]``
+    (gate in the first ``I`` columns, up in the last, ``gate_up.chunk(2)``)
+    into ``gate_proj`` / ``up_proj`` ``[E, I, H]`` and stores ``down_proj``
+    as ``[E, H, I]``; HF's ``down_proj`` is ``[E, I, H]``.
+    """
+    for name in [n for n in tensors if n.endswith(".feed_forward.experts.gate_proj.weight")]:
+        base = name[: -len("gate_proj.weight")]
+        gate = tensors.pop(f"{base}gate_proj.weight")
+        up = tensors.pop(f"{base}up_proj.weight")
+        down = tensors.pop(f"{base}down_proj.weight")
+        fused = np.concatenate([np.transpose(gate, (0, 2, 1)), np.transpose(up, (0, 2, 1))], axis=2)
+        tensors[f"{base}gate_up_proj"] = np.ascontiguousarray(fused)
+        tensors[f"{base}down_proj"] = np.ascontiguousarray(np.transpose(down, (0, 2, 1)))
+
+
+def _llama4_text_config(cfg: dict) -> dict:
+    """A ``llama4`` wrapper config as the ``llama4_text`` config HF's
+    ``Llama4ForCausalLM`` loads (a text-only config passes through)."""
+    if cfg.get("model_type") == "llama4":
+        text = dict(cfg["text_config"])
+        for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            text.setdefault(key, cfg.get(key))
+    else:
+        text = dict(cfg)
+    text["model_type"] = "llama4_text"
+    text["architectures"] = ["Llama4ForCausalLM"]
+    # Released configs write `attn_temperature_tuning: 4`; transformers 5
+    # validates the field as a bool and reads it for truthiness.
+    if "attn_temperature_tuning" in text:
+        text["attn_temperature_tuning"] = bool(text["attn_temperature_tuning"])
+    return text
+
+
 def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
+    import torch
     from safetensors import safe_open
     from safetensors.numpy import save_file
 
     os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(model_dir, "config.json")) as f:
+        model_type = json.load(f).get("model_type", "")
+    remapped = model_type in _REMAPPED_FAMILIES
+    gpt_oss = model_type == "gpt_oss"
+    llama4 = model_type in _LLAMA4_TYPES
     tensors: dict[str, np.ndarray] = {}
     for path, names in _shard_files(model_dir):
         nameset = set(names)
@@ -231,13 +419,22 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
             for name in names:
                 if name.endswith((".scales", ".biases", ".global_scale")):
                     continue  # consumed with the paired .weight
+                out_name = name
+                if llama4:
+                    out_name = _llama4_tensor_name(name)
+                    if out_name is None:
+                        continue  # the vision tower is not part of the oracle
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
                 if base is not None and f"{base}.scales" in nameset:
                     packed = fnp.get_tensor(name).astype(np.uint32)
-                    raw_scales = fnp.get_tensor(f"{base}.scales")
-                    scales_u8 = raw_scales.dtype == np.uint8
+                    # numpy has no bfloat16, so the scale plane's dtype and shape
+                    # come from the torch handle; only a block-float (uint8)
+                    # plane is read through numpy.
+                    scales_pt = fpt.get_tensor(f"{base}.scales")
+                    scales_u8 = scales_pt.dtype == torch.uint8
+                    raw_scales = fnp.get_tensor(f"{base}.scales") if scales_u8 else None
                     mode, bits, group = resolve_spec(
-                        quant, base, packed.shape, raw_scales.shape, scales_u8
+                        quant, base, packed.shape, tuple(scales_pt.shape), scales_u8
                     )
                     lead = packed.shape[:-1]
                     flat = packed.reshape(-1, packed.shape[-1])
@@ -274,18 +471,30 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                                 flat, sc, mode, None if gs is None else float(gs[0])
                             )
                     w = w.reshape(*lead, -1)
-                    if w.ndim == 3 and ".switch_mlp." in name:
+                    # gpt-oss and the remapped families keep their stacked
+                    # bank; it is re-fused below.
+                    keep = remapped or gpt_oss or llama4
+                    stem = _stacked_expert_stem(name) if w.ndim == 3 and not keep else None
+                    if stem is not None:
                         # The HF reference reads one tensor per expert.
                         for e in range(w.shape[0]):
-                            tensors[name.replace(".switch_mlp.", f".experts.{e}.")] = w[e]
+                            tensors[name.replace(stem, f".experts.{e}.")] = w[e]
                     else:
-                        tensors[name] = w
+                        tensors[out_name] = w
                 else:
-                    tensors[name] = fpt.get_tensor(name).float().numpy()
+                    tensors[out_name] = fpt.get_tensor(name).float().numpy()
+    if remapped:
+        _remap_for_hf(model_type, tensors)
+    if gpt_oss:
+        _fuse_gpt_oss_experts(tensors)
+    if llama4:
+        _fuse_llama4_experts(tensors)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
 
     with open(os.path.join(model_dir, "config.json")) as f:
         cfg = json.load(f)
+    if llama4:
+        cfg = _llama4_text_config(cfg)
     cfg.pop("quantization", None)
     cfg.pop("quantization_config", None)
     with open(os.path.join(out_dir, "config.json"), "w") as f:

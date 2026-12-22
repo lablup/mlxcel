@@ -201,8 +201,9 @@ fn default_true() -> bool {
     true
 }
 fn default_time_step_limit() -> (f32, f32) {
-    // The `ssm_update` default (Granite passes no explicit limit).
-    (0.001, 100.0)
+    // The `ssm_update` default (Granite passes no explicit limit), shared with
+    // the OpenXLA reader.
+    mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_TIME_STEP_LIMIT
 }
 
 impl ModelArgs {

@@ -304,6 +304,9 @@ pub(super) fn recurrent_gemma_from_json(
         sliding_window: Some(window),
         weight_scheme: WeightScheme::RecurrentGemma,
         rglru: Some(rglru),
+        layer_attn_table: None,
+        value_norm: false,
+        layer_scalar: false,
         layer_mixers,
         ..Config::llama_3_2_1b()
     })

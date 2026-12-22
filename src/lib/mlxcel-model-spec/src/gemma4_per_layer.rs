@@ -27,9 +27,10 @@
 //! <https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/gemma4/config.py>
 //! (Blaizzy/mlx-vlm#2719).
 //!
-//! The function lives here rather than in the model crate so the Gemma 4
-//! target config there and the MTP drafter config in this crate resolve the
-//! block with one rule, the same reason [`crate::rope_parameters`] is here.
+//! The function lives in the spec crate so the Gemma 4 target config in the
+//! model crate, the MTP drafter config in `mlxcel-core` and the OpenXLA
+//! emitter ([`crate::gemma4_layout`]) resolve the block with one rule.
+//! `mlxcel-core` re-exports it at `mlxcel_core::gemma4_per_layer`.
 
 use std::collections::BTreeMap;
 
