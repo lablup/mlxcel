@@ -655,6 +655,34 @@ fn malformed_expert_tensors_are_refused_by_name() {
         "{error}"
     );
 
+    // Block scales with the right element count in the wrong shape miss the
+    // device transcode, and the native host transcode would read them
+    // row-major into planes of the right shape (review of #4229).
+    let (mut weights, _) = moe_checkpoint();
+    let key = format!("{LAYER}.experts.1.gate_proj.weight_scale");
+    mlxcel_core::eval(&weights[&key]);
+    let scales = mlxcel_core::array_to_raw_bytes(&weights[&key]);
+    weights.insert(key, bytes(&scales, &[HIDDEN / 16, ROUTED]));
+    let error = sanitize_error(weights);
+    assert!(
+        error.contains("model.layers.0.mlp.experts.1.gate_proj")
+            && error.contains("weight_scale has shape [16, 128]"),
+        "{error}"
+    );
+
+    // A tensor scale with more than one element.
+    let (mut weights, _) = moe_checkpoint();
+    weights.insert(
+        format!("{LAYER}.experts.3.down_proj.weight_scale_2"),
+        mlxcel_core::from_slice_f32(&[1.0e-3, 2.0e-3], &[2]),
+    );
+    let error = sanitize_error(weights);
+    assert!(
+        error.contains("model.layers.0.mlp.experts.3.down_proj")
+            && error.contains("weight_scale_2 has 2 elements"),
+        "{error}"
+    );
+
     // An expert with no tensor scale at all is not a triplet: its block
     // scales are left behind and named.
     let (mut weights, _) = moe_checkpoint();
@@ -852,20 +880,12 @@ fn expert_streaming_is_off_for_a_modelopt_checkpoint() {
     assert!(stream_geometry(&full_config(None)).is_some());
 
     let _lock = crate::test_support::env_lock::env_lock();
-    let previous = std::env::var_os(EXPERT_STREAM_ENV);
-    // SAFETY: serialized via env_lock.
-    unsafe { std::env::set_var(EXPERT_STREAM_ENV, "1") };
-    let forced = ExpertStream::resolve(dir.path(), 4, EXPERTS, 2, 0);
-    // SAFETY: serialized via env_lock.
-    unsafe { std::env::set_var(EXPERT_STREAM_ENV, "auto") };
-    let auto = ExpertStream::resolve(dir.path(), 4, EXPERTS, 2, 0);
-    // SAFETY: serialized via env_lock.
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var(EXPERT_STREAM_ENV, value),
-            None => std::env::remove_var(EXPERT_STREAM_ENV),
-        }
-    }
+    let resolve_with = |value: &str| {
+        let _stream = ScopedEnv::set(&[EXPERT_STREAM_ENV], EXPERT_STREAM_ENV, value);
+        ExpertStream::resolve(dir.path(), 4, EXPERTS, 2, 0)
+    };
+    let forced = resolve_with("1");
+    let auto = resolve_with("auto");
     let error = forced.expect_err("=1 must be refused for ModelOpt NVFP4");
     assert!(error.contains("ModelOpt NVFP4"), "{error}");
     assert!(

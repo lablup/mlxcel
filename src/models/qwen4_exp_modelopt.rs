@@ -328,6 +328,69 @@ fn require_native_route(targets_affine: bool, first_module: &str) -> Result<(), 
     Ok(())
 }
 
+/// Refuse an expert triplet whose source layout the shared repack would
+/// misread. On the native routes the repack keeps its historical, looser
+/// checks: a block-scale tensor with the right element count but the wrong
+/// shape (transposed, say) misses the device transcode, and the host
+/// transcode then reads it row-major into planes of the right shape. The
+/// stacked experts would load with wrong weights and pass every later check,
+/// so the layout is checked here first. A triplet missing its packed weight
+/// or its block scales is left to the repack, which skips it, and to the
+/// "not repacked" refusal after it.
+fn check_triplet_layout(text: &WeightMap, module: &str) -> Result<(), String> {
+    let (Some(weight), Some(scale), Some(scale2)) = (
+        text.get(&format!("{module}.weight")),
+        text.get(&format!("{module}.weight_scale")),
+        text.get(&format!("{module}.weight_scale_2")),
+    ) else {
+        return Ok(());
+    };
+    let block_bytes = NVFP4_PAIR.0 / 2;
+    let weight_shape = mlxcel_core::array_shape(weight);
+    let weight_dtype = mlxcel_core::array_dtype(weight);
+    let scale_shape = mlxcel_core::array_shape(scale);
+    let scale_dtype = mlxcel_core::array_dtype(scale);
+    let problem = match weight_shape[..] {
+        _ if weight_dtype != dtype::UINT8 => Some(format!(
+            "its weight has dtype {weight_dtype}, not packed uint8 E2M1 codes"
+        )),
+        [out, packed] if out > 0 && packed > 0 && packed % block_bytes == 0 => {
+            let expected = [out, packed / block_bytes];
+            if scale_shape != expected {
+                Some(format!(
+                    "its weight_scale has shape {scale_shape:?}, but a weight of shape \
+                     {weight_shape:?} needs {expected:?} (one scale per {} inputs)",
+                    NVFP4_PAIR.0
+                ))
+            } else if !matches!(
+                scale_dtype,
+                dtype::UINT8 | dtype::FLOAT16 | dtype::BFLOAT16 | dtype::FLOAT32
+            ) {
+                Some(format!(
+                    "its weight_scale has dtype {scale_dtype}, not E4M3 bytes or a float"
+                ))
+            } else if mlxcel_core::array_size(scale2) != 1 {
+                Some(format!(
+                    "its weight_scale_2 has {} elements, not one per-tensor scale",
+                    mlxcel_core::array_size(scale2)
+                ))
+            } else {
+                None
+            }
+        }
+        _ => Some(format!(
+            "its weight has shape {weight_shape:?}, not [out, in / 2] with in a multiple of {}",
+            NVFP4_PAIR.0
+        )),
+    };
+    match problem {
+        None => Ok(()),
+        Some(problem) => Err(format!(
+            "Qwen4-Exp ModelOpt NVFP4 expert {module} cannot be repacked: {problem}"
+        )),
+    }
+}
+
 /// Repack the routed experts' ModelOpt NVFP4 triplets in `text` (canonical
 /// keys) into per-expert MLX `nvfp4` planes with a `global_scale` each, ready
 /// for [`super::sanitize`]'s stacking.
@@ -367,6 +430,9 @@ pub(crate) fn repack_expert_triplets(text: &mut WeightMap) -> Result<(), String>
         crate::models::sanitize::nvfp4_repack_targets_affine()?,
         first_module,
     )?;
+    for module in &modules {
+        check_triplet_layout(text, module)?;
+    }
 
     let started = std::time::Instant::now();
     crate::models::sanitize::repack_nvfp4_weights_to_quantized(text, None)?;
