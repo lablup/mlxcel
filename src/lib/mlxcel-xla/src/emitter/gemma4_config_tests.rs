@@ -218,6 +218,12 @@ fn layouts_not_served_yet_are_refused_by_name() {
     activation["text_config"]["hidden_activation"] = json!("relu");
     assert!(refusal(&activation).contains("hidden_activation"));
 
+    let mut sliding_rope = gemma4_31b();
+    sliding_rope["text_config"]["rope_parameters"]["sliding_attention"]["rope_type"] =
+        json!("proportional");
+    let err = refusal(&sliding_rope);
+    assert!(err.contains("sliding_attention.rope_type"), "{err}");
+
     let mut geometry = gemma4_31b();
     geometry["text_config"]["layer_types"] = json!(["sliding_attention"]);
     assert!(refusal(&geometry).contains("layer_types"));
