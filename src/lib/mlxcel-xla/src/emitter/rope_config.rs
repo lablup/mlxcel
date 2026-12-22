@@ -26,7 +26,9 @@
 //! configs use.
 
 use super::config::{LongRopeShort, RopeScaling};
-use mlxcel_model_spec::dense_family::{RopeBase, ntk_alpha_rope_base};
+use mlxcel_model_spec::dense_family::{
+    NTK_ALPHA_SCALING_TYPE, RopeBase, ntk_alpha_applies, ntk_alpha_rope_base,
+};
 use serde_json::Value;
 
 /// The config values outside the block that a scheme reads.
@@ -119,13 +121,15 @@ pub(crate) fn rope_base_from_json(
         .get("rope_type")
         .or_else(|| scaling.get("type"))
         .and_then(Value::as_str);
-    if rope_type != Some("dynamic") {
+    if rope_type != Some(NTK_ALPHA_SCALING_TYPE) {
         return Ok(theta);
     }
-    const SCHEME: &str = "dynamic";
+    const SCHEME: &str = NTK_ALPHA_SCALING_TYPE;
     let alpha = match optional_number(scaling, SCHEME, "alpha")? {
-        None | Some(0.0) => return Ok(theta),
-        Some(alpha) => positive(SCHEME, "alpha", alpha)?,
+        Some(alpha) if ntk_alpha_applies(rope_type, Some(alpha as f32)) => {
+            positive(SCHEME, "alpha", alpha)?
+        }
+        _ => return Ok(theta),
     };
     if rotary_width <= 2 {
         return Err(format!(

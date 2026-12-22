@@ -79,7 +79,6 @@ pub(super) enum Mlp {
 /// The config and the dimensions a row's reader sees.
 pub(super) struct FamilyInput<'a> {
     pub config: &'a Value,
-    pub model_type: &'a str,
     pub hidden: usize,
     pub head_dim: usize,
     pub n_layers: usize,
@@ -329,7 +328,7 @@ pub(super) static FAMILIES: &[DenseFamily] = &[
         },
         qk_norm: Switch::Keys {
             keys: &["use_qk_norm"],
-            default: true,
+            default: spec::HUNYUAN_USE_QK_NORM_DEFAULT,
         },
         reader: None,
         ..LLAMA
@@ -356,7 +355,7 @@ pub(super) static FAMILIES: &[DenseFamily] = &[
         weight_scheme: WeightScheme::Glm4,
         qkv_bias: Switch::Keys {
             keys: &["attention_bias"],
-            default: true,
+            default: spec::GLM4_ATTENTION_BIAS_DEFAULT,
         },
         fused_gate_up: true,
         partial_rotary: Some(0.5),

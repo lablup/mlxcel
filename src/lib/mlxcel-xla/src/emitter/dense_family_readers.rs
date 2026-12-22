@@ -160,6 +160,25 @@ pub(super) fn exaone4(input: &FamilyInput<'_>, _: &mut DenseSettings) -> Result<
             input.config["sliding_window_pattern"]
         ));
     }
+    // A config may describe the same hybrid layout through `layer_types`
+    // alone; any sliding layer there is refused the same way.
+    let sliding = input
+        .config
+        .get("layer_types")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|types| {
+            types
+                .iter()
+                .any(|kind| kind.as_str() != Some("full_attention"))
+        });
+    if sliding {
+        return Err(format!(
+            "the OpenXLA emitter does not support EXAONE-4 hybrid attention \
+             (`layer_types = {}` has a layer other than `full_attention`); only \
+             checkpoints whose every layer is global attention are served",
+            input.config["layer_types"]
+        ));
+    }
     Ok(())
 }
 

@@ -83,7 +83,7 @@ fn default_max_position_embeddings() -> usize {
 }
 
 fn default_tie_word_embeddings() -> bool {
-    true
+    mlxcel_model_spec::dense_family::ERNIE4_5.tie_default
 }
 
 impl ModelArgs {

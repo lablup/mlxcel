@@ -68,7 +68,7 @@ pub struct Quantization {
 }
 
 fn default_attention_bias() -> bool {
-    true
+    mlxcel_model_spec::dense_family::GLM4_ATTENTION_BIAS_DEFAULT
 }
 
 fn default_rope_traditional() -> bool {

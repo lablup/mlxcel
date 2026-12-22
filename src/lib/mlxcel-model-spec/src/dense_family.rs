@@ -226,6 +226,24 @@ pub fn ntk_alpha_rope_base(theta: f32, alpha: f32, dims: usize) -> f32 {
     theta * alpha.powf(dims / (dims - 2.0))
 }
 
+/// The `rope_scaling` type under which a HunYuan `alpha` stretches the base.
+pub const NTK_ALPHA_SCALING_TYPE: &str = "dynamic";
+
+/// Whether a `rope_scaling` block stretches the base by [`ntk_alpha_rope_base`]:
+/// its type is [`NTK_ALPHA_SCALING_TYPE`] and it carries a non-zero `alpha`.
+/// Any other block leaves `rope_theta` as written, on every backend.
+#[must_use]
+pub fn ntk_alpha_applies(scaling_type: Option<&str>, alpha: Option<f32>) -> bool {
+    scaling_type == Some(NTK_ALPHA_SCALING_TYPE) && alpha.is_some_and(|alpha| alpha != 0.0)
+}
+
+/// GLM-4's `attention_bias` when `config.json` does not declare it: the
+/// q/k/v projections carry a bias.
+pub const GLM4_ATTENTION_BIAS_DEFAULT: bool = true;
+
+/// HunYuan dense v1's `use_qk_norm` when `config.json` does not declare it.
+pub const HUNYUAN_USE_QK_NORM_DEFAULT: bool = true;
+
 /// OLMo's LayerNorm epsilon (`hf_olmo` builds `nn.LayerNorm` with `eps=1e-5`
 /// and no config field for it).
 pub const OLMO_NORM_EPS: f32 = 1e-5;
@@ -373,6 +391,15 @@ mod tests {
         let expected = theta * alpha.powf(dims / (dims - 2.0));
         assert_eq!(ntk_alpha_rope_base(10_000.0, 1000.0, 128), expected);
         assert_eq!(ntk_alpha_rope_base(10_000.0, 1.0, 128), 10_000.0);
+    }
+
+    #[test]
+    fn ntk_alpha_applies_only_to_dynamic_blocks_with_an_alpha() {
+        assert!(ntk_alpha_applies(Some("dynamic"), Some(1000.0)));
+        assert!(!ntk_alpha_applies(Some("dynamic"), Some(0.0)));
+        assert!(!ntk_alpha_applies(Some("dynamic"), None));
+        assert!(!ntk_alpha_applies(Some("linear"), Some(1000.0)));
+        assert!(!ntk_alpha_applies(None, Some(1000.0)));
     }
 
     #[test]

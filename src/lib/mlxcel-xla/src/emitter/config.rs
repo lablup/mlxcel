@@ -1155,12 +1155,15 @@ impl Config {
         // The checkpoint tensor naming: the family row's scheme, else the
         // standard HF Llama layout. Loader-only (see [`WeightScheme`]), so it
         // never changes the emitted graph.
-        let weight_scheme = match model_type {
-            _ if family.is_some() => family.map_or(WeightScheme::Llama, |f| f.weight_scheme),
-            Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
-            Some("molmo") => WeightScheme::Molmo,
-            Some("kimi_linear") => WeightScheme::KimiLinear,
-            _ => WeightScheme::Llama,
+        let weight_scheme = if let Some(family) = family {
+            family.weight_scheme
+        } else {
+            match model_type {
+                Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
+                Some("molmo") => WeightScheme::Molmo,
+                Some("kimi_linear") => WeightScheme::KimiLinear,
+                _ => WeightScheme::Llama,
+            }
         };
 
         // MLX quantization: the shared descriptor (issue #4193), with what the
@@ -1407,7 +1410,6 @@ impl Config {
         if let Some(family) = family {
             let settings = family.settings(&super::dense_family::FamilyInput {
                 config: v,
-                model_type: model_type.unwrap_or_default(),
                 hidden,
                 head_dim,
                 n_layers,

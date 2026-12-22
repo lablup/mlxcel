@@ -167,6 +167,18 @@ fn exaone4_is_post_norm_with_qk_norm_before_rope() {
 fn exaone4_refuses_hybrid_attention() {
     let err = refusal(&with(EXAONE4, "sliding_window_pattern", "\"LLLG\""));
     assert!(err.contains("sliding_window_pattern = \"LLLG\""), "{err}");
+    let err = refusal(&with(
+        EXAONE4,
+        "layer_types",
+        "[\"sliding_attention\", \"full_attention\"]",
+    ));
+    assert!(err.contains("layer_types"), "{err}");
+    let all_global = parse(&with(
+        EXAONE4,
+        "layer_types",
+        "[\"full_attention\", \"full_attention\"]",
+    ));
+    assert!(all_global.qk_norm.is_some());
 }
 
 #[test]
