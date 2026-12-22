@@ -264,6 +264,7 @@ pub(super) fn from_json(
             weight_prefix: "mlp",
             names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
             expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None
