@@ -182,7 +182,7 @@ fn row_wise_batched_window_declines_with_a_default_context_sized_budget() {
     }
 }
 
-/// The first row-wise decline per process must be a WARN carrying the window
+/// The first row-wise decline for a reason must be a WARN carrying the window
 /// facts and the reason, so an operator can see why a queued window never
 /// formed. A default-budget request always declines, so without that WARN the
 /// fallback to classic decode is silent (#4169 item 2).
@@ -221,8 +221,8 @@ fn row_wise_batched_decline_warns_with_the_reason_and_window_facts() {
         .finish();
     // A local gate, so the test exercises the real first/later split without
     // racing on the process-wide once flag.
-    let gate = std::sync::atomic::AtomicBool::new(false);
-    let first = super::speculative_burst::first_decline(&gate);
+    let gate = Mutex::new(Vec::new());
+    let first = super::speculative_burst::first_decline(&gate, reason);
     assert!(first, "the first decline on a fresh gate is the WARN path");
     tracing::subscriber::with_default(subscriber, || {
         window.log_decline(reason, first);
@@ -253,11 +253,19 @@ fn row_wise_batched_decline_warns_with_the_reason_and_window_facts() {
         .with_writer(SharedBuf(Arc::clone(&later)))
         .with_ansi(false)
         .finish();
-    let later_first = super::speculative_burst::first_decline(&gate);
+    let later_first = super::speculative_burst::first_decline(&gate, reason);
     assert!(
         !later_first,
         "the gate must be consumed after the first call"
     );
+    // A different reason is new information, so it still gets its own WARN.
+    let wide = super::speculative_burst::RowWiseBatchedWindow {
+        batch_size: super::speculative_burst::ROW_WISE_MTP_MAX_BATCH + 1,
+        ..measured_row_wise_window()
+    };
+    let other = wide.decline_reason().expect("a wide window declines");
+    assert_ne!(other, reason);
+    assert!(super::speculative_burst::first_decline(&gate, other));
     tracing::subscriber::with_default(subscriber, || {
         window.log_decline(reason, later_first);
     });

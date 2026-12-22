@@ -937,29 +937,40 @@ sliding cache never compacts under a lagging row, and declines to classic
 decode otherwise; see
 [the GB10 record](benchmark_results/versions/v0.8.0.md#gemma4-mtp-batched-gb10-2026-10-07).
 
-A row-wise Gemma 4 window forms only when all of these hold; any one failing
-declines the whole window to classic decode, and the first decline per process
-is logged at WARN with its reason (`MTP batched dispatch declined for a
-row-wise Gemma 4 target`):
+A row-wise Gemma 4 window needs two sets of conditions. The first decides
+whether queued rows are grouped at all. A row that misses one is left out of
+the window and runs on its own (as a B=1 burst or classic decode), with no
+warning:
 
-- `MLXCEL_ENABLE_MTP_BATCH` is set; without it MTP windows never form at all.
-- The host is CUDA (not ROCm); the row-wise batched win was measured there
-  only, so Metal declines.
-- At most 4 rows, every layer cache dense FP16 (not quantized or paged KV).
+- `MLXCEL_ENABLE_MTP_BATCH` is set. Without it a grouped window is declined
+  with an INFO line that names the variable.
+- No tick-cooperative MTP slice is active or backlogged. The slice slot is
+  taken before a window is assembled, so set `MLXCEL_MTP_TICK_SLICE=0` to keep
+  B=1 requests from holding it.
+- The rows are in the queue together and share prompt length, `max_tokens`,
+  sampling config, LoRA adapter scales and priority lane. Equal prompt length
+  is dropped when `MLXCEL_ENABLE_MTP_BATCH_RAGGED` is also set.
+- Each row qualifies for a speculative burst (no media input, structured output
+  or mirostat-style sampler), adopted no prompt-cache prefix, and requests no
+  logprobs.
+
+The second set is checked on the assembled window. Missing one sends the whole
+window to classic decode, and the first decline for each reason is logged at
+WARN with the window facts (`MTP batched dispatch declined for a row-wise
+Gemma 4 target`; repeats are DEBUG):
+
+- The host is CUDA. The row-wise batched win was measured there only, so Metal
+  and ROCm decline.
+- At most 4 rows, and every layer cache is dense FP16 (no quantized or paged
+  KV).
 - Every prompt fits the target's sliding window.
-- The requested generation budget is small enough that
-  `max_prompt_len + block_size * (max_tokens + 1)` stays within the sliding
-  window plus the MTP rollback buffer (`clamp(block_size * 8, 32, 128)`).
-  A request that omits `max_tokens` inherits the server default, which for the
-  default `--n-predict -1` sentinel is the whole per-slot context window, so
-  it always fails this gate: a default-budget request never joins a row-wise
-  window.
-- No row adopted a prompt-cache prefix (`prefill_start_offset > 0`), no
-  logprobs are requested, and the rows are queued together (same prompt
-  length, `max_tokens`, sampling config and priority lane). Equal prompt
-  length is dropped when `MLXCEL_ENABLE_MTP_BATCH_RAGGED` is also set.
-- No tick-cooperative MTP slice is active or backlogged (the slice slot is
-  taken before the window is assembled; `MLXCEL_MTP_TICK_SLICE=0` skips it).
+- `max_prompt_len + block_size * (max_tokens + 1)` stays within the sliding
+  window plus the MTP rollback buffer (`clamp(block_size * 8, 32, 128)`). With
+  a 1024-token window and block size 4 that is 1056, so a 192-token prompt
+  leaves room for `max_tokens` up to 215. A request that omits `max_tokens`
+  inherits the server default, which for the default `--n-predict -1` is the
+  whole per-slot context window, so set `max_tokens` explicitly: a
+  default-budget request does not fit unless the context itself is that small.
 
 A tick-cooperative slice spans the request's whole generation, so the single
 speculative slot would otherwise be held for that entire time. Since issue

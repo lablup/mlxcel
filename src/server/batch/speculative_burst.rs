@@ -2982,15 +2982,27 @@ pub(crate) fn try_run_burst_batched(
 /// classic batched decode at the widths up to this one.
 pub(crate) const ROW_WISE_MTP_MAX_BATCH: usize = 4;
 
-/// Whether `flag` was unset, setting it. Separated from the process-wide gate
-/// so a test can exercise the first/later distinction on a local flag.
-pub(crate) fn first_decline(flag: &std::sync::atomic::AtomicBool) -> bool {
-    !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+/// Whether `reason` is not in `seen` yet, recording it. Separated from the
+/// process-wide list so a test can exercise the first/later distinction on a
+/// local one.
+pub(crate) fn first_decline(
+    seen: &std::sync::Mutex<Vec<&'static str>>,
+    reason: &'static str,
+) -> bool {
+    let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let first = !seen.contains(&reason);
+    if first {
+        seen.push(reason);
+    }
+    first
 }
 
-/// Whether the row-wise batched MTP decline has already been logged at WARN in
-/// this process. The later declines stay at DEBUG (#4169 item 2).
-static ROW_WISE_DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The row-wise batched MTP decline reasons already logged at WARN in this
+/// process. Kept per reason, so a one-off window that was too wide does not
+/// hide the budget reason every later window hits; repeats stay at DEBUG
+/// (#4169 item 2). The reasons are the literals of
+/// [`RowWiseBatchedWindow::decline_reason`], so the list stays that short.
+static ROW_WISE_DECLINED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// The window facts the row-wise batched MTP gate needs (issue #2190).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3011,13 +3023,13 @@ pub(crate) struct RowWiseBatchedWindow {
 }
 
 impl RowWiseBatchedWindow {
-    /// Log a row-wise batched MTP decline: the first occurrence per process at
-    /// WARN with the window facts and the reason, later ones at DEBUG. A
+    /// Log a row-wise batched MTP decline: the first occurrence of each reason
+    /// in the process at WARN with the window facts, repeats at DEBUG. A
     /// default-budget request always declines (the reach covers the whole
     /// context window), so without the WARN an operator sees only the silent
     /// fallback to classic decode (#4169 item 2).
     pub(crate) fn log_decline_once(&self, reason: &'static str) {
-        let first = first_decline(&ROW_WISE_DECLINED);
+        let first = first_decline(&ROW_WISE_DECLINED, reason);
         self.log_decline(reason, first);
     }
 
@@ -3034,7 +3046,7 @@ impl RowWiseBatchedWindow {
                 sliding_window = self.sliding_window,
                 reason,
                 "MTP batched dispatch declined for a row-wise Gemma 4 target; falling \
-                 back to classic decode (logged once per process; see \
+                 back to classic decode (logged once per reason; see \
                  docs/CONTINUOUS_BATCHING.md for the window conditions)"
             );
         } else {
