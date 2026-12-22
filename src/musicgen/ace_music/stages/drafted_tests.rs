@@ -68,10 +68,12 @@ fn drafting_lm(depth: usize, length: usize, rule: DraftRule) -> StageLm {
 /// block through the steel GEMM tile, which sums in another order (issue
 /// #3468). A verify block wider than the cap then parts from the single-token
 /// chain, and drafting can change a song (see Drafting in
-/// docs/music-generation.md; issue #3877). Two rows stay exact under every
-/// cap the overlay has had (6 on main, 2 proposed in #3774), so the exact-text
-/// comparisons run at that width there. GPU generation 15 and later keep a
-/// few-row product exact up to 15 half rows in `gemv_wide`.
+/// docs/music-generation.md; issue #3877). The default cap is 2 (#3774), and
+/// this clamp assumes no chip's default goes below it, so two rows stay exact
+/// and the exact-text comparisons run at that width there.
+/// Generation 15 and later route such products to `gemv_wide` instead, where
+/// these tests pass at their full draft lengths, so the clamp leaves them
+/// alone.
 fn exact_draft_length(most: usize) -> usize {
     if mlxcel_core::hardware::get_hardware().few_row_dense_gemv() {
         return most.min(1);

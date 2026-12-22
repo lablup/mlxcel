@@ -174,7 +174,9 @@ fn missing_and_misshapen_loop_tensors_are_load_errors() {
 /// The pinned rows against Python mlx 0.32.5, then one changed value in
 /// each of them. The whole table is not pinned: MLX's CPU and Metal backends
 /// round 43 of its 50,331,648 values differently (see
-/// `ace_music_loop_initial_state`).
+/// `ace_music_loop_initial_state`), and Metal itself does not give one digest
+/// on every GPU generation (an M1-class runner differed from the reference
+/// in the nightly of issue #3877).
 #[test]
 fn the_generated_initial_state_matches_the_reference_bit_for_bit() {
     let _guard = mlx_test_guard();
