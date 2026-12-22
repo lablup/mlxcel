@@ -189,6 +189,8 @@ pub(super) struct DenseSettings {
     pub layer_attn_table: Option<Vec<LayerAttn>>,
     pub value_norm: bool,
     pub layer_scalar: bool,
+    /// A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
+    pub moe: Option<super::config::MoeConfig>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -509,6 +511,7 @@ impl DenseFamily {
             layer_attn_table: None,
             value_norm: false,
             layer_scalar: false,
+            moe: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

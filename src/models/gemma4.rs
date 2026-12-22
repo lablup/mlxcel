@@ -63,6 +63,7 @@ use mlxcel_core::utils::{
 };
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::gemma4_moe::{self as gemma4_moe, Gemma4Moe};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -574,7 +575,16 @@ impl ModelArgs {
     pub fn validate_text_config(&self) -> Result<(), String> {
         let mut config: TextConfig = serde_json::from_value(self.text_config.clone())
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
-        config.apply_per_layer_config()
+        config.apply_per_layer_config()?;
+        // The MoE block's required fields (#4233), from the spec copy the
+        // OpenXLA reader uses too.
+        Gemma4Moe::from_fields(
+            config.enable_moe_block,
+            config.num_experts,
+            config.top_k_experts,
+            config.moe_intermediate_size,
+        )?;
+        Ok(())
     }
 
     pub fn eos_token_ids(&self) -> Vec<i32> {
@@ -1449,7 +1459,7 @@ impl Experts {
         Ok(Self {
             switch_geglu: SwitchGeGLU::from_weights(
                 weights,
-                &format!("{}.switch_glu", prefix),
+                &format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU),
                 config.group_size(),
                 config.bits(),
             )?,
@@ -3884,7 +3894,7 @@ impl DecoderLayer {
                 Some(Router::from_weights(
                     weights,
                     config,
-                    &format!("{}.router", prefix),
+                    &format!("{}.{}", prefix, gemma4_moe::ROUTER),
                 )?)
             } else {
                 None
@@ -3893,7 +3903,7 @@ impl DecoderLayer {
                 Some(Experts::from_weights(
                     weights,
                     config,
-                    &format!("{}.experts", prefix),
+                    &format!("{}.{}", prefix, gemma4_moe::EXPERTS),
                 )?)
             } else {
                 None
@@ -3902,7 +3912,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.post_feedforward_layernorm_1.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_1
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))
@@ -3913,7 +3927,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.pre_feedforward_layernorm_2.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::PRE_FEEDFORWARD_LAYERNORM_2
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))
@@ -3924,7 +3942,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.post_feedforward_layernorm_2.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_2
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))

@@ -38,14 +38,9 @@ pub(super) fn is_wrapper(model_type: Option<&str>, root: &Value) -> bool {
 
 /// The Gemma 4 row's reader: the per-layer table and the block extras.
 pub(super) fn gemma4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> Result<(), String> {
-    if input.bool("enable_moe_block") == Some(true) {
-        return Err(
-            "Gemma 4 `enable_moe_block = true` (the 26B-A4B layout: a dense MLP and a \
-             routed GeGLU expert bank side by side in every layer) is not served by the \
-             OpenXLA emitter yet (#4233); serve it on the MLX backend"
-                .to_string(),
-        );
-    }
+    // The 26B-A4B layout: a dense MLP and a routed GeGLU bank side by side in
+    // every layer (#4233), on the shared MoE primitive.
+    settings.moe = super::moe_families::gemma4_parallel_moe(input.config)?;
     let per_layer_input = input.integer("hidden_size_per_layer_input").unwrap_or(0);
     let kv_shared = input.integer("num_kv_shared_layers").unwrap_or(0);
     if per_layer_input > 0 || kv_shared > 0 {

@@ -510,7 +510,7 @@ impl Config {
                     vector(&format!("{mp}{}", moe.names.correction_bias), moe.n_experts)?;
                 }
                 match moe.expert_act {
-                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } => {
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu => {
                         for projection in ["gate_proj", "up_proj"] {
                             stacked_proj(
                                 &format!("{mp}switch_mlp.{projection}.weight"),

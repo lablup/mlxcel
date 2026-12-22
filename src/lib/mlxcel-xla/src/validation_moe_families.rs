@@ -88,17 +88,40 @@ moe_family_fixture!(GPT_OSS_TINY, "gpt-oss-tiny");
 // share the MLA and routing primitives GLM-4.7-Flash proves.
 moe_family_fixture!(DEEPSEEK_V3_TINY, "deepseek-v3-tiny");
 
+/// Gemma 4 26B-A4B (issue #4233): the per-layer attention table (one sliding
+/// and one full K=V layer) with the parallel dense + routed GeGLU FFN, routed
+/// by the scaled-input top-k-then-softmax router over a packed affine bank
+/// (`packed_experts`, the dispatch the real checkpoint needs).
+pub(crate) static GEMMA4_MOE_TINY: ArchFixture = ArchFixture {
+    arch: "gemma4-moe-tiny",
+    config_json: include_str!("../assets/gemma4-moe-tiny/config.json"),
+    packed_experts: true,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/gemma4-moe-tiny/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/gemma4-moe-tiny/prefill.mlir"),
+        },
+    ],
+};
+
 /// The MLA family fixtures (issue #4197), frozen by `freeze_mla_family_goldens`.
 #[cfg(test)]
 pub(crate) static MLA_FAMILY_FIXTURES: [&ArchFixture; 1] = [&DEEPSEEK_V3_TINY];
 
 /// The family fixtures, in the order [`super::REGISTERED`] lists them.
 #[cfg(test)]
-pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 6] = [
+pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 7] = [
     &GLM4_MOE_TINY,
     &DOTS1_TINY,
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
     &GPT_OSS_TINY,
+    &GEMMA4_MOE_TINY,
 ];

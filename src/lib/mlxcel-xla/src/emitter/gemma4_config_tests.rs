@@ -18,7 +18,7 @@
 
 use serde_json::{Value, json};
 
-use crate::emitter::config::{Config, NormStyle, QkNorm, RopeScaling};
+use crate::emitter::config::{Config, ExpertAct, MoeScoring, NormStyle, QkNorm, RopeScaling};
 use crate::emitter::layer_attn::{AttnKind, RopeTableId};
 use crate::emitter::rope::{inv_freq, rope_tables, rope_tables_local};
 use crate::emitter::{emit_decode, emit_decode_ragged, emit_prefill};
@@ -200,7 +200,7 @@ fn layouts_not_served_yet_are_refused_by_name() {
     moe["text_config"]["enable_moe_block"] = json!(true);
     let err = refusal(&moe);
     assert!(
-        err.contains("enable_moe_block") && err.contains("MLX backend"),
+        err.contains("enable_moe_block") && err.contains("num_experts"),
         "{err}"
     );
 
@@ -251,5 +251,127 @@ fn every_graph_kind_carries_the_block() {
         }
         assert!(mlir.contains("stablehlo.tanh"));
         assert!(mlir.contains("x1x8xf32>"), "cache rows are [1, 8]");
+    }
+}
+
+/// The released 26B-A4B text config (#4233): the 31B attention block with a
+/// 30-layer, 2816-wide decoder and the parallel dense + routed MoE FFN.
+fn gemma4_26b_a4b() -> Value {
+    let layer_types: Vec<&str> = (0..30)
+        .map(|li| {
+            if li % 6 == 5 {
+                "full_attention"
+            } else {
+                "sliding_attention"
+            }
+        })
+        .collect();
+    let mut config = gemma4_31b();
+    let text = &mut config["text_config"];
+    text["enable_moe_block"] = json!(true);
+    text["hidden_size"] = json!(2816);
+    text["intermediate_size"] = json!(2112);
+    text["num_attention_heads"] = json!(16);
+    text["num_key_value_heads"] = json!(8);
+    text["num_global_key_value_heads"] = json!(2);
+    text["num_hidden_layers"] = json!(30);
+    text["layer_types"] = json!(layer_types);
+    text["num_experts"] = json!(128);
+    text["top_k_experts"] = json!(8);
+    text["moe_intermediate_size"] = json!(704);
+    config["quantization"] = json!({"group_size": 64, "bits": 4, "mode": "affine"});
+    config
+}
+
+#[test]
+fn gemma4_26b_a4b_reads_the_parallel_moe_block() {
+    let c = parse(&gemma4_26b_a4b());
+    let moe = c.moe.as_ref().expect("the 26B-A4B config has a MoE FFN");
+    assert_eq!((moe.n_experts, moe.top_k, moe.intermediate), (128, 8, 704));
+    assert_eq!(
+        moe.scoring,
+        MoeScoring::TopKSoftmax {
+            scaled_input: true,
+            per_expert_scale: true,
+        }
+    );
+    assert_eq!(moe.expert_act, ExpertAct::GeGlu);
+    assert!(moe.parallel_dense && moe.shared.is_none() && !moe.expert_bias);
+    assert_eq!(c.inter, 2112, "the dense MLP keeps its own width");
+    for li in 0..30 {
+        assert!(c.is_parallel_moe_layer(li), "layer {li}");
+        assert!(c.layer_has_dense_mlp(li), "layer {li}");
+    }
+    // The real checkpoint's affine bank stays packed on device.
+    assert!(c.supports_packed_experts());
+}
+
+#[test]
+fn gemma4_26b_a4b_weight_list_names_the_moe_tensors() {
+    let mut c = parse(&gemma4_26b_a4b());
+    let names = |c: &Config| -> Vec<String> {
+        crate::weights::weight_specs_q(c, false)
+            .iter()
+            .map(|spec| spec.tensor_name().to_string())
+            .filter(|name| name.contains("layers.0."))
+            .collect()
+    };
+    let layer0 = names(&c);
+    for tensor in [
+        "router.proj.weight",
+        "router.scale",
+        "router.per_expert_scale",
+        "experts.switch_glu.gate_proj.weight",
+        "experts.switch_glu.up_proj.weight",
+        "experts.switch_glu.down_proj.weight",
+        "mlp.gate_proj.weight",
+        "mlp.up_proj.weight",
+        "mlp.down_proj.weight",
+        "pre_feedforward_layernorm.weight",
+        "post_feedforward_layernorm.weight",
+        "post_feedforward_layernorm_1.weight",
+        "pre_feedforward_layernorm_2.weight",
+        "post_feedforward_layernorm_2.weight",
+    ] {
+        assert!(
+            layer0
+                .iter()
+                .any(|name| name.ends_with(&format!("layers.0.{tensor}"))),
+            "layer 0 reads {tensor}: {layer0:?}"
+        );
+    }
+    // With the packed bank each expert projection is the raw affine triple.
+    c.packed_experts = true;
+    let packed = names(&c);
+    for part in ["weight", "scales", "biases"] {
+        let tensor = format!("experts.switch_glu.down_proj.{part}");
+        assert!(
+            packed.iter().any(|name| name.ends_with(&tensor)),
+            "the packed bank reads {tensor}: {packed:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_moe_fields_are_refused_by_name() {
+    let mut missing = gemma4_26b_a4b();
+    missing["text_config"]
+        .as_object_mut()
+        .expect("text_config")
+        .remove("top_k_experts");
+    assert!(refusal(&missing).contains("`top_k_experts`"));
+
+    for (key, value) in [
+        ("top_k_experts", json!(0)),
+        ("top_k_experts", json!(129)),
+        ("moe_intermediate_size", json!(0)),
+    ] {
+        let mut bad = gemma4_26b_a4b();
+        bad["text_config"][key] = value;
+        let err = refusal(&bad);
+        assert!(
+            err.contains("Gemma 4 MoE requires"),
+            "{key} is refused by name: {err}"
+        );
     }
 }

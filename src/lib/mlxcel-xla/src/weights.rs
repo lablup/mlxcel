@@ -685,8 +685,10 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // A MoE layer (issue #500) takes no dense MLP weights (down/gate/up); its
         // expert bank is appended after the attention weights / norms instead.
         let moe_layer = cfg.is_moe_layer(i);
+        // A parallel MoE layer (Gemma 4 26B-A4B, #4233) keeps its dense MLP.
+        let dense_mlp = cfg.layer_has_dense_mlp(i);
         // down (dense StarCoder2 uses c_proj; else the scheme's down projection).
-        if has_ffn && !moe_layer {
+        if dense_mlp {
             let name = if cfg.dense_mlp && !nemotron {
                 format!("{p}mlp.c_proj.weight")
             } else {
@@ -695,7 +697,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             push_proj(&mut out, phi4_base_projection(cfg, name), quant);
         }
         // gate (gated MLP only; the first half of gate_up_proj for a fused Phi3).
-        if has_ffn && gated && !moe_layer {
+        if dense_mlp && gated {
             if cfg.fused_gate_up {
                 let (name, (start, end), _) = fused_gate_up(cfg, &p);
                 out.push(WeightSpec::Rows {
@@ -724,7 +726,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         }
         // up (c_fc for dense; the second half of gate_up_proj for a fused Phi3).
         // Skipped on a MoE layer (issue #500), which has no dense up projection.
-        if has_ffn && !moe_layer {
+        if dense_mlp {
             if cfg.fused_gate_up {
                 let (name, _, (start, end)) = fused_gate_up(cfg, &p);
                 out.push(WeightSpec::Rows {
@@ -922,7 +924,13 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // the emitted args, so the loaded buffers line up with the graph.
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
-            let mp = m.weight_prefix;
+            // `{p}{prefix}.` under the MoE prefix; Gemma 4's MoE tensors sit
+            // directly under the layer (an empty prefix, #4233).
+            let mp = if m.weight_prefix.is_empty() {
+                p.clone()
+            } else {
+                format!("{p}{}.", m.weight_prefix)
+            };
             // issue #3585: the routed and shared-expert projections are the raw
             // affine triple when the bank stays packed, else one f32 `Whole`.
             let packed = cfg.packed_expert_bank();
@@ -937,7 +945,23 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             let router = names
                 .router
                 .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
-            out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.weight")));
+            out.push(WeightSpec::Whole(format!("{mp}{router}.weight")));
+            // Gemma 4's router scales (#4233), as `take_moe_weights` takes them.
+            if let MoeScoring::TopKSoftmax {
+                scaled_input,
+                per_expert_scale,
+            } = m.scoring
+            {
+                if scaled_input {
+                    out.push(WeightSpec::Whole(format!(
+                        "{mp}{}",
+                        names.router_input_scale
+                    )));
+                }
+                if per_expert_scale {
+                    out.push(WeightSpec::Whole(format!("{mp}{}", names.per_expert_scale)));
+                }
+            }
             if matches!(
                 m.scoring,
                 MoeScoring::Sigmoid {
@@ -945,27 +969,24 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     ..
                 } | MoeScoring::SoftmaxCorrected
             ) {
-                out.push(WeightSpec::Whole(format!(
-                    "{p}{mp}.{}",
-                    names.correction_bias
-                )));
+                out.push(WeightSpec::Whole(format!("{mp}{}", names.correction_bias)));
             }
             match (m.expert_act, names.bank) {
                 (
-                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu,
                     ExpertBank::Stacked(bank),
                 ) => {
-                    expert(&mut out, format!("{p}{mp}.{bank}.gate_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.up_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.down_proj.weight"));
+                    expert(&mut out, format!("{mp}{bank}.gate_proj.weight"));
+                    expert(&mut out, format!("{mp}{bank}.up_proj.weight"));
+                    expert(&mut out, format!("{mp}{bank}.down_proj.weight"));
                 }
                 (
-                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu,
                     ExpertBank::FusedGateUp { gate_up, down },
                 ) => {
                     // The reader refuses a packed fused bank, so this is f32.
                     let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
-                    let fused = format!("{p}{mp}.{gate_up}.weight");
+                    let fused = format!("{mp}{gate_up}.weight");
                     for range in [rows.gate, rows.up] {
                         out.push(WeightSpec::ExpertRows {
                             name: fused.clone(),
@@ -973,11 +994,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                             end: range.end,
                         });
                     }
-                    expert(&mut out, format!("{p}{mp}.{down}.weight"));
+                    expert(&mut out, format!("{mp}{down}.weight"));
                 }
                 (ExpertAct::Relu2, ExpertBank::Stacked(bank)) => {
-                    expert(&mut out, format!("{p}{mp}.{bank}.fc1.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.fc2.weight"));
+                    expert(&mut out, format!("{mp}{bank}.fc1.weight"));
+                    expert(&mut out, format!("{mp}{bank}.fc2.weight"));
                 }
                 (ExpertAct::Relu2, ExpertBank::FusedGateUp { .. }) => {
                     unreachable!("a relu2 expert bank has no gate to fuse")
@@ -1003,14 +1024,12 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     "shared_expert"
                 });
                 if m.expert_act.has_gate() {
-                    expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
+                    expert(&mut out, format!("{mp}{stem}.gate_proj.weight"));
                 }
-                expert(&mut out, format!("{p}{mp}.{stem}.up_proj.weight"));
-                expert(&mut out, format!("{p}{mp}.{stem}.down_proj.weight"));
+                expert(&mut out, format!("{mp}{stem}.up_proj.weight"));
+                expert(&mut out, format!("{mp}{stem}.down_proj.weight"));
                 if sh.gated {
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.shared_expert_gate.weight"
-                    )));
+                    out.push(WeightSpec::Whole(format!("{mp}shared_expert_gate.weight")));
                 }
             }
             // gpt-oss router and stacked expert biases (issue #4198), last,
@@ -1019,14 +1038,20 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 let router = names
                     .router
                     .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
-                out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.bias")));
+                out.push(WeightSpec::Whole(format!("{mp}{router}.bias")));
                 // `Config::from_json_str` refuses expert biases on any other bank.
                 if let ExpertBank::Stacked(bank) = names.bank {
                     if m.expert_act.has_gate() {
-                        out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.gate_proj.bias")));
+                        out.push(WeightSpec::Whole(format!("{mp}{bank}.gate_proj.bias")));
                     }
-                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.up_proj.bias")));
-                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.down_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{mp}{bank}.up_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{mp}{bank}.down_proj.bias")));
+                }
+            }
+            // A parallel block's three extra norms (Gemma 4, #4233), last.
+            if m.parallel_dense {
+                for norm in names.parallel_norms {
+                    out.push(WeightSpec::Whole(format!("{p}{norm}.weight")));
                 }
             }
         }

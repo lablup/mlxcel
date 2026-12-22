@@ -80,12 +80,14 @@ pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> 
         layer_mask: None,
         weight_prefix: "feed_forward",
         expert_bias: false,
+        parallel_dense: false,
         names: MoeTensorNames {
             router: Some("gate"),
             bank: ExpertBank::Stacked("switch_mlp"),
             shared: None,
             correction_bias: "expert_bias",
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
     })
 }
@@ -131,6 +133,7 @@ pub(super) fn granite_hybrid_moe(v: &Value) -> Result<Option<MoeConfig>, String>
         layer_mask: None,
         weight_prefix: "block_sparse_moe",
         expert_bias: false,
+        parallel_dense: false,
         names: MoeTensorNames {
             router: Some("router.layer"),
             bank: ExpertBank::Stacked("switch_mlp"),
@@ -140,6 +143,7 @@ pub(super) fn granite_hybrid_moe(v: &Value) -> Result<Option<MoeConfig>, String>
                 gate_up: "shared_mlp.input_linear",
                 down: "shared_mlp.output_linear",
             },
+            ..MoeTensorNames::SWITCH_MLP
         },
     }))
 }

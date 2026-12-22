@@ -915,8 +915,8 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
 #[path = "validation_moe_families.rs"]
 mod moe_families;
 pub(crate) use moe_families::{
-    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY, GRANITEMOE_TINY,
-    QWEN3_5_MOE_TINY,
+    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GEMMA4_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY,
+    GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
 };
 #[cfg(test)]
 use moe_families::{MLA_FAMILY_FIXTURES, MOE_FAMILY_FIXTURES};
@@ -970,6 +970,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &GRANITEMOEHYBRID_TINY,
     &DEEPSEEK_V3_TINY,
     &GPT_OSS_TINY,
+    &GEMMA4_MOE_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`
@@ -1445,12 +1446,17 @@ mod tests {
         for fx in MOE_FAMILY_FIXTURES {
             let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
                 .expect("read config.json");
+            // The fixture's loader-owned packed-bank flag (gemma4-moe-tiny).
+            let mut cfg = Config::from_json_str(&cfg_json)
+                .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+            cfg.packed_experts = fx.packed_experts;
             for gf in fx.graphs {
-                let graphs = emit_graphs(&cfg_json, &[gf.kind])
-                    .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+                let mlir = gf
+                    .kind
+                    .emit(&cfg)
+                    .unwrap_or_else(|e| panic!("{} emits: {e}", fx.arch));
                 let p = root.join(fx.arch).join(gf.golden_name);
-                std::fs::write(&p, &graphs[0].1)
-                    .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                std::fs::write(&p, &mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
                 eprintln!("froze {}", p.display());
             }
         }
