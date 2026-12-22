@@ -454,7 +454,8 @@ pub(super) fn gpt_oss(v: &Value) -> Result<MoeConfig, String> {
     let inter = f.usize("intermediate_size")?;
     check_counts("gpt_oss", n_experts, top_k, inter)?;
     let limit = f.f64_or("swiglu_limit", f64::from(DEFAULT_SWIGLU_LIMIT))?;
-    if !(limit.is_finite() && limit > 0.0) {
+    // Checked as the f32 the graph embeds, so a huge f64 cannot become inf.
+    if !((limit as f32).is_finite() && limit > 0.0) {
         return Err(format!(
             "gpt_oss swiglu_limit {limit} must be a positive finite number"
         ));
