@@ -155,6 +155,46 @@ fn minicpm3_defaults_v_head_dim_to_hidden_over_heads() {
     assert!(parse_mla(&v, "deepseek_v3").is_err());
 }
 
+/// A derived `v_head_dim` of zero is refused, not used.
+#[test]
+fn minicpm3_refuses_a_zero_derived_v_head_dim() {
+    let mut v = dims();
+    v.as_object_mut().unwrap().remove("v_head_dim");
+    v["hidden_size"] = json!(1);
+    let error = parse_mla(&v, "minicpm3").expect_err("1 / 2 heads is 0");
+    assert!(
+        error.starts_with("minicpm3") && error.contains("`v_head_dim`"),
+        "{error}"
+    );
+}
+
+/// The `rope_theta` default covers an absent or null key only.
+#[test]
+fn minicpm3_refuses_a_non_numeric_rope_theta() {
+    let mut v: Value = serde_json::from_str(MINICPM3).unwrap();
+    v["rope_theta"] = Value::Null;
+    assert_eq!(parse(&v.to_string()).rope_theta, 10_000.0);
+    v["rope_theta"] = json!("1000000");
+    let error = Config::from_json_str(&v.to_string()).expect_err("string rope_theta");
+    assert!(error.contains("`rope_theta`"), "{error}");
+}
+
+/// An overflowing YaRN softmax scale is refused by family: `m` itself at
+/// `mscale_all_dim = 1e308`, its square at `1e300`.
+#[test]
+fn mla_attention_refuses_a_non_finite_softmax_scale() {
+    for mscale_all_dim in [1e308, 1e300] {
+        let mut v = dims();
+        v["rope_scaling"] = json!({"mscale_all_dim": mscale_all_dim, "factor": 1e300});
+        let error =
+            mla_attention(&v, "deepseek_v3", MlaRope::InterleaveFlag).expect_err("infinite scale");
+        assert!(
+            error.starts_with("deepseek_v3") && error.contains("must be finite"),
+            "{error}"
+        );
+    }
+}
+
 /// DeepSeek-V2-Lite: direct q, softmax `greedy` routing with two shared
 /// experts, interleaved RoPE on the 64-wide rope head, and the YaRN softmax
 /// scale `192^-0.5 * mscale(40, 0.707)^2`.
@@ -291,16 +331,38 @@ fn minicpm3_reads_dense_mla_longrope_and_the_minicpm_scalars() {
     assert_eq!(c.rope_theta, 10_000.0, "the HF default_theta");
 }
 
-/// The emitter's MLA args and the loader's tensor list agree for the q LoRA
-/// plus fused layout and for the direct-q plus split layout, and a MoE
-/// layer keeps the shared router after the MLA attention.
+/// The emitter's MLA args and the loader's tensor list agree, position by
+/// position, for every query (q LoRA or direct) and expansion (fused or split)
+/// layout, and a MoE layer keeps the shared router after the MLA attention.
 #[test]
 fn layer_layouts_agree_between_emitter_and_loader() {
-    let mut c = tiny(DEEPSEEK_V3_TINY);
-    let fused = emit_prefill(&c, false);
-    assert!(fused.contains("['mla_q_a']") && fused.contains("['mla_kv_b']"));
-    assert!(!fused.contains("['mla_q']") && !fused.contains("['mla_embed_q']"));
-    let attn = |c: &Config| -> Vec<String> {
+    const Q_LORA: [(&str, &str); 3] = [
+        ("mla_q_a", "q_a_proj"),
+        ("mla_q_a_norm", "q_a_layernorm"),
+        ("mla_q_b", "q_b_proj"),
+    ];
+    const DIRECT_Q: [(&str, &str); 1] = [("mla_q", "q_proj")];
+    const KV_A: [(&str, &str); 2] = [
+        ("mla_kv_a", "kv_a_proj_with_mqa"),
+        ("mla_kv_a_norm", "kv_a_layernorm"),
+    ];
+    const FUSED: [(&str, &str); 1] = [("mla_kv_b", "kv_b_proj")];
+    const SPLIT: [(&str, &str); 2] = [
+        ("mla_embed_q", "embed_q"),
+        ("mla_unembed_out", "unembed_out"),
+    ];
+    // The layer's MLA arg names, in the order the graph first names them.
+    let graph_args = |graph: &str| -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        for rest in graph.split("['layers'][1]['").skip(1) {
+            let name = &rest[..rest.find('\'').expect("closing quote")];
+            if name.starts_with("mla_") && !args.iter().any(|a| a == name) {
+                args.push(name.to_string());
+            }
+        }
+        args
+    };
+    let loader = |c: &Config| -> Vec<String> {
         names(c)
             .into_iter()
             .filter_map(|n| {
@@ -309,49 +371,42 @@ fn layer_layouts_agree_between_emitter_and_loader() {
             })
             .collect()
     };
-    assert_eq!(
-        attn(&c),
-        [
-            "q_a_proj.weight",
-            "q_a_layernorm.weight",
-            "q_b_proj.weight",
-            "kv_a_proj_with_mqa.weight",
-            "kv_a_layernorm.weight",
-            "kv_b_proj.weight",
-            "o_proj.weight"
-        ]
-    );
-    let m = c.mla.as_mut().unwrap();
-    m.q_lora_rank = None;
-    m.kv_layout = KvLayout::Split;
-    for graph in [
-        emit_prefill(&c, false),
-        emit_decode(&c, false),
-        emit_decode_ragged(&c, 2, false).unwrap(),
-    ] {
-        assert!(graph.contains("['mla_q']") && graph.contains("['mla_embed_q']"));
-        assert!(graph.contains("['mla_unembed_out']"));
-        assert!(!graph.contains("['mla_q_a']") && !graph.contains("['mla_kv_b']"));
-        assert!(
-            graph.contains("['layers'][1]['moe_router']"),
-            "MoE router on layer 1"
-        );
-        assert!(
-            !graph.contains("['layers'][0]['moe_router']"),
-            "dense layer 0"
-        );
+    let base = tiny(DEEPSEEK_V3_TINY);
+    for q_lora in [true, false] {
+        for layout in [KvLayout::Fused, KvLayout::Split] {
+            let mut c = base.clone();
+            let m = c.mla.as_mut().unwrap();
+            if !q_lora {
+                m.q_lora_rank = None;
+            }
+            m.kv_layout = layout;
+            let q: &[(&str, &str)] = if q_lora { &Q_LORA } else { &DIRECT_Q };
+            let kv_b: &[(&str, &str)] = match layout {
+                KvLayout::Fused => &FUSED,
+                KvLayout::Split => &SPLIT,
+            };
+            let pairs = [q, &KV_A, kv_b, &[("mla_o", "o_proj")]].concat();
+            let args: Vec<&str> = pairs.iter().map(|p| p.0).collect();
+            let tensors: Vec<String> = pairs.iter().map(|p| format!("{}.weight", p.1)).collect();
+            let case = format!("q_lora={q_lora} layout={layout:?}");
+            assert_eq!(loader(&c), tensors, "{case}");
+            for graph in [
+                emit_prefill(&c, false),
+                emit_decode(&c, false),
+                emit_decode_ragged(&c, 2, false).unwrap(),
+            ] {
+                assert_eq!(graph_args(&graph), args, "{case}");
+                assert!(
+                    graph.contains("['layers'][1]['moe_router']"),
+                    "MoE router on layer 1"
+                );
+                assert!(
+                    !graph.contains("['layers'][0]['moe_router']"),
+                    "dense layer 0"
+                );
+            }
+        }
     }
-    assert_eq!(
-        attn(&c),
-        [
-            "q_proj.weight",
-            "kv_a_proj_with_mqa.weight",
-            "kv_a_layernorm.weight",
-            "embed_q.weight",
-            "unembed_out.weight",
-            "o_proj.weight"
-        ]
-    );
 }
 
 /// The latent norms use the references' fixed 1e-6 when `rms_norm_eps`

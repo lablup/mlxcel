@@ -1864,7 +1864,12 @@ impl Config {
         let rope_theta = super::rope_config::rope_base_from_json(
             rope_base,
             rope_scaling,
-            match (of("rope_theta"), rope_theta_default) {
+            // Only an absent or null `rope_theta` takes the family default; any
+            // other non-number is refused by `f`.
+            match (
+                v.get("rope_theta").filter(|x| !x.is_null()),
+                rope_theta_default,
+            ) {
                 (None, Some(default)) => default,
                 _ => f("rope_theta")?,
             },

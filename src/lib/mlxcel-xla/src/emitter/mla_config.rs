@@ -80,14 +80,17 @@ fn positive(v: &Value, family: &str, key: &str) -> Result<Option<usize>, String>
 }
 
 /// The HF default for a dimension a family's config may leave out: MiniCPM3's
-/// `v_head_dim` is `hidden_size / num_attention_heads`.
+/// `v_head_dim` is `hidden_size / num_attention_heads`. A zero quotient is no
+/// default, so the key is reported missing.
 fn default_dim(v: &Value, family: &str, key: &str) -> Option<usize> {
     if family != "minicpm3" || key != "v_head_dim" {
         return None;
     }
     let hidden = field(v, "hidden_size")?.as_u64()?;
     let heads = field(v, "num_attention_heads")?.as_u64()?;
-    usize::try_from(hidden.checked_div(heads)?).ok()
+    usize::try_from(hidden.checked_div(heads)?)
+        .ok()
+        .filter(|d| *d > 0)
 }
 
 /// Parse a family's MLA dimensions. `Ok(None)` for a config with no
@@ -149,6 +152,15 @@ pub(super) fn mla_attention(
     let number = |key: &str| scaling.and_then(|s| field(s, key)).and_then(Value::as_f64);
     let attention_multiplier = softmax_mscale(number("mscale_all_dim"), number("factor"))
         .map(|m| (head_dim as f64).powf(-0.5) * m * m);
+    // The graph carries the scale as f32, so it must stay finite there.
+    if let Some(scale) = attention_multiplier
+        && !(scale as f32).is_finite()
+    {
+        return Err(format!(
+            "{family} MLA softmax scale {scale} from rope_scaling `mscale_all_dim` / \
+             `factor` must be finite"
+        ));
+    }
     Ok(MlaAttention {
         mla,
         head_dim,
