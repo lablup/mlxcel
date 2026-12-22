@@ -68,10 +68,12 @@ mod gemma3n_schema;
 mod gemma3n_weights;
 mod jamba_config;
 mod kimi_linear_config;
+mod lfm2_config;
 mod mamba1_config;
 mod model;
 mod moe;
 mod moe_families;
+mod moe_families_hybrid;
 mod moe_packed;
 mod moe_routing;
 mod molmo2_config;
@@ -99,12 +101,14 @@ mod recurrent_gemma_config;
 mod rope;
 mod rope_config;
 mod rwkv7_config;
+mod short_conv_checkpoint;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
 mod ssm_rglru;
 mod ssm_rwkv7;
 mod ssm_scan;
+mod ssm_short_conv;
 #[cfg(test)]
 mod ssm_tests;
 mod vision;
@@ -142,6 +146,8 @@ mod rope_hf_reference;
 mod rope_tests;
 #[cfg(test)]
 mod rwkv7_tests;
+#[cfg(test)]
+mod short_conv_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
@@ -236,7 +242,7 @@ pub(crate) use qwen3_vl::{
 #[allow(unused_imports)]
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
 #[allow(unused_imports)]
-pub(crate) use moe_families::{ExpertBank, MoeTensorNames};
+pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};

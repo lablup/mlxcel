@@ -292,11 +292,8 @@ pub(super) fn packed_parts_match_top_level(
     let packed: Vec<String> = cfg
         .weight_specs()
         .into_iter()
-        .filter_map(|spec| match spec {
-            WeightSpec::QuantRaw {
-                name,
-                part: QuantPart::Packed,
-            } => Some(name),
+        .filter_map(|spec| match spec.quant_raw_part() {
+            Some((name, QuantPart::Packed)) => Some(name.to_string()),
             _ => None,
         })
         .collect();

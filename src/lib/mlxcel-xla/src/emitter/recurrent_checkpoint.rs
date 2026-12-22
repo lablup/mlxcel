@@ -61,7 +61,7 @@ fn tensor_bytes(dtype: &str, shape: &[usize]) -> Option<u64> {
 /// requires. Without this a header alone could declare shapes far larger than
 /// the file, and the cross-check would bound nothing: a few-KB checkpoint
 /// would pass with any dims its `config.json` asks for.
-fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
+pub(super) fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
     Ok(header_tensors(path)?
         .into_iter()
         .map(|(name, (_, shape))| (name, shape))
@@ -184,7 +184,12 @@ pub(super) fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String>
 }
 
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
-fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<&QuantConfig>) -> bool {
+pub(super) fn is_projection(
+    shape: &[usize],
+    out: usize,
+    in_: usize,
+    quant: Option<&QuantConfig>,
+) -> bool {
     match shape {
         [o, i] if *o == out && *i == in_ => true,
         // `i` comes from an untrusted header, so its packed width is checked too.
@@ -202,7 +207,7 @@ fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<&QuantCo
 /// Whether a rank-2 or stacked rank-3 projection is stored in MLX affine-packed
 /// form. The leading dimensions are empty for `[out, in]` and `[experts]` for
 /// `[experts, out, in]`.
-fn is_packed_projection(
+pub(super) fn is_packed_projection(
     shape: &[usize],
     leading: &[usize],
     out: usize,
@@ -227,7 +232,7 @@ fn is_packed_projection(
 /// consumes both companions and dequantizes the whole rank-2 or rank-3 tensor,
 /// so accepting only the packed base shape would still defer a malformed expert
 /// bank until runtime.
-fn validate_affine_metadata(
+pub(super) fn validate_affine_metadata(
     shapes: &HashMap<String, Vec<usize>>,
     name: &str,
     leading: &[usize],
@@ -308,6 +313,15 @@ impl Config {
             }
             return super::kimi_linear_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
+        // An LFM2 short-conv hybrid checks its conv mixers, whose kernel sizes
+        // the threaded state (issue #4200).
+        if self.short_conv.is_some() && self.has_recurrent_state() {
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::short_conv_checkpoint::validate_checkpoint(self, &shapes).map(|()| None);
+        }
         // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
         // contract (issue #3353).
         if self.delta.is_some() && self.has_recurrent_state() {
@@ -319,7 +333,10 @@ impl Config {
         let scheme_matches_kind = match ssm.kind {
             SsmKind::Mamba2 => matches!(
                 self.weight_scheme,
-                WeightScheme::Mamba2 | WeightScheme::NemotronH | WeightScheme::FalconH1
+                WeightScheme::Mamba2
+                    | WeightScheme::NemotronH
+                    | WeightScheme::FalconH1
+                    | WeightScheme::GraniteMoeHybrid
             ),
             SsmKind::Mamba1 { .. } => matches!(
                 self.weight_scheme,
@@ -358,8 +375,24 @@ impl Config {
                 ))
             }
         };
+        // A mixed-bit export packs some modules (an MoE router) at their own
+        // width (issue #4200), so each projection is checked at the spec
+        // config.json declares for its module.
+        let module_quant = |name: &str| -> Option<QuantConfig> {
+            let q = quant?;
+            match name
+                .strip_suffix(".weight")
+                .map(|m| q.plan().declared_for(m))
+            {
+                Some(Ok(Some(spec))) => Some(QuantConfig::affine(spec.bits, spec.group_size)),
+                Some(Ok(None)) => None,
+                _ => Some(q.clone()),
+            }
+        };
         let proj = |name: &str, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(name)?;
+            let quant = module_quant(name);
+            let quant = quant.as_ref();
             let packed = is_packed_projection(got, &[], out, in_, quant);
             expect(
                 name,
@@ -405,7 +438,11 @@ impl Config {
         }
         let names = crate::weight_names::scheme_names(self.weight_scheme);
         let jamba = self.weight_scheme == WeightScheme::Jamba;
-        let named_blocks = self.falcon_h1.is_some() || jamba;
+        // GraniteMoeHybrid (issue #4200) names its blocks like Jamba and also
+        // ends every block, Mamba2 or attention, in a dense or MoE FFN.
+        let granite = self.weight_scheme == WeightScheme::GraniteMoeHybrid;
+        let every_block_ffn = jamba || granite;
+        let named_blocks = self.falcon_h1.is_some() || every_block_ffn;
         let mut falcon_convs: Vec<(String, Vec<usize>)> = Vec::new();
         proj(names.embed, self.vocab, h)?;
         vector(names.final_norm, h)?;
@@ -436,18 +473,19 @@ impl Config {
             }
             // Falcon-H1 and Jamba blocks normalize again before their FFN; a
             // Jamba MoE FFN is checked by the expert branch below.
-            if named_blocks && (attention || jamba) {
-                vector(&format!("{p}pre_ff_layernorm.weight"), h)?;
+            if named_blocks && (attention || every_block_ffn) {
+                vector(&format!("{p}{}", names.post_attention_layernorm), h)?;
             }
-            if named_blocks && (attention || jamba) && !self.is_moe_layer(li) {
+            if named_blocks && (attention || every_block_ffn) && !self.is_moe_layer(li) {
                 for (name, out, input) in [
-                    ("gate_proj", self.inter, h),
-                    ("up_proj", self.inter, h),
-                    ("down_proj", h, self.inter),
+                    (names.gate, self.inter, h),
+                    (names.up, self.inter, h),
+                    (names.down, h, self.inter),
                 ] {
-                    proj(&format!("{p}feed_forward.{name}.weight"), out, input)?;
+                    proj(&format!("{p}{name}"), out, input)?;
                     if self.mlp_bias {
-                        vector(&format!("{p}feed_forward.{name}.bias"), out)?;
+                        let bias = name.replace(".weight", ".bias");
+                        vector(&format!("{p}{bias}"), out)?;
                     }
                 }
             }
@@ -457,7 +495,10 @@ impl Config {
                     .as_ref()
                     .ok_or("a Nemotron-H E block has no MoE configuration")?;
                 let mp = format!("{p}{}.", moe.weight_prefix);
-                let router = crate::weight_names::moe_router_stem(self.weight_scheme);
+                let router = moe
+                    .names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(self.weight_scheme));
                 proj(&format!("{mp}{router}.weight"), moe.n_experts, h)?;
                 if matches!(
                     moe.scoring,
@@ -466,7 +507,7 @@ impl Config {
                         ..
                     }
                 ) {
-                    vector(&format!("{mp}gate.e_score_correction_bias"), moe.n_experts)?;
+                    vector(&format!("{mp}{}", moe.names.correction_bias), moe.n_experts)?;
                 }
                 match moe.expert_act {
                     ExpertAct::SwiGlu => {
@@ -500,7 +541,18 @@ impl Config {
                         )?;
                     }
                 }
-                if let Some(shared) = moe.shared {
+                if let (
+                    Some(shared),
+                    super::moe_families::SharedExpertLayout::LayerFusedGateUp { gate_up, down },
+                ) = (moe.shared, moe.names.shared_layout)
+                {
+                    let fused = shared
+                        .intermediate
+                        .checked_mul(2)
+                        .ok_or("the fused shared expert width overflows")?;
+                    proj(&format!("{p}{gate_up}.weight"), fused, h)?;
+                    proj(&format!("{p}{down}.weight"), h, shared.intermediate)?;
+                } else if let Some(shared) = moe.shared {
                     let stem = if moe.expert_act == ExpertAct::Relu2 {
                         "shared_experts"
                     } else {
@@ -527,12 +579,12 @@ impl Config {
                         proj(&format!("{mp}shared_expert_gate.weight"), 1, h)?;
                     }
                 }
-                if !jamba {
+                if !every_block_ffn {
                     continue;
                 }
             }
-            // A Jamba attention block has no recurrent mixer.
-            if jamba && attention {
+            // A Jamba / GraniteMoeHybrid attention block has no recurrent mixer.
+            if every_block_ffn && attention {
                 continue;
             }
             if self.layer_mixer(li) == super::config::MixerKind::None {

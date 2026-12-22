@@ -57,6 +57,24 @@ pub struct MoeTensorNames {
     pub shared: Option<&'static str>,
     /// The selection-only correction bias.
     pub correction_bias: &'static str,
+    /// Where the shared expert's projections live.
+    pub shared_layout: SharedExpertLayout,
+}
+
+/// The tensor layout of a family's always-on shared expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedExpertLayout {
+    /// `gate_proj` / `up_proj` / `down_proj` under the shared stem, under the
+    /// layer's MoE prefix (Qwen2-MoE, DeepSeek-style families).
+    Split,
+    /// GraniteMoeHybrid's `shared_mlp` beside the MoE block (issue #4200): a
+    /// fused `[2 * I, H]` gate/up projection split by
+    /// [`mlxcel_model_spec::fused_gate_up::fused_gate_up_rows`], and its down
+    /// projection, both directly under the layer prefix.
+    LayerFusedGateUp {
+        gate_up: &'static str,
+        down: &'static str,
+    },
 }
 
 impl MoeTensorNames {
@@ -66,17 +84,18 @@ impl MoeTensorNames {
         bank: ExpertBank::Stacked("switch_mlp"),
         shared: None,
         correction_bias: "gate.e_score_correction_bias",
+        shared_layout: SharedExpertLayout::Split,
     };
 }
 
 /// A typed field reader over one family's `config.json` object.
-struct Fields<'a> {
-    v: &'a Value,
-    family: &'static str,
+pub(super) struct Fields<'a> {
+    pub(super) v: &'a Value,
+    pub(super) family: &'static str,
 }
 
 impl Fields<'_> {
-    fn opt_usize(&self, key: &str) -> Result<Option<usize>, String> {
+    pub(super) fn opt_usize(&self, key: &str) -> Result<Option<usize>, String> {
         match self.v.get(key).filter(|x| !x.is_null()) {
             None => Ok(None),
             Some(x) => x
@@ -87,12 +106,12 @@ impl Fields<'_> {
         }
     }
 
-    fn usize(&self, key: &str) -> Result<usize, String> {
+    pub(super) fn usize(&self, key: &str) -> Result<usize, String> {
         self.opt_usize(key)?
             .ok_or_else(|| format!("{} config.json missing integer `{key}`", self.family))
     }
 
-    fn bool_or(&self, key: &str, default: bool) -> Result<bool, String> {
+    pub(super) fn bool_or(&self, key: &str, default: bool) -> Result<bool, String> {
         match self.v.get(key).filter(|x| !x.is_null()) {
             None => Ok(default),
             Some(x) => x
@@ -101,7 +120,7 @@ impl Fields<'_> {
         }
     }
 
-    fn f64_or(&self, key: &str, default: f64) -> Result<f64, String> {
+    pub(super) fn f64_or(&self, key: &str, default: f64) -> Result<f64, String> {
         match self.v.get(key).filter(|x| !x.is_null()) {
             None => Ok(default),
             Some(x) => x
@@ -110,7 +129,7 @@ impl Fields<'_> {
         }
     }
 
-    fn str_or<'s>(&'s self, key: &str, default: &'s str) -> Result<&'s str, String> {
+    pub(super) fn str_or<'s>(&'s self, key: &str, default: &'s str) -> Result<&'s str, String> {
         match self.v.get(key).filter(|x| !x.is_null()) {
             None => Ok(default),
             Some(x) => x
@@ -121,7 +140,12 @@ impl Fields<'_> {
 }
 
 /// Check the routed-expert counts every reader shares.
-fn check_counts(family: &str, n_experts: usize, top_k: usize, inter: usize) -> Result<(), String> {
+pub(super) fn check_counts(
+    family: &str,
+    n_experts: usize,
+    top_k: usize,
+    inter: usize,
+) -> Result<(), String> {
     if n_experts == 0 || top_k == 0 || top_k > n_experts || inter == 0 {
         return Err(format!(
             "{family} MoE requires 0 < experts-per-token <= experts and a positive expert \
@@ -230,6 +254,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             }),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
+            shared_layout: SharedExpertLayout::Split,
         },
     })
 }
@@ -316,6 +341,7 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
             bank: ExpertBank::Stacked("switch_mlp"),
             shared: Some("shared_experts"),
             correction_bias: ERNIE_CORRECTION_BIAS,
+            shared_layout: SharedExpertLayout::Split,
         },
     })
 }
@@ -373,6 +399,7 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
             },
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
+            shared_layout: SharedExpertLayout::Split,
         },
     })
 }

@@ -236,6 +236,42 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             layer_stem: "model.language_model.layers.",
             ..scheme_names(WeightScheme::Llama)
         },
+        // LFM2 (issue #4200): the short-conv mixer tensors (`conv.*`) are
+        // named by `weights::push_ssm_layer_specs`; the attention output is
+        // `out_proj` and the per-head q/k norms `q_layernorm` / `k_layernorm`.
+        WeightScheme::Lfm2 => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.embedding_norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "feed_forward.w2.weight",
+            gate: "feed_forward.w1.weight",
+            input_layernorm: "operator_norm.weight",
+            post_attention_layernorm: "ffn_norm.weight",
+            up: "feed_forward.w3.weight",
+            k_proj: "self_attn.k_proj.weight",
+            o_proj: "self_attn.out_proj.weight",
+            q_proj: "self_attn.q_proj.weight",
+            v_proj: "self_attn.v_proj.weight",
+            k_bias: "self_attn.k_proj.bias",
+            q_bias: "self_attn.q_proj.bias",
+            v_bias: "self_attn.v_proj.bias",
+            q_norm: "self_attn.q_layernorm.weight",
+            k_norm: "self_attn.k_layernorm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
+        // LFM2-MoE (issue #4200): the dense layers' SwiGLU is stored under the
+        // names the MLX sanitize renames `w1` / `w3` / `w2` to.
+        WeightScheme::Lfm2Moe => SchemeNames {
+            down: "feed_forward.down_proj.weight",
+            gate: "feed_forward.gate_proj.weight",
+            up: "feed_forward.up_proj.weight",
+            ..scheme_names(WeightScheme::Lfm2)
+        },
+        // GraniteMoeHybrid (issue #4200): standard HF names; the Mamba2 mixer
+        // under `mamba.*` is named by `weights::push_ssm_layer_specs`.
+        WeightScheme::GraniteMoeHybrid => scheme_names(WeightScheme::Llama),
         WeightScheme::NemotronH => SchemeNames {
             down: "mixer.down_proj.weight",
             up: "mixer.up_proj.weight",

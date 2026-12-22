@@ -30,6 +30,8 @@
 //! - [`fused_gate_up`]: the GraniteMoE fused gate/up expert bank split.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
+//! - [`hybrid_layers`]: the LFM2 and GraniteMoeHybrid layer schedules, the
+//!   LFM2 short-conv `in_proj` split and FFN width.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
 //!   checks, the block-float scalar decoders, and the per-tensor quantization
@@ -46,6 +48,7 @@ pub mod config_defaults;
 pub mod expert_layout;
 pub mod falcon_h1_layout;
 pub mod fused_gate_up;
+pub mod hybrid_layers;
 pub mod layout;
 pub mod quant;
 pub mod shard;

@@ -64,6 +64,9 @@ fn slice_row_rows(b: &mut Builder, all: &Val, start: usize, bsz: usize, lead: &[
 pub(super) enum MixerLayerState {
     Ssm(SsmLayerState),
     Delta(delta_model::DeltaLayerState),
+    /// An LFM2 short-conv layer's conv tail (`[K-1, C]` in the prefill,
+    /// `[B, K-1, C]` in a decode), its only state (issue #4200).
+    Conv(Val),
 }
 
 /// The per-layer recurrent state a graph threads through its layer loop, plus
@@ -118,6 +121,13 @@ impl RecurrentLayers {
         let specs = c.state_tensors();
         if tensors.is_empty() || specs.is_empty() {
             return Self::none();
+        }
+        if c.short_conv.is_some() {
+            return Self {
+                layers: split_conv_tails(b, c, tensors, None, real_len.is_some()),
+                rwkv7: None,
+                real_len,
+            };
         }
         // A Qwen3-Next / Qwen3.5 hybrid threads delta state (issue #3353); so
         // does Kimi-Linear KDA (issue #3354). Both carry `[Hv,Dk,Dv]` plus a
@@ -199,6 +209,13 @@ impl RecurrentLayers {
         if tensors.is_empty() || specs.is_empty() {
             return Self::none();
         }
+        if c.short_conv.is_some() {
+            return Self {
+                layers: split_conv_tails(b, c, tensors, Some(bsz), false),
+                rwkv7: None,
+                real_len: None,
+            };
+        }
         if let Some(delta) = &c.delta {
             let [s_all, conv_all] = tensors else {
                 panic!("a delta config threads exactly two state tensors");
@@ -270,6 +287,9 @@ impl RecurrentLayers {
         if let Some(state) = &self.rwkv7 {
             return state.join_rows(b, base);
         }
+        if let [conv_all] = base {
+            return vec![join_conv_tails(b, &self.layers, conv_all, 1)];
+        }
         let [state_all, conv_all] = base else {
             return Vec::new();
         };
@@ -281,6 +301,7 @@ impl RecurrentLayers {
             let (state, conv) = match layer {
                 MixerLayerState::Ssm(st) => (&st.h, &st.conv),
                 MixerLayerState::Delta(st) => (&st.s, &st.conv),
+                MixerLayerState::Conv(_) => unreachable!("a short-conv config threads one tensor"),
             };
             let mut state_shape = vec![state_all.ty.shape[0], 1];
             state_shape.extend(&state_all.ty.shape[2..]);
@@ -307,6 +328,9 @@ impl RecurrentLayers {
         if let Some(state) = &self.rwkv7 {
             return state.join(b, base);
         }
+        if let [conv_all] = base {
+            return vec![join_conv_tails(b, &self.layers, conv_all, 0)];
+        }
         let [state_all, conv_all] = base else {
             return Vec::new();
         };
@@ -318,6 +342,7 @@ impl RecurrentLayers {
             let (state, conv) = match layer {
                 MixerLayerState::Ssm(st) => (&st.h, &st.conv),
                 MixerLayerState::Delta(st) => (&st.s, &st.conv),
+                MixerLayerState::Conv(_) => unreachable!("a short-conv config threads one tensor"),
             };
             let mut state_shape = vec![1];
             state_shape.extend(&state_all.ty.shape[1..]);
@@ -354,6 +379,61 @@ impl RecurrentLayers {
             .as_ref()
             .expect("the prefill threads real_len to its recurrent layers")
     }
+}
+
+/// Split the stacked short-conv tails `[L, K-1, C]` (or per-slot
+/// `[B, L, K-1, C]` when `bsz` is `Some`) into one row per layer: `[K-1, C]`
+/// for the prefill (`unbatched`), else `[1, K-1, C]` / `[B, K-1, C]`.
+fn split_conv_tails(
+    b: &mut Builder,
+    c: &Config,
+    tensors: &[Val],
+    bsz: Option<usize>,
+    unbatched: bool,
+) -> Vec<MixerLayerState> {
+    let [all] = tensors else {
+        panic!("a short-conv config threads exactly one state tensor");
+    };
+    let lead = c
+        .short_conv
+        .as_ref()
+        .expect("a short-conv config has a ShortConvConfig")
+        .state_dims();
+    (0..c.recurrent_layer_count())
+        .map(|s| {
+            let row = match bsz {
+                Some(bsz) => slice_row_rows(b, all, s, bsz, &lead),
+                None => slice_row(b, all, s, &lead),
+            };
+            let mut shape = match (bsz, unbatched) {
+                (Some(bsz), _) => vec![bsz],
+                (None, true) => Vec::new(),
+                (None, false) => vec![1],
+            };
+            shape.extend(&lead);
+            MixerLayerState::Conv(b.reshape(&row, shape))
+        })
+        .collect()
+}
+
+/// Write every short-conv tail back into its row of `all` along the layer
+/// axis `axis` (0 for `[L, ...]`, 1 for the per-slot `[B, L, ...]`).
+fn join_conv_tails(b: &mut Builder, layers: &[MixerLayerState], all: &Val, axis: usize) -> Val {
+    let zero = b.const_i32(0);
+    let mut all = all.clone();
+    for (s, layer) in layers.iter().enumerate() {
+        let MixerLayerState::Conv(tail) = layer else {
+            unreachable!("a short-conv config carries only conv tails");
+        };
+        let mut shape = all.ty.shape.clone();
+        shape[axis] = 1;
+        let row = b.reshape(tail, shape);
+        let mut starts = vec![zero.clone(); all.ty.shape.len()];
+        starts[axis] = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
+        let starts = starts.iter().collect::<Vec<_>>();
+        all = b.dynamic_update_slice(&all, &row, &starts);
+    }
+    all
 }
 
 /// Take one recurrent layer's weights in the exact order
@@ -458,6 +538,25 @@ pub(super) fn take_ssm_mixer_weights(
 ) -> SsmMixerW {
     if c.rglru.is_some() {
         return SsmMixerW::RgLru(take_rglru_mixer_weights(b, decls, idx, c, li));
+    }
+    if let Some(sc) = c.short_conv.as_ref() {
+        // `push_ssm_layer_specs` (`weights.rs`) lists the same order.
+        use crate::emitter::ssm_short_conv::ShortConvMixerW;
+        let p = |k: &str| format!("params['layers'][{li}]['{k}']");
+        let (h, ch) = (c.hidden, sc.channels);
+        return SsmMixerW::ShortConv(ShortConvMixerW {
+            in_proj: take_weight(b, decls, idx, c, 3 * ch, h, p("conv.in_proj")),
+            conv_w: take_arg(
+                decls,
+                idx,
+                Ty::f32(vec![ch, 1, sc.kernel]),
+                p("conv.conv_w"),
+            ),
+            conv_b: sc
+                .bias
+                .then(|| take_arg(decls, idx, Ty::f32(vec![ch]), p("conv.conv_b"))),
+            out_proj: take_weight(b, decls, idx, c, h, ch, p("conv.out_proj")),
+        });
     }
     let ssm = c
         .ssm
@@ -608,7 +707,9 @@ pub(super) fn emit_recurrent_block(
 fn ssm_state(layer: &MixerLayerState) -> &SsmLayerState {
     match layer {
         MixerLayerState::Ssm(state) => state,
-        MixerLayerState::Delta(_) => panic!("an SSM layer reads an SSM state row"),
+        MixerLayerState::Delta(_) | MixerLayerState::Conv(_) => {
+            panic!("an SSM layer reads an SSM state row")
+        }
     }
 }
 
@@ -616,7 +717,9 @@ fn ssm_state(layer: &MixerLayerState) -> &SsmLayerState {
 fn delta_state(layer: &MixerLayerState) -> &delta_model::DeltaLayerState {
     match layer {
         MixerLayerState::Delta(state) => state,
-        MixerLayerState::Ssm(_) => panic!("a delta layer reads a delta state row"),
+        MixerLayerState::Ssm(_) | MixerLayerState::Conv(_) => {
+            panic!("a delta layer reads a delta state row")
+        }
     }
 }
 
@@ -635,6 +738,35 @@ pub(super) fn emit_recurrent_mixer(
     let s = c
         .state_layer_index(li)
         .expect("a recurrent layer has a state row");
+    // An LFM2 short-conv layer advances only its conv tail (issue #4200).
+    if let Some(sc) = c.short_conv.as_ref() {
+        let Some(SsmMixerW::ShortConv(w)) = lw.ssm.as_ref() else {
+            panic!("a short-conv layer takes short-conv mixer weights");
+        };
+        let MixerLayerState::Conv(tail) = &state.layers[s] else {
+            panic!("a short-conv layer reads a conv tail row");
+        };
+        let tail = tail.clone();
+        let (y, next) = match layout {
+            AttnLayout::Prefill { .. } => {
+                let real_len = state.prefill_real_len().clone();
+                crate::emitter::ssm_short_conv::short_conv_mixer_prefill(
+                    b, sc, w, hn, &real_len, &tail,
+                )
+            }
+            AttnLayout::Single { .. } => {
+                let row = b.reshape(hn, vec![1, c.hidden]);
+                let (y, next) =
+                    crate::emitter::ssm_short_conv::short_conv_mixer_step(b, sc, w, &row, &tail);
+                (b.reshape(&y, vec![c.hidden]), next)
+            }
+            AttnLayout::Ragged { .. } => {
+                crate::emitter::ssm_short_conv::short_conv_mixer_step(b, sc, w, hn, &tail)
+            }
+        };
+        state.layers[s] = MixerLayerState::Conv(next);
+        return y;
+    }
     // A GatedDeltaNet layer (Qwen3-Next / Qwen3.5) advances the delta-rule
     // state (issue #3353).
     if let Some(delta) = c.delta.as_ref() {
@@ -729,6 +861,7 @@ pub(super) fn emit_recurrent_mixer(
                         &current.h,
                         &current.conv,
                     ),
+                    SsmMixerW::ShortConv(_) => unreachable!("short conv returns above"),
                 };
                 state.layers[s] = MixerLayerState::Ssm(SsmLayerState { h, conv });
                 y
@@ -747,6 +880,7 @@ pub(super) fn emit_recurrent_mixer(
                         &row,
                         &current,
                     ),
+                    SsmMixerW::ShortConv(_) => unreachable!("short conv returns above"),
                 };
                 state.layers[s] = MixerLayerState::Ssm(next);
                 b.reshape(&y, vec![c.hidden])
@@ -765,6 +899,7 @@ pub(super) fn emit_recurrent_mixer(
                         hn,
                         &current,
                     ),
+                    SsmMixerW::ShortConv(_) => unreachable!("short conv returns above"),
                 };
                 state.layers[s] = MixerLayerState::Ssm(next);
                 y

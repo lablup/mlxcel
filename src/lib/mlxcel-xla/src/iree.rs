@@ -867,11 +867,8 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
-        .filter_map(|spec| match spec {
-            WeightSpec::QuantRaw {
-                name,
-                part: QuantPart::Scales | QuantPart::Biases,
-            } => Some(name),
+        .filter_map(|spec| match spec.quant_raw_part() {
+            Some((name, QuantPart::Scales | QuantPart::Biases)) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -2751,7 +2748,7 @@ where
 
             let needs_widened = tensor_idxs
                 .iter()
-                .any(|&i| !matches!(specs[i], WeightSpec::QuantRaw { .. }));
+                .any(|&i| specs[i].quant_raw_part().is_none());
             let widen_started = std::time::Instant::now();
             let widened: Option<(Vec<f32>, Vec<usize>)> = if needs_widened {
                 // Widen the whole tensor to row-major `[out, in]` (or `[out]`) f32 (the
@@ -2797,7 +2794,13 @@ where
             let mut owned_widened = widened;
             for i in tensor_idxs {
                 remaining -= 1;
-                if let WeightSpec::QuantRaw { part, .. } = &specs[i] {
+                if let Some((_, part)) = specs[i].quant_raw_part() {
+                    // A row band of a fused projection (issue #4200) uploads
+                    // rows `[start, end)` of the part.
+                    let band = match &specs[i] {
+                        WeightSpec::QuantRawRows { start, end, .. } => Some((*start, *end)),
+                        _ => None,
+                    };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
                         // issue #603: the dtype the emitter declared for this arg.
@@ -2822,7 +2825,7 @@ where
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
                         [rows, cols] => [*rows, *cols],
-                        [experts, out, cols] => [*experts, out * cols],
+                        [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {
                             return Err(format!(
                                 "quant part {name} is rank {} (expected 2, or 3 for an expert bank)",
@@ -2830,10 +2833,30 @@ where
                             ));
                         }
                     };
+                    let (bytes, shape) = match band {
+                        None => (t.data().to_vec(), shape),
+                        Some((start, end)) => {
+                            let row_bytes = t
+                                .data()
+                                .len()
+                                .checked_div(shape[0])
+                                .ok_or_else(|| format!("quant part {name} has no rows"))?;
+                            let band = (start < end && end <= shape[0])
+                                .then(|| t.data().get(start * row_bytes..end * row_bytes))
+                                .flatten()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "quant part {name}: rows {start}..{end} are outside its {} rows",
+                                        shape[0]
+                                    )
+                                })?;
+                            (band.to_vec(), [end - start, shape[1]])
+                        }
+                    };
                     let mut dims = [0i64; 4];
                     dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} dim 0"))?;
                     dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} dim 1"))?;
-                    emit_weight!(i, WeightBuf::Raw(t.data().to_vec()), code, 2, dims)?;
+                    emit_weight!(i, WeightBuf::Raw(bytes), code, 2, dims)?;
                     continue;
                 }
 
@@ -2980,7 +3003,23 @@ where
                         }
                         emit_weight!(i, buf, WDT_F32, 1, dims)?;
                     }
-                    WeightSpec::QuantRaw { .. } => {
+                    WeightSpec::StoredRows { start, end, .. } => {
+                        if shape.len() != 2 {
+                            return Err(format!(
+                                "row-band weight {name} is rank {} (expected 2)",
+                                shape.len()
+                            ));
+                        }
+                        let sliced = slice_rows(data_ref, shape[0], *start, *end)
+                            .map_err(|e| format!("row band {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 2, dims)?;
+                    }
+                    WeightSpec::QuantRaw { .. } | WeightSpec::QuantRawRows { .. } => {
                         unreachable!("QuantRaw is handled by the early-continue above")
                     }
                 }
@@ -3012,6 +3051,8 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
     let depthwise_conv = name.ends_with("mixer.conv1d.weight")
         || name.ends_with("mamba.conv1d.weight")
         || name.ends_with("linear_attn.conv1d.weight")
+        // LFM2's short conv (issue #4200).
+        || name.ends_with("conv.conv.weight")
         || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
         [channels, kernel, 1]
