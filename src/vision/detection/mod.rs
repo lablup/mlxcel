@@ -144,6 +144,7 @@ pub struct DetectorInfo {
 pub fn detector_info(dir: &Path) -> Result<DetectorInfo, String> {
     let config_path = dir.join("config.json");
     let text = read_bounded_metadata(&config_path)?;
+    let text = crate::models::sanitize_config_json(&text);
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| format!("failed to parse {}: {error}", config_path.display()))?;
     let model_type = value

@@ -15,7 +15,7 @@ Issue #2778 criterion 1 asks for "a target-only reproducer for the Qwen3 positio
 
 The blocker is recorded in the #2778 thread. The status comment on the criteria says of this one: "**Target-only reproducer for the pos 197 swing, left open.** Not reproduced: the prompt text and KV mode of the original runs are not in the issue, and the runs here are on M1 Pro, not M1 Ultra." The original report names the prompt only as `Qwen3 copy` (no token ids, no text, no length) and its only stated measurement condition is "M1 Ultra Metal", with "Other backends not checked" and "The root cause is unknown". So the first half is waiting on a human, and no amount of coding unblocks it.
 
-The second half is the one that actually decides the open question. The decision to treat the flip as expected behaviour is guarded by a named reopening trigger, `docs/temperature-0-block-history-flip.md` "Limits of this evidence": *a reproducer that shows corrupted KV contents*. Until `examples/kv_history_divergence.rs`, nothing in the tree read the KV cache contents. That is the gap this spec addresses, and it does not need the original prompt.
+The second half is the one that actually decides the open question. The decision to treat the flip as expected behaviour is guarded by a named reopening trigger, `docs/notes/temperature-0-block-history-flip.md` "Limits of this evidence": *a reproducer that shows corrupted KV contents*. Until `examples/kv_history_divergence.rs`, nothing in the tree read the KV cache contents. That is the gap this spec addresses, and it does not need the original prompt.
 
 ## The question, stated so it can be answered
 
@@ -80,7 +80,7 @@ What survives is narrower and still useful: the single-forward width effect is 1
 - `examples/logit_trace.rs`: teacher-forced per-position logit trace, with the chunk width explicitly described as selecting the kernel under test. It already has the two arms needed (`CHUNK_TOKENS` is the block width) and the `logit_trace/kv_mode.rs` submodule that installs a KV storage mode into model-owned caches.
 - `scripts/matched_width_trace.sh`: runs `w<W>.tsv` (block) and `w1_p<P+j>.tsv` (width-1 reference per row).
 - `scripts/compare_matched_width.py`: diffs those traces row by row. Row 0 of a block sees only a sequentially built history; rows 1..W-1 see K/V the block itself computed. That row-0 / rows-1.. distinction is exactly the separator this harness needs.
-- `docs/temperature-0-block-history-flip.md`: the measured probe results and the reopening trigger.
+- `docs/notes/temperature-0-block-history-flip.md`: the measured probe results and the reopening trigger.
 
 Nothing in that set reads KV cache contents. `dump_kv`, `kv_digest`, and `TRACE_KV_DUMP` have no matches in the tree.
 
@@ -317,7 +317,7 @@ A methodological correction worth carrying: the first version of this column com
 
 ## Per-element classification (2026-12-19, GB10 CUDA)
 
-Issue #4121 implemented the comparator inside `examples/kv_history_divergence.rs` (submodules under `examples/kv_history_divergence/`). After the scan it compares the longest history's K and V of every layer, prints one `# layer` line per layer and side, and one `# classification` line per run: `equal`, `rounding-equivalent`, `corrupted`, or `unreliable` when the plain arm did not reproduce its own logits. It exits non-zero on `corrupted`. The full record, with every run, is [kv-history-classification-qwen3-gb10-2026-12-19.md](benchmark_results/kv-history-classification-qwen3-gb10-2026-12-19.md). Every number in this section is from GB10 (sm_121, CUDA 13.0, driver 580.178.04, MLX pin `6371f1ce`) on Qwen3-0.6B-4bit, whose KV is **bf16**, not fp16; none of it was measured on Metal.
+Issue #4121 implemented the comparator inside `examples/kv_history_divergence.rs` (submodules under `examples/kv_history_divergence/`). After the scan it compares the longest history's K and V of every layer, prints one `# layer` line per layer and side, and one `# classification` line per run: `equal`, `rounding-equivalent`, `corrupted`, or `unreliable` when the plain arm did not reproduce its own logits. It exits non-zero on `corrupted`. The full record, with every run, is [kv-history-classification-qwen3-gb10-2026-12-19.md](../benchmark_results/kv-history-classification-qwen3-gb10-2026-12-19.md). Every number in this section is from GB10 (sm_121, CUDA 13.0, driver 580.178.04, MLX pin `6371f1ce`) on Qwen3-0.6B-4bit, whose KV is **bf16**, not fp16; none of it was measured on Metal.
 
 ### What the comparator computes
 
@@ -342,7 +342,7 @@ The bf16 grid limits what `ULP_BOUND` can do. One step is 1/128 to 1/256 of the 
 
 ### Result
 
-Every reproducible run with `W >= 16` is **rounding-equivalent** (the two default-environment runs past 256 positions are `unreliable`, below): 24.6 to 111 steps at most (the 111 is `W = 33`, the first width past the 32-row cuDNN gate), at most 4.0 steps in layer 0, no growth (tau 0.07 to 0.21, ratio 1.08 to 1.35), no hole, no clipped element, and no differing context element. The corruption half of the reopening trigger in `docs/temperature-0-block-history-flip.md` is therefore not tripped on GB10. `W = 4` through `W = 9` are rounding-equivalent as well, and `W = 1` to `W = 3` are byte-identical.
+Every reproducible run with `W >= 16` is **rounding-equivalent** (the two default-environment runs past 256 positions are `unreliable`, below): 24.6 to 111 steps at most (the 111 is `W = 33`, the first width past the 32-row cuDNN gate), at most 4.0 steps in layer 0, no growth (tau 0.07 to 0.21, ratio 1.08 to 1.35), no hole, no clipped element, and no differing context element. The corruption half of the reopening trigger in `docs/notes/temperature-0-block-history-flip.md` is therefore not tripped on GB10. `W = 4` through `W = 9` are rounding-equivalent as well, and `W = 1` to `W = 3` are byte-identical.
 
 Two CUDA-specific observations change how the harness has to be run:
 
@@ -355,7 +355,7 @@ On CUDA the step is not between `W = 8` and `W = 16`. Attention changes kernel f
 
 ## Per-element classification on Metal (2026-12-21, M3 Ultra)
 
-Issue #4143 ran the same harness and survey on an Apple M3 Ultra (macOS 27.2.1, MLX pin `6371f1ce`), Qwen3-0.6B-4bit with bf16 KV. Record: [kv-history-classification-qwen3-metal-2026-12-21.md](benchmark_results/kv-history-classification-qwen3-metal-2026-12-21.md). The M1 Pro of the measurements above was not re-measured on M1 hardware.
+Issue #4143 ran the same harness and survey on an Apple M3 Ultra (macOS 27.2.1, MLX pin `6371f1ce`), Qwen3-0.6B-4bit with bf16 KV. Record: [kv-history-classification-qwen3-metal-2026-12-21.md](../benchmark_results/kv-history-classification-qwen3-metal-2026-12-21.md). The M1 Pro of the measurements above was not re-measured on M1 hardware.
 
 - Every run is `equal` or `rounding-equivalent`; none is `corrupted` or `unreliable`. `W = 16` reaches 147.0 steps (121.25 over 448 tokens), `W = 32` 69.1 (60.2), layer 0 at most 4.0, and the row-shift controls 464 to 497.
 - The step between `W = 8` and `W = 16` is attention: `ScaledDotProductAttention::eval_gpu` runs the vector kernels for at most 8 query rows (`sdpa_vector`, or `sdpa_split` for 5 to 8 rows over at least 128 keys below generation 15) and `sdpa_full_self_attention_metal` from 9; the 9-row switch holds on every Metal GPU. With `MLXCEL_QMV_WIDE=0` the history is byte-identical through `W = 8` and differs from `W = 9` with layer 0 untouched, which is the M1 Pro pattern; the survey's stage capture names layer 0 `sdpa` at widths 9 and 16. On the M3 Ultra the fused QKV projection also changes kernel, to `qmv_wide` from 2 rows and to `qmm_splitk` from 18 (`get_qmv_batch_limit`).

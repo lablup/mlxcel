@@ -32,9 +32,9 @@ pub(crate) struct PrepareExpertStreamArgs {
 
 pub(crate) fn run_prepare_expert_stream(args: PrepareExpertStreamArgs) -> Result<()> {
     let path = args.model.join("config.json");
-    let config: Value = serde_json::from_slice(
+    let config: Value = serde_json::from_slice(&mlxcel::models::sanitize_config_json_bytes(
         &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-    )
+    ))
     .with_context(|| format!("parsing {}", path.display()))?;
     let (layers, num_experts) = stream_dimensions(&config, &args.model)?;
     let report =

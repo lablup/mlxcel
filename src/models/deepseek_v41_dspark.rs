@@ -152,8 +152,9 @@ impl DeepseekV41DsparkConfig {
     pub(crate) fn from_dir(dir: &Path) -> Result<Self, String> {
         let raw = std::fs::read(dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
-        let json: serde_json::Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::models::sanitize_config_json_bytes(&raw))
+                .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         Self::from_json(&json)
     }
 

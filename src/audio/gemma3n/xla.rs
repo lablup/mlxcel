@@ -81,6 +81,7 @@ impl Gemma3nXlaAudioPreparer {
         let config_path = model_path.join("config.json");
         let config_text = std::fs::read_to_string(&config_path)
             .map_err(|error| format!("read {}: {error}", config_path.display()))?;
+        let config_text = crate::models::sanitize_config_json(&config_text);
         let config: serde_json::Value = serde_json::from_str(&config_text)
             .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
         let text_hidden = config

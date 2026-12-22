@@ -688,6 +688,7 @@ fn read_config_model_type(model_path: &Path) -> Option<String> {
 /// unparsable.
 fn read_config(model_path: &Path) -> Option<serde_json::Value> {
     let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    let content = crate::models::sanitize_config_json(&content);
     serde_json::from_str(&content).ok()
 }
 

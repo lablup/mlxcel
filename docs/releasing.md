@@ -30,4 +30,4 @@ All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 
 ## Publishing
 
-`.github/workflows/release.yml` runs when the release is published, not when the tag is pushed. Publishing the draft starts the macOS, Linux CUDA and Windows CUDA builds, attaches their archives (the macOS archive includes `mlx.metallib`, and the build fails if it is missing), generates the SBOM, and publishes the container images and the Helm chart. A run can also be started with `workflow_dispatch`; leaving `release_tag` empty builds without uploading.
+`.github/workflows/release.yml` runs when the release is published, not when the tag is pushed. Publishing the draft starts the macOS, Linux CUDA (`x86_64` and `aarch64`) and Linux ROCm (`x86_64`) builds, attaches their archives (the macOS archive includes `mlx.metallib`, and the build fails if it is missing), generates the SBOM, and publishes the container images and the Helm chart. A run can also be started with `workflow_dispatch`; leaving `release_tag` empty builds without uploading, and Windows CUDA/ROCm builds run only via `workflow_dispatch` with `windows: true` or `targets: windows`.

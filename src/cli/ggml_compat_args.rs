@@ -1004,6 +1004,7 @@ fn gpu_layers_rejection(value: &str, model_layers: Option<usize>) -> Option<Ggml
 #[must_use]
 pub fn read_model_layer_count(model_path: &Path) -> Option<usize> {
     let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    let content = crate::models::sanitize_config_json(&content);
     let config = serde_json::from_str::<serde_json::Value>(&content).ok()?;
     let text = crate::execution::config_fields::text_config(&config);
     crate::execution::config_fields::get_u64(

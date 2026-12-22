@@ -382,7 +382,9 @@ pub fn is_muse_assistant_dir(path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path.join("config.json")) else {
         return false;
     };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    ) else {
         return false;
     };
     is_muse_assistant_config(&json)
@@ -395,7 +397,10 @@ pub fn is_muse_assistant_dir(path: &Path) -> bool {
 /// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_muse_assistant_configured_block_size(path: &Path) -> Option<usize> {
     let bytes = std::fs::read(path.join("config.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()?;
     if !is_muse_assistant_config(&json) {
         return None;
     }

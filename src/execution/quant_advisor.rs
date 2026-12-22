@@ -56,7 +56,8 @@ pub fn estimate_model_params_billions(model_path: &Path) -> Option<f64> {
         mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
     )
     .ok()?;
-    let config: serde_json::Value = serde_json::from_str(&config_str).ok()?;
+    let config: serde_json::Value =
+        serde_json::from_str(&crate::models::sanitize_config_json(&config_str)).ok()?;
 
     estimate_params_from_config(&config)
 }
@@ -155,7 +156,9 @@ pub fn model_uses_bfloat16(model_path: &Path) -> bool {
     ) else {
         return false;
     };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str) else {
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(
+        &crate::models::sanitize_config_json(&config_str),
+    ) else {
         return false;
     };
 

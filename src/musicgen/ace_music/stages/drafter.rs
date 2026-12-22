@@ -64,6 +64,7 @@ fn read_checked(dir: &Path, options: &DraftOptions, lm: LmShape) -> Result<Check
     let named = |error: String| format!("drafter: {error}");
     let unread = |error: &dyn std::fmt::Display| named(format!("{}: {error}", path.display()));
     let text = std::fs::read_to_string(&path).map_err(|error| unread(&error))?;
+    let text = crate::models::sanitize_config_json(&text);
     let raw: serde_json::Value = serde_json::from_str(&text).map_err(|error| unread(&error))?;
     let mut config = DFlashConfig::from_json(&raw).map_err(|error| unread(&error))?;
     let taps = taps_of_depth(&raw, lm.depth, lm.visits).map_err(named)?;

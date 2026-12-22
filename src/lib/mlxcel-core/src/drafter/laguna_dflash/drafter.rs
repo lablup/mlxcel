@@ -48,11 +48,13 @@ impl LagunaDFlashDrafter {
             path: config_path.display().to_string(),
             source: e,
         })?;
-        let config_json: serde_json::Value =
-            serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source: e,
-            })?;
+        let config_json: serde_json::Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&config_bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: config_path.display().to_string(),
+            source: e,
+        })?;
         let config = LagunaDFlashConfig::from_json(&config_json)
             .map_err(|reason| DrafterError::LoadFailed { reason })?;
         let mut weights = crate::weights::load_weights_from_dir(path)

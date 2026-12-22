@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find f32 constants that may promote an activation.
 
-Two searches, described in docs/f32-promotion-audit.md. Neither is a gate: the
+Two searches, described in docs/notes/f32-promotion-audit.md. Neither is a gate: the
 broad form has a high false-positive rate by construction, and the narrow form
 is the one that found the only real defect the 2026-09 audit turned up.
 
