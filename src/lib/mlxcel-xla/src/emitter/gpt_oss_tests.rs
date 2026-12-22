@@ -1,0 +1,365 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! gpt-oss on the shared attention core and MoE primitive (issue #4198): the
+//! reader, the checkpoint names, the sink softmax and the clamped SwiGLU
+//! against hand-computed values, and the graphs that refuse sinks.
+
+use super::builder::{Builder, Ty, Val};
+use super::config::{Config, ExpertAct, MoeScoring, RopeScaling};
+use super::hlo_eval_tests::{Eval, Tensor};
+use super::model::{
+    ScoreLayoutForTests, attention_probs_for_tests, attn_softmax, consts_for_tests,
+};
+use super::{emit_decode, emit_decode_batched, emit_decode_ragged, emit_prefill};
+use crate::weights::weight_specs;
+
+const TINY: &str = include_str!("../../assets/gpt-oss-tiny/config.json");
+
+fn tiny() -> Config {
+    Config::from_json_str(TINY).unwrap_or_else(|e| panic!("gpt-oss-tiny parses: {e}"))
+}
+
+fn names(c: &Config) -> Vec<String> {
+    weight_specs(c)
+        .iter()
+        .map(|s| s.tensor_name().to_string())
+        .collect()
+}
+
+fn position(names: &[String], name: &str) -> usize {
+    names
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("{name} in {names:?}"))
+}
+
+fn arg(idx: usize, shape: Vec<usize>) -> Val {
+    Builder::arg(idx, Ty::f32(shape))
+}
+
+fn close(got: f32, want: f64, what: &str) {
+    assert!(
+        (f64::from(got) - want).abs() < 2e-6,
+        "{what}: got {got}, want {want}"
+    );
+}
+
+#[test]
+fn gpt_oss_reads_sinks_biases_window_and_clamped_experts() {
+    let c = tiny();
+    assert!(c.attn_sinks);
+    assert!(
+        c.qkv_bias && c.attn_o_bias,
+        "attention_bias covers q/k/v and o"
+    );
+    assert!(!c.tie_word_embeddings);
+    assert_eq!(c.sliding_window, Some(4));
+    assert!(c.is_sliding_layer(0) && !c.is_sliding_layer(1));
+    assert!(matches!(c.rope, RopeScaling::Yarn { .. }));
+    let m = c.moe.as_ref().expect("gpt-oss is MoE");
+    assert_eq!((m.n_experts, m.top_k, m.intermediate), (4, 2, 6));
+    assert_eq!(m.scoring, MoeScoring::Softmax);
+    assert!(m.norm_topk_prob && m.expert_bias && m.shared.is_none());
+    assert_eq!(
+        m.expert_act,
+        ExpertAct::ClampedSwiGlu {
+            limit: 7.0,
+            alpha: mlxcel_model_spec::gpt_oss::SWIGLU_ALPHA,
+        }
+    );
+    assert!(c.is_moe_layer(0) && c.is_moe_layer(1));
+}
+
+#[test]
+fn gpt_oss_defaults_follow_the_reference() {
+    // No layer_types: the alternating schedule; no swiglu_limit: 7.0; no
+    // num_experts_per_tok: experts_per_token.
+    let mut v: serde_json::Value = serde_json::from_str(TINY).unwrap();
+    let o = v.as_object_mut().unwrap();
+    o.remove("layer_types");
+    o.remove("swiglu_limit");
+    o.remove("num_experts_per_tok");
+    let c = Config::from_json_str(&v.to_string()).unwrap();
+    assert!(c.is_sliding_layer(0) && !c.is_sliding_layer(1));
+    let m = c.moe.unwrap();
+    assert_eq!(m.top_k, 2);
+    assert!(matches!(m.expert_act, ExpertAct::ClampedSwiGlu { limit, .. } if limit == 7.0));
+    // An all-full schedule needs no window.
+    let full = TINY.replace("\"sliding_attention\"", "\"full_attention\"");
+    let c = Config::from_json_str(&full).unwrap();
+    assert_eq!(c.sliding_window, None);
+}
+
+#[test]
+fn gpt_oss_refuses_what_the_primitives_do_not_compute() {
+    use serde_json::json;
+    let with = |key: &str, value: serde_json::Value| {
+        let mut v: serde_json::Value = serde_json::from_str(TINY).unwrap();
+        v[key] = value;
+        Config::from_json_str(&v.to_string()).unwrap_err()
+    };
+    let cases = [
+        (
+            with(
+                "layer_types",
+                json!(["full_attention", "sliding_attention"]),
+            ),
+            "per-layer attention table",
+        ),
+        (
+            with("layer_types", json!(["sliding_attention"])),
+            "1 entries for 2 layers",
+        ),
+        (
+            with("layer_types", json!(["sliding_attention", "chunked"])),
+            "chunked",
+        ),
+        (with("swiglu_limit", json!(-1.0)), "swiglu_limit"),
+        (with("num_experts_per_tok", json!(5)), "experts-per-token"),
+        (with("sliding_window", json!(0)), "sliding"),
+    ];
+    for (err, needle) in cases {
+        assert!(err.contains(needle), "{needle:?} in {err}");
+        assert!(!err.contains("#501"), "{err}");
+    }
+    // The superseded uniform batched decode keeps its own attention.
+    let err = emit_decode_batched(&tiny(), 2, false).unwrap_err();
+    assert!(err.contains("attention sinks"), "{err}");
+}
+
+#[test]
+fn gpt_oss_names_its_checkpoint_tensors_in_arg_order() {
+    let n = names(&tiny());
+    for layer in 0..2 {
+        let p = |s: &str| format!("model.layers.{layer}.{s}");
+        let o_bias = position(&n, &p("self_attn.o_proj.bias"));
+        let sinks = position(&n, &p("self_attn.sinks"));
+        assert_eq!(sinks, o_bias + 1, "sinks follow the o_proj bias");
+        let router = position(&n, &p("mlp.router.weight"));
+        let down = position(&n, &p("mlp.experts.down_proj.weight"));
+        assert!(router < position(&n, &p("mlp.experts.gate_proj.weight")));
+        let biases: Vec<usize> = [
+            "mlp.router.bias",
+            "mlp.experts.gate_proj.bias",
+            "mlp.experts.up_proj.bias",
+            "mlp.experts.down_proj.bias",
+        ]
+        .iter()
+        .map(|s| position(&n, &p(s)))
+        .collect();
+        assert_eq!(
+            biases,
+            (down + 1..down + 5).collect::<Vec<_>>(),
+            "router and expert biases follow the bank"
+        );
+    }
+    assert!(n.iter().any(|x| x == "lm_head.weight"));
+    assert!(!n.iter().any(|x| x.contains("switch_mlp")));
+}
+
+#[test]
+fn every_graph_kind_takes_the_sinks_and_expert_biases() {
+    let c = tiny();
+    let graphs = [
+        ("prefill", emit_prefill(&c, false)),
+        ("decode", emit_decode(&c, false)),
+        ("ragged", emit_decode_ragged(&c, 2, false).unwrap()),
+    ];
+    for (kind, g) in graphs {
+        for needle in [
+            "['sinks']",
+            "['moe_router_bias']",
+            "['moe_gate_bias']",
+            "['moe_up_bias']",
+            "['moe_down_bias']",
+        ] {
+            assert_eq!(g.matches(needle).count(), 2, "{kind}: {needle} per layer");
+        }
+    }
+}
+
+/// `[1, 2, 3]` with sink 0: `p_j = e^{s_j} / (e + e^2 + e^3 + 1)`, the
+/// sink absorbing `1 / 31.1929`; a sink of `-inf` restores the plain softmax.
+#[test]
+fn sink_softmax_matches_hand_values() {
+    let c = tiny();
+    let mut b = Builder::new();
+    let k = consts_for_tests(&mut b, &c);
+    let scores = arg(0, vec![4, 3]);
+    let sinks = arg(1, vec![4]);
+    let with = attention_probs_for_tests(
+        &mut b,
+        &c,
+        &k,
+        ScoreLayoutForTests::Single,
+        &scores,
+        Some(&sinks),
+    );
+    let without = attn_softmax(&mut b, &k, &scores, 1);
+    let rows = [
+        [1.0, 2.0, 3.0],
+        [1.0, 2.0, 3.0],
+        [0.5, 0.5, 0.5],
+        [-2.0, 0.0, 40.0],
+    ];
+    let sink_vals = [0.0, f32::NEG_INFINITY, 3.0, 50.0];
+    let mut ev = Eval::new(
+        b.body(),
+        vec![
+            Tensor::new(vec![4, 3], rows.concat()),
+            Tensor::new(vec![4], sink_vals.to_vec()),
+        ],
+    );
+    let p = ev.get(&with.name).data;
+    // Row 0: the literal values.
+    close(p[0], 0.087_144_32, "e^1 / 31.1929");
+    close(p[1], 0.236_882_8, "e^2 / 31.1929");
+    close(p[2], 0.643_914_3, "e^3 / 31.1929");
+    // Row 1: a -inf sink is the plain softmax.
+    let plain = ev.get(&without.name).data;
+    for j in 0..3 {
+        close(p[3 + j], f64::from(plain[j]), "-inf sink");
+    }
+    // Row 2: three equal scores and a sink 2.5 above them.
+    let want = 1.0 / (3.0 + (2.5f64).exp());
+    for j in 0..3 {
+        close(p[6 + j], want, "equal scores");
+    }
+    // Row 3: a sink above every score keeps the row finite.
+    let denom = (-52f64).exp() + (-50f64).exp() + (-10f64).exp() + 1.0;
+    close(p[11], (-10f64).exp() / denom, "large sink");
+    assert!(p.iter().all(|x| x.is_finite()));
+}
+
+/// The ragged `[B, n_q, S]` and prefill `[n_kv, Lp, g, Lp]` layouts give
+/// query head `h = kv * g + j` its own sink `sinks[h]`.
+#[test]
+fn sink_softmax_reads_each_heads_sink_in_every_layout() {
+    let c = tiny();
+    let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+    assert_eq!((nq, nkv, g), (4, 2, 2));
+    let sinks = [0.0f32, 1.0, -1.0, 2.0];
+    let reference = |row: &[f32], sink: f32| -> Vec<f64> {
+        let m = row.iter().copied().fold(sink, f32::max) as f64;
+        let e: Vec<f64> = row.iter().map(|&s| (f64::from(s) - m).exp()).collect();
+        let d = e.iter().sum::<f64>() + (f64::from(sink) - m).exp();
+        e.into_iter().map(|x| x / d).collect()
+    };
+    // Ragged: B = 2 rows, S = 3 keys.
+    {
+        let mut b = Builder::new();
+        let k = consts_for_tests(&mut b, &c);
+        let scores = arg(0, vec![2, nq, 3]);
+        let s = arg(1, vec![nq]);
+        let out = attention_probs_for_tests(
+            &mut b,
+            &c,
+            &k,
+            ScoreLayoutForTests::Ragged { bsz: 2 },
+            &scores,
+            Some(&s),
+        );
+        let data: Vec<f32> = (0..2 * nq * 3).map(|i| (i % 5) as f32 * 0.5).collect();
+        let mut ev = Eval::new(
+            b.body(),
+            vec![
+                Tensor::new(vec![2, nq, 3], data.clone()),
+                Tensor::new(vec![nq], sinks.to_vec()),
+            ],
+        );
+        let p = ev.get(&out.name).data;
+        for row in 0..2 {
+            for h in 0..nq {
+                let at = (row * nq + h) * 3;
+                let want = reference(&data[at..at + 3], sinks[h]);
+                for j in 0..3 {
+                    close(p[at + j], want[j], &format!("ragged row {row} head {h}"));
+                }
+            }
+        }
+    }
+    // Prefill: Lp = 2, scores [n_kv, Lp, g, Lp].
+    {
+        let lp = 2;
+        let mut b = Builder::new();
+        let k = consts_for_tests(&mut b, &c);
+        let scores = arg(0, vec![nkv, lp, g, lp]);
+        let s = arg(1, vec![nq]);
+        let out = attention_probs_for_tests(
+            &mut b,
+            &c,
+            &k,
+            ScoreLayoutForTests::Prefill { lp },
+            &scores,
+            Some(&s),
+        );
+        let data: Vec<f32> = (0..nkv * lp * g * lp).map(|i| i as f32 * 0.25).collect();
+        let mut ev = Eval::new(
+            b.body(),
+            vec![
+                Tensor::new(vec![nkv, lp, g, lp], data.clone()),
+                Tensor::new(vec![nq], sinks.to_vec()),
+            ],
+        );
+        let p = ev.get(&out.name).data;
+        for kv in 0..nkv {
+            for t in 0..lp {
+                for j in 0..g {
+                    let at = ((kv * lp + t) * g + j) * lp;
+                    let want = reference(&data[at..at + lp], sinks[kv * g + j]);
+                    for q in 0..lp {
+                        close(p[at + q], want[q], &format!("prefill kv {kv} t {t} j {j}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The emitted clamped SwiGLU against hand values and the spec crate's
+/// scalar reference: inside the clamp, the gate clamped from above only, and
+/// `up` clamped on both sides.
+#[test]
+fn clamped_swiglu_matches_hand_values() {
+    use mlxcel_model_spec::gpt_oss::{DEFAULT_SWIGLU_LIMIT, SWIGLU_ALPHA, clamped_swiglu};
+    let c = tiny();
+    let mut b = Builder::new();
+    let k = consts_for_tests(&mut b, &c);
+    let gate = arg(0, vec![5]);
+    let up = arg(1, vec![5]);
+    let out =
+        super::moe::clamped_swiglu(&mut b, &k, &gate, &up, DEFAULT_SWIGLU_LIMIT, SWIGLU_ALPHA);
+    let g = [1.0f32, 10.0, -20.0, 1.0, 0.0];
+    let u = [0.5f32, 9.0, 1.0, -9.0, 3.0];
+    let mut ev = Eval::new(
+        b.body(),
+        vec![
+            Tensor::new(vec![5], g.to_vec()),
+            Tensor::new(vec![5], u.to_vec()),
+        ],
+    );
+    let p = ev.get(&out.name).data;
+    let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
+    close(p[0], 1.5 * sig(1.702), "gate 1, up 0.5");
+    assert!((p[0] - 1.268_69).abs() < 1e-4, "{}", p[0]);
+    close(p[1], 7.0 * sig(1.702 * 7.0) * 8.0, "gate and up clamp to 7");
+    assert!(p[2].abs() < 1e-12, "a very negative gate is not clamped");
+    close(p[3], -6.0 * sig(1.702), "up clamps to -7");
+    close(p[4], 0.0, "zero gate");
+    for i in 0..5 {
+        let want = clamped_swiglu(g[i], u[i], DEFAULT_SWIGLU_LIMIT, SWIGLU_ALPHA);
+        assert!((p[i] - want).abs() <= 1e-6 * want.abs().max(1.0), "{i}");
+    }
+}

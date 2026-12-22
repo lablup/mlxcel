@@ -119,6 +119,19 @@ pub(crate) struct MoeSharedW {
     pub expert_gate: Option<Val>,
 }
 
+/// One MoE layer's router and routed-expert biases (gpt-oss, issue #4198;
+/// [`MoeConfig::expert_bias`]). Always f32 args, also beside a packed bank.
+pub(crate) struct MoeBiasW {
+    /// Router logit bias `[E]`.
+    pub router: Val,
+    /// Stacked expert gate bias `[E, I]`; `None` for an ungated activation.
+    pub gate: Option<Val>,
+    /// Stacked expert up bias `[E, I]`.
+    pub up: Val,
+    /// Stacked expert down bias `[E, H]`.
+    pub down: Val,
+}
+
 /// One MoE layer's routed + shared weight handles. The routed projections are the
 /// mlx-lm stacked `switch_mlp` tensors (one `[E, out, in]` per projection), so the
 /// whole expert bank is a single arg per projection and the compute is batched
@@ -136,6 +149,8 @@ pub(crate) struct MoeLayerW {
     pub w_down: ExpertProj,
     /// The shared-expert branch, when the family has one.
     pub shared: Option<MoeSharedW>,
+    /// The router and expert biases, when the family has them.
+    pub bias: Option<MoeBiasW>,
 }
 
 /// SiLU(x) = x * sigmoid(x), elementwise over any-shape `x` (sigmoid via
@@ -158,6 +173,78 @@ pub(crate) fn sigmoid(b: &mut Builder, k: &Consts, x: &Val) -> Val {
     b.divide(&one_b, &denom)
 }
 
+/// The experts' activation over their gate / up projection outputs (any
+/// shape, elementwise): SwiGLU `silu(gate) * up`, Nemotron-H's `relu(up)^2`,
+/// or gpt-oss's clamped SwiGLU ([`ExpertAct::ClampedSwiGlu`]). The one
+/// activation every dispatch (masked-dense, packed decode and packed prefill)
+/// and the shared expert emit.
+pub(crate) fn expert_activation(
+    b: &mut Builder,
+    act: ExpertAct,
+    k: &Consts,
+    gate: Option<Val>,
+    up: Val,
+) -> Val {
+    match act {
+        ExpertAct::SwiGlu => {
+            let gate = gate.expect("SwiGLU experts require the gate projection");
+            let act = silu(b, k, &gate);
+            b.multiply(&act, &up)
+        }
+        ExpertAct::Relu2 => {
+            let zeros = b.broadcast(&k.zero, &[], up.ty.shape.clone());
+            let relu = b.maximum(&up, &zeros);
+            b.multiply(&relu, &relu)
+        }
+        ExpertAct::ClampedSwiGlu { limit, alpha } => {
+            let gate = gate.expect("clamped SwiGLU experts require the gate projection");
+            clamped_swiglu(b, k, &gate, &up, limit, alpha)
+        }
+    }
+}
+
+/// gpt-oss's clamped SwiGLU (issue #4198), in the reference operation order
+/// (`mlxcel_model_spec::gpt_oss::clamped_swiglu`): `g = min(gate, limit)`,
+/// `u = clamp(up, -limit, limit)`, then `(g * sigmoid(alpha * g)) * (u + 1)`.
+pub(crate) fn clamped_swiglu(
+    b: &mut Builder,
+    k: &Consts,
+    gate: &Val,
+    up: &Val,
+    limit: f32,
+    alpha: f32,
+) -> Val {
+    let shape = gate.ty.shape.clone();
+    let hi = b.const_f32(limit);
+    let lo = b.const_f32(-limit);
+    let alpha = b.const_f32(alpha);
+    let hi_b = b.broadcast(&hi, &[], shape.clone());
+    let lo_b = b.broadcast(&lo, &[], shape.clone());
+    let alpha_b = b.broadcast(&alpha, &[], shape.clone());
+    let one_b = b.broadcast(&k.one, &[], shape);
+    let g = b.minimum(gate, &hi_b);
+    let u = b.maximum(up, &lo_b);
+    let u = b.minimum(&u, &hi_b);
+    let scaled = b.multiply(&alpha_b, &g);
+    let sig = sigmoid(b, k, &scaled);
+    let glu = b.multiply(&g, &sig);
+    let u1 = b.add(&u, &one_b);
+    b.multiply(&glu, &u1)
+}
+
+/// Add a stacked per-expert bias (`[E, W]`, or `[C, W]` for a chunk) to a
+/// projection output whose expert and width axes are `dims` (issue #4198).
+/// No op without a bias.
+pub(crate) fn add_bank_bias(b: &mut Builder, x: Val, bias: Option<&Val>, dims: &[usize]) -> Val {
+    match bias {
+        Some(bias) => {
+            let bb = b.broadcast(bias, dims, x.ty.shape.clone());
+            b.add(&x, &bb)
+        }
+        None => x,
+    }
+}
+
 /// The routed experts' masked-dense combine: compute every expert's SwiGLU over
 /// the shared normed hidden `hn` (batched over the expert axis of the stacked
 /// weights), then combine by the `[N, E]` top-k weights, giving `[N, H]`.
@@ -176,47 +263,23 @@ fn routed_experts(
     let i = moe.intermediate;
     // broadcast hn[N,H] to [E,N,H] so every expert sees the same tokens.
     let hn_e = b.broadcast(hn, &[1, 2], vec![e, n, h]); // [E, N, H]
-    let act = match moe.expert_act {
-        ExpertAct::SwiGlu => {
-            let gate = b.dot_general(
-                &hn_e,
-                mw.w_gate
-                    .as_ref()
-                    .expect("SwiGLU experts require the gate projection")
-                    .dense(),
-                &[0],
-                &[0],
-                &[2],
-                &[2],
-                vec![e, n, i],
-            );
-            let up = b.dot_general(
-                &hn_e,
-                mw.w_up.dense(),
-                &[0],
-                &[0],
-                &[2],
-                &[2],
-                vec![e, n, i],
-            );
-            let act = silu(b, k, &gate);
-            b.multiply(&act, &up)
-        }
-        ExpertAct::Relu2 => {
-            let up = b.dot_general(
-                &hn_e,
-                mw.w_up.dense(),
-                &[0],
-                &[0],
-                &[2],
-                &[2],
-                vec![e, n, i],
-            );
-            let zeros = b.broadcast(&k.zero, &[], vec![e, n, i]);
-            let relu = b.maximum(&up, &zeros);
-            b.multiply(&relu, &relu)
-        }
-    };
+    let bias = mw.bias.as_ref();
+    // [E,N,H] x [E,I,H] (batch e, contract h) -> [E,N,I], plus the expert bias.
+    let gate = mw.w_gate.as_ref().map(|w| {
+        let g = b.dot_general(&hn_e, w.dense(), &[0], &[0], &[2], &[2], vec![e, n, i]);
+        add_bank_bias(b, g, bias.and_then(|x| x.gate.as_ref()), &[0, 2])
+    });
+    let up = b.dot_general(
+        &hn_e,
+        mw.w_up.dense(),
+        &[0],
+        &[0],
+        &[2],
+        &[2],
+        vec![e, n, i],
+    );
+    let up = add_bank_bias(b, up, bias.map(|x| &x.up), &[0, 2]);
+    let act = expert_activation(b, moe.expert_act, k, gate, up);
     // down: [E,N,H] = sum_i act[e,n,i] * w_down[e,h,i]  (batch e, contract i)
     let down = b.dot_general(
         &act,
@@ -227,6 +290,7 @@ fn routed_experts(
         &[2],
         vec![e, n, h],
     );
+    let down = add_bank_bias(b, down, bias.map(|x| &x.down), &[0, 2]);
     // combine: out[N,H] = sum_e combine[n,e] * down[e,n,h]  (batch n, contract e)
     b.dot_general(combine, &down, &[0], &[1], &[1], &[0], vec![n, h])
 }
@@ -242,27 +306,13 @@ fn shared_expert(
     n: usize,
     h: usize,
 ) -> Val {
-    let act = match moe.expert_act {
-        ExpertAct::SwiGlu => {
-            let wg = sh
-                .gate
-                .as_ref()
-                .expect("SwiGLU shared experts require the gate projection")
-                .weight(b);
-            let sg = b.linear_seq(hn, &wg);
-            let wu = sh.up.weight(b);
-            let su = b.linear_seq(hn, &wu); // [N, Is]
-            let act = silu(b, k, &sg);
-            b.multiply(&act, &su)
-        }
-        ExpertAct::Relu2 => {
-            let wu = sh.up.weight(b);
-            let su = b.linear_seq(hn, &wu); // [N, Is]
-            let zeros = b.broadcast(&k.zero, &[], su.ty.shape.clone());
-            let relu = b.maximum(&su, &zeros);
-            b.multiply(&relu, &relu)
-        }
-    };
+    let gate = sh.gate.as_ref().map(|g| {
+        let wg = g.weight(b);
+        b.linear_seq(hn, &wg)
+    });
+    let wu = sh.up.weight(b);
+    let su = b.linear_seq(hn, &wu); // [N, Is]
+    let act = expert_activation(b, moe.expert_act, k, gate, su);
     let wd = sh.down.weight(b);
     let down = b.linear_seq(&act, &wd); // [N, H]
     match &sh.expert_gate {
@@ -305,6 +355,13 @@ pub(crate) fn moe_block(
     // are unchanged too, since `dot_general` already demoted its inputs.
     let hn = &b.dot_operand(hn);
     let logits = b.linear_seq(hn, &mw.router); // [N, E]
+    let logits = match &mw.bias {
+        Some(bias) => {
+            let rb = b.broadcast(&bias.router, &[1], vec![n, moe.n_experts]);
+            b.add(&logits, &rb)
+        }
+        None => logits,
+    };
     let route = moe_routing::route(b, moe, mw, k, &logits, n);
     let routed = if matches!(mw.w_up, ExpertProj::Packed(_)) {
         moe_packed::routed_experts(b, moe, mw, k, hn, &route, n, h, dispatch)

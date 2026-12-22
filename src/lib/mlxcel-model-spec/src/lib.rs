@@ -28,6 +28,8 @@
 //! - [`expert_layout`]: per-expert MoE tensor names and the stacked
 //!   `switch_mlp` name they restack into.
 //! - [`fused_gate_up`]: the GraniteMoE fused gate/up expert bank split.
+//! - [`gpt_oss`]: gpt-oss tensor names, the clamped SwiGLU constants and
+//!   the per-layer attention kinds.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
@@ -46,6 +48,7 @@ pub mod config_defaults;
 pub mod expert_layout;
 pub mod falcon_h1_layout;
 pub mod fused_gate_up;
+pub mod gpt_oss;
 pub mod layout;
 pub mod quant;
 pub mod shard;
