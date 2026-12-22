@@ -853,14 +853,15 @@ serving node; see [`responses-api.md`](responses-api.md#serving-roles).
 ### HTTP on a prefill or decode node
 
 A prefill or decode node generates only for its role transport. Its HTTP port
-serves `/health`, `/metrics` and the other endpoints that need no generation;
-a generation request on any API route gets an immediate HTTP 503 whose message
+serves `/health`, `/metrics` and the other endpoints that need no generation. A
+request that would generate from the node's model (chat and text completions,
+infill, Responses, Anthropic Messages) gets an immediate HTTP 503 whose message
 names the node's role and says to use the router. This holds from the moment
 the port opens, so a request that arrives while the model still loads is not
 queued:
 
 ```json
-{"error":{"message":"This server is a disaggregated decode node (--node-role decode) and does not generate over HTTP; send the request to the cluster's router (--node-role router).","type":"server_error"}}
+{"error":{"message":"This server is a disaggregated decode node (--node-role decode) and does not generate over HTTP; send the request to the cluster's router (--node-role router).","type":"server_error","code":null}}
 ```
 
 `/v1/messages` answers the same message as a 503 `api_error` in the Anthropic

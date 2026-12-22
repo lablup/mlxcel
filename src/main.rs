@@ -2602,6 +2602,10 @@ pub(crate) struct ServeArgs {
     /// this deadline, joins its model workers and exits 0. `0` aborts in-flight
     /// connections at once. A second signal exits 1 without draining. Also
     /// reads `MLXCEL_SHUTDOWN_TIMEOUT`.
+    ///
+    /// With `--node-role decode` it also bounds, up to 90 seconds, the streams
+    /// decoded for the router, and with `--node-role prefill`, up to 30
+    /// seconds, the prompt being computed.
     #[arg(
         long = "shutdown-timeout",
         env = "MLXCEL_SHUTDOWN_TIMEOUT",
@@ -3026,7 +3030,8 @@ pub(crate) struct ServeArgs {
     /// each requires `--serving-bind` and a cluster secret
     /// (`--cluster-secret-file` or its alternatives) and refuses to start
     /// without one. `hybrid` (the default) is single-node serving and needs
-    /// neither.
+    /// neither. A running `prefill` or `decode` node answers HTTP generation
+    /// requests with 503; send them to the router.
     #[arg(long, value_name = "ROLE")]
     node_role: Option<String>,
 

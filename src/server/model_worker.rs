@@ -1374,10 +1374,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // serving role rather than the standard single-node loop. The role loop
                 // binds this node's `--serving-bind` transport and drives prefill (or
                 // decode) over the B1 handoff hooks, returning when the transport closes
-                // or the process shuts down (#4263). A misconfigured role (no `--serving-bind`, or a prefill node
-                // without `--decode-peers`) logs an error and falls back to serving
-                // locally rather than hanging a half-configured node. `Hybrid` (the
-                // default) and `Router` run the standard loop, byte-identical to before
+                // or the process shuts down (#4263). A misconfigured role (no
+                // `--serving-bind`, or a prefill node without `--decode-peers`) logs an
+                // error and falls back to serving locally rather than hanging a
+                // half-configured node. `Hybrid` (the default) and `Router` run the
+                // standard loop, byte-identical to before
                 // (the dedicated router front lands in a later step).
                 use crate::distributed::disaggregated::ServingMode;
                 match sched_config.serving_mode {
