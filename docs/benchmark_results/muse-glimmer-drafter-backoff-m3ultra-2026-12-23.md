@@ -4,7 +4,7 @@ Issue #4260. After #4185 a Glimmer server with its assistant drafter beat classi
 
 Host: Mac Studio, M3 Ultra, 512 GB. Target `muse-glimmer-30b-4bit`, drafter `Muse-Glimmer-30B-assistant`, `mlxcel-server --parallel 4 --no-kv-unified -c 8192`, no `MLXCEL_MTP_ALLOW_INEXACT`. Classic is the same binary without `--model-draft`, run just before the drafter server in one GPU-locked session.
 
-The server measurements used a release build of the code committed as `5d65c4243` (built from the working tree before that commit). The later commits `118b226ae` (token bias in sampled verify rows) and `2b2c5e56f` (memory and prompt-length bounds of a window) were not benchmarked. No request here carries a token bias, and every prompt is far below the two bounds.
+The server measurements used a release build of the code committed as `5d65c4243` (built from the working tree before that commit). The later commits `118b226ae` (token bias in sampled verify rows) and `2b2c5e56f` (memory and prompt-length bounds of a window) were not in it; [Final code](#final-code) repeats the main cells with them.
 
 ## Results
 
@@ -29,6 +29,25 @@ Aggregate tok/s over the whole request (prefill included), mean of all rounds. "
 The mixed-length "before" column used 8 chat prompts of the same kind on the same host. Two B = 4 cells contain a slow round (73.15 among 105 tok/s for mixed greedy, 62.88 among 104 for sampled): one of the four requests reached the scheduler after the window had formed and ran after it. The window takes the requests that are queued when it starts, as before.
 
 The temperature 0.7 rows compare speed only, not the same kind of text. The assistant drafter runs under the argmax-against-argmax rule ([`speculative-acceptance.md`](../speculative-acceptance.md)): after a sampled first token its burst prints the target's greedy continuation, where classic decode samples every token. That was so before this change, at B = 1 and in windows.
+
+## Final code
+
+The branch merged with `main` at `357ab3686` (merge `5d9b80d44`), same host, settings and prompts, 3 rounds per cell, mean tok/s:
+
+| Workload | B | Classic | Drafter | Ratio |
+|---|---|---|---|---|
+| Equal length, greedy | 1 | 35.90 | 46.87 | 1.31x |
+| | 2 | 42.18 | 72.54 | 1.72x |
+| | 4 | 46.56 | 107.86 | 2.32x |
+| Mixed length chat, greedy | 1 | 36.01 | 50.91 | 1.41x |
+| | 2 | 42.81 | 76.55 | 1.79x |
+| | 4 | 46.66 | 105.65 | 2.26x |
+| Equal length, temperature 0.7, top-k 40 | 1 | 34.79 | 36.78 | 1.06x |
+| | 4 | 45.60 | 104.73 | 2.30x |
+| Mixed length chat, temperature 0.7, top-k 40 | 1 | 35.29 | 40.67 | 1.15x |
+| | 4 | 46.31 | 103.79 | 2.24x |
+
+The startup warm took 72.9 s. Greedy drafter text equalled `always` classic text in 7 of 7 equal-length and 17 of 17 mixed-length comparisons with `--no-cache-prompt` on the mixed-length classic server. With its prompt cache on, that classic server matched the drafter in 3 of 17 and its own cache-off text in 2 of 11; the drafter's text was the same with the cache on and off (17 of 17).
 
 ## Where the time goes
 
