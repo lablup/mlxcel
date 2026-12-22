@@ -404,6 +404,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_IMAGE",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_MODEL",
     )),
+    ("test-only: checkpoint path of the ignored Qwen4 ModelOpt NVFP4 "
+     "released-pack test in qwen4_exp_modelopt_tests.rs", (
+        "MLXCEL_QWEN4_NVFP4_MODEL",
+    )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (
         "MLXCEL_SAM3_4BIT_MODEL",

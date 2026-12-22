@@ -1758,6 +1758,11 @@ rust::Vec<uint64_t> rocm_host_shadow_stats();
 // ROCm.
 rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
 
+// Counters of the ROCm command encoders (lablup/mlxcel#4256), as
+// `mlx::core::rocm::encoder_stats()` returns them: created, destroyed,
+// reused, idle, in that order. Four zeros off ROCm.
+rust::Vec<uint64_t> rocm_encoder_stats();
+
 // Test-only (lablup/mlxcel#4117): `mlx::core::clear_streams()`, which on ROCm
 // destroys every CommandEncoder and so releases each stream's hipBLASLt seat.
 // Later ops on any stream get a new encoder.

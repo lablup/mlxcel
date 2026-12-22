@@ -173,8 +173,15 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
     // config keeps the original JSON, since the tower ships dense.
     let fp8 =
         models::qwen4_exp::fp8::detect(&full_config).map_err(|error| anyhow::anyhow!(error))?;
-    let text_source = models::qwen4_exp::fp8::text_config_source(&full_config, fp8)
+    // A ModelOpt pack (issue #4163) is decided the same way and is exclusive
+    // with vendor FP8 by `quant_method`: its NVFP4 experts load at (16, 4).
+    let modelopt = models::qwen4_exp::modelopt::detect(&full_config)
         .map_err(|error| anyhow::anyhow!(error))?;
+    let text_source = match modelopt {
+        Some(plan) => models::qwen4_exp::modelopt::text_config_source(&full_config, plan),
+        None => models::qwen4_exp::fp8::text_config_source(&full_config, fp8),
+    }
+    .map_err(|error| anyhow::anyhow!(error))?;
     let mut text_config = models::qwen4_exp::text_config_from_full(&text_source)
         .map_err(|error| anyhow::anyhow!(error))?;
     drop(text_source);
@@ -221,9 +228,17 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
             norm_storage_override: forced_norm_storage,
             fp8_block: fp8.map(|detected| detected.block_rows),
             skip_ngram_weight_scale,
+            modelopt,
         },
     )
     .map_err(|error| anyhow::anyhow!(error))?;
+    if modelopt.is_some_and(|plan| plan.fp8_ngram_table) {
+        // The converted table is mxfp8 under the experts' NVFP4 default.
+        models::qwen4_exp::modelopt::assign_ngram_shard_quantization(
+            &mut text_config.quantization,
+            text.keys().map(String::as_str),
+        );
+    }
     tracing::debug!(
         ?norm_storage,
         merged_injects = split_injects.len(),

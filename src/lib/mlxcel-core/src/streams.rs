@@ -73,7 +73,8 @@ pub fn new_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLocalSt
 /// call returns the same underlying handle, so successive generators run
 /// on one thread resolve to one MLX stream, as mlx-lm's module-level
 /// `generation_stream` does. MLX registers a fresh stream (a new command
-/// queue that is never freed) for every new handle a thread resolves. On M1
+/// queue) for every new handle a thread resolves. Metal never frees it, and
+/// ROCm reuses it only after the thread exits (issue #4256). On M1
 /// Ultra, command-r7b pp512/tg128, a second generator on a fresh stream paid
 /// about 25 ms in prefill and 20-40 ms at the start of decode; on the shared
 /// stream it pays neither. Different threads still resolve different

@@ -199,14 +199,14 @@ impl ExpertStream {
         if request == StreamRequest::Off {
             return Ok(None);
         }
-        if checkpoint_declares_fp8(model_dir) {
-            // A slot is filled with the checkpoint's expert bytes, which for an
-            // FP8 build are E4M3 bytes the resident load requantizes first.
+        if let Some(stored) = checkpoint_load_time_experts(model_dir) {
+            // A slot is filled with the checkpoint's expert bytes, which for
+            // these builds are bytes the resident load converts first.
             return match request {
                 StreamRequest::On => Err(format!(
                     "{EXPERT_STREAM_ENV}=1: expert streaming reads packed experts straight from \
-                     the checkpoint, but this checkpoint stores FP8 experts that are requantized \
-                     to mxfp8 at load; unset {EXPERT_STREAM_ENV} to load them resident"
+                     the checkpoint, but this checkpoint stores {stored}; unset \
+                     {EXPERT_STREAM_ENV} to load them resident"
                 )),
                 _ => Ok(None),
             };
@@ -396,17 +396,25 @@ pub fn expert_stream_stats_line() -> Option<String> {
     ))
 }
 
-/// Whether `model_dir/config.json` declares FP8 weights (issue #3768).
-fn checkpoint_declares_fp8(model_dir: &Path) -> bool {
-    std::fs::read(model_dir.join("config.json"))
+/// What `model_dir/config.json` says the experts are stored as, when that is
+/// a format the resident load converts: vendor FP8 (issue #3768) or ModelOpt
+/// NVFP4 (issue #4163). `None` for experts that are already MLX planes.
+fn checkpoint_load_time_experts(model_dir: &Path) -> Option<&'static str> {
+    let config = std::fs::read(model_dir.join("config.json"))
         .ok()
         .and_then(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&crate::models::sanitize_config_json_bytes(
                 &bytes,
             ))
             .ok()
-        })
-        .is_some_and(|config| super::fp8::declares_fp8(&config))
+        })?;
+    if super::fp8::declares_fp8(&config) {
+        Some("FP8 experts that are requantized to mxfp8 at load")
+    } else if super::modelopt::declares_modelopt(&config) {
+        Some("ModelOpt NVFP4 experts (E2M1 codes with separate scales) that are repacked at load")
+    } else {
+        None
+    }
 }
 
 /// Bytes of `model_dir`'s weights that would be resident: the shard sizes, or
@@ -434,8 +442,11 @@ pub fn resident_weight_bytes(model_dir: &Path) -> u64 {
 ///
 /// Used by: [`preflight_resident_bytes`], `mlxcel prepare-expert-stream`.
 pub fn stream_geometry(config: &serde_json::Value) -> Option<(usize, usize)> {
-    // FP8 experts are requantized at load and never stream (issue #3768).
-    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config) || super::fp8::declares_fp8(config)
+    // FP8 experts are requantized at load and ModelOpt NVFP4 experts are
+    // repacked at load; neither streams (issues #3768, #4163).
+    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config)
+        || super::fp8::declares_fp8(config)
+        || super::modelopt::declares_modelopt(config)
     {
         return None;
     }
