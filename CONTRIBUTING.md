@@ -2,6 +2,36 @@
 
 Thank you for your interest in contributing to mlxcel! This document covers the basics for getting started. The deeper working contract lives in the `docs/` directory: [`docs/architecture.md`](docs/architecture.md) for the runtime and module map, [`docs/code-guidelines.md`](docs/code-guidelines.md) for the shared-function conventions and the file-size and module-split thresholds, and [`docs/adding-models.md`](docs/adding-models.md) for the model-porting checklist.
 
+## Your first change on Apple Silicon
+
+Five steps from clone to pull request. Every command is the one the project runs
+itself; the full matrix lives in [`docs/installation.md`](docs/installation.md).
+
+```bash
+git clone https://github.com/lablup/mlxcel.git && cd mlxcel
+git checkout -b feat/short-description
+cargo build --release --features metal,accelerate
+make test-fast FILTER=server::chat_request
+# ...make your change, re-run the filtered test, then:
+cargo fmt --all -- --check
+```
+
+1. **Clone** and cut a branch off `main`.
+2. **Build** with the Metal + Accelerate features — the Apple Silicon gate.
+3. **Run one fast test**: `make test-fast FILTER=<module>`. It uses the
+   `test-fast` profile; the first run builds the test binaries (a few minutes),
+   then a filtered re-run finishes in well under a second. Drop the `FILTER`
+   to run the whole root package.
+4. **Pick a starter issue**: an open issue labelled `good first issue`, or a
+   small fix you already hit. Comment on it so nobody duplicates the work.
+5. **Open a pull request** from your fork against `main`, with a summary, your
+   test plan, and the issue link. `cargo fmt --all -- --check` must be clean.
+
+Stuck on a build? [`docs/installation.md`](docs/installation.md#troubleshooting)
+lists the common failures by error message, and
+[`docs/installation.md#macos-on-apple-silicon`](docs/installation.md#macos-on-apple-silicon)
+covers the Apple Silicon prerequisites.
+
 ## Quick links
 
 | You want to... | Read |
