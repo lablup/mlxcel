@@ -274,6 +274,16 @@ A dense decoder that differs from Llama only in configuration is one row of the 
 
 A row refuses at load, naming the field, any variant the graph cannot reproduce. For the `mistral`, `ernie4_5`, `exaone4` and `olmo` rows this includes a non-null Mistral `sliding_window` (v0.1; v0.2 and later write `null`), ERNIE 4.5 `use_bias = true`, EXAONE 4 hybrid attention (`sliding_window_pattern`, or a `layer_types` entry other than `full_attention`) and the OLMo options listed in `src/emitter/dense_family_readers.rs` (for example `clip_qkv` or grouped key/value heads).
 
+### Per-layer attention table and Gemma 4 (issue #4199)
+
+The shared attention core reads each layer's attention shape from one `LayerAttn` row (`src/emitter/layer_attn.rs`): sliding or full, the window, the head size, the KV-head count, whether the value is the key projection, the RoPE table and rotated width, and the layer whose K/V it reads. A uniform family stores no table: `Config::layer_attn` builds its row from the global config fields, so its graphs are byte-identical to the ones emitted before the table existed. A family whose layers differ stores a table in `Config::layer_attn_table`.
+
+The KV cache stays one `[layers, capacity, cache_heads, cache_dim]` tensor. With a stored table a cache row is `[1, max(n_kv * head_dim)]`, and each layer reads and writes its own `n_kv * head_dim` prefix of it, so the runtime's cache contract is the one MLA already uses.
+
+Gemma 4 (`gemma4` and `gemma4_unified` wrappers, text decoders `gemma4_text` and `gemma4_unified_text`) is the first stored table. Its row in `src/emitter/dense_family.rs` uses the reader in `src/emitter/gemma4_config.rs`, and the layer facts come from `mlxcel_model_spec::gemma4_layout`, which the MLX Gemma 4 model reads too. Sliding layers use `head_dim` heads, `num_key_value_heads` and plain RoPE at the sliding base. Full layers use `global_head_dim` heads, `num_global_key_value_heads`, the key projection as the value (`attention_k_eq_v`, no `v_proj` tensor) and proportional partial RoPE (`RopeScaling::Proportional` in `src/emitter/rope.rs`: the exponents are normalized by the whole head and only the leading `partial_rotary_factor` of the pairs rotates). The block adds a weightless RMSNorm on each value head, a learned `[1]` scalar on each layer output, a unit attention scale and the final logit soft-cap. Only the text decoder is compiled; the vision and audio towers are not read.
+
+Refused at load, by name: the 26B-A4B MoE block (`enable_moe_block`), the E2B / E4B layouts (`num_kv_shared_layers`, `hidden_size_per_layer_input`), a proportional sliding-layer RoPE, and the packed (`MLXCEL_XLA_QUANT=packed`) projection path, which falls back to dequantize-at-load. The superseded uniform batched decode graph refuses a stored table; serving decodes through the ragged graph. ModelOpt NVFP4 checkpoints (`gemma-4-31b-it-nvfp4`) are refused by the quantization gate before the family reader runs.
+
 ### Prefill from embeddings
 
 The emitter exposes a second, non-overloaded StableHLO module named

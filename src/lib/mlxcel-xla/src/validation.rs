@@ -595,6 +595,10 @@ dense_fixture!(HUNYUAN_V1_DENSE, "hunyuan_v1_dense", true);
 dense_fixture!(OLMO, "olmo", true);
 // GLM-4: sandwich norms, q/k/v bias, fused gate/up, partial interleaved RoPE.
 dense_fixture!(GLM4, "glm4", true);
+// Gemma 4 (#4199): sandwich blocks over a per-layer attention table. Sliding
+// layers (4-wide heads, 2 KV heads, plain local RoPE) alternate with full
+// layers (8-wide heads, 1 KV head, K=V, proportional RoPE).
+dense_fixture!(GEMMA4, "gemma4", true);
 
 /// The families [`tests::freeze_dense_family_goldens`] authors.
 #[cfg(test)]
@@ -605,6 +609,7 @@ const DENSE_FAMILY_FIXTURES: &[&ArchFixture] = &[
     &HUNYUAN_V1_DENSE,
     &OLMO,
     &GLM4,
+    &GEMMA4,
 ];
 
 /// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
@@ -941,6 +946,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &HUNYUAN_V1_DENSE,
     &OLMO,
     &GLM4,
+    &GEMMA4,
     &QWEN2_MOE_TINY,
     &QWEN3_MOE_TINY,
     &OLMOE_TINY,

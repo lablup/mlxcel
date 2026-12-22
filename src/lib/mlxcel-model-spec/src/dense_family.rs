@@ -196,6 +196,24 @@ pub const GLM4: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// Gemma 4 text decoder: sandwich blocks (a norm on each sublayer's input and
+/// output), plain-weight RMSNorm and a per-head query/key RMSNorm before
+/// RoPE. Its per-layer attention shapes are [`crate::gemma4_layout`].
+pub const GEMMA4: DenseFamilyFacts = DenseFamilyFacts {
+    block: BlockLayout::Sandwich,
+    qk_norm: Some(QkNormFacts {
+        per_head: true,
+        after_rope: false,
+    }),
+    ..LLAMA
+};
+
+/// Gemma 4 scales the input embeddings by `sqrt(hidden_size)`.
+pub const GEMMA4_EMBED_SCALE: bool = true;
+/// Gemma 4 attention scores take no `head_dim^-0.5` factor: the query and
+/// key are RMS-normalized per head instead.
+pub const GEMMA4_ATTENTION_SCALE: f64 = 1.0;
+
 /// The facts of a `config.json` `model_type`, for the families in the table.
 #[must_use]
 pub fn dense_family_facts(model_type: &str) -> Option<&'static DenseFamilyFacts> {
@@ -210,6 +228,7 @@ pub fn dense_family_facts(model_type: &str) -> Option<&'static DenseFamilyFacts>
         "hunyuan_v1_dense" => &HUNYUAN_V1_DENSE,
         "olmo" => &OLMO,
         "glm4" => &GLM4,
+        "gemma4_text" | "gemma4_unified_text" => &GEMMA4,
         _ => return None,
     })
 }

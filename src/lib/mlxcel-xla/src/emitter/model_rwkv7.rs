@@ -280,6 +280,7 @@ pub(super) fn take_layer_weights(
         rwkv7: Some(mixer),
         delta: None,
         kda: None,
+        layer_scalar: None,
     }
 }
 

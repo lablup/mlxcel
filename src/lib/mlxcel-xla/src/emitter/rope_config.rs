@@ -85,13 +85,23 @@ pub(crate) fn rope_scaling_from_json(
         // position scale.
         Some("linear") if ctx.model_type == Some("gemma3_text") => Ok(RopeScaling::Plain),
         None if has_mrope_section => Ok(RopeScaling::Plain),
+        // Gemma 4 full-attention layers (#4199): the exponents are normalized
+        // by the whole head and only the leading fraction of pairs rotates.
+        Some("proportional") => Ok(RopeScaling::Proportional {
+            partial_rotary_factor: optional_number(
+                scaling,
+                "proportional",
+                "partial_rotary_factor",
+            )?
+            .unwrap_or(mlxcel_model_spec::gemma4_layout::DEFAULT_PARTIAL_ROTARY_FACTOR),
+        }),
         Some("llama3") => llama3_from_json(scaling),
         Some("yarn") => yarn_from_json(scaling, ctx),
         Some("longrope") if ctx.phi4mm => phi4mm_longrope_from_json(scaling, ctx),
         Some("longrope") | Some("su") => longrope_from_json(scaling, ctx),
         other => Err(format!(
             "the OpenXLA emitter supports plain / default / (in-context) dynamic, \
-             llama3, yarn and longrope RoPE scaling; config.json \
+             proportional, llama3, yarn and longrope RoPE scaling; config.json \
              rope_scaling.rope_type = {other:?} is not supported"
         )),
     }
