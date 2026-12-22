@@ -237,6 +237,16 @@ fn assert_same_outputs_in_one_dtype(on: &Config, off: &Config) {
             "the graph and the loader declare the same weights"
         );
         let mut eval = Eval::new(mlir, arguments(c, mlir, &quantized));
+        // The single decode keeps its cache in globals: start from an empty one.
+        for global in ["kcache", "vcache"] {
+            if let Some((_, ty)) = mlir.split_once(&format!("util.global.load @{global} : tensor<"))
+            {
+                let dims = ty.split_once("xf32>").expect("an f32 cache").0;
+                let shape: Vec<usize> = dims.split('x').map(|d| d.parse().unwrap()).collect();
+                let n = shape.iter().product();
+                eval.bind_global(global, Tensor::new(shape, vec![0.0; n]));
+            }
+        }
         results(mlir).iter().map(|name| eval.get(name)).collect()
     };
     for layout in [ProjectionLayout::OutIn, ProjectionLayout::InOut] {
