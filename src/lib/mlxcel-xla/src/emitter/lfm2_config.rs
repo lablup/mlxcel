@@ -172,6 +172,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         }),
         tie_word_embeddings,
         norm_style: NormStyle::Plain,

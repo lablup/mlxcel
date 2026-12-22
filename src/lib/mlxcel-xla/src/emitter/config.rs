@@ -168,6 +168,13 @@ pub struct QkNorm {
     /// `true` uses Gemma's `(1 + weight)` RMSNorm (Gemma3); `false` the raw weight
     /// (Qwen3, OLMo2, OLMo3).
     pub one_plus: bool,
+    /// No learned weight: `x * rsqrt(mean(x^2) + eps)` (Llama 4's
+    /// `Llama4TextL2Norm`, #4201). The checkpoint then has no `q_norm` /
+    /// `k_norm` tensors and `one_plus` is unused.
+    pub weightless: bool,
+    /// Only the layers that rotate with RoPE normalize q and k (Llama 4
+    /// skips its NoPE layers); see [`Config::layer_qk_norm`].
+    pub rope_layers_only: bool,
 }
 
 /// How the three temporal/height/width frequency sources are assigned to the
@@ -308,6 +315,9 @@ pub enum WeightScheme {
     /// under `model.layers.{i}.mamba.*`, and the MoE under `block_sparse_moe`
     /// with its always-on `shared_mlp`.
     GraniteMoeHybrid,
+    /// Llama 4 text (issue #4201): the standard HF names, with a dense
+    /// layer's MLP and the MoE block under `feed_forward`.
+    Llama4,
 }
 
 /// MLX weight quantization (`config.json` `quantization`). The linear /
@@ -371,6 +381,21 @@ pub enum MoeScoring {
         scaled_input: bool,
         per_expert_scale: bool,
     },
+    /// Llama 4 (issue #4201, Hugging Face `Llama4Router` / `Llama4TextMoe`):
+    /// the top-k experts by RAW logit (lower index on a tie), each weighted
+    /// by `sigmoid(logit)`, with no renormalization or scaling. The weight
+    /// multiplies the expert's INPUT: `sum_k expert_k(x * w_k)`, which is not
+    /// `sum_k w_k * expert_k(x)` because the experts are nonlinear.
+    SigmoidInputScaled,
+}
+
+impl MoeScoring {
+    /// Whether the routing weights scale each selected expert's input
+    /// instead of its output ([`MoeScoring::SigmoidInputScaled`]).
+    #[must_use]
+    pub fn scales_input(self) -> bool {
+        matches!(self, Self::SigmoidInputScaled)
+    }
 }
 
 /// The routed and shared experts' feed-forward activation and tensor schema.
@@ -1036,6 +1061,19 @@ pub struct Config {
     /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
     /// state tensor.
     pub short_conv: Option<super::ssm_short_conv::ShortConvConfig>,
+    /// Llama 4 attention temperature tuning (#4201): every NoPE layer scales
+    /// its queries by a function of the absolute position. `None` for every
+    /// other family, whose graphs then carry no scale.
+    pub attn_temperature: Option<AttnTemperature>,
+}
+
+/// Llama 4's NoPE-layer query scale `log1p(floor((pos + 1) / floor_scale)) *
+/// attn_scale + 1` (`attn_temperature_tuning`, #4201). The scalar reference is
+/// [`mlxcel_model_spec::llama4::temperature_scale`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttnTemperature {
+    pub floor_scale: usize,
+    pub attn_scale: f32,
 }
 
 /// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
@@ -1155,6 +1193,7 @@ impl Config {
             value_norm: false,
             layer_scalar: false,
             short_conv: None,
+            attn_temperature: None,
         }
     }
 
@@ -1230,12 +1269,16 @@ impl Config {
         // decoder in `text_config`; the vision and audio towers are not read
         // (#4199).
         let is_gemma4_wrapper = super::gemma4_config::is_wrapper(wrapper_model_type, &root);
+        // Llama 4 (`llama4`, issue #4201) nests its text decoder in
+        // `text_config`; the vision tower is not read.
+        let is_llama4_wrapper = super::llama4_config::is_wrapper(wrapper_model_type, &root);
         let v = if matches!(
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
         ) || is_gemma3_vlm_wrapper
             || is_qwen3_5_vlm_wrapper
             || is_gemma4_wrapper
+            || is_llama4_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1563,6 +1606,7 @@ impl Config {
         let mut layer_attn_table = None;
         let mut value_norm = false;
         let mut layer_scalar = false;
+        let mut attn_temperature = None;
         // A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
         let mut family_moe: Option<MoeConfig> = None;
 
@@ -1621,6 +1665,7 @@ impl Config {
             layer_attn_table = settings.layer_attn_table;
             value_norm = settings.value_norm;
             layer_scalar = settings.layer_scalar;
+            attn_temperature = settings.attn_temperature;
             family_moe = settings.moe;
         }
 
@@ -1639,6 +1684,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: true,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
             }
             // Multi-head latent attention families on the standard decoder
@@ -1719,6 +1766,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: true,
                     one_plus: true,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
                 sliding_pattern = ou("sliding_window_pattern").unwrap_or(6).max(1);
                 mlxcel_core::cache::cache_window(
@@ -1759,6 +1808,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: false,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
             }
             Some("olmo3") => {
@@ -1769,6 +1820,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: false,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
                 if let Some(w) = ou("sliding_window") {
                     // OLMo3 marks every `sliding_window_pattern`-th layer global;
@@ -1801,6 +1854,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: true,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
             }
             Some("molmo") => {
@@ -1853,6 +1908,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: true,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
             }
             Some("olmoe") => {
@@ -1863,6 +1920,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: false,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
                 if of("clip_qkv").is_some() {
                     return Err("the OpenXLA emitter does not support OLMoE `clip_qkv` \
@@ -1880,6 +1939,8 @@ impl Config {
                     qk_norm = Some(QkNorm {
                         per_head: true,
                         one_plus: false,
+                        weightless: false,
+                        rope_layers_only: false,
                     });
                 }
                 tie_default = false;
@@ -1890,6 +1951,8 @@ impl Config {
                 qk_norm = Some(QkNorm {
                     per_head: true,
                     one_plus: false,
+                    weightless: false,
+                    rope_layers_only: false,
                 });
                 tie_default = false;
             }
@@ -1928,7 +1991,8 @@ impl Config {
                     "the OpenXLA emitter supports the dense architectures {}, Qwen2, \
                      Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Phi3, Phi4MM, Molmo, and Molmo2, plus \
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
-                     ERNIE-4.5-MoE, GraniteMoE, and gpt-oss mixture-of-experts architectures, \
+                     ERNIE-4.5-MoE, GraniteMoE, gpt-oss, and Llama 4 (text) \
+                     mixture-of-experts architectures, \
                      plus the multi-head latent attention families DeepSeek-V2, \
                      DeepSeek-V3, GLM-4.7-Flash, MiniCPM3, and Youtu-VL, \
                      and the LFM2, LFM2-MoE, and GraniteMoeHybrid hybrids; \
@@ -2218,6 +2282,7 @@ impl Config {
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
             Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
+            Some("llama4_text") => Some(super::moe_families::llama4(v, n_layers)?),
             _ => family_moe,
         };
         // The stacked expert biases (`MoeConfig::expert_bias`) are read and
@@ -2265,7 +2330,14 @@ impl Config {
             None
         };
 
-        let intermediate = u("intermediate_size")?;
+        // Llama 4's dense (non-MoE) layers use `intermediate_size_mlp`;
+        // `intermediate_size` is the routed and shared expert width (#4201).
+        let intermediate = if model_type == Some("llama4_text") {
+            ou("intermediate_size_mlp")
+                .unwrap_or(mlxcel_model_spec::llama4::DEFAULT_INTERMEDIATE_SIZE_MLP)
+        } else {
+            u("intermediate_size")?
+        };
         let intermediate = if model_type == Some("molmo") {
             if !intermediate.is_multiple_of(2) {
                 return Err(format!(
@@ -2349,6 +2421,7 @@ impl Config {
             value_norm,
             layer_scalar,
             short_conv: None,
+            attn_temperature,
         };
         config.validate_layer_attn()?;
         Ok(config)
@@ -2490,7 +2563,7 @@ impl Config {
     /// Number of logical cache heads. MLA owns one compressed latent row per
     /// token; ordinary attention retains the checkpoint's KV-head count.
     pub fn cache_heads(&self) -> usize {
-        if self.mla.is_some() || self.layer_attn_table.is_some() {
+        if self.mla.is_some() || self.table_flattens_cache() {
             1
         } else {
             self.n_kv
@@ -2557,13 +2630,34 @@ impl Config {
         self.sliding_window.is_some() && !(li + 1).is_multiple_of(self.sliding_pattern.max(1))
     }
 
-    /// Whether attention layer `li` applies RoPE at all. Every layer does unless the
-    /// config carries a NoPE mask (SmolLM3) that clears it, or the arch rotates only
-    /// its sliding (local) layers (Cohere2 NoPE on its full-attention layers).
+    /// Whether attention layer `li` applies RoPE at all: whether its
+    /// [`Config::layer_attn`] row names a RoPE table. That row is the one
+    /// place the per-layer gates meet (#4201): a stored table states it per
+    /// row (Gemma 4, Llama 4 `no_rope_layers`), and a family without one
+    /// derives it from `derived_rope_gate`.
     pub fn layer_uses_rope(&self, li: usize) -> bool {
-        if let Some(table) = &self.layer_attn_table {
-            return table.get(li).is_some_and(|row| row.rope.is_some());
-        }
+        self.layer_attn(li).rope.is_some()
+    }
+
+    /// The q/k norm layer `li` applies: the config's [`QkNorm`], except on a
+    /// NoPE layer of a family that normalizes its RoPE layers only (Llama 4).
+    #[must_use]
+    pub fn layer_qk_norm(&self, li: usize) -> Option<QkNorm> {
+        self.qk_norm
+            .filter(|qn| !qn.rope_layers_only || self.layer_uses_rope(li))
+    }
+
+    /// Whether the checkpoint carries learned `q_norm` / `k_norm` weights.
+    #[must_use]
+    pub fn has_qk_norm_weights(&self) -> bool {
+        self.qk_norm.is_some_and(|qn| !qn.weightless)
+    }
+
+    /// The RoPE gate of a family without a stored table. Every layer rotates
+    /// unless the config carries a NoPE mask (SmolLM3) that clears it, or the
+    /// arch rotates only its sliding (local) layers (Cohere2 NoPE on its
+    /// full-attention layers).
+    pub(super) fn derived_rope_gate(&self, li: usize) -> bool {
         let masked = self
             .use_rope_layers
             .as_ref()

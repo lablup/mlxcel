@@ -38,6 +38,8 @@
 //! - [`fused_gate_up`]: the GraniteMoE fused gate/up expert bank split.
 //! - [`gpt_oss`]: gpt-oss tensor names, the clamped SwiGLU constants and
 //!   the per-layer attention kinds.
+//! - [`llama4`]: Llama 4's NoPE, MoE and chunked-attention schedules, the
+//!   temperature-tuning query scale and the MoE tensor names.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`hybrid_layers`]: the LFM2 and GraniteMoeHybrid layer schedules, the
@@ -67,6 +69,7 @@ pub mod gemma4_per_layer;
 pub mod gpt_oss;
 pub mod hybrid_layers;
 pub mod layout;
+pub mod llama4;
 pub mod mla;
 pub mod quant;
 pub mod shard;

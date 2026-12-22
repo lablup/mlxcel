@@ -117,7 +117,9 @@ fn gemma4_block_extras_are_set() {
         c.qk_norm,
         Some(QkNorm {
             per_head: true,
-            one_plus: false
+            one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         })
     );
     assert!(c.embed_scale && c.mlp_geglu && c.tie_word_embeddings);

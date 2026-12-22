@@ -916,7 +916,7 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
 mod moe_families;
 pub(crate) use moe_families::{
     DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GEMMA4_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY,
-    GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
+    GRANITEMOE_TINY, LLAMA4_TINY, QWEN3_5_MOE_TINY,
 };
 #[cfg(test)]
 use moe_families::{MLA_FAMILY_FIXTURES, MOE_FAMILY_FIXTURES};
@@ -970,6 +970,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &GRANITEMOEHYBRID_TINY,
     &DEEPSEEK_V3_TINY,
     &GPT_OSS_TINY,
+    &LLAMA4_TINY,
     &GEMMA4_MOE_TINY,
 ];
 
