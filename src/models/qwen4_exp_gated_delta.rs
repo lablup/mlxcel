@@ -216,9 +216,11 @@ impl Qwen4ExpGatedDeltaNet {
     /// `decode_equivalent` makes a multi-row call produce, at every row,
     /// the bytes the single-row decode step produces: the projections go
     /// through the fused decode matrix decode uses, and the convolution is
-    /// evaluated one output row at a time. The recurrence itself needs no
-    /// change: its state is float32 end to end, so the precise kernel's
-    /// per-step arithmetic is the same for a `T = K` block and `K` steps.
+    /// evaluated one output row at a time. Off Metal the quantized
+    /// projections run in row groups that stay on the single-row `qmv`
+    /// kernel, and the recurrence takes the chain-parity route (issue
+    /// #4228); on Metal the precise kernel's per-step arithmetic is already
+    /// the same for a `T = K` block and `K` steps.
     pub(crate) fn forward_captured(
         &self,
         inputs: &MlxArray,
@@ -235,7 +237,7 @@ impl Qwen4ExpGatedDeltaNet {
                 if mlxcel_core::array_dtype(&weight.scales) == mlxcel_core::array_dtype(inputs))
         });
         let (qkv, z, b_proj, a) = if let Some(linear) = fused {
-            let projected = linear.forward(inputs);
+            let projected = super::linear::verify_rows_projection(linear, inputs);
             let widths = [
                 self.conv_dim,
                 self.num_v_heads * self.head_v_dim,
@@ -258,8 +260,8 @@ impl Qwen4ExpGatedDeltaNet {
             // Decode takes the plain projections when it cannot fuse them;
             // the prefill-only gathered form reduces in another order.
             (
-                self.in_proj_qkv.forward(inputs),
-                self.in_proj_z.forward(inputs),
+                super::linear::verify_rows_projection(&self.in_proj_qkv, inputs),
+                super::linear::verify_rows_projection(&self.in_proj_z, inputs),
                 super::linear::decode_equivalent_projection(&self.in_proj_b, inputs),
                 super::linear::decode_equivalent_projection(&self.in_proj_a, inputs),
             )
@@ -387,8 +389,12 @@ impl Qwen4ExpGatedDeltaNet {
 
         let out = self.norm.forward(&out, &z);
         super::trace::record("gdn normed", &out);
-        self.out_proj
-            .forward(&mlxcel_core::reshape(&out, &[b, s, -1]))
+        let out = mlxcel_core::reshape(&out, &[b, s, -1]);
+        if decode_equivalent {
+            super::linear::verify_rows_projection(&self.out_proj, &out)
+        } else {
+            self.out_proj.forward(&out)
+        }
     }
 
     /// Rewind `cache` to the first `keep` positions of the block `capture`

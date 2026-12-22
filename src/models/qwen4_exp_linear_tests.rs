@@ -1,0 +1,112 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use mlxcel_core::layers::UnifiedLinear;
+use mlxcel_core::weights::WeightMap;
+use mlxcel_core::{MlxArray, UniquePtr, dtype};
+
+use super::{decode_equivalent_projection, verify_rows_projection};
+
+fn synth(shape: &[i32], phase: f32) -> UniquePtr<MlxArray> {
+    let n: i32 = shape.iter().product();
+    let data: Vec<f32> = (0..n)
+        .map(|i| 0.5 * (0.37 * i as f32 + phase).sin())
+        .collect();
+    mlxcel_core::astype(&mlxcel_core::from_slice_f32(&data, shape), dtype::BFLOAT16)
+}
+
+fn quantized_linear(out_dim: i32, in_dim: i32) -> UnifiedLinear {
+    let packed = mlxcel_core::quantize_weights(&synth(&[out_dim, in_dim], 0.3), 64, 4);
+    let mut weights = WeightMap::new();
+    weights.insert(
+        "proj.weight".to_string(),
+        mlxcel_core::quantized_weights_w(&packed),
+    );
+    weights.insert(
+        "proj.scales".to_string(),
+        mlxcel_core::quantized_weights_scales(&packed),
+    );
+    weights.insert(
+        "proj.biases".to_string(),
+        mlxcel_core::quantized_weights_biases(&packed),
+    );
+    UnifiedLinear::from_weights(&weights, "proj", 64, 4).expect("quantized linear")
+}
+
+fn row_bytes(array: &MlxArray, row: i32) -> Vec<u8> {
+    let shape = mlxcel_core::array_shape(array);
+    let row = mlxcel_core::slice(array, &[0, row, 0], &[shape[0], row + 1, shape[2]]);
+    let row = mlxcel_core::contiguous(&row, false);
+    mlxcel_core::eval(&row);
+    mlxcel_core::array_to_raw_bytes(&row)
+}
+
+/// Issue #4228: off Metal a quantized verify projection gives every row the
+/// bytes of the single-row decode call at any block width, including widths
+/// at and past CUDA's 8-row `qmv` window, where one call would take
+/// `qmm_sm80`. On Metal the projections keep their single call, which the
+/// exactness probe covers there.
+#[test]
+fn quantized_verify_rows_match_single_row_calls_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let cuda =
+        mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Cuda;
+    let linear = quantized_linear(256, 256);
+    assert!(matches!(linear, UnifiedLinear::Quantized { .. }));
+    for rows in [2, 7, 8, 9, 15, 16, 33] {
+        let x = synth(&[1, rows, 256], rows as f32);
+        let singles: Vec<Vec<u8>> = (0..rows)
+            .map(|row| {
+                let x_row = mlxcel_core::slice(&x, &[0, row, 0], &[1, row + 1, 256]);
+                row_bytes(&linear.forward(&x_row), 0)
+            })
+            .collect();
+        for (label, out) in [
+            (
+                "decode_equivalent_projection",
+                decode_equivalent_projection(&linear, &x),
+            ),
+            (
+                "verify_rows_projection",
+                verify_rows_projection(&linear, &x),
+            ),
+        ] {
+            assert_eq!(mlxcel_core::array_shape(&out), vec![1, rows, 256]);
+            for (row, single) in singles.iter().enumerate() {
+                assert!(
+                    &row_bytes(&out, row as i32) == single,
+                    "{label}: {rows} rows, row {row} differs from its single-row call"
+                );
+            }
+        }
+        let whole = linear.forward(&x);
+        let differing = (0..rows)
+            .filter(|&row| row_bytes(&whole, row) != singles[row as usize])
+            .count();
+        eprintln!(
+            "{rows} rows in one call: {differing} of {rows} rows differ from single-row calls"
+        );
+        // Why the row groups exist: measured on GB10 (sm_121), one call keeps
+        // every row's bytes through 7 rows and changes all of them from 8.
+        if rows >= 8 && cuda {
+            assert!(
+                differing > 0,
+                "{rows} rows in one call now match single-row calls; the CUDA qmv window moved"
+            );
+        }
+    }
+}

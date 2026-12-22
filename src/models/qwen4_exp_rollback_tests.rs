@@ -646,3 +646,155 @@ fn block_chain_probe_declines_past_the_chain_parity_limit_off_metal() {
     let at_limit = model.probe_block_chain_exactness(limit);
     assert!(at_limit.is_equal(), "block {limit}: {}", at_limit.reason());
 }
+
+/// The engine path: a speculative forward inside the lookahead scope is
+/// captured on the sequence's log and `rewind_decode_appends` unwinds into it,
+/// repeatedly; only the newest forward is kept, a rewind past it is refused
+/// and leaves the state alone, and a plain forward commits and clears the log.
+#[test]
+fn rewind_decode_appends_unwinds_the_newest_forward_and_refuses_beyond_it() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    // Nothing unwinds across forwards as long as lookahead stays off; turning
+    // it on needs `ROLLBACK_LOG_DEPTH` to cover its speculative appends.
+    assert!(!model.supports_decode_lookahead_rewind());
+    let prompt = prompt_tokens(12);
+    let (block_a, block_b) = ([5, 9, 21], [33, 40, 50]);
+    let probes = [12, 7];
+    let kept = [5, 9, 21, 33];
+    let (ref_logits, _) = reference(&model, &prompt, &kept, &probes);
+
+    let model = crate::models::pooled_model::Pooled::new(model);
+    let seq = SequenceId::from_raw(7);
+    model.prepare_sequence_state(seq);
+    let mut none: [mlxcel_core::layers::KVCache; 0] = [];
+    let _ = model.forward_with_sequence_id(&ids(&prompt), Some(seq), &mut none, None);
+    {
+        let _scope = DecodeLookaheadAppendScope::enter();
+        let _ = model.forward_with_sequence_id(&ids(&block_a), Some(seq), &mut none, None);
+        let _ = model.forward_with_sequence_id(&ids(&block_b), Some(seq), &mut none, None);
+    }
+    // Block A was evicted: only block B's three positions can be unwound.
+    let err = model
+        .rewind_decode_appends(seq, 4)
+        .expect_err("beyond the newest forward");
+    assert!(err.contains("appended 3"), "{err}");
+    // Two separate rewinds: the second reaches into the truncated capture.
+    model.rewind_decode_appends(seq, 1).expect("first rewind");
+    model.rewind_decode_appends(seq, 1).expect("second rewind");
+    for (i, probe) in probes.iter().enumerate() {
+        let logits = model.forward_with_sequence_id(&ids(&[*probe]), Some(seq), &mut none, None);
+        assert_close(&format!("probe {i} logits"), &logits, &ref_logits[i]);
+    }
+    // The plain probe forwards committed everything before them.
+    let err = model
+        .rewind_decode_appends(seq, 1)
+        .expect_err("nothing speculative left");
+    assert!(err.contains("appended 0"), "{err}");
+    model.release_sequence_state_by_id(seq);
+}
+
+/// The whole prompt-lookup eligibility and verify-round path on the engine:
+/// the family is admitted, `Engine::verify` captures, `unwind_appends`
+/// rewinds through the model, and the next verify matches the reference.
+#[test]
+fn engine_verify_rounds_admit_the_family_and_rewind_through_the_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(12);
+    let block = [5, 9, 21, 33];
+    let probes = [12, 7];
+    let (ref_logits, _) = reference(&model, &prompt, &block[..1], &probes);
+    assert_eq!(prompt_lookup_unsupported_reason(&model), None);
+
+    let mut engine = Engine::with_capacity(model, 1);
+    let id = engine.open(SequenceSpec::default()).expect("open");
+    let drafter = PromptLookupDrafter::new(PromptLookupConfig::default());
+    assert_eq!(
+        engine.verify_rounds_unsupported(id, &SamplingConfig::greedy(), &drafter),
+        None
+    );
+    let logits = engine.verify(id, &ids(&prompt)).expect("prefill");
+    mlxcel_core::eval(&logits);
+    engine.commit_appends(id, prompt.len() as i32);
+
+    let logits = engine.verify(id, &ids(&block)).expect("verify block");
+    mlxcel_core::eval(&logits);
+    engine
+        .unwind_appends(id, 3)
+        .expect("unwind the rejected tail");
+    engine.commit_appends(id, 1);
+    for (i, probe) in probes.iter().enumerate() {
+        let logits = engine.verify(id, &ids(&[*probe])).expect("probe");
+        engine.commit_appends(id, 1);
+        assert_close(&format!("probe {i} logits"), &logits, &ref_logits[i]);
+    }
+}
+
+/// An MTP prefill longer than the prefill chunk runs the same pieces classic
+/// prefill runs: the last logits match a chunked forward byte for byte and
+/// the streams still cover every prompt position for the drafter.
+#[test]
+fn mtp_prefill_follows_the_classic_chunk_plan() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    let seq = SequenceId::from_raw(11);
+    let mut state = model.make_layer_state().expect("layer state");
+    let (logits, streams) = model.forward_prefill_with_streams_for_sequence(
+        &ids(&prompt),
+        Some(seq),
+        Some(&mut state),
+        16,
+    );
+    assert_eq!(mlxcel_core::array_shape(&streams)[1], prompt.len() as i32);
+
+    let mut caches = model.make_internal_caches();
+    let mut hidden = None;
+    for piece in prompt.chunks(16) {
+        hidden = Some(model.forward_hidden(&ids(piece), None, &mut caches, None));
+    }
+    let hidden = hidden.expect("a prompt");
+    let shape = mlxcel_core::array_shape(&hidden);
+    let last = shape[1] - 1;
+    let chunked_last = model.logits(&mlxcel_core::slice(
+        &hidden,
+        &[0, last, 0],
+        &[1, last + 1, shape[2]],
+    ));
+    let bytes = |array: &MlxArray| {
+        mlxcel_core::eval(array);
+        mlxcel_core::array_to_raw_bytes(array)
+    };
+    assert_eq!(bytes(&logits), bytes(&chunked_last));
+    model.release_sequence_state_by_id(seq);
+}
+
+/// The adapter prefills in the chunk the server configures, not the process
+/// default: the classic decode it must match byte for byte follows the
+/// server's `prefill_chunk_size`, and `0` is a single call.
+#[test]
+fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    for (seq, chunk, expected_pieces) in [(21, 16, 3), (22, 39, 1), (23, 0, 1)] {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
+            .with_prefill_chunk_size(chunk);
+        super::trace::start();
+        let (_, output, _) = adapter.prefill_and_seed(
+            &prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+        );
+        let pieces = super::trace::take()
+            .iter()
+            .filter(|(label, _)| label == "prefill piece")
+            .count();
+        assert_eq!(pieces, expected_pieces, "chunk {chunk}");
+        assert_eq!(output.kv_offset, prompt.len(), "chunk {chunk}");
+        model.release_sequence_state_by_id(seq);
+    }
+}

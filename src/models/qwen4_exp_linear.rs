@@ -17,35 +17,102 @@
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+/// Rows a quantized projection takes in one call off Metal while every row
+/// still gets the bytes of a single-row call. CUDA's `QuantizedMatmul` keeps
+/// the multirow `qmv` kernel, which is bit-identical per row to the one-row
+/// decode `qmv`, while `M * B < 8` and switches to `qmm_sm80` from 8 rows
+/// (`qmv_below` in the mlxcelverse CUDA overlay's `quantized/quantized.cpp`;
+/// `TargetQuantization::Affine` in `src/cli/draft_block_policy.rs` records the
+/// same boundary). Issue #4228.
+const OFF_METAL_ROW_EXACT_QUANTIZED_ROWS: i32 = 7;
+
 /// `linear` applied to every row of `x` exactly as single-row decode applies
 /// it (issue #2880). A dense matrix takes `gemv` for one row and `gemm` for
 /// several, which reduce in different orders, so a dense projection is run
-/// one row at a time; a quantized one takes `qmv` per row below the batch
-/// limit already, which is the arithmetic the exactness probe measures.
+/// one row at a time. A quantized one takes `qmv` per row below the batch
+/// limit: on Metal that covers every verify width, and off Metal a block
+/// wider than [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`] runs in chunks of at most
+/// that many rows (issue #4228). The exactness probe measures the result.
 ///
 /// Used by: the speculative verify block (router, shared-expert gate,
-/// hyper-connection injection, GatedDeltaNet gates when unfused).
+/// hyper-connection mix and injection, GatedDeltaNet projections, PLE key and
+/// value projections, the LM head).
 pub(super) fn decode_equivalent_projection(
     linear: &UnifiedLinear,
     x: &MlxArray,
 ) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(x);
-    let rows = shape[shape.len() - 2];
-    if matches!(linear, UnifiedLinear::Quantized { .. }) || shape.len() < 2 || rows <= 1 {
+    if shape.len() < 2 || shape[shape.len() - 2] <= 1 {
         return linear.forward(x);
     }
-    let axis = shape.len() as i32 - 2;
+    if matches!(linear, UnifiedLinear::Quantized { .. }) {
+        return quantized_rows_decode_equivalent(x, |rows| linear.forward(rows));
+    }
+    in_row_chunks(x, 1, |rows| linear.forward(rows))
+}
+
+/// `linear` over the rows of a speculative verify block: a quantized
+/// projection in the row groups of [`quantized_rows_decode_equivalent`],
+/// anything else in one call as before. Unlike
+/// [`decode_equivalent_projection`] a dense matrix is not split per row, so
+/// a projection that used to take one call keeps it on Metal and for dense
+/// weights everywhere (issue #4228).
+///
+/// Used by: the GatedDeltaNet input and output projections and the PLE key
+/// and value projections of a verify block.
+pub(super) fn verify_rows_projection(linear: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
+    if matches!(linear, UnifiedLinear::Quantized { .. }) {
+        quantized_rows_decode_equivalent(x, |rows| linear.forward(rows))
+    } else {
+        linear.forward(x)
+    }
+}
+
+/// `project` (a quantized matmul over the last axis) applied to the rows of
+/// `x` in calls that keep the single-row decode arithmetic: one call on
+/// Metal, chunks of at most [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`] rows
+/// elsewhere.
+///
+/// Used by: [`decode_equivalent_projection`], the tied LM head of a
+/// speculative verify block.
+pub(super) fn quantized_rows_decode_equivalent(
+    x: &MlxArray,
+    project: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    if shape.len() < 2
+        || mlxcel_core::metal_is_available()
+        || shape[shape.len() - 2] <= OFF_METAL_ROW_EXACT_QUANTIZED_ROWS
+    {
+        return project(x);
+    }
+    in_row_chunks(x, OFF_METAL_ROW_EXACT_QUANTIZED_ROWS, project)
+}
+
+/// `project` applied to consecutive chunks of at most `chunk` rows of `x`
+/// (axis -2), concatenated back in order.
+fn in_row_chunks(
+    x: &MlxArray,
+    chunk: i32,
+    project: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(x);
+    let axis = shape.len() - 2;
+    let rows = shape[axis];
     let mut out: Option<UniquePtr<MlxArray>> = None;
-    for row in 0..rows {
+    let mut row = 0;
+    while row < rows {
+        let stop_row = (row + chunk).min(rows);
         let mut start = vec![0; shape.len()];
         let mut stop = shape.clone();
-        start[shape.len() - 2] = row;
-        stop[shape.len() - 2] = row + 1;
-        let projected = linear.forward(&mlxcel_core::slice(x, &start, &stop));
+        start[axis] = row;
+        stop[axis] = stop_row;
+        let projected = project(&mlxcel_core::slice(x, &start, &stop));
         out = Some(match out {
             None => projected,
-            Some(previous) => mlxcel_core::concatenate(&previous, &projected, axis),
+            Some(previous) => mlxcel_core::concatenate(&previous, &projected, axis as i32),
         });
+        row = stop_row;
     }
     out.expect("at least one row")
 }
@@ -155,3 +222,7 @@ pub(super) fn fused_decode_projection(linears: &[&UnifiedLinear]) -> Option<Unif
         None,
     ))
 }
+
+#[cfg(test)]
+#[path = "qwen4_exp_linear_tests.rs"]
+mod tests;

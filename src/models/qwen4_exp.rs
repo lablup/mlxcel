@@ -929,12 +929,18 @@ impl Qwen4ExpModel {
         }
     }
 
-    /// [`Self::logits`] for a speculative verify block: an untied LM head
-    /// is applied row by row where its kernel would otherwise depend on the
-    /// row count (see `linear::decode_equivalent_projection`).
+    /// [`Self::logits`] for a speculative verify block: the LM head is
+    /// applied in the row groups whose kernel matches single-row decode (see
+    /// `linear::decode_equivalent_projection`). A quantized tied head takes
+    /// the same row groups as a quantized projection (issue #4228).
     fn logits_decode_equivalent(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         match &self.lm_head {
             Some(lm_head) => linear::decode_equivalent_projection(lm_head, hidden),
+            None if matches!(self.embed_tokens, UnifiedEmbedding::Quantized(_)) => {
+                linear::quantized_rows_decode_equivalent(hidden, |rows| {
+                    self.embed_tokens.as_linear(rows)
+                })
+            }
             None => self.embed_tokens.as_linear(hidden),
         }
     }
