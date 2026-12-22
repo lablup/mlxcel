@@ -113,7 +113,7 @@ mod shard_path;
 pub use mlxcel_model_spec::config_defaults::{
     apply_llava_text_config_defaults, is_llava_text_defaults_wrapper, llava_text_field_missing,
 };
-#[cfg(all(test, xla_iree_cuda_ptx))]
+#[cfg(test)]
 mod iree_compile_check;
 // Qualified Qwen-VL vision capacities, readable without the IREE runtime (#4192).
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]

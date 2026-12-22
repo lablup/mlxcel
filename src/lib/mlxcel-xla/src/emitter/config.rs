@@ -995,7 +995,7 @@ pub struct Config {
     pub packed_args: bool,
     /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
-    /// loader (`builder::packed_experts_requested`, on by default for a quantized
+    /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].

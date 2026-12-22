@@ -23,13 +23,14 @@
 //! host has an NVIDIA driver and a CUDA-capable compiler. It needs no IREE
 //! runtime, so it runs without the `iree` feature.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use super::{
     Config, Precision, emit_decode_ragged_with_native, emit_decode_with_native, emit_prefill_with,
     target_flags_with_rocm_target,
 };
+use crate::iree_compile_check::{compiler_or_skip, cuda_compiler_or_skip};
 
 /// The tiny softmax-routed MoE fixtures, each with whether its expert bank
 /// stays packed. The sigmoid-routed GLM-4.5 / dots.llm1 fixtures (#4196)
@@ -84,27 +85,6 @@ const FIXTURES: [(&str, &str, bool); 9] = [
 
 const CONTEXT_CAPACITY: usize = 16;
 const RAGGED_BATCH: usize = 2;
-
-/// The `iree-compile` the production compile uses, or `None` when unset.
-fn iree_compile() -> Option<PathBuf> {
-    let raw = std::env::var_os("MLXCEL_XLA_IREE_COMPILE")?;
-    Some(PathBuf::from(raw)).filter(|path| path.is_file())
-}
-
-/// `compiler` when it lists the CUDA backend on a host with an NVIDIA driver.
-fn cuda_capable(compiler: &Path) -> bool {
-    if !Path::new("/proc/driver/nvidia/version").exists() {
-        return false;
-    }
-    Command::new(compiler)
-        .arg("--iree-hal-list-target-backends")
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .any(|backend| backend == "cuda")
-        })
-}
 
 fn fixture_config(json: &str, packed: bool) -> Config {
     let mut config = Config::from_json_str(json)
@@ -179,15 +159,12 @@ fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
 /// the llvm-cpu target, and on CUDA when the host has a CUDA-capable compiler.
 #[test]
 fn moe_f16_graphs_compile() {
-    let Some(compiler) = iree_compile() else {
-        eprintln!("skipped: no iree-compile (set MLXCEL_XLA_IREE_COMPILE)");
+    let Some(compiler) = compiler_or_skip("the F16 MoE compile check") else {
         return;
     };
     let mut failures = compile_failures(&compiler, "local-task");
-    if cuda_capable(&compiler) {
+    if let Some(compiler) = cuda_compiler_or_skip("the CUDA leg of the F16 MoE compile check") {
         failures.extend(compile_failures(&compiler, "cuda"));
-    } else {
-        eprintln!("cuda leg skipped: no NVIDIA driver or CUDA-capable iree-compile");
     }
     assert!(
         failures.is_empty(),
