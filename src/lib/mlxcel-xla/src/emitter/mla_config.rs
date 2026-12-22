@@ -147,6 +147,10 @@ pub(super) fn mla_attention(
         MlaRope::Interleaved => true,
         MlaRope::HalfSplit => false,
     };
+    // Checked before the first sum of the dimensions (issue #4244).
+    let n_q = positive(v, family, "num_attention_heads")?
+        .ok_or_else(|| format!("{family} MLA config.json missing integer `num_attention_heads`"))?;
+    mla.validate(n_q).map_err(|e| format!("{family} {e}"))?;
     let head_dim = mla.q_head_dim();
     let scaling = field(v, "rope_scaling");
     let number = |key: &str| scaling.and_then(|s| field(s, key)).and_then(Value::as_f64);
