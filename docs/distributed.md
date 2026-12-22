@@ -850,6 +850,47 @@ The front serves chat and text completions only. `POST /v1/responses` returns
 a 400 that says to send Responses API requests, background mode included, to a
 serving node; see [`responses-api.md`](responses-api.md#serving-roles).
 
+### HTTP on a prefill or decode node
+
+A prefill or decode node generates only for its role transport. Its HTTP port
+serves `/health`, `/metrics` and the other endpoints that need no generation;
+a generation request on any API route gets an immediate HTTP 503 whose message
+names the node's role and says to use the router:
+
+```json
+{"error":{"message":"This server is a disaggregated decode node (--node-role decode) and does not generate over HTTP; send the request to the cluster's router (--node-role router).","type":"server_error"}}
+```
+
+`/v1/messages` answers the same message as a 503 `api_error` in the Anthropic
+envelope. The startup warmup is skipped on these nodes with an info log line,
+so the first request routed to a node pays the warmup cost; `--no-warmup` is
+not needed. A role node that logs `falling back to the single-node scheduler
+loop` because a required flag is missing serves HTTP generation and warms up
+like a single node.
+
+### Stopping a role node
+
+Prefill, decode and router nodes stop on SIGTERM and SIGINT and exit `0`; a
+second signal exits `1` at once
+([graceful shutdown](server-features.md#graceful-shutdown)). An idle prefill or
+decode node exits within a few seconds. With work in progress:
+
+- **Decode**: new handoffs, and handoffs whose KV has not arrived, are refused
+  at once, so the router gets an error instead of a timeout. Active streams
+  keep decoding for up to `--shutdown-timeout` seconds (default `30`, `0` ends
+  them at once), capped at 90 seconds so the exit stays inside the 120-second
+  limit on the model worker's shutdown. A stream still active then ends with an
+  error result.
+- **Prefill**: the request being prefilled is finished and handed off, or its
+  handoff failure is reported to the router. `--shutdown-timeout` does not
+  shorten this; the handoff has its own limits (10 seconds to reach the decode
+  node, then 55 seconds for the transfer). Requests received but not started
+  get an error result.
+
+To take a node out without failing requests, stop sending it traffic first: the
+router does not retry a request that a stopping node refused. Give the
+supervisor a grace period above the longer of the two bounds.
+
 ### Optional NIXL host handoff
 
 The default provider, `tcp`, needs no Python installation. The optional

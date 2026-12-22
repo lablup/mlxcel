@@ -53,6 +53,27 @@ pub(super) fn cycle_llama() -> crate::models::Llama3Model {
     walk_llama(|t| (t + 1) % VOCAB)
 }
 
+/// A paged scheduler over [`cycle_llama`], for the role-loop tests (#4263).
+pub(crate) fn cycle_llama_scheduler_for_tests() -> BatchScheduler {
+    let sched = BatchScheduler::with_config(
+        LoadedModel::Llama(cycle_llama()),
+        MlxcelTokenizer::stub_all_byte_fallback(),
+        Vec::new(),
+        mpsc::channel().1,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        512,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
 /// A dense Llama whose greedy continuation of token `t` is `next(t)`.
 fn walk_llama(next: impl Fn(usize) -> usize) -> crate::models::Llama3Model {
     let args: crate::models::llama3::ModelArgs = serde_json::from_value(serde_json::json!({

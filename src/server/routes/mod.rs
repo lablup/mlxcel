@@ -325,6 +325,13 @@ pub(crate) fn generation_error_response(err: &anyhow::Error) -> ErrorResponse {
         return ErrorResponse::service_unavailable("All slots are busy. Please try again later.");
     }
 
+    if let Some(message) = crate::server::serving_role::ServingRoleError::message_of(err) {
+        let mut response = ErrorResponse::service_unavailable(message);
+        // Not "server_busy": retrying this node cannot help.
+        response.error.error_type = "server_error".into();
+        return response;
+    }
+
     // b10621 context admission (#1472): the scheduler refuses a prompt that
     // does not fit the per-slot KV bound with upstream's exceed-context
     // wording, and upstream classifies that as ERROR_TYPE_EXCEED_CONTEXT_SIZE

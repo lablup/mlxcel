@@ -241,6 +241,23 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Send SIGTERM and wait for the exit: the status and the time it took.
+#[cfg(unix)]
+async fn terminate(mut node: ChildGuard) -> (std::process::ExitStatus, Duration) {
+    let pid = libc::pid_t::try_from(node.0.id()).expect("pid fits");
+    let started = Instant::now();
+    // SAFETY: `kill` has no memory-safety preconditions; the pid is our own
+    // live child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    while started.elapsed() < Duration::from_secs(60) {
+        if let Some(status) = node.0.try_wait().expect("poll the node") {
+            return (status, started.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the node did not exit within 60 s of SIGTERM");
+}
+
 /// Reserve `n` distinct ephemeral localhost ports atomically, then release
 /// them. A small TOCTOU window remains before the child processes rebind.
 fn reserve_ports(n: usize) -> Vec<u16> {
@@ -376,7 +393,7 @@ async fn disaggregated_router_streams_correct_output() {
     let roles = ClusterRoles::new();
 
     // Spawn decode first so it is ready before prefill starts handing off.
-    let _decode = roles.spawn(&[
+    let decode = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -395,7 +412,7 @@ async fn disaggregated_router_streams_correct_output() {
         &decode_serving_addr,
         "--no-warmup",
     ]);
-    let _prefill = roles.spawn(&[
+    let prefill = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -419,7 +436,7 @@ async fn disaggregated_router_streams_correct_output() {
     // The router needs a model path for the tokenizer and chat template but
     // does NOT load weights; --no-warmup is still needed so it does not try
     // to warm up a model.
-    let _router = roles.spawn(&[
+    let router = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -513,6 +530,13 @@ async fn disaggregated_router_streams_correct_output() {
         "router SSE content does not match the expected single-node output\n\
          expected: {EXPECTED_ROUTER_TEXT:?}\n     got: {content:?}"
     );
+
+    // All three then stop cleanly on SIGTERM (#4263).
+    #[cfg(unix)]
+    for (name, node) in [("router", router), ("prefill", prefill), ("decode", decode)] {
+        let (status, _) = terminate(node).await;
+        assert_eq!(status.code(), Some(0), "{name} exit status: {status}");
+    }
     eprintln!("OK: three-process disaggregated router reproduced the expected output via SSE.");
 }
 
@@ -2687,4 +2711,122 @@ async fn disaggregated_router_started_before_prefill_serves_first_request() {
         wait_for_router_node_status(&router_http, "prefill-0", "online", deadline).await,
         "the router did not report the prefill node online after serving through it"
     );
+}
+
+/// Start a streaming completion of `max_tokens` through the router, SIGTERM
+/// the decode node once text arrives, and return the whole SSE body with the
+/// node's exit status and the time it took to exit.
+#[cfg(unix)]
+async fn stop_decode_mid_stream(
+    router_http: &str,
+    decode: ChildGuard,
+    max_tokens: u32,
+) -> (String, std::process::ExitStatus, Duration) {
+    let mut response = mlxcel::http_tls::client()
+        .post(format!("http://127.0.0.1:{router_http}/v1/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen3", "prompt": "1, 2, 3, 4, 5, 6, 7, 8,", "stream": true,
+            "max_tokens": max_tokens, "temperature": 0.0
+        }))
+        .send()
+        .await
+        .expect("POST /v1/completions");
+    let mut body = Vec::new();
+    // The first event is the prefill node's token; the next ones prove that
+    // the decode node owns the stream.
+    while String::from_utf8_lossy(&body).matches("data: {").count() < 4 {
+        let chunk = response.chunk().await.expect("read the stream");
+        body.extend_from_slice(&chunk.expect("the stream ended before the signal"));
+    }
+    let rest = async {
+        while let Some(chunk) = response.chunk().await.expect("read the stream") {
+            body.extend_from_slice(&chunk);
+        }
+    };
+    let ((status, elapsed), ()) = tokio::join!(terminate(decode), rest);
+    (String::from_utf8_lossy(&body).into_owned(), status, elapsed)
+}
+
+/// SIGTERM during an active decode stream (#4263): a stream that fits the
+/// drain is delivered whole, and one that does not ends at
+/// `--shutdown-timeout` with an error the router passes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_decode_node_drains_its_stream_on_sigterm() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let ports = reserve_ports(6);
+    let [prefill_http, decode_http, router_http] = [0, 1, 2].map(|i| ports[i].to_string());
+    let [prefill_addr, decode_addr, router_addr] =
+        [3, 4, 5].map(|i| format!("127.0.0.1:{}", ports[i]));
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let roles = ClusterRoles::new();
+    let spawn_decode = |timeout: &str| {
+        roles.spawn(&[
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &decode_http,
+            "--decode-storage-backend",
+            "paged",
+            "--node-role",
+            "decode",
+            "--serving-bind",
+            &decode_addr,
+            "--shutdown-timeout",
+            timeout,
+        ])
+    };
+    let mut decode = spawn_decode("2");
+    let _prefill = spawn_prefill(
+        &roles,
+        &model_arg,
+        &prefill_http,
+        &prefill_addr,
+        &decode_addr,
+    );
+    let _router = roles.spawn(&[
+        "-m",
+        &model_arg,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &router_http,
+        "--node-role",
+        "router",
+        "--serving-bind",
+        &router_addr,
+        "--prefill-peers",
+        &prefill_addr,
+        "--decode-peers",
+        &decode_addr,
+    ]);
+    for (max_tokens, finishes) in [(20_000, false), (200, true)] {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        assert!(
+            wait_for_tcp(&decode_addr, deadline).await
+                && wait_for_router_peers_online(&router_http, deadline).await,
+            "the cluster never came up"
+        );
+        let (body, status, elapsed) =
+            stop_decode_mid_stream(&router_http, decode, max_tokens).await;
+        assert_eq!(status.code(), Some(0), "decode exit status: {status}");
+        // The completions stream reports a node's error as its finish reason.
+        let errored = body.contains(r#""finish_reason":"error""#);
+        assert_eq!(errored, !finishes, "{body}");
+        assert!(body.contains("data: [DONE]"), "{body}");
+        if !finishes {
+            assert!(
+                elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+                "exit about 2 s after the signal: {elapsed:?}"
+            );
+        }
+        decode = spawn_decode("30");
+    }
 }

@@ -165,6 +165,9 @@ fn generation_error_to_response(err: anyhow::Error) -> Response {
             "api_error",
         )
         .into_response()
+    } else if let Some(message) = crate::server::serving_role::ServingRoleError::message_of(&err) {
+        AnthropicErrorResponse::new(StatusCode::SERVICE_UNAVAILABLE, message, "api_error")
+            .into_response()
     } else if is_client_generation_error(&err) {
         AnthropicErrorResponse::bad_request(err.to_string()).into_response()
     } else {

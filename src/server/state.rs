@@ -19,7 +19,7 @@
 //! than construction details.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::distributed::pipeline::{PipelineObservability, PpTracer};
@@ -35,6 +35,7 @@ use super::music_model::MusicModelProvider;
 use super::prompt_cache::{PromptCacheStore, metrics::PromptCacheMetrics};
 use super::rerank_model::RerankModelProvider;
 use super::responses_store::ResponsesStore;
+use super::serving_role::ServingRole;
 use super::slots_state::SlotRegistry;
 use super::{ChatTemplateProcessor, LiveSettings, ModelProvider, ServerConfig};
 
@@ -108,6 +109,9 @@ pub struct BatchMetrics {
     /// The per-slot KV bound the live scheduler refuses prompts against; `0`
     /// until a scheduler publishes one, or when the bound is unset (#2877).
     prompt_admission_bound: AtomicUsize,
+    /// The disaggregated role whose loop owns the scheduler thread: `0` for
+    /// none, otherwise the `ServingRole` discriminant plus one (#4263).
+    serving_role: AtomicU8,
 
     // -- prompt-prefix cache Prometheus counters --
     /// Cumulative successful prompt-cache adoptions (hits). Incremented by the
@@ -162,6 +166,7 @@ impl BatchMetrics {
             runtime_context_size: AtomicUsize::new(0),
             runtime_max_kv_size: AtomicUsize::new(0),
             prompt_admission_bound: AtomicUsize::new(0),
+            serving_role: AtomicU8::new(0),
             prompt_cache_hits_total: AtomicU64::new(0),
             prompt_cache_misses_total: AtomicU64::new(0),
             prompt_cache_prefix_tokens_reused_total: AtomicU64::new(0),
@@ -176,6 +181,21 @@ impl BatchMetrics {
             prompt_cache_bytes: AtomicU64::new(0),
             prompt_cache_entries: AtomicU64::new(0),
             external_prefix: Arc::default(),
+        }
+    }
+
+    /// Record the role loop that owns the scheduler thread, or that none does.
+    pub(crate) fn publish_serving_role(&self, role: Option<ServingRole>) {
+        self.serving_role
+            .store(role.map_or(0, |role| role as u8 + 1), Ordering::Release);
+    }
+
+    /// The role whose loop is running, during which HTTP generation is refused.
+    pub(crate) fn serving_role(&self) -> Option<ServingRole> {
+        match self.serving_role.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(ServingRole::Prefill),
+            _ => Some(ServingRole::Decode),
         }
     }
 

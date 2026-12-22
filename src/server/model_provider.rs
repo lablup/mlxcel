@@ -2220,10 +2220,12 @@ impl ModelProvider {
     /// Streaming HTTP routes call this before constructing the SSE response so
     /// the final race-safe admission check can still surface as a route-level
     /// overload response. BatchScheduler and XLA paths return `None` because
-    /// they maintain the same metric internally.
+    /// they maintain the same metric internally. The same call refuses every
+    /// streaming request on a disaggregated role node (#4263).
     pub(crate) fn reserve_single_stream_queue_slot(
         &self,
     ) -> Result<Option<SingleStreamQueueReservation>> {
+        self.ensure_generates_over_http()?;
         if self.single_stream_queue_admission.load(Ordering::Acquire) {
             Ok(Some(SingleStreamQueueReservation::try_new(
                 self.batch_metrics.clone(),
@@ -2231,6 +2233,14 @@ impl ModelProvider {
             )?))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Fail while a disaggregated role loop owns the scheduler thread (#4263).
+    fn ensure_generates_over_http(&self) -> Result<()> {
+        match self.batch_metrics.serving_role() {
+            Some(role) => Err(super::serving_role::ServingRoleError(role).into()),
+            None => Ok(()),
         }
     }
 
@@ -3102,6 +3112,7 @@ impl ModelProvider {
         runtime: Option<RequestRuntimeDefaults>,
         queue_reservation_mode: QueueReservationMode,
     ) -> Result<mpsc::Receiver<GenerateEvent>> {
+        self.ensure_generates_over_http()?;
         let mut options = options;
         let wait_for_admission = self.request_memory_admission
             && images.is_empty()

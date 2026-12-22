@@ -1069,16 +1069,17 @@ fn check_networked_decode(bad_frame: bool) {
             assert_eq!(finished, [1, 2, 0]);
         };
 
+        let never = Default::default();
         let exercise = async {
             if bad_frame {
                 tokio::join!(async {
-                    let err = decode.run_decode_role_networked(&mut scheduler).await.unwrap_err();
+                    let err = decode.run_decode_role_networked(&mut scheduler, &never).await.unwrap_err();
                     assert!(format!("{err:#}").contains("got Control"));
                     assert!(scheduler.active_batch.is_empty(), "truncated active requests");
                 }, receive);
             } else {
                 tokio::select! {
-                    status = decode.run_decode_role_networked(&mut scheduler) => panic!("decode stopped: {status:?}"),
+                    status = decode.run_decode_role_networked(&mut scheduler, &never) => panic!("decode stopped: {status:?}"),
                     () = receive => {}
                 }
             }

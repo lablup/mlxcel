@@ -2451,10 +2451,22 @@ pub(crate) fn startup_warmup_skip_reason(
 }
 
 /// Run the startup one-token warmup for the chat model at `model_path`,
-/// unless [`startup_warmup_skip_reason`] says its family cannot take it. A
-/// failed warmup is logged and never fatal: the first real request pays the
-/// cost instead.
-pub(crate) fn run_startup_warmup(model_path: &Path, model_provider: &ModelProvider) {
+/// unless [`startup_warmup_skip_reason`] says its family cannot take it or the
+/// node runs a disaggregated role loop, which generates nothing over the
+/// request channel the warmup uses (#4263). A failed warmup is logged and never
+/// fatal: the first real request pays the cost instead.
+pub(crate) fn run_startup_warmup(
+    model_path: &Path,
+    config: &ServerConfig,
+    model_provider: &ModelProvider,
+) {
+    if let Some(role) = crate::server::serving_role::configured_role(config) {
+        tracing::info!(
+            "Skipping text warmup on a disaggregated {} node; its first request warms the model",
+            role.name()
+        );
+        return;
+    }
     let model_type = crate::models::get_model_type(model_path).ok();
     if let Some(reason) = startup_warmup_skip_reason(model_type) {
         tracing::info!("{reason}");
@@ -3929,6 +3941,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // and the listener returns at once instead of the process dying on the
     // default action or, as a container's PID 1, ignoring the signal.
     let _ = crate::server::shutdown::install();
+    crate::server::shutdown::set_drain(std::time::Duration::from_secs(startup.shutdown_timeout));
     log_startup_notices(&startup);
     // The model worker reads it when it plans CUDA memory (#3664).
     crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);
@@ -4727,7 +4740,7 @@ async fn serve_with_side_model_workers(
     // Warmup generates a chat token, and image-only has no chat worker to run
     // it on (#2825).
     if startup.warmup && !no_chat {
-        run_startup_warmup(&startup.model_path, model_provider.as_ref());
+        run_startup_warmup(&startup.model_path, &config, model_provider.as_ref());
     }
 
     // Warn if operator requested a distinct /metrics port — not yet wired.

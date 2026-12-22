@@ -110,6 +110,7 @@ pub mod router_presets;
 pub mod router_server;
 pub mod routes;
 pub mod runtime_settings;
+pub(crate) mod serving_role;
 pub(crate) mod shutdown;
 pub mod slot_persist;
 pub mod slots_state;
