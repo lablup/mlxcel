@@ -403,7 +403,7 @@ pub async fn chat_completions(
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
 

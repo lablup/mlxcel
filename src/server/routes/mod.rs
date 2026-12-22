@@ -215,8 +215,22 @@ pub(crate) fn chat_not_available(state: &AppState) -> Option<ErrorResponse> {
     chat_unavailable_message(state).map(ErrorResponse::not_implemented)
 }
 
-/// The same refusal, but only on a server started without a chat tokenizer:
-/// a sole side model (#2825, #3942) and a primary Kokoro TTS checkpoint.
+/// [`chat_not_available`] for a route that generates, which a disaggregated role
+/// node refuses as well (#4263).
+///
+/// A route asks this before anything else it does for the request. The provider
+/// refuses it too, but only after the media it names was fetched and decoded and
+/// its grammar compiled, and behind a 200 where the route has opened its stream.
+pub(crate) fn generation_not_available(state: &AppState) -> Option<ErrorResponse> {
+    chat_not_available(state).or_else(|| {
+        let refusal = state.model_provider.ensure_generates_over_http().err()?;
+        Some(generation_error_to_response(refusal))
+    })
+}
+
+/// The same refusal as [`chat_not_available`], but only on a server started
+/// without a chat tokenizer: a sole side model (#2825, #3942) and a primary
+/// Kokoro TTS checkpoint.
 ///
 /// `/tokenize`, `/detokenize` and `/apply-template` are not generation routes,
 /// so they stay available in every other mode, including `-m --image-model`.

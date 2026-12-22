@@ -114,7 +114,7 @@ pub async fn create_response(
         Err(error) => return error.into_response(),
     };
     let live = state.live();
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     // `context_management` (issue #2397) is validated before any work.
@@ -138,13 +138,6 @@ pub async fn create_response(
         && let Err(err) = super::responses_background::validate_background_request(&state, &request)
     {
         return err.into_response();
-    }
-
-    // A disaggregated role node generates nothing here (#4263). Say so before
-    // the MCP setup, which may contact servers, and before the tool loop, which
-    // commits its SSE response ahead of the first model turn.
-    if let Err(err) = state.model_provider.ensure_generates_over_http() {
-        return super::generation_error_to_response(err).into_response();
     }
 
     // Server-side MCP tool loop (issue #1457): resolve the request's `mcp`

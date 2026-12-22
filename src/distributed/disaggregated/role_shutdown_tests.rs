@@ -556,3 +556,167 @@ fn an_idle_role_loop_returns_at_the_stop() {
             .unwrap();
     });
 }
+
+/// Standalone metadata names both the address of its answer and the request the
+/// answer ends. A node whose handoffs are native, or whose model takes none,
+/// does not serve that frame, so it must not answer it while it stops either:
+/// here the frame names a stream another peer handed off.
+#[test]
+fn a_stopping_networked_decode_node_answers_only_the_sender() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let (kv, feedback) = prefilled(&mut scheduler);
+    run(async {
+        let net = MockRouter::new();
+        let router = endpoint(&net, "router").await;
+        let peer = endpoint(&net, "peer").await;
+        let forged = |request_id| metadata(request_id, 8).encode().unwrap();
+        let probe = |attempt| Control::Probe(attempt).encode().unwrap();
+        let stopped = RoleShutdown::default();
+        stopped.stop.cancel();
+
+        let unsupported = node(&net, ServingMode::DecodeOnly, "unsupported").await;
+        peer.send("unsupported", forged(3)).await.unwrap();
+        peer.send("unsupported", probe(1)).await.unwrap();
+        unsupported
+            .reject_unsupported_handoffs(&stopped.stop)
+            .await
+            .unwrap();
+        assert!(matches!(next_control(&peer).await, Control::Reject(1)));
+
+        // The native node drains request 1 of another peer meanwhile.
+        let layout = [7; 32];
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native_handoff::Endpoint {
+            layout,
+            max_frame: 64 << 20,
+            policy: Policy::Tcp,
+        });
+        let shutdown = RoleShutdown {
+            stop: CancellationToken::new(),
+            drain: LONG_DRAIN,
+        };
+        let peers = async {
+            let prefill = endpoint(&net, "prefill").await;
+            let meta = metadata(1, 400);
+            native_handoff::Transfer {
+                request: native_handoff::Request {
+                    router_epoch: 9,
+                    id: 1,
+                    tenant: *blake3::hash(b"router").as_bytes(),
+                },
+                layout,
+                prompt: 4,
+                metadata: &meta,
+                feedback,
+                bytes: kv.clone().into(),
+            }
+            .send(
+                &prefill,
+                "decode",
+                &mut native_handoff::Inbox::new(),
+                Policy::Tcp,
+            )
+            .await
+            .expect("the handoff is imported");
+            assert_eq!(next_result(&router).await.request_id, 1);
+            shutdown.stop.cancel();
+            peer.send("decode", forged(1)).await.unwrap();
+            peer.send("decode", probe(2)).await.unwrap();
+            assert!(matches!(next_control(&peer).await, Control::Reject(2)));
+            let finished = terminal(&router, 1).await;
+            assert_eq!(finished.error, None, "another peer ended the stream");
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
+/// A prefill node answers only the peer that asked, whatever return address the
+/// request names, before the stop and after it.
+#[test]
+fn a_prefill_node_answers_only_the_sender() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    run(async {
+        let net = MockRouter::new();
+        let router = endpoint(&net, "router").await;
+        let peer = endpoint(&net, "peer").await;
+        let _decode = endpoint(&net, "decode").await;
+        let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
+        let request = |request_id| prefill_request(request_id, vec![1, 2, 3, 4]);
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            peer.send("prefill", request(5)).await.unwrap();
+            router.send("prefill", request(6)).await.unwrap();
+            assert_eq!(next_result(&router).await.request_id, 6);
+            shutdown.stop.cancel();
+            peer.send("prefill", request(7)).await.unwrap();
+            router.send("prefill", request(8)).await.unwrap();
+            assert_eq!(next_result(&router).await.request_id, 8);
+        };
+        let (status, ()) = tokio::join!(
+            prefill.run_prefill_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
+/// Frames that are costly to read do not hold the exit: the time bound applies
+/// while more of them are ready, whether queued before the stop or received
+/// after it.
+#[test]
+fn refusing_a_full_queue_is_bounded_in_time() {
+    run(async {
+        let net = MockRouter::new();
+        let peer = endpoint(&net, "peer").await;
+        let decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        let probe = || Control::Probe(1).encode().unwrap();
+        for _ in 0..200 {
+            peer.send("decode", probe()).await.unwrap();
+        }
+        let queued: native_handoff::Inbox =
+            (0..200).map(|_| ("peer".to_owned(), probe())).collect();
+        for queued in [queued, native_handoff::Inbox::new()] {
+            let started = Instant::now();
+            decode
+                .refuse_received(Vec::new(), queued, |_, _| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                })
+                .await;
+            // All 200 would take 4 s.
+            assert!(
+                started.elapsed() < Duration::from_millis(2500),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+    });
+}
+
+/// A name lookup a peer caused runs on the blocking pool and cannot be
+/// cancelled. The node does not wait for it on its way out.
+#[test]
+fn a_role_loop_leaves_a_pending_lookup_behind() {
+    let started = Instant::now();
+    super::block_on_role_loop(async {
+        let (running, started) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = running.send(());
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        started.await?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}

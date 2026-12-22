@@ -47,7 +47,7 @@ use crate::server::model_provider::GenerateEvent;
 #[path = "role_shutdown.rs"]
 mod role_shutdown;
 pub(crate) use role_shutdown::RoleShutdown;
-use role_shutdown::{end_stream, refuse_handoff, refuse_incomplete_handoff};
+use role_shutdown::{end_stream, refuse_incomplete_handoff, refuse_native_handoff, refuse_prefill};
 
 /// Set to `true` the first time the no-allowlist warning is emitted so
 /// subsequent requests in the same process do not flood the log.
@@ -500,7 +500,9 @@ impl ServingCoordinator {
                 }
             };
 
-            if self.native.is_some() && request.reply_to != router {
+            // Also on a node that only rejects: every answer goes to the peer
+            // that asked, never to an address its frame names.
+            if request.reply_to != router {
                 tracing::warn!("prefill role: return listener differs from authenticated router");
                 continue;
             }
@@ -797,11 +799,7 @@ impl ServingCoordinator {
             }
         }
         tracing::info!("prefill role: stopping; refusing the requests not started");
-        let queued = inbox
-            .into_iter()
-            .filter_map(|(router, frame)| self.refuse_prefill(&router, frame))
-            .collect();
-        self.refuse_received(queued, |router, frame| self.refuse_prefill(router, frame))
+        self.refuse_received(Vec::new(), inbox, refuse_prefill)
             .await;
         Ok(())
     }
@@ -884,8 +882,10 @@ impl ServingCoordinator {
                 self.native_reply(&peer, Control::Reject(attempt)).await;
             }
         }
-        self.refuse_received(Vec::new(), |peer, frame| refuse_handoff(peer, &frame))
-            .await;
+        self.refuse_received(Vec::new(), native_handoff::Inbox::new(), |peer, frame| {
+            refuse_native_handoff(peer, &frame)
+        })
+        .await;
         Ok(())
     }
 
@@ -1093,8 +1093,10 @@ impl ServingCoordinator {
                     scheduler.cancel_handoff(id);
                     ended.extend(end_stream(stream.request_id, stream.reply_to));
                 }
-                self.refuse_received(ended, |peer, frame| refuse_handoff(peer, &frame))
-                    .await;
+                self.refuse_received(ended, native_handoff::Inbox::new(), |peer, frame| {
+                    self.refuse_handoff(peer, &frame)
+                })
+                .await;
                 return intake_result.unwrap_or(Ok(()));
             }
             if streams.is_empty()
@@ -1166,7 +1168,7 @@ impl ServingCoordinator {
                         intake_result = Some(Ok(()));
                         continue;
                     };
-                    let refused = drain_until.and_then(|_| refuse_handoff(&peer, &frame));
+                    let refused = drain_until.and_then(|_| self.refuse_handoff(&peer, &frame));
                     if let Some(answer) = refused {
                         self.send_answers(vec![answer]).await;
                     } else if let Some(leases) = &mut leases {
@@ -1539,6 +1541,21 @@ pub(crate) fn disaggregated_role_transport_config(
     }
 }
 
+/// Drive a networked role loop on a current-thread runtime of its own.
+///
+/// Dropping a runtime waits for its blocking pool, where a peer can leave a name
+/// lookup that takes longer to fail than the worker has to exit: `reply_to` and
+/// `decode_target` may hold host names. The loop is done, so do not wait.
+fn block_on_role_loop(role_loop: impl Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("serving role: build current-thread runtime")?;
+    let result = runtime.block_on(role_loop);
+    runtime.shutdown_background();
+    result
+}
+
 /// Drive the prefill serving role over a real network transport on a fresh
 /// current-thread runtime, returning when the transport closes (#126 B3b2a) or
 /// once `shutdown` has run its course (#4263).
@@ -1571,11 +1588,7 @@ pub(crate) fn serve_prefill_role_networked_blocking(
     if shutdown.stop.is_cancelled() {
         return Ok(());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("serve prefill role: build current-thread runtime")?;
-    runtime.block_on(async move {
+    block_on_role_loop(async move {
         let endpoint = if scheduler.handoff_supported() {
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,
@@ -1631,11 +1644,7 @@ pub(crate) fn serve_decode_role_networked_blocking(
     if shutdown.stop.is_cancelled() {
         return Ok(());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("serve decode role: build current-thread runtime")?;
-    runtime.block_on(async move {
+    block_on_role_loop(async move {
         let endpoint = if scheduler.handoff_supported() {
             Some(native_handoff::Endpoint {
                 layout: native_handoff::layout(checkpoint, scheduler)?,

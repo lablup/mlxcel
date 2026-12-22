@@ -179,20 +179,21 @@ impl RequestPump {
         let done = Arc::new(AtomicBool::new(false));
         let loop_ended = Arc::clone(&done);
         let thread = std::thread::spawn(move || {
-            loop {
+            while !loop_ended.load(Ordering::Acquire) {
                 match requests.recv_timeout(PUMP_POLL) {
                     Ok(request) => answer(role, request, &stop),
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         stop.cancel();
                         return;
                     }
-                    // Everything sent before the loop ended was answered.
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if loop_ended.load(Ordering::Acquire) {
-                            return;
-                        }
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+            }
+            // Answer what was sent before the loop ended. Waiting for a quiet
+            // interval instead would let clients that keep asking hold the
+            // worker, and the model it has to release, for as long as they like.
+            for request in requests.try_iter() {
+                answer(role, request, &stop);
             }
         });
         Self {

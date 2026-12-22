@@ -220,6 +220,10 @@ pub async fn anthropic_messages(
     if let Some(response) = chat_unavailable_response(&state) {
         return response;
     }
+    // See `super::generation_not_available`.
+    if let Err(refusal) = state.model_provider.ensure_generates_over_http() {
+        return generation_error_to_response(refusal);
+    }
     let stream_owner = super::stream::request_stream_owner(&state, &headers);
     let conversation_id = request
         .stream

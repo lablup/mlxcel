@@ -73,7 +73,7 @@ pub(crate) async fn serve_native_completion(
     headers: &HeaderMap,
     request: NativeCompletionRequest,
 ) -> Response {
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
 

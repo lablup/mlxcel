@@ -177,3 +177,122 @@ fn a_role_refusal_is_a_503_that_names_the_role_and_the_router() {
         None
     );
 }
+
+/// Clients that keep asking after the role loop has ended must not keep the
+/// pump, and with it the model worker, alive.
+#[test]
+fn a_pump_ends_while_requests_keep_coming() {
+    let (request_tx, request_rx) = mpsc::channel();
+    let pump = RequestPump::start(
+        ServingRole::Decode,
+        request_rx,
+        CancellationToken::new(),
+        Arc::new(BatchMetrics::new()),
+    );
+    let flood = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if request_tx.send(ModelRequest::Shutdown).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+    drop(pump);
+    assert!(flood.join().unwrap(), "the pump outlived the role loop");
+}
+
+/// A refused request costs a role node no work: every body below names media
+/// that cannot be read or a grammar that does not compile, which a later step
+/// answers with a status of its own, or opens its stream before the model runs.
+#[tokio::test]
+async fn a_role_node_refuses_before_it_works_on_the_request() {
+    use crate::server::state::ModelMediaSupport;
+    use crate::server::{AppState, ChatTemplateProcessor, create_app};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (options_tx, _options_rx) = mpsc::channel();
+    let provider = Arc::new(ModelProvider::media_expanding_for_route_tests(
+        options_tx, 10,
+    ));
+    let metrics = provider.batch_metrics().clone();
+    let state = AppState::new(
+        provider,
+        ServerConfig::default(),
+        ChatTemplateProcessor::with_template(
+            "{% for m in messages %}{{ m['content'] }}{% endfor %}".to_string(),
+        ),
+        crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback(),
+        "role-node-test-model".into(),
+        Arc::clone(&metrics),
+    )
+    .with_media_support(ModelMediaSupport {
+        image: true,
+        ..ModelMediaSupport::default()
+    });
+    let app = create_app(state);
+
+    // The address policy refuses to fetch this one.
+    let image = "http://127.0.0.1:1/x.png";
+    let chat = json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": image}}]}]});
+    let messages = json!({"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": image}}]}]});
+    let schema =
+        json!({"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": 7}}});
+    let history = json!({"type": "message", "role": "user", "content": "hi"});
+    let requests = [
+        ("/v1/chat/completions", chat.clone()),
+        ("/v1/messages", messages.clone()),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": "hi", "response_format": schema}),
+        ),
+        (
+            "/completion",
+            json!({"prompt": "hi", "grammar": "root ::="}),
+        ),
+        ("/infill", json!({"input_prefix": "a", "input_suffix": "b"})),
+        (
+            "/v1/responses",
+            json!({"model": "m", "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": image}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "m", "input": [history, {"type": "compaction_trigger"}]}),
+        ),
+        ("/v1/responses/compact", json!({"model": "m", "input": 7})),
+    ];
+
+    let mut wrong = Vec::new();
+    for role in [None, Some(ServingRole::Prefill)] {
+        metrics.publish_serving_role(role);
+        for (path, body) in &requests {
+            for stream in [false, true] {
+                let mut body = body.clone();
+                body["stream"] = json!(stream);
+                let request = Request::post(*path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status();
+                let reply = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let reply = String::from_utf8_lossy(&reply);
+                let refused = status == StatusCode::SERVICE_UNAVAILABLE
+                    && reply.contains("--node-role prefill");
+                if refused != role.is_some() {
+                    wrong.push(format!("{role:?} {path} {body}\n  {status} {reply}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

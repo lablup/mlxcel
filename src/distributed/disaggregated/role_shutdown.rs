@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Control, DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, ServingCoordinator,
-    TransportMessage, control_parts, send_reply,
+    TransportMessage, control_parts, native_handoff, send_reply,
 };
 
 /// The transport counts as drained after this long without a frame. A frame
@@ -93,16 +93,14 @@ pub(super) fn end_stream(request_id: u64, reply_to: String) -> Option<Answer> {
     )
 }
 
-/// The answer to a frame that would start new work on a stopping decode node,
-/// or `None` for any other frame (a cancellation, a payload whose grant or
-/// metadata was already answered).
-pub(super) fn refuse_handoff(peer: &str, frame: &TransportMessage) -> Option<Answer> {
+/// The answer to a native handoff frame that would start new work on a stopping
+/// decode node, or `None` for any other frame (a cancellation, a payload whose
+/// grant was already answered). It goes to the authenticated sender and nowhere
+/// else.
+pub(super) fn refuse_native_handoff(peer: &str, frame: &TransportMessage) -> Option<Answer> {
     // Do not clone a KV payload only to find out it is not a control frame.
-    let TransportMessage::Control { operation, payload } = frame else {
+    if !matches!(frame, TransportMessage::Control { .. }) {
         return None;
-    };
-    if operation == DecodeMetaFrame::OPERATION {
-        return refuse_incomplete_handoff(DecodeMetaFrame::decode(payload).ok()?);
     }
     let attempt = match Control::decode(frame.clone()).ok()? {
         Control::Probe(attempt) | Control::BulkProbe(attempt, ..) => attempt,
@@ -113,40 +111,70 @@ pub(super) fn refuse_handoff(peer: &str, frame: &TransportMessage) -> Option<Ans
     Some((peer.to_owned(), Control::Reject(attempt).encode().ok()?))
 }
 
+/// The answer to a request a stopping prefill node has not started.
+pub(super) fn refuse_prefill(router: &str, frame: TransportMessage) -> Option<Answer> {
+    let (operation, payload) = control_parts(frame).ok()?;
+    if operation != PrefillRequestFrame::OPERATION {
+        return None;
+    }
+    let request = PrefillRequestFrame::decode(&payload).ok()?;
+    // The same check the serving path makes before it trusts `reply_to`.
+    if request.reply_to != router {
+        return None;
+    }
+    error_result(
+        request.request_id,
+        request.reply_to,
+        ResultPhase::FirstToken,
+        "the prefill node is shutting down",
+    )
+}
+
 impl ServingCoordinator {
-    /// The answer to a request a stopping prefill node has not started.
-    pub(super) fn refuse_prefill(&self, router: &str, frame: TransportMessage) -> Option<Answer> {
-        let (operation, payload) = control_parts(frame).ok()?;
-        if operation != PrefillRequestFrame::OPERATION {
-            return None;
+    /// The answer to a frame that would start new work on this stopping decode
+    /// node.
+    ///
+    /// Standalone metadata names both the address and the request its answer
+    /// ends, so only the standalone path, which serves that frame, answers it.
+    /// On a networked node any cluster member could otherwise direct a terminal
+    /// result, sent under this node's identity, at a stream it does not own.
+    pub(super) fn refuse_handoff(&self, peer: &str, frame: &TransportMessage) -> Option<Answer> {
+        if self.native.is_none()
+            && let TransportMessage::Control { operation, payload } = frame
+            && operation == DecodeMetaFrame::OPERATION
+        {
+            return refuse_incomplete_handoff(DecodeMetaFrame::decode(payload).ok()?);
         }
-        let request = PrefillRequestFrame::decode(&payload).ok()?;
-        // The same check the serving path makes before it trusts `reply_to`.
-        if self.native.is_some() && request.reply_to != router {
-            return None;
-        }
-        error_result(
-            request.request_id,
-            request.reply_to,
-            ResultPhase::FirstToken,
-            "the prefill node is shutting down",
-        )
+        refuse_native_handoff(peer, frame)
     }
 
-    /// Answer the frames that already reached this node, then return. Bounded
-    /// in time and count, so a peer that keeps sending cannot hold the exit.
+    /// Send `answers`, and answer the frames that already reached this node:
+    /// `queued` first, then what the transport holds. Bounded in time and count,
+    /// so a peer that keeps sending cannot hold the exit.
     pub(super) async fn refuse_received(
         &self,
         mut answers: Vec<Answer>,
+        mut queued: native_handoff::Inbox,
         refuse: impl Fn(&str, TransportMessage) -> Option<Answer>,
     ) {
         let until = tokio::time::Instant::now() + SWEEP_LIMIT;
         for _ in 0..SWEEP_FRAMES {
-            let quiet = until.min(tokio::time::Instant::now() + SWEEP_QUIET);
-            // A closed transport has nothing more to deliver either.
-            let Ok(Ok((peer, frame))) = tokio::time::timeout_at(quiet, self.transport.recv()).await
-            else {
+            // `timeout_at` hands out a ready frame even past its deadline, and
+            // decoding a frame of the transport's maximum size takes a while.
+            let now = tokio::time::Instant::now();
+            if now >= until {
                 break;
+            }
+            let (peer, frame) = if let Some(next) = queued.pop_front() {
+                next
+            } else {
+                let quiet = until.min(now + SWEEP_QUIET);
+                // A closed transport has nothing more to deliver either.
+                let Ok(Ok(next)) = tokio::time::timeout_at(quiet, self.transport.recv()).await
+                else {
+                    break;
+                };
+                next
             };
             answers.extend(refuse(&peer, frame));
         }
