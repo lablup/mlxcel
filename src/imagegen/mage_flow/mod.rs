@@ -147,10 +147,10 @@ impl MageFlowModel {
         check_layout(root)?;
         let variant = config::variant_from_local_path(root)?;
         let config_path = root.join("transformer/config.json");
-        let config: serde_json::Value = serde_json::from_str(
+        let config: serde_json::Value = serde_json::from_str(&crate::models::sanitize_config_json(
             &std::fs::read_to_string(&config_path)
                 .with_context(|| format!("cannot read {}", config_path.display()))?,
-        )
+        ))
         .with_context(|| format!("cannot parse {}", config_path.display()))?;
         let transformer_config = TransformerConfig::from_json(&config)?;
         Ok(Self {

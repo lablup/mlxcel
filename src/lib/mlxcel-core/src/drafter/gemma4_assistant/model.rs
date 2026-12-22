@@ -1449,7 +1449,10 @@ fn load_config(path: &Path) -> Result<Gemma4AssistantConfig, DrafterError> {
         path: cfg_path.display().to_string(),
         source: e,
     })?;
-    serde_json::from_slice::<Gemma4AssistantConfig>(&bytes).map_err(|e| DrafterError::ConfigParse {
+    serde_json::from_slice::<Gemma4AssistantConfig>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .map_err(|e| DrafterError::ConfigParse {
         path: cfg_path.display().to_string(),
         source: e,
     })

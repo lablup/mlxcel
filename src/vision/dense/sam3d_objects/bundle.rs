@@ -26,7 +26,8 @@ pub fn array(w: &WeightMap, key: &str) -> Result<UniquePtr<MlxArray>> {
         .with_context(|| format!("Objects weight missing: {key}"))
 }
 pub fn config(path: &Path) -> Result<Config> {
-    let c: Config = serde_json::from_str(&std::fs::read_to_string(path.join("config.json"))?)?;
+    let text = std::fs::read_to_string(path.join("config.json"))?;
+    let c: Config = serde_json::from_str(&crate::models::sanitize_config_json(&text))?;
     c.validate()?;
     Ok(c)
 }

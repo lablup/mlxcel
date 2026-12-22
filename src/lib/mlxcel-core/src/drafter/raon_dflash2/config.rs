@@ -156,6 +156,7 @@ impl RaonDFlash2Config {
             crate::weights::MAX_CONFIG_JSON_BYTES,
         )
         .ok()?;
+        let text = mlxcel_model_spec::config::sanitize_config_json(&text);
         serde_json::from_str(&text).ok()
     }
 

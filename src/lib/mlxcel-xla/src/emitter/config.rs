@@ -2836,7 +2836,7 @@ fn refuse_looped_qwen3_5(model_dir: &std::path::Path, config_json: &str) -> Resu
     if !looped {
         return Ok(());
     }
-    let model_type = serde_json::from_str::<serde_json::Value>(config_json)
+    let model_type = mlxcel_model_spec::config::parse_hf_config_json(config_json)
         .ok()
         .and_then(|config| config.get("model_type")?.as_str().map(str::to_owned));
     match model_type.as_deref() {

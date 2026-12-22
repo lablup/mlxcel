@@ -60,6 +60,7 @@ impl RaonDFlash2Drafter {
             path: config_path.display().to_string(),
             source: std::io::Error::other(e),
         })?;
+        let text = mlxcel_model_spec::config::sanitize_config_json(&text);
         let json: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| DrafterError::ConfigParse {
                 path: config_path.display().to_string(),

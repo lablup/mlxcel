@@ -88,7 +88,10 @@ pub fn model_facts(model_path: &Path) -> ModelFacts {
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(
+        &std::fs::read_to_string(path).ok()?,
+    ))
+    .ok()
 }
 
 fn derive_facts(model_path: &Path) -> ModelFacts {

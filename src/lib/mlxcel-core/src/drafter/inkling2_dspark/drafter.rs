@@ -70,10 +70,11 @@ impl Inkling2DsparkDraftModel {
             source: e,
         })?;
         let json: serde_json::Value =
-            serde_json::from_slice(&raw).map_err(|e| DrafterError::ConfigParse {
-                path: dir.join("config.json").display().to_string(),
-                source: e,
-            })?;
+            serde_json::from_slice(&mlxcel_model_spec::config::sanitize_config_json_bytes(&raw))
+                .map_err(|e| DrafterError::ConfigParse {
+                    path: dir.join("config.json").display().to_string(),
+                    source: e,
+                })?;
         let weights = crate::weights::load_safetensors(dir.join(MTP_WEIGHTS_FILE))
             .map_err(|reason| DrafterError::WeightLoad { reason })?;
         Self::from_weights(config, &weights, quantization(&json))

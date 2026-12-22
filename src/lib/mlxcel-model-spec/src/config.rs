@@ -139,6 +139,23 @@ pub fn sanitize_config_json(config_str: &str) -> String {
         .replace("NaN", "0.0")
 }
 
+/// [`sanitize_config_json`] for a caller that read the file as bytes. Bytes
+/// that are not UTF-8 come back unchanged, so the parse that follows reports
+/// them.
+///
+/// ```
+/// use mlxcel_model_spec::config::sanitize_config_json_bytes;
+///
+/// assert_eq!(sanitize_config_json_bytes(br#"{"a": NaN}"#), br#"{"a": 0.0}"#);
+/// ```
+#[must_use]
+pub fn sanitize_config_json_bytes(config: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(config) {
+        Ok(text) => sanitize_config_json(text).into_bytes(),
+        Err(_) => config.to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +192,17 @@ mod tests {
             quote_non_finite_json(r#"{"k\"Infinity": Infinity}"#).as_deref(),
             Some(r#"{"k\"Infinity": "Infinity"}"#)
         );
+    }
+
+    #[test]
+    fn sanitize_config_json_bytes_matches_the_text_form_and_keeps_invalid_utf8() {
+        let text = r#"{"time_step_limit": [0.0, Infinity], "x": -Infinity}"#;
+        assert_eq!(
+            sanitize_config_json_bytes(text.as_bytes()),
+            sanitize_config_json(text).into_bytes()
+        );
+        let invalid = [b'{', 0xff, b'}'];
+        assert_eq!(sanitize_config_json_bytes(&invalid), invalid);
     }
 
     #[test]

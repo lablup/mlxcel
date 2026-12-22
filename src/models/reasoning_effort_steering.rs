@@ -90,6 +90,12 @@ impl ReasoningEffortSteering {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Ok(None);
         };
+        // Published configs may carry bare `Infinity`/`NaN` (Nemotron's
+        // `time_step_limit: [0.0, Infinity]`), which strict JSON rejects.
+        // Sanitize through the shared reader so a checkpoint that still has
+        // no steering block is reported as absent, not as a parse failure
+        // (#4207).
+        let text = crate::models::sanitize_config_json(&text);
         let value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let Some(steering) = Self::from_config_value(&value)? else {

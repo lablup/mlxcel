@@ -367,7 +367,9 @@ impl LagunaDFlashConfig {
         let Ok(bytes) = std::fs::read(path.join("config.json")) else {
             return false;
         };
-        let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Ok(config) = serde_json::from_slice::<serde_json::Value>(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+        ) else {
             return false;
         };
         Self::is_laguna_dflash_config(&config)

@@ -293,10 +293,9 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
         unsafe { mlxcel_core::native_env::set_native_var("MLX_USE_CUDA_GRAPHS", "0") };
     }
     let cuda = mlxcel_core::cuda_is_available();
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(model.join("config.json"))
-            .with_context(|| format!("reading {}/config.json", model.display()))?,
-    )?;
+    let config_text = std::fs::read_to_string(model.join("config.json"))
+        .with_context(|| format!("reading {}/config.json", model.display()))?;
+    let config: Value = serde_json::from_str(&mlxcel::models::sanitize_config_json(&config_text))?;
     if args.rocm_qmm {
         return tune_rocm_qmm(args, &model, &config);
     }

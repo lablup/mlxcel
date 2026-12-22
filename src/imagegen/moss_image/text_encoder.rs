@@ -63,6 +63,7 @@ impl TextEncoder {
         // `text_config.quantization`, so hand it over explicitly.
         let exported = std::fs::read_to_string(text_encoder_dir.join("config.json"))
             .ok()
+            .map(|text| crate::models::sanitize_config_json(&text))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|v| v.get("moss_image_mlx")?.get("quantization").cloned());
         let (model, config) = Qwen35Model::load_text_backbone(text_encoder_dir, exported.as_ref())

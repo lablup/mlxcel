@@ -100,6 +100,21 @@ fn sharded_weights_need_every_shard() {
 }
 
 #[test]
+fn a_shard_name_outside_the_model_is_refused() {
+    for bad in ["../x.safetensors", "/etc/passwd", "sub/x.safetensors", "."] {
+        let dir = complete();
+        std::fs::remove_file(dir.path().join("lm/model.safetensors")).expect("remove");
+        write(
+            dir.path(),
+            "lm/model.safetensors.index.json",
+            &serde_json::json!({"weight_map": {"a": bad}}).to_string(),
+        );
+        let text = error(dir.path(), &MusicLoadOptions::default());
+        assert!(text.contains("not a plain shard filename"), "{bad}: {text}");
+    }
+}
+
+#[test]
 fn the_other_language_models_can_be_picked_when_present() {
     let dir = complete();
     for name in ["lm-mlx-8bit", "lm-mlx-4bit"] {
