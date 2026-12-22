@@ -1602,6 +1602,61 @@ pub(crate) fn dequantize_affine_stacked(
     group_size: usize,
     scales_bf16: bool,
 ) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        if scales_bf16 {
+            AffineMetadataDType::BFloat16
+        } else {
+            AffineMetadataDType::Float16
+        },
+    )
+}
+
+/// [`dequantize_affine_stacked`] for a bank whose scales and biases are F32,
+/// as the LFM2-MoE MLX conversions store them (issue #4200).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequantize_affine_stacked_f32(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        AffineMetadataDType::Float32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_affine_stacked_with_metadata(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+    metadata: AffineMetadataDType,
+) -> Result<Vec<f32>, String> {
     if experts == 0 {
         return Err("stacked expert weight has 0 experts".to_string());
     }
@@ -1612,10 +1667,15 @@ pub(crate) fn dequantize_affine_stacked(
         ));
     }
     let n_groups = in_ / group_size;
-    // Per-expert strides: the U32 weight is 4 bytes/element, the f16 scales/biases
-    // 2 bytes/element. `dequantize_affine` re-validates each slab's exact sizes.
+    // Per-expert strides: the U32 weight is 4 bytes/element, the scales/biases
+    // 2 (f16 / bf16) or 4 (f32) bytes/element. The per-slab decode re-validates
+    // each slab's exact sizes.
+    let sb_bytes = match metadata {
+        AffineMetadataDType::Float32 => 4,
+        AffineMetadataDType::Float16 | AffineMetadataDType::BFloat16 => 2,
+    };
     let packed_stride = out * in_packed * 4;
-    let sb_stride = out * n_groups * 2;
+    let sb_stride = out * n_groups * sb_bytes;
     if packed.len() != experts * packed_stride {
         return Err(format!(
             "stacked packed weight is {} bytes, expected {} ([{experts}, {out}, {in_packed}] u32)",
@@ -1625,10 +1685,11 @@ pub(crate) fn dequantize_affine_stacked(
     }
     if scales.len() != experts * sb_stride || biases.len() != experts * sb_stride {
         return Err(format!(
-            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] 16-bit)",
+            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] {}-bit)",
             scales.len(),
             biases.len(),
-            experts * sb_stride
+            experts * sb_stride,
+            sb_bytes * 8
         ));
     }
     let mut w = Vec::with_capacity(experts * out * in_);
@@ -1636,7 +1697,8 @@ pub(crate) fn dequantize_affine_stacked(
         let p = &packed[e * packed_stride..(e + 1) * packed_stride];
         let s = &scales[e * sb_stride..(e + 1) * sb_stride];
         let bi = &biases[e * sb_stride..(e + 1) * sb_stride];
-        let slab = dequantize_affine(p, s, bi, out, in_packed, bits, group_size, scales_bf16)?;
+        let slab =
+            dequantize_affine_with_metadata(p, s, bi, out, in_packed, bits, group_size, metadata)?;
         w.extend_from_slice(&slab);
     }
     Ok(w)
@@ -2853,6 +2915,29 @@ mod tests {
         expected.extend_from_slice(&one);
         assert_eq!(stacked, expected);
         assert_eq!(stacked.len(), 2 * 8, "two experts x eight recovered values");
+    }
+
+    /// An F32-metadata bank (the LFM2-MoE conversions, issue #4200) decodes as
+    /// its experts decoded one by one, with 4-byte scale and bias strides.
+    #[test]
+    fn dequantize_affine_stacked_f32_concatenates_expert_slabs() {
+        let packed1 = [0x21u8, 0x43, 0x65, 0x87];
+        let f32s = |v: [f32; 2]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (scales1, biases1) = (f32s([2.0, 0.5]), f32s([10.0, -1.0]));
+        let one = dequantize_affine_f32(&packed1, &scales1, &biases1, 1, 1, 4, 4).unwrap();
+        let (scales2, biases2) = (f32s([1.0, 3.0]), f32s([0.0, 2.0]));
+        let two = dequantize_affine_f32(&packed1, &scales2, &biases2, 1, 1, 4, 4).unwrap();
+        let packed: Vec<u8> = packed1.iter().chain(&packed1).copied().collect();
+        let scales: Vec<u8> = scales1.iter().chain(&scales2).copied().collect();
+        let biases: Vec<u8> = biases1.iter().chain(&biases2).copied().collect();
+        let stacked =
+            dequantize_affine_stacked_f32(&packed, &scales, &biases, 2, 1, 1, 4, 4).unwrap();
+        assert_eq!(stacked, [one, two].concat());
+        // A 16-bit-sized metadata plane is refused for the F32 bank.
+        assert!(
+            dequantize_affine_stacked_f32(&packed, &scales[..8], &biases[..8], 2, 1, 1, 4, 4)
+                .is_err()
+        );
     }
 
     /// A stacked buffer whose size disagrees with `[experts, out, in_packed]` is

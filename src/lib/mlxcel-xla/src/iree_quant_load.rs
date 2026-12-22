@@ -36,10 +36,10 @@ use safetensors::Dtype;
 
 use super::{RuntimeConfig, checkpoint_shard_paths};
 use crate::checkpoint_shards::{Shards, TensorRef};
-use crate::emitter::{QuantConfig, WeightScheme, check_global_scale};
+use crate::emitter::{QuantConfig, check_global_scale};
 use crate::weights::{
-    QuantPart, dequantize_affine, dequantize_affine_bf16_sequential,
-    dequantize_affine_f32, dequantize_affine_stacked, f32_le_to_f32,
+    QuantPart, dequantize_affine, dequantize_affine_bf16_sequential, dequantize_affine_f32,
+    dequantize_affine_stacked, f32_le_to_f32,
 };
 use crate::weights_block_float::{dequantize_block_float, dequantize_block_float_stacked};
 
@@ -196,17 +196,12 @@ fn dequantize_affine_tensor(
     let sb_dtype = match (scales.dtype(), biases.dtype()) {
         (Dtype::F16, Dtype::F16) => Dtype::F16,
         (Dtype::BF16, Dtype::BF16) => Dtype::BF16,
-        (Dtype::F32, Dtype::F32)
-            if matches!(
-                cfg,
-                RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2
-            ) =>
-        {
-            Dtype::F32
-        }
+        // F32 metadata is exact to widen; Molmo2's 8-bit and the LFM2 /
+        // LFM2-MoE conversions store it (issue #4200).
+        (Dtype::F32, Dtype::F32) if !matches!(cfg, RuntimeConfig::Gemma3n(_)) => Dtype::F32,
         (s, b) => {
             return Err(format!(
-                "{prefix} scales/biases dtype {s:?}/{b:?}, expected a matching F16/BF16 pair or Molmo2 F32 pair"
+                "{prefix} scales/biases dtype {s:?}/{b:?}, expected a matching F16, BF16 or F32 pair"
             ));
         }
     };
@@ -217,17 +212,30 @@ fn dequantize_affine_tensor(
         .map_err(|e| format!("dequantize {name}: {e}"))?;
     if shape.len() == 3 {
         let (experts, out) = (shape[0], shape[1]);
-        let d = dequantize_affine_stacked(
-            t.data(),
-            scales.data(),
-            biases.data(),
-            experts,
-            out,
-            in_packed,
-            bits,
-            group_size,
-            sb_dtype == Dtype::BF16,
-        )
+        let d = if sb_dtype == Dtype::F32 {
+            crate::weights::dequantize_affine_stacked_f32(
+                t.data(),
+                scales.data(),
+                biases.data(),
+                experts,
+                out,
+                in_packed,
+                bits,
+                group_size,
+            )
+        } else {
+            dequantize_affine_stacked(
+                t.data(),
+                scales.data(),
+                biases.data(),
+                experts,
+                out,
+                in_packed,
+                bits,
+                group_size,
+                sb_dtype == Dtype::BF16,
+            )
+        }
         .map_err(|e| format!("dequantize stacked {name}: {e}"))?;
         return Ok((d, vec![experts, out, in_]));
     }
