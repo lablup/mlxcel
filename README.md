@@ -84,22 +84,19 @@ mlxcel-server --models-dir /srv/models --models-max 4 --port 8080
 
 `mlxcel serve` starts the same server. Before exposing it to a network, set up [API keys, CORS and HTTPS](docs/server-features.md#transport-and-access-control). See [Server features](docs/server-features.md) for routes, multi-model routing, LoRA adapters and context sizing.
 
-### Use the bundled WebUI
+### Use the WebUI or desktop app
 
-`--webui` adds a browser interface to either server entry point: a model library with load, unload, download, and delete; local chat; runtime activity; and scoped settings. It is compiled into the binary and makes no external requests.
+The experimental WebUI lets you download and manage models, chat with them and monitor the server from a browser. Start it from a terminal:
 
 ```bash
-# From an interactive terminal: prints a one-time session key, then open
-# http://127.0.0.1:8080/webui/ and paste it.
-mlxcel-server --webui --models-dir ~/models/mlx
-
-# As a service, or anywhere without a terminal: use a key file.
-mkdir -p ~/.config/mlxcel
-(umask 077 && openssl rand -hex 32 > ~/.config/mlxcel/webui.key)
-mlxcel serve --webui --api-key-file ~/.config/mlxcel/webui.key --models-dir ~/models/mlx
+mlxcel-server --webui
 ```
 
-The [WebUI guide](docs/webui/README.md) ([한국어](docs/webui/user-guide.ko.md)) covers keys, remote access over TLS or a reverse proxy, offline use, privacy, and troubleshooting.
+Open `http://127.0.0.1:8080/webui/` and sign in with the session key printed in the terminal. Choose a model and press **Run** before chatting.
+
+The key gives full control over the server's models, so keep it private. See the [WebUI guide](docs/webui/user-guide.md) ([한국어](docs/webui/user-guide.ko.md)) to use your own model directory, run it as a service or allow remote access.
+
+For a desktop app with a much wider range of features, use [AI:GO](https://go.backend.ai). Beyond local chat and model management, it can run a multi-model router and AI agents.
 
 ### Embed and rerank
 
@@ -280,10 +277,6 @@ with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
 ```
 
 Install with `pip install ./python`. See [Python client](docs/python-client.md) for managed and connect modes, async use, streaming, structured output, and troubleshooting.
-
-## Optional GUI
-
-`mlxcel-server --webui` serves the bundled browser WebUI described in [docs/webui](docs/webui/README.md). `mlxcel-server` can also be used directly through HTTP clients, and [Backend.AI Go](https://go.backend.ai) is available as a companion desktop UI for local chat, model management, and multi-model routing.
 
 ## Documentation
 
