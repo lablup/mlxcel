@@ -136,14 +136,17 @@ class JudgeTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def test_a_trajectory_dump_brings_its_own_logits(self) -> None:
-        stream = {**STREAM, "ref_token_ids": [1, 2, 6, 4]}
+        stream = {**STREAM, "ref_token_ids": [1, 2, 6, 4], "prompt_ids": [2, 5]}
+        oracle = {**ORACLE, "prompt_ids": [2, 5]}
+        other = {**stream, "prompt_ids": [2, 7]}
         with tempfile.TemporaryDirectory() as root:
             paths = []
-            for name, value in (("oracle", ORACLE), ("stream", stream)):
+            for name, value in (("oracle", oracle), ("stream", stream), ("other", other)):
                 paths.append(str(Path(root, name)))
                 Path(paths[-1]).write_text(json.dumps(value))
             for extra, want in (
                 (["--ids-json", paths[1]], nt.EXIT_NEAR_TIE),
+                (["--ids-json", paths[2]], nt.EXIT_USAGE),
                 (["--ids", "1,2,6,4"], nt.EXIT_MISMATCH),
                 (["--ids", "1,2,3"], nt.EXIT_EXACT),
             ):
@@ -151,6 +154,7 @@ class MainTests(unittest.TestCase):
                 with (
                     mock.patch.object(sys, "argv", argv),
                     contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
                 ):
                     self.assertEqual(nt.main(), want, extra)
 

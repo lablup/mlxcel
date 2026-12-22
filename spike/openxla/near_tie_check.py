@@ -15,7 +15,8 @@ oracle is a reference, so a mismatch does not say which side is wrong.
 
 The stream's logits come from an ``xla_traj_dump`` JSON given as ``--ids-json``.
 Plain ids and text carry none, so they can show an exact stream but not a
-near-tie.
+near-tie. Pass the dump the oracle's ``prompt_text`` as ``--prompt``, because
+mlxcel and transformers can render one chat template differently.
 
 The oracle JSON must come from ``oracle_continuation.py``. The stream is
 given as token ids (``--ids 1,2,3`` or ``--ids-json FILE [--ids-key KEY]``, an
@@ -234,6 +235,13 @@ def main() -> int:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 stream = loaded
+                if stream.get("prompt_ids", oracle.get("prompt_ids")) != oracle.get("prompt_ids"):
+                    print(
+                        f"[near-tie] {args.label}: the stream and the oracle have different "
+                        "prompts; give both the same --prompt",
+                        file=sys.stderr,
+                    )
+                    return EXIT_USAGE
                 loaded = loaded[args.ids_key or "ref_token_ids"]
             got = [int(t) for t in loaded]
         index = first_divergence_ids(got, ref)

@@ -72,8 +72,10 @@ fn main() {
     let out = PathBuf::from(arg("--out", "/tmp/xla_oracle.json"));
 
     // BOS as `mlxcel generate` adds it, and `--chat-prompt` in place of
-    // `--prompt` when the checkpoint has a chat template: the rules
-    // `oracle_continuation.py` mirrors (issue #4248).
+    // `--prompt` when the checkpoint has a chat template, as in
+    // `oracle_continuation.py` (issue #4248). The template is rendered with
+    // mlxcel's defaults, which can differ from transformers' (thinking mode),
+    // so give both tools one `--prompt` to compare their streams.
     let tokenizer = mlxcel::tokenizer::load_tokenizer(&model).expect("load the tokenizer");
     if !chat_prompt.is_empty()
         && let Some(processor) = load_model_chat_template(&model, &tokenizer)
