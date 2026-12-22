@@ -1035,14 +1035,25 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         }
     };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
-    let correction_bias = matches!(
-        m.scoring,
+    let correction_bias = match m.scoring {
         MoeScoring::Sigmoid {
             correction_bias: true,
             ..
-        }
-    )
-    .then(|| take_arg(decls, idx, Ty::f32(vec![e]), p("moe_correction_bias")));
+        } => Some(take_arg(
+            decls,
+            idx,
+            Ty::f32(vec![e]),
+            p("moe_correction_bias"),
+        )),
+        // ERNIE stores its `moe_statics` bias `[1, E]` (issue #4196).
+        MoeScoring::SoftmaxCorrected => Some(take_arg(
+            decls,
+            idx,
+            Ty::f32(vec![1, e]),
+            p("moe_correction_bias"),
+        )),
+        _ => None,
+    };
     let w_gate =
         (m.expert_act == ExpertAct::SwiGlu).then(|| proj(decls, idx, Some(e), i, h, p("moe_gate")));
     let w_up = proj(decls, idx, Some(e), i, h, p("moe_up"));

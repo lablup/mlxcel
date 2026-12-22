@@ -881,6 +881,14 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
     ],
 };
 
+#[path = "validation_moe_families.rs"]
+mod moe_families;
+#[cfg(test)]
+use moe_families::MOE_FAMILY_FIXTURES;
+pub(crate) use moe_families::{
+    DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
+};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
@@ -907,6 +915,11 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &MAMBA_TINY,
     &QWEN2_MOE_PACKED_TINY,
     &NEMOTRON_H_PACKED_TINY,
+    &GLM4_MOE_TINY,
+    &DOTS1_TINY,
+    &ERNIE4_5_MOE_TINY,
+    &GRANITEMOE_TINY,
+    &QWEN3_5_MOE_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`
@@ -1343,6 +1356,28 @@ mod tests {
             let p = root.join(name);
             std::fs::write(&p, mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
             eprintln!("froze {}", p.display());
+        }
+    }
+
+    /// Author the #4196 MoE family goldens. A no-op unless
+    /// `MLXCEL_FREEZE_MOE_FAMILIES=1`; ordinary runs never write the tree.
+    #[test]
+    fn freeze_moe_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_MOE_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in MOE_FAMILY_FIXTURES {
+            let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
+                .expect("read config.json");
+            for gf in fx.graphs {
+                let graphs = emit_graphs(&cfg_json, &[gf.kind])
+                    .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+                let p = root.join(fx.arch).join(gf.golden_name);
+                std::fs::write(&p, &graphs[0].1)
+                    .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
         }
     }
 

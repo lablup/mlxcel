@@ -92,14 +92,19 @@ pub(super) fn from_json(
         ));
     }
     let hidden = uint("hidden_size", None)?;
-    let inter = uint("intermediate_size", None)?;
+    // Qwen3.5-MoE text configs (issue #4196) carry no dense `intermediate_size`:
+    // every layer is MoE. It is resolved after the MoE schedule below.
+    let dense_inter = match get("intermediate_size") {
+        Some(_) => Some(uint("intermediate_size", None)?),
+        None => None,
+    };
     let n_q = uint("num_attention_heads", None)?;
     let n_kv = uint("num_key_value_heads", Some(n_q))?;
     let head_dim = uint("head_dim", Some(hidden / n_q.max(1)))?;
     let vocab = uint("vocab_size", None)?;
     for (name, value) in [
         ("hidden_size", hidden),
-        ("intermediate_size", inter),
+        ("intermediate_size", dense_inter.unwrap_or(1)),
         ("num_attention_heads", n_q),
         ("num_key_value_heads", n_kv),
         ("head_dim", head_dim),
@@ -246,17 +251,28 @@ pub(super) fn from_json(
             n_experts,
             top_k,
             intermediate: expert_inter,
-            norm_topk_prob: boolean("norm_topk_prob", false)?,
+            // Qwen3.5-MoE configs omit the field and renormalize the top-k
+            // weights (MLX `qwen3_5.rs` defaults it to true); Qwen3-Next
+            // defaults to false, as MLX `qwen3_next.rs` does.
+            norm_topk_prob: boolean("norm_topk_prob", flavor == Flavor::Qwen35)?,
             routed_scaling_factor: 1.0,
             scoring: MoeScoring::Softmax,
             expert_act: ExpertAct::SwiGlu,
             shared,
             first_k_dense: 0,
-            layer_mask: Some(moe_layer_mask),
+            layer_mask: Some(moe_layer_mask.clone()),
             weight_prefix: "mlp",
+            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
         })
     } else {
         None
+    };
+
+    let inter = match (dense_inter, &moe) {
+        (Some(inter), _) => inter,
+        // No layer takes the dense MLP, so its width is never read.
+        (None, Some(moe)) if moe_layer_mask.iter().all(|&is_moe| is_moe) => moe.intermediate,
+        (None, _) => return Err("qwen3_next config.json missing `intermediate_size`".into()),
     };
 
     let attention_bias = boolean("attention_bias", false)?;

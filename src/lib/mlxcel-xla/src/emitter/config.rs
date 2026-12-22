@@ -43,10 +43,15 @@
 
 use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
+use super::moe_families::MoeTensorNames;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use mlxcel_model_spec::config::parse_hf_config_json_tracked;
+
+/// The largest MoE top-k whose multi-row decode keeps aggressive fusion
+/// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
+pub const FUSED_MULTI_ROW_TOP_K: usize = 6;
 
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
@@ -302,6 +307,11 @@ pub struct SharedExpertConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MoeScoring {
     Softmax,
+    /// ERNIE-4.5-MoE (issue #4196): softmax scores plus a per-expert
+    /// correction bias rank the experts; the combine weights are the
+    /// uncorrected softmax scores of the picks, renormalized over them with a
+    /// `1e-12` floor on the sum. The bias is a `[1, E]` arg.
+    SoftmaxCorrected,
     Sigmoid {
         correction_bias: bool,
         n_group: usize,
@@ -356,6 +366,9 @@ pub struct MoeConfig {
     /// The checkpoint's per-layer MoE weight-name prefix: `block_sparse_moe`
     /// (Mixtral) or `mlp` (Qwen2-MoE / DeepSeek). Read by the weight loader only.
     pub weight_prefix: &'static str,
+    /// The router, expert-bank, shared-expert and correction-bias names under
+    /// `weight_prefix` (issue #4196). Read by the weight loader only.
+    pub names: MoeTensorNames,
 }
 
 /// Selective state-space mixer family.
@@ -922,9 +935,27 @@ impl Config {
     /// compile keeps the default dispatch fusion for these configs (#3349).
     #[must_use]
     pub fn has_softmax_moe(&self) -> bool {
-        self.moe
-            .as_ref()
-            .is_some_and(|moe| moe.scoring == MoeScoring::Softmax)
+        self.moe.as_ref().is_some_and(|moe| {
+            matches!(
+                moe.scoring,
+                MoeScoring::Softmax | MoeScoring::SoftmaxCorrected
+            )
+        })
+    }
+
+    /// Whether a decode graph of `rows` rows must compile without IREE's
+    /// aggressive fusion because its MoE routes more than
+    /// [`FUSED_MULTI_ROW_TOP_K`] experts per token (issue #4196). The routers
+    /// pick their top-k with one argmax-and-mask step per expert; with two or
+    /// more rows and aggressive fusion, the CUDA compile time of that chain
+    /// grows without bound in k (see `decode_compile_flags` in `iree.rs`).
+    #[must_use]
+    pub fn multi_row_decode_needs_default_fusion(&self, rows: usize) -> bool {
+        rows > 1
+            && self
+                .moe
+                .as_ref()
+                .is_some_and(|moe| moe.top_k > FUSED_MULTI_ROW_TOP_K)
     }
 
     /// Hard-coded Llama-3.2-1B-Instruct values (config.json of the spike model).
@@ -1034,7 +1065,9 @@ impl Config {
                 .is_some_and(serde_json::Value::is_object);
         // Qwen3.5 ships as a VLM wrapper (`model_type = "qwen3_5"`) whose text
         // hybrid lives in `text_config`; the vision tower is ignored (issue #3353).
-        let is_qwen3_5_vlm_wrapper = wrapper_model_type == Some("qwen3_5")
+        // Qwen3.5-MoE (`qwen3_5_moe`, issue #4196) is the same wrapper over the
+        // MoE text hybrid.
+        let is_qwen3_5_vlm_wrapper = matches!(wrapper_model_type, Some("qwen3_5" | "qwen3_5_moe"))
             && root
                 .get("text_config")
                 .is_some_and(serde_json::Value::is_object);
@@ -1153,6 +1186,18 @@ impl Config {
             );
         }
 
+        // Qwen4-MoE (issue #4196) wraps the Qwen3.5 hybrid but adds mixers the
+        // emitter does not have; refuse it by name before any field is read.
+        if matches!(model_type, Some("qwen4_moe" | "qwen4_moe_text")) {
+            return Err(
+                "Qwen4-MoE adds hyper-connections (`hc_count` residual streams mixed \
+                        by `attn_hyper_connection` / `mlp_hyper_connection`), n-gram \
+                        embeddings and a sparse attention indexer to the Qwen3.5 hybrid; the \
+                        OpenXLA emitter has none of them, so serve it on the MLX backend"
+                    .to_string(),
+            );
+        }
+
         // MLX quantization: the shared descriptor (issue #4193), with what the
         // OpenXLA loader cannot dequantize refused here by name. The loader
         // dequantizes the packed weights; the emitted graph is unchanged.
@@ -1209,7 +1254,7 @@ impl Config {
                 super::qwen3_next_config::Flavor::Qwen3Next,
             );
         }
-        if model_type == Some("qwen3_5_text") {
+        if matches!(model_type, Some("qwen3_5_text" | "qwen3_5_moe_text")) {
             return super::qwen3_next_config::from_json(
                 &v,
                 quantization,
@@ -1714,8 +1759,9 @@ impl Config {
                 attn_o_bias = ub;
                 mlp_bias = ub;
             }
-            Some("granite") => {
-                // Llama shape + four scalar multipliers.
+            Some("granite") | Some("granitemoe") => {
+                // Llama shape + four scalar multipliers. GraniteMoE (#4196) is
+                // the same block with the MoE FFN built below.
                 let ab = ob("attention_bias").unwrap_or(false);
                 qkv_bias = ab;
                 attn_o_bias = ab;
@@ -1734,15 +1780,15 @@ impl Config {
                         .to_string(),
                 );
             }
-            // MoE families (issues #500 / #501). The attention flags are set here; the
-            // MoE FFN itself is built by the `moe` block below. Mixtral is Llama-style
-            // attention (no bias, plain RoPE); Qwen2-MoE is Qwen2 attention (q/k/v
-            // bias); Qwen3-MoE is Qwen3 attention (per-head q/k RMSNorm, no bias);
-            // OLMoE is standard pre-norm attention with a flat q/k RMSNorm. Families
-            // whose attention or routing the shared core / MoE primitive does not yet
-            // reproduce (DeepSeek MLA, PhiMoE sparsemixer, GLM4-MoE / dots1 grouped
-            // sigmoid routing, ERNIE-4.5-MoE interleaved RoPE, gpt-oss attention sinks)
-            // are deferred with a specific message rather than mis-emitted.
+            // MoE families (issues #500 / #501 / #4196). The attention flags are set
+            // here; the MoE FFN itself is built by the `moe` block below. Mixtral is
+            // Llama-style attention (no bias, plain RoPE); Qwen2-MoE is Qwen2
+            // attention (q/k/v bias); Qwen3-MoE is Qwen3 attention (per-head q/k
+            // RMSNorm, no bias); OLMoE is standard pre-norm attention with a flat
+            // q/k RMSNorm. GLM-4.5 adds a q/k/v bias and partial RoPE, dots.llm1
+            // the Qwen3 q/k norm, and ERNIE-4.5-MoE interleaved RoPE. Families whose
+            // attention or routing the shared core / MoE primitive does not
+            // reproduce are refused with a specific message rather than mis-emitted.
             Some("mixtral") => {}
             Some("qwen2_moe") => {
                 qkv_bias = true;
@@ -1758,62 +1804,69 @@ impl Config {
             Some("olmoe") => {
                 // OLMoE attention: a FLAT q/k RMSNorm (raw weight, over the whole
                 // projection, like OLMo2) before RoPE, on the standard pre-norm block.
-                // `clip_qkv` (q/k/v projection clamping) is a follow-up: reject it
+                // `clip_qkv` (q/k/v projection clamping) has no emit: reject it
                 // rather than silently drop the clamp.
                 qk_norm = Some(QkNorm {
                     per_head: false,
                     one_plus: false,
                 });
                 if of("clip_qkv").is_some() {
-                    return Err("the OpenXLA emitter does not yet support OLMoE \
-                                `clip_qkv` (q/k/v projection clamping); it is a \
-                                follow-up (#501)"
+                    return Err("the OpenXLA emitter does not support OLMoE `clip_qkv` \
+                                (q/k/v projection clamping)"
                         .to_string());
                 }
             }
+            Some("glm4_moe") => {
+                // GLM-4.5: q/k/v bias, half-split RoPE over the first
+                // `partial_rotary_factor` of each head (HF `Glm4MoeAttention`), and
+                // an optional per-head q/k RMSNorm. Untied by default.
+                qkv_bias = ob("attention_bias").unwrap_or(false);
+                rotary_dim = partial_rotary(1.0);
+                if ob("use_qk_norm") == Some(true) {
+                    qk_norm = Some(QkNorm {
+                        per_head: true,
+                        one_plus: false,
+                    });
+                }
+                tie_default = false;
+            }
+            Some("dots1") => {
+                // dots.llm1: Qwen3 attention (per-head q/k RMSNorm), untied.
+                qkv_bias = ob("attention_bias").unwrap_or(false);
+                qk_norm = Some(QkNorm {
+                    per_head: true,
+                    one_plus: false,
+                });
+                tie_default = false;
+            }
+            Some("ernie4_5_moe") => {
+                // ERNIE-4.5: interleaved (GPT-J-style) RoPE, no bias, tied.
+                if ob("use_bias") == Some(true) {
+                    return Err("the OpenXLA emitter does not support ERNIE-4.5-MoE \
+                                `use_bias = true` (projection biases on every linear)"
+                        .to_string());
+                }
+                rope_interleaved = true;
+            }
             Some("deepseek_v2") | Some("deepseek_v3") => {
                 return Err(
-                    "DeepSeek-V2/V3 use multi-head latent attention (compressed \
-                            q/kv LoRA latent projections with a decoupled RoPE head), \
-                            which the shared attention core does not reproduce; the MoE \
-                            routing is supported but the MLA attention is a follow-up \
-                            (#501)"
+                    "DeepSeek-V2/V3 use multi-head latent attention (compressed q/kv \
+                     LoRA latent projections with a decoupled RoPE head) on the standard \
+                     decoder path, which the shared attention core does not reproduce \
+                     yet (#4197)"
                         .to_string(),
                 );
             }
             Some("phimoe") => {
                 return Err("PhiMoE (Phi-3.5-MoE) routes with sparsemixer (a two-step \
-                            masked top-2 selection), not the softmax-before-top-k the \
-                            shared MoE FFN primitive emits; it is a follow-up (#501)"
-                    .to_string());
-            }
-            Some("glm4_moe") => {
-                return Err("GLM-4.5-MoE routes with sigmoid expert scores, grouped \
-                            (n_group / topk_group) top-k, and a routed score-correction \
-                            bias, not the softmax-before-top-k the shared MoE FFN \
-                            primitive emits; it is a follow-up (#501)"
-                    .to_string());
-            }
-            Some("dots1") => {
-                return Err(
-                    "dots.llm1 routes with sigmoid expert scores, grouped top-k, \
-                            and a score-correction bias (DeepSeek-style), not the \
-                            softmax-before-top-k the shared MoE FFN primitive emits; it \
-                            is a follow-up (#501)"
-                        .to_string(),
-                );
-            }
-            Some("ernie4_5_moe") => {
-                return Err("ERNIE-4.5-MoE uses interleaved (GPT-J-style) RoPE, which \
-                            the half-split RoPE emit would get wrong, plus a routed \
-                            score-correction bias; it is a follow-up (#501)"
+                            masked top-2 selection), which neither the softmax nor the \
+                            sigmoid router of the shared MoE FFN primitive reproduces"
                     .to_string());
             }
             Some("gpt_oss") => {
                 return Err("gpt-oss uses attention sinks and a clamped, alpha-scaled \
                             gated-SwiGLU expert activation, neither in the shared \
-                            attention core nor the MoE FFN primitive; it is a follow-up \
-                            (#501)"
+                            attention core nor the MoE FFN primitive yet (#4198)"
                     .to_string());
             }
             other => {
@@ -1821,8 +1874,9 @@ impl Config {
                     "the OpenXLA emitter supports the dense architectures Llama, Mistral, Qwen2, \
                      Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, \
                      Cohere, Cohere2, Phi3, Phi4MM, Molmo, Molmo2, StableLM, StarCoder2, Granite, and MiniCPM, plus \
-                     the Mixtral, Qwen2-MoE, Qwen3-MoE, and OLMoE mixture-of-experts \
-                     architectures; config.json model_type = {other:?} (other MoE / MLA / \
+                     the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
+                     ERNIE-4.5-MoE, and GraniteMoE mixture-of-experts architectures; \
+                     config.json model_type = {other:?} (other MoE / MLA / \
                      novel-activation variants are follow-ups)"
                 ));
             }
@@ -1961,7 +2015,7 @@ impl Config {
             );
         }
 
-        // MoE FFN (issues #500 / #501). A recognized MoE `model_type` builds a
+        // MoE FFN (issues #500 / #501 / #4196). A recognized MoE `model_type` builds a
         // `MoeConfig`; the FFN then routes the top-k of N experts. The router does a
         // softmax over ALL experts BEFORE the top-k (`scoring_func = "softmax"`), so
         // the primitive is shared across Mixtral / Qwen2-MoE / Qwen3-MoE / OLMoE. Field
@@ -1983,6 +2037,7 @@ impl Config {
                 first_k_dense: 0,
                 layer_mask: None,
                 weight_prefix: "block_sparse_moe",
+                names: MoeTensorNames::SWITCH_MLP,
             }),
             Some("qwen2_moe") => Some(MoeConfig {
                 n_experts: u("num_experts")?,
@@ -2003,6 +2058,7 @@ impl Config {
                 first_k_dense: 0,
                 layer_mask: None,
                 weight_prefix: "mlp",
+                names: MoeTensorNames::SWITCH_MLP,
             }),
             Some("qwen3_moe") => {
                 // The shipped Qwen3-MoE checkpoints are all-MoE (`decoder_sparse_step`
@@ -2017,8 +2073,7 @@ impl Config {
                 if step != 1 || mlp_only {
                     return Err("the OpenXLA emitter supports all-MoE Qwen3-MoE \
                                 (decoder_sparse_step = 1, empty mlp_only_layers); an \
-                                interleaved dense/MoE layer schedule is a follow-up \
-                                (#501)"
+                                interleaved dense/MoE layer schedule is not supported"
                         .to_string());
                 }
                 Some(MoeConfig {
@@ -2038,6 +2093,7 @@ impl Config {
                     first_k_dense: 0,
                     layer_mask: None,
                     weight_prefix: "mlp",
+                    names: MoeTensorNames::SWITCH_MLP,
                 })
             }
             Some("olmoe") => Some(MoeConfig {
@@ -2057,7 +2113,18 @@ impl Config {
                 first_k_dense: 0,
                 layer_mask: None,
                 weight_prefix: "mlp",
+                names: MoeTensorNames::SWITCH_MLP,
             }),
+            Some("glm4_moe" | "dots1") => Some(super::moe_families::deepseek_sigmoid_moe(
+                v,
+                if model_type == Some("dots1") {
+                    "dots1"
+                } else {
+                    "glm4_moe"
+                },
+            )?),
+            Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
+            Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
             _ => None,
         };
         // Tied (share `embed` for the head) vs untied (separate `lm_head.weight`).
@@ -2188,6 +2255,8 @@ impl Config {
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
         let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // ERNIE-4.5-MoE routes on its checkpoint's correction bias, if any (#4196).
+        super::moe_families::adopt_ernie_correction_bias(&mut config, model_dir)?;
         // Resolve every packed tensor from the headers before any weight loads,
         // so an unsupported or inconsistent spec fails here (issue #4193).
         super::quant_plan::validate_checkpoint_quantization(model_dir, &config)
@@ -2410,6 +2479,33 @@ impl Config {
                 .and_then(|mask| mask.get(li).copied())
                 .unwrap_or(li >= m.first_k_dense)
         })
+    }
+
+    /// The bytes of the routed and shared expert banks once dequantized to
+    /// f32, the form the loader uploads them in when the bank cannot stay
+    /// packed (issue #4196). Computed from the config alone, so a load can
+    /// refuse a bank that would not fit before reading any weight. `0` for a
+    /// dense config.
+    #[must_use]
+    pub fn dequantized_expert_bank_bytes(&self) -> u128 {
+        let Some(m) = self.moe.as_ref() else {
+            return 0;
+        };
+        let projections: u128 = match m.expert_act {
+            ExpertAct::SwiGlu => 3,
+            ExpertAct::Relu2 => 2,
+        };
+        let hidden = self.hidden as u128;
+        // Saturating, so an absurd config reads as too big and is refused.
+        let routed = (m.n_experts as u128).saturating_mul(m.intermediate as u128);
+        let shared = m.shared.map_or(0, |s| s.intermediate as u128);
+        let per_layer = projections
+            .saturating_mul(hidden)
+            .saturating_mul(routed.saturating_add(shared));
+        let layers = (0..self.n_layers)
+            .filter(|&li| self.is_moe_layer(li))
+            .count() as u128;
+        per_layer.saturating_mul(layers).saturating_mul(4)
     }
 }
 
