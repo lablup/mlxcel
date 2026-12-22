@@ -197,7 +197,8 @@ impl F32BankReason {
 /// The one host-memory guard of the f32 expert bank: refuse the load when the
 /// bank (`bank_bytes`, `Config::dequantized_expert_bank_bytes`) exceeds the
 /// host's physical memory (`host_bytes`; `None` when unknown, which keeps
-/// loading).
+/// loading). The limit is the total, not what is available now, so the answer
+/// for a checkpoint does not depend on what else the host is running.
 fn refuse_unfittable_f32_bank(
     reason: &F32BankReason,
     bank_bytes: u128,
