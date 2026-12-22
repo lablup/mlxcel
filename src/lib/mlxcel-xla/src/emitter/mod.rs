@@ -570,6 +570,7 @@ mod tests {
                 weight_prefix: "mlp",
                 names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
                 expert_bias: false,
+                parallel_dense: false,
             }),
             // sliding_pattern (2), use_rope_layers, weight_scheme, and the #498
             // dense-arch-pack flags take their Llama defaults.

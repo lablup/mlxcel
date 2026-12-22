@@ -194,6 +194,8 @@ pub(super) struct DenseSettings {
     pub per_layer_input: Option<PerLayerInput>,
     /// Each layer's MLP width, when the layers differ (#4234).
     pub layer_mlp_widths: Option<Vec<usize>>,
+    /// A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
+    pub moe: Option<super::config::MoeConfig>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -516,6 +518,7 @@ impl DenseFamily {
             layer_scalar: false,
             per_layer_input: None,
             layer_mlp_widths: None,
+            moe: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

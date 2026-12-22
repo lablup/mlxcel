@@ -361,6 +361,16 @@ pub enum MoeScoring {
         routed_scaling_factor: f32,
         norm_topk_prob: bool,
     },
+    /// Gemma 4 26B-A4B (issue #4233): the top-k is taken on the raw router
+    /// logits, and each pick's weight is the softmax over the k picked logits
+    /// only. `scaled_input` routes on `rms_norm(x) * scale * hidden^-0.5`
+    /// (a weightless RMS norm and a learned `[H]` scale) instead of the
+    /// experts' input; `per_expert_scale` multiplies each pick's weight by
+    /// its expert's learned `[E]` scale.
+    TopKSoftmax {
+        scaled_input: bool,
+        per_expert_scale: bool,
+    },
 }
 
 /// The routed and shared experts' feed-forward activation and tensor schema.
@@ -376,6 +386,9 @@ pub enum ExpertAct {
     /// projections. The constants and the scalar reference are
     /// [`mlxcel_model_spec::gpt_oss`].
     ClampedSwiGlu { limit: f32, alpha: f32 },
+    /// Gemma 4 (issue #4233): `down(gelu_tanh(gate(x)) * up(x))`, the dense
+    /// Gemma GeGLU MLP's activation, with gate/up/down projections.
+    GeGlu,
 }
 
 impl ExpertAct {
@@ -438,6 +451,13 @@ pub struct MoeConfig {
     /// `down_proj.bias` `[E, H]` to each expert's projections. `false` for
     /// every other family, whose graphs then carry no bias op.
     pub expert_bias: bool,
+    /// Every MoE layer keeps its dense MLP beside the routed bank (Gemma 4
+    /// 26B-A4B, issue #4233): the FFN is
+    /// `post_ff(post_1(mlp(pre_ff(x))) + post_2(experts(pre_2(x))))` over the
+    /// post-attention residual `x`, with the three extra norms named by
+    /// [`MoeTensorNames::parallel_norms`]. `false` for every other family,
+    /// whose MoE layers replace the dense MLP.
+    pub parallel_dense: bool,
 }
 
 /// Selective state-space mixer family.
@@ -1555,6 +1575,8 @@ impl Config {
         let mut layer_scalar = false;
         let mut per_layer_input = None;
         let mut layer_mlp_widths = None;
+        // A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
+        let mut family_moe: Option<MoeConfig> = None;
 
         // Read a Gemma family's soft-caps + query scale (shared by gemma2 / gemma3).
         // Gemma3's soft-caps are null, so this yields `None` there.
@@ -1613,6 +1635,7 @@ impl Config {
             layer_scalar = settings.layer_scalar;
             per_layer_input = settings.per_layer_input;
             layer_mlp_widths = settings.layer_mlp_widths;
+            family_moe = settings.moe;
         }
 
         match model_type {
@@ -2104,6 +2127,7 @@ impl Config {
                 weight_prefix: "block_sparse_moe",
                 names: MoeTensorNames::SWITCH_MLP,
                 expert_bias: false,
+                parallel_dense: false,
             }),
             Some("qwen2_moe") => Some(MoeConfig {
                 n_experts: u("num_experts")?,
@@ -2126,6 +2150,7 @@ impl Config {
                 weight_prefix: "mlp",
                 names: MoeTensorNames::SWITCH_MLP,
                 expert_bias: false,
+                parallel_dense: false,
             }),
             Some("qwen3_moe") => {
                 // The shipped Qwen3-MoE checkpoints are all-MoE (`decoder_sparse_step`
@@ -2162,6 +2187,7 @@ impl Config {
                     weight_prefix: "mlp",
                     names: MoeTensorNames::SWITCH_MLP,
                     expert_bias: false,
+                    parallel_dense: false,
                 })
             }
             Some("olmoe") => Some(MoeConfig {
@@ -2183,6 +2209,7 @@ impl Config {
                 weight_prefix: "mlp",
                 names: MoeTensorNames::SWITCH_MLP,
                 expert_bias: false,
+                parallel_dense: false,
             }),
             Some("glm4_moe" | "dots1") => Some(super::moe_families::deepseek_sigmoid_moe(
                 v,
@@ -2205,7 +2232,7 @@ impl Config {
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
             Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
-            _ => None,
+            _ => family_moe,
         };
         // The stacked expert biases (`MoeConfig::expert_bias`) are read and
         // added per expert of a stacked bank only.
@@ -2613,6 +2640,18 @@ impl Config {
                 .and_then(|mask| mask.get(li).copied())
                 .unwrap_or(li >= m.first_k_dense)
         })
+    }
+
+    /// Whether MoE layer `li` keeps its dense MLP beside the routed bank
+    /// ([`MoeConfig::parallel_dense`], Gemma 4 26B-A4B, issue #4233).
+    pub fn is_parallel_moe_layer(&self, li: usize) -> bool {
+        self.is_moe_layer(li) && self.moe.as_ref().is_some_and(|m| m.parallel_dense)
+    }
+
+    /// Whether layer `li` takes and runs the dense MLP: every FFN layer that
+    /// is not MoE, plus a parallel MoE layer ([`Self::is_parallel_moe_layer`]).
+    pub fn layer_has_dense_mlp(&self, li: usize) -> bool {
+        self.layer_has_ffn(li) && (!self.is_moe_layer(li) || self.is_parallel_moe_layer(li))
     }
 
     /// The bytes of the routed and shared expert banks once dequantized to
