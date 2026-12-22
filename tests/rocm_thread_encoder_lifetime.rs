@@ -22,8 +22,9 @@
 //! thread and gives them to the next streams, so their number follows the peak
 //! number of concurrent threads.
 //!
-//! The tests share the process-wide counters, so they take one lock. The two
-//! that end a process's device or streams run in a child process.
+//! The tests share the process-wide counters, so they take one lock. Those that
+//! end a process's device or streams, or need its environment set, run in a
+//! child process.
 //!
 //! Skips on any other backend. Run on a ROCm host with:
 //!
@@ -52,6 +53,7 @@ const CHILD_ENV: &str = "MLXCEL_ROCM_ENCODER_LIFETIME_CHILD";
 const CHILD_TEST: &str = "child_body";
 const CHILD_CLEAR: &str = "clear";
 const CHILD_FAULT: &str = "fault";
+const CHILD_SLOW: &str = "slow";
 const CHILD_BUDGET: Duration = Duration::from_secs(120);
 const CHILD_DONE: &str = "ENCODER LIFETIME done";
 
@@ -313,6 +315,80 @@ fn concurrent_churn_is_bounded_by_concurrency() {
     );
 }
 
+/// Evaluating on an exited thread's stream borrows its encoder, and a primitive
+/// that throws must give it back.
+#[test]
+fn a_throwing_eval_returns_the_borrowed_encoder() {
+    let Some(_serial) = rocm_serial() else { return };
+    let probe = on_new_thread(|| {
+        // Opens this thread's stream; the probe is left for the other thread.
+        check(&plus_one(1.0), 2.0);
+        fault_probe_array(RocmFaultKind::OversizedBlock).expect("probe builds")
+    });
+    let before = encoder_stats();
+    assert!(before.idle >= 1, "{before:?}");
+    mlxcel_core::try_eval(&probe).expect_err("the launch is rejected");
+    let after = encoder_stats();
+    assert_eq!(after.idle, before.idle, "{before:?} {after:?}");
+    assert_eq!(after.created, before.created, "{before:?} {after:?}");
+}
+
+/// A thread exits with more than a second of work queued. A new GPU stream
+/// waits for that encoder only briefly, and a new CPU stream not at all.
+fn child_slow() {
+    const LONG: i32 = 2048;
+    const STEPS: usize = 600;
+    // Compile and warm everything the timed part uses.
+    check(&heavy(2), 1.0 / SIDE as f32);
+    let started = Instant::now();
+    let (slow, dependent) = on_new_thread(|| {
+        let a = mlxcel_core::full_f32(&[LONG, LONG], 1.0 / LONG as f32, FLOAT32);
+        let mut out = mlxcel_core::matmul(&a, &a);
+        for _ in 1..STEPS {
+            out = mlxcel_core::matmul(&out, &a);
+        }
+        let out = mlxcel_core::slice(&out, &[0, 0], &[1, LONG]);
+        mlxcel_core::async_eval(&out);
+        let dependent = mlxcel_core::add(&out, &out);
+        (out, dependent)
+    });
+    let exited = started.elapsed();
+    let before = encoder_stats();
+    let gpu = thread::spawn(|| {
+        let started = Instant::now();
+        let stream = Moved(mlxcel_core::new_gpu_stream());
+        (stream, started.elapsed())
+    });
+    // Let that thread start waiting for the encoder.
+    thread::sleep(Duration::from_millis(20));
+    let cpu = thread::spawn(|| {
+        let started = Instant::now();
+        drop(mlxcel_core::new_stream_on_device(false));
+        started.elapsed()
+    });
+    let cpu = cpu.join().expect("CPU stream thread");
+    let (_stream, gpu) = gpu.join().expect("GPU stream thread");
+    let after = encoder_stats();
+    let opened = started.elapsed();
+    // Reached through the old index: still behind the work it depends on.
+    check(&dependent, 2.0 / LONG as f32);
+    let finished = started.elapsed();
+    check(&slow, 1.0 / LONG as f32);
+    eprintln!(
+        "slow: exited {exited:?}, CPU stream {cpu:?}, GPU stream {gpu:?}, \
+         opened {opened:?}, work done {finished:?}, before {before:?}, after {after:?}"
+    );
+    assert!(
+        finished > opened + Duration::from_millis(300),
+        "the queued work was too short to test anything"
+    );
+    assert!(cpu < Duration::from_millis(40), "CPU stream took {cpu:?}");
+    assert!(gpu < Duration::from_millis(400), "GPU stream took {gpu:?}");
+    // Slow is not failed: a new encoder now, and the old one is free later.
+    assert_eq!(after.created, before.created + 1);
+    assert!(encoder_stats().idle >= 1, "{:?}", encoder_stats());
+}
+
 fn child_clear() {
     for i in 0..3 {
         on_new_thread(move || check(&plus_one(i as f32), i as f32 + 1.0));
@@ -359,6 +435,7 @@ fn child_body() {
     match std::env::var(CHILD_ENV).as_deref() {
         Ok(CHILD_CLEAR) => child_clear(),
         Ok(CHILD_FAULT) => child_fault(),
+        Ok(CHILD_SLOW) => child_slow(),
         _ => {
             eprintln!("skipping: runs only under its parent test");
             return;
@@ -382,6 +459,8 @@ fn run_child(mode: &str) {
         .args([CHILD_TEST, "--exact", "--ignored", "--nocapture"])
         .arg("--test-threads=1")
         .env(CHILD_ENV, mode)
+        // Lets `child_slow` queue seconds of work without the host waiting.
+        .env("MLX_ROCM_MAX_INFLIGHT_MB", "0")
         .stdout(Stdio::from(file.try_clone().expect("log handle")))
         .stderr(Stdio::from(file))
         .spawn()
@@ -400,6 +479,7 @@ fn run_child(mode: &str) {
     };
     let output = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
+    eprintln!("{output}");
     assert!(
         status.is_some_and(|s| s.success()) && output.contains(CHILD_DONE),
         "child {mode} ended with {status:?} (None: over {CHILD_BUDGET:?})\n{output}"
@@ -410,6 +490,12 @@ fn run_child(mode: &str) {
 fn clear_streams_destroys_retired_encoders_too() {
     let Some(_serial) = rocm_serial() else { return };
     run_child(CHILD_CLEAR);
+}
+
+#[test]
+fn slow_work_of_an_exited_thread_does_not_block_new_streams() {
+    let Some(_serial) = rocm_serial() else { return };
+    run_child(CHILD_SLOW);
 }
 
 #[test]
